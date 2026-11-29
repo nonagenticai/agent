@@ -496,9 +496,9 @@ impl Toolsets {
         if let Some(d) = self.settings.disabled_reason(&r.key) {
             return deny(d);
         }
-        // a call with no activity (or one the design does not know) still runs the procedure role's implicit
-        // read-only builtins: the triage's knowledge answer on a space that maps to no activity (see
-        // [`implicit_ungoverned`]); connector operations keep the fail-closed refusal
+        // a call with no activity still runs the procedure role's implicit read-only builtins: the triage's
+        // knowledge answer on a space that maps to no activity (see [`implicit_ungoverned`]); an unknown activity
+        // and every connector operation keep the fail-closed refusal
         let Some(activity) = activity else {
             return if implicit_ungoverned(role, op_key) {
                 Decision {
@@ -510,14 +510,7 @@ impl Toolsets {
             };
         };
         let Ok(rows) = self.rows(role, activity) else {
-            return if implicit_ungoverned(role, op_key) {
-                Decision {
-                    granted: true,
-                    reason: None,
-                }
-            } else {
-                deny(REASON_N2)
-            };
+            return deny(REASON_N2);
         };
         let key = op_key.strip_suffix("{*}").unwrap_or(op_key);
         let (op, _) = split_op(key);
@@ -591,9 +584,10 @@ impl DesignToolsets {
 }
 
 /// The procedure role may run the read-only runtime builtins [`implicit_read_builtin`] names even when the call
-/// names no activity (or one the design does not know): the static knowledge plan runs `knowledge.answer` on a
-/// knowledge space that maps to no activity (`retail:faq:shipping` in the current template), and no tenant can edit
-/// an activity's grant, so the builtin must not depend on one. Connector operations stay fail-closed.
+/// names no activity: the static knowledge plan runs `knowledge.answer` on a knowledge space that maps to no
+/// activity (`retail:faq:shipping` in the current template), and no tenant can edit an activity's grant, so the
+/// builtin must not depend on one. An activity the design does not know keeps the fail-closed refusal, and every
+/// connector operation keeps it too.
 pub fn implicit_ungoverned(role: &str, op: &str) -> bool {
     role == ROLE_PROCEDURE && implicit_read_builtin(op)
 }
