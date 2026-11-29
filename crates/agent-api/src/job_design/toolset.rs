@@ -496,11 +496,28 @@ impl Toolsets {
         if let Some(d) = self.settings.disabled_reason(&r.key) {
             return deny(d);
         }
+        // a call with no activity (or one the design does not know) still runs the procedure role's implicit
+        // read-only builtins: the triage's knowledge answer on a space that maps to no activity (see
+        // [`implicit_ungoverned`]); connector operations keep the fail-closed refusal
         let Some(activity) = activity else {
-            return deny(REASON_N2);
+            return if implicit_ungoverned(role, op_key) {
+                Decision {
+                    granted: true,
+                    reason: None,
+                }
+            } else {
+                deny(REASON_N2)
+            };
         };
         let Ok(rows) = self.rows(role, activity) else {
-            return deny(REASON_N2);
+            return if implicit_ungoverned(role, op_key) {
+                Decision {
+                    granted: true,
+                    reason: None,
+                }
+            } else {
+                deny(REASON_N2)
+            };
         };
         let key = op_key.strip_suffix("{*}").unwrap_or(op_key);
         let (op, _) = split_op(key);
@@ -585,7 +602,8 @@ impl ToolsetIndex for DesignToolsets {
     fn allows(&self, d: &RuntimeDesign, role: &str, activity: Option<&str>, op: &str) -> bool {
         if !self.governed(d, role, activity) {
             if d.job_design.toolsets.governs_role(role) {
-                if implicit_ungoverned(role, op) {
+                let decision = self.decide(d, role, activity, op);
+                if decision.granted {
                     tracing::debug!(
                         role,
                         activity = activity.unwrap_or("-"),

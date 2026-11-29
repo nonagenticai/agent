@@ -21,6 +21,7 @@
 //! the knowledge when the corpus reaches the floor — the space's own kinds and the floor bound it; and a request
 //! for a person never reaches the drain at all (`conversations::internal` asks
 //! [`asks_for_person`](crate::conversations::human::asks_for_person) first).
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -169,16 +170,32 @@ pub async fn answerable_space(
         return None;
     }
     let probe = async {
-        let mut scored: Vec<(String, Option<f32>)> = Vec::with_capacity(candidates.len());
-        for (key, scope) in &candidates {
-            let mut best: Option<f32> = None;
-            for (stage, kind) in scope {
-                if let Some(s) = best_for_kind(st, tenant, job, design, stage, kind, text).await {
-                    best = Some(best.map_or(s, |b: f32| b.max(s)));
+        // one search per distinct `(stage, kind)`: several spaces can name the same kind
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (_, scope) in &candidates {
+            for pair in scope {
+                if !pairs.contains(pair) {
+                    pairs.push(pair.clone());
                 }
             }
-            scored.push((key.clone(), best));
         }
+        let mut scores: BTreeMap<(String, String), Option<f32>> = BTreeMap::new();
+        for (stage, kind) in &pairs {
+            let best = best_for_kind(st, tenant, job, design, stage, kind, text).await;
+            scores.insert((stage.clone(), kind.clone()), best);
+        }
+        let scored: Vec<(String, Option<f32>)> = candidates
+            .iter()
+            .map(|(key, scope)| {
+                let best = scope
+                    .iter()
+                    .filter_map(|pair| scores.get(pair).copied().flatten())
+                    .fold(None, |acc: Option<f32>, s: f32| {
+                        Some(acc.map_or(s, |a| a.max(s)))
+                    });
+                (key.clone(), best)
+            })
+            .collect();
         pick(&scored, MIN_HIT_SCORE)
     };
     match tokio::time::timeout(PROBE_BUDGET, probe).await {
