@@ -47,26 +47,31 @@ async function api(path, init = {}) {
   return response;
 }
 
-async function shippingStore() {
+async function shippingStoreId() {
+  // The kind row names the store by key/path; the upload route needs its UUID.
+  let wanted = '';
   const kinds = await api(`/api/jobs/${journey.job}/knowledge-kinds`);
   if (kinds.ok) {
     const body = await kinds.json();
     const row = (body.rows ?? body ?? []).find((r) => r.kind === 'shipping');
-    if (row?.store) return row.store;
+    wanted = String(row?.store ?? '');
   }
   const stores = await api('/api/knowledge/stores');
   if (!stores.ok) throw new Error(`GET /api/knowledge/stores -> ${stores.status}`);
   const body = await stores.json();
   const list = Array.isArray(body) ? body : (body.items ?? []);
-  const store = list.find((s) => /shipping/.test(String(s.key ?? '')));
-  if (!store) throw new Error('no shipping knowledge store on this journey');
-  return store.key ?? store.path;
+  const hit =
+    (wanted && list.find((s) => String(s.id) === wanted)) ||
+    (wanted && list.find((s) => String(s.key) === wanted || String(s.path) === wanted)) ||
+    list.find((s) => /shipping/.test(String(s.key ?? '')) || /shipping/.test(String(s.path ?? '')));
+  if (!hit?.id) throw new Error(`no shipping knowledge store on this journey (kind store ${wanted || 'unset'})`);
+  return hit.id;
 }
 
 const until = Date.now() + 90_000;
 let uploaded = false;
 while (Date.now() < until) {
-  const store = await shippingStore();
+  const store = await shippingStoreId();
   const form = new FormData();
   form.append('language', 'en');
   form.append(
