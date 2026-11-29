@@ -309,10 +309,10 @@ async fn turn(
                 awaiting: None,
                 message_id: Some(first),
             };
-            return qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, hint).await;
+            return qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, false, hint).await;
         }
     }
-    // a fresh turn that asks a question the job's own knowledge answers goes to its slot-free knowledge space,
+    // a fresh turn that asks a question the job's own knowledge answers goes to that knowledge space,
     // before the qualifier model: the classifier is an LLM and must not turn an answerable question into a service
     // case (live 2026-11-29: a shipping question routed into the delivery_problem procedure and handed over). A
     // mid-request conversation keeps its saved draft; a person request never reaches the drain at all.
@@ -327,7 +327,7 @@ async fn turn(
             awaiting: None,
             message_id: Some(first.clone()),
         };
-        return qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, hint).await;
+        return qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, true, hint).await;
     }
     let (extracted, usage) = qualify::extract(
         &model,
@@ -376,7 +376,7 @@ async fn turn(
                 };
                 // the classifier recognised no space but still extracted slots: the only space keeps them
                 qualify::fold(space, &mut d, slots);
-                qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, hint).await
+                qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, false, hint).await
             }
             None => reply(st, bus, ctx, &qualify::unclear(&design.spaces), false).await,
         },
@@ -384,7 +384,9 @@ async fn turn(
             let space = keep.as_ref().map_or("", |d| d.context_space.as_str());
             reply(st, bus, ctx, &qualify::question(&slot, space), false).await
         }
-        Outcome::Ready(d) => qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, hint).await,
+        Outcome::Ready(d) => {
+            qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, false, hint).await
+        }
     }
 }
 
@@ -596,6 +598,7 @@ async fn qualified(
     prompt: &SystemMessage,
     d: Draft,
     msgs: &[(Uuid, String)],
+    knowledge_first: bool,
     hint: Option<RouteHint>,
 ) -> ApiResult<()> {
     let Some(space) = design
@@ -706,6 +709,7 @@ async fn qualified(
         route_hint: hint,
         layers: prompt.layers(),
         prompt_warning: prompt.warning.clone(),
+        knowledge_first,
     };
     let published = match Envelope::new(
         &space.topic(REQUEST_QUALIFIED),
@@ -1054,7 +1058,7 @@ async fn resume_input(
         awaiting: None,
         message_id: Some(first),
     };
-    qualified(st, bus, ctx, conv, design, &prompt, d, msgs, None).await?;
+    qualified(st, bus, ctx, conv, design, &prompt, d, msgs, false, None).await?;
     Ok(true)
 }
 

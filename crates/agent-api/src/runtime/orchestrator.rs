@@ -454,6 +454,10 @@ fn builtin_declared(design: &RuntimeDesign, name: &str) -> Option<ProcedureRef> 
 
 impl ProcedureSource for StaticProcedures {
     fn checks(&self, design: &RuntimeDesign, req: &QualifiedRequest) -> ProcedureChecks {
+        // the triage answered a question from the space's own knowledge: the same grounding check as any answer
+        if req.knowledge_first && !knowledge_scope(design, &req.context_space).is_empty() {
+            return knowledge_checks();
+        }
         let space = req.space();
         match procedure_for_space(space) {
             Some(name) if builtin_declared(design, name).is_some() => {
@@ -472,12 +476,16 @@ impl ProcedureSource for StaticProcedures {
         design: &RuntimeDesign,
         req: &QualifiedRequest,
     ) -> Option<(Option<ProcedureRef>, Vec<Phase>)> {
+        // the triage answered a question from the space's own knowledge: knowledge before the mapped procedure
+        let scope = knowledge_scope(design, &req.context_space);
+        if req.knowledge_first && !scope.is_empty() {
+            return Some((None, knowledge_phases(&scope, req.message_id.as_deref())));
+        }
         if let Some(name) = procedure_for_space(req.space())
             && let Some(builtin) = builtin_declared(design, name)
         {
             return Some((Some(builtin), builtin_phases_for_space(req.space(), name)?));
         }
-        let scope = knowledge_scope(design, &req.context_space);
         (!scope.is_empty()).then(|| (None, knowledge_phases(&scope, req.message_id.as_deref())))
     }
 }
@@ -697,6 +705,12 @@ impl ProcedureSource for DesignProcedures {
         design: &RuntimeDesign,
         req: &QualifiedRequest,
     ) -> Option<(Option<ProcedureRef>, Vec<Phase>)> {
+        // a triaged question is answered from the space's knowledge before any designed procedure; the triage
+        // never routes a space a tenant published a procedure for
+        let scope = knowledge_scope(design, &req.context_space);
+        if req.knowledge_first && !scope.is_empty() {
+            return Some((None, knowledge_phases(&scope, req.message_id.as_deref())));
+        }
         match choose(design, req) {
             Chosen::Designed(p, mut phases) => {
                 bind_knowledge_steps(&mut phases, design, req);
@@ -715,6 +729,9 @@ impl ProcedureSource for DesignProcedures {
 
     fn checks(&self, design: &RuntimeDesign, req: &QualifiedRequest) -> ProcedureChecks {
         let fallback = StaticProcedures.checks(design, req);
+        if req.knowledge_first && !knowledge_scope(design, &req.context_space).is_empty() {
+            return fallback;
+        }
         match choose(design, req) {
             Chosen::Designed(p, _) => designed_checks(p, fallback),
             _ => fallback,

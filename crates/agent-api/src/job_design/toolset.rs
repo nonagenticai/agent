@@ -575,8 +575,8 @@ impl DesignToolsets {
 
 /// The procedure role may run the read-only runtime builtins [`implicit_read_builtin`] names even when the call
 /// names no activity (or one the design does not know): the static knowledge plan runs `knowledge.answer` on a
-/// slot-free knowledge space that maps to no activity (`retail:faq:shipping`), and no tenant can edit an activity's
-/// grant, so the builtin must not depend on one. Connector operations stay fail-closed.
+/// knowledge space that maps to no activity (`retail:faq:shipping` in the current template), and no tenant can edit
+/// an activity's grant, so the builtin must not depend on one. Connector operations stay fail-closed.
 pub fn implicit_ungoverned(role: &str, op: &str) -> bool {
     role == ROLE_PROCEDURE && implicit_read_builtin(op)
 }

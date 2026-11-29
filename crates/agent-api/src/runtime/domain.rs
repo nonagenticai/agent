@@ -98,6 +98,12 @@ pub struct QualifiedRequest {
     /// KH T5: why that message had no template layer section (`template_errors` | `no_layers`; `None` = it had).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_warning: Option<String>,
+    /// The drain's grounded knowledge triage routed this turn: it is a question the space's own knowledge answers
+    /// at the answer floor, so the plan is the static `knowledge.answer` over the space's scope, not the procedure
+    /// the template maps to the space. Only a tenant-published procedure keeps precedence (the triage never routes
+    /// such a space). False for every ordinary turn.
+    #[serde(default)]
+    pub knowledge_first: bool,
 }
 
 impl QualifiedRequest {

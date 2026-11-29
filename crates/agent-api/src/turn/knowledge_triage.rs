@@ -1,27 +1,26 @@
 //! Grounded knowledge triage (a platform route, before the qualifier): a fresh customer turn that *asks a question*
-//! and that a **slot-free knowledge space** of the job answers is qualified into that space and answered by the
-//! static knowledge plan ([`knowledge_phases`](crate::runtime::orchestrator::knowledge_phases)), instead of being
-//! classified into a service procedure by the qualifier model.
+//! and that a **knowledge space** of the job answers is qualified into that space and answered by the static
+//! knowledge plan ([`knowledge_phases`](crate::runtime::orchestrator::knowledge_phases)) instead of the procedure
+//! the template maps to the space, and before the qualifier model is asked.
 //!
 //! Why: the qualifier is an LLM classifier. Live (2026-11-29, the Demo Retail tenant) it routed "Who carries the risk
 //! if a parcel is lost or damaged on the way?" into `retail:logistics:delivery_problem`, whose procedure needs
-//! order state and failed (`tool_failed`), while the design's `retail:faq:shipping` space (no slots, knowledge kinds
-//! `policy.shipping` + `faq.general`, no procedure) would have answered it from the corpus. A question the job's own
-//! knowledge answers must not become a service case.
+//! order state and failed (`tool_failed`), while the same space's own knowledge kind (`policy.shipping`) answers
+//! the question at 0.95. A question the job's knowledge answers must not become a service case.
 //!
 //! The route is deterministic and design-driven, never tenant-specific:
-//! - **candidates**: spaces with no slots, an area, knowledge kinds that resolve to the job's kinds, no built-in
-//!   procedure ([`procedure_for_space`]) and no tenant-published procedure (which `DesignProcedures` would run
-//!   instead of the knowledge plan);
-//! - **answerable**: the space's scope ([`knowledge_scope`]) searched with the message; a hit at or above
-//!   [`MIN_HIT_SCORE`] (the same floor the answer step applies, so a hit here is a grounded answer there) makes it
-//!   a candidate;
+//! - **candidates**: spaces with an area, knowledge kinds that resolve to the job's kinds ([`knowledge_scope`]),
+//!   and no tenant-published procedure (a tenant's own procedure is their explicit flow and keeps precedence);
+//! - **answerable**: the space's scope searched with the message; a hit at or above [`MIN_HIT_SCORE`] (the same
+//!   floor the answer step applies, so a hit here is a grounded answer there) makes it a candidate;
 //! - **chosen**: the candidate with the highest score, key order breaking a tie.
 //!
-//! The honest limits: the probe is one extra retrieval (bounded by [`PROBE_BUDGET`]); a request phrased as a
-//! question ("Can you cancel my order?") is answered from the FAQ when the corpus reaches the floor — the space's
-//! own narrow kinds and the floor bound it; and a request for a person never reaches the drain at all
-//! (`conversations::internal` asks [`asks_for_person`](crate::conversations::human::asks_for_person) first).
+//! The plan honours [`QualifiedRequest::knowledge_first`](crate::runtime::domain::QualifiedRequest): the static
+//! knowledge answer runs before the space's mapped procedure. The honest limits: the probe is one extra retrieval
+//! (bounded by [`PROBE_BUDGET`]); a request phrased as a question ("Can you cancel my order?") is answered from
+//! the knowledge when the corpus reaches the floor — the space's own kinds and the floor bound it; and a request
+//! for a person never reaches the drain at all (`conversations::internal` asks
+//! [`asks_for_person`](crate::conversations::human::asks_for_person) first).
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -29,7 +28,7 @@ use uuid::Uuid;
 use crate::design::JobRef;
 use crate::knowledge::kinds;
 use crate::runtime::design::RuntimeDesign;
-use crate::runtime::orchestrator::{knowledge_scope, procedure_for_space};
+use crate::runtime::orchestrator::knowledge_scope;
 use crate::runtime::runner::builtin::{self, MIN_HIT_SCORE};
 use crate::state::AppState;
 use crate::strata::rag::{Hit, Layer, QueryReq};
@@ -62,15 +61,11 @@ pub fn is_question(text: &str) -> bool {
 /// One candidate: the space key and the `(stage, kind)` scope its answer step would search.
 pub type Candidate = (String, Vec<(String, String)>);
 
-/// The slot-free knowledge spaces of `design`, in key order: no slots, an area, a knowledge scope, no built-in
-/// procedure and no tenant-published procedure.
+/// The knowledge spaces of `design`, in key order: an area, a knowledge scope, and no tenant-published procedure.
 pub fn candidates(design: &RuntimeDesign) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     for space in design.spaces.spaces() {
-        if !space.slots.is_empty() || space.area.is_empty() {
-            continue;
-        }
-        if procedure_for_space(space.space()).is_some() {
+        if space.area.is_empty() {
             continue;
         }
         let tenant_procedure = design.procedures.iter().any(|p| {
@@ -160,8 +155,8 @@ async fn best_for_kind(
         .fold(None, |acc, s| Some(acc.map_or(s, |a: f32| a.max(s))))
 }
 
-/// The space the turn should be answered from, if any: the highest-scoring slot-free knowledge space whose scope
-/// answers `text` at [`MIN_HIT_SCORE`], or `None` (today's path). Never fails a turn.
+/// The space the turn should be answered from, if any: the highest-scoring knowledge space whose scope answers
+/// `text` at [`MIN_HIT_SCORE`], or `None` (today's path). Never fails a turn.
 pub async fn answerable_space(
     st: &AppState,
     tenant: Uuid,
@@ -256,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_are_slot_free_knowledge_spaces_no_procedure_serves() {
+    fn candidates_are_knowledge_spaces_a_tenant_procedure_does_not_serve() {
         let mut d = RuntimeDesign::blank(
             JobRef {
                 id: Uuid::nil(),
@@ -295,7 +290,15 @@ mod tests {
             tenant: true,
         }];
         let got: Vec<String> = candidates(&d).into_iter().map(|(k, _)| k).collect();
-        assert_eq!(got, ["x:faq:shipping"]);
+        // slots and a built-in procedure no longer exclude a space; a tenant procedure does
+        assert_eq!(
+            got,
+            [
+                "x:faq:shipping",
+                "x:faq:with_slot",
+                "x:order-support:returns"
+            ]
+        );
         assert_eq!(
             candidates(&d)[0].1,
             [("delivery".to_owned(), "policy.shipping".to_owned())]

@@ -356,6 +356,7 @@ async fn turn(
         route_hint: hint,
         layers: prompt.layers(),
         prompt_warning: prompt.warning.clone(),
+        knowledge_first: false,
     };
     let Some((procedure, phases)) = DesignProcedures.plan(&design, &req) else {
         // no procedure serves the request: the turn would be handed over (`out_of_scope`)

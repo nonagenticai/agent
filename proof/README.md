@@ -24,9 +24,6 @@ The proof runs on a tenant that already exists in production — the owner's
 
 - the job and its customer web-chat binding (a **TEST** binding when one exists, so
   the proof never touches the published release);
-- the design's **slot-free knowledge spaces** (`GET …/context-spaces`: no slots,
-  knowledge kinds, no procedure). The question is taken from one of their kinds,
-  because those are the spaces the platform's knowledge triage routes to;
 - the tenant's own knowledge question — a sentence ending in `?` in a passage its
   own retriever returns for one of its required knowledge kinds — and the passage
   the answer must repeat. The question is re-scored on its own and kept only when
@@ -44,15 +41,17 @@ must hand over), not demo facts.
 The qualifier is an LLM classifier; live (2026-11-29) it routed "Who carries the
 risk if a parcel is lost or damaged on the way?" into the job's
 `delivery_problem` procedure, which failed on the missing order backend and
-handed over, while the design's `retail:faq:shipping` space (no slots, knowledge
-kinds, no procedure) would have answered it. The platform therefore has a
-deterministic triage (`crates/agent-api/src/turn/knowledge_triage.rs`): a fresh
-message that **is a question** and that a slot-free knowledge space answers at
-the answer step's floor (0.35) is qualified into that space and answered by the
-static `knowledge.answer` plan, before the qualifier model. A request ("My parcel
-arrived damaged"), a named activity, and a request for a person (filtered before
-the turn runtime) keep their path. The route is design-driven: the space and its
-knowledge kinds are the tenant's own.
+handed over, while the same space's own knowledge kind (`policy.shipping`)
+answers the question at 0.95. The platform therefore has a deterministic triage
+(`crates/agent-api/src/turn/knowledge_triage.rs`): a fresh message that **is a
+question** and that a knowledge space of the job answers at the answer step's
+floor (0.35) is qualified into that space with `knowledge_first` set, and the
+plan runs the static `knowledge.answer` over the space's knowledge scope before
+the procedure the template maps to it. A tenant-published procedure keeps
+precedence (the triage never routes such a space); a request ("My parcel arrived
+damaged") and a request for a person (filtered before the turn runtime) keep
+their path. The route is design-driven: the space and its knowledge kinds are the
+tenant's own.
 
 Two product-route writes are allowed, and only with `PROOF_PROVISION=1`:
 
