@@ -62,6 +62,51 @@ export function durationBetween(from: string | null | undefined, to: string | nu
 	return duration(Math.max(0, Date.parse(to) - Date.parse(from)) / 60_000);
 }
 
+/** A model answer's own newline escapes, as real newlines (the wire reply applies the same rule). */
+export function unescapedNewlines(text: string): string {
+	return text
+		.replace(/\\r\\n/g, '\n')
+		.replace(/\\n/g, '\n')
+		.replace(/\\r/g, '\n');
+}
+
+/** The answer without the citation markers `[1]`..`[max]`; `[2026]` and other prose brackets stay. */
+export function withoutCitationMarkers(text: string, max: number | null | undefined): string {
+	if (max == null || max < 1) return text.trim();
+	const cited = (inner: string) => {
+		const parts = inner.split(',').map((p) => p.trim());
+		return parts.length > 0 && parts.every((p) => /^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= max);
+	};
+	let out = '';
+	let rest = text;
+	for (;;) {
+		const open = rest.indexOf('[');
+		if (open < 0) {
+			out += rest;
+			break;
+		}
+		out += rest.slice(0, open);
+		const after = rest.slice(open + 1);
+		const close = after.indexOf(']');
+		if (close >= 0 && cited(after.slice(0, close))) {
+			if (out.endsWith(' ')) out = out.slice(0, -1);
+			rest = after.slice(close + 1);
+		} else {
+			out += '[';
+			rest = after;
+		}
+	}
+	return out.trim();
+}
+
+/**
+ * The console half of the reply scrub, for a stored agent answer: newline escapes plus the markers its
+ * own source list supports. `max` is the answer's source (or citation) count; with none, only newlines change.
+ */
+export function answerText(text: string, max?: number | null): string {
+	return withoutCitationMarkers(unescapedNewlines(text), max);
+}
+
 /** A message as one sentence: trailing punctuation and space dropped, one full stop added (`files;` → `files.`). */
 export function sentence(message: string): string {
 	const s = message.trim().replace(/[\s.;:,—-]+$/, '');

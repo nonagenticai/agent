@@ -4,6 +4,7 @@
 	import Icon from '$lib/ui/Icon.svelte';
 	import type { Row } from '$lib/support/rows';
 	import { clockOf } from '$lib/support/time';
+	import { answerText } from '$lib/format';
 	import AttachmentView from './AttachmentView.svelte';
 
 	let {
@@ -93,7 +94,7 @@
 					<strong>{message.kind === 'agent' ? 'Agent' : (message.author_name ?? 'Staff')}</strong>
 					<time>{clockOf(message.at)}</time>
 				</div>
-				<p>{message.text}</p>
+				<p>{message.kind === 'agent' ? answerText(message.text) : message.text}</p>
 				{#each message.attachments ?? [] as a (a.id)}<AttachmentView att={a} {job} {conversationId} />{/each}
 				{#if status}<div class="st" class:bad>{status}</div>{/if}
 				{#if message.local === 'failed' && !message.noRetry}

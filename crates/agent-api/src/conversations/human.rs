@@ -1,6 +1,7 @@
 //! "The customer asks for a person" (B12 §3 flows): a conservative phrase match in English, Dutch and German. Words are
-//! compared whole (lowercased, punctuation stripped), so `mensen` is not `mens` and `humane` is not `human`. A match
-//! queues a handover item with reason `customer_asked` (the D64 value of the web `HandoverReason`).
+//! compared whole (lowercased, punctuation stripped), so `mensen` is not `mens` and `humane` is not `human`. A hyphen
+//! is word-internal, so `human-in-the-loop` is one word and is not the handoff word `human`. A match queues a handover
+//! item with reason `customer_asked` (the D64 value of the web `HandoverReason`).
 
 /// Single words that, on their own in a message, ask for a person.
 const WORDS: &[&str] = &[
@@ -43,7 +44,8 @@ const PHRASES: &[&str] = &[
 
 fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .map(|w| w.trim_matches('-'))
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect()
@@ -91,9 +93,38 @@ mod tests {
             "That was humane of you",
             "Wann kommt mein Paket?",
             "The person who delivered it was rude",
+            // A compound keeps its hyphens: the whole word is not a handoff word.
+            "Is human-in-the-loop review part of this?",
+            "we use a human-in-the-middle check",
+            "the human-on-the-loop policy",
+            "human-to-human handover is disabled",
+            "that is a human-agent pairing",
             "",
         ] {
             assert!(!asks_for_person(t), "{t}");
         }
+    }
+
+    /// The shared corpus also feeds the Lean model (proof/vectors/agent-vectors.json): drift fails one side.
+    #[test]
+    fn the_handoff_corpus_matches_the_proof_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../proof/vectors/agent-vectors.json"))
+                .unwrap();
+        for c in v["handoff"].as_array().unwrap() {
+            let text = c["text"].as_str().unwrap();
+            assert_eq!(
+                asks_for_person(text),
+                c["expected"].as_bool().unwrap(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hyphenated_phrase_is_still_one_word() {
+        assert_eq!(words("human-in-the-loop"), vec!["human-in-the-loop"]);
+        assert_eq!(words("-human-"), vec!["human"]);
+        assert!(asks_for_person("-human-"));
     }
 }

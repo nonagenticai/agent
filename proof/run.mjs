@@ -1,0 +1,691 @@
+/**
+ * The agent-platform proof runner.
+ *
+ * Two independent proof services, one attestation:
+ *
+ *   1. bdd_playwright_service GENERATES a playwright-bdd package from the proof's
+ *      own Gherkin (it is a generator, not a runner). This script uploads
+ *      `features/*.feature`, starts the job, waits, downloads the package, adds
+ *      our features + steps, installs the package, and runs
+ *      `npx bddgen && npx playwright test` against the local platform stack.
+ *      The acceptance scenarios are the gating oracle.
+ *   2. lean4-prover kernel-checks `AgentModel.lean` via POST /api/check and must
+ *      REFUSE `NegativeControl.lean`. The model is assembled with named theorems
+ *      from `vectors/agent-vectors.json` (the same corpus the Rust and web tests
+ *      assert), and the runner audits `#print axioms` for `sorryAx`: the
+ *      prover's `valid` alone does not reject `sorry`.
+ *
+ * One-shot by design. It prints one line `ATTESTATION <json>` and exits non-zero
+ * when a gating check fails (2 for a crash).
+ */
+
+import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const env = (name, fallback) => {
+  const value = process.env[name];
+  return value && value.trim() ? value.trim() : fallback;
+};
+
+const requireEnv = (...names) => {
+  const missing = names.filter((name) => !process.env[name]?.trim());
+  if (missing.length) throw new Error(`missing required env: ${missing.join(', ')}`);
+  return Object.fromEntries(names.map((name) => [name, process.env[name].trim()]));
+};
+
+const { LEAN_URL, KEYCLOAK_TOKEN_URL, LICENSES_URL, AGENT_URL } = requireEnv(
+  'LEAN_URL',
+  'KEYCLOAK_TOKEN_URL',
+  'LICENSES_URL',
+  'AGENT_URL',
+);
+// BDD generation is either a pre-generated package (the trusted-lane helper,
+// bdd-generate.sh) or the HTTP API with a licence token.
+const BDD_URL = env('BDD_URL', '');
+const BDD_TENANT = env('BDD_TENANT', '');
+const BDD_PACKAGE_ZIP = env('BDD_PACKAGE_ZIP', '');
+const BDD_PACKAGE_META = env('BDD_PACKAGE_META', '');
+const BDD_MAX_WAIT_MS = Number(env('BDD_MAX_WAIT_MS', String(45 * 60 * 1000)));
+const CLIENT_ID = env('CLIENT_ID', 'care-bus-bundle-minter');
+const CLIENT_SECRET_FILE = env('CLIENT_SECRET_FILE', '/secrets/client-secret');
+const MINT_TENANT = env('MINT_TENANT', '0195f48b-d000-7000-8000-000000000099');
+const MINT_APP = env('MINT_APP', 'strata_rag');
+const MINT_BUNDLE = env('MINT_BUNDLE', 'care-bus');
+const PROOF_ROOT = env('PROOF_ROOT', path.dirname(fileURLToPath(import.meta.url)));
+const WORK_DIR = env('WORK_DIR', path.join(PROOF_ROOT, '..', 'target', 'proof'));
+const VECTORS_FILE = 'agent-vectors.json';
+const KNOWN_DEFECTS_FILE = 'known-generated-defects.json';
+const LATENCY_BUDGET_MS = Number(env('LATENCY_BUDGET_MS', '120000'));
+const NO_SANDBOX = env('PROOF_NO_SANDBOX', '') === '1' || process.getuid?.() === 0;
+
+// The gating oracle. Every title must be present in the Playwright report and pass.
+const WEBCHAT_TITLES = [
+  'A knowledge answer shows no citation marker or literal newline escape',
+  'A bare host becomes an https link and an address does not',
+  'A human-in-the-loop compound does not hand over',
+  'A request for a real person still hands over',
+];
+const ACCEPTANCE_TITLES = [...WEBCHAT_TITLES, 'The case verdicts table stacks at phone width'];
+
+// The `#print axioms` lines the model carries. A rename here fails the check.
+const MODEL_THEOREMS = [
+  'Agent.trimLeft_length_le',
+  'Agent.trimRight_length_le',
+  'Agent.trim_length_le',
+  'Agent.dropTrailingSpace_length_le',
+  'Agent.takeUntilClose_snd_length_le',
+  'Agent.stripGo_length_le',
+  'Agent.strip_length_le',
+  'Agent.handoff_words_have_no_dash',
+  'Agent.human_in_the_loop_is_one_word',
+  'Agent.human_in_the_loop_is_not_a_request',
+  'Agent.a_bare_human_is_a_request',
+  'Agent.a_hyphenated_phrase_is_one_word',
+];
+
+// Lean's core admits these; anything else (notably `sorryAx`) is refused.
+const ALLOWED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 60_000 } = {}) {
+  const response = await fetch(url, {
+    method,
+    headers,
+    body,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await response.text();
+  let json;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!response.ok) {
+    throw new Error(`${method} ${url} -> ${response.status}: ${text.slice(0, 800)}`);
+  }
+  return json;
+}
+
+const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex');
+
+async function uploadFeatures(features) {
+  const form = new FormData();
+  for (const file of features) {
+    form.append('files', new Blob([await readFile(file)], { type: 'text/plain' }), path.basename(file));
+  }
+  const response = await fetch(`${BDD_URL}/api/bdd/gherkin/upload`, {
+    method: 'POST',
+    headers: { 'X-Tenant-Id': BDD_TENANT },
+    body: form,
+    signal: AbortSignal.timeout(120_000),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`gherkin upload -> ${response.status}: ${text.slice(0, 500)}`);
+  const body = JSON.parse(text);
+  if (!Array.isArray(body.paths) || body.paths.length !== features.length) {
+    throw new Error(`gherkin upload returned ${body.paths?.length ?? 0} paths for ${features.length} files`);
+  }
+  return body.paths;
+}
+
+async function bddProof(work, features, steps) {
+  const started = Date.now();
+  let jobId;
+  let result;
+  let zip;
+  let generation;
+  let featuresUploaded = 0;
+  if (BDD_PACKAGE_ZIP) {
+    if (!BDD_PACKAGE_META) throw new Error('BDD_PACKAGE_ZIP needs BDD_PACKAGE_META');
+    const meta = JSON.parse(await readFile(BDD_PACKAGE_META, 'utf8'));
+    jobId = meta.job_id;
+    result = {
+      features_generated: meta.features_generated,
+      step_defs_generated: meta.step_defs_generated,
+    };
+    zip = await readFile(BDD_PACKAGE_ZIP);
+    generation = { transport: 'in-cluster trusted lane', package_sha256: meta.package_sha256 };
+  } else {
+    if (!BDD_URL || !BDD_TENANT) {
+      throw new Error('BDD_URL and BDD_TENANT are required unless BDD_PACKAGE_ZIP is set');
+    }
+    const featurePaths = await uploadFeatures(features);
+    featuresUploaded = featurePaths.length;
+    const created = await fetchJson(`${BDD_URL}/api/bdd/qa-suite`, {
+      method: 'POST',
+      headers: { 'X-Tenant-Id': BDD_TENANT, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        feature_files: featurePaths,
+        include_negative_tests: false,
+        max_scenarios_per_feature: 4,
+      }),
+      timeoutMs: 90_000,
+    });
+    jobId = created?.job_id;
+    if (!jobId) throw new Error(`bdd did not return a job_id: ${JSON.stringify(created)}`);
+    console.log(`[bdd] job ${jobId} started from ${featuresUploaded} uploaded feature file(s)`);
+
+    let status = { job_id: jobId, status: 'pending' };
+    while (Date.now() - started < BDD_MAX_WAIT_MS) {
+      await sleep(5_000);
+      status = await fetchJson(`${BDD_URL}/api/bdd/${jobId}`, {
+        headers: { 'X-Tenant-Id': BDD_TENANT },
+        timeoutMs: 30_000,
+      });
+      if (status.status === 'completed' || status.status === 'failed') break;
+    }
+    if (status.status !== 'completed') {
+      throw new Error(
+        `bdd job ${jobId} ended ${status.status} after ${Math.round((Date.now() - started) / 1000)}s: ${status.error ?? ''}`,
+      );
+    }
+
+    result = await fetchJson(`${BDD_URL}/api/bdd/${jobId}/result`, {
+      headers: { 'X-Tenant-Id': BDD_TENANT },
+      timeoutMs: 60_000,
+    });
+
+    const download = await fetch(`${BDD_URL}/api/bdd/${jobId}/download`, {
+      headers: { 'X-Tenant-Id': BDD_TENANT },
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!download.ok) throw new Error(`bdd download -> ${download.status}`);
+    zip = Buffer.from(await download.arrayBuffer());
+    generation = { transport: 'X-Tenant-Id licence token', features_uploaded: featuresUploaded };
+  }
+  const zipPath = path.join(work, 'package.zip');
+  await writeFile(zipPath, zip);
+  console.log(`[bdd] job ${jobId} package ${zip.length} bytes sha256=${sha256(zip)}`);
+
+  const pkg = path.join(work, 'package');
+  await rm(pkg, { recursive: true, force: true });
+  await mkdir(pkg, { recursive: true });
+  await extractZip(zipPath, pkg);
+  const scaffold = await ensureScaffold(pkg);
+
+  // Our features and steps ARE the oracle. The generated suite is evidence the
+  // service ran; it is not run, because its steps do not assert this contract.
+  await rm(path.join(pkg, 'features'), { recursive: true, force: true });
+  await rm(path.join(pkg, 'steps'), { recursive: true, force: true });
+  await mkdir(path.join(pkg, 'features'), { recursive: true });
+  await mkdir(path.join(pkg, 'steps'), { recursive: true });
+  // readFile/writeFile, NOT cp: a ConfigMap mount exposes each key as a symlink,
+  // and a copied symlink would resolve modules outside the package.
+  for (const file of features) {
+    await writeFile(path.join(pkg, 'features', path.basename(file)), await readFile(file));
+  }
+  for (const file of steps) {
+    await writeFile(path.join(pkg, 'steps', path.basename(file)), await readFile(file));
+  }
+
+  await rewriteConfig(pkg);
+
+  run('npm', ['install', '--no-audit', '--no-fund'], { cwd: pkg, timeoutMs: 10 * 60_000 });
+  const browsers = path.join(work, 'browsers');
+  run('npx', ['playwright', 'install', 'chromium'], {
+    cwd: pkg,
+    timeoutMs: 10 * 60_000,
+    env: { PLAYWRIGHT_BROWSERS_PATH: browsers },
+  });
+  run('npx', ['bddgen'], { cwd: pkg, timeoutMs: 5 * 60_000 });
+
+  const testRun = run('npx', ['playwright', 'test', '--reporter=json'], {
+    cwd: pkg,
+    timeoutMs: 30 * 60_000,
+    allowFailure: true,
+    env: {
+      ...process.env,
+      PW_TEST_TIMEOUT_MS: env('PW_TEST_TIMEOUT_MS', '240000'),
+      PLAYWRIGHT_BROWSERS_PATH: browsers,
+      BASE_URL: AGENT_URL,
+    },
+  });
+  const report = parsePlaywrightJson(testRun.stdout);
+  const specs = collectSpecs(report.suites);
+  if (testRun.code !== 0) {
+    console.error(`[bdd] playwright exited ${testRun.code}`);
+    console.error(testRun.stderr.slice(-3000));
+  }
+
+  const acceptance = ACCEPTANCE_TITLES.map((title) => {
+    const spec = specs.find((s) => s.title === title);
+    return spec
+      ? { title, ok: spec.ok === true, annotations: spec.tests?.[0]?.annotations ?? [] }
+      : { title, ok: false, annotations: [], missing: true };
+  });
+  const answers = await readAnswers(pkg);
+  const known = await loadKnownDefects();
+  const failing = specs.filter((spec) => spec.ok === false);
+  const matched = [];
+  const unclassified = [];
+  for (const spec of failing) {
+    const error = stripAnsi(failureMessage(spec)).slice(0, 1200);
+    const entry = known.find((k) => k.spec === spec.title && error.includes(k.error_includes));
+    if (entry) matched.push({ spec: spec.title, reason: entry.reason });
+    else unclassified.push({ spec: spec.title, error: error.slice(0, 800) });
+  }
+
+  return {
+    service: 'bdd_playwright_service',
+    job_id: jobId,
+    target: AGENT_URL,
+    scaffold,
+    generation,
+    features_uploaded: featuresUploaded,
+    features_generated: result.features_generated ?? 0,
+    step_defs_generated: result.step_defs_generated ?? 0,
+    package_sha256: sha256(zip),
+    generated: {
+      specs: specs.length,
+      stats: report.stats ?? null,
+      known_defects_matched: matched,
+      unclassified_failures: unclassified,
+      verdict: failing.length === 0 ? 'green' : unclassified.length === 0 ? 'classified' : 'unclassified',
+    },
+    acceptance,
+    answers,
+    exit_code: testRun.code,
+  };
+}
+
+/** The generated package ships a runnable scaffold; a gherkin-only job may not. */
+async function ensureScaffold(pkg) {
+  const has = async (name) => {
+    try {
+      await readFile(path.join(pkg, name));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const scaffold = { package: await has('package.json'), config: await has('playwright.config.ts') };
+  if (!scaffold.package) {
+    await writeFile(
+      path.join(pkg, 'package.json'),
+      JSON.stringify(
+        {
+          name: 'agent-proof',
+          private: true,
+          devDependencies: { '@playwright/test': '1.50.0', 'playwright-bdd': '^8.0.0' },
+        },
+        null,
+        2,
+      ),
+    );
+  }
+  if (!scaffold.config) {
+    await writeFile(
+      path.join(pkg, 'playwright.config.ts'),
+      `import { defineConfig, devices } from '@playwright/test';\n` +
+        `import { defineBddConfig } from 'playwright-bdd';\n` +
+        `const testDir = defineBddConfig({ features: 'features/**/*.feature', steps: 'steps/**/*.ts', missingSteps: 'fail-on-gen' });\n` +
+        `export default defineConfig({ testDir, workers: 1, timeout: 240_000, use: { baseURL: process.env.BASE_URL },\n` +
+        `  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }] });\n`,
+    );
+  }
+  return { ...scaffold, generated_scaffold: !scaffold.package || !scaffold.config };
+}
+
+/** Point the package at the local stack and keep the missing-step oracle. */
+async function rewriteConfig(pkg) {
+  const file = path.join(pkg, 'playwright.config.ts');
+  let config = await readFile(file, 'utf8');
+  if (!/missingSteps\s*:\s*['"]fail-on-gen['"]/.test(config)) {
+    const injected = config.replace(
+      /defineBddConfig\(\s*\{/,
+      "defineBddConfig({\n  missingSteps: 'fail-on-gen',",
+    );
+    if (injected === config) throw new Error('the generated config does not set missingSteps: fail-on-gen');
+    config = injected;
+  }
+  if (/baseURL\s*:\s*['"][^'"]*['"]/.test(config)) {
+    config = config.replace(/baseURL\s*:\s*['"][^'"]*['"]/, `baseURL: '${AGENT_URL}'`);
+  } else if (!/baseURL\s*:/.test(config)) {
+    if (!config.includes('use: {')) throw new Error('the generated config has no use: block for baseURL');
+    config = config.replace('use: {', `use: { baseURL: '${AGENT_URL}',`);
+  }
+  if (NO_SANDBOX && !config.includes('--no-sandbox')) {
+    config = config.replace('use: {', "use: { launchOptions: { args: ['--no-sandbox'] },");
+  }
+  await writeFile(file, config);
+}
+
+function run(command, args, { cwd, timeoutMs, allowFailure = false, env: extraEnv } = {}) {
+  try {
+    const stdout = execFileSync(command, args, {
+      cwd,
+      timeout: timeoutMs,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...extraEnv, CI: '1' },
+    });
+    return { code: 0, stdout: stdout.toString(), stderr: '' };
+  } catch (error) {
+    if (!allowFailure) {
+      throw new Error(
+        `${command} ${args.join(' ')} failed (${error.status ?? '?'}): ${String(error.stderr ?? error.message).slice(0, 1500)}`,
+      );
+    }
+    return {
+      code: error.status ?? 1,
+      stdout: String(error.stdout ?? ''),
+      stderr: String(error.stderr ?? ''),
+    };
+  }
+}
+
+function parsePlaywrightJson(stdout) {
+  const start = stdout.indexOf('{');
+  const end = stdout.lastIndexOf('}');
+  if (start === -1 || end <= start) throw new Error('playwright produced no JSON report');
+  return JSON.parse(stdout.slice(start, end + 1));
+}
+
+function collectSpecs(suites, out = []) {
+  for (const suite of suites ?? []) {
+    for (const spec of suite.specs ?? []) out.push(spec);
+    collectSpecs(suite.suites, out);
+  }
+  return out;
+}
+
+// Playwright colours its error messages; the known-defect match is on the plain text.
+const stripAnsi = (text) => text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
+
+function failureMessage(spec) {
+  return String(spec.tests?.[0]?.results?.find((r) => r.error)?.error?.message ?? '');
+}
+
+async function loadKnownDefects() {
+  // Fail closed: a missing or unreadable file means NO generated failure is allowed.
+  try {
+    const doc = JSON.parse(await readFile(path.join(PROOF_ROOT, KNOWN_DEFECTS_FILE), 'utf8'));
+    return Array.isArray(doc.generated) ? doc.generated : [];
+  } catch {
+    return [];
+  }
+}
+
+async function readAnswers(pkg) {
+  const dir = path.join(pkg, '.proof-answers');
+  let names = [];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const answers = [];
+  for (const name of names.filter((n) => n.endsWith('.json')).sort()) {
+    try {
+      answers.push(JSON.parse(await readFile(path.join(dir, name), 'utf8')));
+    } catch {
+      // A torn artifact is absence, not evidence; the missing-answer gate catches it.
+    }
+  }
+  return answers;
+}
+
+async function extractZip(zipPath, destination) {
+  try {
+    run('unzip', ['-q', '-o', zipPath, '-d', destination], { timeoutMs: 120_000 });
+    return;
+  } catch {
+    // The Playwright image does not guarantee unzip; npm does.
+  }
+  const harness = '/tmp/agent-proof-harness';
+  await mkdir(harness, { recursive: true });
+  run('npm', ['install', '--prefix', harness, '--no-audit', '--no-fund', 'extract-zip@2.0.1'], {
+    timeoutMs: 5 * 60_000,
+  });
+  const require = createRequire(`${harness}/`);
+  const extract = require('extract-zip');
+  await extract(zipPath, { dir: destination });
+}
+
+/** A Lean `List Char` literal. ASCII keeps its readable form; `Char.ofNat` carries the rest. */
+function leanChars(text) {
+  const parts = [];
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === 39) parts.push("'\\''");
+    else if (cp === 92) parts.push("'\\\\'");
+    else if (cp >= 32 && cp < 127) parts.push(`'${ch}'`);
+    else parts.push(`Char.ofNat ${cp}`);
+  }
+  return `[${parts.join(',')}]`;
+}
+
+/**
+ * The model source plus one named theorem per vector, then `#print axioms` for
+ * every theorem the audit expects. The Rust and web tests read the same JSON.
+ */
+function assembleLean(model, vectors) {
+  const lines = [
+    model.trimEnd(),
+    '',
+    '/-! Generated from proof/vectors/agent-vectors.json — the corpus the Rust and web tests assert. -/',
+    'set_option maxRecDepth 400000',
+  ];
+  const axiomNames = [];
+  for (const [i, v] of (vectors.scrub ?? []).entries()) {
+    const name = `scrub_vec_${i}`;
+    lines.push(
+      `theorem ${name} : Agent.scrub ${v.max} ${leanChars(v.text)} = ${leanChars(v.expected)} := by decide`,
+    );
+    axiomNames.push(name);
+  }
+  for (const [i, v] of (vectors.handoff ?? []).entries()) {
+    const name = `handoff_vec_${i}`;
+    lines.push(
+      `theorem ${name} : Agent.asksForPerson ${leanChars(v.text)} = ${v.expected === true} := by decide`,
+    );
+    axiomNames.push(name);
+  }
+  for (const name of axiomNames) lines.push(`#print axioms ${name}`);
+  return { source: lines.join('\n'), axiomNames };
+}
+
+/** Every expected theorem must print "does not depend on any axioms" or only core admits. */
+function axiomReport(stdout, expected) {
+  const lines = String(stdout ?? '').split('\n');
+  const missing = [];
+  const refused = [];
+  for (const name of expected) {
+    const line = lines.find((l) => l.includes(`'${name}'`));
+    if (!line) {
+      missing.push(name);
+      continue;
+    }
+    if (line.includes('does not depend on any axioms')) continue;
+    const listed = line.match(/depends on axioms: \[(.*)\]/);
+    if (!listed) {
+      refused.push(`${name}: unparseable axiom line: ${line.trim()}`);
+      continue;
+    }
+    const unexpected = listed[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .filter((a) => !ALLOWED_AXIOMS.has(a));
+    if (unexpected.length) refused.push(`${name}: ${unexpected.join(', ')}`);
+  }
+  return { clean: missing.length === 0 && refused.length === 0, missing, refused };
+}
+
+async function leanProof() {
+  const secret = (await readFile(CLIENT_SECRET_FILE, 'utf8')).trim();
+  if (!secret) throw new Error(`empty client secret in ${CLIENT_SECRET_FILE}`);
+
+  const form = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: CLIENT_ID,
+    client_secret: secret,
+  });
+  const token = await fetchJson(KEYCLOAK_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: form.toString(),
+    timeoutMs: 30_000,
+  });
+  if (!token?.access_token) throw new Error('keycloak returned no access_token');
+
+  const mintUrl =
+    `${LICENSES_URL}/internal/tenants/${MINT_TENANT}/bundle-token` +
+    `?app=${encodeURIComponent(MINT_APP)}&bundle=${encodeURIComponent(MINT_BUNDLE)}&ttl_minutes=60`;
+  const mint = await fetchJson(mintUrl, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token.access_token}` },
+    timeoutMs: 30_000,
+  });
+  if (!mint?.token) throw new Error('licenses returned no bundle token');
+
+  const check = async (file, source) => {
+    const started = Date.now();
+    const response = await fetchJson(`${LEAN_URL}/api/check`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${mint.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ source, timeout: 120 }),
+      timeoutMs: 180_000,
+    });
+    return {
+      file,
+      sha256: sha256(source),
+      valid: response.valid === true,
+      computation_time_ms: response.computation_time_ms ?? null,
+      duration_ms: Date.now() - started,
+      // `#print axioms` writes one line per theorem; the old 1200-char cap would truncate.
+      stdout: String(response.stdout ?? '').slice(0, 12000),
+      stderr: String(response.stderr ?? '').slice(0, 1200),
+      diagnostics: (response.diagnostics ?? []).slice(0, 10),
+    };
+  };
+
+  const rawVectors = await readFile(path.join(PROOF_ROOT, 'vectors', VECTORS_FILE), 'utf8');
+  const vectors = JSON.parse(rawVectors);
+  const model = await readFile(path.join(PROOF_ROOT, 'lean', 'AgentModel.lean'), 'utf8');
+  const assembled = assembleLean(model, vectors);
+  const main = await check('AgentModel.lean', assembled.source);
+  main.vectors = {
+    file: VECTORS_FILE,
+    sha256: sha256(rawVectors),
+    scrub: vectors.scrub?.length ?? 0,
+    handoff: vectors.handoff?.length ?? 0,
+  };
+  main.axioms = axiomReport(main.stdout, MODEL_THEOREMS.concat(assembled.axiomNames));
+  // The prover's `valid` treats `sorry` as a warning; the assembled source must not contain one.
+  main.sorry_free = !/\b(sorry|admit)\b/.test(assembled.source);
+  const negativeSource = await readFile(path.join(PROOF_ROOT, 'lean', 'NegativeControl.lean'), 'utf8');
+
+  return {
+    service: 'lean4-prover',
+    main,
+    negative: await check('NegativeControl.lean', negativeSource),
+  };
+}
+
+async function main() {
+  await mkdir(WORK_DIR, { recursive: true });
+  const features = (await readdir(path.join(PROOF_ROOT, 'features')))
+    .filter((name) => name.endsWith('.feature'))
+    .sort()
+    .map((name) => path.join(PROOF_ROOT, 'features', name));
+  const steps = (await readdir(path.join(PROOF_ROOT, 'steps')))
+    .filter((name) => name.endsWith('.ts'))
+    .sort()
+    .map((name) => path.join(PROOF_ROOT, 'steps', name));
+
+  const failures = [];
+  const attestation = {
+    schema: 'agent-proof/1',
+    target: AGENT_URL,
+    started_at: new Date().toISOString(),
+  };
+
+  // Lean first: a fast failure does not wait on a generation job.
+  try {
+    attestation.lean = await leanProof();
+    if (!attestation.lean.main.valid) failures.push('lean: AgentModel.lean was not valid');
+    if (!attestation.lean.main.sorry_free) {
+      failures.push('lean: the assembled model contains a sorry/admit token');
+    }
+    if (!attestation.lean.main.axioms?.clean) {
+      const audit = attestation.lean.main.axioms ?? {};
+      failures.push(
+        `lean: axiom audit failed (missing: ${audit.missing?.join(', ') || '—'}; refused: ${
+          audit.refused?.join('; ') || '—'
+        })`,
+      );
+    }
+    if (attestation.lean.negative.valid) failures.push('lean: NegativeControl.lean was accepted (vacuous check)');
+  } catch (error) {
+    failures.push(`lean: ${error.message}`);
+    attestation.lean = { error: error.message };
+  }
+
+  try {
+    attestation.bdd = await bddProof(WORK_DIR, features, steps);
+    for (const scenario of attestation.bdd.acceptance) {
+      if (!scenario.ok) failures.push(`bdd: acceptance scenario "${scenario.title}" did not pass`);
+    }
+    if (attestation.bdd.features_generated < 1) {
+      failures.push('bdd: the service generated no feature from the uploaded Gherkin');
+    }
+    if (attestation.bdd.generated.unclassified_failures.length) {
+      const titles = attestation.bdd.generated.unclassified_failures.map((f) => f.spec).join('; ');
+      failures.push(
+        `bdd: ${attestation.bdd.generated.unclassified_failures.length} failure(s) not in ${KNOWN_DEFECTS_FILE}: ${titles}`,
+      );
+    }
+    for (const title of WEBCHAT_TITLES) {
+      const answer = attestation.bdd.answers.find(
+        (a) => a.title === title || (Array.isArray(a.title_path) && a.title_path.includes(title)),
+      );
+      if (!answer?.answer) {
+        failures.push(`bdd: no answer captured for "${title}"`);
+        continue;
+      }
+      if (/\[\d{1,3}(?:\s*,\s*\d{1,3})*\]/.test(answer.answer)) {
+        failures.push(`bdd: "${title}" still contains a citation marker`);
+      }
+      if (answer.answer.includes('\\n') || answer.answer.includes('\\r')) {
+        failures.push(`bdd: "${title}" contains a literal newline escape`);
+      }
+      if (typeof answer.elapsed_ms === 'number' && answer.elapsed_ms > LATENCY_BUDGET_MS) {
+        failures.push(`bdd: "${title}" took ${answer.elapsed_ms} ms (budget ${LATENCY_BUDGET_MS} ms)`);
+      }
+    }
+  } catch (error) {
+    failures.push(`bdd: ${error.message}`);
+    attestation.bdd = { error: error.message };
+  }
+
+  attestation.finished_at = new Date().toISOString();
+  attestation.failures = failures;
+  attestation.verdict = failures.length === 0 ? 'PASS' : 'FAIL';
+  await writeFile(path.join(WORK_DIR, 'attestation.json'), `${JSON.stringify(attestation, null, 2)}\n`);
+  console.log(`ATTESTATION ${JSON.stringify(attestation)}`);
+  process.exit(failures.length === 0 ? 0 : 1);
+}
+
+// Importing this file (for the assembly helpers) must not start a proof run.
+// Compare real paths: a Kubernetes ConfigMap volume is a directory of symlinks, so
+// `argv[1]` and Node's resolved `import.meta.url` differ as strings while naming
+// the same file. A plain string compare made a Job exit 0 in 3 s with no output.
+const invokedDirectly =
+  Boolean(process.argv[1]) &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+if (invokedDirectly) {
+  main().catch((error) => {
+    console.error(`proof runner crashed: ${error.stack ?? error.message}`);
+    process.exit(2);
+  });
+}
+
+export { assembleLean, axiomReport, leanChars };
