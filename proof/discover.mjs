@@ -51,7 +51,9 @@ const JOB = env('PROOF_JOB');
 const PROVISION = env('PROOF_PROVISION') === '1';
 const PACKS = env('PROOF_PACKS');
 const OUT = env('PROOF_JOURNEY', path.join(here, '..', 'target', 'proof', 'journey.json'));
-const PASSAGES = Math.max(1, Number(env('PROOF_PASSAGES', '8')));
+// Wide enough that a bare host anywhere in a kind's top chunk set is seen (AW-2), and that a
+// question in a lower chunk is still found (AW-1).
+const PASSAGES = Math.max(1, Number(env('PROOF_PASSAGES', '30')));
 
 // The kind's own name is the query: the job's vocabulary, never a fact from this repo.
 const probeFor = (kind) => kind.split('.').filter(Boolean).pop() ?? kind;
