@@ -250,6 +250,9 @@ async function bddProof(work, features, steps) {
       PW_WORKERS: env('PW_WORKERS', '1'),
       PLAYWRIGHT_BROWSERS_PATH: browsers,
       BASE_URL: AGENT_URL,
+      // The steps read the journey; the runner owns where it is (PROOF_JOURNEY is
+      // optional) and must hand that path to Playwright, not only to itself.
+      PROOF_JOURNEY: JOURNEY_FILE,
     },
   });
   const report = parsePlaywrightJson(testRun.stdout);

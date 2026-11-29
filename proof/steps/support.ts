@@ -33,6 +33,13 @@ export interface Journey {
   admin: { sub: string; email: string };
   agent: { sub: string; email: string };
   idp: { kind: 'fake'; url: string } | { kind: 'keycloak'; issuer: string };
+  /**
+   * What the release step got: `applied` when the draft was released (and the
+   * customer binding published), else `release_not_ready` with the blocking items.
+   * A blocked draft is still a real tenant/job/knowledge/binding, and the webchat
+   * proof runs against it in its test env.
+   */
+  release?: { applied: true } | { applied: false; reason: string; blocking: string[] };
 }
 
 let journey: Journey | null = null;

@@ -29,6 +29,8 @@ demo content is written into the oracle either.
 
 ```
 provision-tenant.mjs             the demo tenant, through the product's routes only
+login-token.mjs                  a person's bearer via the real sign-in form (no password stored)
+create-demo-identity.sh          the demo admin identity with a password (replaces the emailed link)
 features/agent-webchat.feature   AW-1..AW-4 (customer widget, no typed ids)
 features/zz-agent-console.feature AC-1 (case verdicts table at 390x844)
 steps/                           playwright-bdd step definitions + support.ts
@@ -40,6 +42,12 @@ run.mjs                          generate (or use a package) -> run -> Lean -> A
 forward.sh                       exposes bdd (6313), lean (8812), keycloak, licenses
 ```
 
+Admin API note (Keycloak 26.8): a custom client that calls `/admin/realms/…` must
+carry the built-in `kc-admin-api` client scope (Default) or every call answers 401
+`{"error":"HTTP 401 Unauthorized"}` even with a valid token. The agent realm's
+`agent-admin` was assigned it on 2026-11-29; a rebuilt realm needs the same
+assignment in the realm-patch declaration.
+
 ## Run it against the deployed app
 
 ```sh
@@ -48,18 +56,41 @@ forward.sh                       exposes bdd (6313), lean (8812), keycloak, lice
 export STRATO=<user>@<cluster-host>
 proof/forward.sh &            # leave it running
 
-# 2. the demo tenant, through the product
+# 2. the demo identity (once): the product's invite creates the identity but emails
+#    the set-password link to an address nobody reads, so this completes that step.
+#    PROOF_ADMIN_EMAIL must be an address no workspace already owns.
+export PROOF_ADMIN_EMAIL=proof-admin@agent-proof.example PROOF_ADMIN_PASSWORD=…
+proof/create-demo-identity.sh
+
+# 3. the demo tenant, through the product
 export AGENT_API=https://agent.nonagentic.ai AGENT_EDGE=https://chat.nonagentic.ai
-export PROOF_SA_TOKEN=…       # fr-test's bearer (super_admin), captured by its PKCE login
-export PROOF_ADMIN_EMAIL=fr-test@nonagentic.ai
+export PROOF_SA_TOKEN=$(PROOF_LOGIN_EMAIL=fr-test PROOF_LOGIN_PASSWORD=… node proof/login-token.mjs)
+export PROOF_TA_TOKEN=$(PROOF_LOGIN_EMAIL=$PROOF_ADMIN_EMAIL PROOF_LOGIN_PASSWORD=$PROOF_ADMIN_PASSWORD node proof/login-token.mjs)
 node proof/provision-tenant.mjs
 
-# 3. the proof
+# 4. the proof
 export LEAN_TOKEN=…           # a licence token lean4-prover accepts (60 min is enough)
-export PROOF_ADMIN_EMAIL=… PROOF_ADMIN_PASSWORD=…   # for the console scenario's real login
 export AGENT_URL=https://agent.nonagentic.ai
 node proof/run.mjs
 ```
+
+The app keeps its tokens in memory (keycloak-js), so `login-token.mjs` reads the
+bearer from the token endpoint's own response during the real sign-in form; the
+console scenario signs in with the email/password instead. Bearers live 300 s —
+capture them immediately before the run, and the provisioning is idempotent by
+tenant name, so a re-capture + re-run continues where the last one stopped.
+
+`provision-tenant.mjs` writes the journey **before** the release step: a draft the
+platform refuses to release is still a real tenant, job, knowledge and customer
+binding, and the journey records `release: {applied: false, reason, blocking[]}`
+rather than discarding the ids that were created. That binding stays in its test
+env (D130: a new customer binding starts there), and the webchat scenarios run
+against the draft. The release is blocked today for a new retail tenant because
+the owner decommissioned `agent-demo-backends` (2026-11-18) and every retail
+template still requires its operations; the platform's knowledge answer path is
+also refused `not_entitled` in the qualification phase, so a grounded answer with
+a bare host cannot be produced from the live widget yet. The attestation records
+that, and AW-2's positive evidence is the deterministic local run.
 
 The customer scenarios need **no login at all**: they open the binding's hosted demo
 page (`<edge>/webchat/demo?key=<widget_key>`), which is the panel's "Try it". No typed

@@ -202,6 +202,11 @@ async function main() {
   journey.binding = binding.id;
   journey.widget_key = binding.external_id;
   if (!journey.widget_key) throw new Error(`the binding carries no widget key: ${JSON.stringify(binding).slice(0, 200)}`);
+  // The journey is what the proof runs on, so it is written before the release: a draft the
+  // platform refuses to release still has a real tenant, job, knowledge and customer binding,
+  // and the blocker is recorded below instead of discarding the ids that were created.
+  await mkdir(path.dirname(OUT), { recursive: true });
+  await writeFile(OUT, `${JSON.stringify(journey, null, 2)}\n`, { mode: 0o600 });
 
   // 6. the release that makes the binding answer with this design, then publish.
   //    `ReleaseReadiness` = {job, release_id, routing_ready, blocking[], warnings[]}:
@@ -212,17 +217,24 @@ async function main() {
   }
   const blocking = readiness.json?.blocking ?? [];
   if (blocking.length) {
+    journey.release = {
+      applied: false,
+      reason: 'release_not_ready',
+      blocking: blocking.map((b) => `${b.code} ${b.subject}: ${b.message}`),
+    };
     const why = blocking.slice(0, 6).map((b) => `${b.code} ${b.subject}: ${b.message}`).join('; ');
-    throw new Error(`the draft is not release-ready (${blocking.length} blocking): ${why}`);
-  }
-  const cut = await api('ta', 'ta', 'POST', `/api/jobs/${journey.job}/releases`, { apply: true }, { tolerant: true });
-  if (!cut.ok) throw new Error(`cut+apply -> ${cut.status} ${cut.text.slice(0, 400)}`);
-  if (binding.env !== 'prod') {
-    const published = await api('ta', 'ta', 'POST', `/api/jobs/${journey.job}/channel-bindings/${binding.id}/publish`, {}, { tolerant: true });
-    if (!published.ok) throw new Error(`publish the customer binding -> ${published.status} ${published.text.slice(0, 300)}`);
+    console.warn(`[provision] draft NOT released (${blocking.length} blocking): ${why}`);
+    console.warn('[provision] the binding stays in its test env; the webchat proof runs against the draft');
+  } else {
+    const cut = await api('ta', 'ta', 'POST', `/api/jobs/${journey.job}/releases`, { apply: true }, { tolerant: true });
+    if (!cut.ok) throw new Error(`cut+apply -> ${cut.status} ${cut.text.slice(0, 400)}`);
+    if (binding.env !== 'prod') {
+      const published = await api('ta', 'ta', 'POST', `/api/jobs/${journey.job}/channel-bindings/${binding.id}/publish`, {}, { tolerant: true });
+      if (!published.ok) throw new Error(`publish the customer binding -> ${published.status} ${published.text.slice(0, 300)}`);
+    }
+    journey.release = { applied: true };
   }
 
-  await mkdir(path.dirname(OUT), { recursive: true });
   await writeFile(OUT, `${JSON.stringify(journey, null, 2)}\n`, { mode: 0o600 });
   console.log(`[provision] journey written to ${OUT}`);
   console.log(`[provision] tenant ${journey.tenant} job ${journey.job} widget ${journey.widget_key}`);
