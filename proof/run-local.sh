@@ -34,7 +34,12 @@ say() { printf '[proof] %s\n' "$*"; }
 [ -x "$BIN/agent-api" ] || { say "ERROR: no frozen agent-api in $BIN (pass --bin <dir>; build with cargo-guard.py)"; exit 2; }
 [ -e "$PS_WEB_DIR/node_modules" ] || { say "ERROR: $PS_WEB_DIR/node_modules is missing (npm ci there)"; exit 2; }
 
-if [ "$(curl -s -o /dev/null -w '%{http_code}' "$WEB/" || true)" = 000 ]; then
+if [ "$FRESH" = 1 ]; then
+  # `up` has restart semantics: it also resets the edge's in-process session
+  # bucket (10 new sessions per IP per hour, hard-coded), which a re-run needs.
+  say "restarting the e2e platform-stack instance (PORT_BASE $PORT_BASE)"
+  "$PS" up --bin "$BIN"
+elif [ "$(curl -s -o /dev/null -w '%{http_code}' "$WEB/" || true)" = 000 ]; then
   say "booting the e2e platform-stack instance (PORT_BASE $PORT_BASE)"
   "$PS" up --bin "$BIN"
 fi

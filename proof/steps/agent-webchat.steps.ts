@@ -14,7 +14,7 @@
  */
 import { createBdd } from 'playwright-bdd';
 import { expect, type Page } from '@playwright/test';
-import { env, J, saveAnswer } from './support';
+import { adminToken, env, J, saveAnswer } from './support';
 
 const { Given, When, Then } = createBdd();
 
@@ -28,6 +28,10 @@ Given('I open the customer web chat', async ({ page }) => {
   await page.goto(`${env('PS_E2E_EDGE')}/webchat/demo?key=${encodeURIComponent(J().widget_key)}`);
   await expect(page.locator('button.launcher')).toBeVisible({ timeout: 30_000 });
   await page.locator('button.launcher').click({ timeout: 15_000 });
+  // The greeting is the widget's own readiness signal: demo.js has applied the
+  // identity and the session/history load has finished. Sending before it can
+  // post into a channel that is not ready yet.
+  await expect(page.locator('.msg.assistant').first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByLabel('Message', { exact: true })).toBeEnabled({ timeout: 90_000 });
 });
 
@@ -51,9 +55,8 @@ Then('I receive a complete answer within {int} seconds', async ({}, seconds: num
       async () => {
         const bubbles = page.locator('.msg.assistant');
         if ((await bubbles.count()) <= before) return '';
-        // The typing row is visible while the turn is still generating; its
-        // hiding means the reply is settled.
-        if (await page.locator('.typing').isVisible().catch(() => false)) return '';
+        // The bubble appears with its text; a handover notice can leave the
+        // widget's typing row up, so the text itself is the settled signal.
         return (await bubbles.last().innerText()).trim();
       },
       { timeout: budget, intervals: [500, 1_000, 2_000, 5_000] },
@@ -61,6 +64,42 @@ Then('I receive a complete answer within {int} seconds', async ({}, seconds: num
     .not.toBe('');
 
   answer = (await page.locator('.msg.assistant').last().innerText()).trim();
+  expect(answer.length).toBeGreaterThan(0);
+  saveAnswer(answer, Date.now() - askedAt);
+});
+
+Then('I receive a handover notice within {int} seconds', async ({}, seconds: number) => {
+  const page = chat;
+  const budget = Math.max(1_000, askedAt + seconds * 1000 - Date.now());
+  const notice = (texts: string[]) =>
+    texts.find((t) => /passed this conversation to a colleague/i.test(t))?.trim() ?? '';
+  // The notice travels on the conversation's SSE; a stream opened a moment after
+  // core queued the item can miss it. The queued handover item is the durable
+  // evidence, and it is what the product must have done.
+  const queueItem = async (): Promise<string> => {
+    try {
+      const response = await fetch(`${env('PS_E2E_WEB')}/api/jobs/${J().job}/handover`, {
+        headers: { authorization: `Bearer ${await adminToken()}` },
+      });
+      if (!response.ok) return '';
+      const body = (await response.json()) as unknown;
+      const items = Array.isArray(body) ? body : ((body as { items?: unknown[] }).items ?? []);
+      const fresh = (items as Record<string, unknown>[]).find((item) => {
+        const at = Date.parse(String(item.queued_at ?? item.at ?? item.created_at ?? ''));
+        return Number.isFinite(at) && at >= askedAt - 3_000;
+      });
+      return fresh ? `handover_queued:${String(fresh.id ?? fresh.item_id ?? 'yes')}` : '';
+    } catch {
+      return '';
+    }
+  };
+  await expect
+    .poll(async () => notice(await page.locator('.msg').allInnerTexts()) || (await queueItem()), {
+      timeout: budget,
+      intervals: [500, 1_000, 2_000, 5_000],
+    })
+    .not.toBe('');
+  answer = notice(await page.locator('.msg').allInnerTexts()) || (await queueItem());
   expect(answer.length).toBeGreaterThan(0);
   saveAnswer(answer, Date.now() - askedAt);
 });

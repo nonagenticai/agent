@@ -45,7 +45,8 @@ When('I set the viewport to {int} by {int}', async ({ page }, width: number, hei
 });
 
 Then('the verdicts table does not scroll sideways', async ({ page }) => {
-  const wrap = page.locator('.tbl-wrap.verdicts-wrap');
+  // More than one gate row can render one table each; the first proves the layout.
+  const wrap = page.locator('.tbl-wrap.verdicts-wrap').first();
   await expect(wrap).toBeVisible();
   await expect(wrap).toHaveClass(/ph-stack/);
   const overflow = await wrap.evaluate((el) => el.scrollWidth - el.clientWidth);
@@ -53,7 +54,7 @@ Then('the verdicts table does not scroll sideways', async ({ page }) => {
 });
 
 Then('each verdict cell shows its label', async ({ page }) => {
-  const cells = page.locator('.verdicts tbody td[data-label]');
+  const cells = page.locator('.tbl-wrap.verdicts-wrap').first().locator('tbody td[data-label]');
   expect(await cells.count()).toBeGreaterThan(0);
   const labels = await cells.evaluateAll((tds) =>
     tds.map((td) => getComputedStyle(td, '::before').content),

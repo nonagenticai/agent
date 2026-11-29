@@ -129,3 +129,42 @@ function seedGateEvent() {
 }
 
 seedGateEvent();
+
+/**
+ * The proof opens one chat per scenario, all from 127.0.0.1. The binding's
+ * durable limits (agent-api) default to 10 new sessions per IP per hour; raise
+ * them through the product API so a re-run is not refused. The edge's in-process
+ * bucket resets with the process (run-local.sh restarts the stack on --fresh).
+ */
+async function raiseBindingLimits() {
+  const token = await adminToken();
+  const headers = { authorization: `Bearer ${token}` };
+  const list = await fetch(`${WEB}/api/jobs/${journey.job}/channel-bindings`, { headers });
+  if (!list.ok) throw new Error(`GET channel-bindings -> ${list.status}`);
+  const body = await list.json();
+  const items = Array.isArray(body) ? body : (body.items ?? []);
+  const binding =
+    items.find((b) => b.id === journey.binding) ?? items.find((b) => b.kind === 'web_chat');
+  if (!binding) throw new Error('no web chat binding on this journey');
+  const settings = {
+    ...(binding.settings ?? {}),
+    limits: {
+      ...(binding.settings?.limits ?? {}),
+      sessions_per_ip_hour: 1000,
+      msgs_per_ip_10m: 1000,
+      msgs_per_session_hour: 1000,
+      msgs_per_minute: 1000,
+    },
+  };
+  const response = await fetch(`${WEB}/api/jobs/${journey.job}/channel-bindings/${binding.id}`, {
+    method: 'PUT',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ settings }),
+  });
+  if (!response.ok) {
+    throw new Error(`raise binding limits -> ${response.status}: ${(await response.text()).slice(0, 300)}`);
+  }
+  console.log('[setup] binding session limits raised for the proof');
+}
+
+await raiseBindingLimits();

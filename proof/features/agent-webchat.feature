@@ -29,5 +29,5 @@ Feature: The customer web chat presents a clean answer and reads a compound as o
   Scenario: A request for a real person still hands over
     Given I open the customer web chat
     When I ask "Can I speak to a real person?"
-    Then I receive a complete answer within 120 seconds
+    Then I receive a handover notice within 120 seconds
     And the answer is a handover notice

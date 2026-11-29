@@ -25,6 +25,20 @@ export function J(): Journey {
   return journey!;
 }
 
+/** A bearer for the journey's tenant admin (API-level setup, as the person would act). */
+export async function adminToken(): Promise<string> {
+  const q = new URLSearchParams({
+    persona: 'ta',
+    sub: J().admin.sub,
+    email: J().admin.email,
+  });
+  const response = await fetch(`${env('PS_E2E_IDP')}/__mint?${q}`);
+  if (!response.ok) throw new Error(`mint the tenant admin -> ${response.status}`);
+  const body = (await response.json()) as { access_token?: string };
+  if (!body.access_token) throw new Error('mint the tenant admin returned no access_token');
+  return body.access_token;
+}
+
 /** Sign in as the journey's tenant admin through the fake IdP's real PKCE flow. */
 export async function signInAdmin(page: Page, path: string): Promise<void> {
   const idp = env('PS_E2E_IDP');

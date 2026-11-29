@@ -264,7 +264,9 @@ async function bddProof(work, features, steps) {
   });
   const answers = await readAnswers(pkg);
   const known = await loadKnownDefects();
-  const failing = specs.filter((spec) => spec.ok === false);
+  // Acceptance failures are gated by title above; do not also classify them as
+  // generated (unknown) failures.
+  const failing = specs.filter((spec) => spec.ok === false && !ACCEPTANCE_TITLES.includes(spec.title));
   const matched = [];
   const unclassified = [];
   for (const spec of failing) {
