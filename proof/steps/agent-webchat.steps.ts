@@ -40,7 +40,7 @@ Given('I open the customer web chat', async ({ page }) => {
   chat = tab;
 });
 
-When('I ask {string}', async (_fixtures, question: string) => {
+When('I ask {string}', async ({}, question: string) => {
   const page = chat;
   before = await page.locator('.msg.assistant').count();
   askedAt = Date.now();
@@ -52,7 +52,7 @@ When('I ask {string}', async (_fixtures, question: string) => {
   await expect(page.locator('.msg.user').last()).toHaveText(question, { timeout: 10_000 });
 });
 
-Then('I receive a complete answer within {int} seconds', async (_fixtures, seconds: number) => {
+Then('I receive a complete answer within {int} seconds', async ({}, seconds: number) => {
   const page = chat;
   const budget = Math.max(1_000, askedAt + seconds * 1000 - Date.now());
   await expect
@@ -89,14 +89,14 @@ Then('the answer contains {string}', (_fixtures, text: string) => {
   expect(answer).toContain(text);
 });
 
-Then('{string} is a link whose href starts with {string}', async (_fixtures, text: string, href: string) => {
+Then('{string} is a link whose href starts with {string}', async ({}, text: string, href: string) => {
   const link = chat.locator('.msg.assistant a').filter({ hasText: text }).last();
   await expect(link).toBeVisible();
   const escaped = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   await expect(link).toHaveAttribute('href', new RegExp(`^${escaped}`));
 });
 
-Then('{string} is not a link', async (_fixtures, text: string) => {
+Then('{string} is not a link', async ({}, text: string) => {
   expect(answer).toContain(text);
   const anchors = chat.locator('.msg.assistant a').filter({ hasText: text });
   await expect(anchors).toHaveCount(0);
