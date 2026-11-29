@@ -5,6 +5,7 @@
 	import type { Turn } from '$lib/live/console/L1-operator';
 	import { hhmmss, notable, stepOf } from '$lib/live/console/L1-operator';
 	import AnswerSources from '$lib/grounding/AnswerSources.svelte';
+	import { answerText } from '$lib/format';
 
 	let { turn, working = false }: { turn: Turn; working?: boolean } = $props();
 
@@ -112,7 +113,10 @@
 
 	{#each turn.replies as r (r.at)}
 		<p class="l1-said l1-said-agent">
-			<span class="l1-who">Agent</span>{r.text}
+			<span class="l1-who">Agent</span>{answerText(
+				r.text,
+				r.sources?.length ?? r.citations?.length ?? r.cites?.length,
+			)}
 			{#if r.used_knowledge === undefined && r.cites?.length}<span class="l1-cites">
 					cites {r.cites.join(', ')}
 				</span>{/if}

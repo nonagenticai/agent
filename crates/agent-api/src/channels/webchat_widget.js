@@ -368,9 +368,14 @@
   shadow.appendChild(root);
 
   // ---- rendering ------------------------------------------------------------------------------------------------
-  /* Markdown subset → DOM. Every piece of message text goes in through createTextNode; links are https only. */
-  var INLINE =
-    /\*\*([^\s*](?:[^*]*[^\s*])?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https:\/\/[^\s()]+)\)|(https:\/\/[^\s<>()]*[^\s<>().,;:!?'"])|\*([^\s*](?:[^*]*[^\s*])?)\*/g;
+  /* Markdown subset → DOM. Every piece of message text goes in through createTextNode; a scheme link is https only,
+     and a bare host (github.com/...) is linked through https. An address part (ops@acme.example) is not a link. */
+  var BARE = String.raw`((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|net|org|io|ai|dev|app|co|nl|de|be|uk|eu|info|me|xyz|cloud|shop|so|gg)(?![a-z0-9-])(?:\/[^\s<>()]*[^\s<>().,;:!?'"])?)`;
+  var INLINE = new RegExp(
+    String.raw`\*\*([^\s*](?:[^*]*[^\s*])?)\*\*|\x60([^\x60\n]+)\x60|\[([^\]\n]+)\]\((https:\/\/[^\s()]+)\)|(https:\/\/[^\s<>()]*[^\s<>().,;:!?'"])|\*([^\s*](?:[^*]*[^\s*])?)\*|` +
+      BARE,
+    "gi",
+  );
   function safeHref(raw) {
     try {
       var u = new URL(raw);
@@ -386,7 +391,7 @@
     return a;
   }
   function inline(parent, s) {
-    var re = new RegExp(INLINE.source, "g");
+    var re = new RegExp(INLINE.source, "gi");
     var at = 0;
     var m, n, href;
     while ((m = re.exec(s))) {
@@ -405,9 +410,16 @@
       } else if (m[5] != null) {
         href = safeHref(m[5]);
         if (href) n = link(href, m[5], true);
-      } else {
+      } else if (m[6] != null) {
         n = el("em");
         inline(n, m[6]);
+      } else if (m[7] != null) {
+        // A bare host becomes a link only when it is a host, not the domain part of an address or a longer token.
+        var before = m.index > 0 ? s.charAt(m.index - 1) : "";
+        if (!/[@\w.-]/.test(before)) {
+          href = safeHref("https://" + m[7]);
+          if (href) n = link(href, m[7], true);
+        }
       }
       parent.appendChild(n || document.createTextNode(m[0]));
     }

@@ -1,0 +1,45 @@
+{
+  "about": "Shared corpus for the four presentation/guard fixes. The Rust tests (runtime/reply.rs, conversations/human.rs) and the Lean model (proof/lean/AgentModel.lean, assembled by proof/run.mjs) read this same file, so a behaviour change on either side fails both.",
+  "scrub": [
+    { "text": "word[1] next", "max": 1, "expected": "word next" },
+    { "text": "word [1] next", "max": 1, "expected": "word next" },
+    { "text": "[1] Leads the sentence", "max": 1, "expected": "Leads the sentence" },
+    { "text": "no markers here", "max": 3, "expected": "no markers here" },
+    { "text": "a [x] and [[2]] b [9]", "max": 3, "expected": "a [x] and [] b [9]" },
+    {
+      "text": "Care Bus is open source [1, 2]. It looks orders up [1].",
+      "max": 2,
+      "expected": "Care Bus is open source. It looks orders up."
+    },
+    { "text": "Open source [1, 2] and public [1].", "max": 2, "expected": "Open source and public." },
+    { "text": "a claim [1, 9]", "max": 2, "expected": "a claim [1, 9]" },
+    { "text": "[1][2]", "max": 2, "expected": "" },
+    { "text": "[2026] stays", "max": 2, "expected": "[2026] stays" },
+    { "text": "Shipping takes 30 days [1, 2].\\nPacked [1].\\nSee [2026].", "max": 2,
+      "expected": "Shipping takes 30 days.\nPacked.\nSee [2026]." },
+    { "text": "a\\r\\nb", "max": 1, "expected": "a\nb" }
+  ],
+  "handoff": [
+    { "text": "I want to talk to a human!", "expected": true },
+    { "text": "Can I speak to a real person please?", "expected": true },
+    { "text": "talk to someone", "expected": true },
+    { "text": "Ik wil een medewerker spreken", "expected": true },
+    { "text": "Kan ik met een mens praten?", "expected": true },
+    { "text": "Ich möchte einen Mitarbeiter sprechen", "expected": true },
+    { "text": "Bitte einen Menschen.", "expected": true },
+    { "text": "live agent", "expected": true },
+    { "text": "-human-", "expected": true },
+    { "text": "Where is my order?", "expected": false },
+    { "text": "Wat kost verzending naar België?", "expected": false },
+    { "text": "Mensen zeggen dat het snel is", "expected": false },
+    { "text": "That was humane of you", "expected": false },
+    { "text": "Wann kommt mein Paket?", "expected": false },
+    { "text": "The person who delivered it was rude", "expected": false },
+    { "text": "Is human-in-the-loop review part of this?", "expected": false },
+    { "text": "we use a human-in-the-middle check", "expected": false },
+    { "text": "the human-on-the-loop policy", "expected": false },
+    { "text": "human-to-human handover is disabled", "expected": false },
+    { "text": "that is a human-agent pairing", "expected": false },
+    { "text": "", "expected": false }
+  ]
+}

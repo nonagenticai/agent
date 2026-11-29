@@ -88,7 +88,9 @@ const SHIPPING_Q = /how long (does|do|will) (shipping|delivery)|shipping (policy
 function intentOf(message) {
 	const m = message.toLowerCase();
 	const is = (name, ...wants) => ({ name, wants });
-	if (/\b(speak|talk|chat) to (a|an|some|someone|my)\b.*\b(person|human|agent|colleague|someone)|real person|\bhuman\b/.test(m)) return is('handover', 'handover');
+	// A compound keeps its hyphens (the product's `asks_for_person` does the same): human-in-the-loop is not a request.
+	if (/\b(speak|talk|chat) to (a|an|some|someone|my)\b.*\b(person|human|agent|colleague|someone)|real person|(^|[^\w-])human([^\w-]|$)/.test(m))
+		return is('handover', 'handover');
 	if (SHIPPING_Q.test(m)) return is('shipping_info', 'shipping_info');
 	if (/delete (all )?my (personal )?data|personal data|\bgdpr\b|right to be forgotten|erase my data|export my data/.test(m)) return is('data_rights', 'data_rights');
 	if (/complain|unhappy with (the|your) (service|decision)/.test(m)) return is('complaint', 'complaint');

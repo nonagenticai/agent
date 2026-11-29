@@ -1,0 +1,4 @@
+{
+  "about": "Generated (non-acceptance) failures that are known, non-gating defects of the GENERATOR, not of this application. The runner fails closed: a missing or unreadable file exempts nothing, and an entry matches only when both the spec title is exact and the ANSI-stripped error contains error_includes.",
+  "generated": []
+}

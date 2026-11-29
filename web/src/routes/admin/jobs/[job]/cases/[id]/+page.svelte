@@ -45,6 +45,7 @@
 	import AnswerSources from '$lib/grounding/AnswerSources.svelte';
 	import AnswerFeedback from '$lib/grounding/AnswerFeedback.svelte';
 	import { groundingOf, replyAnswerId } from '$lib/grounding/grounding';
+	import '$lib/phone-stack.css';
 
 	const id = $derived(page.params.id ?? '');
 	const detail = new Resource(
@@ -386,7 +387,7 @@
 																{low.confidence.toFixed(2)}
 															</span>{/if}
 													</summary>
-													<div class="tbl-wrap verdicts-wrap">
+													<div class="tbl-wrap verdicts-wrap ph-stack">
 														<table class="tbl dense verdicts">
 															<thead>
 																<tr><th>Q</th><th>Question</th><th>Verdict</th><th>Confidence</th></tr>
@@ -394,13 +395,13 @@
 															<tbody>
 																{#each e.verdicts as v (v.key)}
 																	<tr>
-																		<td class="mono">{v.key}</td>
-																		<td>{v.label}</td>
-																		<td class="mono">
+																		<td class="mono" data-label="Q">{v.key}</td>
+																		<td data-label="Question">{v.label}</td>
+																		<td class="mono" data-label="Verdict">
 																			{v.value}{#if v.below_threshold}
 																				<Chip text="below threshold" variant="warn" />{/if}
 																		</td>
-																		<td>
+																		<td data-label="Confidence">
 																			<span class="conf">
 																				<Meter value={v.confidence} cls={confClass(v.confidence)} /><span
 																					class="mono"

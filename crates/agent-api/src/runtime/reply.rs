@@ -114,26 +114,116 @@ fn item_of(f: &Map<String, Value>) -> String {
         .unwrap_or_else(|| "order".to_owned())
 }
 
+/// A model answer's own newline escapes, as real newlines.
+///
+/// The reply channel is plain text and the web widget escapes real line endings for SSE; an answer that arrives with
+/// the two characters `\` `n` would reach the visitor as those two characters (measured on the care-bus website FAQ,
+/// 2026-11-27). Only model answers pass through here; a stored fact is never rewritten.
+fn unescaped_newlines(text: &str) -> String {
+    text.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\r", "\n")
+}
+
+/// The answer without the citation markers `[1]`..`[max]`.
+///
+/// The answer stage asks the model to cite the source of every statement, and the ids the answer stands on stay in
+/// the case facts. The customer has no source list to follow a marker to, so a marker left in the reply is a promise
+/// the UI cannot keep. ONLY numbers this answer actually cites are removed: a `[5]` on a four-source answer, or
+/// `[2026]`, is the prose's own bracket and stays. Both shapes the models produce count — a run (`[1][2]`) and the
+/// comma list (`[1, 2]`). The space that separated a marker from its neighbours goes with it.
+fn without_citation_markers(text: &str, max: usize) -> String {
+    let cited = |inner: &str| {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        !parts.is_empty()
+            && parts
+                .iter()
+                .all(|p| p.parse::<usize>().is_ok_and(|n| (1..=max).contains(&n)))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let marker = after.find(']').filter(|close| cited(&after[..*close]));
+        match marker {
+            Some(close) => {
+                // The marker goes with the space BEFORE it and keeps the space after: "source [1, 2] and" reads
+                // "source and", "channels [1]." never becomes "channels .", and `[1][2]` collapses to nothing.
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    // `trim`, not `trim_end`: a marker at the very start takes the space after it with it ("[1] Leads" → "Leads").
+    out.trim().to_string()
+}
+
+/// The highest citation number this answer's sources support, when the facts carry a cited FAQ answer.
+///
+/// The sources' own numbering bounds what can be a marker. The deduped citation count is NOT that bound: an answer
+/// citing [1] and [5] over five sources has two citations, and bounding by the count left `[5]` in the customer's
+/// text (care-bus, measured live 2026-11-27). Per-document sources carry their prompt `number`; chunk sources are
+/// numbered 1..n by position.
+fn faq_bound(f: &Map<String, Value>) -> Option<usize> {
+    let faq = f.get("faq")?;
+    let cited = faq.get("citations").and_then(Value::as_array)?;
+    if cited.is_empty() {
+        return None;
+    }
+    let sources = faq.get("sources").and_then(Value::as_array);
+    Some(
+        sources
+            .and_then(|s| {
+                s.iter()
+                    .filter_map(|v| v.get("number").and_then(Value::as_u64))
+                    .max()
+            })
+            .map(|n| n as usize)
+            .or_else(|| sources.filter(|s| !s.is_empty()).map(Vec::len))
+            .unwrap_or(cited.len()),
+    )
+}
+
 /// The grounded answer of `facts.faq` (the knowledge step's `{answer, citations, grounded}`, D109): only an answer
-/// citing ≥ 1 source, and not `grounded: false`, counts.
+/// citing ≥ 1 source, and not `grounded: false`, counts. What the customer reads is scrubbed of its newline escapes
+/// and of the citation markers the sources support.
 fn faq_answer(f: &Map<String, Value>) -> Option<String> {
+    let bound = faq_bound(f)?;
     f.get("faq")
         .filter(|x| x["citations"].as_array().is_some_and(|c| !c.is_empty()))
         .filter(|x| x.get("grounded") != Some(&Value::Bool(false)))
         .and_then(|x| x["answer"].as_str())
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .map(str::to_string)
+        .map(|a| without_citation_markers(&unescaped_newlines(a), bound))
+        .filter(|a| !a.is_empty())
 }
 
 /// The final answer of an assistant case (`facts.assistant`, `{answer}` recorded by the orchestrator's last round),
-/// when it is not blank.
+/// when it is not blank. Newline escapes always become newlines; a marker is removed only when the same facts carry
+/// a cited FAQ answer to bound it — with no source set there is no safe bound, so `[2026]`-style prose brackets stay.
 fn assistant_answer(f: &Map<String, Value>) -> Option<String> {
+    let bound = faq_bound(f);
     f.get("assistant")
         .and_then(|x| x["answer"].as_str())
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .map(str::to_string)
+        .map(|a| {
+            let text = unescaped_newlines(a);
+            match bound {
+                Some(max) => without_citation_markers(&text, max),
+                None => text.trim().to_string(),
+            }
+        })
+        .filter(|a| !a.is_empty())
 }
 
 /// The out-of-hours reply of a case whose handover was queued while the scope was closed (B4 T16a): the
@@ -1715,6 +1805,51 @@ mod tests {
         );
         assert_eq!(compose(&r), FAQ_FALLBACK);
         assert!(grounding(&r, None).dont_know);
+    }
+
+    /// The shared corpus also feeds the Lean model (proof/vectors/agent-vectors.json): drift fails one side.
+    #[test]
+    fn the_scrub_corpus_matches_the_proof_vectors() {
+        let v: Value =
+            serde_json::from_str(include_str!("../../../../proof/vectors/agent-vectors.json"))
+                .unwrap();
+        for c in v["scrub"].as_array().unwrap() {
+            let text = c["text"].as_str().unwrap();
+            let max = c["max"].as_u64().unwrap() as usize;
+            assert_eq!(
+                without_citation_markers(&unescaped_newlines(text), max),
+                c["expected"].as_str().unwrap(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_knowledge_answer_loses_its_markers_and_newline_escapes() {
+        let r = res(
+            json!({"case_id": "CS-1", "request_type": "faq", "outcome": "resolved",
+            "facts": {"faq": {"answer": "Shipping takes 30 days [1, 2].\\nPacked [1].\\nSee [2026].",
+                              "citations": ["c1", "c2"],
+                              "sources": [{"document_id": "d1", "number": 1},
+                                          {"document_id": "d2", "number": 2}]}}}),
+        );
+        assert_eq!(compose(&r), "Shipping takes 30 days.\nPacked.\nSee [2026].");
+    }
+
+    #[test]
+    fn an_assistant_answer_scrubs_only_when_the_facts_bound_it() {
+        let bounded = json!({"assistant": {"answer": "Line one [1].\\nLine two [5]."},
+                             "faq": {"answer": "x", "citations": ["c1"],
+                                     "sources": [{"document_id": "d1", "number": 3}]}});
+        assert_eq!(
+            assistant_answer(bounded.as_object().unwrap()).as_deref(),
+            Some("Line one.\nLine two [5].")
+        );
+        let unbounded = json!({"assistant": {"answer": "[2026] is the year.\\nAnd [1] stays."}});
+        assert_eq!(
+            assistant_answer(unbounded.as_object().unwrap()).as_deref(),
+            Some("[2026] is the year.\nAnd [1] stays.")
+        );
     }
 
     /// The `resolved` fact's label replaces every id a template used to print.
