@@ -85,7 +85,7 @@ Then('the answer shows no literal newline escape', () => {
   expect(answer).not.toContain('\\r');
 });
 
-Then('the answer contains {string}', (_fixtures, text: string) => {
+Then('the answer contains {string}', ({}, text: string) => {
   expect(answer).toContain(text);
 });
 
