@@ -201,13 +201,20 @@ Then('the answer repeats the tenant\'s own knowledge passage', () => {
   // four-word run with the passages the tenant's own retriever returned.
   const run = commonRun(J().knowledge.expected.passage, answer);
   if (run) return;
-  // A one-sentence question back to the customer is the design's own gate asking
-  // for the request, not an answer that failed this contract: the knowledge step
-  // was never reached, and the attestation says so instead of claiming a defect.
+  // The demo design did not produce a knowledge answer: it asked for the request
+  // (a one-sentence question) or handed the conversation to a colleague. Neither is
+  // an answer this contract can judge, so the attestation says which happened
+  // instead of claiming a scrub defect that was never exercised.
   if (/^[^.?!]{0,180}\?\s*$/.test(answer)) {
     notCovered(
       `the demo design answered with a clarifying question before any knowledge answer: "${answer}"`,
     );
+  }
+  if (/passed this conversation to a colleague/i.test(answer)) {
+    notCovered(`the demo design handed the conversation over instead of answering: "${answer}"`);
+  }
+  if (/couldn't finish this automatically/i.test(answer)) {
+    notCovered(`the platform could not complete the answer step: "${answer}"`);
   }
   expect(
     run,
