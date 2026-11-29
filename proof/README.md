@@ -96,6 +96,10 @@ gating failure, 2 = the runner crashed. The gates are:
   console's "Try as this customer" form exists only on a TEST binding, and the
   smoke publishes its binding, so the proof takes the customer path directly.
   No typed lookup key reaches the customer (owner KYC ruling 2026-10-26).
+- **All five chats come from 127.0.0.1.** `setup.mjs` raises the binding's durable
+  limits through the product API (the default is 10 new sessions per IP per
+  hour), and `--fresh` restarts the stack, which resets the edge's hard-coded
+  in-process visitor bucket. Re-run with `--fresh` (or an hour later).
 - **The console fixture is one `case_event` row.** This stack runs with the Laya
   gates skipped, so no runtime case renders a verdicts table; `setup.mjs`
   inserts the exact gate body the runtime writes on the newest case (the e2e
