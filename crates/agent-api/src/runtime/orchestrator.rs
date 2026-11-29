@@ -3131,9 +3131,11 @@ mod tests {
         let mut facts = json!({"answer":answer}).as_object().unwrap().clone();
         bind_knowledge_reply(&plan, &mut facts);
         let resolution:Resolution=serde_json::from_value(json!({"case_id":"CS-test","conversation_id":"test","context_space":"retail:faq:shipping","request_type":"shipping","outcome":"resolved","facts":facts})).unwrap();
+        // The answer stage's `[n]` markers index `facts.faq.sources`, which the customer
+        // never sees: compose delivers the same text without them.
         assert_eq!(
             super::super::reply::compose(&resolution),
-            "Our policy answer [1]."
+            "Our policy answer."
         );
         p.step_defs[0].operation = "rule.evaluate".into();
         assert_eq!(outside_grant(&d, &req, &p), Ok(Vec::new()));
