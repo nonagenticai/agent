@@ -177,13 +177,14 @@ def trimDashLeft : List Char → List Char
   | l => l
 
 /-- `str::trim_matches('-')`: drop every leading and trailing hyphen. -/
-def trimDash (l : List Char) : List Char := (trimDashLeft l.reverse).reverse
+def trimDash (l : List Char) : List Char :=
+  (trimDashLeft (trimDashLeft l).reverse).reverse
 
 /-- `human.rs::words`: lowercase, split on non-word characters (keeping `-` inside
 a word), trim edge hyphens, drop empties. -/
 def words (s : List Char) : List String :=
   ((splitWordChars (s.map Char.toLower)).map trimDash).filterMap fun w =>
-    if w.isEmpty then none else some (String.mk w)
+    if w.isEmpty then none else some (String.ofList w)
 
 def WORDS : List String :=
   ["human", "humans", "medewerker", "mens", "mitarbeiter", "mitarbeiterin", "mensch", "menschen"]
