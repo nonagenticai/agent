@@ -248,7 +248,7 @@ async function bddProof(work, features, steps) {
     allowFailure: true,
     env: {
       ...process.env,
-      PW_TEST_TIMEOUT_MS: env('PW_TEST_TIMEOUT_MS', '420000'),
+      PW_TEST_TIMEOUT_MS: env('PW_TEST_TIMEOUT_MS', '900000'),
       // One worker: the console scenario reads the case the webchat scenarios just made.
       PW_WORKERS: env('PW_WORKERS', '1'),
       PLAYWRIGHT_BROWSERS_PATH: browsers,

@@ -113,7 +113,7 @@ async function ask(question: string): Promise<void> {
   // The edge rate-limits a customer's messages with a token bucket; a 429 leaves the
   // text in the composer and shows its own alert. A person would wait and press Send
   // again — the proof does exactly that, and measures latency from the accepted send.
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
     const clicked = await page
       .getByRole('button', { name: 'Send message' })
       .click({ timeout: 15_000 })
@@ -134,9 +134,9 @@ async function ask(question: string): Promise<void> {
       .filter({ hasText: /Please wait/i })
       .isVisible()
       .catch(() => false);
-    await page.waitForTimeout(limited ? 20_000 : 5_000);
+    await page.waitForTimeout(limited ? 60_000 : 10_000);
   }
-  throw new Error(`the widget refused the message after 8 attempts: ${question}`);
+  throw new Error(`the widget refused the message after 12 attempts: ${question}`);
 }
 
 Then('I receive a complete answer within {int} seconds', async ({}, seconds: number) => {

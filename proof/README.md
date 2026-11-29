@@ -152,3 +152,9 @@ One stdout line, `ATTESTATION <json>` (schema `agent-proof/1`), and the same JSO
   bundle id is written into this repository.
 - The generated package pins its own `@playwright/test` and installs that version's
   Chromium into `target/proof/browsers`. Browser work holds the machine-wide lease.
+- **The edge rate-limits per client IP**: 10 new sessions an hour (one every ~6 min
+  once spent) and 30 messages per 10 minutes. Every webchat scenario opens one page,
+  so a full run needs three session tokens and the suite reuses a single visitor id.
+  Running it immediately after another browser pass can answer
+  `429 rate_limited` with a `Retry-After` of many minutes: wait it out rather than
+  loosening the platform's limit.
