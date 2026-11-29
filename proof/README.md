@@ -43,7 +43,9 @@ forward.sh                       exposes bdd (6313), lean (8812), keycloak, lice
 ## Run it against the deployed app
 
 ```sh
-# 1. the in-cluster services on localhost (SSH tunnel + remote port-forward)
+# 1. the in-cluster services on localhost (SSH tunnel + remote port-forward).
+#    STRATO is the ssh target of any host that holds kubectl; STRATO_KEY is optional.
+export STRATO=<user>@<cluster-host>
 proof/forward.sh &            # leave it running
 
 # 2. the demo tenant, through the product
@@ -64,7 +66,8 @@ page (`<edge>/webchat/demo?key=<widget_key>`), which is the panel's "Try it". No
 lookup key ever reaches the customer (owner KYC ruling 2026-10-26).
 
 BDD generation runs from inside the bdd pod (`bdd-generate.sh`, trusted lane), so no
-BDD licence token is needed; `run.mjs` takes the HTTP path only when `BDD_URL` and
+BDD licence token is needed: it requires `BDD_TRUSTED_TENANT` and `BDD_SERVICE_URL`
+(the service's in-cluster URL). `run.mjs` takes the HTTP path only when `BDD_URL` and
 `BDD_TENANT` are set and `BDD_PACKAGE_ZIP` is not.
 
 ## Run it locally (deterministic)

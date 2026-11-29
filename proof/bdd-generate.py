@@ -6,7 +6,7 @@ this script runs in the pod and calls the service's ClusterIP: the source is the
 pod's own 10.42.x address, the documented trusted lane. No licence token is
 minted or carried.
 
-Stdin:  {"tenant": "<uuid>", "url": "https://agent.nonagentic.ai"}
+Stdin:  {"tenant": "<uuid>", "url": "https://<app>", "base": "<in-cluster service URL>"}
 Stdout: one JSON line with the job id, generation counts and package hash.
 The package is written to /tmp/agent-proof-package.zip.
 
@@ -23,8 +23,8 @@ import time
 
 import httpx
 
-BASE = "http://bdd-playwright-service.bdd-playwright.svc.cluster.local:6313"
 payload = json.load(sys.stdin)
+BASE = payload["base"]
 tenant = payload["tenant"]
 target = payload["url"]
 

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Expose the two in-cluster proof services on this Mac through strato-server.
-# Neither has a VirtualService, and strato's firewall does not admit their ports
-# from the tailnet, so this is an SSH local-forward to a remote kubectl
-# port-forward (not a remote bind).
+# Expose the two in-cluster proof services on this Mac through an ssh host that can
+# reach the cluster. Neither has a VirtualService, and the cluster nodes do not
+# admit their ports from the tailnet, so this is an SSH local-forward to a remote
+# kubectl port-forward (not a remote bind).
 #
-#   proof/forward.sh          # start, then Ctrl-C to stop
+#   STRATO=<ssh target with kubectl> proof/forward.sh   # then Ctrl-C to stop
 #   # BDD_URL=http://127.0.0.1:6313 LEAN_URL=http://127.0.0.1:8812
 set -euo pipefail
-STRATO="${STRATO:-admin@100.81.177.99}"
-KEY="${STRATO_KEY:-$HOME/.ssh/strato-vps}"
+STRATO="${STRATO:-}"
+[ -n "$STRATO" ] || { echo "[forward] ERROR: STRATO is required (the ssh target of a host with kubectl)" >&2; exit 2; }
+KEY="${STRATO_KEY:-}"
+SSH_OPTS=(-o ExitOnForwardFailure=yes)
+[ -n "$KEY" ] && SSH_OPTS+=(-i "$KEY")
 BDD_PORT="${BDD_PORT:-6313}"
 LEAN_PORT="${LEAN_PORT:-8812}"
 # The runner mints its Lean token through Keycloak and licenses; both are
@@ -19,7 +22,7 @@ KUBECTL="sudo KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl"
 
 tunnel() {
   local namespace="$1" service="$2" local_port="$3" remote_port="$4"
-  ssh -i "$KEY" -o ExitOnForwardFailure=yes \
+  ssh "${SSH_OPTS[@]}" \
     -L "127.0.0.1:${local_port}:127.0.0.1:${remote_port}" "$STRATO" \
     "$KUBECTL -n $namespace port-forward svc/$service ${remote_port}:${remote_port} --address 0.0.0.0"
 }
