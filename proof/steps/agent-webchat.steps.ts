@@ -6,15 +6,17 @@
  * `proof/features/agent-webchat.feature` exactly). The widget lives in an open
  * shadow root; Playwright's selectors pierce it.
  *
+ * The question and the passage it is answered from are the demo tenant's own:
+ * `proof/discover.mjs` read them from its corpus through the product's knowledge
+ * query, and wrote them to the journey. Nothing demo-specific is written here.
+ *
  * The chat is the binding's hosted demo page (the panel's "Try it"), which needs
  * no login and no typed lookup key — the customer never types an id (owner KYC
- * ruling 2026-10-26). The console's "Try as this customer" form exists only on a
- * TEST binding; the smoke's binding is published, so this proves the customer
- * path directly.
+ * ruling 2026-10-26).
  */
 import { createBdd } from 'playwright-bdd';
 import { expect, type Page } from '@playwright/test';
-import { adminToken, J, saveAnswer } from './support';
+import { adminHeaders, J, notCovered, saveAnswer, webchatUrl } from './support';
 
 const { Given, When, Then } = createBdd();
 
@@ -23,9 +25,37 @@ let before = 0;
 let askedAt = 0;
 let answer = '';
 
+const normalize = (text: string): string =>
+  String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/[“”]/g, '"')
+    .trim();
+
+const words = (text: string): string[] =>
+  normalize(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9à-ÿ' ]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+
+/** The longest run of words that appears in both texts; '' when under four. */
+function commonRun(source: string, said: string): string {
+  const a = words(source);
+  const b = words(said);
+  let best = { length: 0, at: 0 };
+  for (let i = 0; i < a.length; i += 1) {
+    for (let j = 0; j < b.length; j += 1) {
+      let k = 0;
+      while (i + k < a.length && j + k < b.length && a[i + k] === b[j + k]) k += 1;
+      if (k > best.length) best = { length: k, at: i };
+    }
+  }
+  return best.length >= 4 ? a.slice(best.at, best.at + best.length).join(' ') : '';
+}
+
 Given('I open the customer web chat', async ({ page }) => {
   chat = page;
-  await page.goto(`${J().edge_url}/webchat/demo?key=${encodeURIComponent(J().widget_key)}`);
+  await page.goto(await webchatUrl());
   await expect(page.locator('button.launcher')).toBeVisible({ timeout: 30_000 });
   await page.locator('button.launcher').click({ timeout: 15_000 });
   // The greeting is the widget's own readiness signal: demo.js has applied the
@@ -35,7 +65,24 @@ Given('I open the customer web chat', async ({ page }) => {
   await expect(page.getByLabel('Message', { exact: true })).toBeEnabled({ timeout: 90_000 });
 });
 
+Given('the tenant\'s knowledge passage carries a bare host', () => {
+  const { hosts } = J().knowledge.expected;
+  if (!hosts.length) {
+    notCovered(
+      `the demo corpus for ${J().knowledge.stage}/${J().knowledge.kind} carries no bare host, so there is nothing to linkify`,
+    );
+  }
+});
+
+When('I ask the demo tenant\'s knowledge question', async ({}) => {
+  await ask(J().knowledge.question);
+});
+
 When('I ask {string}', async ({}, question: string) => {
+  await ask(question);
+});
+
+async function ask(question: string): Promise<void> {
   const page = chat;
   before = await page.locator('.msg.assistant').count();
   askedAt = Date.now();
@@ -45,7 +92,7 @@ When('I ask {string}', async ({}, question: string) => {
   await expect(input).toHaveValue(question);
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(page.locator('.msg.user').last()).toHaveText(question, { timeout: 10_000 });
-});
+}
 
 Then('I receive a complete answer within {int} seconds', async ({}, seconds: number) => {
   const page = chat;
@@ -79,7 +126,7 @@ Then('I receive a handover notice within {int} seconds', async ({}, seconds: num
   const queueItem = async (): Promise<string> => {
     try {
       const response = await fetch(`${J().api_url}/api/jobs/${J().job}/handover`, {
-        headers: { authorization: `Bearer ${await adminToken()}` },
+        headers: await adminHeaders(),
       });
       if (!response.ok) return '';
       const body = (await response.json()) as unknown;
@@ -104,6 +151,16 @@ Then('I receive a handover notice within {int} seconds', async ({}, seconds: num
   saveAnswer(answer, Date.now() - askedAt);
 });
 
+Then('the answer repeats the tenant\'s own knowledge passage', () => {
+  // The anti-vacuity gate: a failure fallback or a handover notice cannot share a
+  // four-word run with the passage the tenant's own retriever returned.
+  const run = commonRun(J().knowledge.expected.phrase, answer);
+  expect(
+    run,
+    `the answer shares no four-word run with the tenant passage:\nanswer: ${answer}\npassage: ${J().knowledge.expected.phrase}`,
+  ).not.toBe('');
+});
+
 Then('the answer shows no citation marker', () => {
   // The shapes the answer stage produces: [1], [1][2], [1, 2]. A prose bracket
   // such as [2026] is not a citation and is allowed.
@@ -115,21 +172,26 @@ Then('the answer shows no literal newline escape', () => {
   expect(answer).not.toContain('\\r');
 });
 
-Then('the answer contains {string}', ({}, text: string) => {
-  expect(answer).toContain(text);
+Then('every bare host from the tenant passage is an https link', async ({}) => {
+  const { hosts } = J().knowledge.expected;
+  expect(hosts.length, 'the journey carries at least one bare host').toBeGreaterThan(0);
+  for (const host of hosts) {
+    expect(answer.toLowerCase(), `the answer shows ${host}`).toContain(host.toLowerCase());
+    const link = chat.locator('.msg.assistant a').filter({ hasText: host }).last();
+    await expect(link, `${host} is a link`).toBeVisible();
+    const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await expect(link).toHaveAttribute('href', new RegExp(`^https://${escaped}`, 'i'));
+  }
 });
 
-Then('{string} is a link whose href starts with {string}', async ({}, text: string, href: string) => {
-  const link = chat.locator('.msg.assistant a').filter({ hasText: text }).last();
-  await expect(link).toBeVisible();
-  const escaped = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  await expect(link).toHaveAttribute('href', new RegExp(`^${escaped}`));
-});
-
-Then('{string} is not a link', async ({}, text: string) => {
-  expect(answer).toContain(text);
-  const anchors = chat.locator('.msg.assistant a').filter({ hasText: text });
-  await expect(anchors).toHaveCount(0);
+Then('no address from the tenant passage is a link', async ({}) => {
+  const { emails } = J().knowledge.expected;
+  expect(emails.length, 'the journey carries at least one address').toBeGreaterThan(0);
+  for (const email of emails) {
+    expect(answer.toLowerCase(), `the answer shows ${email}`).toContain(email.toLowerCase());
+    const anchors = chat.locator('.msg.assistant a').filter({ hasText: email });
+    await expect(anchors, `${email} is not a link`).toHaveCount(0);
+  }
 });
 
 Then('the answer is a handover notice', () => {

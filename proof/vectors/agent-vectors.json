@@ -1,22 +1,18 @@
 {
-  "about": "Shared corpus for the four presentation/guard fixes. The Rust tests (runtime/reply.rs, conversations/human.rs) and the Lean model (proof/lean/AgentModel.lean, assembled by proof/run.mjs) read this same file, so a behaviour change on either side fails both.",
+  "about": "Shared corpus for the four presentation/guard fixes. The Rust tests (runtime/reply.rs, conversations/human.rs) and the Lean model (proof/lean/AgentModel.lean, assembled by proof/run.mjs) read this same file, so a behaviour change on either side fails both. The texts are neutral on purpose: they exercise the scrub and the tokenizer, and carry no product name, tenant or demo fact.",
   "scrub": [
     { "text": "word[1] next", "max": 1, "expected": "word next" },
     { "text": "word [1] next", "max": 1, "expected": "word next" },
     { "text": "[1] Leads the sentence", "max": 1, "expected": "Leads the sentence" },
     { "text": "no markers here", "max": 3, "expected": "no markers here" },
     { "text": "a [x] and [[2]] b [9]", "max": 3, "expected": "a [x] and [] b [9]" },
-    {
-      "text": "Care Bus is open source [1, 2]. It looks orders up [1].",
-      "max": 2,
-      "expected": "Care Bus is open source. It looks orders up."
-    },
-    { "text": "Open source [1, 2] and public [1].", "max": 2, "expected": "Open source and public." },
+    { "text": "Alpha beta [1, 2]. Gamma delta [1].", "max": 2, "expected": "Alpha beta. Gamma delta." },
+    { "text": "One claim [1, 2] and another [1].", "max": 2, "expected": "One claim and another." },
     { "text": "a claim [1, 9]", "max": 2, "expected": "a claim [1, 9]" },
     { "text": "[1][2]", "max": 2, "expected": "" },
     { "text": "[2026] stays", "max": 2, "expected": "[2026] stays" },
-    { "text": "Shipping takes 30 days [1, 2].\\nPacked [1].\\nSee [2026].", "max": 2,
-      "expected": "Shipping takes 30 days.\nPacked.\nSee [2026]." },
+    { "text": "First line [1, 2].\\nSecond line [1].\\nSee [2026].", "max": 2,
+      "expected": "First line.\nSecond line.\nSee [2026]." },
     { "text": "a\\r\\nb", "max": 1, "expected": "a\nb" }
   ],
   "handoff": [
