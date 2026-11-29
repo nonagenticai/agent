@@ -30,6 +30,8 @@ export interface KnowledgePick {
   hits: { document: string | null; pack: string | null; layer: string | null; score: number; text: string }[];
   /** The slot-free knowledge space this question's kind belongs to, when the tenant design has one. */
   triage_space?: string | null;
+  /** The question's own top retrieval score, checked at discovery against the answer step's floor. */
+  score?: number | null;
 }
 
 export interface Journey {

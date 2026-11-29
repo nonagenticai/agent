@@ -303,12 +303,12 @@ async function triageSpaces(job) {
   });
 }
 
-async function searchKind(job, stage, kind) {
+async function searchKind(job, stage, kind, query = probeFor(kind)) {
   const body = {
     job,
     stage,
     kind,
-    query: probeFor(kind),
+    query,
     mode: 'embed',
     top_k: PASSAGES,
     min_score: 0,
@@ -358,7 +358,11 @@ async function main() {
   if (triage.length) {
     console.log(`[discover] knowledge triage space(s): ${triage.map((s) => s.key).join(', ')}`);
   } else {
-    console.log('[discover] no slot-free knowledge space: the qualifier model alone routes this job');
+    // GET context-spaces reads the LIVE release; a TEST binding answers from the DRAFT, whose
+    // spaces this route does not show. Absence here is not absence at runtime.
+    console.log(
+      '[discover] the live release names no slot-free knowledge space; the TEST binding answers from the draft (triage space unread here)',
+    );
   }
   const triageKinds = new Set(triage.flatMap((s) => s.knowledge_kinds ?? []));
 
@@ -406,7 +410,10 @@ async function main() {
 
   // AW-1 wants a question the corpus answers; AW-2 wants a passage with a bare
   // host to linkify. They need not be the same kind, and either may be absent —
-  // absence is recorded, never invented.
+  // absence is recorded, never invented. A question is only chosen when its own
+  // retrieval reaches the answer step's floor (`builtin::MIN_HIT_SCORE`), so the
+  // proof never asks the triage a question it cannot route.
+  const ANSWER_FLOOR = 0.35;
   let chosen = null;
   let link = null;
   for (const probe of probes) {
@@ -414,11 +421,24 @@ async function main() {
     const passage = probe.hits.map((h) => cleanPassage(h.text)).join(' ');
     const material = { ...linkMaterial(passage), passage };
     const questions = probe.hits.flatMap((h) => questionsIn(h.text));
-    if (!chosen && questions.length) {
-      const question = questions[0];
-      const from = probe.hits.find((h) => cleanPassage(h.text).includes(question)) ?? probe.hits[0];
-      const answer = answerSentence(from.text, question);
-      chosen = entryFor(probe, question, material, answer);
+    if (!chosen) {
+      for (const question of questions.slice(0, 5)) {
+        const rescored = await searchKind(job.key, probe.kind.stage, probe.kind.kind, question);
+        const scores = rescored.hits.map((h) => Number(h.score)).filter(Number.isFinite);
+        const best = scores.length ? Math.max(...scores) : -Infinity;
+        if (best < ANSWER_FLOOR) {
+          console.log(
+            `  - not answerable at the ${ANSWER_FLOOR} floor (${best.toFixed(3)}): ${question.slice(0, 90)}`,
+          );
+          continue;
+        }
+        const from =
+          probe.hits.find((h) => cleanPassage(h.text).includes(question)) ?? probe.hits[0];
+        const answer = answerSentence(from.text, question);
+        chosen = entryFor(probe, question, material, answer);
+        chosen.score = best;
+        break;
+      }
     }
     if (!link && material.hosts.length && questions.length) {
       link = entryFor(probe, questions[0], material, answerSentence(probe.hits[0].text, questions[0]));
@@ -435,7 +455,7 @@ async function main() {
     triage.find((s) => (s.knowledge_kinds ?? []).includes(chosen.kind))?.key ?? null;
   if (!chosen.triage_space) {
     console.log(
-      '[discover] the chosen question is not in a slot-free knowledge space: the qualifier model routes this turn',
+      '[discover] the triage space is unread from the live release; the TEST binding\'s draft decides the route at run time',
     );
   }
   if (!link) {
@@ -464,7 +484,9 @@ async function main() {
   await mkdir(path.dirname(OUT), { recursive: true });
   await writeFile(OUT, `${JSON.stringify(journey, null, 2)}\n`, { mode: 0o600 });
 
-  console.log(`[discover] question (from the corpus of ${chosen.stage}/${chosen.kind}): ${chosen.question}`);
+  console.log(
+    `[discover] question (from the corpus of ${chosen.stage}/${chosen.kind}, score ${chosen.score?.toFixed(3) ?? 'n/a'}): ${chosen.question}`,
+  );
   console.log(`[discover] expected phrase: ${chosen.expected.phrase.slice(0, 200)}`);
   console.log(
     `[discover] link question: ${link ? `${link.question} (${link.expected.hosts.length} host(s), ${link.expected.emails.length} address(es))` : 'none — the corpus carries no bare host'}`,

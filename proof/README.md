@@ -29,7 +29,9 @@ The proof runs on a tenant that already exists in production — the owner's
   because those are the spaces the platform's knowledge triage routes to;
 - the tenant's own knowledge question — a sentence ending in `?` in a passage its
   own retriever returns for one of its required knowledge kinds — and the passage
-  the answer must repeat;
+  the answer must repeat. The question is re-scored on its own and kept only when
+  it reaches the answer step's floor (0.35), so the proof never asks the triage a
+  question it cannot route;
 - the bare host and the address in that passage, if the corpus has them.
 
 The features hold no question, host or address: a different corpus asks a

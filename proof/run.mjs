@@ -720,6 +720,7 @@ async function main() {
         question: journey.knowledge?.question,
         question_source: journey.knowledge?.question_source,
         triage_space: journey.knowledge?.triage_space ?? null,
+        score: journey.knowledge?.score ?? null,
         expected: journey.knowledge?.expected
           ? {
               phrase: journey.knowledge.expected.phrase,
