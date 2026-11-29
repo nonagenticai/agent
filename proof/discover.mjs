@@ -188,6 +188,23 @@ async function chooseBinding(job) {
 }
 
 /**
+ * The binding's own durable limits (`settings.limits`, each 1..1000). A proof run
+ * opens one session per webchat scenario from one client IP, which the default
+ * per-IP hour budget refuses after a few attempts — retried runs then fail on the
+ * guard rather than on the product. Only the proof's TEST binding is relaxed; the
+ * published demo binding keeps the platform defaults.
+ */
+async function ensureLimits(job, binding) {
+  if (binding.env !== 'test' || !PROVISION) return [];
+  const wanted = { sessions_per_ip_hour: 200, msgs_per_ip_10m: 200, msgs_per_minute: 120 };
+  const have = binding.settings?.limits ?? {};
+  const missing = Object.entries(wanted).filter(([k, v]) => have[k] !== v);
+  if (!missing.length) return [];
+  await api('PUT', `/api/jobs/${job}/channel-bindings/${binding.id}`, { settings: { limits: wanted } });
+  return [`${binding.label ?? binding.id}: ${missing.map(([k, v]) => `${k}=${v}`).join(', ')}`];
+}
+
+/**
  * A TEST binding answers from the job's DRAFT, which is where the proof's corpus
  * lives (a pinned pack, the tenant's own store). The edge serves its demo page like
  * any other binding's; identity stays off, so no assertion has to be minted.
@@ -279,6 +296,8 @@ async function main() {
   console.log(`[discover] job ${job.key} (${job.label})`);
 
   const binding = await chooseBinding(job.key);
+  const relaxed = await ensureLimits(job.key, binding);
+  for (const line of relaxed) console.log(`[discover] relaxed the proof binding's limits: ${line}`);
   console.log(
     `[discover] customer web chat ${binding.env} ${binding.label ?? ''} ${binding.external_id} ` +
       `(answers from the ${binding.env === 'test' ? 'draft' : 'published release'})`,
