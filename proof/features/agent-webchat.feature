@@ -16,9 +16,9 @@ Feature: The customer web chat presents a clean, grounded answer and reads a com
 
   @verify=AW-2
   Scenario: A bare host becomes an https link and an address does not
-    Given I open the customer web chat
-    And the tenant's knowledge passage carries a bare host
-    When I ask the demo tenant's knowledge question
+    Given the tenant's knowledge passage carries a bare host
+    And I open the customer web chat
+    When I ask the demo tenant's link question
     Then I receive a complete answer within 120 seconds
     And every bare host from the tenant passage is an https link
     And no address from the tenant passage is a link

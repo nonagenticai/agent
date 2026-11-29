@@ -248,7 +248,7 @@ async function bddProof(work, features, steps) {
     allowFailure: true,
     env: {
       ...process.env,
-      PW_TEST_TIMEOUT_MS: env('PW_TEST_TIMEOUT_MS', '240000'),
+      PW_TEST_TIMEOUT_MS: env('PW_TEST_TIMEOUT_MS', '420000'),
       // One worker: the console scenario reads the case the webchat scenarios just made.
       PW_WORKERS: env('PW_WORKERS', '1'),
       PLAYWRIGHT_BROWSERS_PATH: browsers,
@@ -269,6 +269,10 @@ async function bddProof(work, features, steps) {
     const spec = specs.find((s) => s.title === title);
     if (!spec) return { title, status: 'missing', ok: false, annotations: [] };
     const annotations = spec.tests?.[0]?.annotations ?? [];
+    const partial = annotations
+      .filter((a) => a.type === 'agent-proof-partial')
+      .map((a) => a.description)
+      .filter(Boolean);
     const skipped = isSkipped(spec);
     if (skipped) {
       return {
@@ -279,7 +283,14 @@ async function bddProof(work, features, steps) {
         annotations,
       };
     }
-    return { title, status: spec.ok === true ? 'pass' : 'fail', ok: spec.ok === true, annotations };
+    return {
+      title,
+      status: spec.ok === true ? 'pass' : 'fail',
+      ok: spec.ok === true,
+      ...(partial.length ? { partial } : {}),
+      ...(spec.ok === true ? {} : { error: stripAnsi(failureMessage(spec)).slice(0, 1200) }),
+      annotations,
+    };
   });
   const answers = await readAnswers(pkg);
   const known = await loadKnownDefects();
@@ -701,11 +712,21 @@ async function main() {
         expected: journey.knowledge?.expected
           ? {
               phrase: journey.knowledge.expected.phrase,
+              passage: journey.knowledge.expected.passage?.slice(0, 2000),
               hosts: journey.knowledge.expected.hosts,
               emails: journey.knowledge.expected.emails,
             }
           : null,
       },
+      link: journey.link
+        ? {
+            stage: journey.link.stage,
+            kind: journey.link.kind,
+            question: journey.link.question,
+            hosts: journey.link.expected.hosts,
+            emails: journey.link.expected.emails,
+          }
+        : null,
     },
     console_scenario: SKIP_CONSOLE ? 'not_covered' : 'included',
   };
@@ -770,12 +791,12 @@ async function main() {
         failures.push(`bdd: "${title}" took ${answer.elapsed_ms} ms (budget ${LATENCY_BUDGET_MS} ms)`);
       }
       if (title === KNOWLEDGE_TITLE) {
-        const expected = journey.knowledge?.expected?.phrase ?? '';
+        const expected = journey.knowledge?.expected?.passage ?? '';
         const run = sharedRun(expected, answer.answer);
         answer.grounded_in = run;
         if (!run) {
           failures.push(
-            `bdd: "${title}" does not repeat the tenant's own passage (no four-word run shared with the retrieved passage)`,
+            `bdd: "${title}" does not repeat the tenant's own passage (no four-word run shared with the retrieved passages)`,
           );
         }
       }

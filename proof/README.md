@@ -41,8 +41,9 @@ Two product-route writes are allowed, and only with `PROOF_PROVISION=1`:
   the pins and discovery checks each one against `GET /api/knowledge/platform-packs`.
   In the **draft**, a pin the leaf cache is cold for is refreshed from strata once,
   so a test binding searches the pack without a release.
-- **create the job's TEST customer web-chat binding** (HS256 identity, Turnstile
-  off), the same binding the console's "Try it" drives.
+- **create the job's TEST customer web-chat binding** (Turnstile off, identity off),
+  the binding the draft answers on — a published binding answers from the release,
+  which does not carry the proof's corpus.
 
 No tenant is created, no document is uploaded, no row is inserted, and no release
 is cut. If the tenant's corpus yields no question for any required kind, discovery
@@ -97,11 +98,11 @@ proof/bdd-generate.sh         # trusted lane; writes target/proof/package.zip + 
 node proof/run.mjs
 ```
 
-The demo page for a **TEST** binding carries a 120 s assertion minted by
-`POST …/channel-bindings/{id}/test-session`; the step mints it immediately before
-opening the page. A published binding needs nothing. Bearers for the API live 300 s,
-so capture one immediately before discovery and have the run reuse it
-(`PROOF_ADMIN_TOKEN`).
+The customer scenarios open the edge's hosted demo page
+(`<edge>/webchat/demo?key=<widget_key>`), which is the panel's "Try it". Identity
+stays off, so the visitor is anonymous; a **TEST** binding answers from the job's
+draft, where the proof's corpus lives. Bearers for the API live 300 s, so capture
+one immediately before discovery and have the run reuse it (`PROOF_ADMIN_TOKEN`).
 
 The customer scenarios need **no login at all** and no typed lookup key: the page
 identifies the customer itself (owner KYC ruling 2026-10-26).

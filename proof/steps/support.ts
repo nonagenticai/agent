@@ -18,6 +18,18 @@ export const optional = (key: string): string => (process.env[key] ?? '').replac
  * ids, its own knowledge question and the passage the answer must repeat. Ids and
  * corpus text only — never a secret.
  */
+export interface KnowledgePick {
+  stage: string;
+  kind: string;
+  source: 'platform-pack' | 'tenant-store';
+  document: string | null;
+  question: string;
+  question_source: 'corpus' | 'operator';
+  probe: string;
+  expected: { phrase: string; passage: string; hosts: string[]; emails: string[] };
+  hits: { document: string | null; pack: string | null; layer: string | null; score: number; text: string }[];
+}
+
 export interface Journey {
   schema: 'agent-proof-journey/2';
   target: 'live' | 'local';
@@ -28,17 +40,11 @@ export interface Journey {
   tenant_name: string;
   job: string;
   binding: { id: string; env: 'test' | 'prod'; widget_key: string };
-  knowledge: {
-    stage: string;
-    kind: string;
-    source: 'platform-pack' | 'tenant-store';
-    document: string | null;
-    question: string;
-    question_source: 'corpus' | 'operator';
-    probe: string;
-    expected: { phrase: string; passage: string; hosts: string[]; emails: string[] };
-    hits: { document: string | null; pack: string | null; layer: string | null; score: number; text: string }[];
-  };
+  /** The edge's hosted demo page for that binding (the panel's "Try it"). */
+  demo_page?: string;
+  knowledge: KnowledgePick;
+  /** A passage of the corpus that carries a bare host, for AW-2; null when none does. */
+  link: KnowledgePick | null;
   admin: { sub: string; super_admin: boolean };
   idp: { kind: 'fake'; url: string } | { kind: 'keycloak'; issuer: string };
   provisioned?: string[];
@@ -83,25 +89,13 @@ export async function adminHeaders(): Promise<Record<string, string>> {
 }
 
 /**
- * The customer page for the journey's binding. A published binding is the plain
- * demo page; a TEST binding needs the 120 s assertion the product mints for the
- * console's "Try it", so it is minted here, immediately before the page opens.
- * Either way the customer types no lookup key (owner KYC ruling 2026-10-26).
+ * The customer page for the journey's binding. The edge serves the demo page for
+ * any configured key; identity stays off, so the visitor is anonymous and types no
+ * lookup key (owner KYC ruling 2026-10-26).
  */
 export async function webchatUrl(): Promise<string> {
   const j = J();
-  const key = encodeURIComponent(j.binding.widget_key);
-  if (j.binding.env !== 'test') return `${j.edge_url}/webchat/demo?key=${key}`;
-  const response = await fetch(`${j.api_url}/api/jobs/${j.job}/channel-bindings/${j.binding.id}/test-session`, {
-    method: 'POST',
-    headers: { ...(await adminHeaders()), 'content-type': 'application/json' },
-    body: JSON.stringify({ customer_ref: 'proof-demo' }),
-  });
-  const text = await response.text();
-  if (!response.ok) throw new Error(`mint the customer test session -> ${response.status}: ${text.slice(0, 300)}`);
-  const body = JSON.parse(text) as { url?: string };
-  if (!body.url) throw new Error('the test session answer carried no url');
-  return body.url;
+  return j.demo_page || `${j.edge_url}/webchat/demo?key=${encodeURIComponent(j.binding.widget_key)}`;
 }
 
 /** Sign in as the journey's platform admin, then land on `path` in the console. */
@@ -128,12 +122,15 @@ export async function signInAdmin(page: Page, path: string): Promise<void> {
   await page.getByLabel(/^password$/i).fill(password);
   await page.getByRole('button', { name: /sign in|log in/i }).click();
   await page.waitForURL((url) => new URL(url).pathname === path, { timeout: 120_000 });
-  // A super_admin acts in the tenant they pick; the console reads this key on boot.
-  await page.evaluate((tenant: string) => sessionStorage.setItem('agent-active-tenant', tenant), j.tenant);
+  // A super_admin acts in the tenant they pick; the console remembers it in
+  // localStorage (`app.svelte.ts` TENANT_KEY) and reads it on boot.
+  await page.evaluate((tenant: string) => localStorage.setItem('agent-active-tenant', tenant), j.tenant);
+  // The app keeps its bearer in memory and adds it itself, so the proof watches the
+  // app's own call rather than issuing a bare fetch from the page (which has no header).
+  const me = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/me', { timeout: 60_000 });
   await page.reload({ waitUntil: 'domcontentloaded' });
+  expect((await me).status(), 'GET /api/me acting in the demo tenant').toBe(200);
   await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
-  const me = await page.evaluate(async () => (await fetch('/api/me')).status);
-  expect(me, 'GET /api/me acting in the demo tenant').toBe(200);
 }
 
 export const slug = (title: string): string =>

@@ -88,22 +88,50 @@ const normalize = (text) =>
     .replace(/[“”]/g, '"')
     .trim();
 
-const words = (text) =>
-  normalize(text)
-    .toLowerCase()
-    .replace(/[^a-z0-9à-ÿ' ]+/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
-
 const SENTENCE_END = /(?<=[.?!])\s+/;
 
-/** The corpus's own questions, in order, longest first: a customer asked them already. */
-function questionsIn(passage) {
-  return normalize(passage)
+/** A passage as a person reads it: markdown headings, bullets and emphasis dropped. */
+function cleanPassage(text) {
+  return String(text ?? '')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}#{1,6}\s*/, '')
+        .replace(/^\s*[-*+]\s+/, '')
+        .replace(/^\s*\d+[.)]\s+/, '')
+        .replace(/\*\*|__|`/g, ''),
+    )
+    .join('\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The corpus's own questions, in document order: a customer asked them already.
+ * A markdown artefact, a URL or a table row is not a question a person asks.
+ */
+function questionsIn(text) {
+  const cleaned = cleanPassage(text);
+  return cleaned
     .split(SENTENCE_END)
     .map((s) => s.trim())
-    .filter((s) => s.endsWith('?') && s.length >= 12 && s.length <= 300)
-    .sort((x, y) => y.length - x.length);
+    .filter((s) => {
+      if (!s.endsWith('?') || s.length < 15 || s.length > 240) return false;
+      if (/https?:\/\/|www\.|\||##|\*\*/.test(s)) return false;
+      return /^[A-ZÀ-Ý"'“‘]/.test(s);
+    });
+}
+
+/** The sentence a question is answered by: the next one, else the passage's longest. */
+function answerSentence(text, question) {
+  const sentences = cleanPassage(text)
+    .split(SENTENCE_END)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 30);
+  const at = sentences.findIndex((s) => s === question);
+  if (at >= 0 && sentences[at + 1]) return sentences[at + 1];
+  return sentences.sort((a, b) => b.length - a.length)[0] ?? cleanPassage(text);
 }
 
 const HOST = /\b((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|net|org|io|nl|be|de|eu|co|uk|dev|app|ai))\b/gi;
@@ -134,9 +162,14 @@ async function chooseBinding(job) {
   const chat = list.filter(
     (b) => b.kind === 'web_chat' && b.side === 'customer' && b.enabled !== false,
   );
-  const pick = chat.find((b) => b.env === 'test') ?? chat.find((b) => b.env === 'prod');
-  if (pick) return pick;
+  const test = chat.find((b) => b.env === 'test');
+  // The proof's corpus lives in the DRAFT (a pinned pack, the tenant's own store):
+  // only a TEST binding answers from it. A published binding answers from the
+  // release, so it is used only when no draft answer is needed.
+  if (test) return test;
   if (!PROVISION) {
+    const prod = chat.find((b) => b.env === 'prod');
+    if (prod) return prod;
     throw new Error(
       `job ${job} has no enabled customer web-chat binding; re-run with PROOF_PROVISION=1 to create its TEST binding`,
     );
@@ -145,9 +178,9 @@ async function chooseBinding(job) {
     kind: 'web_chat',
     side: 'customer',
     label: 'Proof website chat',
-    // The proof opens the demo page as a known customer (the console's "Try it"):
-    // that needs the binding's own HS256 identity, and automation cannot answer Turnstile.
-    settings: { identity: { mode: 'hs256' }, turnstile: { mode: 'off' } },
+    // The demo page opens as an anonymous visitor (identity off, the default) and
+    // automation cannot answer Turnstile, so the only setting the proof needs is off.
+    settings: { turnstile: { mode: 'off' } },
   });
   const binding = created.json;
   console.log(`[discover] created ${binding.env} web-chat binding ${binding.external_id}`);
@@ -155,27 +188,12 @@ async function chooseBinding(job) {
 }
 
 /**
- * A TEST binding's demo page needs a 120 s assertion minted by the product
- * (`…/test-session`); a PROD binding's page needs nothing. The same call is made
- * by the webchat step at run time — here it proves the binding is usable, and
- * makes the identity secret the first time when provisioning is allowed.
+ * A TEST binding answers from the job's DRAFT, which is where the proof's corpus
+ * lives (a pinned pack, the tenant's own store). The edge serves its demo page like
+ * any other binding's; identity stays off, so no assertion has to be minted.
  */
-async function testSessionUrl(job, binding) {
-  if (binding.env !== 'test') return null;
-  const mint = () =>
-    api('POST', `/api/jobs/${job}/channel-bindings/${binding.id}/test-session`, {
-      customer_ref: 'proof-demo',
-    });
-  let minted;
-  try {
-    minted = await mint();
-  } catch (error) {
-    if (!/identity_not_configured/.test(String(error.message)) || !PROVISION) throw error;
-    await api('POST', `/api/jobs/${job}/channel-bindings/${binding.id}/identity-secret`, {});
-    console.log('[discover] made the binding identity secret');
-    minted = await mint();
-  }
-  return minted.json?.url ?? null;
+async function demoPage(binding) {
+  return `${EDGE}/webchat/demo?key=${encodeURIComponent(binding.external_id)}`;
 }
 
 /** `stage/kind=key@version` pairs (comma or semicolon separated), or a JSON object. */
@@ -261,10 +279,9 @@ async function main() {
   console.log(`[discover] job ${job.key} (${job.label})`);
 
   const binding = await chooseBinding(job.key);
-  const demoPage = await testSessionUrl(job.key, binding);
   console.log(
-    `[discover] customer web chat ${binding.env} ${binding.label ?? ''} ${binding.external_id}` +
-      `${demoPage ? ' (test page reachable)' : ''}`,
+    `[discover] customer web chat ${binding.env} ${binding.label ?? ''} ${binding.external_id} ` +
+      `(answers from the ${binding.env === 'test' ? 'draft' : 'published release'})`,
   );
 
   const kinds = (await api('GET', `/api/jobs/${job.key}/knowledge-kinds`)).json ?? {};
@@ -280,56 +297,65 @@ async function main() {
     .sort((a, b) => (b.packs?.length ?? 0) - (a.packs?.length ?? 0));
   if (!candidates.length) throw new Error('the job declares no required knowledge kind');
 
-  let chosen = null;
-  const tried = [];
+  const probes = [];
   for (const kind of candidates) {
     const cover = (coverage.rows ?? []).find((c) => c.stage === kind.stage && c.kind === kind.kind);
     const docs = cover ? Object.values(cover.documents ?? {}).reduce((n, v) => n + v, 0) : 0;
     const packCells = cover?.platform?.length ?? 0;
     const found = await searchKind(job.key, kind.stage, kind.kind);
     const hits = found.hits.filter((h) => normalize(h.text).length > 0);
-    tried.push(`${kind.stage}/${kind.kind}: ${hits.length} hit(s)${docs ? `, ${docs} doc(s)` : ''}${packCells ? `, pack` : ''}${found.error ? ` (${found.error.slice(0, 120)})` : ''}`);
-    if (!hits.length) continue;
-    const passage = hits.map((h) => normalize(h.text)).join(' ');
-    const ask = questionsIn(hits.map((h) => h.text).join('\n'))[0];
-    if (!ask) continue;
-    // The expected phrase is the passage sentence the answer should repeat: the
-    // longest sentence of the best hit, and its host/address if the corpus has one.
-    const sentences = normalize(hits[0].text).split(SENTENCE_END).sort((a, b) => b.length - a.length);
-    const expected = sentences.find((s) => words(s).length >= 5) ?? normalize(hits[0].text);
-    const material = linkMaterial(passage);
-    chosen = {
-      stage: kind.stage,
-      kind: kind.kind,
-      source: (kind.packs?.length ?? 0) > 0 ? 'platform-pack' : 'tenant-store',
-      document: hits[0].document ?? null,
-      question: ask,
-      question_source: 'corpus',
-      probe: probeFor(kind.kind),
-      expected: {
-        phrase: expected,
-        passage,
-        hosts: material.hosts,
-        emails: material.emails,
-      },
-      hits: hits.map((h) => ({
-        document: h.document,
-        pack: h.pack ?? null,
-        layer: h.layer ?? null,
-        score: h.score,
-        text: normalize(h.text).slice(0, 600),
-      })),
-    };
-    break;
+    probes.push({ kind, hits, docs, packCells, error: found.error });
+    const note = found.error ? ` (${found.error.slice(0, 120)})` : '';
+    console.log(`  - ${kind.stage}/${kind.kind}: ${hits.length} hit(s)${docs ? `, ${docs} doc(s)` : ''}${packCells ? ', pack' : ''}${note}`);
   }
 
-  console.log('[discover] knowledge probes:');
-  for (const line of tried) console.log(`  - ${line}`);
+  const entryFor = (probe, question, material, expected) => ({
+    stage: probe.kind.stage,
+    kind: probe.kind.kind,
+    source: (probe.kind.packs?.length ?? 0) > 0 ? 'platform-pack' : 'tenant-store',
+    document: probe.hits[0].document ?? null,
+    question,
+    question_source: 'corpus',
+    probe: probeFor(probe.kind.kind),
+    expected: { phrase: expected, passage: material.passage, hosts: material.hosts, emails: material.emails },
+    hits: probe.hits.map((h) => ({
+      document: h.document,
+      pack: h.pack ?? null,
+      layer: h.layer ?? null,
+      score: h.score,
+      text: cleanPassage(h.text).slice(0, 600),
+    })),
+  });
+
+  // AW-1 wants a question the corpus answers; AW-2 wants a passage with a bare
+  // host to linkify. They need not be the same kind, and either may be absent —
+  // absence is recorded, never invented.
+  let chosen = null;
+  let link = null;
+  for (const probe of probes) {
+    if (!probe.hits.length) continue;
+    const passage = probe.hits.map((h) => cleanPassage(h.text)).join(' ');
+    const material = { ...linkMaterial(passage), passage };
+    const questions = probe.hits.flatMap((h) => questionsIn(h.text));
+    if (!chosen && questions.length) {
+      const question = questions[0];
+      const from = probe.hits.find((h) => cleanPassage(h.text).includes(question)) ?? probe.hits[0];
+      const answer = answerSentence(from.text, question);
+      chosen = entryFor(probe, question, material, answer);
+    }
+    if (!link && material.hosts.length && questions.length) {
+      link = entryFor(probe, questions[0], material, answerSentence(probe.hits[0].text, questions[0]));
+    }
+  }
+
   if (!chosen) {
     throw new Error(
       'no_answerable_knowledge: no required knowledge kind returned a passage with a question in it; ' +
         'the demo tenant has no corpus the proof can ask about (see the probes above)',
     );
+  }
+  if (!link) {
+    console.log('[discover] no passage in the corpus carries a bare host: AW-2 will be recorded not_covered');
   }
 
   const journey = {
@@ -342,7 +368,9 @@ async function main() {
     tenant_name: me.tenant.name,
     job: job.key,
     binding: { id: binding.id, env: binding.env, widget_key: binding.external_id },
+    demo_page: await demoPage(binding),
     knowledge: chosen,
+    link,
     admin: { sub: me.sub, super_admin: me.super_admin === true },
     idp: { kind: 'keycloak', issuer: env('KEYCLOAK_ISSUER', 'https://auth.nonagentic.ai/realms/agent') },
     provisioned: applied,
@@ -354,7 +382,7 @@ async function main() {
   console.log(`[discover] question (from the corpus of ${chosen.stage}/${chosen.kind}): ${chosen.question}`);
   console.log(`[discover] expected phrase: ${chosen.expected.phrase.slice(0, 200)}`);
   console.log(
-    `[discover] link material: ${chosen.expected.hosts.length} host(s), ${chosen.expected.emails.length} address(es)`,
+    `[discover] link question: ${link ? `${link.question} (${link.expected.hosts.length} host(s), ${link.expected.emails.length} address(es))` : 'none — the corpus carries no bare host'}`,
   );
   console.log(`[discover] journey written to ${OUT}`);
 }
