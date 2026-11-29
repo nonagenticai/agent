@@ -121,14 +121,23 @@ async function main() {
     locale: 'en',
     residency: 'eu',
   }, { tolerant: true });
-  journey.tenant = invited.json?.tenant?.id ?? invited.json?.tenant_id ?? '';
   journey.admin = { email: adminEmail, sub: '' };
-  if (!journey.tenant) {
-    // already provisioned for this address: find the tenant the member already has
+  if (invited.ok) {
+    journey.tenant = invited.json?.tenant?.id ?? '';
+    if (!journey.tenant) {
+      throw new Error(`invite answered ${invited.status} without a tenant: ${invited.text.slice(0, 300)}`);
+    }
+  } else if (invited.status === 409) {
+    // The address already belongs to a workspace: its admin already holds a tenant.
+    // ONLY 409 falls through here — a 400/403/422 is a real refusal and must be seen.
     const me = await api('ta', 'ta', 'GET', '/api/me', undefined, { tolerant: true });
-    journey.tenant = me.json?.tenant?.id ?? me.json?.tenant_id ?? '';
-    if (!journey.tenant) throw new Error(`invite did not answer a tenant (${invited.status} ${invited.text.slice(0, 300)})`);
+    journey.tenant = me.json?.tenant?.id ?? '';
+    if (me.status !== 200 || !journey.tenant) {
+      throw new Error(`invite 409 and GET /api/me gave no tenant (${me.status} ${me.text.slice(0, 200)})`);
+    }
     console.log(`[provision] reusing existing tenant ${journey.tenant} for ${adminEmail}`);
+  } else {
+    throw new Error(`invite -> ${invited.status}: ${invited.text.slice(0, 400)}`);
   }
   if (IDP === 'fake') TA_TOKEN = await fakeMint('ta');
 
@@ -195,10 +204,16 @@ async function main() {
   if (!journey.widget_key) throw new Error(`the binding carries no widget key: ${JSON.stringify(binding).slice(0, 200)}`);
 
   // 6. the release that makes the binding answer with this design, then publish.
-  const status = (await api('ta', 'ta', 'GET', `/api/jobs/${journey.job}/release-readiness?of=draft`, undefined, { tolerant: true })).json;
-  const blockers = status?.blockers ?? status?.checks ?? [];
-  if (status && status.ready === false) {
-    throw new Error(`the draft is not release-ready: ${JSON.stringify(blockers).slice(0, 600)}`);
+  //    `ReleaseReadiness` = {job, release_id, routing_ready, blocking[], warnings[]}:
+  //    there is no `ready` flag — the draft is releasable when `blocking` is empty.
+  const readiness = await api('ta', 'ta', 'GET', `/api/jobs/${journey.job}/release-readiness?of=draft`, undefined, { tolerant: true });
+  if (readiness.status !== 200) {
+    throw new Error(`release-readiness -> ${readiness.status} ${readiness.text.slice(0, 300)}`);
+  }
+  const blocking = readiness.json?.blocking ?? [];
+  if (blocking.length) {
+    const why = blocking.slice(0, 6).map((b) => `${b.code} ${b.subject}: ${b.message}`).join('; ');
+    throw new Error(`the draft is not release-ready (${blocking.length} blocking): ${why}`);
   }
   const cut = await api('ta', 'ta', 'POST', `/api/jobs/${journey.job}/releases`, { apply: true }, { tolerant: true });
   if (!cut.ok) throw new Error(`cut+apply -> ${cut.status} ${cut.text.slice(0, 400)}`);
