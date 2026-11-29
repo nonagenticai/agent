@@ -133,7 +133,7 @@ async fn best_for_kind(
     };
     let answer = kinds::search(st, tenant, job, stage, kind, &design.of, &req)
         .await
-        .map_err(|e| {
+        .inspect_err(|e| {
             tracing::debug!(
                 tenant = %tenant,
                 job = %job.key,
@@ -142,7 +142,6 @@ async fn best_for_kind(
                 code = e.code(),
                 "knowledge_triage_search_failed"
             );
-            e
         })
         .ok()?;
     let searched = answer.searched;

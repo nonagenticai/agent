@@ -316,18 +316,18 @@ async fn turn(
     // before the qualifier model: the classifier is an LLM and must not turn an answerable question into a service
     // case (live 2026-11-29: a shipping question routed into the delivery_problem procedure and handed over). A
     // mid-request conversation keeps its saved draft; a person request never reaches the drain at all.
-    if draft.is_none() && super::knowledge_triage::is_question(&text) {
-        if let Some(space) =
+    if draft.is_none()
+        && super::knowledge_triage::is_question(&text)
+        && let Some(space) =
             super::knowledge_triage::answerable_space(st, ctx.tenant, &job, &design, &text).await
-        {
-            let d = Draft {
-                context_space: space,
-                slots: Default::default(),
-                awaiting: None,
-                message_id: Some(first.clone()),
-            };
-            return qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, hint).await;
-        }
+    {
+        let d = Draft {
+            context_space: space,
+            slots: Default::default(),
+            awaiting: None,
+            message_id: Some(first.clone()),
+        };
+        return qualified(st, bus, ctx, &conv, &design, &prompt, d, &msgs, hint).await;
     }
     let (extracted, usage) = qualify::extract(
         &model,
