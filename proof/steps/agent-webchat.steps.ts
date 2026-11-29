@@ -14,7 +14,7 @@
  */
 import { createBdd } from 'playwright-bdd';
 import { expect, type Page } from '@playwright/test';
-import { adminToken, env, J, saveAnswer } from './support';
+import { adminToken, J, saveAnswer } from './support';
 
 const { Given, When, Then } = createBdd();
 
@@ -25,7 +25,7 @@ let answer = '';
 
 Given('I open the customer web chat', async ({ page }) => {
   chat = page;
-  await page.goto(`${env('PS_E2E_EDGE')}/webchat/demo?key=${encodeURIComponent(J().widget_key)}`);
+  await page.goto(`${J().edge_url}/webchat/demo?key=${encodeURIComponent(J().widget_key)}`);
   await expect(page.locator('button.launcher')).toBeVisible({ timeout: 30_000 });
   await page.locator('button.launcher').click({ timeout: 15_000 });
   // The greeting is the widget's own readiness signal: demo.js has applied the
@@ -78,7 +78,7 @@ Then('I receive a handover notice within {int} seconds', async ({}, seconds: num
   // evidence, and it is what the product must have done.
   const queueItem = async (): Promise<string> => {
     try {
-      const response = await fetch(`${env('PS_E2E_WEB')}/api/jobs/${J().job}/handover`, {
+      const response = await fetch(`${J().api_url}/api/jobs/${J().job}/handover`, {
         headers: { authorization: `Bearer ${await adminToken()}` },
       });
       if (!response.ok) return '';

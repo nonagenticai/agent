@@ -11,9 +11,9 @@ Stdout: one JSON line with the job id, generation counts and package hash.
 The package is written to /tmp/agent-proof-package.zip.
 
 Generation is URL-driven: the service's gherkin-upload path has no captured
-page and refuses with "grounded QA needs at least one captured page". The
-care-bus proof generates the same way, then overlays its own feature + steps —
-which are the oracle; the generated suite is scaffolding.
+page and refuses with "grounded QA needs at least one captured page". So it
+crawls the app, then this proof overlays its own feature + steps — which are the
+oracle; the generated suite is scaffolding.
 """
 
 import hashlib

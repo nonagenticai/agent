@@ -4,7 +4,7 @@
 #   target/proof/package.zip    the generated package
 #   target/proof/bdd-meta.json  job id, generation counts, sha256
 #
-# Env: BDD_TRUSTED_TENANT (default: the bare tenant the care-bus proof uses),
+# Env: BDD_TRUSTED_TENANT (required: the tenant key the trusted lane accepts),
 #      STRATO, STRATO_KEY, BDD_NAMESPACE, BDD_DEPLOYMENT.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,7 +12,8 @@ STRATO="${STRATO:-admin@100.81.177.99}"
 KEY="${STRATO_KEY:-$HOME/.ssh/strato-vps}"
 NAMESPACE="${BDD_NAMESPACE:-bdd-playwright}"
 DEPLOYMENT="${BDD_DEPLOYMENT:-bdd-playwright-service}"
-TENANT="${BDD_TRUSTED_TENANT:-01a1ff14-338d-7293-93ea-28e5e17ac4b0}"
+TENANT="${BDD_TRUSTED_TENANT:-}"
+[ -n "$TENANT" ] || { echo "[bdd] ERROR: BDD_TRUSTED_TENANT is required" >&2; exit 2; }
 GEN_URL="${BDD_GEN_URL:-https://agent.nonagentic.ai}"
 KUBECTL="sudo KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl"
 

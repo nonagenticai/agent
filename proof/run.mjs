@@ -38,12 +38,7 @@ const requireEnv = (...names) => {
   return Object.fromEntries(names.map((name) => [name, process.env[name].trim()]));
 };
 
-const { LEAN_URL, KEYCLOAK_TOKEN_URL, LICENSES_URL, AGENT_URL } = requireEnv(
-  'LEAN_URL',
-  'KEYCLOAK_TOKEN_URL',
-  'LICENSES_URL',
-  'AGENT_URL',
-);
+const { LEAN_URL, AGENT_URL } = requireEnv('LEAN_URL', 'AGENT_URL');
 // BDD generation is either a pre-generated package (the trusted-lane helper,
 // bdd-generate.sh) or the HTTP API with a licence token.
 const BDD_URL = env('BDD_URL', '');
@@ -51,13 +46,20 @@ const BDD_TENANT = env('BDD_TENANT', '');
 const BDD_PACKAGE_ZIP = env('BDD_PACKAGE_ZIP', '');
 const BDD_PACKAGE_META = env('BDD_PACKAGE_META', '');
 const BDD_MAX_WAIT_MS = Number(env('BDD_MAX_WAIT_MS', String(45 * 60 * 1000)));
-const CLIENT_ID = env('CLIENT_ID', 'care-bus-bundle-minter');
+// The Lean licence: a token minted elsewhere (`LEAN_TOKEN`), or the minter that
+// issues one here. No tenant, client or bundle default is written into this repo.
+const LEAN_TOKEN = env('LEAN_TOKEN', '');
+const MINT = LEAN_TOKEN
+  ? null
+  : requireEnv('KEYCLOAK_TOKEN_URL', 'LICENSES_URL', 'CLIENT_ID', 'MINT_TENANT', 'MINT_APP', 'MINT_BUNDLE');
 const CLIENT_SECRET_FILE = env('CLIENT_SECRET_FILE', '/secrets/client-secret');
-const MINT_TENANT = env('MINT_TENANT', '0195f48b-d000-7000-8000-000000000099');
-const MINT_APP = env('MINT_APP', 'strata-rag');
-const MINT_BUNDLE = env('MINT_BUNDLE', 'care-bus');
 const PROOF_ROOT = env('PROOF_ROOT', path.dirname(fileURLToPath(import.meta.url)));
 const WORK_DIR = env('WORK_DIR', path.join(PROOF_ROOT, '..', 'target', 'proof'));
+// What provision-tenant.mjs wrote: the demo tenant's ids and the document's host.
+const JOURNEY_FILE = env('PROOF_JOURNEY', path.join(WORK_DIR, 'journey.json'));
+// A live run can have no case with gate verdicts yet; the console scenario is then
+// excluded and the attestation says `not_covered` instead of inventing a verdict.
+const SKIP_CONSOLE = env('PROOF_SKIP_CONSOLE', '') === '1';
 const VECTORS_FILE = 'agent-vectors.json';
 const KNOWN_DEFECTS_FILE = 'known-generated-defects.json';
 const LATENCY_BUDGET_MS = Number(env('LATENCY_BUDGET_MS', '120000'));
@@ -70,7 +72,8 @@ const WEBCHAT_TITLES = [
   'A human-in-the-loop compound does not hand over',
   'A request for a real person still hands over',
 ];
-const ACCEPTANCE_TITLES = [...WEBCHAT_TITLES, 'The case verdicts table stacks at phone width'];
+const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
+const ACCEPTANCE_TITLES = SKIP_CONSOLE ? [...WEBCHAT_TITLES] : [...WEBCHAT_TITLES, CONSOLE_TITLE];
 
 // The `#print axioms` lines the model carries. A rename here fails the check.
 const MODEL_THEOREMS = [
@@ -236,7 +239,7 @@ async function bddProof(work, features, steps) {
   });
   run('npx', ['bddgen'], { cwd: pkg, timeoutMs: 5 * 60_000 });
 
-  const testRun = run('npx', ['playwright', 'test', '--reporter=json'], {
+  const testRun = run('npx', ['playwright', 'test', '--reporter=json', ...(SKIP_CONSOLE ? ['--grep-invert', '@console'] : [])], {
     cwd: pkg,
     timeoutMs: 30 * 60_000,
     allowFailure: true,
@@ -524,37 +527,43 @@ function axiomReport(stdout, expected) {
 }
 
 async function leanProof() {
-  const secret = (await readFile(CLIENT_SECRET_FILE, 'utf8')).trim();
-  if (!secret) throw new Error(`empty client secret in ${CLIENT_SECRET_FILE}`);
+  // A pre-minted licence travels in `LEAN_TOKEN`; otherwise this process mints one
+  // through the client named by the environment (never a default in this repo).
+  let licence = LEAN_TOKEN;
+  if (!licence) {
+    const secret = (await readFile(CLIENT_SECRET_FILE, 'utf8')).trim();
+    if (!secret) throw new Error(`empty client secret in ${CLIENT_SECRET_FILE}`);
 
-  const form = new URLSearchParams({
-    grant_type: 'client_credentials',
-    client_id: CLIENT_ID,
-    client_secret: secret,
-  });
-  const token = await fetchJson(KEYCLOAK_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: form.toString(),
-    timeoutMs: 30_000,
-  });
-  if (!token?.access_token) throw new Error('keycloak returned no access_token');
+    const form = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: MINT.CLIENT_ID,
+      client_secret: secret,
+    });
+    const token = await fetchJson(MINT.KEYCLOAK_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      timeoutMs: 30_000,
+    });
+    if (!token?.access_token) throw new Error('keycloak returned no access_token');
 
-  const mintUrl =
-    `${LICENSES_URL}/internal/tenants/${MINT_TENANT}/bundle-token` +
-    `?app=${encodeURIComponent(MINT_APP)}&bundle=${encodeURIComponent(MINT_BUNDLE)}&ttl_minutes=60`;
-  const mint = await fetchJson(mintUrl, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${token.access_token}` },
-    timeoutMs: 30_000,
-  });
-  if (!mint?.token) throw new Error('licenses returned no bundle token');
+    const mintUrl =
+      `${MINT.LICENSES_URL}/internal/tenants/${MINT.MINT_TENANT}/bundle-token` +
+      `?app=${encodeURIComponent(MINT.MINT_APP)}&bundle=${encodeURIComponent(MINT.MINT_BUNDLE)}&ttl_minutes=60`;
+    const mint = await fetchJson(mintUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token.access_token}` },
+      timeoutMs: 30_000,
+    });
+    if (!mint?.token) throw new Error('licenses returned no bundle token');
+    licence = mint.token;
+  }
 
   const check = async (file, source) => {
     const started = Date.now();
     const response = await fetchJson(`${LEAN_URL}/api/check`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${mint.token}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${licence}`, 'content-type': 'application/json' },
       body: JSON.stringify({ source, timeout: 120 }),
       timeoutMs: 180_000,
     });
@@ -596,10 +605,22 @@ async function leanProof() {
 
 async function main() {
   await mkdir(WORK_DIR, { recursive: true });
-  const features = (await readdir(path.join(PROOF_ROOT, 'features')))
-    .filter((name) => name.endsWith('.feature'))
-    .sort()
-    .map((name) => path.join(PROOF_ROOT, 'features', name));
+  // The journey names the demo tenant's real values; the features carry placeholders
+  // so no demo host or address is written into the oracle.
+  const journey = JSON.parse(await readFile(JOURNEY_FILE, 'utf8'));
+  const renderedDir = path.join(WORK_DIR, 'features');
+  await rm(renderedDir, { recursive: true, force: true });
+  await mkdir(renderedDir, { recursive: true });
+  const features = [];
+  for (const name of (await readdir(path.join(PROOF_ROOT, 'features'))).filter((n) => n.endsWith('.feature')).sort()) {
+    const raw = await readFile(path.join(PROOF_ROOT, 'features', name), 'utf8');
+    const rendered = raw
+      .replaceAll('__PROOF_HOST__', journey.demo_host)
+      .replaceAll('__PROOF_EMAIL__', journey.demo_email);
+    const out = path.join(renderedDir, name);
+    await writeFile(out, rendered);
+    features.push(out);
+  }
   const steps = (await readdir(path.join(PROOF_ROOT, 'steps')))
     .filter((name) => name.endsWith('.ts'))
     .sort()
@@ -610,6 +631,14 @@ async function main() {
     schema: 'agent-proof/1',
     target: AGENT_URL,
     started_at: new Date().toISOString(),
+    journey: {
+      file: path.relative(WORK_DIR, JOURNEY_FILE) || JOURNEY_FILE,
+      target: journey.target,
+      tenant: journey.tenant,
+      job: journey.job,
+      demo_host: journey.demo_host,
+    },
+    console_scenario: SKIP_CONSOLE ? 'not_covered' : 'included',
   };
 
   // Lean first: a fast failure does not wait on a generation job.

@@ -14,9 +14,9 @@ Feature: The customer web chat presents a clean answer and reads a compound as o
     Given I open the customer web chat
     When I ask "How long does shipping take and how is it packed?"
     Then I receive a complete answer within 120 seconds
-    And the answer contains "acme.com"
-    And "acme.com" is a link whose href starts with "https://acme.com"
-    And "ops@acme.com" is not a link
+    And the answer contains "__PROOF_HOST__"
+    And "__PROOF_HOST__" is a link whose href starts with "https://__PROOF_HOST__"
+    And "__PROOF_EMAIL__" is not a link
 
   @verify=AW-3
   Scenario: A human-in-the-loop compound does not hand over
