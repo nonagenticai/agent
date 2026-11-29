@@ -6,13 +6,15 @@
  * `proof/features/agent-webchat.feature` exactly). The widget lives in an open
  * shadow root; Playwright's selectors pierce it.
  *
- * The customer is the platform-stack smoke's known customer, opened through the
- * console's own "Try as this customer" (staff names a customer of the tenant's
- * system; the customer never types an id — owner KYC ruling 2026-10-26).
+ * The chat is the binding's hosted demo page (the panel's "Try it"), which needs
+ * no login and no typed lookup key — the customer never types an id (owner KYC
+ * ruling 2026-10-26). The console's "Try as this customer" form exists only on a
+ * TEST binding; the smoke's binding is published, so this proves the customer
+ * path directly.
  */
 import { createBdd } from 'playwright-bdd';
 import { expect, type Page } from '@playwright/test';
-import { J, saveAnswer, signInAdmin } from './support';
+import { env, J, saveAnswer } from './support';
 
 const { Given, When, Then } = createBdd();
 
@@ -22,22 +24,11 @@ let askedAt = 0;
 let answer = '';
 
 Given('I open the customer web chat', async ({ page }) => {
-  await signInAdmin(page, `/admin/jobs/${J().job}/channels`);
-  const row = page.getByTestId('binding-row').first();
-  if (!(await page.getByTestId('binding-panel').isVisible().catch(() => false))) {
-    await row.getByTestId('binding-snippet-toggle').click();
-  }
-  const customer = page.getByTestId('webchat-try-customer');
-  await expect(customer).toBeVisible({ timeout: 60_000 });
-  await customer.fill(String(J().customers[0]!.customer_id));
-  const opened = page.waitForEvent('popup');
-  await page.getByTestId('webchat-try-as').click();
-  const tab = await opened;
-  await tab.waitForURL(/\/webchat\/demo\?key=/, { timeout: 60_000 });
-  await expect(tab.locator('button.launcher')).toBeVisible({ timeout: 60_000 });
-  if (await tab.locator('.panel').isHidden()) await tab.locator('button.launcher').click();
-  await expect(tab.getByLabel('Message', { exact: true })).toBeEnabled({ timeout: 90_000 });
-  chat = tab;
+  chat = page;
+  await page.goto(`${env('PS_E2E_EDGE')}/webchat/demo?key=${encodeURIComponent(J().widget_key)}`);
+  await expect(page.locator('button.launcher')).toBeVisible({ timeout: 30_000 });
+  await page.locator('button.launcher').click({ timeout: 15_000 });
+  await expect(page.getByLabel('Message', { exact: true })).toBeEnabled({ timeout: 90_000 });
 });
 
 When('I ask {string}', async ({}, question: string) => {

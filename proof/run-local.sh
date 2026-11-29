@@ -46,6 +46,12 @@ fi
 export PS_E2E_WEB="$WEB" PS_E2E_IDP="http://127.0.0.1:$((9452 + PORT_BASE))" PS_E2E_EDGE="http://localhost:$((8199 + PORT_BASE))"
 export PS_E2E_JOURNEY="$PS_LOCAL_DIR/journey.json" PS_E2E_KCADMIN="http://127.0.0.1:$((9455 + PORT_BASE))" PS_E2E_LLM="http://127.0.0.1:$((9453 + PORT_BASE))/v1" PS_E2E_STRATA="http://127.0.0.1:$((9456 + PORT_BASE))" PS_E2E_INGEST="http://127.0.0.1:$((9454 + PORT_BASE))"
 export PS_E2E_ARTIFACTS="http://127.0.0.1:$((9457 + PORT_BASE))"
+# The console fixture writes one case_event row (see setup.mjs). Owner URL only,
+# sourced from the ignored dependency env; never printed.
+if [ -f "$MAIN/target/local/dependencies.env" ]; then
+  set -a; . "$MAIN/target/local/dependencies.env"; set +a
+  export PS_E2E_OWNER_URL="postgres://agent_dev_owner:${AGENT_DEV_POSTGRES_PASSWORD:?}@127.0.0.1:5433/agent_platform_stack${PS_DB_SUFFIX}"
+fi
 export AGENT_URL="$PS_E2E_WEB"
 
 say "seeding the proof's knowledge passage"

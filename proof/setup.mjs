@@ -8,6 +8,7 @@
  * suite. Env, all set by the stack: PS_E2E_WEB, PS_E2E_IDP, PS_E2E_JOURNEY.
  */
 
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 const env = (name) => {
@@ -96,3 +97,35 @@ while (Date.now() < until) {
   throw new Error(`upload -> ${response.status}: ${text.slice(0, 400)}`);
 }
 if (!uploaded) throw new Error('the shipping store was still provisioning after 90 s');
+
+/**
+ * The console proof needs a case whose gate step carries verdicts. This local
+ * stack runs with the Laya gates skipped, so no runtime case has one; seed the
+ * exact `case_event` shape the runtime writes (the row is append-only and this
+ * database is disposable). The seeded case is the newest one.
+ */
+function seedGateEvent() {
+  const owner = process.env.PS_E2E_OWNER_URL;
+  if (!owner) {
+    console.log('[setup] PS_E2E_OWNER_URL unset: the console proof has no gate fixture');
+    return;
+  }
+  const body = JSON.stringify({
+    point: 'R1',
+    verdict: 'pass',
+    latency_ms: 42,
+    verdicts: [
+      { key: 'grounded', label: 'Grounded', value: 'yes', confidence: 0.9 },
+      { key: 'no_id', label: 'No id', value: 'yes', confidence: 0.95 },
+    ],
+  });
+  const sql =
+    "insert into case_event (tenant_id, job_id, case_id, kind, body) " +
+    "select tenant_id, job_id, case_id, 'gate', $body$" +
+    body +
+    "$body$::jsonb from agent_case order by updated_at desc limit 1";
+  execFileSync('psql', [owner, '-v', 'ON_ERROR_STOP=1', '-tAc', sql], { encoding: 'utf8' });
+  console.log('[setup] seeded the gate fixture on the newest case');
+}
+
+seedGateEvent();

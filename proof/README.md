@@ -26,7 +26,7 @@ steps/                           playwright-bdd step definitions + support.ts
 lean/AgentModel.lean             scrub + tokenizer model, length lemmas, axioms audit
 lean/NegativeControl.lean        must be refused
 vectors/agent-vectors.json       shared with reply.rs, human.rs and the web vitest
-setup.mjs                        seeds the linkifier's test sentence (tenant doc)
+setup.mjs                        seeds the linkifier sentence + a gate case_event fixture
 bdd-generate.{sh,py}             generation from inside the bdd pod (trusted lane)
 run.mjs                          generate (or use a package) -> run -> Lean -> ATTESTATION
 run-local.sh                     stack + smoke + setup + the whole runner
@@ -91,6 +91,15 @@ gating failure, 2 = the runner crashed. The gates are:
   care-bus proof, generation crawls `BDD_GEN_URL` (default
   `https://agent.nonagentic.ai`) and the proof overlays its own feature + steps,
   which are the oracle.
+- **The widget scenarios are anonymous.** They open the binding's hosted demo
+  page (`<edge>/webchat/demo?key=<widget_key>`) — the panel's "Try it". The
+  console's "Try as this customer" form exists only on a TEST binding, and the
+  smoke publishes its binding, so the proof takes the customer path directly.
+  No typed lookup key reaches the customer (owner KYC ruling 2026-10-26).
+- **The console fixture is one `case_event` row.** This stack runs with the Laya
+  gates skipped, so no runtime case renders a verdicts table; `setup.mjs`
+  inserts the exact gate body the runtime writes on the newest case (the e2e
+  database is disposable, and `case_event` is append-only).
 - **Lean auth.** `Authorization: Bearer <minted bundle token>`, minted exactly as
   the care-bus proof does (Keycloak `client_credentials`, then
   `LICENSES_URL/internal/tenants/{t}/bundle-token`).

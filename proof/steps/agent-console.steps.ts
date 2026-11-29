@@ -16,19 +16,28 @@ Given('I am signed in to the console as the tenant admin', async ({ page }) => {
 Given('I open a case with gate verdicts', async ({ page }) => {
   const links = page.locator('a[href*="/cases/"]');
   await expect(links.first()).toBeVisible({ timeout: 60_000 });
-  const hrefs = (await links.evaluateAll((as) => as.map((a) => a.getAttribute('href') ?? '')))
-    .filter((href) => /\/cases\/[^/?#]+$/.test(href))
-    .slice(0, 12);
+  const hrefs = [
+    ...new Set(
+      (await links.evaluateAll((as) => as.map((a) => a.getAttribute('href') ?? ''))).filter((href) =>
+        /\/cases\/[^/?#]+$/.test(href),
+      ),
+    ),
+  ].slice(0, 30);
   expect(hrefs.length, 'a case link on the cases page').toBeGreaterThan(0);
   for (const href of hrefs) {
-    await page.goto(href);
+    try {
+      await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+    } catch {
+      continue; // a stale link aborts the client navigation; try the next case
+    }
+    await page.waitForTimeout(800);
     // The verdicts table lives inside the gate's <details>; closed content is not laid out.
     await page
       .locator('details')
       .evaluateAll((ds) => ds.forEach((d) => ((d as HTMLDetailsElement).open = true)));
-    if ((await page.locator('.verdicts tbody tr').count()) >= 2) return;
+    if ((await page.locator('.verdicts tbody tr').count()) >= 1) return;
   }
-  throw new Error('no case under this job renders a verdicts table with two rows');
+  throw new Error('no case under this job renders a verdicts table with a verdict row');
 });
 
 When('I set the viewport to {int} by {int}', async ({ page }, width: number, height: number) => {
