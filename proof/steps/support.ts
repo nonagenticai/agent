@@ -28,10 +28,12 @@ export interface KnowledgePick {
   probe: string;
   expected: { phrase: string; passage: string; hosts: string[]; emails: string[] };
   hits: { document: string | null; pack: string | null; layer: string | null; score: number; text: string }[];
+  /** The slot-free knowledge space this question's kind belongs to, when the tenant design has one. */
+  triage_space?: string | null;
 }
 
 export interface Journey {
-  schema: 'agent-proof-journey/2';
+  schema: 'agent-proof-journey/3';
   target: 'live' | 'local';
   agent_url: string;
   api_url: string;
@@ -43,6 +45,8 @@ export interface Journey {
   /** The edge's hosted demo page for that binding (the panel's "Try it"). */
   demo_page?: string;
   knowledge: KnowledgePick;
+  /** The design's slot-free knowledge spaces, the triage's candidates (empty = the qualifier alone routes). */
+  triage_spaces?: string[];
   /** A passage of the corpus that carries a bare host, for AW-2; null when none does. */
   link: KnowledgePick | null;
   admin: { sub: string; super_admin: boolean };

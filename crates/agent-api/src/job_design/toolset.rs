@@ -573,10 +573,27 @@ impl DesignToolsets {
     }
 }
 
+/// The procedure role may run the read-only runtime builtins [`implicit_read_builtin`] names even when the call
+/// names no activity (or one the design does not know): the static knowledge plan runs `knowledge.answer` on a
+/// slot-free knowledge space that maps to no activity (`retail:faq:shipping`), and no tenant can edit an activity's
+/// grant, so the builtin must not depend on one. Connector operations stay fail-closed.
+pub fn implicit_ungoverned(role: &str, op: &str) -> bool {
+    role == ROLE_PROCEDURE && implicit_read_builtin(op)
+}
+
 impl ToolsetIndex for DesignToolsets {
     fn allows(&self, d: &RuntimeDesign, role: &str, activity: Option<&str>, op: &str) -> bool {
         if !self.governed(d, role, activity) {
             if d.job_design.toolsets.governs_role(role) {
+                if implicit_ungoverned(role, op) {
+                    tracing::debug!(
+                        role,
+                        activity = activity.unwrap_or("-"),
+                        op,
+                        "toolset_implicit_no_activity"
+                    );
+                    return true;
+                }
                 // fail-closed: the design governs this role's toolsets, so a call outside any of them is not entitled
                 tracing::warn!(
                     role,
@@ -985,6 +1002,20 @@ mod tests {
         assert!(!t.decide("nobody", Some("returns"), "order.read").granted);
         assert_eq!(t.rows("nobody", "returns"), Err(Missing::Role));
         assert_eq!(t.rows("procedure", "nope"), Err(Missing::Activity));
+    }
+
+    #[test]
+    fn implicit_builtins_do_not_depend_on_a_named_activity() {
+        assert!(implicit_ungoverned("procedure", "knowledge.answer"));
+        assert!(implicit_ungoverned("procedure", "knowledge.search"));
+        assert!(implicit_ungoverned("procedure", "rule.evaluate{RET-01}"));
+        // a connector operation keeps the fail-closed path
+        assert!(!implicit_ungoverned("procedure", "order.read"));
+        assert!(!implicit_ungoverned("procedure", "delivery.report_problem"));
+        // no other role gets the exception
+        assert!(!implicit_ungoverned("assistant", "knowledge.answer"));
+        assert!(!implicit_ungoverned("qualifier", "knowledge.search"));
+        assert!(!implicit_ungoverned("nobody", "rule.evaluate"));
     }
 
     #[test]

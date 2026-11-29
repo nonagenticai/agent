@@ -9,6 +9,8 @@
  *   GET  /api/me                                  who we are, acting in the tenant
  *   GET  /api/jobs                                the job
  *   GET  /api/jobs/{job}/channel-bindings         the customer web-chat binding
+ *   GET  /api/jobs/{job}/context-spaces           the design's slot-free knowledge spaces
+ *   GET  /api/jobs/{job}/procedures               published tenant procedures (a space they serve is not slot-free)
  *   GET  /api/jobs/{job}/knowledge-kinds          kinds + the template's pack refs
  *   GET  /api/jobs/{job}/knowledge/coverage       which kinds have any knowledge
  *   POST /api/knowledge/query                     the tenant's own passages
@@ -258,6 +260,49 @@ async function pinPacks(job, kinds) {
   return changes;
 }
 
+/**
+ * The spaces the knowledge triage can route to (`turn/knowledge_triage.rs`): no slots, knowledge kinds, and no
+ * procedure that would run instead of the static knowledge plan. The built-in mapping (`procedure_for_space`) is a
+ * platform fact mirrored here; a tenant-published procedure for the space is read from the product.
+ */
+const BUILTIN_PROCEDURE_SPACES = new Set([
+  'returns',
+  'warranty',
+  'order_status',
+  'delivery_problem',
+  'refunds',
+  'track_parcel',
+]);
+
+async function triageSpaces(job) {
+  let spaces = [];
+  try {
+    spaces = itemsOf((await api('GET', `/api/jobs/${job}/context-spaces`)).json);
+  } catch (error) {
+    console.log(`[discover] context spaces unreadable (${error.message.slice(0, 120)}): discovery falls back to every required kind`);
+    return [];
+  }
+  let tenantServiced = new Set();
+  try {
+    const rows = itemsOf((await api('GET', `/api/jobs/${job}/procedures`)).json);
+    tenantServiced = new Set(
+      rows
+        .filter((p) => (p.version?.status ?? p.status) === 'PUBLISHED')
+        .map((p) => p.version?.context_space ?? p.context_space)
+        .filter(Boolean),
+    );
+  } catch {
+    // without the list, a published procedure is a possible (not a known) shadow: the run's own verdict decides
+  }
+  return spaces.filter((s) => {
+    const key = String(s.key ?? '');
+    if (!Array.isArray(s.slots) || s.slots.length !== 0) return false;
+    if (!(s.knowledge_kinds ?? []).length) return false;
+    if (tenantServiced.has(key)) return false;
+    return !BUILTIN_PROCEDURE_SPACES.has(key.split(':').pop());
+  });
+}
+
 async function searchKind(job, stage, kind) {
   const body = {
     job,
@@ -309,11 +354,24 @@ async function main() {
   for (const change of applied) console.log(`[discover] pinned ${change}`);
   if (applied.length) Object.assign(kinds, (await api('GET', `/api/jobs/${job.key}/knowledge-kinds`)).json ?? {});
 
+  const triage = await triageSpaces(job.key);
+  if (triage.length) {
+    console.log(`[discover] knowledge triage space(s): ${triage.map((s) => s.key).join(', ')}`);
+  } else {
+    console.log('[discover] no slot-free knowledge space: the qualifier model alone routes this job');
+  }
+  const triageKinds = new Set(triage.flatMap((s) => s.knowledge_kinds ?? []));
+
   const coverage = (await api('GET', `/api/jobs/${job.key}/knowledge/coverage`)).json ?? {};
   const rows2 = kinds.rows ?? rows;
+  // a question from a triage space's kind is one the triage will actually route; the rest stay as fallbacks
   const candidates = rows2
     .filter((r) => r.required)
-    .sort((a, b) => (b.packs?.length ?? 0) - (a.packs?.length ?? 0));
+    .sort(
+      (a, b) =>
+        Number(triageKinds.has(b.kind)) - Number(triageKinds.has(a.kind)) ||
+        (b.packs?.length ?? 0) - (a.packs?.length ?? 0),
+    );
   if (!candidates.length) throw new Error('the job declares no required knowledge kind');
 
   const probes = [];
@@ -373,12 +431,19 @@ async function main() {
         'the demo tenant has no corpus the proof can ask about (see the probes above)',
     );
   }
+  chosen.triage_space =
+    triage.find((s) => (s.knowledge_kinds ?? []).includes(chosen.kind))?.key ?? null;
+  if (!chosen.triage_space) {
+    console.log(
+      '[discover] the chosen question is not in a slot-free knowledge space: the qualifier model routes this turn',
+    );
+  }
   if (!link) {
     console.log('[discover] no passage in the corpus carries a bare host: AW-2 will be recorded not_covered');
   }
 
   const journey = {
-    schema: 'agent-proof-journey/2',
+    schema: 'agent-proof-journey/3',
     target: 'live',
     agent_url: API,
     api_url: API,
@@ -389,6 +454,7 @@ async function main() {
     binding: { id: binding.id, env: binding.env, widget_key: binding.external_id },
     demo_page: await demoPage(binding),
     knowledge: chosen,
+    triage_spaces: triage.map((s) => s.key),
     link,
     admin: { sub: me.sub, super_admin: me.super_admin === true },
     idp: { kind: 'keycloak', issuer: env('KEYCLOAK_ISSUER', 'https://auth.nonagentic.ai/realms/agent') },

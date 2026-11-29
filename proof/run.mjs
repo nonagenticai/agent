@@ -92,6 +92,9 @@ const MODEL_THEOREMS = [
   'Agent.human_in_the_loop_is_not_a_request',
   'Agent.a_bare_human_is_a_request',
   'Agent.a_hyphenated_phrase_is_one_word',
+  'Agent.triage_requires_question',
+  'Agent.triage_requires_hit',
+  'Agent.triage_answers',
 ];
 
 // Lean's core admits these; anything else (notably `sorryAx`) is refused.
@@ -558,6 +561,13 @@ function assembleLean(model, vectors) {
     );
     axiomNames.push(name);
   }
+  for (const [i, v] of (vectors.triage ?? []).entries()) {
+    const name = `triage_vec_${i}`;
+    lines.push(
+      `theorem ${name} : Agent.isQuestion ${leanChars(v.text)} = ${v.expected === true} := by decide`,
+    );
+    axiomNames.push(name);
+  }
   for (const name of axiomNames) lines.push(`#print axioms ${name}`);
   return { source: lines.join('\n'), axiomNames };
 }
@@ -709,6 +719,7 @@ async function main() {
         document: journey.knowledge?.document,
         question: journey.knowledge?.question,
         question_source: journey.knowledge?.question_source,
+        triage_space: journey.knowledge?.triage_space ?? null,
         expected: journey.knowledge?.expected
           ? {
               phrase: journey.knowledge.expected.phrase,
