@@ -69,7 +69,9 @@ const PASSAGES = Math.max(1, Number(env('PROOF_PASSAGES', '30')));
 const FIXTURE_FILE = path.join(here, 'fixtures', 'link-fixture.md');
 const FIXTURE_STORE = env('PROOF_FIXTURE_STORE', 'proof.link');
 const FIXTURE_STORE_LABEL = env('PROOF_FIXTURE_STORE_LABEL', 'Proof link fixture');
-const FIXTURE_KIND = env('PROOF_FIXTURE_KIND', 'orientation/faq.general');
+// The kind must sit in a TRIAGE space's scope (slot-free, no published procedure): a kind outside one is answered
+// by the qualifier's procedure instead, which is how the first live run handed over on the fixture's question.
+const FIXTURE_KIND = env('PROOF_FIXTURE_KIND', 'delivery/policy.shipping');
 // The owner-approved gate provisioning (2026-11-30): the platform Laya provider, bound when the tenant has none.
 const LAYA_KEY = env('PROOF_LAYA_KEY');
 const LAYA_URL = env('PROOF_LAYA_URL', 'https://api.nonagentic.ai/laya');
