@@ -53,6 +53,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import { L, layerRef, plain, releaseLabel } from '$lib/ui/labels';
 	import TechDetail from '$lib/ui/TechDetail.svelte';
@@ -301,6 +302,20 @@
 		await guard(() => api().discardDraft(d.id), 'Discarded from the draft. Production keeps the live value.');
 		busy = false;
 		refreshAll();
+	}
+	// A draft change is easy to lose and cannot be undone from this page: confirm (the live audit's one Discard
+	// click removed a change for real).
+	let discardTarget = $state<DraftChange | null>(null);
+	let discardOpen = $state(false);
+	function askDiscard(d: DraftChange) {
+		discardTarget = d;
+		discardOpen = true;
+	}
+	async function confirmDiscard() {
+		const d = discardTarget;
+		discardOpen = false;
+		discardTarget = null;
+		if (d) await discard(d);
 	}
 
 	const when = (iso: string | null) =>
@@ -648,7 +663,7 @@
 												type="button"
 												disabled={wd.disabled || busy}
 												title={wd.title ?? 'Throw this change away; the live value stays'}
-												onclick={() => discard(d)}
+												onclick={() => askDiscard(d)}
 											>
 												Discard
 											</button>
@@ -1149,6 +1164,15 @@
 		/>
 	{/if}
 </Drawer>
+
+<ConfirmDrawer
+	bind:open={discardOpen}
+	title="Discard {discardTarget?.label ?? 'this change'}?"
+	body="It leaves the draft; the live value Production serves stays. Re-saving the change is the way back."
+	confirmLabel="Discard change"
+	{busy}
+	onconfirm={confirmDiscard}
+/>
 
 <style>
 	.j14-editsel {
