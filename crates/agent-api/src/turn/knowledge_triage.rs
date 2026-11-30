@@ -34,10 +34,12 @@ use crate::runtime::runner::builtin::{self, MIN_HIT_SCORE};
 use crate::state::AppState;
 use crate::strata::rag::{Hit, Layer, QueryReq};
 
-/// The whole probe's budget. The eventual `knowledge.answer` searches again (and calls the answer model); the probe
-/// must not spend the turn's latency on its own. A pack cache that is cold in the draft can miss here and the turn
-/// falls back to today's path, never an error.
-pub const PROBE_BUDGET: Duration = Duration::from_secs(5);
+/// The whole probe's budget. The eventual `knowledge.answer` searches again (and calls the answer model), but the
+/// probe must not hang a turn on a broken dependency. The first turn of a process can pay a cold draft pack refresh
+/// (the pinned packs' leaves fetched from strata, observed at ~4 s for one kind); a 5 s cap aborted exactly that
+/// refresh on the live Demo Retail turn, so the probe never saw the hit. 30 s leaves room for the refresh and stays
+/// well inside the 120 s answer budget; a probe that still misses falls back to today's path, never an error.
+pub const PROBE_BUDGET: Duration = Duration::from_secs(30);
 
 /// The words a message can open with and still be a question without a `?` ("What is your returns policy").
 const QUESTION_WORDS: &[&str] = &[
@@ -167,6 +169,11 @@ pub async fn answerable_space(
 ) -> Option<String> {
     let candidates = candidates(design);
     if candidates.is_empty() {
+        tracing::info!(
+            tenant = %tenant,
+            job = %job.key,
+            "knowledge_triage_no_candidates"
+        );
         return None;
     }
     let probe = async {
@@ -196,6 +203,19 @@ pub async fn answerable_space(
                 (key.clone(), best)
             })
             .collect();
+        let report: Vec<String> = scored
+            .iter()
+            .map(|(key, score)| match score {
+                Some(s) => format!("{key}={s:.3}"),
+                None => format!("{key}=none"),
+            })
+            .collect();
+        tracing::info!(
+            tenant = %tenant,
+            job = %job.key,
+            scores = %report.join(","),
+            "knowledge_triage_scored"
+        );
         pick(&scored, MIN_HIT_SCORE)
     };
     match tokio::time::timeout(PROBE_BUDGET, probe).await {
