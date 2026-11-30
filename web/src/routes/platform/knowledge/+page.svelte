@@ -26,12 +26,15 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Drawer from '$lib/ui/Drawer.svelte';
 	import { when } from '$lib/tenant/ui';
 	import { PACK_KEY_RE, checkCuratorDocument, provenanceText, rfc3339, splitTopics } from '$lib/pk/pk';
 	import type { Provenance } from '$lib/api/types/grounding';
 
 	const stores = new Resource<CuratorStore[]>(() => api().curatorStores());
 	const packs = new Resource<CuratorPack[]>(() => api().curatorPacks());
+	/** Client-side filter over the packs table (45+ packs is already past browsing). */
+	let packQuery = $state('');
 	/** The layers a pack can apply to: base, every industry and department (P21), retired ones left out. */
 	let layerChoices = $state<{ key: string; label: string }[]>([{ key: 'base', label: 'Base (every job)' }]);
 	async function loadLayers() {
@@ -192,6 +195,23 @@
 	}
 
 	// ---- a pack's stores (strata's subtree of its root, drafts and retired packs too)
+	// Retiring is one-way in this UI and every tenant pin outlives it: confirm before the write.
+	let retireTarget = $state<CuratorPack | null>(null);
+	let retireOpen = $state(false);
+	function requestLifecycle(p: CuratorPack, op: 'publish' | 'retire') {
+		if (op === 'retire') {
+			retireTarget = p;
+			retireOpen = true;
+			return;
+		}
+		void lifecycle(p, op);
+	}
+	async function confirmRetire() {
+		const p = retireTarget;
+		retireOpen = false;
+		retireTarget = null;
+		if (p) await lifecycle(p, 'retire');
+	}
 	let storesOf = $state<{ pin: string; data: CuratorPackStores | null; error: string | null } | null>(null);
 	async function showStores(p: CuratorPack) {
 		const pin = `${p.key}@${p.version}`;
@@ -379,11 +399,22 @@
 >
 	<LoadState resource={packs} empty="No packs yet: register one over a store tree below.">
 		{#snippet children(rows)}
+			{@const shown = packQuery.trim()
+				? rows.filter((p) => `${p.key}@${p.version}`.toLowerCase().includes(packQuery.trim().toLowerCase()))
+				: rows}
+			<div class="pkc-find">
+				<input
+					class="input"
+					bind:value={packQuery}
+					placeholder="Filter packs by key or version"
+					aria-label="Filter packs"
+				/>
+			</div>
 			<div class="tbl-wrap">
 				<table class="tbl" data-testid="pkc-packs">
 					<thead><tr><th>Pack</th><th>State</th><th>Store tree</th><th>Published</th><th></th></tr></thead>
 					<tbody>
-						{#each rows as p (`${p.key}@${p.version}`)}
+						{#each shown as p (`${p.key}@${p.version}`)}
 							{@const st = stateOf(p)}
 							<tr data-pack={`${p.key}@${p.version}`}>
 								<td class="mono">{p.key}@{p.version}</td>
@@ -400,7 +431,12 @@
 										<button class="btn sm" type="button" {...sa} onclick={() => (refFor = p)}>
 											Reference…
 										</button>
-										<button class="btn sm ghost" type="button" {...sa} onclick={() => lifecycle(p, 'retire')}>
+										<button
+											class="btn sm ghost"
+											type="button"
+											{...sa}
+											onclick={() => requestLifecycle(p, 'retire')}
+										>
 											Retire
 										</button>
 									{/if}
@@ -513,6 +549,16 @@
 	</form>
 </Card>
 
+<Drawer bind:open={retireOpen} title={`Retire ${retireTarget?.key ?? ''}@${retireTarget?.version ?? ''}?`}>
+	{#snippet sub()}<span>
+			One way from here. Existing pins keep serving; the pack stops being listed for new pins.
+		</span>{/snippet}
+	<div class="row">
+		<button class="btn" type="button" onclick={() => (retireOpen = false)}>Cancel</button>
+		<button class="btn danger" type="button" onclick={confirmRetire}>Retire pack</button>
+	</div>
+</Drawer>
+
 <style>
 	.pkc-grid {
 		display: grid;
@@ -586,5 +632,9 @@
 	}
 	.err-text {
 		color: var(--err);
+	}
+	.pkc-find {
+		margin: 0 0 10px;
+		max-width: 340px;
 	}
 </style>

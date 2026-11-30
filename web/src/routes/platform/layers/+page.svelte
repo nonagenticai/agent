@@ -106,6 +106,12 @@
 	async function choose(layer: Layer) {
 		const t = ++ticket;
 		selected = layer;
+		// A selection is a deep link: keep ?layer= in step so a copied URL reopens this layer.
+		if (typeof window !== 'undefined') {
+			const u = new URL(window.location.href);
+			u.searchParams.set('layer', layer.id);
+			window.history.replaceState(window.history.state, '', u);
+		}
 		rowsState = 'loading';
 		rows = [];
 		overrides = {};
