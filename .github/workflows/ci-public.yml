@@ -70,8 +70,11 @@ jobs:
 
   rust:
     if: ${{ !github.event.repository.private }}
-    runs-on: ubuntu-latest
-    # The suite ran 42-60 min on a 10-core ARC runner; GitHub-hosted is slower.
+    # The estate's Rust-check pool for trusted events; a FORK PR stays on GitHub-hosted,
+    # because fork code must never execute on the self-hosted pool. The suite ran 42-60 min
+    # on a 10-core ARC runner; GitHub-hosted is slower.
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'arc-large' || 'ubuntu-latest' }}
     timeout-minutes: 120
     env:
       # Drops the DWARF, which is what makes target/ multi-gigabyte.
@@ -89,6 +92,14 @@ jobs:
       - name: toolchain follows rust-toolchain.toml
         run: |
           set -euo pipefail
+          # GitHub-hosted images ship rustup; the estate's ARC runner image does not. Bootstrap
+          # only when missing, and export the cargo bin dir so every later step sees the toolchain.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup show
           rustc --version
 
