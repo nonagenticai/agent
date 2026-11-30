@@ -51,6 +51,19 @@ pub enum GateAction {
     Handover,
     Block,
     Annotate,
+    /// F-18: offer the customer a person (decides handover).
+    #[serde(rename = "offer_human")]
+    OfferHuman,
+    /// F-18: ask the customer to confirm (decides block).
+    Confirm,
+    /// F-18: redact the text and warn (decides block).
+    #[serde(rename = "redact_warn")]
+    RedactWarn,
+    /// F-18: fall back to the safe answer (decides block).
+    Fallback,
+    /// F-18: route on the answer, a hint only (decides annotate).
+    #[serde(rename = "route_hint")]
+    RouteHint,
 }
 
 /// `gte` / `lt` compare the answer's value with `threshold`; `in` fires on one of `fire_values`.
@@ -75,6 +88,10 @@ pub struct GateRule {
     /// Below this confidence the answer is unsure and the fail policy applies. null = any confidence.
     #[serde(default)]
     pub min_confidence: Option<f64>,
+    /// F-18: choice / score only. Fires only when the top answer beats the second by at least this much; an
+    /// answer under it does not fire (it is not unsure; the fail policy is untouched). null = any margin.
+    #[serde(default)]
+    pub margin: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +185,14 @@ pub fn rule_error(kind: GateType, options: &[GateOption], rule: &GateRule) -> Op
     {
         return Some("The minimum confidence is between 0 and 1 (blank: any).".to_owned());
     }
+    if let Some(m) = rule.margin
+        && !is_probability(m)
+    {
+        return Some("The margin is between 0 and 1 (blank: any).".to_owned());
+    }
+    if rule.margin.is_some() && kind == GateType::Noul {
+        return Some("A margin only applies to choice and score questions.".to_owned());
+    }
     if rule.fire_when == FireWhen::In {
         if kind != GateType::Choice {
             return Some("“in” only applies to choice questions.".to_owned());
@@ -216,6 +241,7 @@ pub fn normalise_rule(rule: &GateRule) -> GateRule {
             None
         },
         min_confidence: finite(rule.min_confidence),
+        margin: finite(rule.margin),
     }
 }
 
@@ -373,6 +399,7 @@ mod tests {
             threshold: None,
             fire_values: None,
             min_confidence: None,
+            margin: None,
         }
     }
 
@@ -523,6 +550,7 @@ mod tests {
             threshold: Some(0.5),
             fire_values: None,
             min_confidence: Some(f64::NAN),
+            margin: None,
         };
         assert_eq!(
             normalise_rule(&messy),

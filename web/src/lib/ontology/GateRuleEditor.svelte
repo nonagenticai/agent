@@ -1,7 +1,8 @@
 <script lang="ts">
 	// Gate rule editor (fire_when): gte / lt compare the answer's value with a threshold, `in` fires on
-	// chosen options; an optional minimum confidence makes a weaker answer “unsure” (its fail policy applies). Used by
-	// J7 (tenant refinement → D54 draft) and P14 (template rule). The parent saves; this edits a local copy.
+	// chosen options; an optional minimum confidence makes a weaker answer “unsure” (its fail policy applies), and a
+	// choice / score margin makes a near-tie not fire. Used by J7 (tenant refinement → D54 draft) and P14 (template
+	// rule). The parent saves; this edits a local copy.
 	import { untrack } from 'svelte';
 	import type { GateOption, GateRule, GateType } from '$lib/api/types/ontology';
 	import { normaliseRule, ruleError, ruleSummary } from './gateRules';
@@ -31,6 +32,7 @@
 	let op = $state<GateRule['fire_when']>('gte');
 	let threshold = $state('');
 	let minConf = $state('');
+	let margin = $state('');
 	let values = $state<string[]>([]);
 	$effect(() => {
 		void rule;
@@ -38,6 +40,7 @@
 			op = rule.fire_when;
 			threshold = rule.threshold == null ? '' : String(rule.threshold);
 			minConf = rule.min_confidence == null ? '' : String(rule.min_confidence);
+			margin = rule.margin == null ? '' : String(rule.margin);
 			values = [...(rule.fire_values ?? [])];
 		});
 	});
@@ -48,6 +51,7 @@
 			threshold: num(threshold),
 			fire_values: values,
 			min_confidence: num(minConf),
+			margin: num(margin),
 		}),
 	);
 	const err = $derived(ruleError({ type, options }, next));
@@ -97,7 +101,26 @@
 				{disabled}
 			/>
 		</label>
+		{#if type !== 'noul'}
+			<label class="gre-f">
+				<span class="label">Margin</span>
+				<input
+					class="input mono gre-n"
+					type="number"
+					step="0.05"
+					min="0"
+					max="1"
+					placeholder="any"
+					aria-label="{id} margin"
+					bind:value={margin}
+					{disabled}
+				/>
+			</label>
+		{/if}
 	</div>
+	{#if type !== 'noul'}
+		<p class="gre-hint muted">Fires only when the top answer beats the second by at least this much.</p>
+	{/if}
 	{#if op === 'in'}
 		<fieldset class="gre-vals" {disabled}>
 			<legend class="label">Answers that fire</legend>
@@ -181,6 +204,10 @@
 		font-size: 12.5px;
 	}
 	.gre-why {
+		font-size: 12px;
+	}
+	.gre-hint {
+		margin: 0;
 		font-size: 12px;
 	}
 </style>

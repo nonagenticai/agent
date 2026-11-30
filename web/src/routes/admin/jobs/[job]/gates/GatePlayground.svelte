@@ -7,10 +7,20 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import { ApiError } from '$lib/api/errors';
-	import type { GateEvaluation, GateRunPoint } from '$lib/api/types/ontology';
-	import { ACTION_TEXT, DECISION_TEXT, RUN_POINT_LABEL, ruleSummary } from '$lib/ontology/gateRules';
+	import type { GateAction, GateEvaluation, GateRunPoint } from '$lib/api/types/ontology';
+	import { ACTION_TEXT, DECISION_TEXT, RUN_POINT_LABEL, decide, ruleSummary } from '$lib/ontology/gateRules';
 
 	let { tick = null }: { tick?: unknown } = $props();
+
+	/** F-18: colour by the DECISION the action yields, not by its name (offer_human is a handover, etc.). */
+	const actionVariant = (action: GateAction | null) =>
+		action == null
+			? 'muted'
+			: decide([action]) === 'handover'
+				? 'err'
+				: decide([action]) === 'block'
+					? 'warn'
+					: 'accent';
 
 	const SAMPLES: { label: string; point: GateRunPoint; text: string; tool?: string }[] = [
 		{
@@ -176,7 +186,7 @@
 									{:else if a.fired}
 										<Chip
 											text="fired · {a.action}"
-											variant={a.action === 'annotate' ? 'accent' : a.action === 'block' ? 'warn' : 'err'}
+											variant={actionVariant(a.action)}
 											title={a.action ? ACTION_TEXT[a.action] : undefined}
 										/>
 									{:else}

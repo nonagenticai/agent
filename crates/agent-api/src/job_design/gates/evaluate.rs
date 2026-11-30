@@ -4,8 +4,9 @@
 //! - Measure: noul p(true) (value `true` when ≥ 0.5, confidence `max(p, 1 − p)`); choice the top confidence (value
 //!   the chosen key); score the 1-based level (value `round(level)`).
 //! - [`apply_rule`]: below `min_confidence` the answer is unsure: it never fires, and a fail-closed question hands
-//!   over. Otherwise `gte` / `lt` compare the measure with the threshold, `in` checks the chosen key.
-//! - [`decide`]: any handover beats any block beats allow (`annotate` never changes the decision).
+//!   over. An answer under the rule's `margin` (choice / score) does not fire either, but is not unsure. Otherwise
+//!   `gte` / `lt` compare the measure with the threshold, `in` checks the chosen key.
+//! - [`decide`]: any handover beats any block beats allow (`annotate` / `route_hint` never change the decision).
 //! - Failure (timeout, non-2xx, bad body, an unreadable secret the caller reports with [`PointResult::failed`]):
 //!   `failed_closed` (decision handover, `deciding` = the closed keys) when an asked question fails closed, else
 //!   `failed_open` (allow). Unbound provider: every question `skipped`, decision allow.
@@ -35,6 +36,8 @@ pub struct RawAnswer {
     /// noul: p(true); choice: confidence; score: level.
     pub measure: f64,
     pub confidence: f64,
+    /// F-18: choice / score: the top probability minus the second-highest; noul: null.
+    pub margin: Option<f64>,
 }
 
 /// What a rule made of one answer (web `applyRule`'s result).
@@ -60,6 +63,15 @@ pub fn apply_rule(
             action: (fail == GateFail::Closed).then_some(GateAction::Handover),
         };
     }
+    // F-18: an answer whose top probability beats the second by less than the rule's margin does not fire. It is
+    // not "unsure": the fail policy is untouched.
+    if rule.margin.is_some_and(|m| a.margin.unwrap_or(0.0) < m) {
+        return RuleOutcome {
+            fired: false,
+            unsure,
+            action: None,
+        };
+    }
     let fired = match (rule.fire_when, rule.threshold) {
         (GateFireWhen::In, _) => rule
             .fire_values
@@ -77,17 +89,40 @@ pub fn apply_rule(
     }
 }
 
-/// Web `decide`: any handover, then any block, else allow.
+/// Web `decide`: any handover, then any block, else allow (F-18: `offer_human` decides handover; `confirm`,
+/// `redact_warn` and `fallback` decide block; `route_hint` joins `annotate`).
 pub fn decide(actions: impl IntoIterator<Item = Option<GateAction>>) -> GateDecision {
     let mut d = GateDecision::Allow;
     for a in actions.into_iter().flatten() {
         match a {
-            GateAction::Handover => return GateDecision::Handover,
-            GateAction::Block => d = GateDecision::Block,
-            GateAction::Annotate => {}
+            GateAction::Handover | GateAction::OfferHuman => return GateDecision::Handover,
+            GateAction::Block
+            | GateAction::Confirm
+            | GateAction::RedactWarn
+            | GateAction::Fallback => d = GateDecision::Block,
+            GateAction::Annotate | GateAction::RouteHint => {}
         }
     }
     d
+}
+
+/// F-18: an answer's margin: its top probability minus the second-highest (one option's margin is its own
+/// probability); `None` without a finite probability.
+fn answer_margin(probabilities: &BTreeMap<String, f64>) -> Option<f64> {
+    let (mut top, mut second) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in probabilities.values().copied().filter(|p| p.is_finite()) {
+        if p > top {
+            second = top;
+            top = p;
+        } else if p > second {
+            second = p;
+        }
+    }
+    if !top.is_finite() {
+        return None;
+    }
+    let second = if second.is_finite() { second } else { 0.0 };
+    Some(top - second)
 }
 
 /// The rule measure of a Laya answer.
@@ -97,22 +132,31 @@ pub fn raw_answer(q: &EffGateQuestion, a: &LayaAnswer) -> RawAnswer {
             value: if *p_true >= 0.5 { "true" } else { "false" }.to_owned(),
             measure: *p_true,
             confidence: p_true.max(1.0 - p_true),
+            margin: None,
         },
         LayaAnswer::Choice {
-            choice, confidence, ..
+            choice,
+            confidence,
+            probabilities,
+            ..
         } => RawAnswer {
             value: choice.clone(),
             measure: *confidence,
             confidence: *confidence,
+            margin: answer_margin(probabilities),
         },
         LayaAnswer::Score {
-            level, confidence, ..
+            level,
+            confidence,
+            probabilities,
+            ..
         } => {
             let n = q.options.len().max(1) as f64;
             RawAnswer {
                 value: (level.round().clamp(1.0, n) as u64).to_string(),
                 measure: *level,
                 confidence: *confidence,
+                margin: answer_margin(probabilities),
             }
         }
     }
@@ -288,7 +332,19 @@ impl PointResult {
         let mut r = Self::empty(decide(answers.iter().map(|a| a.action)), Outcome::Answered);
         r.deciding = answers
             .iter()
-            .filter(|a| matches!(a.action, Some(GateAction::Handover | GateAction::Block)))
+            .filter(|a| {
+                matches!(
+                    a.action,
+                    Some(
+                        GateAction::Handover
+                            | GateAction::OfferHuman
+                            | GateAction::Block
+                            | GateAction::Confirm
+                            | GateAction::RedactWarn
+                            | GateAction::Fallback
+                    )
+                )
+            })
             .map(|a| a.gate.clone())
             .collect();
         r.measures = questions
@@ -363,4 +419,121 @@ pub async fn evaluate(
     };
     r.latency_ms = started.elapsed().as_millis() as u64;
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A choice question with three visible options (the JSON shape `library::eff_gate` produces).
+    fn eff_choice() -> EffGateQuestion {
+        serde_json::from_value(json!({
+            "key": "C1", "group": "base", "layer": "base", "point": "P1", "type": "choice",
+            "question": "Which theme is the customer in?",
+            "options": [
+                {"key": "issue", "label": "Issue", "description": "", "generated": false,
+                 "base_label": "Issue", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "need_change", "label": "Need change", "description": "", "generated": false,
+                 "base_label": "Need change", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "other", "label": "Other", "description": "", "generated": false,
+                 "base_label": "Other", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "", "threshold_value": null, "fail": "open", "safety": false,
+            "effect": "", "rule": {"fire_when": "in", "threshold": null, "fire_values": ["issue"],
+                                   "min_confidence": null},
+            "action": "block", "tools": null, "origin": "platform", "updated_by": null,
+            "updated_at": "2026-10-22T00:00:00Z", "base_threshold_value": null, "threshold_refined": false,
+            "base_rule": {"fire_when": "in", "threshold": null, "fire_values": ["issue"],
+                          "min_confidence": null},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+        }))
+        .expect("EffGateQuestion")
+    }
+
+    fn rule_in(margin: Option<f64>) -> GateRule {
+        GateRule {
+            fire_when: GateFireWhen::In,
+            threshold: None,
+            fire_values: Some(vec!["issue".to_owned()]),
+            min_confidence: None,
+            margin,
+        }
+    }
+
+    /// F-18: every action maps to its decision (offer_human → handover; confirm / redact_warn / fallback → block;
+    /// route_hint joins annotate).
+    #[test]
+    fn decides_every_gate_action() {
+        use GateAction::*;
+        for (action, want) in [
+            (Handover, GateDecision::Handover),
+            (OfferHuman, GateDecision::Handover),
+            (Block, GateDecision::Block),
+            (Confirm, GateDecision::Block),
+            (RedactWarn, GateDecision::Block),
+            (Fallback, GateDecision::Block),
+            (Annotate, GateDecision::Allow),
+            (RouteHint, GateDecision::Allow),
+        ] {
+            assert_eq!(decide([Some(action)]), want, "{action:?}");
+        }
+        assert_eq!(
+            decide([Some(RouteHint), Some(Confirm), None]),
+            GateDecision::Block,
+            "an annotate-strength action never masks a block beside it"
+        );
+        assert_eq!(
+            decide([Some(OfferHuman), Some(Confirm)]),
+            GateDecision::Handover
+        );
+    }
+
+    /// F-18: the margin is top probability − second-highest; a rule margin above it stops the question firing,
+    /// without calling the answer unsure (the fail policy is untouched); at or above it, it fires.
+    #[test]
+    fn margin_below_the_rule_does_not_fire() {
+        let q = eff_choice();
+        let a = raw_answer(
+            &q,
+            &LayaAnswer::Choice {
+                choice: "issue".to_owned(),
+                probabilities: BTreeMap::from([
+                    ("issue".to_owned(), 0.5),
+                    ("need_change".to_owned(), 0.25),
+                    ("other".to_owned(), 0.25),
+                ]),
+                confidence: 0.5,
+            },
+        );
+        assert_eq!(a.margin, Some(0.25), "top 0.5 − second 0.25");
+        let under = apply_rule(&rule_in(Some(0.3)), &a, GateFail::Closed, GateAction::Block);
+        assert_eq!(
+            (under.fired, under.unsure, under.action),
+            (false, false, None),
+            "under the margin: no fire, not unsure, fail closed does not hand over"
+        );
+        let at = apply_rule(&rule_in(Some(0.25)), &a, GateFail::Open, GateAction::Block);
+        assert_eq!(
+            (at.fired, at.action),
+            (true, Some(GateAction::Block)),
+            "at the margin fires"
+        );
+        assert!(
+            apply_rule(&rule_in(Some(0.2)), &a, GateFail::Open, GateAction::Block).fired,
+            "above the margin fires"
+        );
+        assert!(
+            apply_rule(&rule_in(None), &a, GateFail::Open, GateAction::Block).fired,
+            "no margin: any answer fires"
+        );
+        assert_eq!(answer_margin(&BTreeMap::new()), None);
+        assert_eq!(
+            answer_margin(&BTreeMap::from([("issue".to_owned(), 0.6)])),
+            Some(0.6),
+            "one option's margin is its own probability"
+        );
+    }
 }
