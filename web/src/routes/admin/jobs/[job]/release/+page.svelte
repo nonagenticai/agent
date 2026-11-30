@@ -520,6 +520,11 @@
 							.join('; ')
 					: 'The selection or the platform layers compile to a different bundle'}
 			/>
+			<span class="muted small">
+				{s.newer_pins.length
+					? `${s.newer_pins.length} template ${s.newer_pins.length === 1 ? 'layer has' : 'layers have'} a newer tag; the next cut can adopt ${s.newer_pins.length === 1 ? 'it' : 'them'}.`
+					: 'The draft compiles to a different bundle than the live release.'}
+			</span>
 		{/if}
 		{#if s.draft_hash}<span class="muted small">
 				Draft compiles to <TechDetail><span class="mono">{s.draft_hash}</span></TechDetail>
