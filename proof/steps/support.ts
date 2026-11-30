@@ -47,6 +47,24 @@ export interface Journey {
   knowledge: KnowledgePick;
   /** A passage of the corpus that carries a bare host, for AW-2; null when none does. */
   link: KnowledgePick | null;
+  /** The disclosed fixture discovery uploaded (owner decision 2026-11-30); null when none was needed. */
+  link_fixture?: {
+    store: string;
+    kind: { stage: string; kind: string };
+    document: string | null;
+    title: string | null;
+    sha256: string;
+  } | null;
+  /** The gates provider binding discovery found or made. */
+  gates?: {
+    bound: boolean;
+    provider_id?: string;
+    model?: string | null;
+    created?: boolean;
+    reason?: string;
+  };
+  /** The operator's message for the gate scenario (`PROOF_GATE_TEXT`); null when unset. */
+  gate_message?: string | null;
   admin: { sub: string; super_admin: boolean };
   idp: { kind: 'fake'; url: string } | { kind: 'keycloak'; issuer: string };
   provisioned?: string[];

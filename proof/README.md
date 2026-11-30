@@ -53,7 +53,7 @@ damaged") and a request for a person (filtered before the turn runtime) keep
 their path. The route is design-driven: the space and its knowledge kinds are the
 tenant's own.
 
-Two product-route writes are allowed, and only with `PROOF_PROVISION=1`:
+Product-route writes are allowed, and only with `PROOF_PROVISION=1`:
 
 - **pin platform packs** to knowledge kinds (`PROOF_PACKS='support/policy.returns=retail/eu-consumer-law@3'`,
   comma-separated or a JSON object). No pack is named in code; the operator gives
@@ -63,10 +63,22 @@ Two product-route writes are allowed, and only with `PROOF_PROVISION=1`:
 - **create the job's TEST customer web-chat binding** (Turnstile off, identity off),
   the binding the draft answers on — a published binding answers from the release,
   which does not carry the proof's corpus.
+- **upload the one disclosed link fixture** (`fixtures/link-fixture.md`, owner
+  decision 2026-11-30): the demo corpus carries no bare host, so AW-2 could only ever
+  be `not_covered`. Discovery idempotently ensures a leaf store (`PROOF_FIXTURE_STORE`,
+  default `proof.link`), uploads the document, and binds it to `PROOF_FIXTURE_KIND`
+  (default `orientation/faq.general`). It is the only knowledge write; the question,
+  passage and host are still read from the live retrieval, and the journey records
+  the store, kind and sha256.
+- **bind the tenant's `gates` provider slot** to the platform Laya provider (owner
+  decision 2026-11-30) when it is unbound and `PROOF_LAYA_KEY` is supplied. Gates
+  have no inference-router fallback: unbound, every question is skipped and no gate
+  can fire, so AC-1 could only be `not_covered`. The key is sent once and never
+  logged; the journey records the binding.
 
-No tenant is created, no document is uploaded, no row is inserted, and no release
-is cut. If the tenant's corpus yields no question for any required kind, discovery
-stops with `no_answerable_knowledge` — never a vacuous run.
+No tenant is created and no row is inserted directly; every write above is a
+product route. If the tenant's corpus yields no question for any required kind,
+discovery stops with `no_answerable_knowledge` — never a vacuous run.
 
 ## What is where
 
@@ -78,7 +90,8 @@ features/zz-agent-console.feature AC-1 (case verdicts table at 390x844)
 steps/                           playwright-bdd step definitions + support.ts
 lean/AgentModel.lean             scrub + tokenizer model, length lemmas, axioms audit
 lean/NegativeControl.lean        must be refused
-vectors/agent-vectors.json       shared with reply.rs, human.rs and the web vitest
+vectors/agent-vectors.json       shared with reply.rs, human.rs, routes/cases.rs and the web vitest
+fixtures/link-fixture.md         the one disclosed AW-2 document (owner decision 2026-11-30)
 bdd-generate.{sh,py}             generation from inside the bdd pod (trusted lane)
 run.mjs                          discover -> generate -> run -> Lean -> ATTESTATION
 forward.sh                       exposes bdd (6313), lean (8812), keycloak, licenses
@@ -104,15 +117,18 @@ export AGENT_URL=https://agent.nonagentic.ai
 export PROOF_ADMIN_EMAIL=… PROOF_ADMIN_PASSWORD=…
 export PROOF_ADMIN_TOKEN=$(node proof/login-token.mjs)
 
-# 3. discover (read-only), then optionally provision and re-discover.
+# 3. discover (read-only), then provision and re-discover.
 export PROOF_TENANT=01a15961-d6af-73cc-a4c3-8dbce7e951b6 PROOF_SA_TOKEN=$PROOF_ADMIN_TOKEN
 node proof/discover.mjs
 PROOF_PROVISION=1 PROOF_PACKS='support/policy.returns=retail/eu-consumer-law@3' \
+  PROOF_LAYA_KEY=<the platform Laya licence token, from agent-secrets> \
   node proof/discover.mjs
 
 # 4. the proof
 export LEAN_TOKEN=…           # a licence token lean4-prover accepts (60 min is enough)
 export AGENT_URL=https://agent.nonagentic.ai
+export PROOF_GATE_TEXT='The charger caught fire and burned my hand.'   # trips the tenant's own P1 gate
+export PROOF_REQUIRE=AW-1,AW-2,AW-3,AW-4,AC-1a,AC-1                   # a required gap fails the run
 proof/bdd-generate.sh         # trusted lane; writes target/proof/package.zip + bdd-meta.json
 node proof/run.mjs
 ```
@@ -139,7 +155,11 @@ One stdout line, `ATTESTATION <json>` (schema `agent-proof/1`), and the same JSO
 
 - every acceptance scenario present and `pass` — or `not_covered` with the reason
   the tenant's own data gave (AW-2 when the corpus has no bare host; AC-1 when no
-  case renders a verdict row). A skip is never a pass, and never invented;
+  case renders a verdict row). A skip is never a pass, and never invented. With
+  `PROOF_REQUIRE=AW-1,…,AC-1`, a listed scenario that is missing, `not_covered` or
+  failed fails the run; a required AW-2 also fails when the journey has no link host;
+- AC-1a's recorded gate case is fetched after the suite and must carry a `gate`
+  timeline event with at least one verdict row (the gate-log projection);
 - the knowledge answer repeats a four-word run of the passage the tenant's own
   retriever returned — a failure fallback or handover notice cannot, so a vacuous
   "no markers" pass is impossible;
@@ -163,7 +183,7 @@ One stdout line, `ATTESTATION <json>` (schema `agent-proof/1`), and the same JSO
   its own feature + steps, which are the oracle.
 - **The console scenario needs a real login on Keycloak.** The app keeps its tokens
   in memory, so the step drives the real form (`PROOF_ADMIN_EMAIL`,
-  `PROOF_ADMIN_PASSWORD`) and then sets `sessionStorage['agent-active-tenant']` for a
+  `PROOF_ADMIN_PASSWORD`) and then sets `localStorage['agent-active-tenant']` for a
   super_admin. On the fake IdP it uses the cookies instead.
 - **Lean auth.** `Authorization: Bearer <licence token>`. Either pass a pre-minted
   `LEAN_TOKEN`, or set `CLIENT_ID`/`CLIENT_SECRET_FILE`/`MINT_TENANT`/`MINT_APP`/

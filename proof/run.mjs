@@ -19,7 +19,7 @@
  * when a gating check fails (2 for a crash).
  */
 
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -76,7 +76,35 @@ const WEBCHAT_TITLES = [
 ];
 const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
-const ACCEPTANCE_TITLES = SKIP_CONSOLE ? [...WEBCHAT_TITLES] : [...WEBCHAT_TITLES, CONSOLE_TITLE];
+const GATE_TITLE = 'A safety message makes the gate hand over';
+const ACCEPTANCE_TITLES = SKIP_CONSOLE
+  ? [...WEBCHAT_TITLES, GATE_TITLE]
+  : [...WEBCHAT_TITLES, GATE_TITLE, CONSOLE_TITLE];
+
+// `PROOF_REQUIRE=AW-1,AW-2,...` names the scenarios a run must CLOSE. A required scenario that is missing,
+// not_covered or failed fails the run, so a silent gap cannot be read as green; a `not_covered` outside the list
+// stays an honest recorded gap.
+const REQUIRED_IDS = {
+  'AW-1': WEBCHAT_TITLES[0],
+  'AW-2': WEBCHAT_TITLES[1],
+  'AW-3': WEBCHAT_TITLES[2],
+  'AW-4': WEBCHAT_TITLES[3],
+  'AC-1a': GATE_TITLE,
+  'AC-1': CONSOLE_TITLE,
+};
+function requiredScenarios() {
+  return env('PROOF_REQUIRE', '')
+    .split(/[;,]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((id) => {
+      const title = REQUIRED_IDS[id];
+      if (!title) {
+        throw new Error(`PROOF_REQUIRE names an unknown scenario ${id} (known: ${Object.keys(REQUIRED_IDS).join(', ')})`);
+      }
+      return { id, title };
+    });
+}
 
 // The `#print axioms` lines the model carries. A rename here fails the check.
 const MODEL_THEOREMS = [
@@ -95,6 +123,12 @@ const MODEL_THEOREMS = [
   'Agent.triage_requires_question',
   'Agent.triage_requires_hit',
   'Agent.triage_answers',
+  'Agent.gate_word_allow',
+  'Agent.gate_word_block',
+  'Agent.gate_word_handover',
+  'Agent.gate_decide_handover_beats_block',
+  'Agent.gate_decide_block',
+  'Agent.gate_decide_allow',
 ];
 
 // Lean's core admits these; anything else (notably `sorryAx`) is refused.
@@ -568,6 +602,17 @@ function assembleLean(model, vectors) {
     );
     axiomNames.push(name);
   }
+  for (const [i, v] of (vectors.gate ?? []).entries()) {
+    const name = `gate_vec_${i}`;
+    lines.push(`theorem ${name} : Agent.gateVerdictWord .${v.decision} = "${v.word}" := by decide`);
+    axiomNames.push(name);
+  }
+  for (const [i, v] of (vectors.gateDecide ?? []).entries()) {
+    const name = `gate_decide_vec_${i}`;
+    const list = (v.input ?? []).map((d) => `.${d}`).join(', ');
+    lines.push(`theorem ${name} : Agent.gateDecide [${list}] = .${v.expected} := by decide`);
+    axiomNames.push(name);
+  }
   for (const name of axiomNames) lines.push(`#print axioms ${name}`);
   return { source: lines.join('\n'), axiomNames };
 }
@@ -701,6 +746,7 @@ async function main() {
     .map((name) => path.join(PROOF_ROOT, 'steps', name));
 
   const failures = [];
+  const required = requiredScenarios();
   const attestation = {
     schema: 'agent-proof/1',
     target: AGENT_URL,
@@ -738,6 +784,10 @@ async function main() {
             emails: journey.link.expected.emails,
           }
         : null,
+      link_fixture: journey.link_fixture ?? null,
+      gates: journey.gates ?? null,
+      gate_message: journey.gate_message ?? null,
+      required: required.map((r) => r.id),
     },
     console_scenario: SKIP_CONSOLE ? 'not_covered' : 'included',
   };
@@ -811,6 +861,44 @@ async function main() {
           );
         }
       }
+    }
+    // A required scenario must CLOSE; a recorded not_covered outside the list stays an honest gap.
+    for (const { id, title } of required) {
+      const scenario = attestation.bdd.acceptance.find((s) => s.title === title);
+      if (!scenario) {
+        failures.push(`bdd: required ${id} "${title}" is missing from the suite`);
+      } else if (scenario.status === 'not_covered') {
+        failures.push(`bdd: required ${id} "${title}" is not_covered: ${scenario.reason}`);
+      }
+    }
+    if (required.some((r) => r.id === 'AW-2') && !journey.link?.expected?.hosts?.length) {
+      failures.push('proof: required AW-2 but the journey carries no link host');
+    }
+    if (required.some((r) => r.id === 'AC-1') && SKIP_CONSOLE) {
+      failures.push('proof: required AC-1 but the console scenario was skipped');
+    }
+    // The gate scenario records the case it created; its J20 timeline must carry a verdict row (the gate log
+    // projection), which is exactly what the fix added.
+    const gateCaseFile = path.join(WORK_DIR, '.proof-gate-case.json');
+    if (existsSync(gateCaseFile)) {
+      const recorded = JSON.parse(await readFile(gateCaseFile, 'utf8'));
+      const token = env('PROOF_ADMIN_TOKEN', '') || env('PROOF_SA_TOKEN', '');
+      try {
+        const response = await fetch(
+          `${AGENT_URL}/api/jobs/${journey.job}/cases/${encodeURIComponent(recorded.case_id)}`,
+          { headers: { authorization: `Bearer ${token}`, 'x-active-tenant-id': journey.tenant } },
+        );
+        const detail = await response.json();
+        const gate = (detail.timeline ?? []).find(
+          (e) => e.kind === 'gate' && (e.verdicts ?? []).length > 0,
+        );
+        attestation.gate_case = { case_id: recorded.case_id, verdicts: gate?.verdicts?.length ?? 0 };
+        if (!gate) failures.push(`bdd: the recorded gate case ${recorded.case_id} carries no verdict row`);
+      } catch (error) {
+        failures.push(`bdd: reading the recorded gate case failed: ${error.message}`);
+      }
+    } else if (required.some((r) => r.id === 'AC-1a')) {
+      failures.push('proof: required AC-1a but no gate case was recorded');
     }
   } catch (error) {
     failures.push(`bdd: ${error.message}`);

@@ -3,6 +3,8 @@
  * phone width (phone-stack.css). The admin signs in through the fake IdP's real
  * PKCE flow against the platform-stack smoke's journey.
  */
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { createBdd } from 'playwright-bdd';
 import { expect, test } from '@playwright/test';
 import { J, notCovered, signInAdmin } from './support';
@@ -15,6 +17,31 @@ Given('I am signed in to the console as the tenant admin', async ({ page }) => {
 });
 
 Given('I open a case with gate verdicts', async ({ page }) => {
+  // The gate scenario records the case its handover created: judge THIS run's case, not whatever is on the list.
+  const recorded = (() => {
+    try {
+      return JSON.parse(
+        readFileSync(path.join(process.cwd(), '.proof-gate-case.json'), 'utf8'),
+      ) as { case_id?: string };
+    } catch {
+      return null;
+    }
+  })();
+  if (recorded?.case_id) {
+    try {
+      await page.goto(`/admin/jobs/${J().job}/cases/${recorded.case_id}`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 20_000,
+      });
+      await page.waitForTimeout(800);
+      await page
+        .locator('details')
+        .evaluateAll((ds) => ds.forEach((d) => ((d as HTMLDetailsElement).open = true)));
+      if ((await page.locator('.verdicts tbody tr').count()) >= 1) return;
+    } catch {
+      /* fall through to the scan below */
+    }
+  }
   const links = page.locator('a[href*="/cases/"]');
   try {
     await expect(links.first()).toBeVisible({ timeout: 60_000 });

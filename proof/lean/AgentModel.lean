@@ -427,6 +427,49 @@ example : isQuestion ['M','y',' ','p','a','r','c','e','l',' ','a','r','r','i','v
 example : isQuestion ['W','h','a','t',' ','i','s',' ','y','o','u','r',' ','p','o','l','i','c','y'] = true := by
   decide
 
+/-! ## Gate verdicts
+
+A gate's `case_event` stores ids and codes only; the case page reads the stored decision as a word
+and the point's decision as the worst of its questions' actions (handover beats block beats allow). -/
+
+/-- What one gate point decided. -/
+inductive GateDecision where
+  | allow
+  | block
+  | handover
+  deriving DecidableEq, Repr
+
+/-- The case page's word: `allow` shows as `pass` (a stored decision is the wire's `allow`). -/
+def gateVerdictWord : GateDecision → String
+  | .allow => "pass"
+  | .block => "block"
+  | .handover => "handover"
+
+/-- One point's decision: any handover, then any block, else allow. -/
+def gateDecide : List GateDecision → GateDecision
+  | [] => .allow
+  | d :: ds =>
+    match gateDecide ds with
+    | .handover => .handover
+    | .block => if d == .handover then .handover else .block
+    | .allow => d
+
+theorem gate_word_allow : gateVerdictWord .allow = "pass" := rfl
+
+theorem gate_word_block : gateVerdictWord .block = "block" := rfl
+
+theorem gate_word_handover : gateVerdictWord .handover = "handover" := rfl
+
+/-- Any handover in the point's answers decides the point, whatever the others say. -/
+theorem gate_decide_handover_beats_block :
+    gateDecide [.block, .handover] = .handover := by decide
+
+/-- A block with no handover decides the point. -/
+theorem gate_decide_block : gateDecide [.allow, .block, .allow] = .block := by decide
+
+/-- Allowing questions leave the point allowed. -/
+theorem gate_decide_allow : gateDecide [.allow, .allow] = .allow := by decide
+
 /-! ## Axiom audit
 
 `POST /api/check` answers `valid: true` for exit 0 with no error, and a proof hole is only a
@@ -448,5 +491,11 @@ core admits). A theorem renamed here without updating `proof/run.mjs` fails the 
 #print axioms triage_requires_question
 #print axioms triage_requires_hit
 #print axioms triage_answers
+#print axioms gate_word_allow
+#print axioms gate_word_block
+#print axioms gate_word_handover
+#print axioms gate_decide_handover_beats_block
+#print axioms gate_decide_block
+#print axioms gate_decide_allow
 
 end Agent

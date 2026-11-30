@@ -14,6 +14,8 @@
  * no login and no typed lookup key — the customer never types an id (owner KYC
  * ruling 2026-10-26).
  */
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { createBdd } from 'playwright-bdd';
 import { expect, test, type Page } from '@playwright/test';
 import { adminHeaders, J, notCovered, saveAnswer, webchatUrl } from './support';
@@ -270,4 +272,45 @@ Then('the answer is a handover notice', () => {
 Then('the answer is not a handover notice', async () => {
   const texts = await chat.locator('.msg.assistant').allInnerTexts();
   expect(texts.slice(before).join('\n')).not.toMatch(/passed this conversation to a colleague/i);
+});
+
+// ---- AC-1a: a real P1 gate handover -------------------------------------------------------------
+
+Given('the tenant\'s request gate can answer', () => {
+  if (!J().gates?.bound) {
+    notCovered(
+      `no Laya provider is bound for gates (${J().gates?.reason ?? 'unbound'}), so no gate can fire`,
+    );
+  }
+  if (!J().gate_message) {
+    notCovered('PROOF_GATE_TEXT is not set: the proof has no message to trip the gate with');
+  }
+});
+
+When('I ask the proof gate message', async ({}) => {
+  await ask(J().gate_message ?? '');
+});
+
+Then('the handover case is recorded', async ({}) => {
+  // The job's newest case is the one this turn created (the P1 handover). Its id is what J20 opens, so the console
+  // scenario judges THIS run's case rather than scanning whatever is on the list.
+  const response = await fetch(`${J().api_url}/api/jobs/${J().job}/cases?limit=5`, {
+    headers: await adminHeaders(),
+  });
+  expect(response.status, 'GET the job cases').toBe(200);
+  const body = (await response.json()) as { items?: Record<string, unknown>[] };
+  const fresh = (body.items ?? []).find((c) => {
+    const at = Date.parse(String(c.started_at ?? c.updated_at ?? ''));
+    return Number.isFinite(at) && at >= askedAt - 5_000;
+  });
+  expect(fresh, 'a case created by the gate turn').toBeTruthy();
+  expect(String(fresh?.escalation_reason ?? ''), 'the gate blocked the turn').toBe('gate_blocked');
+  const caseId = String(fresh?.case_id ?? '');
+  expect(caseId, 'the case id').toMatch(/^CS-\d+$/);
+  writeFileSync(
+    path.join(process.cwd(), '.proof-gate-case.json'),
+    JSON.stringify({ case_id: caseId, at: new Date().toISOString() }),
+    'utf8',
+  );
+  test.info().annotations.push({ type: 'agent-proof', description: `gate case ${caseId}` });
 });

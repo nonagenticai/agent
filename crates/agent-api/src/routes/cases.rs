@@ -536,6 +536,21 @@ mod tests {
         assert_eq!(verdict_word("handover"), "handover");
     }
 
+    /// The shared corpus also feeds the Lean model (proof/vectors/agent-vectors.json): drift fails one side.
+    #[test]
+    fn verdict_words_match_the_shared_corpus() {
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../proof/vectors/agent-vectors.json"))
+                .unwrap();
+        let rows = corpus["gate"].as_array().expect("the gate vectors");
+        assert!(!rows.is_empty());
+        for row in rows {
+            let decision = row["decision"].as_str().expect("a decision");
+            let word = row["word"].as_str().expect("a word");
+            assert_eq!(verdict_word(decision), word, "{row}");
+        }
+    }
+
     #[test]
     fn filters_accept_the_web_values_and_refuse_others() {
         assert_eq!(env_filter(None).unwrap(), None);

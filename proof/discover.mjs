@@ -18,12 +18,19 @@
  * that is written into the repository: it is read from the tenant's corpus on the
  * run, so a different corpus asks different questions.
  *
- * With PROOF_PROVISION=1 it also performs the two idempotent product-route writes
- * a demo needs, and nothing else:
+ * With PROOF_PROVISION=1 it also performs the idempotent product-route writes a
+ * demo needs, and nothing else:
  *   - pin the platform packs named by PROOF_PACKS (no pack is named in code or docs
- *     defaults; the operator supplies the pins the tenant may search), and
- *   - create a TEST customer web-chat binding when the job has none.
- * No tenant is created, no document is uploaded, no row is inserted directly.
+ *     defaults; the operator supplies the pins the tenant may search),
+ *   - create a TEST customer web-chat binding when the job has none,
+ *   - upload the one disclosed link fixture (`proof/fixtures/link-fixture.md`) into
+ *     the `PROOF_FIXTURE_STORE` leaf and bind it to `PROOF_FIXTURE_KIND` — owner
+ *     decision 2026-11-30, so AW-2 can be proven live (no corpus carries a host),
+ *   - bind the tenant's `gates` provider slot to the platform Laya provider when
+ *     it is unbound and `PROOF_LAYA_KEY` is supplied — owner decision 2026-11-30,
+ *     so AC-1 can fire a real gate.
+ * The uploaded fixture is the only knowledge write, and every write is recorded in
+ * the journey. No tenant is created and no row is inserted directly.
  *
  *   PROOF_TENANT=<uuid> PROOF_SA_TOKEN=<bearer> node proof/discover.mjs
  *   PROOF_TENANT=<uuid> PROOF_SA_TOKEN=<bearer> PROOF_PROVISION=1 \
@@ -31,7 +38,8 @@
  *
  * Exit 0 when a journey with an answerable corpus was written; 1 otherwise.
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -54,6 +62,20 @@ const OUT = env('PROOF_JOURNEY', path.join(here, '..', 'target', 'proof', 'journ
 // Wide enough that a bare host anywhere in a kind's top chunk set is seen (AW-2), and that a
 // question in a lower chunk is still found (AW-1).
 const PASSAGES = Math.max(1, Number(env('PROOF_PASSAGES', '30')));
+
+// The owner-approved AW-2 fixture (2026-11-30): one disclosed document, uploaded through the product's own
+// knowledge route. The store and kind are operator-settable; the question, passage and host still come from the
+// live retrieval, never from this file.
+const FIXTURE_FILE = path.join(here, 'fixtures', 'link-fixture.md');
+const FIXTURE_STORE = env('PROOF_FIXTURE_STORE', 'proof.link');
+const FIXTURE_STORE_LABEL = env('PROOF_FIXTURE_STORE_LABEL', 'Proof link fixture');
+const FIXTURE_KIND = env('PROOF_FIXTURE_KIND', 'orientation/faq.general');
+// The owner-approved gate provisioning (2026-11-30): the platform Laya provider, bound when the tenant has none.
+const LAYA_KEY = env('PROOF_LAYA_KEY');
+const LAYA_URL = env('PROOF_LAYA_URL', 'https://api.nonagentic.ai/laya');
+const LAYA_MODEL = env('PROOF_LAYA_MODEL', 'jev-latest');
+// The message the AC-1 scenario sends to make a real gate fire; the operator supplies it.
+const GATE_TEXT = env('PROOF_GATE_TEXT');
 
 // The kind's own name is the query: the job's vocabulary, never a fact from this repo.
 const probeFor = (kind) => kind.split('.').filter(Boolean).pop() ?? kind;
@@ -92,18 +114,24 @@ const normalize = (text) =>
 
 const SENTENCE_END = /(?<=[.?!])\s+/;
 
-/** A passage as a person reads it: markdown headings, bullets and emphasis dropped. */
+/**
+ * A passage as a person reads it: HTML comments and markdown syntax dropped. A heading is closed with a period so a
+ * question on the line below is still a sentence of its own (`questionsIn` requires a capitalised start).
+ */
 function cleanPassage(text) {
   return String(text ?? '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/\r/g, '\n')
     .split('\n')
-    .map((line) =>
-      line
+    .map((line) => {
+      const heading = /^\s{0,3}#{1,6}\s*/.test(line);
+      const clean = line
         .replace(/^\s{0,3}#{1,6}\s*/, '')
         .replace(/^\s*[-*+]\s+/, '')
         .replace(/^\s*\d+[.)]\s+/, '')
-        .replace(/\*\*|__|`/g, ''),
-    )
+        .replace(/\*\*|__|`/g, '');
+      return heading && clean ? `${clean}.` : clean;
+    })
     .join('\n')
     .replace(/\s+/g, ' ')
     .trim();
@@ -155,6 +183,147 @@ function linkMaterial(passage) {
     hosts.add(host);
   }
   return { hosts: [...hosts], emails: [...emails] };
+}
+
+// ---- provisioning (PROOF_PROVISION only) ---------------------------------------
+
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
+/** The store tree as a flat list (`children` nests). */
+function storeTree(json) {
+  return Array.isArray(json) ? json : (json?.items ?? json?.stores ?? []);
+}
+
+function findStore(items, key) {
+  for (const it of items ?? []) {
+    if (!it || typeof it !== 'object') continue;
+    if (it.key === key) return it;
+    const child = findStore(it.children ?? [], key);
+    if (child) return child;
+  }
+  return null;
+}
+
+async function uploadFixture(storeId, filename, text) {
+  const form = new FormData();
+  form.append('file', new Blob([text], { type: 'text/markdown' }), filename);
+  form.append('language', 'en');
+  const response = await fetch(`${API}/api/knowledge/stores/${storeId}/upload`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'x-active-tenant-id': TENANT },
+    body: form,
+    signal: AbortSignal.timeout(120_000),
+  });
+  const body = await response.text();
+  if (![200, 201, 202].includes(response.status)) {
+    throw new Error(`upload ${filename} -> ${response.status}: ${body.slice(0, 500)}`);
+  }
+  return body ? JSON.parse(body) : null;
+}
+
+/**
+ * The one disclosed link fixture (owner decision 2026-11-30): ensure its leaf store exists in strata_rag, the
+ * document is ingested, and the store is bound to `PROOF_FIXTURE_KIND`. Idempotent: a second run finds all three.
+ */
+async function ensureLinkFixture(job) {
+  const text = await readFile(FIXTURE_FILE, 'utf8');
+  const hash = sha256(text);
+  let store = findStore(storeTree((await api('GET', '/api/knowledge/stores')).json), FIXTURE_STORE);
+  if (!store) {
+    store = (
+      await api('POST', '/api/knowledge/stores', {
+        key: FIXTURE_STORE,
+        label: FIXTURE_STORE_LABEL,
+        kind: 'leaf',
+      })
+    ).json;
+    console.log(`[discover] created the link fixture store ${FIXTURE_STORE}`);
+  }
+  if (!store?.strata_store_id) {
+    await api('POST', '/api/knowledge/stores/ensure', {}).catch((e) => {
+      if (!String(e.message).includes('provisioning_in_flight')) throw e;
+    });
+    const deadline = Date.now() + 120_000;
+    while (!store?.strata_store_id && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      store = findStore(storeTree((await api('GET', '/api/knowledge/stores')).json), FIXTURE_STORE);
+    }
+    if (!store?.strata_store_id) {
+      throw new Error(`the fixture store ${FIXTURE_STORE} is not bound in strata_rag`);
+    }
+  }
+  const documents = () =>
+    api('GET', `/api/knowledge/stores/${store.id}/documents?limit=50`).then((r) => itemsOf(r.json));
+  const wanted = (docs) =>
+    docs.find((d) => d.source === 'link-fixture.md' || d.title === 'link-fixture') ?? null;
+  let doc = wanted(await documents());
+  if (!doc) {
+    await uploadFixture(store.id, 'link-fixture.md', text);
+    const deadline = Date.now() + 120_000;
+    while (!doc && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      doc = wanted(await documents());
+    }
+    if (!doc) throw new Error('the link fixture was uploaded but never appeared in the store');
+  }
+  console.log(`[discover] link fixture ${FIXTURE_STORE}: ${doc ? 'present' : 'missing'} (sha256 ${hash.slice(0, 12)}…)`);
+  const [stage, kind] = FIXTURE_KIND.split('/');
+  if (!stage || !kind) throw new Error(`PROOF_FIXTURE_KIND ${FIXTURE_KIND} is not <stage>/<kind>`);
+  const row = ((await api('GET', `/api/jobs/${job}/knowledge-kinds`)).json?.rows ?? []).find(
+    (r) => r.stage === stage && r.kind === kind,
+  );
+  if (!row) throw new Error(`the fixture kind ${FIXTURE_KIND} is not a knowledge kind of ${job}`);
+  if (row.store !== FIXTURE_STORE) {
+    await api(
+      'PUT',
+      `/api/jobs/${job}/knowledge-kinds/${encodeURIComponent(stage)}/${encodeURIComponent(kind)}`,
+      { store: FIXTURE_STORE },
+    );
+    console.log(`[discover] bound ${FIXTURE_STORE} to ${FIXTURE_KIND}`);
+  }
+  return {
+    store: FIXTURE_STORE,
+    store_id: store.id,
+    kind: { stage, kind },
+    document: doc?.id ?? null,
+    title: doc?.title ?? null,
+    sha256: hash,
+    text,
+  };
+}
+
+/**
+ * Bind the tenant's `gates` provider slot (owner decision 2026-11-30). Gates have no inference-router fallback:
+ * with no Laya provider bound, every gate question is skipped and no gate can fire. The key is operator-supplied
+ * (`PROOF_LAYA_KEY`), sent once and never logged.
+ */
+async function ensureGatesProvider() {
+  const uses = (await api('GET', '/api/providers')).json?.uses ?? [];
+  const bound = uses.find((u) => u.use === 'gates' && u.provider_id);
+  if (bound) return { bound: true, provider_id: bound.provider_id, model: bound.model, created: false };
+  if (!PROVISION || !LAYA_KEY) {
+    console.log('[discover] gates are unbound and PROOF_LAYA_KEY is not supplied: no gate can fire');
+    return { bound: false, reason: 'no Laya provider bound' };
+  }
+  const providers = itemsOf((await api('GET', '/api/providers')).json?.providers);
+  let provider = providers.find((p) => p.kind === 'laya' && p.base_url === LAYA_URL);
+  let created = false;
+  if (!provider) {
+    provider = (
+      await api('POST', '/api/providers', {
+        name: 'Laya gates (platform)',
+        kind: 'laya',
+        base_url: LAYA_URL,
+        models: [LAYA_MODEL],
+        secret: LAYA_KEY,
+      })
+    ).json;
+    created = true;
+    console.log(`[discover] created the Laya gates provider ${provider.id}`);
+  }
+  await api('PUT', '/api/providers/uses/gates', { provider_id: provider.id, model: LAYA_MODEL });
+  console.log(`[discover] bound gates -> ${provider.id} (${LAYA_MODEL})`);
+  return { bound: true, provider_id: provider.id, model: LAYA_MODEL, created };
 }
 
 // ---- steps --------------------------------------------------------------------
@@ -311,6 +480,11 @@ async function main() {
   for (const change of applied) console.log(`[discover] pinned ${change}`);
   if (applied.length) Object.assign(kinds, (await api('GET', `/api/jobs/${job.key}/knowledge-kinds`)).json ?? {});
 
+  // Owner-approved provisioning (2026-11-30): the disclosed link fixture and the gates provider. Both are
+  // idempotent; every write is recorded in the journey.
+  const fixture = PROVISION ? await ensureLinkFixture(job.key) : null;
+  const gates = await ensureGatesProvider();
+
   const coverage = (await api('GET', `/api/jobs/${job.key}/knowledge/coverage`)).json ?? {};
   const rows2 = kinds.rows ?? rows;
   const candidates = rows2
@@ -330,22 +504,31 @@ async function main() {
     console.log(`  - ${kind.stage}/${kind.kind}: ${hits.length} hit(s)${docs ? `, ${docs} doc(s)` : ''}${packCells ? ', pack' : ''}${note}`);
   }
 
-  const entryFor = (probe, question, material, expected) => ({
-    stage: probe.kind.stage,
-    kind: probe.kind.kind,
-    source: (probe.kind.packs?.length ?? 0) > 0 ? 'platform-pack' : 'tenant-store',
-    document: probe.hits[0].document ?? null,
-    question,
-    question_source: 'corpus',
-    probe: probeFor(probe.kind.kind),
-    expected: { phrase: expected, passage: material.passage, hosts: material.hosts, emails: material.emails },
-    hits: probe.hits.map((h) => ({
+  const hitsOf = (probe) =>
+    probe.hits.map((h) => ({
       document: h.document,
       pack: h.pack ?? null,
       layer: h.layer ?? null,
       score: h.score,
       text: cleanPassage(h.text).slice(0, 600),
-    })),
+    }));
+  const entryFor = (
+    probe,
+    question,
+    material,
+    expected,
+    document = probe.hits[0]?.document ?? null,
+    source = null,
+  ) => ({
+    stage: probe.kind.stage,
+    kind: probe.kind.kind,
+    source: source ?? ((probe.kind.packs?.length ?? 0) > 0 ? 'platform-pack' : 'tenant-store'),
+    document,
+    question,
+    question_source: 'corpus',
+    probe: probeFor(probe.kind.kind),
+    expected: { phrase: expected, passage: material.passage, hosts: material.hosts, emails: material.emails },
+    hits: hitsOf(probe),
   });
 
   // AW-1 wants a question the corpus answers; AW-2 wants a passage with a bare
@@ -356,6 +539,29 @@ async function main() {
   const ANSWER_FLOOR = 0.35;
   let chosen = null;
   let link = null;
+  // AW-2 pairs a host with a question in the SAME hit: joining every hit's text would let a host in one chunk and a
+  // question in another form a link question no single passage answers.
+  async function linkFrom(probe, hit) {
+    const text = cleanPassage(hit.text);
+    const material = { ...linkMaterial(text), passage: text };
+    if (!material.hosts.length) return null;
+    const [question] = questionsIn(hit.text);
+    if (!question) return null;
+    const rescored = await searchKind(job.key, probe.kind.stage, probe.kind.kind, question);
+    const scores = rescored.hits.map((h) => Number(h.score)).filter(Number.isFinite);
+    const best = scores.length ? Math.max(...scores) : -Infinity;
+    if (best < ANSWER_FLOOR) return null;
+    const entry = entryFor(
+      probe,
+      question,
+      material,
+      answerSentence(hit.text, question),
+      hit.document ?? null,
+      hit.pack ? 'platform-pack' : 'tenant-store',
+    );
+    entry.score = best;
+    return entry;
+  }
   for (const probe of probes) {
     if (!probe.hits.length) continue;
     const passage = probe.hits.map((h) => cleanPassage(h.text)).join(' ');
@@ -380,8 +586,28 @@ async function main() {
         break;
       }
     }
-    if (!link && material.hosts.length && questions.length) {
-      link = entryFor(probe, questions[0], material, answerSentence(probe.hits[0].text, questions[0]));
+    if (!link) {
+      for (const hit of probe.hits) {
+        link = await linkFrom(probe, hit);
+        if (link) break;
+      }
+    }
+  }
+
+  // The fixture kind's own probe word need not rank the fixture (it is one document among a pack's chunks), so
+  // re-query that kind with the fixture's own question. Read-only when nothing was provisioned: the document may
+  // simply not be there, and then the host is absent for the corpus reason, never invented.
+  if (!link) {
+    const [stage, kind] = FIXTURE_KIND.split('/');
+    const text = await readFile(FIXTURE_FILE, 'utf8').catch(() => '');
+    if (stage && kind) {
+      const question = questionsIn(text)[0] ?? probeFor(kind);
+      const found = await searchKind(job.key, stage, kind, question);
+      const probe = { kind: { stage, kind, packs: [] }, hits: found.hits };
+      for (const hit of probe.hits) {
+        link = await linkFrom(probe, hit);
+        if (link) break;
+      }
     }
   }
 
@@ -408,6 +634,17 @@ async function main() {
     demo_page: await demoPage(binding),
     knowledge: chosen,
     link,
+    link_fixture: fixture
+      ? {
+          store: fixture.store,
+          kind: fixture.kind,
+          document: fixture.document,
+          title: fixture.title,
+          sha256: fixture.sha256,
+        }
+      : null,
+    gates,
+    gate_message: GATE_TEXT || null,
     admin: { sub: me.sub, super_admin: me.super_admin === true },
     idp: { kind: 'keycloak', issuer: env('KEYCLOAK_ISSUER', 'https://auth.nonagentic.ai/realms/agent') },
     provisioned: applied,
@@ -423,6 +660,12 @@ async function main() {
   console.log(
     `[discover] link question: ${link ? `${link.question} (${link.expected.hosts.length} host(s), ${link.expected.emails.length} address(es))` : 'none — the corpus carries no bare host'}`,
   );
+  console.log(
+    `[discover] gates: ${gates.bound ? `bound (${gates.model ?? 'model from the binding'})` : (gates.reason ?? 'unbound')}`,
+  );
+  if (fixture) {
+    console.log(`[discover] link fixture ${fixture.store} -> ${FIXTURE_KIND} (sha256 ${fixture.sha256.slice(0, 12)}…)`);
+  }
   console.log(`[discover] journey written to ${OUT}`);
 }
 
