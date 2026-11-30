@@ -24,6 +24,7 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ("POST", "/api/jobs", "tenant_admin"),
     ("PATCH", "/api/jobs/{job}", "tenant_admin"),
     ("PUT", "/api/tenant/profile", "tenant_admin"),
+    ("PUT", "/api/tenant/onboarding", "tenant_admin"),
     // A3 (caller identity plan): the tenant's own identity procedures; A2 per-op input policy and job attachments
     ("POST", "/api/iam-procedures", "tenant_admin"),
     ("PUT", "/api/iam-procedures/{id}", "tenant_admin"),

@@ -238,6 +238,8 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("job_iam_attachment", Class::Tenant),
     // 0246: the ops a job adds from its tenant's connector templates (design kind `job_operation`)
     ("job_operation", Class::Tenant),
+    // 0255 (spec 17 F-05): the tenant onboarding capability questionnaire, one row per tenant
+    ("onboarding_questionnaire", Class::Tenant),
 ];
 
 /// The class of `table`, if listed.

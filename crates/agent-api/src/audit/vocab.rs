@@ -148,37 +148,39 @@ pub const TENANT: &[&str] = &[
     "tenant.draft_change",     // B2 T4 (D69: design::track_tenant)
     "tenant.import",           // B1
     "tenant.offboard",         // B1
-    "tenant.profile_update",   // TJ D124 (old, new)
-    "tenant.rename",           // DR (owner 2026-10-23: old_name, new_name)
-    "tenant.resume",           // B1
+    "tenant.onboarding_update", // spec 17 F-05 (answered and completed counts only; never the answers)
+    "tenant.profile_update",    // TJ D124 (old, new)
+    "tenant.rename",            // DR (owner 2026-10-23: old_name, new_name)
+    "tenant.resume",            // B1
     "tenant.support_auto_assign", // SW-7 (owner 2026-10-27: enabled; super_admin only)
-    "tenant.suspend",          // B1
-    "tenant.switch",           // B1
-    "test_case.save",          // B4 T18 (saveTestCase: conversation_id, turns, draft_rev)
-    "tool_policy.update",      // A2 (job tool_policy: op, set|cleared; design: draft seam)
-    "user.add",                // B1
-    "user.disable",            // B1
-    "user.enable",             // B1
-    "user.invite",             // B1
-    "user.invite_accept",      // B1 (CP acceptInvite, verified email)
-    "user.invite_email",       // B1
-    "user.invite_expire",      // B1b T2 (F-01: the hourly DB-only expiry flip)
-    "user.invite_resend",      // B1b T1 (F-01)
-    "user.invite_revoke",      // B1b T2 (F-01)
-    "user.rehome",             // B1
-    "user.role",               // B1
-    "user.view_as.end",        // B1 T21 (D79)
-    "user.view_as.start",      // B1 T21 (D79)
-    "validation.cut_run",      // B8
-    "validation.draft_run",    // B8 T13
+    "tenant.suspend",           // B1
+    "tenant.switch",            // B1
+    "test_case.save",           // B4 T18 (saveTestCase: conversation_id, turns, draft_rev)
+    "tool_policy.update",       // A2 (job tool_policy: op, set|cleared; design: draft seam)
+    "user.add",                 // B1
+    "user.disable",             // B1
+    "user.enable",              // B1
+    "user.invite",              // B1
+    "user.invite_accept",       // B1 (CP acceptInvite, verified email)
+    "user.invite_email",        // B1
+    "user.invite_expire",       // B1b T2 (F-01: the hourly DB-only expiry flip)
+    "user.invite_resend",       // B1b T1 (F-01)
+    "user.invite_revoke",       // B1b T2 (F-01)
+    "user.rehome",              // B1
+    "user.role",                // B1
+    "user.view_as.end",         // B1 T21 (D79)
+    "user.view_as.start",       // B1 T21 (D79)
+    "validation.cut_run",       // B8
+    "validation.draft_run",     // B8 T13
     "validation.grid_finished", // B8
-    "validation.grid_queued",  // B8
-    "validation.question_add", // B8
+    "validation.grid_queued",   // B8
+    "validation.question_add",  // B8
     "validation.question_delete", // B8
     "validation.question_import", // B8
     "validation.question_update", // B8
-    "validation.verdict_set",  // B8
-    "web_chat_session.block",  // B13 (abuse: reason rate_limited|repeat_text, 1 h)
+    "validation.scenario_add",  // spec 17 F-55 (ids and count only; never the scenario text)
+    "validation.verdict_set",   // B8
+    "web_chat_session.block",   // B13 (abuse: reason rate_limited|repeat_text, 1 h)
     "web_chat_session.identified", // B7 known-customer web chat (sha256(sub) prefix only)
 ];
 
