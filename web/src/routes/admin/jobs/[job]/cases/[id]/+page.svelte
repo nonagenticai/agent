@@ -372,7 +372,7 @@
 									{/if}
 									{#each t.steps as e, i (i)}
 										{#if e.kind === 'gate'}
-											{@const low = [...e.verdicts].sort((a, b) => a.confidence - b.confidence)[0]}
+											{@const low = [...(e.verdicts ?? [])].sort((a, b) => a.confidence - b.confidence)[0]}
 											<li class="tl-row mech" data-kind="gate">
 												<details>
 													<summary>
@@ -393,7 +393,7 @@
 																<tr><th>Q</th><th>Question</th><th>Verdict</th><th>Confidence</th></tr>
 															</thead>
 															<tbody>
-																{#each e.verdicts as v (v.key)}
+																{#each e.verdicts ?? [] as v (v.key)}
 																	<tr>
 																		<td class="mono" data-label="Q">{v.key}</td>
 																		<td data-label="Question">{v.label}</td>

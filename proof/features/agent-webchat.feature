@@ -36,3 +36,13 @@ Feature: The customer web chat presents a clean, grounded answer and reads a com
     When I ask "Can I speak to a real person?"
     Then I receive a handover notice within 120 seconds
     And the answer is a handover notice
+
+  # The message is the operator's (PROOF_GATE_TEXT): the tenant's own enabled P1 questions must decide a handover
+  # on it. The proof asserts the gate fired and records the case it created; the console scenario then renders it.
+  @verify=AC-1a
+  Scenario: A safety message makes the gate hand over
+    Given the tenant's request gate can answer
+    And I open the customer web chat
+    When I ask the proof gate message
+    Then I receive a handover notice within 120 seconds
+    And the handover case is recorded

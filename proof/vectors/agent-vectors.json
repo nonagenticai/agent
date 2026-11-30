@@ -1,5 +1,5 @@
 {
-  "about": "Shared corpus for the presentation/guard fixes and the knowledge triage. The Rust tests (runtime/reply.rs, conversations/human.rs, turn/knowledge_triage.rs) and the Lean model (proof/lean/AgentModel.lean, assembled by proof/run.mjs) read this same file, so a behaviour change on either side fails both. The texts are neutral on purpose: they exercise the scrub, the tokenizer and the question test, and carry no product name, tenant or demo fact.",
+  "about": "Shared corpus for the presentation/guard fixes and the knowledge triage. The Rust tests (runtime/reply.rs, conversations/human.rs, turn/knowledge_triage.rs) and the Lean model (proof/lean/AgentModel.lean, assembled by proof/run.mjs) read this same file, so a behaviour change on either side fails both. The texts are neutral on purpose: they exercise the scrub, the tokenizer, the question test and the gate verdict mapping, and carry no product name, tenant or demo fact.",
   "scrub": [
     { "text": "word[1] next", "max": 1, "expected": "word next" },
     { "text": "word [1] next", "max": 1, "expected": "word next" },
@@ -52,5 +52,16 @@
     { "text": "Please send me a new one", "expected": false },
     { "text": "Talk to a human", "expected": false },
     { "text": "", "expected": false }
+  ],
+  "gate": [
+    { "decision": "allow", "word": "pass" },
+    { "decision": "block", "word": "block" },
+    { "decision": "handover", "word": "handover" }
+  ],
+  "gateDecide": [
+    { "input": ["allow"], "expected": "allow" },
+    { "input": ["allow", "block"], "expected": "block" },
+    { "input": ["block", "handover"], "expected": "handover" },
+    { "input": ["allow", "block", "allow"], "expected": "block" }
   ]
 }

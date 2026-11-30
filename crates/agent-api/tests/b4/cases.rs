@@ -409,3 +409,80 @@ async fn b8_signals_count_production_cases() {
     );
     tx.rollback().await.unwrap();
 }
+
+/// GATE-1: a `gate` case event stores ids and codes only (K50); the page reads `verdict`, `latency_ms` and
+/// `verdicts`, which live in the gate log the event points at. `caseDetail` must project them: the question text
+/// from the case's design, the option label from `gate_answer`, and `allow` shown as `pass`.
+#[tokio::test]
+async fn gate_event_projects_verdicts_from_the_gate_log() {
+    let c = conv::setup().await;
+    cases(&c, 1).await;
+    let (tenant, job): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT tenant_id, job_id FROM agent_case WHERE case_id = 'CS-1'")
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    let evaluation: i64 = sqlx::query_scalar(
+        "INSERT INTO gate_evaluation (tenant_id, job_id, point, env, conversation_id, case_id, outcome, \
+                                      decision, deciding, latency_ms) \
+         VALUES ($1, $2, 'P1', 'test', 'conv-gate', 'CS-1', 'fired', 'handover', ARRAY['B1'], 42) \
+         RETURNING id",
+    )
+    .bind(tenant)
+    .bind(job)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gate_answer (evaluation_id, tenant_id, job_id, gate, answer, value, measure, \
+                                  confidence, fired, unsure, action) \
+         VALUES ($1, $2, $3, 'B1', 'true', 'true', 0.91, 0.91, true, false, 'handover')",
+    )
+    .bind(evaluation)
+    .bind(tenant)
+    .bind(job)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    // the body `GateVerdict::event_body` writes: ids and codes only
+    let body = json!({"point": "P1", "decision": "handover", "cause": "fired",
+                      "deciding": ["B1"], "evaluation_id": evaluation});
+    sqlx::query(
+        "INSERT INTO case_event (tenant_id, job_id, case_id, kind, body) \
+         VALUES ($1, $2, 'CS-1', 'gate', $3)",
+    )
+    .bind(tenant)
+    .bind(job)
+    .bind(&body)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+
+    let (s, detail) = c
+        .call("GET", "/api/jobs/j1/cases/CS-1", "u-agent", json!(null))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let gate = detail["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "gate")
+        .expect("the gate event is on the timeline");
+    assert_eq!(gate["verdict"], "handover");
+    assert_eq!(gate["latency_ms"], 42);
+    let verdicts = gate["verdicts"].as_array().expect("verdicts are projected");
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0]["key"], "B1");
+    assert_eq!(verdicts[0]["value"], "true");
+    assert_eq!(verdicts[0]["below_threshold"], false);
+    assert_eq!(verdicts[0]["confidence"], 0.91);
+    assert!(
+        verdicts[0]["label"]
+            .as_str()
+            .is_some_and(|label| !label.is_empty()),
+        "a question text or the answer label: {verdicts:?}"
+    );
+    // the envelope reads the same projection
+    assert_eq!(detail["envelope"]["gates"][0]["keys"][0], "B1");
+    assert_eq!(detail["envelope"]["gates"][0]["verdict"], "handover");
+}

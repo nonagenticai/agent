@@ -19,8 +19,10 @@ use sqlx::{PgConnection, Row};
 
 use crate::conversations::routes::case_row;
 use crate::conversations::{iso, store};
-use crate::design::JobRef;
+use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiPath, ApiQuery, ApiResult};
+use crate::job_design::gates::library;
+use crate::job_design::gates::stats::Stats;
 use crate::state::AppState;
 use crate::tenancy::JobMember;
 
@@ -226,7 +228,20 @@ async fn case_detail(
     let mut tx = j.begin(&st.db).await?;
     let case = case_row(&mut tx, &j, &id).await?;
     let calls = op_calls(&mut tx, &id).await?;
-    let timeline = timeline(&mut tx, &id, &case, &calls).await?;
+    // The verdicts table needs the question text, which the gate log does not store (gate_answer keeps the
+    // option label): read the case's own design and map a question key to its text. An unreadable design (an old
+    // case whose release is gone) must not turn the page into a 500 — the option label is the fallback.
+    let job = JobRef {
+        id: j.job_id,
+        key: j.job_key.clone(),
+    };
+    let of = if case.get("draft_rev").and_then(Value::as_i64).is_some() {
+        DesignOf::Draft
+    } else {
+        DesignOf::Live
+    };
+    let labels = gate_question_labels(&mut tx, &st, &job, &of).await;
+    let timeline = timeline(&mut tx, &id, &case, &calls, &labels).await?;
     let route_hint = timeline
         .iter()
         .rev()
@@ -293,6 +308,7 @@ async fn timeline(
     case_id: &str,
     case: &Value,
     calls: &[Value],
+    labels: &HashMap<String, String>,
 ) -> ApiResult<Vec<Value>> {
     let rows = sqlx::query(
         "SELECT kind, at, body, by_sub FROM case_event WHERE case_id = $1 ORDER BY seq",
@@ -366,6 +382,56 @@ async fn timeline(
                 m.entry("code").or_insert(code);
                 m.entry("text").or_insert(json!(""));
             }
+            // A gate event stores ids and codes only (K50). The page reads `verdict`/`latency_ms`/`verdicts`, which
+            // live in the gate log the event points at; project them here from `gate_evaluation`/`gate_answer`.
+            // `gate_answer.answer` is the option's label, never the customer's text.
+            "gate" => {
+                if let Some(evaluation_id) = m.get("evaluation_id").and_then(Value::as_i64) {
+                    let evaluation = sqlx::query(
+                        "SELECT decision, latency_ms FROM gate_evaluation WHERE id = $1",
+                    )
+                    .bind(evaluation_id)
+                    .fetch_optional(&mut *c)
+                    .await?;
+                    if let Some(ev) = evaluation {
+                        let decision: String = ev.get("decision");
+                        m.insert("verdict".into(), json!(verdict_word(&decision)));
+                        m.insert(
+                            "latency_ms".into(),
+                            ev.get::<Option<i32>, _>("latency_ms")
+                                .map_or(Value::Null, |ms| json!(ms)),
+                        );
+                    }
+                    let answers = sqlx::query(
+                        "SELECT gate, answer, value, confidence, unsure FROM gate_answer \
+                          WHERE evaluation_id = $1 ORDER BY gate",
+                    )
+                    .bind(evaluation_id)
+                    .fetch_all(&mut *c)
+                    .await?;
+                    let verdicts: Vec<Value> = answers
+                        .iter()
+                        .map(|a| {
+                            let key: String = a.get("gate");
+                            let answer: Option<String> = a.get("answer");
+                            let value: Option<String> = a.get("value");
+                            let label = labels
+                                .get(&key)
+                                .cloned()
+                                .or_else(|| answer.clone())
+                                .unwrap_or_else(|| key.clone());
+                            json!({
+                                "key": key,
+                                "label": label,
+                                "value": answer.or(value).unwrap_or_default(),
+                                "confidence": a.get::<Option<f64>, _>("confidence").unwrap_or(0.0),
+                                "below_threshold": a.get::<bool, _>("unsure"),
+                            })
+                        })
+                        .collect();
+                    m.insert("verdicts".into(), Value::Array(verdicts));
+                }
+            }
             _ => {}
         }
         if kind == "state" {
@@ -389,6 +455,35 @@ async fn timeline(
         out.push(Value::Object(m));
     }
     Ok(out)
+}
+
+/// The case page's word for a stored gate decision: `allow` shows as `pass`; `block`/`handover` keep their names.
+fn verdict_word(decision: &str) -> &str {
+    match decision {
+        "allow" => "pass",
+        other => other,
+    }
+}
+
+/// Question key → question text for the design the case ran on. Empty when the design cannot be read (an old case
+/// whose release no longer exists); the timeline then falls back to the answer label `gate_answer` stores.
+async fn gate_question_labels(
+    c: &mut PgConnection,
+    st: &AppState,
+    job: &JobRef,
+    of: &DesignOf,
+) -> HashMap<String, String> {
+    let read = library::of_design(&mut *c, &st.design, st.compiler.as_ref(), job, of).await;
+    match read {
+        Ok((bases, rows)) => library::effective(&bases, &rows, &Stats::default())
+            .into_iter()
+            .map(|q| (q.key, q.question))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(job = %job.key, error = %e, "case_gate_labels_unreadable");
+            HashMap::new()
+        }
+    }
 }
 
 /// The raw envelope (web `envelopeOf`): ids and codes only (K50) — no message text, customer name, title or reason.
@@ -433,6 +528,28 @@ fn envelope(case: &Value, calls: &[Value], timeline: &[Value], route_hint: Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdict_words_show_allow_as_pass() {
+        assert_eq!(verdict_word("allow"), "pass");
+        assert_eq!(verdict_word("block"), "block");
+        assert_eq!(verdict_word("handover"), "handover");
+    }
+
+    /// The shared corpus also feeds the Lean model (proof/vectors/agent-vectors.json): drift fails one side.
+    #[test]
+    fn verdict_words_match_the_shared_corpus() {
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../proof/vectors/agent-vectors.json"))
+                .unwrap();
+        let rows = corpus["gate"].as_array().expect("the gate vectors");
+        assert!(!rows.is_empty());
+        for row in rows {
+            let decision = row["decision"].as_str().expect("a decision");
+            let word = row["word"].as_str().expect("a word");
+            assert_eq!(verdict_word(decision), word, "{row}");
+        }
+    }
 
     #[test]
     fn filters_accept_the_web_values_and_refuse_others() {

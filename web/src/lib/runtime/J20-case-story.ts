@@ -145,7 +145,7 @@ export function turnsOf(d: CaseDetail): Turn[] {
 			t.qualified = { activity: q.activity, object: q.object, modality: q.modality };
 		else {
 			const p1 = t.steps.find((e): e is Gate => e.kind === 'gate' && e.point === 'P1');
-			const v = (k: string) => p1?.verdicts.find((x) => x.key === k)?.value;
+			const v = (k: string) => (p1?.verdicts ?? []).find((x) => x.key === k)?.value;
 			if (v('GA')) t.qualified = { activity: v('GA')!, object: v('GO') ?? '—', modality: v('GM') ?? '—' };
 		}
 		for (const o of t.ops) {
