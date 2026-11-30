@@ -67,7 +67,9 @@ Product-route writes are allowed, and only with `PROOF_PROVISION=1`:
   decision 2026-11-30): the demo corpus carries no bare host, so AW-2 could only ever
   be `not_covered`. Discovery idempotently ensures a leaf store (`PROOF_FIXTURE_STORE`,
   default `proof.link`), uploads the document, and binds it to `PROOF_FIXTURE_KIND`
-  (default `orientation/faq.general`). It is the only knowledge write; the question,
+  (default `delivery/policy.shipping` — the kind must be in a triage space's scope:
+  a slot-free space with no published procedure; a kind outside one is answered by
+  the qualifier's procedure and the turn hands over). It is the only knowledge write; the question,
   passage and host are still read from the live retrieval, and the journey records
   the store, kind and sha256.
 - **bind the tenant's `gates` provider slot** to the platform Laya provider (owner

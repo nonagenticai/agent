@@ -879,7 +879,8 @@ async function main() {
     }
     // The gate scenario records the case it created; its J20 timeline must carry a verdict row (the gate log
     // projection), which is exactly what the fix added.
-    const gateCaseFile = path.join(WORK_DIR, '.proof-gate-case.json');
+    // The steps write it in the package directory (their cwd), next to `.proof-answers`.
+    const gateCaseFile = path.join(WORK_DIR, 'package', '.proof-gate-case.json');
     if (existsSync(gateCaseFile)) {
       const recorded = JSON.parse(await readFile(gateCaseFile, 'utf8'));
       const token = env('PROOF_ADMIN_TOKEN', '') || env('PROOF_SA_TOKEN', '');
