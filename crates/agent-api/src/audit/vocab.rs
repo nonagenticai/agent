@@ -12,6 +12,7 @@ pub const TENANT: &[&str] = &[
     "case.csat_comment",                       // B12 (the follow-up comment recorded: channel)
     "case.handover",                           // B12
     "case.party_link",                         // B13 (linkCaseParty: party_id, from_party, merged)
+    "channel.webhook_repair",                  // spec 17 F-35 (repaired, counts; no URL)
     "channel_binding.create",                  // B12
     "channel_binding.delete",                  // B12
     "channel_binding.identity_secret_rotate",  // B7 known-customer web chat (kid, revoke_sessions)

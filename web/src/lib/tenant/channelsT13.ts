@@ -1,7 +1,11 @@
 // T13 Channels — pure helpers: the customer → channel → edge → gate 2 → job@release path, the identity-level
 // coverage of a channel (10 §3.1, 12 §3 N5) and the refusal causes the preview cycles through (03 §2.9).
 import type { Channel, ChannelIdentityLevel, ChannelJobOperation, ChannelsView } from '$lib/api/types/tenant';
-import { WEBCHAT_PUBLIC_BASE, type ChannelBinding } from '$lib/api/types/conversations';
+import {
+	WEBCHAT_PUBLIC_BASE,
+	type ChannelBinding,
+	type ChannelWebhookRepair,
+} from '$lib/api/types/conversations';
 import { jobPath } from '$lib/scope';
 
 export const IDENTITY_LEVELS: { level: ChannelIdentityLevel; label: string; meaning: string }[] = [
@@ -123,6 +127,16 @@ export function webChatTry(v: ChannelsView): { channel: Channel; href: string; d
 			direct: true,
 		};
 	return { channel, href: jobPath(channel.bound_job!, '/channels'), direct: false };
+}
+
+/** The toast line of a Telegram webhook repair (spec 17 F-35): whether the registration matched before, and the
+ *  pending count before → after — never a URL, a token or a secret. */
+export function webhookRepairNotice(r: ChannelWebhookRepair): string {
+	if (!r.repaired) return `Webhook was already correct (${r.pending_update_count} pending). Nothing changed.`;
+	const pending = r.after_pending_update_count ?? r.pending_update_count;
+	return r.url_matches_after
+		? `Webhook repaired: now points at this edge (pending ${r.pending_update_count} → ${pending}).`
+		: 'Webhook set, but Telegram still reports another URL. Check again shortly.';
 }
 
 /** Customer → channel → edge → gate 2 → job@release, each hop with a health state. */

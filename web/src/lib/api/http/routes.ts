@@ -204,6 +204,8 @@ export const ROUTES = {
 	// ---- B7 T15: a Telegram binding's test message; T13: the tenant's doors
 	tenantChannels: ['GET /api/tenant/channels'],
 	sendChannelTestMessage: ['POST /api/jobs/{job}/channel-bindings/{id}/test-message'],
+	// ---- spec 17 F-35: re-point a tenant bot's Telegram webhook at this edge
+	repairChannelWebhook: ['POST /api/jobs/{job}/channel-bindings/{id}/webhook-repair'],
 	parties: ['GET /api/parties?q=&before='],
 	party: ['GET /api/parties/{id}'],
 	caseParty: ['GET /api/jobs/{job}/cases/{id}/party'],

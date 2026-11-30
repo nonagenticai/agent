@@ -440,6 +440,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/channel-bindings/{id}/test-message",
         "integrations_manager",
     ),
+    // spec 17 F-35: repairTelegramWebhook
+    (
+        "POST",
+        "/api/jobs/{job}/channel-bindings/{id}/webhook-repair",
+        "integrations_manager",
+    ),
     // admin test-as-customer on a TEST web chat
     (
         "POST",
@@ -778,6 +784,10 @@ const ANY_OF: &[(&str, &str)] = &[
         "/api/jobs/{job}/channel-bindings/{id}/identity-secret",
     ),
     ("POST", "/api/jobs/{job}/channel-bindings/{id}/test-message"),
+    (
+        "POST",
+        "/api/jobs/{job}/channel-bindings/{id}/webhook-repair",
+    ),
     ("POST", "/api/jobs/{job}/channel-bindings/{id}/test-session"),
 ];
 

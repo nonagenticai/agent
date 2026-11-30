@@ -33,7 +33,10 @@
 		reachPath,
 		testMessageChannel,
 		webChatTry,
+		webhookRepairNotice,
 	} from '$lib/tenant/channelsT13';
+	import { ApiError } from '$lib/api/errors';
+	import { toast } from '$lib/ui/toaster.svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Freshness from '$lib/ui/Freshness.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
@@ -56,6 +59,8 @@
 	});
 	let last = $state<ChannelTestResult | null>(null);
 	let sending = $state(false);
+	// spec 17 F-35: the Telegram binding whose webhook is being re-pointed at this edge
+	let repairing = $state<string | null>(null);
 	let picked = $state<string>('');
 	let cause = $state<string>('');
 
@@ -136,6 +141,20 @@
 		last = box.v;
 		sending = false;
 		await res.refresh();
+	}
+
+	/** Spec 17 F-35: re-point a job binding's own Telegram bot at this edge's webhook route (idempotent). */
+	async function repair(c: Channel) {
+		repairing = c.id;
+		try {
+			const r = await api().repairChannelWebhook(c.id, c.bound_job ?? undefined);
+			toast(webhookRepairNotice(r));
+		} catch (e) {
+			toast(e instanceof ApiError ? e.message : 'The webhook was not repaired.', 'err');
+		} finally {
+			repairing = null;
+			await res.refresh();
+		}
 	}
 </script>
 
@@ -334,6 +353,21 @@
 								</span>
 							</div>
 							<div class="t13-door-cell t13-door-act">
+								{#if c.kind === 'telegram' && c.binding === 'job_binding'}
+									{@const rp = writeAttrs(session, 'integrations_manager')}
+									<button
+										class="btn sm"
+										type="button"
+										data-testid="webhook-repair"
+										data-channel={c.id}
+										{...rp}
+										disabled={rp.disabled || repairing === c.id}
+										title={rp.title}
+										onclick={() => repair(c)}
+									>
+										{repairing === c.id ? 'Repairing…' : 'Repair webhook'}
+									</button>
+								{/if}
 								{#if c.kind === 'staff_chat'}
 									<a class="btn" href="/chat">Open test chat</a>
 								{:else if c.webhook}

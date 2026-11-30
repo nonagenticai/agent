@@ -8,13 +8,14 @@ import type {
 	CreateJobApiKey,
 	CreatedJobApiKey,
 	ChannelTestSession,
+	ChannelWebhookRepair,
 	IdentitySecret,
 	JobApiKey,
 	PartyDetail,
 	PartySummary,
 	UpdateChannelBinding,
 } from '$lib/api/types/conversations';
-import type { Paged } from '$lib/api/types/core';
+import type { JobKey, Paged } from '$lib/api/types/core';
 
 export type ConversationsApi = {
 	/**
@@ -77,6 +78,14 @@ export type ConversationsApi = {
 	 * `identity_mode_not_hs256`; 422 `invalid_customer_ref`.
 	 */
 	createChannelTestSession(id: string, customerRef: string): Promise<ChannelTestSession>;
+	/**
+	 * Spec 17 F-35: `POST /api/jobs/{job}/channel-bindings/{id}/webhook-repair` (integrations_manager; a Telegram
+	 * binding) — reads the registration Telegram holds and, when it is absent or points elsewhere, re-points the
+	 * tenant's own bot at this edge's route for the binding (pending updates kept). Idempotent: a matching
+	 * registration is not rewritten. 422 `not_telegram`; 409 `channel_not_bound`; 502 `telegram_unreachable`. The
+	 * answer carries booleans and pending counts only — never the token, the secret or the URL.
+	 */
+	repairChannelWebhook(id: string, job?: JobKey): Promise<ChannelWebhookRepair>;
 
 	// ---- B13 party identity (tenant-wide: one customer talks to every job)
 	/** `GET /api/parties?q=&before=` (support_agent) — the tenant's customers, newest first; `q` matches name or ref. */

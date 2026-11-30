@@ -325,20 +325,21 @@ mod tests {
     /// script, manifest, migrations; not `target`), case-insensitively. The method names are assembled at runtime so
     /// this test does not match itself.
     ///
-    /// Claiming vs reading (owner ruling 2026-10-23): registering, removing or polling for updates takes the bot's
-    /// updates away from whoever else serves it, so those three names are forbidden in every file. The webhook-info
+    /// Claiming vs reading (owner ruling 2026-10-23): removing or polling for updates takes the bot's updates away
+    /// from whoever else serves it, so those two names are forbidden in every file. The webhook-info
     /// call only reads the registration Telegram already holds and claims nothing; tenant channel bots need it for
     /// webhook health (B7 T15b), so it is allowed in exactly one file, the channel connector
     /// (`src/channels/telegram.rs`, an exact path, not a directory), and forbidden everywhere else, prose included.
+    ///
+    /// Registering (spec 17 F-35): the owner-initiated webhook repair re-points a tenant's OWN bot at the edge route
+    /// that already serves it and keeps pending updates; it never touches the signup bot. The call is allowed in the
+    /// same one connector file and nowhere else.
     #[test]
     fn the_crate_never_calls_the_update_methods() {
-        let claiming = [
-            ["set", "webhook"].concat(),
-            ["delete", "webhook"].concat(),
-            ["get", "updates"].concat(),
-        ];
+        let removing = [["delete", "webhook"].concat(), ["get", "updates"].concat()];
+        let registering = ["set", "webhook"].concat();
         let reading = ["get", "webhookinfo"].concat();
-        let reading_allowed_in = std::path::Path::new("src/channels/telegram.rs");
+        let connector_path = std::path::Path::new("src/channels/telegram.rs");
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut stack = vec![root.clone()];
         let mut files = Vec::new();
@@ -355,16 +356,18 @@ mod tests {
                     .is_some_and(|e| e == "rs" || e == "toml" || e == "sql")
                 {
                     let text = std::fs::read_to_string(&p).unwrap().to_lowercase();
-                    for f in &claiming {
+                    for f in &removing {
                         assert!(!text.contains(f.as_str()), "{} names {f}", p.display());
                     }
-                    if p != root.join(reading_allowed_in) {
-                        assert!(
-                            !text.contains(reading.as_str()),
-                            "{} names {reading} (allowed only in {})",
-                            p.display(),
-                            reading_allowed_in.display()
-                        );
+                    if p != root.join(connector_path) {
+                        for f in [&registering, &reading] {
+                            assert!(
+                                !text.contains(f.as_str()),
+                                "{} names {f} (allowed only in {})",
+                                p.display(),
+                                connector_path.display()
+                            );
+                        }
                     }
                     files.push(p);
                 }
@@ -379,19 +382,26 @@ mod tests {
         ] {
             assert!(files.contains(&root.join(must)), "the scan missed {must}");
         }
-        // the exemption is used (the connector really makes the read), so it is not a stale hole
-        let connector = std::fs::read_to_string(root.join(reading_allowed_in))
+        // the exemption is used (the connector really makes both calls), so it is not a stale hole
+        let connector_text = std::fs::read_to_string(root.join(connector_path))
             .unwrap()
             .to_lowercase();
         assert!(
-            connector.contains(reading.as_str()),
+            connector_text.contains(reading.as_str()),
             "{} no longer makes the read: drop the exemption",
-            reading_allowed_in.display()
+            connector_path.display()
+        );
+        assert!(
+            connector_text.contains(registering.as_str()),
+            "{} no longer registers the webhook: drop the exemption",
+            connector_path.display()
         );
         // control: the matcher finds a forbidden name when one is present
         let probe = format!("POST /bot<t>/{}", ["set", "Webhook"].concat()).to_lowercase();
-        assert!(claiming.iter().any(|f| probe.contains(f.as_str())));
+        assert!(probe.contains(registering.as_str()));
         let probe = format!("POST /bot<t>/{}", ["get", "WebhookInfo"].concat()).to_lowercase();
         assert!(probe.contains(reading.as_str()));
+        let probe = format!("POST /bot<t>/{}", ["delete", "Webhook"].concat()).to_lowercase();
+        assert!(removing.iter().any(|f| probe.contains(f.as_str())));
     }
 }
