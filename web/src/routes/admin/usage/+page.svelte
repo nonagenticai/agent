@@ -45,8 +45,14 @@
 		project: 'Project',
 		provider: 'Provider · model',
 	};
-	const activityHref = (job: string, activity: string): string | null =>
-		activity.includes(':') ? `/admin/jobs/${job}/journey/${encodeURIComponent(activity)}` : null;
+	// A driver's `activity` is the ledger's bare key (`delivery_problem`, `unqualified`), never a `stage:activity`
+	// label: the old `includes(':')` guard made every bar dead. A real activity opens its journey activity;
+	// `unqualified` (no activity) opens the job's journey, which is where the qualifier's routing is explained.
+	const activityHref = (job: string, activity: string): string | null => {
+		if (!job) return null;
+		const base = `/admin/jobs/${job}/journey`;
+		return activity && activity !== 'unqualified' ? `${base}/${encodeURIComponent(activity)}` : base;
+	};
 </script>
 
 <PageHead
