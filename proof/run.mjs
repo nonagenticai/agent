@@ -721,8 +721,21 @@ async function leanProof() {
   };
 }
 
-async function main() {
-  await mkdir(WORK_DIR, { recursive: true });
+/** The app's own /ready answer: liveness, DB, and the short commit the served image was built from. */
+async function deployment() {
+  const r = await fetchJson(`${AGENT_URL}/ready`, { timeoutMs: 20_000 });
+  return {
+    ready: r.status === 'ready',
+    db: r.db ?? null,
+    signup: r.signup ?? null,
+    commit: typeof r.commit === 'string' ? r.commit : 'unknown',
+  };
+}
+
+async function main() {  await mkdir(WORK_DIR, { recursive: true });
+  // What the edge serves, from the app itself: /ready carries the short commit of the image (AGENT_GIT_SHA).
+  // Recording it binds every later assertion to a build instead of to "whatever the edge answered".
+  const served = await deployment();
   // The journey is what discovery read from the demo tenant: its ids, its own
   // knowledge question and the passage the answer must repeat. The features carry
   // no demo fact, so they are copied as they are.
@@ -747,9 +760,18 @@ async function main() {
 
   const failures = [];
   const required = requiredScenarios();
+  if (!served.ready) {
+    failures.push(`proof: the deployed app is not ready (db=${served.db ?? 'unknown'})`);
+  }
+  if (!/^[0-9a-f]{7,40}$/.test(served.commit)) {
+    failures.push(
+      'proof: the deployed build reports no commit (AGENT_GIT_SHA unset); the attestation cannot bind what it proved',
+    );
+  }
   const attestation = {
     schema: 'agent-proof/1',
     target: AGENT_URL,
+    deployment: served,
     started_at: new Date().toISOString(),
     journey: {
       file: path.relative(WORK_DIR, JOURNEY_FILE) || JOURNEY_FILE,
@@ -848,7 +870,9 @@ async function main() {
       if (answer.answer.includes('\\n') || answer.answer.includes('\\r')) {
         failures.push(`bdd: "${title}" contains a literal newline escape`);
       }
-      if (typeof answer.elapsed_ms === 'number' && answer.elapsed_ms > LATENCY_BUDGET_MS) {
+      if (typeof answer.elapsed_ms !== 'number') {
+        failures.push(`bdd: "${title}" carries no numeric elapsed_ms, so the latency gate cannot judge it`);
+      } else if (answer.elapsed_ms > LATENCY_BUDGET_MS) {
         failures.push(`bdd: "${title}" took ${answer.elapsed_ms} ms (budget ${LATENCY_BUDGET_MS} ms)`);
       }
       if (title === KNOWLEDGE_TITLE) {

@@ -275,7 +275,8 @@ impl OperationDefRow {
 
 /// A resolved operation as the release cut copies it (web `OperationRow`): the merged attribute columns
 /// (flattened, exactly the keys the `*` row or the variant sets), then the identity, which columns the variant
-/// overrides / inherits, and the generated `error_states`.
+/// overrides / inherits, the stored `extra_errors` (the editable subset F-22 edits), and the generated
+/// `error_states` (which fold those extra errors in).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OperationRow {
     #[serde(flatten)]
@@ -290,6 +291,9 @@ pub struct OperationRow {
     pub description: String,
     pub retail: Option<Expectation>,
     pub stages: Vec<String>,
+    /// The stored `extra_errors` of the base and the variant (set 17 F-22's edit target).
+    #[serde(default)]
+    pub extra_errors: Vec<String>,
     pub error_states: Vec<String>,
 }
 
@@ -375,6 +379,7 @@ pub fn resolve_operations(rows: &[OperationDefRow], objects: &[ObjectDef]) -> Ve
                 description: r.description.clone(),
                 retail: r.retail,
                 stages: r.stages.clone(),
+                extra_errors: extra.clone(),
                 error_states: error_states_for(&attrs, &r.verb, def, &extra),
             });
         }

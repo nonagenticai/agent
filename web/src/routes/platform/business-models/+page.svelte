@@ -7,17 +7,20 @@
 	// and inlined into each release's provenance; freemium is `Offering.price_tier = free`, not an axis value (D24).
 	import { superAdminAttrs } from '$lib/auth/roles';
 	import { onMount } from 'svelte';
-	import { api, guard } from '$lib/app.svelte';
+	import { api, guard, guardOutcome } from '$lib/app.svelte';
+	import { ApiError } from '$lib/api/errors';
 	import { session } from '$lib/auth/session.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import type {
 		Axis,
 		AxisCondition,
 		AxisRule,
+		AxisValue,
 		BusinessProfile,
 		RenewalPreset,
 	} from '$lib/api/types/platform';
 	import PageHead from '$lib/ui/PageHead.svelte';
+	import Callout from '$lib/ui/Callout.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
@@ -30,7 +33,14 @@
 	import { emptySelection } from '$lib/api/types/core';
 	import { layerHref } from '$lib/platform/layers-P4';
 	import { utc } from '$lib/platform/ui';
-	import { derive, diffSelection, groupAxes, openAxes, type Selection } from '$lib/platform/BusinessModelP12';
+	import {
+		AXIS_OBJECTS,
+		derive,
+		diffSelection,
+		groupAxes,
+		openAxes,
+		type Selection,
+	} from '$lib/platform/BusinessModelP12';
 
 	type Data = {
 		axes: Axis[];
@@ -178,6 +188,82 @@
 			valueOpen = false;
 			await res.refresh();
 		}
+	}
+
+	// ---- new axis (F-25) ----
+	let axisOpen = $state(false);
+	let aKey = $state('');
+	let aLabel = $state('');
+	let aDescription = $state('');
+	let aCardinality = $state('one');
+	let aObject = $state(AXIS_OBJECTS[0]!.object);
+	let aMilestone = $state('');
+	function openAxis() {
+		aKey = '';
+		aLabel = '';
+		aDescription = '';
+		aCardinality = 'one';
+		aObject = AXIS_OBJECTS[0]!.object;
+		aMilestone = '';
+		axisError = null;
+		axisOpen = true;
+	}
+	async function addAxis(e: SubmitEvent) {
+		e.preventDefault();
+		const key = aKey.trim();
+		const ok = await guard(
+			() =>
+				api().createAxis({
+					key,
+					label: aLabel,
+					description: aDescription,
+					cardinality: aCardinality === 'many' ? 'many' : 'one',
+					object: aObject,
+					...(aMilestone ? { milestone: aMilestone as 'M1' | 'M4' } : {}),
+				}),
+			`Axis ${key} added (insert-only).`,
+		);
+		if (ok) {
+			axisOpen = false;
+			await res.refresh();
+		}
+	}
+
+	// ---- cardinality + retire (F-26): a 409 names its blockers in a Callout, never only in the toast ----
+	let axisError = $state<{ title: string; text: string } | null>(null);
+	let retirePending = $state<string | null>(null);
+	const CARDINALITIES: ('one' | 'many')[] = ['one', 'many'];
+
+	function blockerText(e: ApiError): string {
+		const list = Array.isArray(e.details.blockers) ? e.details.blockers : [];
+		const names = list.map((b) => {
+			const o = (b ?? {}) as { kind?: string; key?: string; layer?: string };
+			return o.kind ? `${o.kind} ${o.key ?? ''}${o.layer ? ` (${o.layer})` : ''}` : String(b);
+		});
+		return names.length ? `${e.message} Blocked by: ${names.join(', ')}.` : e.message;
+	}
+	function noteAxisError(e: unknown, title: string) {
+		axisError = { title, text: e instanceof ApiError ? blockerText(e) : (e as Error).message };
+	}
+	async function setCardinality(a: Axis, c: 'one' | 'many') {
+		if (a.cardinality === c) return;
+		axisError = null;
+		const outcome = await guardOutcome(
+			() => api().setAxisCardinality(a.key, c),
+			`${a.label}: ${c === 'one' ? 'one value per offering' : 'many values allowed'}.`,
+		);
+		if (outcome.kind === 'ok') await res.refresh();
+		else noteAxisError(outcome.error, `Cannot make ${a.label} “${c}”`);
+	}
+	async function retireValue(a: Axis, v: AxisValue) {
+		axisError = null;
+		const outcome = await guardOutcome(
+			() => api().retireAxisValue(a.key, v.key),
+			`${a.label}: value ${v.key} retired (kept for releases already cut).`,
+		);
+		retirePending = null;
+		if (outcome.kind === 'ok') await res.refresh();
+		else noteAxisError(outcome.error, `Cannot retire ${a.key} · ${v.key}`);
 	}
 
 	// ---- add rule ----
@@ -594,8 +680,14 @@
 			{:else}
 				<Card
 					title="Axes & values"
-					sub="Insert-only (05 §2.2): values are appended, never renamed or removed, so every saved selection stays valid. A child value also satisfies its parent."
+					sub="Insert-only (05 §2.2): values are appended, never renamed or removed. A value may be retired once nothing names it and stays readable in releases already cut. A child value also satisfies its parent."
 				>
+					{#snippet actions()}
+						<button class="btn sm" {...superAdminAttrs(session)} onclick={openAxis}>New axis</button>
+					{/snippet}
+					{#if axisError}
+						<Callout kind="err" title={axisError.title}>{axisError.text}</Callout>
+					{/if}
 					<div class="axis-cards">
 						{#each d.axes as a (a.key)}
 							<div class="axis" data-testid="axis">
@@ -604,15 +696,60 @@
 										<strong>{a.label}</strong>
 										<span class="cell-sub mono">{a.key} → {a.object}</span>
 									</span>
-									<button class="btn sm" {...superAdminAttrs(session)} onclick={() => openValue(a)}>
-										Add value
-									</button>
+									<span class="head-controls">
+										<span class="card-seg" role="group" aria-label={`${a.label} cardinality`}>
+											{#each CARDINALITIES as c (c)}
+												<button
+													type="button"
+													class="btn sm"
+													class:primary={a.cardinality === c}
+													aria-pressed={a.cardinality === c}
+													{...superAdminAttrs(session)}
+													onclick={() => void setCardinality(a, c)}
+												>
+													{c}
+												</button>
+											{/each}
+										</span>
+										<button class="btn sm" {...superAdminAttrs(session)} onclick={() => openValue(a)}>
+											Add value
+										</button>
+									</span>
 								</div>
 								<p class="note tight">{a.description}</p>
 								<ul class="tree">
 									{#each a.values as v (v.key)}
 										<li style:padding-left="{depth(v.key) * 16}px">
-											{depth(v.key) ? '└ ' : ''}{v.label} <span class="mono faint">{v.key}</span>
+											<span>
+												{depth(v.key) ? '└ ' : ''}{v.label} <span class="mono faint">{v.key}</span>
+											</span>
+											{#if v.retired_at}
+												<span class="faint">retired</span>
+											{:else if retirePending === `${a.key}/${v.key}`}
+												<span class="retire-confirm">
+													Retire {v.label}?
+													<button
+														type="button"
+														class="btn sm danger"
+														{...superAdminAttrs(session)}
+														onclick={() => void retireValue(a, v)}
+													>
+														Retire
+													</button>
+													<button type="button" class="btn sm" onclick={() => (retirePending = null)}>
+														Cancel
+													</button>
+												</span>
+											{:else}
+												<button
+													type="button"
+													class="table-action"
+													{...superAdminAttrs(session)}
+													onclick={() => (retirePending = `${a.key}/${v.key}`)}
+												>
+													Retire
+												</button>
+											{/if}
 										</li>
 									{/each}
 								</ul>
@@ -761,6 +898,56 @@
 			</div>
 		</form>
 	{/if}
+</Drawer>
+
+<Drawer bind:open={axisOpen} title="New axis">
+	{#snippet sub()}<span>
+			Classifies one canonical object (11 §1.2); like its values, the axis is insert-only.
+		</span>{/snippet}
+	<form class="stack" onsubmit={addAxis}>
+		<div class="form-grid">
+			<div class="field">
+				<label for="a-key">Key</label>
+				<input id="a-key" class="input mono" bind:value={aKey} required placeholder="billing_period" />
+			</div>
+			<div class="field">
+				<label for="a-label">Label</label>
+				<input id="a-label" class="input" bind:value={aLabel} required placeholder="Billing period" />
+			</div>
+		</div>
+		<div class="field">
+			<label for="a-desc">Description</label>
+			<textarea id="a-desc" class="input" rows="3" bind:value={aDescription}></textarea>
+		</div>
+		<div class="form-grid">
+			<div class="field">
+				<label for="a-card">Cardinality</label>
+				<select id="a-card" class="input" bind:value={aCardinality}>
+					<option value="one">one — one value per offering</option>
+					<option value="many">many — several values allowed</option>
+				</select>
+			</div>
+			<div class="field">
+				<label for="a-object">Object</label>
+				<select id="a-object" class="input" bind:value={aObject}>
+					{#each AXIS_OBJECTS as o (o.object)}<option value={o.object}>
+							{o.object} — {o.question}
+						</option>{/each}
+				</select>
+			</div>
+			<div class="field">
+				<label for="a-milestone">Milestone (optional)</label>
+				<select id="a-milestone" class="input" bind:value={aMilestone}>
+					<option value="">Default</option>
+					<option value="M1">M1</option>
+					<option value="M4">M4</option>
+				</select>
+			</div>
+		</div>
+		<div class="actions">
+			<button class="btn primary" type="submit" {...superAdminAttrs(session)}>Add axis</button>
+		</div>
+	</form>
 </Drawer>
 
 <style>
@@ -1036,12 +1223,21 @@
 	}
 	.axis-head {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: space-between;
 		align-items: flex-start;
 		gap: 8px;
 	}
-	.axis-head > .btn {
+	.head-controls {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px;
+		justify-content: flex-end;
 		flex: none;
+	}
+	.card-seg {
+		display: inline-flex;
+		gap: 2px;
 	}
 	.tree {
 		list-style: none;
@@ -1050,6 +1246,19 @@
 		font-size: 12.5px;
 		display: grid;
 		gap: 2px;
+	}
+	.tree li {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 2px 6px;
+		align-items: baseline;
+	}
+	.retire-confirm {
+		display: inline-flex;
+		flex-wrap: wrap;
+		gap: 4px;
+		align-items: center;
+		font-size: 12px;
 	}
 	.faint {
 		color: var(--faint);

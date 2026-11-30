@@ -22,7 +22,7 @@
 		isDerived
 			? 'Derived from each activity: edit the activity, not the role.'
 			: !role.enabled
-				? 'Disabled in v1.'
+				? 'Off for this job template: switch it on to edit its grants.'
 				: undefined,
 	);
 	const MODALITIES: Modality[] = ['observe', 'request', 'do'];
@@ -59,6 +59,13 @@
 	function toggle(m: Modality, on: boolean) {
 		mods = on ? [...new Set([...mods, m])] : mods.filter((x) => x !== m);
 	}
+	/** The platform switch (`PUT /api/platform/agent-roles/{job}/{role}/enabled`): on or off for this job template. */
+	async function toggleEnabled() {
+		await run(
+			() => api().setPlatformAgentRoleEnabled(job, role.role as AgentRoleKey, !role.enabled),
+			`${role.label} switched ${role.enabled ? 'off' : 'on'} for ${job}.`,
+		);
+	}
 </script>
 
 <div id="role-{role.role}" class="rc-anchor">
@@ -66,12 +73,23 @@
 		{#snippet actions()}
 			<span class="chips">
 				{#if role.enabled}<Chip text="enabled" variant="ok" />{:else}<Chip
-						text="disabled in v1"
+						text="off for this job"
 						variant="dead"
 					/>{/if}
 				{#if isDerived}<Chip text="grants derived" variant="tool" />{/if}
 				{#if fromExpectations}<Chip text="grants from the job's expectations" variant="tool" />{/if}
 			</span>
+			<button
+				class="btn sm"
+				type="button"
+				disabled={busy || isDerived}
+				title={isDerived
+					? 'Derived from each activity: the procedure role is always on.'
+					: `${role.enabled ? 'Disable' : 'Enable'} ${role.label} for ${job}`}
+				onclick={toggleEnabled}
+			>
+				{role.enabled ? 'Disable' : 'Enable'}
+			</button>
 		{/snippet}
 		<div class="meta">
 			<label class="field inline">
@@ -102,9 +120,9 @@
 		</div>
 
 		{#if !role.enabled}
-			<Callout kind="info" title="Defined, not running">
-				No agent runs as {role.role} in v1. If enabled later it gets observe + request operations of the job, never
-				X or P.
+			<Callout kind="info" title="Not running for this job template">
+				No agent runs as {role.role} for {job} while it is off. Switch it on to let it run with its grants, never
+				above its max side effect.
 			</Callout>
 		{:else if isDerived}
 			<p class="rc-lead">

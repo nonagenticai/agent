@@ -316,6 +316,20 @@ export interface TenantProfileInput {
 	expected_updated_at: string | null;
 }
 
+/** F-05: the tenant capability questionnaire (any member reads; tenant_admin writes). */
+export interface OnboardingQuestionnaire {
+	/** group key → question key → the answer (a note may exist before a status). */
+	answers: Record<string, Record<string, { status?: 'ready' | 'partial' | 'missing'; note?: string }>>;
+	completed_at: string | null;
+	updated_at: string | null;
+}
+
+/** F-05: `PUT /api/tenant/onboarding`. */
+export interface OnboardingInput {
+	answers: OnboardingQuestionnaire['answers'];
+	completed: boolean;
+}
+
 export type JobRoutingMode = 'inherit' | 'off' | 'round_robin';
 
 /** A staff-team member as the API names them. */

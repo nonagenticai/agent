@@ -5,7 +5,9 @@
 	// granted it. The page leads with that chain and an object × modality map; one drawer holds the whole story of
 	// one operation (state transition, runner checks, I/O, implementers, callers, variant overrides, errors, JSON).
 	import { onMount, untrack } from 'svelte';
-	import { api } from '$lib/app.svelte';
+	import { api, guard } from '$lib/app.svelte';
+	import { session } from '$lib/auth/session.svelte';
+	import { superAdminAttrs } from '$lib/auth/roles';
 	import { Resource, load, type Loadable } from '$lib/load.svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
@@ -19,11 +21,13 @@
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 	import type {
 		ErrorStateDef,
+		Idempotency,
 		IdentityLevel,
 		Modality,
 		ObjectDetail,
 		ObjectSummary,
 		OperationAttrs,
+		OperationEdit,
 		OperationFilter,
 		OperationRow,
 		SideEffect,
@@ -210,6 +214,92 @@
 		error: { code: '<code>', 'rule?': '<rule id>', reason: '<why>', retryable: false, user_facing: true },
 	};
 	let conv = $state('taxonomy');
+
+	// ---- edit drawer (F-22 PUT /api/platform/operations/{object}/{verb}?variant=) --------------------------------
+	/** One operation row's editable columns, with the comma-separated lists kept as text. */
+	type EditForm = {
+		identity_level: IdentityLevel;
+		raises: IdentityLevel | '';
+		side_effect: SideEffect;
+		idempotency: Idempotency;
+		confirm_back: boolean;
+		verify_read: string;
+		input_text: string;
+		output_text: string;
+		description: string;
+		errors_text: string;
+	};
+	let editOpen = $state(false);
+	let editBusy = $state(false);
+	let editRow = $state<OperationRow | null>(null);
+	let editForm = $state<EditForm>(blankEdit());
+	function blankEdit(): EditForm {
+		return {
+			identity_level: '0',
+			raises: '',
+			side_effect: 'R',
+			idempotency: 'nat',
+			confirm_back: false,
+			verify_read: '',
+			input_text: '',
+			output_text: '',
+			description: '',
+			errors_text: '',
+		};
+	}
+	/** The read operations an edit may name as its verify read (the server refuses anything else). */
+	const readOps = $derived(allOps.filter((r) => r.side_effect === 'R'));
+	function openEdit(o: OperationRow) {
+		editRow = o;
+		editForm = {
+			identity_level: o.identity_level,
+			raises: o.raises_identity_level ?? '',
+			side_effect: o.side_effect,
+			idempotency: o.idempotency,
+			confirm_back: o.confirm_back,
+			verify_read: o.verify_read ?? '',
+			input_text: o.input_fields.join(', '),
+			output_text: o.output_fields.join(', '),
+			description: o.description,
+			errors_text: (o.extra_errors ?? []).join(', '),
+		};
+		editOpen = true;
+	}
+	const list = (s: string) => [
+		...new Set(
+			s
+				.split(',')
+				.map((x) => x.trim())
+				.filter(Boolean),
+		),
+	];
+	async function saveEdit() {
+		if (editBusy || !editRow) return;
+		const row = editRow;
+		const edit: OperationEdit = {
+			identity_level: editForm.identity_level,
+			raises_identity_level: editForm.raises === '' ? null : editForm.raises,
+			side_effect: editForm.side_effect,
+			confirm_back: editForm.confirm_back,
+			verify_read: editForm.verify_read.trim() || null,
+			idempotency: editForm.idempotency,
+			input_fields: list(editForm.input_text),
+			output_fields: list(editForm.output_text),
+			description: editForm.description.trim(),
+			extra_errors: list(editForm.errors_text),
+		};
+		editBusy = true;
+		const ok = await guard(
+			() => api().saveOperation(row.object, row.verb, row.variant === '*' ? null : row.variant, edit),
+			`${row.key} saved. It reaches tenants with the next cut.`,
+		);
+		editBusy = false;
+		if (ok) {
+			editOpen = false;
+			await res.refresh();
+			await ref.refresh();
+		}
+	}
 </script>
 
 <PageHead
@@ -430,11 +520,13 @@
 								<th>Verify read</th>
 								<th>Kind</th>
 								<th>Retail</th>
+								<th></th>
 							</tr>
 						</thead>
 						<tbody>
 							{#each items as o (o.key)}
 								{@const inh = (k: keyof OperationAttrs) => o.inherited.includes(k)}
+								{@const sa = superAdminAttrs(session)}
 								<tr class:variant={o.variant !== '*'} onclick={() => open(o)}>
 									<td>
 										<button
@@ -484,6 +576,21 @@
 												text={o.retail}
 												variant={o.retail === 'R' ? 'cust' : 'muted'}
 											/>{:else}<span class="muted">—</span>{/if}
+									</td>
+									<td class="nowrap">
+										<button
+											class="btn sm"
+											type="button"
+											{...sa}
+											disabled={sa.disabled || o.builtin}
+											title={sa.title ??
+												(o.builtin
+													? 'Built-in operations run in the agent and are not edited here.'
+													: `Edit ${o.key}`)}
+											onclick={(e) => (e.stopPropagation(), openEdit(o))}
+										>
+											Edit
+										</button>
 									</td>
 								</tr>
 							{/each}
@@ -797,6 +904,104 @@
 	{/if}
 </Drawer>
 
+<Drawer bind:open={editOpen} title={editRow ? `Edit ${editRow.key}` : 'Edit operation'}>
+	{#if editRow}
+		{@const row = editRow}
+		{@const sa = superAdminAttrs(session)}
+		<form
+			class="stack"
+			onsubmit={(e) => {
+				e.preventDefault();
+				saveEdit();
+			}}
+		>
+			{#if row.variant !== '*'}
+				<Callout kind="info" title="Variant of {row.object}.{row.verb}">
+					<span>
+						Discriminator <span class="mono">{row.discriminator?.field} = {row.discriminator?.value}</span>. A
+						column left equal to <span class="mono">{row.object}.{row.verb}</span> stays inherited from
+						<span class="mono">*</span>.
+					</span>
+				</Callout>
+			{/if}
+			<div class="form-grid">
+				<div class="field">
+					<label for="ed-identity">Minimum identity level</label>
+					<select id="ed-identity" class="input" bind:value={editForm.identity_level} disabled={editBusy}>
+						{#each ['0', '1', '2', '3', 'S'] as l (l)}<option value={l}>{LEVEL_LABEL[l]}</option>{/each}
+					</select>
+				</div>
+				<div class="field">
+					<label for="ed-effect">Side effect</label>
+					<select id="ed-effect" class="input" bind:value={editForm.side_effect} disabled={editBusy}>
+						{#each RISK_LADDER as fx (fx.effect)}<option value={fx.effect}>
+								{fx.effect} — {fx.label}
+							</option>{/each}
+					</select>
+				</div>
+				<div class="field">
+					<label for="ed-idem">Idempotency</label>
+					<select id="ed-idem" class="input" bind:value={editForm.idempotency} disabled={editBusy}>
+						<option value="nat">Natural</option>
+						<option value="key">Idempotency key</option>
+						<option value="key+dup">Key and duplicate search</option>
+					</select>
+				</div>
+				{#if row.verb === 'verify'}
+					<div class="field">
+						<label for="ed-raises">Raises identity to</label>
+						<select id="ed-raises" class="input" bind:value={editForm.raises} disabled={editBusy}>
+							<option value="">Nothing</option>
+							{#each ['0', '1', '2', '3', 'S'] as l (l)}<option value={l}>{LEVEL_LABEL[l]}</option>{/each}
+						</select>
+					</div>
+				{/if}
+			</div>
+			<label class="check">
+				<input type="checkbox" bind:checked={editForm.confirm_back} disabled={editBusy} /> Require customer confirmation
+			</label>
+			<div class="field">
+				<label for="ed-verify">Verification read</label>
+				<select id="ed-verify" class="input" bind:value={editForm.verify_read} disabled={editBusy}>
+					<option value="">None</option>
+					{#each readOps as r (r.key)}<option value={r.key}>{r.key}</option>{/each}
+					{#if editForm.verify_read && !readOps.some((r) => r.key === editForm.verify_read)}
+						<option value={editForm.verify_read}>{editForm.verify_read}</option>
+					{/if}
+				</select>
+			</div>
+			<div class="form-grid">
+				<div class="field">
+					<label for="ed-input">Input fields (comma separated)</label>
+					<input id="ed-input" class="input mono" bind:value={editForm.input_text} disabled={editBusy} />
+				</div>
+				<div class="field">
+					<label for="ed-output">Output fields (comma separated)</label>
+					<input id="ed-output" class="input mono" bind:value={editForm.output_text} disabled={editBusy} />
+				</div>
+			</div>
+			<div class="field">
+				<label for="ed-errors">Extra errors (comma separated)</label>
+				<input id="ed-errors" class="input mono" bind:value={editForm.errors_text} disabled={editBusy} />
+				<span class="muted">
+					Errors the generic rules cannot know (e.g. <span class="mono">outside_hours</span>).
+				</span>
+			</div>
+			<div class="field">
+				<label for="ed-description">Description</label>
+				<textarea id="ed-description" class="input" bind:value={editForm.description} disabled={editBusy}
+				></textarea>
+			</div>
+			<div class="row">
+				<button class="btn primary" type="submit" {...sa} disabled={editBusy || sa.disabled}>
+					{editBusy ? 'Saving…' : 'Save operation'}
+				</button>
+				<button class="btn" type="button" onclick={() => (editOpen = false)}>Cancel</button>
+			</div>
+		</form>
+	{/if}
+</Drawer>
+
 <style>
 	/* ---- chain ---- */
 	.chain {
@@ -1052,6 +1257,15 @@
 	.lblc {
 		color: var(--muted);
 		width: 160px;
+	}
+	.nowrap {
+		white-space: nowrap;
+	}
+	.check {
+		display: inline-flex;
+		gap: 6px;
+		align-items: center;
+		font-size: 13px;
 	}
 
 	/* ---- error taxonomy ---- */

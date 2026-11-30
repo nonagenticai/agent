@@ -24,8 +24,8 @@ export const ROLES: Record<RoleKey, { label: string; grant: string; effect: stri
 	},
 	assistant: {
 		label: 'Assistant',
-		grant: 'Defined, disabled in v1. Would allow free LLM tool use behind the same runner checks.',
-		effect: 'off in v1',
+		grant: 'Free LLM tool use behind the same runner checks; enabled per job on Platform › Agent roles.',
+		effect: 'per job',
 	},
 };
 

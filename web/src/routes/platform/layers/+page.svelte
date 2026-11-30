@@ -29,6 +29,7 @@
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
+	import { toast } from '$lib/ui/toaster.svelte';
 	import { SCOPES, cascadeOf, layerLabel } from '$lib/platform/model';
 	import { utc } from '$lib/platform/ui';
 	import { tagHref } from '$lib/model/logic';
@@ -208,12 +209,37 @@
 			}
 		} else if (v.data.items[0]) await choose(v.data.items[0]);
 	});
+	// F-30: the whole platform authoring set as one seed file (backup, diff or re-seed).
+	let exporting = $state(false);
+	async function exportSeed() {
+		exporting = true;
+		try {
+			const blob = await api().exportPlatformSeed();
+			const href = URL.createObjectURL(blob);
+			const a = document.createElement('a');
+			a.href = href;
+			a.download = 'platform-seed.json';
+			a.click();
+			setTimeout(() => URL.revokeObjectURL(href), 1000);
+			toast('Exported platform-seed.json.');
+		} catch (err) {
+			toast(err instanceof Error ? err.message : 'Export failed.');
+		} finally {
+			exporting = false;
+		}
+	}
 </script>
 
 <PageHead
 	id="P4"
 	sub="Who authored what, and what each layer changes. A job's config is these layers stacked in order — later layers override or remove what earlier ones added. Read-only; every edit is a new revision."
-/>
+>
+	{#snippet actions()}
+		<button class="btn" disabled={exporting} onclick={exportSeed}>
+			{exporting ? 'Exporting…' : 'Export seed'}
+		</button>
+	{/snippet}
+</PageHead>
 
 {#if notice}<Callout kind="gap" title="Deep link">{notice}</Callout>{/if}
 

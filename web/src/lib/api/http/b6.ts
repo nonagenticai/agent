@@ -96,6 +96,7 @@ export const B6_METHODS = [
 	'addAgentRoleGrant',
 	'removeAgentRoleGrant',
 	'setAgentRoleMaxSideEffect',
+	'setPlatformAgentRoleEnabled',
 	// T12f
 	'exportPlatformSeed',
 ] as const;
@@ -492,6 +493,12 @@ export function httpB6(req: Req): Pick<Api, B6Method> {
 			req<R<'setAgentRoleMaxSideEffect'>>('PATCH', `/api/platform/agent-roles/${seg(job)}/${seg(role)}`, {
 				body: { max_side_effect: max },
 			}),
+		setPlatformAgentRoleEnabled: (job, role, enabled) =>
+			req<R<'setPlatformAgentRoleEnabled'>>(
+				'PUT',
+				`/api/platform/agent-roles/${seg(job)}/${seg(role)}/enabled`,
+				{ body: { enabled } },
+			),
 
 		// ---- T12f seed export (a JSON attachment)
 		exportPlatformSeed: async (opts = {}) => {

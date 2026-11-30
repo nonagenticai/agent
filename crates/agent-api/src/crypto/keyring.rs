@@ -205,6 +205,11 @@ impl Keyring {
         self.purpose
     }
 
+    /// Every kid this keyring holds. Key ids only; the bytes never leave the ring.
+    pub fn kids(&self) -> impl Iterator<Item = &str> {
+        self.keys.keys().map(String::as_str)
+    }
+
     /// The kid new values are sealed under.
     pub fn current_kid(&self) -> &str {
         &self.current
