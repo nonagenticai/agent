@@ -92,6 +92,14 @@ jobs:
       - name: toolchain follows rust-toolchain.toml
         run: |
           set -euo pipefail
+          # GitHub-hosted images ship rustup; the estate's ARC runner image does not. Bootstrap
+          # only when missing, and export the cargo bin dir so every later step sees the toolchain.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup show
           rustc --version
 
