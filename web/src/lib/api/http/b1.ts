@@ -114,6 +114,8 @@ export function httpB1(req: Req): Pick<Api, B1Method> {
 		renameJob: (job, input) => req<R<'renameJob'>>('PATCH', `/api/jobs/${seg(job)}`, { body: input }),
 		tenantProfile: () => req<R<'tenantProfile'>>('GET', '/api/tenant/profile'),
 		saveTenantProfile: (input) => req<R<'saveTenantProfile'>>('PUT', '/api/tenant/profile', { body: input }),
+		onboarding: () => req<R<'onboarding'>>('GET', '/api/tenant/onboarding'),
+		saveOnboarding: (input) => req<R<'saveOnboarding'>>('PUT', '/api/tenant/onboarding', { body: input }),
 		jobStaff: (job) => req<R<'jobStaff'>>('GET', `/api/jobs/${seg(job)}/staff`),
 		saveJobStaff: (job, input) =>
 			req<R<'saveJobStaff'>>('PUT', `/api/jobs/${seg(job)}/staff`, { body: input }),

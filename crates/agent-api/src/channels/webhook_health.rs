@@ -8,9 +8,10 @@
 //!   counted.
 //! - What Telegram SAYS: the read-only webhook-info call (crate::channels::telegram::TelegramConnector::webhook_info),
 //!   made by [`report_once`] for every Telegram binding this edge serves, active or not, so a bot nobody writes to is
-//!   still checked. It claims nothing (C1, send-only, holds: the claiming methods stay forbidden crate-wide by the
-//!   signup scan, which exempts only crate::channels::telegram for this one read). The registered URL stays on the
-//!   edge; only `url_set` / `url_matches` and the pending count and delivery error (as a code) are reported.
+//!   still checked. It claims nothing (C1, send-only, holds: the update-claiming methods stay forbidden crate-wide by
+//!   the signup scan, whose only registration exception is the connector's owner-initiated repair, spec 17 F-35). The
+//!   registered URL stays on the edge; only `url_set` / `url_matches` and the pending count and delivery error (as a
+//!   code) are reported.
 //!
 //! [`spawn_reporter`] posts one snapshot per binding every [`REPORT_EVERY`] to core's
 //! `POST /api/internal/channel/webhook-status` ([`CoreLink::webhook_status`]); a binding that left the binding store

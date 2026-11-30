@@ -394,3 +394,36 @@ async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
         );
     }
 }
+
+/// Spec 17 F-35: only a Telegram binding is repairable, and only a channel writer may ask. Both refusals happen
+/// before any Bot API call, so this test needs no Telegram upstream.
+#[tokio::test]
+async fn webhook_repair_refuses_a_non_telegram_binding_and_an_observer() {
+    let c = conv::setup().await;
+    let path = format!("{BASE}/{}/webhook-repair", c.wc);
+    let (s, b) = c.call("POST", &path, "u-int", json!({})).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "not_telegram"),
+        "{b}"
+    );
+    let (s, b) = c.call("POST", &path, "u-obs", json!({})).await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "forbidden"), "{b}");
+    assert_eq!(
+        b["error"]["missing_role"], "integrations_manager",
+        "the observer is refused with the write role"
+    );
+    let (s, b) = c
+        .call(
+            "POST",
+            &format!("{BASE}/not-a-uuid/webhook-repair"),
+            "u-int",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::NOT_FOUND, "binding_not_found"),
+        "{b}"
+    );
+}

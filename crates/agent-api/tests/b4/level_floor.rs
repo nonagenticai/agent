@@ -26,7 +26,7 @@ fn row_stored_at_level_2() -> OperationRow {
         "input_fields": d.input_fields, "output_fields": d.output_fields,
         "key": OP, "object": "contact_point", "verb": "update", "variant": "*",
         "discriminator": null, "overridden": [], "inherited": [], "description": "stored at level 2",
-        "retail": null, "stages": [], "error_states": []
+        "retail": null, "stages": [], "extra_errors": [], "error_states": []
     }))
     .expect("an operation row")
 }

@@ -14,29 +14,36 @@
  * no login and no typed lookup key — the customer never types an id (owner KYC
  * ruling 2026-10-26).
  */
-import { writeFileSync } from 'node:fs';
-import path from 'node:path';
-import { createBdd } from 'playwright-bdd';
-import { expect, test, type Page } from '@playwright/test';
-import { adminHeaders, J, notCovered, saveAnswer, webchatUrl } from './support';
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+import { createBdd } from "playwright-bdd";
+import { expect, test, type Page } from "@playwright/test";
+import {
+  adminHeaders,
+  J,
+  notCovered,
+  publishedWebchatUrl,
+  saveAnswer,
+  webchatUrl,
+} from "./support";
 
 const { Given, When, Then } = createBdd();
 
 let chat: Page;
 let before = 0;
 let askedAt = 0;
-let answer = '';
+let answer = "";
 
 const normalize = (text: string): string =>
-  String(text ?? '')
-    .replace(/\s+/g, ' ')
+  String(text ?? "")
+    .replace(/\s+/g, " ")
     .replace(/[“”]/g, '"')
     .trim();
 
 const words = (text: string): string[] =>
   normalize(text)
     .toLowerCase()
-    .replace(/[^a-z0-9à-ÿ' ]+/g, ' ')
+    .replace(/[^a-z0-9à-ÿ' ]+/g, " ")
     .split(/\s+/)
     .filter(Boolean);
 
@@ -48,67 +55,105 @@ function commonRun(source: string, said: string): string {
   for (let i = 0; i < a.length; i += 1) {
     for (let j = 0; j < b.length; j += 1) {
       let k = 0;
-      while (i + k < a.length && j + k < b.length && a[i + k] === b[j + k]) k += 1;
+      while (i + k < a.length && j + k < b.length && a[i + k] === b[j + k])
+        k += 1;
       if (k > best.length) best = { length: k, at: i };
     }
   }
-  return best.length >= 4 ? a.slice(best.at, best.at + best.length).join(' ') : '';
+  return best.length >= 4
+    ? a.slice(best.at, best.at + best.length).join(" ")
+    : "";
 }
 
-Given('I open the customer web chat', async ({ page }) => {
-  // The generated package carries its own (short) test timeout; a live model answer
-  // needs the runner's budget. PW_TEST_TIMEOUT_MS is what run.mjs hands the suite.
+/**
+ * Open the edge's hosted demo page. The generated package carries its own (short) test timeout; a live model answer
+ * needs the runner's budget, so PW_TEST_TIMEOUT_MS (what run.mjs hands the suite) is applied here. The edge counts
+ * NEW visitors per client IP (10 an hour), so the proof reuses one visitor id per binding, exactly as a returning
+ * customer would.
+ */
+async function openChat(page: Page, url: string, widgetKey: string) {
   test.setTimeout(Number(process.env.PW_TEST_TIMEOUT_MS ?? 240_000));
-  // The edge counts NEW visitors per client IP (10 an hour). A fresh browser context
-  // would mint one per scenario and the suite would exhaust the budget by itself, so
-  // the proof reuses one visitor id, exactly as a returning customer would.
-  const store = `nonagentic-webchat:${J().binding.widget_key}`;
+  const store = `nonagentic-webchat:${widgetKey}`;
   await page.addInitScript((key: string) => {
     try {
       if (!sessionStorage.getItem(key)) {
-        sessionStorage.setItem(key, JSON.stringify({ visitor: 'proofvisitor0001', messages: [], open: false }));
+        sessionStorage.setItem(
+          key,
+          JSON.stringify({
+            visitor: "proofvisitor0001",
+            messages: [],
+            open: false,
+          }),
+        );
       }
     } catch {
       /* storage blocked: the widget mints its own visitor */
     }
   }, store);
   chat = page;
-  await page.goto(await webchatUrl());
-  await expect(page.locator('button.launcher')).toBeVisible({ timeout: 30_000 });
-  await page.locator('button.launcher').click({ timeout: 15_000 });
+  await page.goto(url);
+  await expect(page.locator("button.launcher")).toBeVisible({
+    timeout: 30_000,
+  });
+  await page.locator("button.launcher").click({ timeout: 15_000 });
   // The composer turns enabled when the widget's own session has loaded: that is
   // the readiness signal. A greeting bubble is optional (a binding may set none),
   // so waiting for one would fail on a binding that has no greeting text.
-  await expect(page.getByLabel('Message', { exact: true })).toBeEnabled({ timeout: 90_000 });
+  await expect(page.getByLabel("Message", { exact: true })).toBeEnabled({
+    timeout: 90_000,
+  });
+}
+
+Given("I open the customer web chat", async ({ page }) => {
+  await openChat(page, await webchatUrl(), J().binding.widget_key);
 });
 
-Given('the tenant\'s knowledge passage carries a bare host', () => {
+Given("the tenant's published web chat binding is available", () => {
+  if (!J().published?.widget_key)
+    notCovered("the job has no published customer web-chat binding");
+});
+
+Given(
+  "I open the customer web chat on the published binding",
+  async ({ page }) => {
+    await openChat(
+      page,
+      await publishedWebchatUrl(),
+      J().published!.widget_key,
+    );
+  },
+);
+
+Given("the tenant's knowledge passage carries a bare host", () => {
   const link = J().link;
   if (!link?.expected.hosts.length) {
     notCovered(
-      'the demo corpus carries no bare host in any required knowledge kind, so there is nothing to linkify',
+      "the demo corpus carries no bare host in any required knowledge kind, so there is nothing to linkify",
     );
   }
 });
 
-When('I ask the demo tenant\'s knowledge question', async ({}) => {
+When("I ask the demo tenant's knowledge question", async ({}) => {
   await ask(J().knowledge.question);
 });
 
-When('I ask the demo tenant\'s link question', async ({}) => {
+When("I ask the demo tenant's link question", async ({}) => {
   const link = J().link;
-  if (!link) throw new Error('the journey carries no link question: run proof/discover.mjs again');
+  if (!link)
+    throw new Error(
+      "the journey carries no link question: run proof/discover.mjs again",
+    );
   await ask(link.question);
 });
 
-When('I ask {string}', async ({}, question: string) => {
+When("I ask {string}", async ({}, question: string) => {
   await ask(question);
 });
 
 async function ask(question: string): Promise<void> {
   const page = chat;
-  before = await page.locator('.msg.assistant').count();
-  const input = page.getByLabel('Message', { exact: true });
+  before = await page.locator(".msg.assistant").count();
+  const input = page.getByLabel("Message", { exact: true });
   await input.fill(question);
   // What the customer sees the widget holding is what the platform must receive.
   await expect(input).toHaveValue(question);
@@ -117,13 +162,13 @@ async function ask(question: string): Promise<void> {
   // again — the proof does exactly that, and measures latency from the accepted send.
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const clicked = await page
-      .getByRole('button', { name: 'Send message' })
+      .getByRole("button", { name: "Send message" })
       .click({ timeout: 15_000 })
       .then(() => true)
       .catch(() => false);
     const sent =
       clicked &&
-      (await expect(page.locator('.msg.user').last())
+      (await expect(page.locator(".msg.user").last())
         .toHaveText(question, { timeout: 6_000 })
         .then(() => true)
         .catch(() => false));
@@ -138,67 +183,92 @@ async function ask(question: string): Promise<void> {
       .catch(() => false);
     await page.waitForTimeout(limited ? 60_000 : 10_000);
   }
-  throw new Error(`the widget refused the message after 12 attempts: ${question}`);
+  throw new Error(
+    `the widget refused the message after 12 attempts: ${question}`,
+  );
 }
 
-Then('I receive a complete answer within {int} seconds', async ({}, seconds: number) => {
-  const page = chat;
-  const budget = Math.max(1_000, askedAt + seconds * 1000 - Date.now());
-  await expect
-    .poll(
-      async () => {
-        const bubbles = page.locator('.msg.assistant');
-        if ((await bubbles.count()) <= before) return '';
-        // The bubble appears with its text; a handover notice can leave the
-        // widget's typing row up, so the text itself is the settled signal.
-        return (await bubbles.last().innerText()).trim();
-      },
-      { timeout: budget, intervals: [500, 1_000, 2_000, 5_000] },
-    )
-    .not.toBe('');
+Then(
+  "I receive a complete answer within {int} seconds",
+  async ({}, seconds: number) => {
+    const page = chat;
+    const budget = Math.max(1_000, askedAt + seconds * 1000 - Date.now());
+    await expect
+      .poll(
+        async () => {
+          const bubbles = page.locator(".msg.assistant");
+          if ((await bubbles.count()) <= before) return "";
+          // The bubble appears with its text; a handover notice can leave the
+          // widget's typing row up, so the text itself is the settled signal.
+          return (await bubbles.last().innerText()).trim();
+        },
+        { timeout: budget, intervals: [500, 1_000, 2_000, 5_000] },
+      )
+      .not.toBe("");
 
-  answer = (await page.locator('.msg.assistant').last().innerText()).trim();
-  expect(answer.length).toBeGreaterThan(0);
-  saveAnswer(answer, Date.now() - askedAt);
-});
+    answer = (await page.locator(".msg.assistant").last().innerText()).trim();
+    expect(answer.length).toBeGreaterThan(0);
+    saveAnswer(answer, Date.now() - askedAt);
+  },
+);
 
-Then('I receive a handover notice within {int} seconds', async ({}, seconds: number) => {
-  const page = chat;
-  const budget = Math.max(1_000, askedAt + seconds * 1000 - Date.now());
-  const notice = (texts: string[]) =>
-    texts.find((t) => /passed this conversation to a colleague/i.test(t))?.trim() ?? '';
-  // The notice travels on the conversation's SSE; a stream opened a moment after
-  // core queued the item can miss it. The queued handover item is the durable
-  // evidence, and it is what the product must have done.
-  const queueItem = async (): Promise<string> => {
-    try {
-      const response = await fetch(`${J().api_url}/api/jobs/${J().job}/handover`, {
-        headers: await adminHeaders(),
-      });
-      if (!response.ok) return '';
-      const body = (await response.json()) as unknown;
-      const items = Array.isArray(body) ? body : ((body as { items?: unknown[] }).items ?? []);
-      const fresh = (items as Record<string, unknown>[]).find((item) => {
-        const at = Date.parse(String(item.queued_at ?? item.at ?? item.created_at ?? ''));
-        return Number.isFinite(at) && at >= askedAt - 3_000;
-      });
-      return fresh ? `handover_queued:${String(fresh.id ?? fresh.item_id ?? 'yes')}` : '';
-    } catch {
-      return '';
-    }
-  };
-  await expect
-    .poll(async () => notice(await page.locator('.msg').allInnerTexts()) || (await queueItem()), {
-      timeout: budget,
-      intervals: [500, 1_000, 2_000, 5_000],
-    })
-    .not.toBe('');
-  answer = notice(await page.locator('.msg').allInnerTexts()) || (await queueItem());
-  expect(answer.length).toBeGreaterThan(0);
-  saveAnswer(answer, Date.now() - askedAt);
-});
+Then(
+  "I receive a handover notice within {int} seconds",
+  async ({}, seconds: number) => {
+    const page = chat;
+    const budget = Math.max(1_000, askedAt + seconds * 1000 - Date.now());
+    const notice = (texts: string[]) =>
+      texts
+        .find((t) => /passed this conversation to a colleague/i.test(t))
+        ?.trim() ?? "";
+    // The notice travels on the conversation's SSE; a stream opened a moment after
+    // core queued the item can miss it. The queued handover item is the durable
+    // evidence, and it is what the product must have done.
+    const queueItem = async (): Promise<string> => {
+      try {
+        const response = await fetch(
+          `${J().api_url}/api/jobs/${J().job}/handover`,
+          {
+            headers: await adminHeaders(),
+          },
+        );
+        if (!response.ok) return "";
+        const body = (await response.json()) as unknown;
+        const items = Array.isArray(body)
+          ? body
+          : ((body as { items?: unknown[] }).items ?? []);
+        const fresh = (items as Record<string, unknown>[]).find((item) => {
+          const at = Date.parse(
+            String(item.queued_at ?? item.at ?? item.created_at ?? ""),
+          );
+          return Number.isFinite(at) && at >= askedAt - 3_000;
+        });
+        return fresh
+          ? `handover_queued:${String(fresh.id ?? fresh.item_id ?? "yes")}`
+          : "";
+      } catch {
+        return "";
+      }
+    };
+    await expect
+      .poll(
+        async () =>
+          notice(await page.locator(".msg").allInnerTexts()) ||
+          (await queueItem()),
+        {
+          timeout: budget,
+          intervals: [500, 1_000, 2_000, 5_000],
+        },
+      )
+      .not.toBe("");
+    answer =
+      notice(await page.locator(".msg").allInnerTexts()) || (await queueItem());
+    expect(answer.length).toBeGreaterThan(0);
+    saveAnswer(answer, Date.now() - askedAt);
+  },
+);
 
-Then('the answer repeats the tenant\'s own knowledge passage', () => {
+Then("the answer repeats the tenant's own knowledge passage", () => {
   // The anti-vacuity gate: a failure fallback or a handover notice cannot share a
   // four-word run with the passages the tenant's own retriever returned.
   const run = commonRun(J().knowledge.expected.passage, answer);
@@ -213,7 +283,9 @@ Then('the answer repeats the tenant\'s own knowledge passage', () => {
     );
   }
   if (/passed this conversation to a colleague/i.test(answer)) {
-    notCovered(`the demo design handed the conversation over instead of answering: "${answer}"`);
+    notCovered(
+      `the demo design handed the conversation over instead of answering: "${answer}"`,
+    );
   }
   if (/couldn't finish this automatically/i.test(answer)) {
     notCovered(`the platform could not complete the answer step: "${answer}"`);
@@ -221,96 +293,125 @@ Then('the answer repeats the tenant\'s own knowledge passage', () => {
   expect(
     run,
     `the answer shares no four-word run with the tenant passage:\nanswer: ${answer}\npassage: ${J().knowledge.expected.passage.slice(0, 1200)}`,
-  ).not.toBe('');
+  ).not.toBe("");
 });
 
-Then('the answer shows no citation marker', () => {
+Then("the answer shows no citation marker", () => {
   // The shapes the answer stage produces: [1], [1][2], [1, 2]. A prose bracket
   // such as [2026] is not a citation and is allowed.
   expect(answer).not.toMatch(/\[\d{1,3}(?:\s*,\s*\d{1,3})*\]/);
 });
 
-Then('the answer shows no literal newline escape', () => {
-  expect(answer).not.toContain('\\n');
-  expect(answer).not.toContain('\\r');
+Then("the answer shows no literal newline escape", () => {
+  expect(answer).not.toContain("\\n");
+  expect(answer).not.toContain("\\r");
 });
 
-Then('every bare host from the tenant passage is an https link', async ({}) => {
+Then("every bare host from the tenant passage is an https link", async ({}) => {
   const { hosts } = J().link!.expected;
-  expect(hosts.length, 'the journey carries at least one bare host').toBeGreaterThan(0);
+  expect(
+    hosts.length,
+    "the journey carries at least one bare host",
+  ).toBeGreaterThan(0);
   for (const host of hosts) {
-    expect(answer.toLowerCase(), `the answer shows ${host}`).toContain(host.toLowerCase());
-    const link = chat.locator('.msg.assistant a').filter({ hasText: host }).last();
+    expect(answer.toLowerCase(), `the answer shows ${host}`).toContain(
+      host.toLowerCase(),
+    );
+    const link = chat
+      .locator(".msg.assistant a")
+      .filter({ hasText: host })
+      .last();
     await expect(link, `${host} is a link`).toBeVisible();
-    const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    await expect(link).toHaveAttribute('href', new RegExp(`^https://${escaped}`, 'i'));
+    const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await expect(link).toHaveAttribute(
+      "href",
+      new RegExp(`^https://${escaped}`, "i"),
+    );
   }
 });
 
-Then('no address from the tenant passage is a link', async ({}) => {
+Then("no address from the tenant passage is a link", async ({}) => {
   const { emails } = J().link!.expected;
   if (!emails.length) {
     // The corpus of this kind has a host but no address: the address half of the
     // rule is not exercised, and the attestation says so instead of implying it.
     test.info().annotations.push({
-      type: 'agent-proof-partial',
-      description: 'the link passage carries no email address, so the address half was not exercised',
+      type: "agent-proof-partial",
+      description:
+        "the link passage carries no email address, so the address half was not exercised",
     });
     return;
   }
   for (const email of emails) {
-    expect(answer.toLowerCase(), `the answer shows ${email}`).toContain(email.toLowerCase());
-    const anchors = chat.locator('.msg.assistant a').filter({ hasText: email });
+    expect(answer.toLowerCase(), `the answer shows ${email}`).toContain(
+      email.toLowerCase(),
+    );
+    const anchors = chat.locator(".msg.assistant a").filter({ hasText: email });
     await expect(anchors, `${email} is not a link`).toHaveCount(0);
   }
 });
 
-Then('the answer is a handover notice', () => {
+Then("the answer is a handover notice", () => {
   expect(answer).toMatch(/passed this conversation to a colleague/i);
 });
 
-Then('the answer is not a handover notice', async () => {
-  const texts = await chat.locator('.msg.assistant').allInnerTexts();
-  expect(texts.slice(before).join('\n')).not.toMatch(/passed this conversation to a colleague/i);
+Then("the answer is not a handover notice", async () => {
+  const texts = await chat.locator(".msg.assistant").allInnerTexts();
+  expect(texts.slice(before).join("\n")).not.toMatch(
+    /passed this conversation to a colleague/i,
+  );
 });
 
 // ---- AC-1a: a real P1 gate handover -------------------------------------------------------------
 
-Given('the tenant\'s request gate can answer', () => {
+Given("the tenant's request gate can answer", () => {
   if (!J().gates?.bound) {
     notCovered(
-      `no Laya provider is bound for gates (${J().gates?.reason ?? 'unbound'}), so no gate can fire`,
+      `no Laya provider is bound for gates (${J().gates?.reason ?? "unbound"}), so no gate can fire`,
     );
   }
   if (!J().gate_message) {
-    notCovered('PROOF_GATE_TEXT is not set: the proof has no message to trip the gate with');
+    notCovered(
+      "PROOF_GATE_TEXT is not set: the proof has no message to trip the gate with",
+    );
   }
 });
 
-When('I ask the proof gate message', async ({}) => {
-  await ask(J().gate_message ?? '');
+When("I ask the proof gate message", async ({}) => {
+  await ask(J().gate_message ?? "");
 });
 
-Then('the handover case is recorded', async ({}) => {
+Then("the handover case is recorded", async ({}) => {
   // The job's newest case is the one this turn created (the P1 handover). Its id is what J20 opens, so the console
   // scenario judges THIS run's case rather than scanning whatever is on the list.
-  const response = await fetch(`${J().api_url}/api/jobs/${J().job}/cases?limit=5`, {
-    headers: await adminHeaders(),
-  });
-  expect(response.status, 'GET the job cases').toBe(200);
+  const response = await fetch(
+    `${J().api_url}/api/jobs/${J().job}/cases?limit=5`,
+    {
+      headers: await adminHeaders(),
+    },
+  );
+  expect(response.status, "GET the job cases").toBe(200);
   const body = (await response.json()) as { items?: Record<string, unknown>[] };
   const fresh = (body.items ?? []).find((c) => {
-    const at = Date.parse(String(c.started_at ?? c.updated_at ?? ''));
+    const at = Date.parse(String(c.started_at ?? c.updated_at ?? ""));
     return Number.isFinite(at) && at >= askedAt - 5_000;
   });
-  expect(fresh, 'a case created by the gate turn').toBeTruthy();
-  expect(String(fresh?.escalation_reason ?? ''), 'the gate blocked the turn').toBe('gate_blocked');
-  const caseId = String(fresh?.case_id ?? '');
-  expect(caseId, 'the case id').toMatch(/^CS-\d+$/);
+  expect(fresh, "a case created by the gate turn").toBeTruthy();
+  expect(
+    String(fresh?.escalation_reason ?? ""),
+    "the gate blocked the turn",
+  ).toBe("gate_blocked");
+  const caseId = String(fresh?.case_id ?? "");
+  expect(caseId, "the case id").toMatch(/^CS-\d+$/);
   writeFileSync(
-    path.join(process.cwd(), '.proof-gate-case.json'),
+    path.join(process.cwd(), ".proof-gate-case.json"),
     JSON.stringify({ case_id: caseId, at: new Date().toISOString() }),
-    'utf8',
+    "utf8",
   );
-  test.info().annotations.push({ type: 'agent-proof', description: `gate case ${caseId}` });
+  test
+    .info()
+    .annotations.push({
+      type: "agent-proof",
+      description: `gate case ${caseId}`,
+    });
 });

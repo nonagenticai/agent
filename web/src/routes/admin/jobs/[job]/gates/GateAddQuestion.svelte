@@ -4,8 +4,20 @@
 	import { api, guard } from '$lib/app.svelte';
 	import { writeHint } from '$lib/auth/roles';
 	import { draftToast } from '$lib/ontology/gatesJ7';
-	import { RUN_POINT, RUN_POINT_LABEL, parseTools } from '$lib/ontology/gateRules';
+	import { ACTION_TEXT, RUN_POINT, RUN_POINT_LABEL, parseTools } from '$lib/ontology/gateRules';
 	import type { GateAction, GateFail, GatePoint } from '$lib/api/types/ontology';
+
+	/** Every action a question may take when it fires (F-18), in escalation order. */
+	const ACTIONS: GateAction[] = [
+		'handover',
+		'offer_human',
+		'confirm',
+		'block',
+		'redact_warn',
+		'fallback',
+		'annotate',
+		'route_hint',
+	];
 
 	let { canWrite, onadded }: { canWrite: boolean; onadded: (key: string) => Promise<void> } = $props();
 
@@ -33,7 +45,7 @@
 					point,
 					question,
 					criteria: { true: yes, false: no },
-					rule: { fire_when: 'gte', threshold: 0.5, fire_values: null, min_confidence: mc },
+					rule: { fire_when: 'gte', threshold: 0.5, fire_values: null, min_confidence: mc, margin: null },
 					action,
 					fail,
 					tools: point === 'P2' ? parseTools(tools) : null,
@@ -86,9 +98,9 @@
 			<label class="aq-f">
 				<span class="label">When true</span>
 				<select class="input" bind:value={action}>
-					<option value="handover">Hand over</option>
-					<option value="block">Block</option>
-					<option value="annotate">Annotate</option>
+					{#each ACTIONS as a (a)}
+						<option value={a}>{ACTION_TEXT[a]}</option>
+					{/each}
 				</select>
 			</label>
 			<label class="aq-f">

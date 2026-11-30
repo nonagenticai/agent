@@ -18,6 +18,9 @@
 //! `webhook_secret` (the `secret_token` the bot's webhook is registered with); `settings.allowed_user_ids` (at most
 //! 50 positive Telegram user ids; empty = nobody) and `settings.test_chat_id`. `sendChannelTestMessage`
 //! (`POST …/channel-bindings/{id}/test-message`) sends one fixed text through the edge's `/internal/deliver`.
+//! `repairTelegramWebhook` (`POST …/channel-bindings/{id}/webhook-repair`, spec 17 F-35) reads the registration
+//! Telegram holds and re-points the tenant's own bot at this edge's route for the binding when it is absent or
+//! elsewhere (pending updates kept; never the token, the secret or the URL in the answer or the audit row).
 //! A web chat's `settings.turnstile` is `{mode: off|platform|own, site_key?}`; `own` needs
 //! a Cloudflare site key (`0x` + 10..100 of `[A-Za-z0-9_-]`) and the credential key `turnstile_secret`. The
 //! credential checks run against the credential the binding ends up with (the new one, or the stored one opened).
@@ -30,6 +33,8 @@
 //! (reason `identity_rotated`). A credential replaced through update keeps both identity keys.
 //! `POST …/test-session {customer_ref}` (TEST web chat in HS256 mode only) signs a 120 s assertion server-side and
 //! answers `{url}` of the hosted test page carrying it in the fragment: the admin tests as a known customer.
+use std::collections::BTreeMap;
+
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -45,6 +50,9 @@ use super::webchat_identity::{self, IdentityMode, IdentitySettings};
 use super::{BINDING_KINDS, iso, store, webchat_sessions};
 use crate::audit::{self, Event};
 use crate::auth::Role;
+use crate::channels::bindings::Binding as EdgeBinding;
+use crate::channels::connector::{ChannelError, ChannelKind, Side};
+use crate::channels::telegram;
 use crate::connectors::custody;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::state::AppState;
@@ -111,6 +119,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/jobs/{job}/channel-bindings/{id}/test-message",
             post(send_test_message),
+        )
+        .route(
+            "/api/jobs/{job}/channel-bindings/{id}/webhook-repair",
+            post(repair_telegram_webhook),
         )
         .route(
             "/api/jobs/{job}/channel-bindings/{id}/test-session",
@@ -1482,6 +1494,143 @@ async fn send_test_message(
         "message_id": Some(message_id).filter(|m| !m.is_empty()),
         "at": iso(chrono::Utc::now()),
     })))
+}
+
+/// `repairTelegramWebhook` (spec 17 F-35): a tenant's own Telegram bot (the binding's `bot_token`) must deliver to
+/// this edge's route for the binding. Reads the registration Telegram holds; when it is absent or points elsewhere,
+/// registers the expected URL with the binding's `webhook_secret` (pending updates kept) and reads it back.
+/// Idempotent: a registration that already matches is not rewritten. 422 `not_telegram`; 409 `channel_not_bound` (no
+/// credential, or one that does not name the binding's bot); 502 `telegram_unreachable` when the Bot API call fails.
+/// Never returns the bot token, the webhook secret or the full URL: only whether the registration matched before and
+/// after, Telegram's pending counts and the outcome (`ok` / `repaired`).
+async fn repair_telegram_webhook(
+    JobMember(j): JobMember,
+    State(st): State<AppState>,
+    ApiPath((_, id)): ApiPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    require_channel_admin(&j)?;
+    let id = Uuid::parse_str(&id).map_err(|_| binding_not_found())?;
+    let mut tx = j.begin(&st.db).await?;
+    let r = sqlx::query(
+        "SELECT kind, external_id, settings, env, secret_enc, secret_nonce, secret_dek_version \
+           FROM connector_bindings WHERE id = $1 AND job_id = $2",
+    )
+    .bind(id)
+    .bind(j.job_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(binding_not_found)?;
+    let kind: String = r.get("kind");
+    if kind != "telegram" {
+        return Err(invalid(
+            "not_telegram",
+            "Only a Telegram binding has a webhook to repair.",
+        ));
+    }
+    let sealed = (
+        r.get::<Option<Vec<u8>>, _>("secret_enc"),
+        r.get::<Option<Vec<u8>>, _>("secret_nonce"),
+        r.get::<Option<i32>, _>("secret_dek_version"),
+    );
+    let Some(Value::Object(cred)) = open_credential(&mut tx, &st, j.t.tenant, id, sealed).await
+    else {
+        return Err(ApiError::Conflict(
+            "channel_not_bound",
+            "The binding has no bot credential to register its webhook with.".into(),
+        ));
+    };
+    tx.commit().await?;
+    let secret = cred
+        .get("webhook_secret")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let credential: BTreeMap<String, String> = cred
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect();
+    let binding = EdgeBinding {
+        id: Some(id),
+        kind: ChannelKind::Telegram,
+        side: Side::Customer,
+        external_id: r.get("external_id"),
+        scope: crate::interaction::model::Scope {
+            tenant: j.t.tenant,
+            job_id: j.job_id,
+            job_key: j.job_key.clone(),
+        },
+        env: r.get("env"),
+        settings: r.get("settings"),
+        credential: Some(credential),
+    };
+    let connector = telegram::TelegramConnector::new(st.cfg.telegram_channel.clone())?;
+    let Some(tg) = connector.with_binding(&binding) else {
+        return Err(ApiError::Conflict(
+            "channel_not_bound",
+            "The binding's credential does not name its own bot.".into(),
+        ));
+    };
+    let Some(secret) = secret else {
+        return Err(ApiError::Conflict(
+            "channel_not_bound",
+            "The binding has no webhook secret to register.".into(),
+        ));
+    };
+    let expected = telegram::webhook_url(&public_base(&st), id);
+    let before = tg.webhook_info().await.map_err(telegram_unreachable)?;
+    let url_matches_before = !telegram::needs_repair(registered_url(&before), &expected);
+    let after = if url_matches_before {
+        None
+    } else {
+        Some(
+            tg.set_webhook(&expected, &secret)
+                .await
+                .map_err(telegram_unreachable)?,
+        )
+    };
+    let repaired = after.is_some();
+    let url_matches_after = after
+        .as_ref()
+        .is_none_or(|w| !telegram::needs_repair(registered_url(w), &expected));
+    let after_pending = after.as_ref().map(|w| w.pending_update_count);
+    let mut tx = j.begin(&st.db).await?;
+    let mut ev = Event::new("channel.webhook_repair", "channel_binding", id.to_string())
+        .job(&j.job_key)
+        .detail("kind", "telegram")
+        .detail("repaired", repaired)
+        .detail("url_matches_before", url_matches_before)
+        .detail("pending_update_count", before.pending_update_count);
+    if let Some(after) = after_pending {
+        ev = ev.detail("after_pending_update_count", after);
+    }
+    audit::record(&mut tx, &j.t.actor(), ev).await?;
+    tx.commit().await?;
+    let mut out = json!({
+        "repaired": repaired,
+        "url_matches_before": url_matches_before,
+        "url_matches_after": url_matches_after,
+        "pending_update_count": before.pending_update_count,
+        "status": if repaired { "repaired" } else { "ok" },
+    });
+    if let Some(after) = after_pending {
+        out["after_pending_update_count"] = Value::from(after);
+    }
+    Ok(Json(out))
+}
+
+/// The URL a [`telegram::WebhookInfo`] holds, as the repair's comparison takes it (`None` when Telegram holds none).
+fn registered_url(w: &telegram::WebhookInfo) -> Option<&str> {
+    (!w.url.is_empty()).then_some(w.url.as_str())
+}
+
+/// The Bot API call failed (Telegram unreachable, or it refused the registration): 502, never the credential, the URL
+/// or the secret in the message. A registration call that timed out may still have been applied by Telegram, so the
+/// message says to check rather than promising nothing changed.
+fn telegram_unreachable(e: ChannelError) -> ApiError {
+    tracing::warn!(error = %e, "channel_webhook_repair_failed");
+    ApiError::BadGateway(
+        "telegram_unreachable",
+        "Telegram did not confirm the webhook call; check the binding's webhook status before retrying.".into(),
+    )
 }
 
 async fn delete_channel_binding(

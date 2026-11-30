@@ -452,6 +452,15 @@
 		>
 			{starting ? 'Starting…' : runningRun ? 'Running…' : 'Run eval'}
 		</button>
+		{#if !canWrite}
+			<span class="muted small">A knowledge manager can run the eval.</span>
+		{:else if qs.length === 0}
+			<span class="muted small">Add at least one golden question first.</span>
+		{:else if modes.length === 0}
+			<span class="muted small">Pick at least one retrieval mode.</span>
+		{:else if needRoot && !evalRoot}
+			<span class="muted small">Pick the store tree to evaluate.</span>
+		{/if}
 	{/snippet}
 </PageHead>
 

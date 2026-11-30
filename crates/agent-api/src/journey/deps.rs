@@ -515,7 +515,7 @@ pub struct Card {
     pub sample_dialogue: Option<Vec<Value>>,
     pub success_example: Option<Value>,
     pub error_example: Option<Value>,
-    /// The platform's test scenarios (B8-4): never refined by a tenant, so [`Card::overlay`] leaves them.
+    /// The platform's test scenarios (B8-4), with the job's own `add_scenarios` appended by [`Card::overlay`] (F-55).
     pub scenarios: Option<Vec<CardScenario>>,
 }
 
@@ -532,7 +532,9 @@ impl Card {
         }
     }
 
-    /// Put the tenant's `card` over this one: a field it carries (not null) replaces the template's.
+    /// Put the tenant's `card` over this one: a field it carries (not null) replaces the template's. `scenarios` stay
+    /// the platform's, except that the job's `add_scenarios` (F-55) are appended after them — an addition whose id an
+    /// existing scenario already has replaces it (the job entry wins).
     pub fn overlay(&mut self, card: &Map<String, Value>) {
         let live = |n: &str| card.get(n).filter(|v| !v.is_null());
         if let Some(s) = live("summary").and_then(Value::as_str) {
@@ -557,6 +559,19 @@ impl Card {
         }
         if let Some(v) = live("error_example") {
             self.error_example = Some(v.clone());
+        }
+        if let Some(xs) = live("add_scenarios").and_then(Value::as_array) {
+            let additions: Vec<CardScenario> = xs
+                .iter()
+                .filter_map(|x| serde_json::from_value(x.clone()).ok())
+                .collect();
+            if !additions.is_empty() {
+                let ids: Vec<&str> = additions.iter().map(|s| s.id.as_str()).collect();
+                let mut scenarios = self.scenarios.take().unwrap_or_default();
+                scenarios.retain(|s| !ids.contains(&s.id.as_str()));
+                scenarios.extend(additions);
+                self.scenarios = Some(scenarios);
+            }
         }
     }
 }
@@ -657,4 +672,56 @@ pub fn dialogue(turns: &[Value]) -> Vec<DialogueTurn> {
 /// An example a card does not have: a content activity (`outcome: none`).
 pub fn no_example() -> Value {
     json!({"outcome": "none"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scenario(id: &str) -> CardScenario {
+        CardScenario {
+            id: id.to_owned(),
+            style: agent_model::kinds::journey::ScenarioStyle::Plain,
+            phrasing: format!("phrasing {id}"),
+            expected: format!("expected {id}"),
+            place: None,
+            cites: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn card_overlay_appends_the_jobs_scenarios_after_the_platforms_and_the_job_entry_wins_on_id() {
+        let job = json!({"add_scenarios": [
+            {"id": "chat-1", "style": "plain", "phrasing": "where is my parcel", "expected": "gives the status"},
+            {"id": "s1", "style": "indirect", "phrasing": "my parcel", "expected": "the job's phrasing"},
+        ]});
+        let job = job.as_object().unwrap();
+        let mut card = Card {
+            scenarios: Some(vec![scenario("s1"), scenario("s2")]),
+            ..Card::default()
+        };
+        card.overlay(job);
+        let scenarios = card.scenarios.as_ref().unwrap();
+        let ids: Vec<&str> = scenarios.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["s2", "chat-1", "s1"]);
+        let s1 = scenarios.iter().find(|s| s.id == "s1").unwrap();
+        assert_eq!(s1.phrasing, "my parcel");
+        // a card no layer gives still takes the job's additions; no additions leave the platform's alone
+        let mut fresh = Card::default();
+        fresh.overlay(job);
+        let ids: Vec<&str> = fresh
+            .scenarios
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, ["chat-1", "s1"]);
+        let mut untouched = Card {
+            scenarios: Some(vec![scenario("s1")]),
+            ..Card::default()
+        };
+        untouched.overlay(&Map::new());
+        assert_eq!(untouched.scenarios.as_ref().unwrap().len(), 1);
+    }
 }

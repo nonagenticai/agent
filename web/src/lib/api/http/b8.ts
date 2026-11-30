@@ -78,6 +78,7 @@ export const B8_METHODS = [
 	'importValidationQuestions',
 	'draftValidation',
 	'runDraftValidation',
+	'saveChatScenario',
 	// J18 discovery
 	'discoveryState',
 	'uploadDiscoveryImport',
@@ -405,6 +406,15 @@ export function httpB8(req: Req, job: () => string): Pick<Api, B8Method> {
 		},
 		draftValidation: () => req<R<'draftValidation'>>('GET', `/api/jobs/${j()}/validation/draft`),
 		runDraftValidation: () => req<R<'runDraftValidation'>>('POST', `/api/jobs/${j()}/validation/draft/run`),
+		saveChatScenario: (input) =>
+			req<R<'saveChatScenario'>>('POST', `/api/jobs/${j()}/validation/scenarios`, {
+				body: defined({
+					activity: input.activity,
+					phrasing: input.phrasing,
+					expected: input.expected,
+					style: input.style,
+				}),
+			}),
 		importValidationQuestions: (file) => {
 			const { blob, name } = partOf(file);
 			const form = new FormData();

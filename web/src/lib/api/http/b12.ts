@@ -15,6 +15,7 @@ import type {
 	ConversationFrame,
 	CreatedJobApiKey,
 	ChannelTestSession,
+	ChannelWebhookRepair,
 	IdentitySecret,
 	JobApiKey,
 	CasePartyAnswer,
@@ -53,6 +54,8 @@ export type B12Method =
 	| 'revokeJobApiKey'
 	// B7 T15: a Telegram binding's test message; T13: the tenant's doors
 	| 'sendChannelTestMessage'
+	// spec 17 F-35: re-point a tenant bot's Telegram webhook at this edge
+	| 'repairChannelWebhook'
 	| 'tenantChannels';
 
 const REASONS: readonly HandoverReason[] = [
@@ -236,6 +239,12 @@ export function httpB12(req: Req, job: () => string): Pick<Api, B12Method> {
 			req<ChannelTestResult>(
 				'POST',
 				`/api/jobs/${job ? seg(job) : j()}/channel-bindings/${seg(channelId)}/test-message`,
+			),
+		// spec 17 F-35: the same job + binding addressing; booleans and pending counts only, never the URL or a secret
+		repairChannelWebhook: (channelId, job) =>
+			req<ChannelWebhookRepair>(
+				'POST',
+				`/api/jobs/${job ? seg(job) : j()}/channel-bindings/${seg(channelId)}/webhook-repair`,
 			),
 		// T13: tenant-wide, no job in the path
 		tenantChannels: () => req<ChannelsView>('GET', '/api/tenant/channels'),

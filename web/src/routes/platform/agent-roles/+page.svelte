@@ -1,7 +1,8 @@
 <script lang="ts">
 	// P15 Agent roles (super_admin): per job template, the agent roles and their grants (N3). The procedure role's
-	// grants are derived from each activity and read-only; assistant is defined but disabled in v1 (K50);
-	// qualifier and post-gate grants are edited here, never above the role's max side effect.
+	// grants are derived from each activity and read-only; every role's on/off switch is the job template's own
+	// (platform `agent_role.enabled`, toggled here); qualifier and post-gate grants are edited here, never above the
+	// role's max side effect.
 	import { onMount } from 'svelte';
 	import { api } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';

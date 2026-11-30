@@ -1,4 +1,5 @@
 // The `TenantApi` contract.
+import type { OnboardingInput, OnboardingQuestionnaire } from '$lib/api/types/tenant';
 import type {
 	JobAudience,
 	JobKey,
@@ -118,6 +119,10 @@ export type TenantApi = {
 	 * `industry_in_use` (a job has another industry), 422 `invalid_profile`.
 	 */
 	saveTenantProfile(input: TenantProfileInput): Promise<TenantProfile>;
+	/** `GET /api/tenant/onboarding` (any member, F-05) — the capability questionnaire's stored answers. */
+	onboarding(): Promise<OnboardingQuestionnaire>;
+	/** `PUT /api/tenant/onboarding` (tenant_admin, F-05) — 422 `invalid_answers`, `answers_too_large`. */
+	saveOnboarding(input: OnboardingInput): Promise<OnboardingQuestionnaire>;
 	/** `GET /api/jobs/{job}/staff` (any staff role, D125.5) — the job's staff team and routing. */
 	jobStaff(job: JobKey): Promise<JobStaff>;
 	/**

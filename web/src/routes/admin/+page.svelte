@@ -29,6 +29,7 @@
 	import Inbox from '$lib/ui/Inbox.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import CalendarCard from './CalendarCard.svelte';
+	import OnboardingCard from './OnboardingCard.svelte';
 
 	const res = new Resource<TenantOverview>(
 		() => api().tenantOverview(),
@@ -126,6 +127,8 @@
 			...(o.tenant.residency ? [`data stored in the ${o.tenant.residency.toUpperCase()}`] : []),
 		].join(' · ')}
 		<p class="ws-summary muted" data-testid="ws-summary">{summary}</p>
+
+		<OnboardingCard />
 
 		<div class="ws-grid">
 			<Card title="Needs you" sub="Across all agents · most urgent first">

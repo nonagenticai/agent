@@ -940,6 +940,7 @@ fn op_rows(ops: &[(&str, &str)]) -> Vec<OperationRow> {
                 description: String::new(),
                 retail: None,
                 stages: Vec::new(),
+                extra_errors: Vec::new(),
                 error_states: Vec::new(),
             }
         })

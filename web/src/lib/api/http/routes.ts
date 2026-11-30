@@ -24,6 +24,8 @@ export const ROUTES = {
 	renameJob: ['PATCH /api/jobs/{job}'],
 	tenantProfile: ['GET /api/tenant/profile'],
 	saveTenantProfile: ['PUT /api/tenant/profile'],
+	onboarding: ['GET /api/tenant/onboarding'],
+	saveOnboarding: ['PUT /api/tenant/onboarding'],
 	jobStaff: ['GET /api/jobs/{job}/staff'],
 	saveJobStaff: ['PUT /api/jobs/{job}/staff'],
 	requestTemplateUpgrade: ['POST /api/jobs/{job}/upgrade-request'],
@@ -202,6 +204,8 @@ export const ROUTES = {
 	// ---- B7 T15: a Telegram binding's test message; T13: the tenant's doors
 	tenantChannels: ['GET /api/tenant/channels'],
 	sendChannelTestMessage: ['POST /api/jobs/{job}/channel-bindings/{id}/test-message'],
+	// ---- spec 17 F-35: re-point a tenant bot's Telegram webhook at this edge
+	repairChannelWebhook: ['POST /api/jobs/{job}/channel-bindings/{id}/webhook-repair'],
 	parties: ['GET /api/parties?q=&before='],
 	party: ['GET /api/parties/{id}'],
 	caseParty: ['GET /api/jobs/{job}/cases/{id}/party'],
@@ -434,6 +438,7 @@ export const ROUTES = {
 	addAgentRoleGrant: ['POST /api/platform/agent-roles/{job}/{role}/grants'],
 	removeAgentRoleGrant: ['DELETE /api/platform/agent-roles/{job}/{role}/grants/{object.verb}?variant='],
 	setAgentRoleMaxSideEffect: ['PATCH /api/platform/agent-roles/{job}/{role}'],
+	setPlatformAgentRoleEnabled: ['PUT /api/platform/agent-roles/{job}/{role}/enabled'],
 	exportPlatformSeed: ['GET /api/platform/export?family=&tag='], // JSON attachment → Blob
 	journeyIndustries: ['GET /api/platform/journeys'],
 	industryJourney: ['GET /api/platform/journeys/{industry}'],
@@ -498,6 +503,7 @@ export const ROUTES = {
 	importValidationQuestions: ['POST /api/jobs/{job}/validation/questions/import'], // multipart
 	draftValidation: ['GET /api/jobs/{job}/validation/draft'],
 	runDraftValidation: ['POST /api/jobs/{job}/validation/draft/run'],
+	saveChatScenario: ['POST /api/jobs/{job}/validation/scenarios'],
 	discoveryState: ['GET /api/jobs/{job}/discovery'],
 	uploadDiscoveryImport: ['POST /api/jobs/{job}/discovery/imports'], // multipart
 	previewDiscoveryImport: ['POST /api/jobs/{job}/discovery/imports/preview'], // multipart

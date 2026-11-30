@@ -478,6 +478,7 @@ mod tests {
                 threshold: Some(0.5),
                 fire_values: None,
                 min_confidence: None,
+                margin: None,
             },
             ..gt()
         }

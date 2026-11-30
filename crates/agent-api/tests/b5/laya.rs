@@ -508,6 +508,7 @@ fn raw(value: &str, measure: f64, confidence: f64) -> RawAnswer {
         value: value.into(),
         measure,
         confidence,
+        margin: None,
     }
 }
 

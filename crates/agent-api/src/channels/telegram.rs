@@ -38,9 +38,13 @@
 //!   never an URL; the reply text is the caption of the file when it fits in 1024 characters, else its own message first.
 //!
 //! Only `message` updates with text or media and rating-button presses are read; edits, channel posts, other callback
-//! queries, other bots and other media (stickers, voice, video) are acknowledged and ignored. Registering the webhook is an operator step (docs/runbooks/telegram-test-bot.md): this
-//! crate never calls the Bot API's update-registration methods (the signup crate-wide scan forbids their names).
-//! Webhook health (B7 T15b) reads the registration through [`TelegramConnector::webhook_info`], read-only.
+//! queries, other bots and other media (stickers, voice, video) are acknowledged and ignored. Registering the webhook
+//! is normally an operator step (docs/runbooks/telegram-test-bot.md). Spec 17 F-35 adds one owner-initiated repair:
+//! [`TelegramConnector::set_webhook`] re-points a tenant's own BYO bot at this edge's route for its binding (pending
+//! updates kept), called only by the job's webhook-repair route (crate::conversations::bindings). That registration
+//! call is the one update-registration method the signup crate-wide scan allows, and only in this file; the other
+//! two update-claiming methods (removing and polling) stay forbidden everywhere. Webhook health (B7 T15b) reads the
+//! registration through [`TelegramConnector::webhook_info`], read-only.
 //!
 //! Message text is customer data: never in a log line, a metric label or an error. The bot token is part of every Bot
 //! API and file URL, so no transport error is ever formatted and no URL is ever logged.
@@ -467,12 +471,26 @@ impl TelegramConnector {
     }
 
     /// The bot's webhook registration as Telegram sees it (B7 T15b, owner ruling 2026-10-23): `getWebhookInfo`, the
-    /// one Bot API webhook method this crate calls. It is read-only and claims nothing, so C1 (the crate never claims
-    /// the bot's updates) holds; the claiming methods stay forbidden by the signup crate-wide scan, which exempts this
-    /// file (and only this file) for this one name. The description Telegram returns is reduced to a code here.
+    /// one read-only webhook method this crate calls. It is read-only and claims nothing, so C1 holds; the claiming
+    /// methods stay forbidden by the signup crate-wide scan, which exempts this file (and only this file) for this one
+    /// name. The description Telegram returns is reduced to a code here.
     pub async fn webhook_info(&self) -> Result<WebhookInfo, ChannelError> {
         let r = self.call("getWebhookInfo", &json!({})).await?;
         parse_webhook_info(&r)
+    }
+
+    /// Register this binding's bot webhook at `url` with `secret` (spec 17 F-35, the owner-initiated repair):
+    /// `setWebhook` with `drop_pending_updates: false` — updates Telegram already holds are never discarded — then
+    /// the registration as Telegram now holds it ([`webhook_info`]). Only a tenant's own BYO bot is ever passed here,
+    /// always with this edge's route for the binding; the signup scan allows the method name in this file only. The
+    /// token is in the call URL and the secret in its body: neither is ever formatted or logged.
+    pub async fn set_webhook(&self, url: &str, secret: &str) -> Result<WebhookInfo, ChannelError> {
+        self.call(
+            "setWebhook",
+            &json!({"url": url, "secret_token": secret, "drop_pending_updates": false}),
+        )
+        .await?;
+        self.webhook_info().await
     }
 
     async fn send(
@@ -740,6 +758,21 @@ pub fn url_points_at(url: &str, binding_id: uuid::Uuid) -> bool {
             .to_ascii_lowercase()
             .ends_with(&webhook_path(binding_id))
     })
+}
+
+/// The URL a binding's webhook must be registered at to reach this edge, from its public `base`
+/// (`WEBCHAT_PUBLIC_BASE`) and the binding's id. The full URL is never stored, logged or returned by the API.
+pub fn webhook_url(base: &str, binding_id: uuid::Uuid) -> String {
+    format!("{}{}", base.trim_end_matches('/'), webhook_path(binding_id))
+}
+
+/// Whether a binding's registered webhook URL (`None` or empty when Telegram holds none) must be repaired to reach
+/// `expected` (spec 17 F-35). Trimmed and compared ASCII case-insensitively — the UUID path may come back in another
+/// case — and any other difference (another host, path or query) needs a repair. An absent or empty registration
+/// always does.
+pub fn needs_repair(registered: Option<&str>, expected: &str) -> bool {
+    let registered = registered.map(str::trim).unwrap_or_default();
+    registered.is_empty() || !registered.eq_ignore_ascii_case(expected.trim())
 }
 
 /// A rating-button press: the callback query to answer, and the message whose keyboard to clear.
@@ -1593,6 +1626,39 @@ mod tests {
         assert!(!at(""));
     }
 
+    /// Spec 17 F-35: the registration is repaired when it is absent or points anywhere but this binding's route.
+    #[test]
+    fn a_registration_needs_repair_when_missing_or_elsewhere() {
+        let id = Uuid::parse_str("6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b").unwrap();
+        let expected = webhook_url("https://chat.nonagentic.ai/", id);
+        assert_eq!(
+            expected,
+            "https://chat.nonagentic.ai/api/channels/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+        );
+        // no registration at all, or a blank one
+        assert!(needs_repair(None, &expected));
+        assert!(needs_repair(Some(""), &expected));
+        assert!(needs_repair(Some("   "), &expected));
+        // the same URL, with whitespace or another character case (the UUID path): no repair
+        assert!(!needs_repair(Some(&expected), &expected));
+        assert!(!needs_repair(Some(&format!("  {expected}  ")), &expected));
+        assert!(!needs_repair(
+            Some(&expected.to_ascii_uppercase()),
+            &expected
+        ));
+        // the bare kind path (401), another binding, another host, a query or a trailing slash: repair
+        assert!(needs_repair(
+            Some("https://chat.nonagentic.ai/api/channels/telegram/webhook"),
+            &expected
+        ));
+        assert!(needs_repair(
+            Some(&webhook_url("https://old.example", Uuid::nil())),
+            &expected
+        ));
+        assert!(needs_repair(Some(&format!("{expected}?x=1")), &expected));
+        assert!(needs_repair(Some(&format!("{expected}/")), &expected));
+    }
+
     /// A rating-button press (`callback_query`, `csat:<n>` on the message that carried the keyboard).
     fn press(update_id: i64, from: i64, data: &str) -> Value {
         json!({"update_id": update_id, "callback_query": {
@@ -1779,6 +1845,27 @@ mod tests {
             (w.url.as_str(), w.pending_update_count),
             ("https://chat.example/x", 3)
         );
+    }
+
+    /// Spec 17 F-35: the repair registers the expected URL with the binding's secret, keeps pending updates, and then
+    /// reads the registration back. The token is in the call path, never in the body; the body carries the secret.
+    #[tokio::test]
+    async fn set_webhook_registers_the_url_and_keeps_pending_updates() {
+        let (base, calls) = json_bot().await;
+        let c = TelegramConnector::new(TelegramConfig { api_base: base })
+            .unwrap()
+            .with_binding(&binding(json!({})))
+            .unwrap();
+        let url = "https://chat.example/api/channels/telegram/webhook/x";
+        c.set_webhook(url, SECRET).await.unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["setWebhook", "getWebhookInfo"]);
+        assert_eq!(
+            calls[0].1,
+            json!({"url": url, "secret_token": SECRET, "drop_pending_updates": false})
+        );
+        assert!(!calls[0].1.to_string().contains(TOKEN));
     }
 
     // ---- fake Bot API ------------------------------------------------------------------------------------------

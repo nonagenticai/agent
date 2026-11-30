@@ -1,4 +1,4 @@
-// Gate rules (`fire_when` gte / lt / in + minimum confidence): the pure evaluation the fixture laya and the
+// Gate rules (`fire_when` gte / lt / in + minimum confidence + margin): the pure evaluation the fixture laya and the
 // pages share, the rule summary, rule validation, verdict-log filtering and the delete permission of a question.
 import type {
 	GateAction,
@@ -23,8 +23,13 @@ export const RUN_POINT_LABEL: Record<GateRunPoint, string> = {
 };
 export const ACTION_TEXT: Record<GateAction, string> = {
 	handover: 'hand over to a person',
+	offer_human: 'offer the customer a person',
+	confirm: 'ask the customer to confirm',
 	block: 'block the text',
+	redact_warn: 'redact the text and warn',
+	fallback: 'fall back to the safe answer',
 	annotate: 'annotate the turn',
+	route_hint: 'route on the answer (hint only)',
 };
 export const DECISION_TEXT: Record<GateDecision, string> = {
 	allow: 'Allowed',
@@ -41,6 +46,24 @@ export interface RawAnswer {
 	/** noul: p(true); choice: confidence; score: level. */
 	measure: number;
 	confidence: number;
+	/** F-18: choice / score: top probability − second-highest (`answerMargin`); noul: null. */
+	margin?: number | null;
+}
+
+/** F-18: an answer's margin: its top probability minus the second-highest (one option's margin is its own
+ *  probability); null without a finite probability (Rust `answer_margin`). */
+export function answerMargin(probabilities: { p: number }[]): number | null {
+	let top = -Infinity;
+	let second = -Infinity;
+	for (const { p } of probabilities) {
+		if (!Number.isFinite(p)) continue;
+		if (p > top) {
+			second = top;
+			top = p;
+		} else if (p > second) second = p;
+	}
+	if (!Number.isFinite(top)) return null;
+	return top - (Number.isFinite(second) ? second : 0);
 }
 
 /** `noul ≥ 0.5`, `choice ∈ {issue, need_change} with confidence ≥ 0.5`, `level ≥ 4`. */
@@ -54,6 +77,7 @@ export function ruleSummary(type: GateType, rule: GateRule): string {
 		cond = `${subject} ${OP[rule.fire_when]} ${rule.threshold ?? '?'}`;
 	}
 	if (rule.min_confidence != null) cond += ` · min confidence ${rule.min_confidence}`;
+	if (rule.margin != null) cond += ` · margin ≥ ${rule.margin}`;
 	return cond;
 }
 
@@ -64,7 +88,8 @@ export function questionRuleText(q: Pick<GateQuestion, 'type' | 'rule' | 'action
 
 /**
  * Apply a rule to one answer. An answer under `min_confidence` is unsure: it never fires and the fail policy applies
- * (fail closed → a person takes over, fail open → the turn continues). Otherwise gte / lt compare the measure with the
+ * (fail closed → a person takes over, fail open → the turn continues). An answer under the rule's `margin` does not
+ * fire either, but is not unsure (the fail policy is untouched). Otherwise gte / lt compare the measure with the
  * threshold and `in` checks the chosen option.
  */
 export function applyRule(
@@ -75,6 +100,7 @@ export function applyRule(
 ): { fired: boolean; unsure: boolean; action: GateAction | null } {
 	const unsure = rule.min_confidence != null && a.confidence < rule.min_confidence;
 	if (unsure) return { fired: false, unsure, action: fail === 'closed' ? 'handover' : null };
+	if (rule.margin != null && (a.margin ?? 0) < rule.margin) return { fired: false, unsure, action: null };
 	let fired: boolean;
 	if (rule.fire_when === 'in') fired = (rule.fire_values ?? []).includes(a.value);
 	else if (rule.threshold == null) fired = false;
@@ -82,10 +108,17 @@ export function applyRule(
 	return { fired, unsure, action: fired ? action : null };
 }
 
-/** The turn's decision from the answers' actions: any handover wins, then any block, else allow. */
+/** The turn's decision from the answers' actions: any handover wins, then any block, else allow (F-18: offer_human
+ *  decides handover; confirm / redact_warn / fallback decide block; route_hint joins annotate). */
 export function decide(actions: (GateAction | null)[]): GateDecision {
-	if (actions.includes('handover')) return 'handover';
-	if (actions.includes('block')) return 'block';
+	if (actions.includes('handover') || actions.includes('offer_human')) return 'handover';
+	if (
+		actions.includes('block') ||
+		actions.includes('confirm') ||
+		actions.includes('redact_warn') ||
+		actions.includes('fallback')
+	)
+		return 'block';
 	return 'allow';
 }
 
@@ -94,6 +127,9 @@ export function ruleError(q: Pick<GateQuestion, 'type' | 'options'>, rule: GateR
 	const prob = (v: number | null) => v != null && Number.isFinite(v) && v >= 0 && v <= 1;
 	if (rule.min_confidence != null && !prob(rule.min_confidence))
 		return 'The minimum confidence is between 0 and 1 (blank: any).';
+	if (rule.margin != null && !prob(rule.margin)) return 'The margin is between 0 and 1 (blank: any).';
+	if (rule.margin != null && q.type !== 'choice' && q.type !== 'score')
+		return 'A margin only applies to choice and score questions.';
 	if (rule.fire_when === 'in') {
 		if (q.type !== 'choice') return '“in” only applies to choice questions.';
 		const vals = rule.fire_values ?? [];
@@ -121,6 +157,7 @@ export function normaliseRule(rule: GateRule): GateRule {
 		threshold: isIn ? null : num(rule.threshold),
 		fire_values: isIn ? [...(rule.fire_values ?? [])] : null,
 		min_confidence: num(rule.min_confidence),
+		margin: num(rule.margin),
 	};
 }
 

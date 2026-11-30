@@ -5,6 +5,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import type { AgentRoleKey, AgentRoleView, Modality, SideEffect } from '$lib/api/types/ontology';
 	import { OPERATION_CATALOGUE, catalogueOp, opLabel } from '$lib/ontology/catalogue';
 	import { SIDE_EFFECT_LABEL, SIDE_EFFECT_VARIANT, title, when } from '$lib/ontology/shared';
@@ -22,7 +23,7 @@
 		isDerived
 			? 'Derived from each activity: edit the activity, not the role.'
 			: !role.enabled
-				? 'Disabled in v1.'
+				? 'Off for this job template: switch it on to edit its grants.'
 				: undefined,
 	);
 	const MODALITIES: Modality[] = ['observe', 'request', 'do'];
@@ -59,6 +60,35 @@
 	function toggle(m: Modality, on: boolean) {
 		mods = on ? [...new Set([...mods, m])] : mods.filter((x) => x !== m);
 	}
+	/** The platform switch (`PUT /api/platform/agent-roles/{job}/{role}/enabled`): on or off for this job template. */
+	async function toggleEnabled() {
+		await run(
+			() => api().setPlatformAgentRoleEnabled(job, role.role as AgentRoleKey, !role.enabled),
+			`${role.label} switched ${role.enabled ? 'off' : 'on'} for ${job}.`,
+		);
+	}
+	// Switching a principal off and removing a capability are shared-template changes: confirm, never one click.
+	// Switching one ON is restorative and stays immediate.
+	type Grant = AgentRoleView['grants'][number];
+	let toggleOpen = $state(false);
+	let grantTarget = $state<Grant | null>(null);
+	let grantOpen = $state(false);
+	async function removeGrant(g: Grant) {
+		await run(
+			() => api().removeAgentRoleGrant(job, role.role as AgentRoleKey, `${g.object}.${g.verb}`, g.variant),
+			`Removed ${opLabel(`${g.object}.${g.verb}`, g.variant)} from ${role.label}.`,
+		);
+	}
+	async function confirmToggle() {
+		toggleOpen = false;
+		await toggleEnabled();
+	}
+	async function confirmRemoveGrant() {
+		const g = grantTarget;
+		grantOpen = false;
+		grantTarget = null;
+		if (g) await removeGrant(g);
+	}
 </script>
 
 <div id="role-{role.role}" class="rc-anchor">
@@ -66,12 +96,23 @@
 		{#snippet actions()}
 			<span class="chips">
 				{#if role.enabled}<Chip text="enabled" variant="ok" />{:else}<Chip
-						text="disabled in v1"
+						text="off for this job"
 						variant="dead"
 					/>{/if}
 				{#if isDerived}<Chip text="grants derived" variant="tool" />{/if}
 				{#if fromExpectations}<Chip text="grants from the job's expectations" variant="tool" />{/if}
 			</span>
+			<button
+				class="btn sm"
+				type="button"
+				disabled={busy || isDerived}
+				title={isDerived
+					? 'Derived from each activity: the procedure role is always on.'
+					: `${role.enabled ? 'Disable' : 'Enable'} ${role.label} for ${job}`}
+				onclick={() => (role.enabled ? (toggleOpen = true) : void toggleEnabled())}
+			>
+				{role.enabled ? 'Disable' : 'Enable'}
+			</button>
 		{/snippet}
 		<div class="meta">
 			<label class="field inline">
@@ -102,9 +143,9 @@
 		</div>
 
 		{#if !role.enabled}
-			<Callout kind="info" title="Defined, not running">
-				No agent runs as {role.role} in v1. If enabled later it gets observe + request operations of the job, never
-				X or P.
+			<Callout kind="info" title="Not running for this job template">
+				No agent runs as {role.role} for {job} while it is off. Switch it on to let it run with its grants, never
+				above its max side effect.
 			</Callout>
 		{:else if isDerived}
 			<p class="rc-lead">
@@ -187,17 +228,10 @@
 										class="btn sm"
 										disabled={busy}
 										aria-label="Remove {g.object}.{g.verb} from {role.label}"
-										onclick={() =>
-											run(
-												() =>
-													api().removeAgentRoleGrant(
-														job,
-														role.role as AgentRoleKey,
-														`${g.object}.${g.verb}`,
-														g.variant,
-													),
-												`Removed ${opLabel(`${g.object}.${g.verb}`, g.variant)} from ${role.label}.`,
-											)}
+										onclick={() => {
+											grantTarget = g;
+											grantOpen = true;
+										}}
 									>
 										Remove
 									</button>
@@ -236,6 +270,25 @@
 			</form>
 		{/if}
 	</Card>
+
+	<ConfirmDrawer
+		bind:open={toggleOpen}
+		title="Disable {role.label} for {job}?"
+		body="No agent runs as {role.role} for this job template until it is switched back on. Its grants are kept."
+		confirmLabel="Disable role"
+		{busy}
+		onconfirm={confirmToggle}
+	/>
+	<ConfirmDrawer
+		bind:open={grantOpen}
+		title="Remove {grantTarget
+			? opLabel(`${grantTarget.object}.${grantTarget.verb}`, grantTarget.variant)
+			: 'this grant'} from {role.label}?"
+		body="The role can no longer call it for {job}. The operation stays in the catalogue; only this role's permission goes."
+		confirmLabel="Remove grant"
+		{busy}
+		onconfirm={confirmRemoveGrant}
+	/>
 </div>
 
 <style>

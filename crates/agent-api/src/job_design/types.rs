@@ -434,13 +434,23 @@ pub enum GateFireWhen {
     In,
 }
 
-/// What a fired question does.
+/// What a fired question does (F-18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateAction {
     Handover,
     Block,
     Annotate,
+    /// Offer the customer a person (decides handover).
+    OfferHuman,
+    /// Ask the customer to confirm (decides block).
+    Confirm,
+    /// Redact the text and warn (decides block).
+    RedactWarn,
+    /// Fall back to the safe answer (decides block).
+    Fallback,
+    /// Route on the answer; a hint only (decides annotate).
+    RouteHint,
 }
 
 /// What a gate point decided for the turn. Ordered by strength: allow < block < handover.
@@ -463,6 +473,10 @@ pub struct GateRule {
     pub fire_values: Option<Vec<String>>,
     /// Below this confidence the answer is "unsure". null = any confidence.
     pub min_confidence: Option<f64>,
+    /// F-18: choice / score only. Fires only when the top answer beats the second by at least this much; an
+    /// answer under it does not fire (it is not "unsure"; the fail policy is untouched). null = any margin.
+    #[serde(default)]
+    pub margin: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -13,6 +13,7 @@
 	import type { ChatEnv, ChatProfile, TestCase } from '$lib/api/types/live';
 	import type { JobSummary, Paged, Tenant } from '$lib/api/types/core';
 	import type { DraftSummary, JobLanguagesView } from '$lib/api/types/release';
+	import type { JobJourney } from '$lib/api/types/journey';
 	import { LANGUAGE_LABEL } from '$lib/api/types/core';
 	// The polite unavailable reply (gate 2, K35) comes from the API, never from the fixtures.
 	let REFUSAL_TEXT = $state('');
@@ -29,6 +30,7 @@
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import LookupNote from '$lib/support/ui/LookupNote.svelte';
 	import Card from '$lib/ui/Card.svelte';
+	import Drawer from '$lib/ui/Drawer.svelte';
 	import AnswerSources from '$lib/grounding/AnswerSources.svelte';
 	import AnswerFeedback from '$lib/grounding/AnswerFeedback.svelte';
 	import { groundingOf } from '$lib/grounding/grounding';
@@ -68,6 +70,11 @@
 	);
 	const tests = new Resource<Paged<TestCase>>(
 		() => api().testCases(),
+		() => false,
+	);
+	/** F-55: the activities a saved scenario can target — the job's draft journey. */
+	const journey = new Resource<JobJourney>(
+		() => api().jobJourney(),
 		() => false,
 	);
 	const profile = new Resource<ChatProfile>(
@@ -174,6 +181,47 @@
 			? tests.value.data.items.filter((t) => t.conversation_id === chat.conversation?.conversation_id)
 			: [],
 	);
+	/** F-55: what a saved scenario targets (hidden activities take none) and the exchange it prefills from. */
+	const activities = $derived(
+		journey.value.state === 'ok'
+			? journey.value.data.activities.filter((a) => a.refinement !== 'hidden')
+			: [],
+	);
+	const lastExchange = $derived([...replyByKey.values()].filter((r) => !r.m.refused).at(-1) ?? null);
+	let scenarioOpen = $state(false);
+	let scenarioActivity = $state('');
+	let scenarioPhrasing = $state('');
+	let scenarioExpected = $state('');
+	let scenarioSaving = $state(false);
+	function openScenario() {
+		const x = lastExchange;
+		if (!x) return;
+		scenarioPhrasing = x.question;
+		scenarioExpected = x.m.text;
+		if (!activities.some((a) => a.key === scenarioActivity)) scenarioActivity = activities[0]?.key ?? '';
+		scenarioOpen = true;
+	}
+	async function saveScenario() {
+		const activity = scenarioActivity;
+		if (!activity || !scenarioPhrasing.trim() || !scenarioExpected.trim() || scenarioSaving) return;
+		const label = activities.find((a) => a.key === activity)?.label ?? activity;
+		scenarioSaving = true;
+		let id = '';
+		const ok = await guard(
+			async () => {
+				id = (
+					await api().saveChatScenario({
+						activity,
+						phrasing: scenarioPhrasing.trim(),
+						expected: scenarioExpected.trim(),
+					})
+				).id;
+			},
+			() => `Saved ${id} on ${label} — J17's test list shows it with the draft's scenarios.`,
+		);
+		scenarioSaving = false;
+		if (ok) scenarioOpen = false;
+	}
 	const caseHref = (id: string) =>
 		`/admin/jobs/${encodeURIComponent(app.job)}/cases/${encodeURIComponent(id)}`;
 	const releaseHref = $derived(`/admin/jobs/${encodeURIComponent(app.job)}/release`);
@@ -183,6 +231,7 @@
 		void job.refresh();
 		void draft.refresh();
 		void tests.refresh();
+		void journey.refresh();
 		void profile.refresh();
 		void languages.refresh();
 		// Deep links (L3 "Chat as X", design pages): ?customer=<email> sets who to test as, ?say=<text> prefills the
@@ -566,9 +615,22 @@
 					</button>
 					<a class="btn sm" href={releaseHref}>Review &amp; publish</a>
 				</div>
-				{#if savedHere.length}
-					<p class="muted l2-saved">Saved: {savedHere.map((t) => t.id).join(', ')}</p>
-				{/if}
+			{/if}
+			<div class="cn-row">
+				<button
+					class="btn sm"
+					type="button"
+					title={writeAttrs(session, 'job_designer').title ??
+						(lastExchange ? undefined : 'Send a message and wait for the reply first')}
+					disabled={writeAttrs(session, 'job_designer').disabled || !lastExchange}
+					onclick={openScenario}
+				>
+					Save as scenario
+				</button>
+				<span class="muted l2-saved"> Adds the last exchange to the draft's test scenarios (J17). </span>
+			</div>
+			{#if savedHere.length}
+				<p class="muted l2-saved">Saved: {savedHere.map((t) => t.id).join(', ')}</p>
 			{/if}
 			{#if tests.value.state === 'ok' && tests.value.data.items.length}
 				<ul class="list-plain l2-tests">
@@ -648,6 +710,45 @@
 		</details>
 	</aside>
 </div>
+
+<Drawer bind:open={scenarioOpen} title="Save as scenario">
+	<form
+		class="stack"
+		onsubmit={(e) => {
+			e.preventDefault();
+			void saveScenario();
+		}}
+	>
+		<p class="muted">
+			Adds the exchange to the draft's test scenarios on the activity: J17 runs it against Live and against
+			the draft, and Review &amp; publish shows it as tested once a run passes.
+		</p>
+		<div class="field">
+			<label class="label" for="scenario-activity">Activity</label>
+			<select id="scenario-activity" class="input" bind:value={scenarioActivity} required>
+				{#each activities as a (a.key)}
+					<option value={a.key}>{a.label}</option>
+				{:else}
+					<option value="">No activities in the draft journey</option>
+				{/each}
+			</select>
+		</div>
+		<label class="field">
+			<span class="label">Customer message</span>
+			<textarea class="input" rows="2" bind:value={scenarioPhrasing} required></textarea>
+		</label>
+		<label class="field">
+			<span class="label">What a correct reply does</span>
+			<textarea class="input" rows="2" bind:value={scenarioExpected} required></textarea>
+		</label>
+		<div class="cn-row">
+			<button class="btn primary" type="submit" disabled={scenarioSaving || !scenarioActivity}>
+				{scenarioSaving ? 'Saving…' : 'Save scenario'}
+			</button>
+			<button class="btn sm" type="button" onclick={() => (scenarioOpen = false)}>Cancel</button>
+		</div>
+	</form>
+</Drawer>
 
 <style>
 	.l2-talk {

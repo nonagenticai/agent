@@ -239,7 +239,7 @@
 
 		<p class="j24-verdict" data-testid="bus-verdict">
 			{#if inRate === 0}
-				<Status word="idle" label="Idle" /> Nothing is flowing: no consumer is running for this job.
+				<Status word="idle" label="Idle" /> Nothing is flowing in the last {f.window_min} min.
 			{:else}
 				<strong>{rate(inRate)}</strong> messages in, <strong>{rate(outRate)}</strong> replies out (last {f.window_min}
 				min).

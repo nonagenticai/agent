@@ -58,7 +58,7 @@ const WORK_DIR = env('WORK_DIR', path.join(PROOF_ROOT, '..', 'target', 'proof'))
 // What proof/discover.mjs read from the demo tenant: its ids, the question its own
 // corpus answers, and the passage the answer must repeat.
 const JOURNEY_FILE = env('PROOF_JOURNEY', path.join(WORK_DIR, 'journey.json'));
-// A live run can have no case with gate verdicts yet; the console scenario is then
+// A live run can have no case with gate verdicts yet; the console scenarios are then
 // excluded and the attestation says `not_covered` instead of inventing a verdict.
 const SKIP_CONSOLE = env('PROOF_SKIP_CONSOLE', '') === '1';
 const VECTORS_FILE = 'agent-vectors.json';
@@ -73,13 +73,17 @@ const WEBCHAT_TITLES = [
   'A bare host becomes an https link and an address does not',
   'A human-in-the-loop compound does not hand over',
   'A request for a real person still hands over',
+  'The published binding answers from the released design',
 ];
 const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
+const PUBLISHED_TITLE = WEBCHAT_TITLES[4];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
+const CREDENTIAL_TITLE = 'The credential keys card names a current key per configured keyring';
+const ONBOARDING_TITLE = 'The workspace home offers the onboarding readiness check';
 const GATE_TITLE = 'A safety message makes the gate hand over';
 const ACCEPTANCE_TITLES = SKIP_CONSOLE
   ? [...WEBCHAT_TITLES, GATE_TITLE]
-  : [...WEBCHAT_TITLES, GATE_TITLE, CONSOLE_TITLE];
+  : [...WEBCHAT_TITLES, GATE_TITLE, CONSOLE_TITLE, CREDENTIAL_TITLE, ONBOARDING_TITLE];
 
 // `PROOF_REQUIRE=AW-1,AW-2,...` names the scenarios a run must CLOSE. A required scenario that is missing,
 // not_covered or failed fails the run, so a silent gap cannot be read as green; a `not_covered` outside the list
@@ -91,6 +95,9 @@ const REQUIRED_IDS = {
   'AW-4': WEBCHAT_TITLES[3],
   'AC-1a': GATE_TITLE,
   'AC-1': CONSOLE_TITLE,
+  'F-37': CREDENTIAL_TITLE,
+  'F-05': ONBOARDING_TITLE,
+  'PUB-1': PUBLISHED_TITLE,
 };
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
@@ -129,6 +136,17 @@ const MODEL_THEOREMS = [
   'Agent.gate_decide_handover_beats_block',
   'Agent.gate_decide_block',
   'Agent.gate_decide_allow',
+  'Agent.gate_action_handover',
+  'Agent.gate_action_offer_human',
+  'Agent.gate_action_block',
+  'Agent.gate_action_confirm',
+  'Agent.gate_action_redact_warn',
+  'Agent.gate_action_fallback',
+  'Agent.gate_action_annotate',
+  'Agent.gate_action_route_hint',
+  'Agent.margin_without_rule_fires',
+  'Agent.margin_fires_gap',
+  'Agent.margin_never_fires_above_the_top',
 ];
 
 // Lean's core admits these; anything else (notably `sorryAx`) is refused.
@@ -613,6 +631,20 @@ function assembleLean(model, vectors) {
     lines.push(`theorem ${name} : Agent.gateDecide [${list}] = .${v.expected} := by decide`);
     axiomNames.push(name);
   }
+  for (const [i, v] of (vectors.gate_action ?? []).entries()) {
+    const name = `gate_action_vec_${i}`;
+    lines.push(`theorem ${name} : Agent.gateActionDecision .${v.action} = .${v.expected} := by decide`);
+    axiomNames.push(name);
+  }
+  for (const [i, v] of (vectors.gate_margin ?? []).entries()) {
+    const name = `gate_margin_vec_${i}`;
+    // The corpus writes probabilities in eighths (see agent-vectors.json), so every value is exact here too.
+    const margin = v.margin === null || v.margin === undefined ? 'none' : `(some ${v.margin})`;
+    lines.push(
+      `theorem ${name} : Agent.marginFires ${margin} ${v.top} ${v.second} = ${v.fires === true} := by decide`,
+    );
+    axiomNames.push(name);
+  }
   for (const name of axiomNames) lines.push(`#print axioms ${name}`);
   return { source: lines.join('\n'), axiomNames };
 }
@@ -708,6 +740,8 @@ async function leanProof() {
     sha256: sha256(rawVectors),
     scrub: vectors.scrub?.length ?? 0,
     handoff: vectors.handoff?.length ?? 0,
+    gate_action: vectors.gate_action?.length ?? 0,
+    gate_margin: vectors.gate_margin?.length ?? 0,
   };
   main.axioms = axiomReport(main.stdout, MODEL_THEOREMS.concat(assembled.axiomNames));
   // The prover's `valid` treats `sorry` as a warning; the assembled source must not contain one.
@@ -721,8 +755,21 @@ async function leanProof() {
   };
 }
 
-async function main() {
-  await mkdir(WORK_DIR, { recursive: true });
+/** The app's own /ready answer: liveness, DB, and the short commit the served image was built from. */
+async function deployment() {
+  const r = await fetchJson(`${AGENT_URL}/ready`, { timeoutMs: 20_000 });
+  return {
+    ready: r.status === 'ready',
+    db: r.db ?? null,
+    signup: r.signup ?? null,
+    commit: typeof r.commit === 'string' ? r.commit : 'unknown',
+  };
+}
+
+async function main() {  await mkdir(WORK_DIR, { recursive: true });
+  // What the edge serves, from the app itself: /ready carries the short commit of the image (AGENT_GIT_SHA).
+  // Recording it binds every later assertion to a build instead of to "whatever the edge answered".
+  const served = await deployment();
   // The journey is what discovery read from the demo tenant: its ids, its own
   // knowledge question and the passage the answer must repeat. The features carry
   // no demo fact, so they are copied as they are.
@@ -747,9 +794,18 @@ async function main() {
 
   const failures = [];
   const required = requiredScenarios();
+  if (!served.ready) {
+    failures.push(`proof: the deployed app is not ready (db=${served.db ?? 'unknown'})`);
+  }
+  if (!/^[0-9a-f]{7,40}$/.test(served.commit)) {
+    failures.push(
+      'proof: the deployed build reports no commit (AGENT_GIT_SHA unset); the attestation cannot bind what it proved',
+    );
+  }
   const attestation = {
     schema: 'agent-proof/1',
     target: AGENT_URL,
+    deployment: served,
     started_at: new Date().toISOString(),
     journey: {
       file: path.relative(WORK_DIR, JOURNEY_FILE) || JOURNEY_FILE,
@@ -758,6 +814,8 @@ async function main() {
       tenant_name: journey.tenant_name,
       job: journey.job,
       binding: journey.binding,
+      published: journey.published ?? null,
+      published_release: journey.published_release ?? null,
       knowledge: {
         stage: journey.knowledge?.stage,
         kind: journey.knowledge?.kind,
@@ -848,10 +906,12 @@ async function main() {
       if (answer.answer.includes('\\n') || answer.answer.includes('\\r')) {
         failures.push(`bdd: "${title}" contains a literal newline escape`);
       }
-      if (typeof answer.elapsed_ms === 'number' && answer.elapsed_ms > LATENCY_BUDGET_MS) {
+      if (typeof answer.elapsed_ms !== 'number') {
+        failures.push(`bdd: "${title}" carries no numeric elapsed_ms, so the latency gate cannot judge it`);
+      } else if (answer.elapsed_ms > LATENCY_BUDGET_MS) {
         failures.push(`bdd: "${title}" took ${answer.elapsed_ms} ms (budget ${LATENCY_BUDGET_MS} ms)`);
       }
-      if (title === KNOWLEDGE_TITLE) {
+      if (title === KNOWLEDGE_TITLE || title === PUBLISHED_TITLE) {
         const expected = journey.knowledge?.expected?.passage ?? '';
         const run = sharedRun(expected, answer.answer);
         answer.grounded_in = run;
@@ -876,6 +936,15 @@ async function main() {
     }
     if (required.some((r) => r.id === 'AC-1') && SKIP_CONSOLE) {
       failures.push('proof: required AC-1 but the console scenario was skipped');
+    }
+    if (required.some((r) => r.id === 'F-37') && SKIP_CONSOLE) {
+      failures.push('proof: required F-37 but the console scenario was skipped');
+    }
+    if (required.some((r) => r.id === 'F-05') && SKIP_CONSOLE) {
+      failures.push('proof: required F-05 but the console scenario was skipped');
+    }
+    if (required.some((r) => r.id === 'PUB-1') && !journey.published?.widget_key) {
+      failures.push('proof: required PUB-1 but the journey carries no published binding');
     }
     // The gate scenario records the case it created; its J20 timeline must carry a verdict row (the gate log
     // projection), which is exactly what the fix added.

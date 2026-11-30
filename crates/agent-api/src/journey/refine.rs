@@ -12,9 +12,10 @@
 //! | relabel / card (F-44) of a template activity | `override` over the base (`base_hash`) | sparse `{key, label?, card?}` |
 //! | extension | `extension` (no base) | the whole activity (`JourneyActivity`) + `card?` |
 //!
-//! `card` holds only the fields the tenant changed (`summary`, `examples`, `metric`, `sample_dialogue`); `scenarios`
-//! are the platform's (422 `scenarios_not_refinable`). A hide replaces a relabel / card on the same activity (one
-//! row has one kind); relabelling or editing the card of a hidden activity is 409 `hidden`.
+//! `card` holds only the fields the tenant changed (`summary`, `examples`, `metric`, `sample_dialogue`) and its own
+//! scenario additions (`add_scenarios`, F-55); `scenarios` are the platform's (422 `scenarios_not_refinable`). A hide
+//! replaces a relabel / card on the same activity (one row has one kind); relabelling or editing the card of a hidden
+//! activity is 409 `hidden`.
 //!
 //! **The target.** [`ActivityTarget`] is a thin view of that row for the ledger: key `journey:<key>`, `get` / `set` /
 //! `proj` are B2's [`Overlay`] at `{object: "activity", key}` (so a discard, rollback or follow-live restores the
@@ -28,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use agent_model::kinds::journey::{CardScenario, ScenarioStyle};
 use agent_model::kinds::{Kind, validate_fields};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
@@ -50,6 +52,10 @@ const EXTENSION: &str = "extension";
 
 /// The fields of a use case card a tenant may refine (F-44); `scenarios` are the platform's.
 pub const CARD_FIELDS: [&str; 4] = ["summary", "examples", "metric", "sample_dialogue"];
+
+/// The job-layer card field that ADDS scenarios (F-55): not a field of the `use_case_card` kind (which holds the whole
+/// `scenarios` list, never replaced by a tenant), stored beside the refined text fields and appended by the fold.
+pub const ADD_SCENARIOS: &str = "add_scenarios";
 
 /// Register the `activity` target (one line in `design::registry()`).
 pub fn register(r: &mut Registry) {
@@ -626,20 +632,51 @@ pub async fn relabel(
 
 // ---- the use case card (T7a, F-44) -----------------------------------------------------------------------------------
 
-/// Validate a card refinement body: 422 `scenarios_not_refinable` for `scenarios`, 422 `invalid_card` for another
-/// field than [`CARD_FIELDS`], an empty body, or a value the `use_case_card` kind refuses. A `null` field drops that
+/// The first refusal of a kind check, as the message tail (`field: message`).
+fn first_error(errors: &[agent_model::kinds::FieldError]) -> String {
+    errors
+        .first()
+        .map(|e| match &e.field {
+            Some(f) => format!("{f}: {}", e.message),
+            None => e.message.clone(),
+        })
+        .unwrap_or_default()
+}
+
+/// The `add_scenarios` shape is the `use_case_card` kind's `scenarios` (ids, phrasing and expected non-empty, unique
+/// ids, no unknown field); 422 `invalid_card` with the kind's first refusal.
+fn check_additions(xs: &[Value]) -> ApiResult<()> {
+    if let Err(errors) = validate_fields(Kind::UseCaseCard, &json!({"scenarios": xs})) {
+        return Err(ApiError::Unprocessable(
+            "invalid_card",
+            format!("A scenario is not valid: {}", first_error(&errors)),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a card refinement body: 422 `scenarios_not_refinable` for `scenarios` (the platform's, never replaced),
+/// 422 `invalid_card` for another field than [`CARD_FIELDS`] or [`ADD_SCENARIOS`], an empty body, or a value the
+/// `use_case_card` kind refuses (the additions are checked as that kind's `scenarios`). A `null` field drops that
 /// field of the tenant's card. Returns the non-null fields and the nulls (fields to drop).
 fn card_patch(body: &Map<String, Value>) -> ApiResult<(Map<String, Value>, Vec<String>)> {
     if body.contains_key("scenarios") {
         return Err(ApiError::Unprocessable(
             "scenarios_not_refinable",
-            "Scenarios belong to the platform's use case card; a job cannot refine them.".into(),
+            "Scenarios belong to the platform's use case card; a job adds its own with add_scenarios, never replaces them."
+                .into(),
         ));
     }
-    if let Some(f) = body.keys().find(|k| !CARD_FIELDS.contains(&k.as_str())) {
+    if let Some(f) = body
+        .keys()
+        .find(|k| !CARD_FIELDS.contains(&k.as_str()) && k.as_str() != ADD_SCENARIOS)
+    {
         return Err(ApiError::Unprocessable(
             "invalid_card",
-            format!("A card has {} (not “{f}”).", CARD_FIELDS.join(", ")),
+            format!(
+                "A card has {} or {ADD_SCENARIOS} (not “{f}”).",
+                CARD_FIELDS.join(", ")
+            ),
         ));
     }
     if body.is_empty() {
@@ -647,6 +684,15 @@ fn card_patch(body: &Map<String, Value>) -> ApiResult<(Map<String, Value>, Vec<S
             "invalid_card",
             "Nothing to change.".into(),
         ));
+    }
+    if let Some(v) = body.get(ADD_SCENARIOS).filter(|v| !v.is_null()) {
+        let xs = v.as_array().ok_or_else(|| {
+            ApiError::Unprocessable(
+                "invalid_card",
+                "add_scenarios must be an array of scenarios.".into(),
+            )
+        })?;
+        check_additions(xs)?;
     }
     let mut set = Map::new();
     let mut unset = Vec::new();
@@ -657,17 +703,13 @@ fn card_patch(body: &Map<String, Value>) -> ApiResult<(Map<String, Value>, Vec<S
             set.insert(k.clone(), v.clone());
         }
     }
-    if let Err(errors) = validate_fields(Kind::UseCaseCard, &Value::Object(set.clone())) {
-        let first = errors
-            .first()
-            .map(|e| match &e.field {
-                Some(f) => format!("{f}: {}", e.message),
-                None => e.message.clone(),
-            })
-            .unwrap_or_default();
+    // the kind's check without the job-only additions field
+    let mut kind_fields = set.clone();
+    kind_fields.remove(ADD_SCENARIOS);
+    if let Err(errors) = validate_fields(Kind::UseCaseCard, &Value::Object(kind_fields)) {
         return Err(ApiError::Unprocessable(
             "invalid_card",
-            format!("The card is not valid: {first}"),
+            format!("The card is not valid: {}", first_error(&errors)),
         ));
     }
     Ok((set, unset))
@@ -691,8 +733,9 @@ fn apply_card(item: &mut Map<String, Value>, set: Map<String, Value>, unset: &[S
     }
 }
 
-/// `refineJobUseCaseCard`: the tenant's changes to one activity's card, a draft (D54). Refusals: 422
-/// `scenarios_not_refinable`, `invalid_card`; 404 `activity_not_found`; 409 `hidden`.
+/// `refineJobUseCaseCard`: the tenant's changes to one activity's card, a draft (D54). `add_scenarios` (F-55) adds the
+/// job's own test scenarios; `scenarios` is never a refinement. Refusals: 422 `scenarios_not_refinable`,
+/// `invalid_card`; 404 `activity_not_found`; 409 `hidden`.
 pub async fn refine_card(
     c: &mut PgConnection,
     reg: &Registry,
@@ -771,6 +814,154 @@ pub async fn reset_card(
         }
         _ => Err(not_refined(format!("{key} has no refined card to reset."))),
     }
+}
+
+// ---- F-55: a scenario saved from the test chat ------------------------------------------------------------------------
+
+/// The body of `POST /api/jobs/{job}/validation/scenarios` (F-55): one test-chat exchange saved as a scenario.
+#[derive(Debug, serde::Deserialize)]
+pub struct ChatScenario {
+    pub activity: String,
+    /// What the customer typed.
+    pub phrasing: String,
+    /// What the agent replied / what a correct reply does.
+    pub expected: String,
+    /// `plain` (default) | `indirect` | `nl`.
+    #[serde(default)]
+    pub style: Option<String>,
+}
+
+/// The job's stored additions of one activity's card (`card.add_scenarios`).
+fn additions_of(item: Option<&Map<String, Value>>) -> Vec<CardScenario> {
+    item.and_then(|i| i.get("card"))
+        .and_then(|card| card.get(ADD_SCENARIOS))
+        .and_then(Value::as_array)
+        .map(|xs| {
+            xs.iter()
+                .filter_map(|x| serde_json::from_value(x.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The next `chat-<n>` no card of the activity uses (the job's additions and the platform's scenarios).
+fn next_chat_id(additions: &[CardScenario], platform: &[CardScenario]) -> String {
+    let taken = |id: &str| additions.iter().chain(platform).any(|s| s.id == id);
+    let mut n = additions.len() + 1;
+    loop {
+        let id = format!("chat-{n}");
+        if !taken(&id) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+fn invalid_scenario(message: impl Into<String>) -> ApiError {
+    ApiError::Unprocessable("invalid_scenario", message.into())
+}
+
+/// `POST /api/jobs/{job}/validation/scenarios` (F-55): append one test-chat exchange to the job's draft card of
+/// `activity` (`item.card.add_scenarios`), a tracked draft write (D54; never live on save). Refusals: 404
+/// `activity_not_found`; 409 `activity_hidden`; 422 `invalid_scenario` (empty phrasing/expected, an unknown style, a
+/// value the `use_case_card` kind refuses). Returns the scenario's card id (`chat-<n>`) and how many the job has added
+/// to the activity.
+pub async fn add_scenario(
+    c: &mut PgConnection,
+    reg: &Registry,
+    compiler: &dyn TemplateCompiler,
+    j: &JobCtx,
+    b: ChatScenario,
+) -> ApiResult<(String, usize)> {
+    let key = b.activity.trim();
+    let phrasing = b.phrasing.trim();
+    let expected = b.expected.trim();
+    if phrasing.is_empty() || expected.is_empty() {
+        return Err(invalid_scenario(
+            "A scenario needs the customer's message and what a correct reply does.",
+        ));
+    }
+    let style = match b.style.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("plain") => ScenarioStyle::Plain,
+        Some("indirect") => ScenarioStyle::Indirect,
+        Some("nl") => ScenarioStyle::Nl,
+        Some(other) => {
+            return Err(invalid_scenario(format!(
+                "A style is plain, indirect or nl (not “{other}”)."
+            )));
+        }
+    };
+    let s = load(c, reg, compiler, j).await?;
+    let row = s.rows.get(key);
+    let extension = row.is_some_and(|r| r.kind == EXTENSION);
+    let target = s.bases.activity(key);
+    if !extension {
+        if target.is_none() {
+            return Err(activity_not_found(key));
+        }
+        if row.is_some_and(|r| r.kind == TOMBSTONE) {
+            return Err(ApiError::Conflict(
+                "activity_hidden",
+                format!("{key} is hidden; restore it first."),
+            ));
+        }
+    }
+    let mut additions = additions_of(row.map(|r| &r.item));
+    let platform = super::deps::pinned_card(c, &s.bases.pins, &s.bases.selection, key)
+        .await?
+        .and_then(|card| card.scenarios)
+        .unwrap_or_default();
+    let id = next_chat_id(&additions, &platform);
+    additions.push(CardScenario {
+        id: id.clone(),
+        style,
+        phrasing: phrasing.to_owned(),
+        expected: expected.to_owned(),
+        place: None,
+        cites: Vec::new(),
+    });
+    let value = serde_json::to_value(&additions).map_err(|e| {
+        ApiError::Internal(anyhow::anyhow!("a card's scenarios do not serialise: {e}"))
+    })?;
+    if let Err(errors) = validate_fields(Kind::UseCaseCard, &json!({"scenarios": value.clone()})) {
+        return Err(invalid_scenario(format!(
+            "The scenario is not valid: {}",
+            first_error(&errors)
+        )));
+    }
+    let count = additions.len();
+    let what = format!("saved scenario {id} on {key}");
+    let mut set = Map::new();
+    set.insert(ADD_SCENARIOS.to_owned(), value);
+    match (extension, target) {
+        (true, _) => {
+            let mut item = row.map_or_else(Map::new, |r| r.item.clone());
+            apply_card(&mut item, set, &[]);
+            write_activity_row(
+                c,
+                reg,
+                j,
+                key,
+                what,
+                ActivityWrite::Extension {
+                    item: Value::Object(item),
+                },
+                None,
+            )
+            .await?;
+        }
+        (false, Some(target)) => {
+            let mut item = row.map_or_else(|| only_key(key), |r| r.item.clone());
+            apply_card(&mut item, set, &[]);
+            let hash = base_hash(ACTIVITY, &target.item)?;
+            let w = sparse(item, hash);
+            let choice = matches!(w, ActivityWrite::Remove).then_some("reverted");
+            write_activity_row(c, reg, j, key, what, w, choice).await?;
+        }
+        // checked above; a base that vanished under the lock is not an activity either
+        (false, None) => return Err(activity_not_found(key)),
+    }
+    Ok((id, count))
 }
 
 // ---- B4's draftHandoverProposal (D64) -----------------------------------------------------------------------------------
@@ -924,9 +1115,47 @@ mod tests {
         assert_eq!(err(json!({"label": "x"})), "invalid_card");
         assert_eq!(err(json!({})), "invalid_card");
         assert_eq!(err(json!({"metric": "90%"})), "invalid_card");
+        // a scenario addition is the use_case_card kind's scenario: phrasing and expected cannot be empty
+        assert_eq!(
+            err(json!({"add_scenarios": [
+                {"id": "chat-1", "style": "plain", "phrasing": " ", "expected": "e", "cites": []}
+            ]})),
+            "invalid_card"
+        );
+        assert_eq!(
+            err(
+                json!({"add_scenarios": [{"id": "chat-1", "style": "loud", "phrasing": "p", "expected": "e"}]})
+            ),
+            "invalid_card"
+        );
         let (set, unset) = card_patch(&body(json!({"summary": "s", "examples": null}))).unwrap();
         assert_eq!(set["summary"], json!("s"));
         assert_eq!(unset, ["examples"]);
+        // add_scenarios is accepted beside the text fields and stored as given
+        let (set, _) = card_patch(&body(json!({"add_scenarios": [
+            {"id": "chat-1", "style": "indirect", "phrasing": "where is my parcel", "expected": "gives the status"}
+        ]})))
+        .unwrap();
+        assert_eq!(set["add_scenarios"][0]["id"], json!("chat-1"));
+        assert_eq!(set["add_scenarios"][0]["style"], json!("indirect"));
+    }
+
+    #[test]
+    fn the_next_chat_id_avoids_the_jobs_additions_and_the_platforms_scenarios() {
+        let sc = |id: &str| CardScenario {
+            id: id.to_owned(),
+            style: ScenarioStyle::Plain,
+            phrasing: "p".into(),
+            expected: "e".into(),
+            place: None,
+            cites: Vec::new(),
+        };
+        assert_eq!(next_chat_id(&[], &[]), "chat-1");
+        assert_eq!(next_chat_id(&[sc("chat-1")], &[]), "chat-2");
+        assert_eq!(
+            next_chat_id(&[sc("chat-1"), sc("chat-2")], &[sc("chat-3")]),
+            "chat-4"
+        );
     }
 
     #[test]

@@ -324,6 +324,23 @@ export interface BindingWebhook {
 	observed_at: Iso;
 }
 
+/**
+ * Spec 17 F-35: the answer to a Telegram webhook repair. The binding's own bot is the one Telegram reached; the API
+ * never sends back the bot token, the webhook secret or the full URL, only whether the registration matched this
+ * edge's route before and after, and Telegram's pending counts (before, and after a repair).
+ */
+export interface ChannelWebhookRepair {
+	repaired: boolean;
+	url_matches_before: boolean;
+	url_matches_after: boolean;
+	/** Updates Telegram held before the call. */
+	pending_update_count: number;
+	/** `ok` = the registration already matched, nothing was sent; `repaired` = it was registered now. */
+	status: 'ok' | 'repaired';
+	/** Only after a repair: Telegram's undelivered count once the registration was set. */
+	after_pending_update_count?: number;
+}
+
 export interface CreateChannelBinding {
 	kind: BindingKind;
 	side: BindingSide;

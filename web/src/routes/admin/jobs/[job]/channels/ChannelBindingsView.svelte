@@ -10,8 +10,8 @@
 	// into the binding credential as `turnstile_secret`, write-only).
 	// B7 T15b: a Telegram binding's State shows the webhook health agent-edge observed (`webhook`: ok / degraded after 3
 	// failed sends in a row until a send succeeds / quiet — neutral, not an error — after 24 h without an update, the
-	// last update and the last error code); no report yet is "unknown" — never guessed (this console does not ask
-	// Telegram).
+	// last update and the last error code); no report yet is "unknown" — never guessed (the State line itself does not
+	// ask Telegram; the explicit "Repair webhook" action does, spec 17 F-35).
 	import { onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
 	import { ApiError } from '$lib/api/errors';
@@ -62,7 +62,7 @@
 		type CreateChannelBinding,
 		type UpdateChannelBinding,
 	} from '$lib/api/types/conversations';
-	import { webChatDemoUrl } from '$lib/tenant/channelsT13';
+	import { webChatDemoUrl, webhookRepairNotice } from '$lib/tenant/channelsT13';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { when } from '$lib/runtime/labels';
 	import PageHead from '$lib/ui/PageHead.svelte';
@@ -186,6 +186,21 @@
 					: { id: b.id, code: 'error', message: 'Not sent' };
 		} finally {
 			testing = null;
+		}
+	}
+
+	// ---- spec 17 F-35: re-point the tenant's own Telegram bot at this edge (idempotent; booleans + counts only) ----
+	let repairing = $state<string | null>(null);
+	async function repairWebhook(b: ChannelBinding) {
+		repairing = b.id;
+		try {
+			const r = await api().repairChannelWebhook(b.id, app.job);
+			toast(webhookRepairNotice(r));
+			await res.refresh();
+		} catch (e) {
+			toast(e instanceof ApiError ? e.message : 'The webhook was not repaired.', 'err');
+		} finally {
+			repairing = null;
 		}
 	}
 
@@ -679,6 +694,16 @@
 											onclick={() => sendTest(b)}
 										>
 											{testing === b.id ? 'Sending…' : 'Send test message'}
+										</button>
+										<button
+											class="btn sm"
+											type="button"
+											data-testid="binding-webhook-repair"
+											disabled={!may || repairing === b.id}
+											title={hint}
+											onclick={() => repairWebhook(b)}
+										>
+											{repairing === b.id ? 'Repairing…' : 'Repair webhook'}
 										</button>
 									{/if}
 									{#if b.side === 'customer'}

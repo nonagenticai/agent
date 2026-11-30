@@ -11,6 +11,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import type { DiffChange, TagDiffRow, TagItem, TemplateTagDetail } from '$lib/api/types/model';
 	import { diffItems, pinRelation, tagHref } from './logic';
 	import { KIND_LABEL, SCOPE_LABEL, shortHash, when } from './ui';
@@ -21,6 +22,8 @@
 	let { layer, version }: { layer: string; version: number } = $props();
 
 	let retireBusy = $state(false);
+	// An immutable tag feeds every job that pins it; retiring it is never one click.
+	let retireOpen = $state(false);
 	async function setRetired(retire: boolean) {
 		retireBusy = true;
 		await guard(
@@ -135,7 +138,7 @@
 					Restore
 				</button>
 			{:else}
-				<button class="btn" type="button" disabled={retireBusy} onclick={() => setRetired(true)}>
+				<button class="btn" type="button" disabled={retireBusy} onclick={() => (retireOpen = true)}>
 					Retire
 				</button>
 			{/if}
@@ -143,6 +146,18 @@
 		<a class="btn" href="/platform/templates">All templates</a>
 	{/snippet}
 </PageHead>
+
+<ConfirmDrawer
+	bind:open={retireOpen}
+	title="Retire {layer}@v{version}?"
+	body="It leaves every new job's choices. Jobs that already pin it keep working, and a restore is possible."
+	confirmLabel="Retire tag"
+	busy={retireBusy}
+	onconfirm={() => {
+		retireOpen = false;
+		void setRetired(true);
+	}}
+/>
 
 <LoadState resource={res}>
 	{#snippet children(d)}

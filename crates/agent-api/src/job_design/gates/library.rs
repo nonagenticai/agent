@@ -597,6 +597,7 @@ pub fn normalise_rule(rule: &GateRule) -> GateRule {
             None
         },
         min_confidence: num(rule.min_confidence),
+        margin: num(rule.margin),
     }
 }
 
@@ -605,6 +606,12 @@ pub fn rule_error(kind: GateType, options: &[BaseOption], rule: &GateRule) -> Op
     let prob = |v: Option<f64>| v.is_some_and(|x| x.is_finite() && (0.0..=1.0).contains(&x));
     if rule.min_confidence.is_some() && !prob(rule.min_confidence) {
         return Some("The minimum confidence is between 0 and 1 (blank: any).".into());
+    }
+    if rule.margin.is_some() && !prob(rule.margin) {
+        return Some("The margin is between 0 and 1 (blank: any).".into());
+    }
+    if rule.margin.is_some() && kind == GateType::Noul {
+        return Some("A margin only applies to choice and score questions.".into());
     }
     if rule.fire_when == GateFireWhen::In {
         if kind != GateType::Choice {

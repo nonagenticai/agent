@@ -157,6 +157,7 @@ pub async fn validate(conn: &mut PgConnection, d: &OperationDraft) -> ApiResult<
         description: String::new(),
         retail: None,
         stages: Vec::new(),
+        extra_errors: Vec::new(),
         error_states: Vec::new(),
     };
     let empty = json!({});

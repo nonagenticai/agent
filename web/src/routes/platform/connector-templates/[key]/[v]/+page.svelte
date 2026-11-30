@@ -17,6 +17,7 @@
 	import Status from '$lib/ui/Status.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import Kpi from '$lib/ui/Kpi.svelte';
 	import TierChip from '$lib/connectors/TierChip.svelte';
 	import { needsKey, opKey } from '$lib/connectors/ops';
@@ -187,6 +188,8 @@
 		await res.refresh();
 		await usage.refresh();
 	}
+	// A published version is immutable: confirm before it becomes pinnable.
+	let pubOpen = $state(false);
 	async function setRetired(retire: boolean) {
 		busy = true;
 		await guard(
@@ -289,7 +292,7 @@
 						<button class="btn sm" type="button" disabled={busy} onclick={() => openEditor(null)}>
 							Add operation
 						</button>
-						<button class="btn sm primary" type="button" disabled={busy} onclick={publish}>
+						<button class="btn sm primary" type="button" disabled={busy} onclick={() => (pubOpen = true)}>
 							Publish @{v}
 						</button>
 					{:else}
@@ -649,6 +652,18 @@
 		</Drawer>
 	{/snippet}
 </LoadState>
+
+<ConfirmDrawer
+	bind:open={pubOpen}
+	title="Publish {key}@v{v}?"
+	body="Publishing is immutable: tenants can pin this version and every later change goes into a new draft."
+	confirmLabel="Publish version"
+	{busy}
+	onconfirm={() => {
+		pubOpen = false;
+		void publish();
+	}}
+/>
 
 <style>
 	.p17-actions {

@@ -84,7 +84,27 @@
 		};
 		for (const [k, v] of Object.entries(dims))
 			if (v.length) selection = withSelectionValues(selection, k, [...v]);
-		return { selection, job: job || null };
+		const pins = pinsAsOf();
+		return { selection, job: job || null, ...(pins ? { as_of: pins } : {}) };
+	}
+
+	/** F-07: a chosen tag version per layer family; any choice compiles as of those tags, not the head. */
+	let asOf = $state<Record<string, number>>({});
+	const neededFamilies = $derived.by(() => {
+		const xs = ['base'];
+		if (industry) xs.push(`industry/${industry}`);
+		for (const d of depts) xs.push(d);
+		if (profile) xs.push(`profile/${profile}`);
+		if (job) xs.push(`job/${job}`);
+		return xs.filter((f) => (options?.tags ?? []).some((t) => t.family === f && t.versions.length));
+	});
+	const pinnedAny = $derived(neededFamilies.some((f) => asOf[f] != null));
+	function pinsAsOf(): { layer: string; version: number }[] | null {
+		if (!pinnedAny || !options) return null;
+		return neededFamilies.map((f) => {
+			const t = options!.tags.find((x) => x.family === f)!;
+			return { layer: f, version: asOf[f] ?? t.versions[0]! };
+		});
 	}
 	const selectionKey = $derived(JSON.stringify(current()));
 	const stale = $derived(!!result && compiledSel !== selectionKey);
@@ -155,6 +175,7 @@
 		areas = [...s.areas];
 		job = t.job ?? '';
 		profile = s.profile ?? '';
+		asOf = {};
 		// Every dimension gets a list ([] = Any).
 		dims = Object.fromEntries(
 			(options?.dimensions ?? []).map((d) => [d.key, [...selectionValues(s, d.key)]]),
@@ -356,6 +377,41 @@
 								Dimensions
 							</a>
 						</span>{/if}
+					{#if neededFamilies.length}
+						<fieldset class="areas" data-testid="compile-as-of">
+							<legend class="label">As of tag (optional)</legend>
+							<p class="note">
+								Compile the stack as it was tagged, not today's draft rows. Choose a version for any layer;
+								the others use their newest tag. With nothing chosen, the compile reads the head.
+							</p>
+							{#each neededFamilies as f (f)}
+								{@const tag = options?.tags.find((t) => t.family === f)}
+								<label class="row">
+									<span class="mono">{f}</span>
+									<select
+										class="input sm"
+										aria-label="As of tag for {f}"
+										value={asOf[f] ?? ''}
+										onchange={(e) => {
+											const v = e.currentTarget.value;
+											if (v) asOf[f] = Number(v);
+											else delete asOf[f];
+										}}
+									>
+										<option value="">Newest tag</option>
+										{#each tag?.versions ?? [] as v (v)}
+											<option value={v}>v{v}</option>
+										{/each}
+									</select>
+								</label>
+							{/each}
+							{#if pinnedAny}
+								<button class="table-action" type="button" onclick={() => (asOf = {})}>
+									Clear tags (compile the head)
+								</button>
+							{/if}
+						</fieldset>
+					{/if}
 					<button class="btn primary" type="submit" disabled={!options || compiling}>
 						{compiling ? 'Compiling…' : 'Compile'}
 					</button>
@@ -399,7 +455,10 @@
 						<button class="table-action" type="button" onclick={() => load(ref!)}>Load into selection</button>
 					</div>
 				{/if}
-				<p class="note">Compiled on today's layer rows, not on a release's template tag.</p>
+				<p class="note">
+					The comparison compiles the reference's selection on today's rows; use “As of tag” above to compile
+					a tagged stack.
+				</p>
 			</div>
 		</Card>
 	</div>

@@ -1,6 +1,13 @@
 // T13 Channels: coverage, gate and web chat try-it helpers (pure).
 import { describe, expect, it } from 'vitest';
-import { coverage, gateCause, gateOpen, webChatBase, webChatDemoUrl } from '../../src/lib/tenant/channelsT13';
+import {
+	coverage,
+	gateCause,
+	gateOpen,
+	webChatBase,
+	webChatDemoUrl,
+	webhookRepairNotice,
+} from '../../src/lib/tenant/channelsT13';
 import type { ChannelJobOperation } from '../../src/lib/api/types/tenant';
 
 describe('T13 logic', () => {
@@ -59,5 +66,29 @@ describe('T13 webhook health', () => {
 		expect(webChatDemoUrl({ ...wc, verified: false })).toBeNull();
 		expect(webChatDemoUrl({ ...wc, external_id: '' })).toBeNull();
 		expect(webChatDemoUrl({ ...wc, kind: 'telegram' as const })).toBeNull();
+	});
+});
+
+describe('spec 17 F-35 webhook repair notice', () => {
+	const base = { pending_update_count: 4, url_matches_before: false, url_matches_after: true };
+	it('says nothing changed when the registration already matched', () => {
+		expect(webhookRepairNotice({ ...base, repaired: false, status: 'ok', url_matches_before: true })).toBe(
+			'Webhook was already correct (4 pending). Nothing changed.',
+		);
+	});
+	it('reports the pending count after a repair, never a URL or a secret', () => {
+		expect(
+			webhookRepairNotice({
+				...base,
+				repaired: true,
+				status: 'repaired',
+				after_pending_update_count: 1,
+			}),
+		).toBe('Webhook repaired: now points at this edge (pending 4 → 1).');
+	});
+	it('does not claim success when Telegram still reports another URL', () => {
+		expect(
+			webhookRepairNotice({ ...base, repaired: true, status: 'repaired', url_matches_after: false }),
+		).toContain('Telegram still reports another URL');
 	});
 });

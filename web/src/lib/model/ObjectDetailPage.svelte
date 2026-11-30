@@ -6,7 +6,8 @@
 	// activities) and its schema. Edits reach tenants only through a new cut + apply.
 	import { superAdminAttrs } from '$lib/auth/roles';
 	import { untrack } from 'svelte';
-	import { api, guard } from '$lib/app.svelte';
+	import { api, guard, guardOutcome } from '$lib/app.svelte';
+	import { ApiError } from '$lib/api/errors';
 	import { session } from '$lib/auth/session.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
@@ -20,10 +21,12 @@
 	import ObjectDetailContext from './ObjectDetailContext.svelte';
 	import type {
 		FieldInput,
+		ObjectCatalog,
 		ObjectContext,
 		FieldType,
 		ObjectDetail,
 		ObjectField,
+		ObjectRelation,
 		ObjectState,
 		ObjectTransition,
 		StateInput,
@@ -40,6 +43,11 @@
 		() => api().objectContext(object),
 		() => false,
 	);
+	/** The other objects a relation may point at (add-relation target). */
+	const catRes = new Resource<ObjectCatalog>(
+		() => api().objectCatalog(),
+		() => false,
+	);
 	$effect(() => {
 		void object;
 		untrack(() => {
@@ -47,9 +55,11 @@
 			selVerb = null;
 			res.refresh();
 			ctxRes.refresh();
+			catRes.refresh();
 		});
 	});
 	const ctx = $derived(ctxRes.value.state === 'ok' ? ctxRes.value.data : null);
+	const targets = $derived(catRes.value.state === 'ok' ? catRes.value.data.objects : []);
 
 	let tab = $state('fields');
 	let showEvents = $state(true);
@@ -180,6 +190,70 @@
 			)
 		)
 			await res.refresh();
+	}
+
+	// --- relations (F-28) ----------------------------------------------------------------------------------------
+	let relOpen = $state(false);
+	let relForm = $state<{ predicate: string; target: string; cardinality: ObjectRelation['cardinality'] }>({
+		predicate: '',
+		target: '',
+		cardinality: '1:n',
+	});
+	const CARDINALITIES: ObjectRelation['cardinality'][] = ['1:1', '1:0..1', '1:n', 'n:1', 'n:m'];
+	const relKey = (r: ObjectRelation) => `${r.subject}|${r.predicate}|${r.object}`;
+	function addRelation() {
+		relForm = { predicate: '', target: '', cardinality: '1:n' };
+		relOpen = true;
+	}
+	async function saveRelation() {
+		const predicate = relForm.predicate.trim();
+		const target = relForm.target;
+		if (!predicate || !target) return;
+		if (
+			await guard(
+				() => api().saveObjectRelation(object, predicate, target, relForm.cardinality),
+				`Relation ${object} —${predicate}→ ${target} saved. It reaches tenants with the next cut.`,
+			)
+		) {
+			relOpen = false;
+			await res.refresh();
+		}
+	}
+	let removingRel = $state('');
+	async function removeRelation(r: ObjectRelation) {
+		removingRel = '';
+		if (
+			await guard(
+				() => api().deleteObjectRelation(object, r.predicate, r.object),
+				`Removed ${r.predicate} → ${r.object}; earlier tags keep it.`,
+				'Not removed',
+			)
+		)
+			await res.refresh();
+	}
+
+	// --- field retirement (F-29) ---------------------------------------------------------------------------------
+	let retiringField = $state('');
+	/** 409 `field_in_use{operations}`: the operations that name the field and must change first. */
+	let fieldBlock = $state<{ field: string; operations: string[] } | null>(null);
+	async function retireField(f: ObjectField) {
+		retiringField = '';
+		fieldBlock = null;
+		const out = await guardOutcome(
+			() => api().retireObjectField(object, f.field),
+			`Field ${f.field} retired. No new operation may name it; earlier tags keep it.`,
+			'Not retired',
+		);
+		if (out.kind === 'ok') {
+			await res.refresh();
+		} else if (
+			out.error instanceof ApiError &&
+			out.error.status === 409 &&
+			out.error.code === 'field_in_use'
+		) {
+			const ops = out.error.details.operations;
+			fieldBlock = { field: f.field, operations: Array.isArray(ops) ? ops.map(String) : [] };
+		}
 	}
 </script>
 
@@ -532,6 +606,17 @@
 								Add field
 							</button>
 						</div>
+						{#if fieldBlock}
+							<Callout kind="err" title="Cannot retire {fieldBlock.field}: operations still name it">
+								<span>
+									Change these operations first:
+									<span class="mono">{fieldBlock.operations.join(', ') || '—'}</span>.
+									<button class="table-action" type="button" onclick={() => (fieldBlock = null)}>
+										Dismiss
+									</button>
+								</span>
+							</Callout>
+						{/if}
 						<div class="tbl-wrap">
 							<table class="tbl" data-testid="object-fields">
 								<thead>
@@ -545,6 +630,11 @@
 												<span class="flags">
 													{#if f.required}<Chip text="required" variant="accent" />{/if}
 													{#if f.pii}<Chip text="PII" variant="warn" title="Personal data" />{/if}
+													{#if f.retired}<Chip
+															text="retired"
+															variant="dead"
+															title="Kept for history; no new operation may name it"
+														/>{/if}
 												</span>
 											</td>
 											<td class="mono">{f.data_type}</td>
@@ -553,7 +643,7 @@
 												{:else if f.ref}<a class="mono" href="/platform/objects/{f.ref}">→ {f.ref}</a>{/if}
 											</td>
 											<td class="muted">{f.description}</td>
-											<td>
+											<td class="nowrap">
 												<button
 													class="btn sm"
 													type="button"
@@ -562,6 +652,32 @@
 												>
 													Edit
 												</button>
+												{#if retiringField === f.field}
+													<button
+														class="btn sm danger"
+														type="button"
+														aria-label="Confirm retire of field {f.field}"
+														onclick={() => retireField(f)}
+													>
+														Retire field
+													</button>
+													<button class="btn sm" type="button" onclick={() => (retiringField = '')}>
+														Keep
+													</button>
+												{:else}
+													<button
+														class="btn sm"
+														type="button"
+														{...superAdminAttrs(session)}
+														disabled={f.retired || superAdminAttrs(session).disabled}
+														title={f.retired
+															? 'Already retired.'
+															: (superAdminAttrs(session).title ?? `Retire ${f.field}`)}
+														onclick={() => (retiringField = f.field)}
+													>
+														Retire
+													</button>
+												{/if}
 											</td>
 										</tr>
 									{/each}
@@ -569,6 +685,14 @@
 							</table>
 						</div>
 					{:else if tab === 'relations'}
+						<div class="split">
+							<p class="muted">
+								Subject —predicate→ object, with the cardinality a connector and the runner honour.
+							</p>
+							<button class="btn sm" type="button" {...superAdminAttrs(session)} onclick={addRelation}>
+								Add relation
+							</button>
+						</div>
 						{#if d.relations.length === 0}
 							<p class="empty">No relations declared from this object.</p>
 						{:else}
@@ -582,6 +706,31 @@
 										<a class="mono" class:self={r.object === object} href="/platform/objects/{r.object}">
 											{r.object}
 										</a>
+										<span class="acts">
+											{#if removingRel === relKey(r)}
+												<button
+													class="btn sm danger"
+													type="button"
+													aria-label="Confirm remove of {r.predicate} to {r.object}"
+													onclick={() => removeRelation(r)}
+												>
+													Remove relation
+												</button>
+												<button class="btn sm" type="button" onclick={() => (removingRel = '')}>
+													Keep
+												</button>
+											{:else}
+												<button
+													class="btn sm"
+													type="button"
+													{...superAdminAttrs(session)}
+													aria-label="Remove {r.predicate} to {r.object}"
+													onclick={() => (removingRel = relKey(r))}
+												>
+													Remove
+												</button>
+											{/if}
+										</span>
 									</li>
 								{/each}
 							</ul>
@@ -864,6 +1013,57 @@
 				</div>
 			</form>
 		</Drawer>
+
+		<Drawer bind:open={relOpen} title="Add a relation from {object}">
+			<form
+				class="stack"
+				onsubmit={(e) => {
+					e.preventDefault();
+					saveRelation();
+				}}
+			>
+				<div class="field">
+					<label for="r-pred">Predicate</label>
+					<input
+						id="r-pred"
+						class="input mono"
+						bind:value={relForm.predicate}
+						placeholder="paid by"
+						required
+					/>
+					<span class="muted hint">
+						Lowercase words (letters and _), single spaces, at most 64 characters.
+					</span>
+				</div>
+				<div class="form-grid">
+					<div class="field">
+						<label for="r-target">Target object</label>
+						<select id="r-target" class="input" bind:value={relForm.target} required>
+							<option value="" disabled>Choose an object</option>
+							{#each targets as t (t.object)}<option value={t.object}>{t.label} · {t.object}</option>{/each}
+						</select>
+						{#if !targets.length}<span class="muted hint">The object catalogue is not loaded.</span>{/if}
+					</div>
+					<div class="field">
+						<label for="r-card">Cardinality</label>
+						<select id="r-card" class="input" bind:value={relForm.cardinality}>
+							{#each CARDINALITIES as c (c)}<option value={c}>{c}</option>{/each}
+						</select>
+					</div>
+				</div>
+				<div class="row">
+					<button
+						class="btn primary"
+						type="submit"
+						{...superAdminAttrs(session)}
+						disabled={!relForm.predicate.trim() || !relForm.target || superAdminAttrs(session).disabled}
+					>
+						Save relation
+					</button>
+					<button class="btn" type="button" onclick={() => (relOpen = false)}>Cancel</button>
+				</div>
+			</form>
+		</Drawer>
 	{/snippet}
 </LoadState>
 
@@ -1092,6 +1292,11 @@
 	.rels a.self {
 		font-weight: 700;
 		color: var(--fg);
+	}
+	.rels .acts {
+		margin-left: auto;
+		display: inline-flex;
+		gap: 6px;
 	}
 	.pred {
 		padding: 2px 10px;

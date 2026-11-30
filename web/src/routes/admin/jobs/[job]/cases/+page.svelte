@@ -103,6 +103,16 @@
 	const open = (id: string) => goto(caseHref(id));
 	const setEnv = (v: string) => void setQuery({ env: v === 'all' ? '' : v, before: '', previous: '' });
 	const showLane = (statusKey: string) => void setQuery({ status: statusKey, before: '', previous: '' });
+	// Type-ahead like the platform audit page: the URL (and the fetch) follows the last keystroke after 350 ms, so
+	// the box is never inert. Enter submits the same query immediately.
+	let searchTimer: ReturnType<typeof setTimeout> | undefined;
+	function onSearchInput(e: Event) {
+		const v = (e.currentTarget as HTMLInputElement).value;
+		clearTimeout(searchTimer);
+		searchTimer = setTimeout(() => {
+			if (v.trim() !== q) void setQuery({ q: v.trim(), before: '', previous: '' });
+		}, 350);
+	}
 
 	const ENVS: [Env | 'all', string][] = [
 		['all', 'All'],
@@ -333,12 +343,16 @@
 						}}
 					>
 						<span class="label">Search</span>
-						<input
-							class="input j19-search"
-							type="search"
-							placeholder="Case, customer, activity…"
-							bind:value={search}
-						/>
+						<div class="row">
+							<input
+								class="input j19-search"
+								type="search"
+								placeholder="Case, customer, activity…"
+								bind:value={search}
+								oninput={onSearchInput}
+							/>
+							<button class="btn sm" type="submit">Search</button>
+						</div>
 					</form>
 				</div>
 			</header>

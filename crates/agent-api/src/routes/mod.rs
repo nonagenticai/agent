@@ -31,6 +31,7 @@ pub mod llm_providers;
 pub mod mcp_tasks;
 pub mod me;
 pub mod model_changes;
+pub mod onboarding;
 pub mod operation_calls;
 pub mod overview;
 pub mod platform;
@@ -71,6 +72,7 @@ pub fn router(st: AppState) -> Router {
         .merge(platform::routes())
         .merge(tenant_home::routes())
         .merge(tenant_profile::routes())
+        .merge(onboarding::routes())
         .merge(audit::routes())
         .merge(release::routes())
         .merge(job_design::routes())

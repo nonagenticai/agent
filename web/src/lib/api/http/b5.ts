@@ -143,6 +143,7 @@ const questionBody = (i: GateQuestionInput) =>
 			threshold: i.rule.threshold,
 			fire_values: i.rule.fire_values,
 			min_confidence: i.rule.min_confidence,
+			margin: i.rule.margin,
 		},
 		action: i.action,
 		fail: i.fail,
