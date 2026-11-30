@@ -539,9 +539,13 @@
 								{#if st.error}<span class="cell-sub t8-err">{st.error.code}: {st.error.message}</span>{/if}
 							</div>
 						{:else}
-							{#if s.key === 'index' && cur.status === 'completed'}
-								<p class="cell-sub">Written into {storeKey(cur.store_id)}.</p>
-							{:else if cur.steps.length === 0}
+							{#if cur.status === 'completed'}
+								{#if s.key === 'index' && cur.store_id}
+									<p class="cell-sub">Written into {storeKey(cur.store_id)}.</p>
+								{:else}
+									<p class="cell-sub">Completed; strata_ingest reported no stage detail for this job.</p>
+								{/if}
+							{:else}
 								<p class="cell-sub">Waiting for a strata_ingest worker.</p>
 							{/if}
 						{/each}
