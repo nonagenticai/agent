@@ -118,13 +118,17 @@ export async function webchatUrl(): Promise<string> {
   return j.demo_page || `${j.edge_url}/webchat/demo?key=${encodeURIComponent(j.binding.widget_key)}`;
 }
 
-/** Sign in as the journey's platform admin, then land on `path` in the console. */
-export async function signInAdmin(page: Page, path: string): Promise<void> {
+/**
+ * Sign in as the journey's platform admin, then land on `path` in the console. `persona` is the fake IdP's
+ * client-role persona: `ta` (the tenant admin, default) or `sa` (a platform super admin, which /platform/* needs).
+ * Against Keycloak it is ignored: the real account carries its own roles.
+ */
+export async function signInAdmin(page: Page, path: string, persona: 'ta' | 'sa' = 'ta'): Promise<void> {
   const j = J();
   if (j.idp.kind === 'fake') {
     // The fake IdP's real PKCE flow reads these cookies.
     await page.context().addCookies([
-      { name: 'b8_persona', value: 'ta', url: j.idp.url },
+      { name: 'b8_persona', value: persona, url: j.idp.url },
       { name: 'b8_sub', value: encodeURIComponent(j.admin.sub), url: j.idp.url },
     ]);
     const me = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/me', { timeout: 60_000 });

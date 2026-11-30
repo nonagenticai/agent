@@ -14,6 +14,9 @@ Checked by `lean4-prover` (`POST /api/check`). It mirrors three pure functions:
   handoff word `human`.
 * `turn/knowledge_triage.rs::is_question` and `triage` — the grounded knowledge
   route: knowledge only for a question whose best corpus hit reaches the floor.
+* `job_design/gates/evaluate.rs::decide` / `apply_rule` — the eight fired actions
+  map onto the three decisions, and a choice/score answer below the rule's margin
+  does not fire (F-18).
 
 The model is on `List Char`, not `String`, so the kernel can reduce it with
 `decide` and no Mathlib import is needed. It is a MODEL: it does not prove the
@@ -470,6 +473,75 @@ theorem gate_decide_block : gateDecide [.allow, .block, .allow] = .block := by d
 /-- Allowing questions leave the point allowed. -/
 theorem gate_decide_allow : gateDecide [.allow, .allow] = .allow := by decide
 
+/-! ## F-18: the eight gate actions and the answer margin
+
+`job_design/gates/evaluate.rs::decide` (web twin `lib/ontology/gateRules.ts`) maps each fired action onto the
+turn's decision; `apply_rule` stops an answer firing when its top probability beats the second-highest by less
+than the rule's margin. The shared corpus writes probabilities in eighths of the total, so both sides stay exact. -/
+
+/-- The eight action words a gate question may fire (F-18). -/
+inductive GateAction where
+  | handover
+  | block
+  | annotate
+  | offer_human
+  | confirm
+  | redact_warn
+  | fallback
+  | route_hint
+  deriving DecidableEq, Repr
+
+/-- `decide` on one fired action: offer_human hands over; confirm / redact_warn / fallback block; annotate and
+route_hint leave the decision alone (allow). -/
+def gateActionDecision : GateAction → GateDecision
+  | .handover => .handover
+  | .block => .block
+  | .annotate => .allow
+  | .offer_human => .handover
+  | .confirm => .block
+  | .redact_warn => .block
+  | .fallback => .block
+  | .route_hint => .allow
+
+theorem gate_action_handover : gateActionDecision .handover = .handover := rfl
+
+theorem gate_action_offer_human : gateActionDecision .offer_human = .handover := rfl
+
+theorem gate_action_block : gateActionDecision .block = .block := rfl
+
+theorem gate_action_confirm : gateActionDecision .confirm = .block := rfl
+
+theorem gate_action_redact_warn : gateActionDecision .redact_warn = .block := rfl
+
+theorem gate_action_fallback : gateActionDecision .fallback = .block := rfl
+
+theorem gate_action_annotate : gateActionDecision .annotate = .allow := rfl
+
+theorem gate_action_route_hint : gateActionDecision .route_hint = .allow := rfl
+
+/-- F-18: a rule with margin `m` fires only when the answer's top probability minus its second-highest is at
+least `m`; no margin always passes. Probabilities are in eighths of the total. A second above the top cannot
+reach any margin (the Rust `top − second` is negative there). -/
+def marginFires (margin : Option Nat) (top second : Nat) : Bool :=
+  match margin with
+  | none => true
+  | some m => decide (second ≤ top) && decide (m ≤ top - second)
+
+/-- Without a rule margin any answer clears the margin. -/
+theorem margin_without_rule_fires (top second : Nat) : marginFires none top second = true := rfl
+
+/-- With the answer shape the corpus writes (`second ≤ top`), the margin rule is exactly the gap test: it
+fires precisely when `top − second` reaches `m`. -/
+theorem margin_fires_gap (m top second : Nat) (h : second ≤ top) :
+    marginFires (some m) top second = decide (m ≤ top - second) := by
+  simp [marginFires, h]
+
+/-- A "second" above the top is no answer shape the corpus can produce, and reaches no margin. -/
+theorem margin_never_fires_above_the_top (m top second : Nat) (h : top < second) :
+    marginFires (some m) top second = false := by
+  have h' : ¬ second ≤ top := Nat.not_le.mpr h
+  simp [marginFires, h']
+
 /-! ## Axiom audit
 
 `POST /api/check` answers `valid: true` for exit 0 with no error, and a proof hole is only a
@@ -497,5 +569,16 @@ core admits). A theorem renamed here without updating `proof/run.mjs` fails the 
 #print axioms gate_decide_handover_beats_block
 #print axioms gate_decide_block
 #print axioms gate_decide_allow
+#print axioms gate_action_handover
+#print axioms gate_action_offer_human
+#print axioms gate_action_block
+#print axioms gate_action_confirm
+#print axioms gate_action_redact_warn
+#print axioms gate_action_fallback
+#print axioms gate_action_annotate
+#print axioms gate_action_route_hint
+#print axioms margin_without_rule_fires
+#print axioms margin_fires_gap
+#print axioms margin_never_fires_above_the_top
 
 end Agent

@@ -536,4 +536,53 @@ mod tests {
             "one option's margin is its own probability"
         );
     }
+
+    /// F-18: the shared corpus (proof/vectors/agent-vectors.json) also feeds the Lean model and the web vitest.
+    /// Every action decides as `decide` does, and a rule fires only when the answer's top minus second — written
+    /// in eighths of the total so every value is exact in f64 — reaches its margin.
+    #[test]
+    fn gate_actions_and_margins_match_the_shared_corpus() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../proof/vectors/agent-vectors.json"
+        ))
+        .expect("agent-vectors.json");
+        let actions = corpus["gate_action"]
+            .as_array()
+            .expect("the gate_action vectors");
+        assert_eq!(actions.len(), 8, "one row per gate action");
+        for row in actions {
+            let action: GateAction =
+                serde_json::from_value(row["action"].clone()).expect("a gate action");
+            let want: GateDecision =
+                serde_json::from_value(row["expected"].clone()).expect("a gate decision");
+            assert_eq!(decide([Some(action)]), want, "{row}");
+        }
+        let margins = corpus["gate_margin"]
+            .as_array()
+            .expect("the gate_margin vectors");
+        assert!(!margins.is_empty());
+        for row in margins {
+            let eighths = |key: &str| row[key].as_u64().expect(key) as f64 / 8.0;
+            let (top, second) = (eighths("top"), eighths("second"));
+            let rule = GateRule {
+                fire_when: GateFireWhen::In,
+                threshold: None,
+                fire_values: Some(vec!["issue".to_owned()]),
+                min_confidence: None,
+                margin: row["margin"].as_f64().map(|m| m / 8.0),
+            };
+            let answer = RawAnswer {
+                value: "issue".to_owned(),
+                measure: top,
+                confidence: top,
+                margin: Some(top - second),
+            };
+            let fires = row["fires"].as_bool().expect("fires");
+            assert_eq!(
+                apply_rule(&rule, &answer, GateFail::Open, GateAction::Block).fired,
+                fires,
+                "{row}"
+            );
+        }
+    }
 }

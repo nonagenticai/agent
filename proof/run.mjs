@@ -58,7 +58,7 @@ const WORK_DIR = env('WORK_DIR', path.join(PROOF_ROOT, '..', 'target', 'proof'))
 // What proof/discover.mjs read from the demo tenant: its ids, the question its own
 // corpus answers, and the passage the answer must repeat.
 const JOURNEY_FILE = env('PROOF_JOURNEY', path.join(WORK_DIR, 'journey.json'));
-// A live run can have no case with gate verdicts yet; the console scenario is then
+// A live run can have no case with gate verdicts yet; the console scenarios are then
 // excluded and the attestation says `not_covered` instead of inventing a verdict.
 const SKIP_CONSOLE = env('PROOF_SKIP_CONSOLE', '') === '1';
 const VECTORS_FILE = 'agent-vectors.json';
@@ -76,10 +76,12 @@ const WEBCHAT_TITLES = [
 ];
 const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
+const CREDENTIAL_TITLE = 'The credential keys card names a current key per configured keyring';
+const ONBOARDING_TITLE = 'The workspace home offers the onboarding readiness check';
 const GATE_TITLE = 'A safety message makes the gate hand over';
 const ACCEPTANCE_TITLES = SKIP_CONSOLE
   ? [...WEBCHAT_TITLES, GATE_TITLE]
-  : [...WEBCHAT_TITLES, GATE_TITLE, CONSOLE_TITLE];
+  : [...WEBCHAT_TITLES, GATE_TITLE, CONSOLE_TITLE, CREDENTIAL_TITLE, ONBOARDING_TITLE];
 
 // `PROOF_REQUIRE=AW-1,AW-2,...` names the scenarios a run must CLOSE. A required scenario that is missing,
 // not_covered or failed fails the run, so a silent gap cannot be read as green; a `not_covered` outside the list
@@ -91,6 +93,8 @@ const REQUIRED_IDS = {
   'AW-4': WEBCHAT_TITLES[3],
   'AC-1a': GATE_TITLE,
   'AC-1': CONSOLE_TITLE,
+  'F-37': CREDENTIAL_TITLE,
+  'F-05': ONBOARDING_TITLE,
 };
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
@@ -129,6 +133,17 @@ const MODEL_THEOREMS = [
   'Agent.gate_decide_handover_beats_block',
   'Agent.gate_decide_block',
   'Agent.gate_decide_allow',
+  'Agent.gate_action_handover',
+  'Agent.gate_action_offer_human',
+  'Agent.gate_action_block',
+  'Agent.gate_action_confirm',
+  'Agent.gate_action_redact_warn',
+  'Agent.gate_action_fallback',
+  'Agent.gate_action_annotate',
+  'Agent.gate_action_route_hint',
+  'Agent.margin_without_rule_fires',
+  'Agent.margin_fires_gap',
+  'Agent.margin_never_fires_above_the_top',
 ];
 
 // Lean's core admits these; anything else (notably `sorryAx`) is refused.
@@ -613,6 +628,20 @@ function assembleLean(model, vectors) {
     lines.push(`theorem ${name} : Agent.gateDecide [${list}] = .${v.expected} := by decide`);
     axiomNames.push(name);
   }
+  for (const [i, v] of (vectors.gate_action ?? []).entries()) {
+    const name = `gate_action_vec_${i}`;
+    lines.push(`theorem ${name} : Agent.gateActionDecision .${v.action} = .${v.expected} := by decide`);
+    axiomNames.push(name);
+  }
+  for (const [i, v] of (vectors.gate_margin ?? []).entries()) {
+    const name = `gate_margin_vec_${i}`;
+    // The corpus writes probabilities in eighths (see agent-vectors.json), so every value is exact here too.
+    const margin = v.margin === null || v.margin === undefined ? 'none' : `(some ${v.margin})`;
+    lines.push(
+      `theorem ${name} : Agent.marginFires ${margin} ${v.top} ${v.second} = ${v.fires === true} := by decide`,
+    );
+    axiomNames.push(name);
+  }
   for (const name of axiomNames) lines.push(`#print axioms ${name}`);
   return { source: lines.join('\n'), axiomNames };
 }
@@ -708,6 +737,8 @@ async function leanProof() {
     sha256: sha256(rawVectors),
     scrub: vectors.scrub?.length ?? 0,
     handoff: vectors.handoff?.length ?? 0,
+    gate_action: vectors.gate_action?.length ?? 0,
+    gate_margin: vectors.gate_margin?.length ?? 0,
   };
   main.axioms = axiomReport(main.stdout, MODEL_THEOREMS.concat(assembled.axiomNames));
   // The prover's `valid` treats `sorry` as a warning; the assembled source must not contain one.
@@ -900,6 +931,12 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     }
     if (required.some((r) => r.id === 'AC-1') && SKIP_CONSOLE) {
       failures.push('proof: required AC-1 but the console scenario was skipped');
+    }
+    if (required.some((r) => r.id === 'F-37') && SKIP_CONSOLE) {
+      failures.push('proof: required F-37 but the console scenario was skipped');
+    }
+    if (required.some((r) => r.id === 'F-05') && SKIP_CONSOLE) {
+      failures.push('proof: required F-05 but the console scenario was skipped');
     }
     // The gate scenario records the case it created; its J20 timeline must carry a verdict row (the gate log
     // projection), which is exactly what the fix added.
