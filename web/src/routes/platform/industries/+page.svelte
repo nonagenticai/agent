@@ -22,9 +22,38 @@
 	import Freshness from '$lib/ui/Freshness.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import LayerKnowledge from './LayerKnowledge.svelte';
 
 	const data = new Resource<PlatformIndustries>(() => api().platformIndustries());
+	// Retiring an industry or a department removes it from every tenant's choices; restore is offered beside it.
+	// Never one click (the live audit found these firing immediately).
+	let retirePrompt = $state<{ title: string; body: string; label: string; run: () => void } | null>(null);
+	let retireOpen = $state(false);
+	function askIndustryRetire(i: PlatformIndustry) {
+		retirePrompt = {
+			title: `Retire ${i.label}?`,
+			body: 'Tenants no longer see it when they create a job. Jobs that already pin it keep working.',
+			label: 'Retire industry',
+			run: () => void setIndustryRetired(i, true),
+		};
+		retireOpen = true;
+	}
+	function askDepartmentRetire(i: PlatformIndustry, d: PlatformDepartment) {
+		retirePrompt = {
+			title: `Retire ${d.label}?`,
+			body: `Tenants no longer see it under ${i.label}. Jobs that already pin it keep working.`,
+			label: 'Retire department',
+			run: () => void setDepartmentRetired(i, d, true),
+		};
+		retireOpen = true;
+	}
+	async function confirmRetire() {
+		const p = retirePrompt;
+		retireOpen = false;
+		retirePrompt = null;
+		p?.run();
+	}
 	let packs = $state<CuratorPack[]>([]);
 	let packsError = $state('');
 	let archetypes = $state<DepartmentArchetype[]>([]);
@@ -288,7 +317,7 @@
 								{...sa}
 								disabled={i.jobs.length > 0}
 								title={i.jobs.length ? 'Tenant jobs still use it' : undefined}
-								onclick={() => setIndustryRetired(i, true)}
+								onclick={() => askIndustryRetire(i)}
 							>
 								Retire
 							</button>
@@ -353,7 +382,7 @@
 													{...sa}
 													disabled={dpt.jobs.length > 0}
 													title={dpt.jobs.length ? 'Tenant jobs still use it' : undefined}
-													onclick={() => setDepartmentRetired(i, dpt, true)}
+													onclick={() => askDepartmentRetire(i, dpt)}
 												>
 													Retire
 												</button>
@@ -419,6 +448,14 @@
 		{/if}
 	{/snippet}
 </LoadState>
+
+<ConfirmDrawer
+	bind:open={retireOpen}
+	title={retirePrompt?.title ?? 'Retire?'}
+	body={retirePrompt?.body ?? ''}
+	confirmLabel={retirePrompt?.label ?? 'Retire'}
+	onconfirm={confirmRetire}
+/>
 
 <style>
 	.ind-grid {
