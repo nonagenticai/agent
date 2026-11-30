@@ -12,7 +12,7 @@
 //! | `addJobExtensionActivity` | `POST …/journey/extensions` `{stage, slug, label, actor, trigger?}` | 422 `invalid_key`, `label_required`, `stage_out_of_scope`; 409 `activity_exists` |
 //! | `removeJobExtensionActivity` | `DELETE …/journey/extensions/{key}` | 404 `extension_not_found` |
 //! | `relabelJobActivity` | `PUT …/journey/labels/{key}` `{label}` | 422 `label_required`; 404 `activity_not_found`; 409 `hidden` |
-//! | `refineJobUseCaseCard` | `PUT …/journey/cards/{key}` `{summary?, examples?, metric?, sample_dialogue?}` | 404 `activity_not_found`; 422 `invalid_card`, `scenarios_not_refinable`; 409 `hidden` |
+//! | `refineJobUseCaseCard` | `PUT …/journey/cards/{key}` `{summary?, examples?, metric?, sample_dialogue?, add_scenarios?}` | 404 `activity_not_found`; 422 `invalid_card`, `scenarios_not_refinable`; 409 `hidden` |
 //! | `resetJobUseCaseCard` | `DELETE …/journey/cards/{key}` | 409 `not_refined` |
 //!
 //! J13's `POST /api/jobs/{job}/refinements/{op}` answers 409 `edit_on_journey_page` for the object `activity`.

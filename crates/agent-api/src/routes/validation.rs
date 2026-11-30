@@ -18,9 +18,14 @@
 //! - `GET /api/jobs/{job}/validation/draft` — any member: the draft's test scenarios, runs and state (T13).
 //! - `POST /api/jobs/{job}/validation/draft/run` — `job_designer`: probe every scenario on Production and on the
 //!   draft (env test) and judge them; 409 `no_scenarios` / `design_changed`, 503 `unavailable` (nothing stored).
+//! - `POST /api/jobs/{job}/validation/scenarios` (F-55) — `job_designer`: 201 `{id, activity, scenarios}`; appends one
+//!   test-chat exchange to the job's draft card of the activity (`add_scenarios`); 404 `activity_not_found`, 409
+//!   `activity_hidden`, 422 `invalid_scenario`.
 //! - `GET /api/jobs/{job}/releases/{id}/validation` — any member: the cut + its latest grid run (`grid`).
 //!
-//! Live data (D69): no write here is a design write. Audited per write (`validation.*`), never with question text.
+//! Live data (D69): the grid and question writes are live data, and no write here is a LIVE design write — the F-55
+//! scenario lands on the job's draft card (D54). Audited per write (`validation.*`), never with question or scenario
+//! text.
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::StatusCode;
@@ -32,8 +37,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::audit::{self, Event};
-use crate::design::JobRef;
+use crate::design::{self, JobRef};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
+use crate::journey::refine;
 use crate::page::paged;
 use crate::state::AppState;
 use crate::tenancy::{JobCtx, JobMember, JobRequires, role};
@@ -49,6 +55,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/jobs/{job}/validation/draft/run",
             post(run_draft_validation),
+        )
+        .route(
+            "/api/jobs/{job}/validation/scenarios",
+            post(save_chat_scenario),
         )
         .route("/api/jobs/{job}/validation/questions", post(add_question))
         .route(
@@ -104,6 +114,37 @@ async fn run_draft_validation(
     State(st): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     Ok(Json(crate::validation::draft::run(&st, &j).await?))
+}
+
+/// `saveChatScenario` (F-55): one test-chat exchange saved as a scenario on the job's draft card of the activity.
+/// The audit carries ids and counts only, never the exchange's text.
+async fn save_chat_scenario(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath(_job): ApiPath<String>,
+    ApiJson(input): ApiJson<refine::ChatScenario>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let activity = input.activity.trim().to_owned();
+    let jr = job_ref(&j);
+    let mut tx = j.begin(&st.db).await?;
+    design::ensure_job(&mut tx, &st.design, &jr).await?;
+    let (id, count) =
+        refine::add_scenario(&mut tx, &st.design, st.compiler.as_ref(), &j, input).await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new("validation.scenario_add", "job_activity", activity.clone())
+            .job(&j.job_key)
+            .detail("activity", activity.clone())
+            .detail("scenario", id.clone())
+            .detail("scenarios", count),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": id, "activity": activity, "scenarios": count})),
+    ))
 }
 
 /// `runValidationCut`.

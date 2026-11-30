@@ -3,8 +3,9 @@
 //!
 //! - **Scenarios are compiled, never stored** (B8-4). They are the `use_case_card.scenarios` of the activities that are
 //!   on in the job's draft journey (a hidden activity has none), the cards read over the pinned stack
-//!   ([`crate::journey::job::enabled_cards`]; a tenant refines a card's text, never its scenarios). A scenario's id is
-//!   `<activity key>/<card scenario id>`; its `place` is the design place (B2 ledger key) its outcome depends on.
+//!   ([`crate::journey::job::enabled_cards`]; a tenant refines a card's text and may add its own scenarios, never
+//!   replace the platform's, F-55). A scenario's id is `<activity key>/<card scenario id>`; its `place` is the design
+//!   place (B2 ledger key) its outcome depends on.
 //! - **Run** ([`run`]): every scenario is probed twice through B4's [`probe_turn`] on env test: `Live` (what Production
 //!   runs) and `Draft` (the working rows, at the revision read at the start). The replies are judged against
 //!   `expected` by the job's `gates` Laya binding ([`LayaJudge`]; the same judge a validation cut uses): a pass is a

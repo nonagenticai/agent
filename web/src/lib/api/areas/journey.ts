@@ -22,6 +22,8 @@ import type {
 	GeneratorEstimateInput,
 	ThemeKey,
 	DraftValidation,
+	ChatScenarioInput,
+	ChatScenarioSaved,
 	ValidationCut,
 	ValidationVerdict,
 	RejectReason,
@@ -298,6 +300,10 @@ export type JourneyApi = {
 	/** `POST /api/jobs/{job}/validation/draft/run` — run every scenario against the current draft on the Test
 	 *  environment; records a test run (env=test, draft rev + fingerprint). */
 	runDraftValidation(): Promise<DraftValidation>;
+	/** `POST /api/jobs/{job}/validation/scenarios` — F-55: save one test-chat exchange as a scenario on the job's
+	 *  draft card of the activity (201 `{id, activity, scenarios}`); 404 `activity_not_found`, 409 `activity_hidden`,
+	 *  422 `invalid_scenario`. J17's compiled list shows it at the next read. */
+	saveChatScenario(input: ChatScenarioInput): Promise<ChatScenarioSaved>;
 
 	// ---- J18 discovery ----
 	/** `GET /api/jobs/{job}/discovery` — imports, coverage, clusters, shadow mode, tenant generator runs. */

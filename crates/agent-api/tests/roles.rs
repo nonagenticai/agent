@@ -689,6 +689,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/validation/draft/run",
         "job_designer",
     ),
+    // F-55: a test-chat exchange saved as a scenario on the job's draft card
+    (
+        "POST",
+        "/api/jobs/{job}/validation/scenarios",
+        "job_designer",
+    ),
 ];
 
 /// The agent-edge internal door (crate::conversations::internal): `EdgeKey` only, no person and no tenant role.

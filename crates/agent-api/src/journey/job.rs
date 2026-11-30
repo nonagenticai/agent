@@ -762,8 +762,9 @@ pub async fn job_journey(
 }
 
 /// The activities of the job's journey `of` the draft, the live release or a release that are on (not hidden), each
-/// with its use-case card over the pinned stack (`None` = no layer gives one) — what the draft validation compiles
-/// its scenarios from (B8-4). A job whose design selects no industry or department has none (no 404 here).
+/// with its use-case card over the pinned stack (`None` = no layer gives one) and the tenant's card refinement over it
+/// (F-44 text, F-55 `add_scenarios`) — what the draft validation compiles its scenarios from (B8-4). A job whose design
+/// selects no industry or department has none (no 404 here).
 pub async fn enabled_cards(
     c: &mut PgConnection,
     st: &AppState,
@@ -775,13 +776,32 @@ pub async fn enabled_cards(
         Err(ApiError::Missing("journey_not_found", _)) => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut cards = deps::pinned_cards(&mut *c, &b.bases.pins, &b.bases.selection).await?;
-    Ok(b.journey
+    let Built {
+        journey,
+        bases,
+        rows,
+        ..
+    } = b;
+    let mut cards = deps::pinned_cards(&mut *c, &bases.pins, &bases.selection).await?;
+    Ok(journey
         .activities
         .into_iter()
         .filter(|a| a.refinement != RefinementState::Hidden)
         .map(|a| {
-            let card = cards.remove(&a.activity.key);
+            let key = a.activity.key.clone();
+            let mut card = cards.remove(&key);
+            if let Some(r) = rows.get(&key)
+                && r.kind != TOMBSTONE
+                && let Some(own) = r
+                    .item
+                    .as_ref()
+                    .and_then(|i| i.get("card"))
+                    .and_then(Value::as_object)
+            {
+                let mut refined = card.take().unwrap_or_default();
+                refined.overlay(own);
+                card = Some(refined);
+            }
             (a, card)
         })
         .collect())

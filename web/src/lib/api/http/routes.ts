@@ -501,6 +501,7 @@ export const ROUTES = {
 	importValidationQuestions: ['POST /api/jobs/{job}/validation/questions/import'], // multipart
 	draftValidation: ['GET /api/jobs/{job}/validation/draft'],
 	runDraftValidation: ['POST /api/jobs/{job}/validation/draft/run'],
+	saveChatScenario: ['POST /api/jobs/{job}/validation/scenarios'],
 	discoveryState: ['GET /api/jobs/{job}/discovery'],
 	uploadDiscoveryImport: ['POST /api/jobs/{job}/discovery/imports'], // multipart
 	previewDiscoveryImport: ['POST /api/jobs/{job}/discovery/imports/preview'], // multipart

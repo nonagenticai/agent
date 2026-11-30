@@ -599,3 +599,139 @@ async fn other_tenant_404() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+/// F-55: a test-chat exchange saved through `POST /validation/scenarios` lands on the job's draft card of the
+/// activity, and J17's compiled list shows it after the platform's scenarios with no text in the audit.
+#[tokio::test]
+async fn a_scenario_saved_from_the_chat_is_compiled_after_the_platforms() {
+    let x = setup().await;
+    let a = x.activities[0].0.clone();
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    // a designer saves the exchange on the activity: id chat-1, style defaulting to plain
+    let (st, v) = call(
+        &x,
+        "POST",
+        "validation/scenarios",
+        &x.designer,
+        json!({"activity": a.as_str(), "phrasing": "where is my parcel", "expected": "gives the order status"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["id"], "chat-1", "{v}");
+    assert_eq!(v["activity"], a.as_str(), "{v}");
+    assert_eq!(v["scenarios"], 1, "{v}");
+    // J17 compiles it after the platform's scenario, with the exchange's text
+    let d = draft(&x).await;
+    assert_eq!(ids(&d), [format!("{a}/s1"), format!("{a}/chat-1")], "{d}");
+    let saved = d["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == json!(format!("{a}/chat-1")))
+        .expect("the saved scenario")
+        .clone();
+    assert_eq!(saved["phrasing"], "where is my parcel");
+    assert_eq!(saved["expected"], "gives the order status");
+    assert_eq!(saved["style"], "plain");
+    // the next save takes the next id and its style
+    let (st, v) = call(
+        &x,
+        "POST",
+        "validation/scenarios",
+        &x.designer,
+        json!({"activity": a.as_str(), "phrasing": "and now?", "expected": "gives it again", "style": "indirect"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["id"], "chat-2", "{v}");
+    assert_eq!(v["scenarios"], 2, "{v}");
+    // refusals: an activity no layer gives is 404; empty text or an unknown style is 422
+    let (st, v) = call(
+        &x,
+        "POST",
+        "validation/scenarios",
+        &x.designer,
+        json!({"activity": "support:no_such", "phrasing": "x", "expected": "y"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "activity_not_found", "{v}");
+    let (st, v) = call(
+        &x,
+        "POST",
+        "validation/scenarios",
+        &x.designer,
+        json!({"activity": a.as_str(), "phrasing": "  ", "expected": "y"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_scenario", "{v}");
+    let (st, v) = call(
+        &x,
+        "POST",
+        "validation/scenarios",
+        &x.designer,
+        json!({"activity": a.as_str(), "phrasing": "x", "expected": "y", "style": "loud"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_scenario", "{v}");
+    // saving needs job_designer
+    let (st, v) = call(
+        &x,
+        "POST",
+        "validation/scenarios",
+        &x.observer,
+        json!({"activity": a.as_str(), "phrasing": "x", "expected": "y"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["missing_role"], "job_designer", "{v}");
+    // a hidden activity takes no scenarios
+    let mut hidden = false;
+    for (key, _) in &x.activities {
+        let (st, _) = call(
+            &x,
+            "POST",
+            "refinements/journey/hide",
+            &x.designer,
+            json!({"key": key}),
+        )
+        .await;
+        if st != StatusCode::OK {
+            continue;
+        }
+        let (st, v) = call(
+            &x,
+            "POST",
+            "validation/scenarios",
+            &x.designer,
+            json!({"activity": key, "phrasing": "x", "expected": "y"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], "activity_hidden", "{v}");
+        hidden = true;
+        break;
+    }
+    assert!(hidden, "one activity of the job can be hidden");
+    // the audit carries ids and counts, never the exchange's text
+    let details: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE action = 'validation.scenario_add' AND job = $1 \
+          ORDER BY id LIMIT 1",
+    )
+    .bind(x.f.job.job_key.clone())
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(details["activity"], a.as_str(), "{details}");
+    assert_eq!(details["scenario"], "chat-1", "{details}");
+    assert_eq!(details["scenarios"], 1, "{details}");
+    let text = details.to_string();
+    assert!(!text.contains("where is my parcel"), "{text}");
+    assert!(!text.contains("gives the order status"), "{text}");
+}
