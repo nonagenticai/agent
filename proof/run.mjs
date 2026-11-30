@@ -73,8 +73,10 @@ const WEBCHAT_TITLES = [
   'A bare host becomes an https link and an address does not',
   'A human-in-the-loop compound does not hand over',
   'A request for a real person still hands over',
+  'The published binding answers from the released design',
 ];
 const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
+const PUBLISHED_TITLE = WEBCHAT_TITLES[4];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
 const CREDENTIAL_TITLE = 'The credential keys card names a current key per configured keyring';
 const ONBOARDING_TITLE = 'The workspace home offers the onboarding readiness check';
@@ -95,6 +97,7 @@ const REQUIRED_IDS = {
   'AC-1': CONSOLE_TITLE,
   'F-37': CREDENTIAL_TITLE,
   'F-05': ONBOARDING_TITLE,
+  'PUB-1': PUBLISHED_TITLE,
 };
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
@@ -811,6 +814,8 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
       tenant_name: journey.tenant_name,
       job: journey.job,
       binding: journey.binding,
+      published: journey.published ?? null,
+      published_release: journey.published_release ?? null,
       knowledge: {
         stage: journey.knowledge?.stage,
         kind: journey.knowledge?.kind,
@@ -906,7 +911,7 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
       } else if (answer.elapsed_ms > LATENCY_BUDGET_MS) {
         failures.push(`bdd: "${title}" took ${answer.elapsed_ms} ms (budget ${LATENCY_BUDGET_MS} ms)`);
       }
-      if (title === KNOWLEDGE_TITLE) {
+      if (title === KNOWLEDGE_TITLE || title === PUBLISHED_TITLE) {
         const expected = journey.knowledge?.expected?.passage ?? '';
         const run = sharedRun(expected, answer.answer);
         answer.grounded_in = run;
@@ -937,6 +942,9 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     }
     if (required.some((r) => r.id === 'F-05') && SKIP_CONSOLE) {
       failures.push('proof: required F-05 but the console scenario was skipped');
+    }
+    if (required.some((r) => r.id === 'PUB-1') && !journey.published?.widget_key) {
+      failures.push('proof: required PUB-1 but the journey carries no published binding');
     }
     // The gate scenario records the case it created; its J20 timeline must carry a verdict row (the gate log
     // projection), which is exactly what the fix added.
