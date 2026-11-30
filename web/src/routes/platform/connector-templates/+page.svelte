@@ -17,6 +17,7 @@
 	import Tabs from '$lib/ui/Tabs.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import MatrixTable from '$lib/ui/MatrixTable.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import TierChip from '$lib/connectors/TierChip.svelte';
 	import { rateLimitText } from '$lib/connectors/T11-limits';
 	import TemplateModelP16 from './TemplateModelP16.svelte';
@@ -131,6 +132,19 @@
 		busy = '';
 		await res.refresh();
 	}
+	// A published template is immutable and every tenant pins it: confirm, never one click.
+	let pubTarget = $state<{ key: string; version: string } | null>(null);
+	let pubOpen = $state(false);
+	function askPublish(t: { key: string; version: string }) {
+		pubTarget = t;
+		pubOpen = true;
+	}
+	async function confirmPublish() {
+		const t = pubTarget;
+		pubOpen = false;
+		pubTarget = null;
+		if (t) await publish(t);
+	}
 </script>
 
 <PageHead
@@ -238,7 +252,7 @@
 									class="btn sm primary"
 									type="button"
 									disabled={busy !== ''}
-									onclick={() => publish(a)}
+									onclick={() => askPublish(a)}
 								>
 									{busy === `pub:${tplId(a)}` ? 'Publishing…' : 'Publish'}
 								</button>
@@ -413,7 +427,7 @@
 															title={c?.publish_blockers.length
 																? `Will be refused: ${c.publish_blockers.join('; ')}`
 																: 'Publish — immutable from then on'}
-															onclick={() => publish(t)}
+															onclick={() => askPublish(t)}
 														>
 															{busy === `pub:${tplId(t)}` ? 'Publishing…' : 'Publish'}
 														</button>
@@ -549,6 +563,15 @@
 		{/if}
 	{/snippet}
 </LoadState>
+
+<ConfirmDrawer
+	bind:open={pubOpen}
+	title={pubTarget ? `Publish ${pubTarget.key}@v${pubTarget.version}?` : 'Publish this template?'}
+	body="A published version is immutable: tenants can pin it and every later change goes into a new draft."
+	confirmLabel="Publish template"
+	busy={busy !== ''}
+	onconfirm={confirmPublish}
+/>
 
 <style>
 	.p16-kpis {

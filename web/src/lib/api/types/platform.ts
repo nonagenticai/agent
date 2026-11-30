@@ -381,6 +381,8 @@ export interface CompileOptions {
 	jobs: { key: string; label: string }[];
 	profiles: { key: string; label: string; industry: string | null }[];
 	dimensions: { key: string; label: string; values: { key: string; label: string }[] }[];
+	/** F-07: the non-provisional tag versions of each layer family, newest first (the "as of" select). */
+	tags: { family: string; versions: number[] }[];
 }
 
 /**
