@@ -5,8 +5,10 @@
 //! - `GET /api/connections/systems` (member) → `Paged<ConnectorInstance>`, prod, test, all, then id.
 //! - `GET /api/connections/systems/{id}` (member) → `SystemDetail`. 404 `instance_not_found`, `template_not_found`.
 //! - `GET /api/connections/catalogue` (member) → `Paged<SystemCatalogueRow>`: platform, non-platform-connector,
-//!   non-retired templates, plus the tenant's own non-retired templates (`scope: "tenant"`, B7 T11). `implements_required` / `required_total` are 0 until job expected operations exist
-//!   (B5/B6 `job_activity`); the `X-Job` header is accepted and not read yet.
+//!   non-retired templates, plus the tenant's own non-retired templates (`scope: "tenant"`, B7 T11).
+//!   `implements_required` / `required_total` rank each row by the job's required operations: the job is the web's
+//!   `X-Job` header (falling back to the tenant's only job), read through the draft's expected catalogue. Without a
+//!   job both are 0 and the rows keep their active-first order.
 //! - `POST /api/connections/systems` (integrations_manager) → 201 `ConnectorInstance`. 422 `invalid_input`,
 //!   `stub_not_allowed_in_prod`, `invalid_url`, `invalid_target`; 409 `instance_exists`, `template_retired`,
 //!   `platform_managed`; 404 `template_not_found`.
@@ -37,7 +39,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -52,6 +54,8 @@ use crate::connectors::model::{ConnectorTemplate, SideEffect, TemplateStatus, Tr
 use crate::connectors::opkey::op_key;
 use crate::connectors::overrides;
 use crate::connectors::places;
+use crate::connectors::resolve::ExpectedOperation;
+use crate::connectors::routes_store::{self, DesignOf};
 use crate::connectors::tenant_templates;
 use crate::design::{self, DraftWrite, Label};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
@@ -312,8 +316,22 @@ async fn system_detail(
     })))
 }
 
+/// How many of the job's REQUIRED operations the template implements (directly or through its `*` row).
+fn implements_required(t: &ConnectorTemplate, required: &[&ExpectedOperation]) -> usize {
+    let keys: Vec<String> = t.ops.iter().map(|o| op_key(&o.op_ref())).collect();
+    required
+        .iter()
+        .filter(|e| {
+            let key = op_key(&e.op_ref());
+            let star = format!("{}.{}", e.object, e.verb);
+            keys.iter().any(|k| *k == key || *k == star)
+        })
+        .count()
+}
+
 /// One catalogue row of a platform template or (`scope = "tenant"`) of the tenant's own template.
-fn catalogue_row(t: &ConnectorTemplate, scope: &str) -> Value {
+/// `required` is the job's required expected operations; a template implements one directly or through its `*` row.
+fn catalogue_row(t: &ConnectorTemplate, scope: &str, required: &[&ExpectedOperation]) -> Value {
     let keys: Vec<String> = t.ops.iter().map(|o| op_key(&o.op_ref())).collect();
     json!({
         "key": t.key,
@@ -325,16 +343,54 @@ fn catalogue_row(t: &ConnectorTemplate, scope: &str) -> Value {
         "transport": t.transport,
         "auth_kind": t.auth_kind,
         "credential_schema": t.credential_schema,
-        "implements_required": 0,
-        "required_total": 0,
+        "implements_required": implements_required(t, required),
+        "required_total": required.len(),
         "implements_total": keys.len(),
         "stub_capable": t.transport == Transport::Stub || t.alt_transport == Some(Transport::Stub),
         "implements": keys,
     })
 }
 
-async fn system_catalogue(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
+async fn system_catalogue(
+    Member(t): Member,
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
+    // The job the rows are ranked for (B4 audit, wave B4 P1): the web sends `X-Job`; without one the tenant's only
+    // job is used. No job is not an error — it is the honest "no required operations to rank against".
+    let want = headers
+        .get("x-job")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let job_id: Option<uuid::Uuid> = match want {
+        Some(key) => {
+            sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1")
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?
+        }
+        None => {
+            let ids: Vec<uuid::Uuid> =
+                sqlx::query_scalar("SELECT id FROM jobs ORDER BY key LIMIT 2")
+                    .fetch_all(&mut *tx)
+                    .await?;
+            if ids.len() == 1 {
+                ids.first().copied()
+            } else {
+                None
+            }
+        }
+    };
+    let expected = match job_id {
+        Some(id) => {
+            let job = routes_store::job_row(&mut tx, id).await?;
+            routes_store::expected(&mut tx, &st.design, &job, DesignOf::Draft).await?
+        }
+        None => routes_store::ExpectedCatalogue::default(),
+    };
+    let required: Vec<&ExpectedOperation> = expected.ops.iter().filter(|o| o.required).collect();
     let platform = db::platform_templates(&mut tx).await?;
     let own = tenant_templates::list(&mut tx).await?;
     tx.commit().await?;
@@ -347,11 +403,16 @@ async fn system_catalogue(Member(t): Member, State(st): State<AppState>) -> ApiR
     for row in own.iter().filter(|r| r.status != "retired") {
         tpls.push((tenant_templates::as_connector_template(row)?, "tenant"));
     }
-    // Every row implements 0 required ops until job expectations exist: active first, else the stored order.
-    tpls.sort_by_key(|(x, _)| x.status != TemplateStatus::Active);
+    // Rank by what each template implements of the job's REQUIRED operations, then active first.
+    tpls.sort_by_key(|(x, _)| {
+        (
+            std::cmp::Reverse(implements_required(x, &required)),
+            x.status != TemplateStatus::Active,
+        )
+    });
     let items = tpls
         .iter()
-        .map(|(x, scope)| catalogue_row(x, scope))
+        .map(|(x, scope)| catalogue_row(x, scope, &required))
         .collect();
     Ok(Json(paged(items, None)))
 }
