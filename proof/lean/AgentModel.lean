@@ -12,6 +12,8 @@ Checked by `lean4-prover` (`POST /api/check`). It mirrors three pure functions:
 * `conversations/human.rs::asks_for_person` — the conservative handoff detector.
   A hyphen is word-internal, so `human-in-the-loop` is one word and is not the
   handoff word `human`.
+* `turn/knowledge_triage.rs::is_question` and `triage` — the grounded knowledge
+  route: knowledge only for a question whose best corpus hit reaches the floor.
 
 The model is on `List Char`, not `String`, so the kernel can reduce it with
 `decide` and no Mathlib import is needed. It is a MODEL: it does not prove the
@@ -372,6 +374,59 @@ theorem a_hyphenated_phrase_is_one_word :
     words ['t','a','l','k','-','t','o','-','a','-','p','e','r','s','o','n']
       = ["talk-to-a-person"] := by decide
 
+/-! ## Grounded knowledge triage: a question with a hit above the floor goes to knowledge
+
+`turn/knowledge_triage.rs`: a message asks a question when it carries `?` or opens with a question word (the same
+`words` tokenizer); the triage answers from knowledge only when the best corpus score reaches the floor. `Route` is
+the decision, not the retrieval. -/
+
+def QUESTION_WORDS : List String :=
+  ["who", "what", "when", "where", "why", "which", "whose", "whom", "how", "is", "are", "am", "was", "were",
+   "do", "does", "did", "can", "could", "will", "would", "shall", "should", "may", "might", "have", "has", "had"]
+
+/-- `is_question`: `?` anywhere, or a question word as the first word. -/
+def isQuestion (s : List Char) : Bool :=
+  s.contains '?' || match words s with
+    | [] => false
+    | w :: _ => QUESTION_WORDS.contains w
+
+/-- The triage's decision. -/
+inductive Route where
+  | knowledge
+  | qualified
+  deriving DecidableEq, Repr
+
+/-- Knowledge iff the message is a question and the best hit reaches the floor. -/
+def triage (question : Bool) (best floor : Nat) : Route :=
+  if question && decide (floor ≤ best) then Route.knowledge else Route.qualified
+
+/-- A statement never takes the knowledge route. -/
+theorem triage_requires_question (best floor : Nat) :
+    triage false best floor = Route.qualified := by
+  simp [triage]
+
+/-- A hit below the floor never takes the knowledge route, even for a question. -/
+theorem triage_requires_hit (best floor : Nat) (h : best < floor) :
+    triage true best floor = Route.qualified := by
+  have h' : ¬ floor ≤ best := Nat.not_le.mpr h
+  simp [triage, h']
+
+/-- A question whose best hit reaches the floor goes to knowledge. -/
+theorem triage_answers (best floor : Nat) (h : floor ≤ best) :
+    triage true best floor = Route.knowledge := by
+  simp [triage, h]
+
+/-- The opening question test, on the corpus the Rust unit test also reads. -/
+example :
+    isQuestion ['W','h','o',' ','c','a','r','r','i','e','s',' ','t','h','e',' ','r','i','s','k','?']
+      = true := by decide
+
+example : isQuestion ['M','y',' ','p','a','r','c','e','l',' ','a','r','r','i','v','e','d'] = false := by
+  decide
+
+example : isQuestion ['W','h','a','t',' ','i','s',' ','y','o','u','r',' ','p','o','l','i','c','y'] = true := by
+  decide
+
 /-! ## Axiom audit
 
 `POST /api/check` answers `valid: true` for exit 0 with no error, and a proof hole is only a
@@ -390,5 +445,8 @@ core admits). A theorem renamed here without updating `proof/run.mjs` fails the 
 #print axioms human_in_the_loop_is_not_a_request
 #print axioms a_bare_human_is_a_request
 #print axioms a_hyphenated_phrase_is_one_word
+#print axioms triage_requires_question
+#print axioms triage_requires_hit
+#print axioms triage_answers
 
 end Agent

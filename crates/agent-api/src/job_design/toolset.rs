@@ -496,8 +496,18 @@ impl Toolsets {
         if let Some(d) = self.settings.disabled_reason(&r.key) {
             return deny(d);
         }
+        // a call with no activity still runs the procedure role's implicit read-only builtins: the triage's
+        // knowledge answer on a space that maps to no activity (see [`implicit_ungoverned`]); an unknown activity
+        // and every connector operation keep the fail-closed refusal
         let Some(activity) = activity else {
-            return deny(REASON_N2);
+            return if implicit_ungoverned(role, op_key) {
+                Decision {
+                    granted: true,
+                    reason: None,
+                }
+            } else {
+                deny(REASON_N2)
+            };
         };
         let Ok(rows) = self.rows(role, activity) else {
             return deny(REASON_N2);
@@ -573,10 +583,29 @@ impl DesignToolsets {
     }
 }
 
+/// The procedure role may run the read-only runtime builtins [`implicit_read_builtin`] names even when the call
+/// names no activity: the static knowledge plan runs `knowledge.answer` on a knowledge space that maps to no
+/// activity (`retail:faq:shipping` in the current template), and no tenant can edit an activity's grant, so the
+/// builtin must not depend on one. An activity the design does not know keeps the fail-closed refusal, and every
+/// connector operation keeps it too.
+pub fn implicit_ungoverned(role: &str, op: &str) -> bool {
+    role == ROLE_PROCEDURE && implicit_read_builtin(op)
+}
+
 impl ToolsetIndex for DesignToolsets {
     fn allows(&self, d: &RuntimeDesign, role: &str, activity: Option<&str>, op: &str) -> bool {
         if !self.governed(d, role, activity) {
             if d.job_design.toolsets.governs_role(role) {
+                let decision = self.decide(d, role, activity, op);
+                if decision.granted {
+                    tracing::debug!(
+                        role,
+                        activity = activity.unwrap_or("-"),
+                        op,
+                        "toolset_implicit_no_activity"
+                    );
+                    return true;
+                }
                 // fail-closed: the design governs this role's toolsets, so a call outside any of them is not entitled
                 tracing::warn!(
                     role,
@@ -985,6 +1014,20 @@ mod tests {
         assert!(!t.decide("nobody", Some("returns"), "order.read").granted);
         assert_eq!(t.rows("nobody", "returns"), Err(Missing::Role));
         assert_eq!(t.rows("procedure", "nope"), Err(Missing::Activity));
+    }
+
+    #[test]
+    fn implicit_builtins_do_not_depend_on_a_named_activity() {
+        assert!(implicit_ungoverned("procedure", "knowledge.answer"));
+        assert!(implicit_ungoverned("procedure", "knowledge.search"));
+        assert!(implicit_ungoverned("procedure", "rule.evaluate{RET-01}"));
+        // a connector operation keeps the fail-closed path
+        assert!(!implicit_ungoverned("procedure", "order.read"));
+        assert!(!implicit_ungoverned("procedure", "delivery.report_problem"));
+        // no other role gets the exception
+        assert!(!implicit_ungoverned("assistant", "knowledge.answer"));
+        assert!(!implicit_ungoverned("qualifier", "knowledge.search"));
+        assert!(!implicit_ungoverned("nobody", "rule.evaluate"));
     }
 
     #[test]

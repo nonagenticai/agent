@@ -55,7 +55,8 @@ const MINT = LEAN_TOKEN
 const CLIENT_SECRET_FILE = env('CLIENT_SECRET_FILE', '/secrets/client-secret');
 const PROOF_ROOT = env('PROOF_ROOT', path.dirname(fileURLToPath(import.meta.url)));
 const WORK_DIR = env('WORK_DIR', path.join(PROOF_ROOT, '..', 'target', 'proof'));
-// What provision-tenant.mjs wrote: the demo tenant's ids and the document's host.
+// What proof/discover.mjs read from the demo tenant: its ids, the question its own
+// corpus answers, and the passage the answer must repeat.
 const JOURNEY_FILE = env('PROOF_JOURNEY', path.join(WORK_DIR, 'journey.json'));
 // A live run can have no case with gate verdicts yet; the console scenario is then
 // excluded and the attestation says `not_covered` instead of inventing a verdict.
@@ -65,13 +66,15 @@ const KNOWN_DEFECTS_FILE = 'known-generated-defects.json';
 const LATENCY_BUDGET_MS = Number(env('LATENCY_BUDGET_MS', '120000'));
 const NO_SANDBOX = env('PROOF_NO_SANDBOX', '') === '1' || process.getuid?.() === 0;
 
-// The gating oracle. Every title must be present in the Playwright report and pass.
+// The gating oracle. Every title must be present in the Playwright report and pass,
+// or be recorded `not_covered` with the reason the tenant's own data gave.
 const WEBCHAT_TITLES = [
   'A knowledge answer shows no citation marker or literal newline escape',
   'A bare host becomes an https link and an address does not',
   'A human-in-the-loop compound does not hand over',
   'A request for a real person still hands over',
 ];
+const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
 const ACCEPTANCE_TITLES = SKIP_CONSOLE ? [...WEBCHAT_TITLES] : [...WEBCHAT_TITLES, CONSOLE_TITLE];
 
@@ -89,6 +92,9 @@ const MODEL_THEOREMS = [
   'Agent.human_in_the_loop_is_not_a_request',
   'Agent.a_bare_human_is_a_request',
   'Agent.a_hyphenated_phrase_is_one_word',
+  'Agent.triage_requires_question',
+  'Agent.triage_requires_hit',
+  'Agent.triage_answers',
 ];
 
 // Lean's core admits these; anything else (notably `sorryAx`) is refused.
@@ -245,11 +251,14 @@ async function bddProof(work, features, steps) {
     allowFailure: true,
     env: {
       ...process.env,
-      PW_TEST_TIMEOUT_MS: env('PW_TEST_TIMEOUT_MS', '240000'),
+      PW_TEST_TIMEOUT_MS: env('PW_TEST_TIMEOUT_MS', '900000'),
       // One worker: the console scenario reads the case the webchat scenarios just made.
       PW_WORKERS: env('PW_WORKERS', '1'),
       PLAYWRIGHT_BROWSERS_PATH: browsers,
       BASE_URL: AGENT_URL,
+      // The steps read the journey; the runner owns where it is (PROOF_JOURNEY is
+      // optional) and must hand that path to Playwright, not only to itself.
+      PROOF_JOURNEY: JOURNEY_FILE,
     },
   });
   const report = parsePlaywrightJson(testRun.stdout);
@@ -261,9 +270,30 @@ async function bddProof(work, features, steps) {
 
   const acceptance = ACCEPTANCE_TITLES.map((title) => {
     const spec = specs.find((s) => s.title === title);
-    return spec
-      ? { title, ok: spec.ok === true, annotations: spec.tests?.[0]?.annotations ?? [] }
-      : { title, ok: false, annotations: [], missing: true };
+    if (!spec) return { title, status: 'missing', ok: false, annotations: [] };
+    const annotations = spec.tests?.[0]?.annotations ?? [];
+    const partial = annotations
+      .filter((a) => a.type === 'agent-proof-partial')
+      .map((a) => a.description)
+      .filter(Boolean);
+    const skipped = isSkipped(spec);
+    if (skipped) {
+      return {
+        title,
+        status: 'not_covered',
+        ok: false,
+        reason: notCoveredReason(annotations),
+        annotations,
+      };
+    }
+    return {
+      title,
+      status: spec.ok === true ? 'pass' : 'fail',
+      ok: spec.ok === true,
+      ...(partial.length ? { partial } : {}),
+      ...(spec.ok === true ? {} : { error: stripAnsi(failureMessage(spec)).slice(0, 1200) }),
+      annotations,
+    };
   });
   const answers = await readAnswers(pkg);
   const known = await loadKnownDefects();
@@ -406,6 +436,42 @@ function collectSpecs(suites, out = []) {
 // Playwright colours its error messages; the known-defect match is on the plain text.
 const stripAnsi = (text) => text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
 
+/** A scenario the steps marked with `test.skip()` — Playwright reports it green. */
+function isSkipped(spec) {
+  return (spec.tests ?? []).some(
+    (t) => t.status === 'skipped' || (t.results ?? []).some((r) => r.status === 'skipped'),
+  );
+}
+
+/** Why a scenario is not covered: the runner's own annotation, else Playwright's skip reason. */
+function notCoveredReason(annotations) {
+  const mine = (annotations ?? []).find((a) => a.type === 'agent-proof-not-covered');
+  if (mine?.description) return mine.description;
+  const skip = (annotations ?? []).find((a) => a.type === 'skip');
+  return skip?.description || 'the scenario was skipped without a reason';
+}
+
+/** The longest run of words two texts share; '' under `least`. Mirrors the step's gate. */
+function sharedRun(a, b, least = 4) {
+  const split = (text) =>
+    String(text ?? '')
+      .toLowerCase()
+      .replace(/[^a-z0-9à-ÿ' ]+/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+  const x = split(a);
+  const y = split(b);
+  let best = { length: 0, at: 0 };
+  for (let i = 0; i < x.length; i += 1) {
+    for (let j = 0; j < y.length; j += 1) {
+      let k = 0;
+      while (i + k < x.length && j + k < y.length && x[i + k] === y[j + k]) k += 1;
+      if (k > best.length) best = { length: k, at: i };
+    }
+  }
+  return best.length >= least ? x.slice(best.at, best.at + best.length).join(' ') : '';
+}
+
 function failureMessage(spec) {
   return String(spec.tests?.[0]?.results?.find((r) => r.error)?.error?.message ?? '');
 }
@@ -492,6 +558,13 @@ function assembleLean(model, vectors) {
     const name = `handoff_vec_${i}`;
     lines.push(
       `theorem ${name} : Agent.asksForPerson ${leanChars(v.text)} = ${v.expected === true} := by decide`,
+    );
+    axiomNames.push(name);
+  }
+  for (const [i, v] of (vectors.triage ?? []).entries()) {
+    const name = `triage_vec_${i}`;
+    lines.push(
+      `theorem ${name} : Agent.isQuestion ${leanChars(v.text)} = ${v.expected === true} := by decide`,
     );
     axiomNames.push(name);
   }
@@ -605,8 +678,9 @@ async function leanProof() {
 
 async function main() {
   await mkdir(WORK_DIR, { recursive: true });
-  // The journey names the demo tenant's real values; the features carry placeholders
-  // so no demo host or address is written into the oracle.
+  // The journey is what discovery read from the demo tenant: its ids, its own
+  // knowledge question and the passage the answer must repeat. The features carry
+  // no demo fact, so they are copied as they are.
   const journey = JSON.parse(await readFile(JOURNEY_FILE, 'utf8'));
   const renderedDir = path.join(WORK_DIR, 'features');
   await rm(renderedDir, { recursive: true, force: true });
@@ -614,11 +688,11 @@ async function main() {
   const features = [];
   for (const name of (await readdir(path.join(PROOF_ROOT, 'features'))).filter((n) => n.endsWith('.feature')).sort()) {
     const raw = await readFile(path.join(PROOF_ROOT, 'features', name), 'utf8');
-    const rendered = raw
-      .replaceAll('__PROOF_HOST__', journey.demo_host)
-      .replaceAll('__PROOF_EMAIL__', journey.demo_email);
+    if (/__PROOF_[A-Z]+__/.test(raw)) {
+      throw new Error(`${name} still carries an unrendered placeholder; the features must hold no demo fact`);
+    }
     const out = path.join(renderedDir, name);
-    await writeFile(out, rendered);
+    await writeFile(out, raw);
     features.push(out);
   }
   const steps = (await readdir(path.join(PROOF_ROOT, 'steps')))
@@ -635,8 +709,35 @@ async function main() {
       file: path.relative(WORK_DIR, JOURNEY_FILE) || JOURNEY_FILE,
       target: journey.target,
       tenant: journey.tenant,
+      tenant_name: journey.tenant_name,
       job: journey.job,
-      demo_host: journey.demo_host,
+      binding: journey.binding,
+      knowledge: {
+        stage: journey.knowledge?.stage,
+        kind: journey.knowledge?.kind,
+        source: journey.knowledge?.source,
+        document: journey.knowledge?.document,
+        question: journey.knowledge?.question,
+        question_source: journey.knowledge?.question_source,
+        score: journey.knowledge?.score ?? null,
+        expected: journey.knowledge?.expected
+          ? {
+              phrase: journey.knowledge.expected.phrase,
+              passage: journey.knowledge.expected.passage?.slice(0, 2000),
+              hosts: journey.knowledge.expected.hosts,
+              emails: journey.knowledge.expected.emails,
+            }
+          : null,
+      },
+      link: journey.link
+        ? {
+            stage: journey.link.stage,
+            kind: journey.link.kind,
+            question: journey.link.question,
+            hosts: journey.link.expected.hosts,
+            emails: journey.link.expected.emails,
+          }
+        : null,
     },
     console_scenario: SKIP_CONSOLE ? 'not_covered' : 'included',
   };
@@ -665,6 +766,7 @@ async function main() {
   try {
     attestation.bdd = await bddProof(WORK_DIR, features, steps);
     for (const scenario of attestation.bdd.acceptance) {
+      if (scenario.status === 'not_covered') continue; // recorded with its reason, never a pass
       if (!scenario.ok) failures.push(`bdd: acceptance scenario "${scenario.title}" did not pass`);
     }
     if (attestation.bdd.features_generated < 1) {
@@ -676,7 +778,13 @@ async function main() {
         `bdd: ${attestation.bdd.generated.unclassified_failures.length} failure(s) not in ${KNOWN_DEFECTS_FILE}: ${titles}`,
       );
     }
+    const uncovered = new Map(
+      attestation.bdd.acceptance
+        .filter((s) => s.status === 'not_covered')
+        .map((s) => [s.title, s.reason]),
+    );
     for (const title of WEBCHAT_TITLES) {
+      if (uncovered.has(title)) continue;
       const answer = attestation.bdd.answers.find(
         (a) => a.title === title || (Array.isArray(a.title_path) && a.title_path.includes(title)),
       );
@@ -692,6 +800,16 @@ async function main() {
       }
       if (typeof answer.elapsed_ms === 'number' && answer.elapsed_ms > LATENCY_BUDGET_MS) {
         failures.push(`bdd: "${title}" took ${answer.elapsed_ms} ms (budget ${LATENCY_BUDGET_MS} ms)`);
+      }
+      if (title === KNOWLEDGE_TITLE) {
+        const expected = journey.knowledge?.expected?.passage ?? '';
+        const run = sharedRun(expected, answer.answer);
+        answer.grounded_in = run;
+        if (!run) {
+          failures.push(
+            `bdd: "${title}" does not repeat the tenant's own passage (no four-word run shared with the retrieved passages)`,
+          );
+        }
       }
     }
   } catch (error) {

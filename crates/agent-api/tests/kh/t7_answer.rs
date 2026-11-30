@@ -1487,9 +1487,13 @@ async fn a_customer_turn_runs_the_knowledge_step_through_the_runner() {
         "{lines:?} {calls:?}"
     );
 
-    // strata searched the bound leaf with the FIRST message
+    // strata searched the bound leaf with the FIRST message: the triage probe, then the answer step itself
     let qs = w.queries();
-    assert_eq!(qs.len(), 1, "one kind, one query");
+    assert_eq!(
+        qs.len(),
+        2,
+        "the triage probe, then the answer: one kind, one query each"
+    );
     assert_eq!(qs[0].body["query"], FIRST, "the customer's own question");
     assert_eq!(qs[0].body["leaf_ids"], json!([w.leaf]));
     assert!(qs[0].body.get("root_id").is_none() && qs[0].body.get("root_ids").is_none());
@@ -1970,7 +1974,11 @@ async fn a_test_chat_before_any_cut_answers_from_own_and_pack_knowledge() {
         "the app warmed the cache"
     );
     let qs = w.queries();
-    assert_eq!(qs.len(), 1, "one kind, one query");
+    assert_eq!(
+        qs.len(),
+        2,
+        "the triage probe, then the answer: one kind, one query each"
+    );
     let ids = qs[0].body["leaf_ids"].as_array().unwrap().clone();
     assert!(ids.contains(&json!(w.leaf)), "{ids:?}");
     for l in &pack_leaves {
@@ -2000,6 +2008,6 @@ async fn a_cold_pack_cache_that_cannot_be_warmed_still_searches_the_tenants_own_
     let reply = w.test_chat_first_line().await;
     assert_eq!(reply, "Your parcel ships within 2 days.", "{reply:?}");
     let qs = w.queries();
-    assert_eq!(qs.len(), 1);
+    assert_eq!(qs.len(), 2, "the triage probe, then the answer");
     assert_eq!(qs[0].body["leaf_ids"], json!([w.leaf]), "own store only");
 }

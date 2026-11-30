@@ -25,6 +25,7 @@
 //! bridges them into the feeds); `data` is the web's `ChatEvent` `{conversation_id, message_id, role, text, case_id?,
 //! refused?, at_ms}`. Message text is data: it is never logged.
 pub mod drain;
+pub mod knowledge_triage;
 pub mod probe;
 pub mod qualify;
 pub mod redact;

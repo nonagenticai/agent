@@ -13,4 +13,12 @@ ignore = [
   # release is reachable: sqlx 0.9.0 (the newest) pins libsqlite3-sys >=0.30.1, <0.38.0, while the patch is in
   # 0.39.x. Revisit when a newer sqlx raises that bound (tracked like the rsa entry above).
   "RUSTSEC-2026-0459",
+  # RUSTSEC-2026-0440: astral-tokio-tar — unmaintained (2026-11-03). The crate reaches the workspace ONLY
+  # through testcontainers, a dev-dependency of agent-api (Postgres/Redis test containers); it is never compiled
+  # into a shipped binary or image. Revisit when testcontainers drops or replaces it.
+  "RUSTSEC-2026-0440",
+  # RUSTSEC-2026-0543: chrono is unmaintained (2026-09-14) — a maintenance notice, not a vulnerability. chrono is
+  # a shipped dependency (agent-api, rmcp, sqlx-core) with no fixed release to move to; the workspace uses it for
+  # time types only. Tracked: adopt a maintained replacement or a maintained fork when one is chosen estate-wide.
+  "RUSTSEC-2026-0543",
 ]

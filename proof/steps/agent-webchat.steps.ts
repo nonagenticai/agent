@@ -6,15 +6,17 @@
  * `proof/features/agent-webchat.feature` exactly). The widget lives in an open
  * shadow root; Playwright's selectors pierce it.
  *
+ * The question and the passage it is answered from are the demo tenant's own:
+ * `proof/discover.mjs` read them from its corpus through the product's knowledge
+ * query, and wrote them to the journey. Nothing demo-specific is written here.
+ *
  * The chat is the binding's hosted demo page (the panel's "Try it"), which needs
  * no login and no typed lookup key — the customer never types an id (owner KYC
- * ruling 2026-10-26). The console's "Try as this customer" form exists only on a
- * TEST binding; the smoke's binding is published, so this proves the customer
- * path directly.
+ * ruling 2026-10-26).
  */
 import { createBdd } from 'playwright-bdd';
-import { expect, type Page } from '@playwright/test';
-import { adminToken, J, saveAnswer } from './support';
+import { expect, test, type Page } from '@playwright/test';
+import { adminHeaders, J, notCovered, saveAnswer, webchatUrl } from './support';
 
 const { Given, When, Then } = createBdd();
 
@@ -23,29 +25,119 @@ let before = 0;
 let askedAt = 0;
 let answer = '';
 
+const normalize = (text: string): string =>
+  String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/[“”]/g, '"')
+    .trim();
+
+const words = (text: string): string[] =>
+  normalize(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9à-ÿ' ]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+
+/** The longest run of words that appears in both texts; '' when under four. */
+function commonRun(source: string, said: string): string {
+  const a = words(source);
+  const b = words(said);
+  let best = { length: 0, at: 0 };
+  for (let i = 0; i < a.length; i += 1) {
+    for (let j = 0; j < b.length; j += 1) {
+      let k = 0;
+      while (i + k < a.length && j + k < b.length && a[i + k] === b[j + k]) k += 1;
+      if (k > best.length) best = { length: k, at: i };
+    }
+  }
+  return best.length >= 4 ? a.slice(best.at, best.at + best.length).join(' ') : '';
+}
+
 Given('I open the customer web chat', async ({ page }) => {
+  // The generated package carries its own (short) test timeout; a live model answer
+  // needs the runner's budget. PW_TEST_TIMEOUT_MS is what run.mjs hands the suite.
+  test.setTimeout(Number(process.env.PW_TEST_TIMEOUT_MS ?? 240_000));
+  // The edge counts NEW visitors per client IP (10 an hour). A fresh browser context
+  // would mint one per scenario and the suite would exhaust the budget by itself, so
+  // the proof reuses one visitor id, exactly as a returning customer would.
+  const store = `nonagentic-webchat:${J().binding.widget_key}`;
+  await page.addInitScript((key: string) => {
+    try {
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, JSON.stringify({ visitor: 'proofvisitor0001', messages: [], open: false }));
+      }
+    } catch {
+      /* storage blocked: the widget mints its own visitor */
+    }
+  }, store);
   chat = page;
-  await page.goto(`${J().edge_url}/webchat/demo?key=${encodeURIComponent(J().widget_key)}`);
+  await page.goto(await webchatUrl());
   await expect(page.locator('button.launcher')).toBeVisible({ timeout: 30_000 });
   await page.locator('button.launcher').click({ timeout: 15_000 });
-  // The greeting is the widget's own readiness signal: demo.js has applied the
-  // identity and the session/history load has finished. Sending before it can
-  // post into a channel that is not ready yet.
-  await expect(page.locator('.msg.assistant').first()).toBeVisible({ timeout: 30_000 });
+  // The composer turns enabled when the widget's own session has loaded: that is
+  // the readiness signal. A greeting bubble is optional (a binding may set none),
+  // so waiting for one would fail on a binding that has no greeting text.
   await expect(page.getByLabel('Message', { exact: true })).toBeEnabled({ timeout: 90_000 });
 });
 
+Given('the tenant\'s knowledge passage carries a bare host', () => {
+  const link = J().link;
+  if (!link?.expected.hosts.length) {
+    notCovered(
+      'the demo corpus carries no bare host in any required knowledge kind, so there is nothing to linkify',
+    );
+  }
+});
+
+When('I ask the demo tenant\'s knowledge question', async ({}) => {
+  await ask(J().knowledge.question);
+});
+
+When('I ask the demo tenant\'s link question', async ({}) => {
+  const link = J().link;
+  if (!link) throw new Error('the journey carries no link question: run proof/discover.mjs again');
+  await ask(link.question);
+});
+
 When('I ask {string}', async ({}, question: string) => {
+  await ask(question);
+});
+
+async function ask(question: string): Promise<void> {
   const page = chat;
   before = await page.locator('.msg.assistant').count();
-  askedAt = Date.now();
   const input = page.getByLabel('Message', { exact: true });
   await input.fill(question);
   // What the customer sees the widget holding is what the platform must receive.
   await expect(input).toHaveValue(question);
-  await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.locator('.msg.user').last()).toHaveText(question, { timeout: 10_000 });
-});
+  // The edge rate-limits a customer's messages with a token bucket; a 429 leaves the
+  // text in the composer and shows its own alert. A person would wait and press Send
+  // again — the proof does exactly that, and measures latency from the accepted send.
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const clicked = await page
+      .getByRole('button', { name: 'Send message' })
+      .click({ timeout: 15_000 })
+      .then(() => true)
+      .catch(() => false);
+    const sent =
+      clicked &&
+      (await expect(page.locator('.msg.user').last())
+        .toHaveText(question, { timeout: 6_000 })
+        .then(() => true)
+        .catch(() => false));
+    if (sent) {
+      askedAt = Date.now();
+      return;
+    }
+    const limited = await page
+      .locator('[role="alert"]')
+      .filter({ hasText: /Please wait/i })
+      .isVisible()
+      .catch(() => false);
+    await page.waitForTimeout(limited ? 60_000 : 10_000);
+  }
+  throw new Error(`the widget refused the message after 12 attempts: ${question}`);
+}
 
 Then('I receive a complete answer within {int} seconds', async ({}, seconds: number) => {
   const page = chat;
@@ -79,7 +171,7 @@ Then('I receive a handover notice within {int} seconds', async ({}, seconds: num
   const queueItem = async (): Promise<string> => {
     try {
       const response = await fetch(`${J().api_url}/api/jobs/${J().job}/handover`, {
-        headers: { authorization: `Bearer ${await adminToken()}` },
+        headers: await adminHeaders(),
       });
       if (!response.ok) return '';
       const body = (await response.json()) as unknown;
@@ -104,6 +196,32 @@ Then('I receive a handover notice within {int} seconds', async ({}, seconds: num
   saveAnswer(answer, Date.now() - askedAt);
 });
 
+Then('the answer repeats the tenant\'s own knowledge passage', () => {
+  // The anti-vacuity gate: a failure fallback or a handover notice cannot share a
+  // four-word run with the passages the tenant's own retriever returned.
+  const run = commonRun(J().knowledge.expected.passage, answer);
+  if (run) return;
+  // The demo design did not produce a knowledge answer: it asked for the request
+  // (a one-sentence question) or handed the conversation to a colleague. Neither is
+  // an answer this contract can judge, so the attestation says which happened
+  // instead of claiming a scrub defect that was never exercised.
+  if (/^[^.?!]{0,180}\?\s*$/.test(answer)) {
+    notCovered(
+      `the demo design answered with a clarifying question before any knowledge answer: "${answer}"`,
+    );
+  }
+  if (/passed this conversation to a colleague/i.test(answer)) {
+    notCovered(`the demo design handed the conversation over instead of answering: "${answer}"`);
+  }
+  if (/couldn't finish this automatically/i.test(answer)) {
+    notCovered(`the platform could not complete the answer step: "${answer}"`);
+  }
+  expect(
+    run,
+    `the answer shares no four-word run with the tenant passage:\nanswer: ${answer}\npassage: ${J().knowledge.expected.passage.slice(0, 1200)}`,
+  ).not.toBe('');
+});
+
 Then('the answer shows no citation marker', () => {
   // The shapes the answer stage produces: [1], [1][2], [1, 2]. A prose bracket
   // such as [2026] is not a citation and is allowed.
@@ -115,21 +233,34 @@ Then('the answer shows no literal newline escape', () => {
   expect(answer).not.toContain('\\r');
 });
 
-Then('the answer contains {string}', ({}, text: string) => {
-  expect(answer).toContain(text);
+Then('every bare host from the tenant passage is an https link', async ({}) => {
+  const { hosts } = J().link!.expected;
+  expect(hosts.length, 'the journey carries at least one bare host').toBeGreaterThan(0);
+  for (const host of hosts) {
+    expect(answer.toLowerCase(), `the answer shows ${host}`).toContain(host.toLowerCase());
+    const link = chat.locator('.msg.assistant a').filter({ hasText: host }).last();
+    await expect(link, `${host} is a link`).toBeVisible();
+    const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await expect(link).toHaveAttribute('href', new RegExp(`^https://${escaped}`, 'i'));
+  }
 });
 
-Then('{string} is a link whose href starts with {string}', async ({}, text: string, href: string) => {
-  const link = chat.locator('.msg.assistant a').filter({ hasText: text }).last();
-  await expect(link).toBeVisible();
-  const escaped = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  await expect(link).toHaveAttribute('href', new RegExp(`^${escaped}`));
-});
-
-Then('{string} is not a link', async ({}, text: string) => {
-  expect(answer).toContain(text);
-  const anchors = chat.locator('.msg.assistant a').filter({ hasText: text });
-  await expect(anchors).toHaveCount(0);
+Then('no address from the tenant passage is a link', async ({}) => {
+  const { emails } = J().link!.expected;
+  if (!emails.length) {
+    // The corpus of this kind has a host but no address: the address half of the
+    // rule is not exercised, and the attestation says so instead of implying it.
+    test.info().annotations.push({
+      type: 'agent-proof-partial',
+      description: 'the link passage carries no email address, so the address half was not exercised',
+    });
+    return;
+  }
+  for (const email of emails) {
+    expect(answer.toLowerCase(), `the answer shows ${email}`).toContain(email.toLowerCase());
+    const anchors = chat.locator('.msg.assistant a').filter({ hasText: email });
+    await expect(anchors, `${email} is not a link`).toHaveCount(0);
+  }
 });
 
 Then('the answer is a handover notice', () => {

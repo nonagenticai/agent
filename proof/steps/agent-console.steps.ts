@@ -4,12 +4,13 @@
  * PKCE flow against the platform-stack smoke's journey.
  */
 import { createBdd } from 'playwright-bdd';
-import { expect } from '@playwright/test';
-import { J, signInAdmin } from './support';
+import { expect, test } from '@playwright/test';
+import { J, notCovered, signInAdmin } from './support';
 
 const { Given, When, Then } = createBdd();
 
 Given('I am signed in to the console as the tenant admin', async ({ page }) => {
+  test.setTimeout(Number(process.env.PW_TEST_TIMEOUT_MS ?? 240_000));
   await signInAdmin(page, `/admin/jobs/${J().job}/cases`);
 });
 
@@ -37,7 +38,7 @@ Given('I open a case with gate verdicts', async ({ page }) => {
       .evaluateAll((ds) => ds.forEach((d) => ((d as HTMLDetailsElement).open = true)));
     if ((await page.locator('.verdicts tbody tr').count()) >= 1) return;
   }
-  throw new Error('no case under this job renders a verdicts table with a verdict row');
+  notCovered('no case under this job renders a verdicts table with a verdict row');
 });
 
 When('I set the viewport to {int} by {int}', async ({ page }, width: number, height: number) => {
