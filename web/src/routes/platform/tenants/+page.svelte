@@ -192,6 +192,24 @@
 		else void goto('/admin');
 	}
 
+	// Suspending stops serving a live tenant: never on one click. Resuming restores service and needs no gate.
+	let suspendTarget = $state<PlatformTenantRow | null>(null);
+	let suspendOpen = $state(false);
+	function requestStatus(t: PlatformTenantRow, status: 'active' | 'suspended') {
+		if (status === 'suspended') {
+			suspendTarget = t;
+			suspendOpen = true;
+			return;
+		}
+		void setStatus(t, 'active');
+	}
+	async function confirmSuspend() {
+		const t = suspendTarget;
+		suspendOpen = false;
+		suspendTarget = null;
+		if (t) await setStatus(t, 'suspended');
+	}
+
 	let target = $state<PlatformTenantRow | null>(null);
 	let offboardOpen = $state(false);
 	let offboarded = $state<{ name: string; result: OffboardResult } | null>(null);
@@ -296,7 +314,7 @@
 									pf={portfolio.get(t.id) ?? null}
 									busy={busy === t.id}
 									onactin={() => actIn(t)}
-									onstatus={(s) => setStatus(t, s)}
+									onstatus={(s) => requestStatus(t, s)}
 									onoffboard={() => openOffboard(t)}
 								/>
 							{/each}
@@ -491,6 +509,18 @@
 		reload();
 	}}
 />
+
+<Drawer bind:open={suspendOpen} title={`Suspend ${suspendTarget?.name ?? 'this tenant'}?`}>
+	{#snippet sub()}<span>Reversible. The licence, data, releases and members are kept.</span>{/snippet}
+	<p>
+		While suspended, the tenant's members are refused and the edge stops serving its agents. Resume it from
+		the same card at any time.
+	</p>
+	<div class="actions">
+		<button class="btn" onclick={() => (suspendOpen = false)}>Cancel</button>
+		<button class="btn danger" onclick={confirmSuspend}>Suspend tenant</button>
+	</div>
+</Drawer>
 
 <style>
 	.p1-bar {

@@ -328,6 +328,50 @@
 			<KeyLifecycle overview={o} {busy} onreseal={reseal} />
 		</Card>
 
+		<Card
+			title="Credential keys — at-rest rotation"
+			sub="The tenant-data and provider-secret keyrings (spec 17 F-37). Key ids and counts only — no value is ever shown. A kid can leave the SOPS key set only when nothing is sealed under it."
+		>
+			{#each o.credential_keys ?? [] as k (k.purpose)}
+				<div class="ck-row" data-testid="credential-key">
+					<div class="ck-top">
+						<strong>{k.purpose === 'tenant_data' ? 'Tenant data keys' : 'Provider secrets'}</strong>
+						{#if !k.configured}
+							<Chip text="not configured" variant="muted" />
+						{:else}
+							<span class="mono muted">current {k.current}</span>
+							{#if k.behind > 0}
+								<Chip text={`${k.behind} on an older key`} variant="warn" />
+							{:else}
+								<Chip text="all on current" variant="ok" />
+							{/if}
+						{/if}
+					</div>
+					{#if k.configured}
+						<div class="chips">
+							{#each k.kids as kid (kid.kid)}
+								<Chip
+									text={`${kid.kid} · ${kid.sealed}${kid.configured ? '' : ' (not in the key set)'}`}
+									variant={kid.kid === k.current ? 'ok' : kid.sealed > 0 ? 'warn' : 'muted'}
+								/>
+							{/each}
+						</div>
+						{#if k.behind > 0}
+							<p class="p20-line muted">
+								Re-wrap is not automated yet: add the new kid next to the old one, point
+								<code>
+									{k.purpose === 'tenant_data' ? 'TENANT_DATA_KEY_CURRENT' : 'PROVIDER_SECRET_KEY_CURRENT'}
+								</code>
+								at it, then plan the re-wrap before dropping the old kid.
+							</p>
+						{/if}
+					{:else}
+						<p class="p20-line muted">This keyring is not configured on this deployment.</p>
+					{/if}
+				</div>
+			{/each}
+		</Card>
+
 		<div class="grid g-main">
 			<Card title="What each action changes" sub="Read this before you rotate, drop or revoke.">
 				<dl class="p20-conseq">
@@ -640,5 +684,21 @@
 	.p20-note {
 		margin: 12px 0 0;
 		font-size: 13px;
+	}
+	.ck-row {
+		display: grid;
+		gap: 6px;
+		padding: 10px 0;
+		border-top: 1px solid var(--line);
+	}
+	.ck-row:first-of-type {
+		border-top: 0;
+		padding-top: 0;
+	}
+	.ck-top {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
 	}
 </style>

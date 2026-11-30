@@ -380,6 +380,8 @@ export interface OperationRow extends OperationAttrs {
 	description: string;
 	retail: 'R' | 'O' | null;
 	stages: string[];
+	/** Stored `extra_errors` of the base and the variant — F-22's editable subset. */
+	extra_errors?: string[];
 	/** Generated: common taxonomy + `invalid_state:<s>` from the state machine + `ineligible:<rule>`. */
 	error_states: string[];
 }

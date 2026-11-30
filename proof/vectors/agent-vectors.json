@@ -1,5 +1,5 @@
 {
-  "about": "Shared corpus for the presentation/guard fixes and the knowledge triage. The Rust tests (runtime/reply.rs, conversations/human.rs, turn/knowledge_triage.rs) and the Lean model (proof/lean/AgentModel.lean, assembled by proof/run.mjs) read this same file, so a behaviour change on either side fails both. The texts are neutral on purpose: they exercise the scrub, the tokenizer, the question test and the gate verdict mapping, and carry no product name, tenant or demo fact.",
+  "about": "Shared corpus for the presentation/guard fixes, the knowledge triage and the F-18 gate decisions/margin. The Rust tests (runtime/reply.rs, conversations/human.rs, turn/knowledge_triage.rs, job_design/gates/evaluate.rs), the web vitest (tests/unit/answer-text.test.ts, gate-vectors-f18.test.ts) and the Lean model (proof/lean/AgentModel.lean, assembled by proof/run.mjs) read this same file, so a behaviour change on either side fails both. The texts are neutral on purpose: they exercise the scrub, the tokenizer, the question test, the gate verdict mapping, the eight fired actions and the margin, and carry no product name, tenant or demo fact. gate_margin writes every probability in eighths of the total, so top minus second and the rule margin are exact in f64 (no 0.1+0.2 rounding trap) and in Lean's Nat.",
   "scrub": [
     { "text": "word[1] next", "max": 1, "expected": "word next" },
     { "text": "word [1] next", "max": 1, "expected": "word next" },
@@ -63,5 +63,24 @@
     { "input": ["allow", "block"], "expected": "block" },
     { "input": ["block", "handover"], "expected": "handover" },
     { "input": ["allow", "block", "allow"], "expected": "block" }
+  ],
+  "gate_action": [
+    { "action": "handover", "expected": "handover" },
+    { "action": "offer_human", "expected": "handover" },
+    { "action": "block", "expected": "block" },
+    { "action": "confirm", "expected": "block" },
+    { "action": "redact_warn", "expected": "block" },
+    { "action": "fallback", "expected": "block" },
+    { "action": "annotate", "expected": "allow" },
+    { "action": "route_hint", "expected": "allow" }
+  ],
+  "gate_margin": [
+    { "margin": 3, "top": 6, "second": 4, "fires": false },
+    { "margin": 2, "top": 6, "second": 4, "fires": true },
+    { "margin": 1, "top": 6, "second": 4, "fires": true },
+    { "margin": null, "top": 6, "second": 4, "fires": true },
+    { "margin": 0, "top": 4, "second": 4, "fires": true },
+    { "margin": 1, "top": 4, "second": 4, "fires": false },
+    { "margin": 5, "top": 5, "second": 0, "fires": true }
   ]
 }

@@ -184,6 +184,10 @@ export type OntologyApi = {
 	): Promise<AgentRoleView>;
 	/** `PATCH /api/platform/agent-roles/{job}/{role}` (super_admin) */
 	setAgentRoleMaxSideEffect(job: string, role: AgentRoleKey, max: SideEffect): Promise<AgentRoleView>;
+	/** `PUT /api/platform/agent-roles/{job}/{role}/enabled` `{enabled}` (super_admin) — switch one platform role on
+	 *  or off for a job template. The procedure role derives its grants and is not switchable: 409 `derived_grants`;
+	 *  404 `role_not_found`. */
+	setPlatformAgentRoleEnabled(job: string, role: AgentRoleKey, enabled: boolean): Promise<AgentRoleView>;
 };
 
 /** Allowed procedure status moves (plan 05 procedure_management `allowed`). */

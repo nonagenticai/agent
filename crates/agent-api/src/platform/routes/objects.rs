@@ -904,6 +904,7 @@ async fn create_operation(
         description: String::new(),
         retail: None,
         stages: Vec::new(),
+        extra_errors: Vec::new(),
         error_states: Vec::new(),
     };
     let cx = OperationContext {

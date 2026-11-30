@@ -7,12 +7,15 @@
 	// D60: a department = the industry_dept layer, specialising a BASE department archetype; the old "department"
 	// values are AREAS (groupings of context spaces inside a department).
 	import { onMount } from 'svelte';
-	import { api } from '$lib/app.svelte';
+	import { superAdminAttrs } from '$lib/auth/roles';
+	import { session } from '$lib/auth/session.svelte';
+	import { api, guard } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import type { DepartmentArchetype, Dimension, DimensionUsage } from '$lib/api/types/platform';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Drawer from '$lib/ui/Drawer.svelte';
 	import Kpi from '$lib/ui/Kpi.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
@@ -38,12 +41,81 @@
 	const archetypes = $derived(archRes.value.state === 'ok' ? archRes.value.data : null);
 	const frozen = $derived(usage ? oldestFrozen(usage) : null);
 	const byKey = (dims: Dimension[], k: string) => dims.find((d) => d.key === k) ?? null;
+
+	// ---- new dimension (F-27) ----
+	let dimOpen = $state(false);
+	let dKey = $state('');
+	let dLabel = $state('');
+	let dDescription = $state('');
+	let dKind = $state('dimension');
+	function openDimension() {
+		dKey = '';
+		dLabel = '';
+		dDescription = '';
+		dKind = 'dimension';
+		dimOpen = true;
+	}
+	async function addDimension(e: SubmitEvent) {
+		e.preventDefault();
+		const key = dKey.trim();
+		const ok = await guard(
+			() =>
+				api().createDimension({
+					key,
+					label: dLabel,
+					description: dDescription,
+					kind: dKind as 'dimension' | 'grouping' | 'placeholder',
+				}),
+			`Dimension ${key} added (insert-only, for every tenant).`,
+		);
+		if (ok) {
+			dimOpen = false;
+			await refresh();
+		}
+	}
 </script>
 
 <PageHead
 	id="P13"
 	sub="What a job selection picks besides business model and industry — department, areas, channel — and what each pick does in the layer stack. Platform-owned and insert-only."
-/>
+>
+	{#snippet actions()}
+		<button class="btn" {...superAdminAttrs(session)} onclick={openDimension}>New dimension</button>
+	{/snippet}
+</PageHead>
+
+<Drawer bind:open={dimOpen} title="New dimension">
+	{#snippet sub()}<span>
+			Added for every tenant (D8) and insert-only: the key can never be renamed or removed afterwards.
+		</span>{/snippet}
+	<form class="stack" onsubmit={addDimension}>
+		<div class="form-grid">
+			<div class="field">
+				<label for="d-key">Key</label>
+				<input id="d-key" class="input mono" bind:value={dKey} required placeholder="language" />
+			</div>
+			<div class="field">
+				<label for="d-label">Label</label>
+				<input id="d-label" class="input" bind:value={dLabel} required placeholder="Language" />
+			</div>
+		</div>
+		<div class="field">
+			<label for="d-desc">Description</label>
+			<textarea id="d-desc" class="input" rows="3" bind:value={dDescription}></textarea>
+		</div>
+		<div class="field">
+			<label for="d-kind">Kind</label>
+			<select id="d-kind" class="input" bind:value={dKind}>
+				<option value="dimension">dimension — selects content in the layer stack</option>
+				<option value="grouping">grouping — groups context spaces (areas)</option>
+				<option value="placeholder">placeholder — recorded, selects nothing</option>
+			</select>
+		</div>
+		<div class="actions">
+			<button class="btn primary" type="submit" {...superAdminAttrs(session)}>Add dimension</button>
+		</div>
+	</form>
+</Drawer>
 
 <LoadState resource={res} loading="Loading dimensions…" empty="No dimensions.">
 	{#snippet children(dims)}

@@ -106,6 +106,11 @@ pub async fn overview(st: &AppState) -> ApiResult<Value> {
     )
     .fetch_optional(&mut *ptx)
     .await?;
+    // F-37: how many stored values each credential kid still seals (kid + count only; never a value).
+    let kek_counts: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT purpose, kid, sealed FROM agent_credential_kek_counts()")
+            .fetch_all(&mut *ptx)
+            .await?;
     ptx.commit().await?;
 
     let current = st.identity.cipher.current_kid().to_string();
@@ -173,12 +178,83 @@ pub async fn overview(st: &AppState) -> ApiResult<Value> {
         "now": Utc::now(),
         "current_kid": current,
         "keyring": keyring,
+        "credential_keys": credential_keys_json(
+            st.tenant_keyring.as_deref(),
+            st.provider_keyring.as_deref(),
+            &kek_counts,
+        ),
         "tenants": tenants,
         "last_reseal": reseal.map(|(at, resealed, remaining, kid)| json!({
             "at": at, "resealed": resealed, "remaining": remaining, "kid": kid,
         })),
         "verdicts_configured": verdict::configured(st),
     }))
+}
+
+/// The P20 credential-key card (spec 17 F-37): for the TenantData and ProviderSecret keyrings, the kids each
+/// still seals and how many stored values sit on a non-current kid. `counts` is `(purpose, kid, sealed)` from
+/// `agent_credential_kek_counts()`; the ProviderSecret purposes (`llm_key`, `slot_key`, `source_cred`) fold under
+/// `provider_secret`. Configured kids come first (stable order), then any kid a stored value names that the ring
+/// does not hold (`configured: false`: that value does not open). No value and no key material is returned.
+fn credential_keys_json(
+    tenant: Option<&Keyring>,
+    provider: Option<&Keyring>,
+    counts: &[(String, String, i64)],
+) -> Vec<Value> {
+    let build = |purpose: &'static str, kr: Option<&Keyring>| -> Value {
+        let Some(kr) = kr else {
+            return json!({
+                "purpose": purpose,
+                "configured": false,
+                "current": Value::Null,
+                "kids": [],
+                "behind": 0,
+            });
+        };
+        let mut sealed: BTreeMap<String, i64> = BTreeMap::new();
+        for (p, kid, n) in counts {
+            let mine = match purpose {
+                "tenant_data" => p == "tenant_data",
+                _ => p != "tenant_data",
+            };
+            if mine {
+                *sealed.entry(kid.clone()).or_insert(0) += n;
+            }
+        }
+        let mut kids: Vec<(String, bool)> = kr.kids().map(|k| (k.to_string(), true)).collect();
+        for kid in sealed.keys() {
+            if !kids.iter().any(|(k, _)| k == kid) {
+                kids.push((kid.clone(), false));
+            }
+        }
+        let current = kr.current_kid().to_string();
+        let rows: Vec<Value> = kids
+            .into_iter()
+            .map(|(kid, configured)| {
+                json!({
+                    "kid": kid,
+                    "configured": configured,
+                    "sealed": sealed.get(&kid).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        let behind: i64 = sealed
+            .iter()
+            .filter(|(kid, _)| **kid != current)
+            .map(|(_, n)| *n)
+            .sum();
+        json!({
+            "purpose": purpose,
+            "configured": true,
+            "current": current,
+            "kids": rows,
+            "behind": behind,
+        })
+    };
+    vec![
+        build("tenant_data", tenant),
+        build("provider_secret", provider),
+    ]
 }
 
 #[cfg(test)]
@@ -222,5 +298,53 @@ mod tests {
         assert_eq!(introspect_status("revoked"), "revoked");
         assert_eq!(introspect_status("expired"), "inactive");
         assert_eq!(introspect_status("inactive"), "inactive");
+    }
+
+    fn ring(purpose: crate::crypto::keyring::Purpose, current: &str, kids: &[&str]) -> Keyring {
+        let keys = kids
+            .iter()
+            .map(|k| ((*k).to_string(), [7u8; crate::crypto::keyring::KEY_LEN]))
+            .collect();
+        Keyring::new(
+            purpose,
+            &crate::crypto::keyring::KeySet {
+                current: current.into(),
+                keys,
+            },
+        )
+    }
+
+    #[test]
+    fn credential_keys_counts_behind_and_unconfigured_kids() {
+        use crate::crypto::keyring::Purpose;
+        let tenant = ring(Purpose::TenantData, "k2", &["k1", "k2"]);
+        let provider = ring(Purpose::ProviderSecret, "p1", &["p1"]);
+        let counts = vec![
+            ("tenant_data".to_string(), "k1".to_string(), 2i64),
+            ("tenant_data".to_string(), "k2".to_string(), 3),
+            // A stored value naming a kid the ring no longer holds: counted, configured=false.
+            ("tenant_data".to_string(), "kx".to_string(), 1),
+            // ProviderSecret's three purposes fold under provider_secret.
+            ("llm_key".to_string(), "p1".to_string(), 4),
+            ("source_cred".to_string(), "p0".to_string(), 5),
+        ];
+        let out = credential_keys_json(Some(&tenant), Some(&provider), &counts);
+        assert_eq!(out[0]["purpose"], "tenant_data");
+        assert_eq!(out[0]["current"], "k2");
+        assert_eq!(out[0]["behind"], 3);
+        let kids = out[0]["kids"].as_array().unwrap();
+        let kx = kids.iter().find(|k| k["kid"] == "kx").unwrap();
+        assert_eq!(kx["configured"], false);
+        assert_eq!(kx["sealed"], 1);
+        assert_eq!(out[1]["purpose"], "provider_secret");
+        // llm_key p1=4 is on the current kid; source_cred p0=5 is behind.
+        assert_eq!(out[1]["behind"], 5);
+        let rows = out[1]["kids"].as_array().unwrap();
+        assert_eq!(rows.iter().find(|k| k["kid"] == "p1").unwrap()["sealed"], 4);
+        assert_eq!(rows.iter().find(|k| k["kid"] == "p0").unwrap()["sealed"], 5);
+        // An absent keyring is reported as unconfigured, never omitted.
+        let none = credential_keys_json(None, None, &counts);
+        assert_eq!(none[0]["configured"], false);
+        assert_eq!(none[0]["kids"].as_array().unwrap().len(), 0);
     }
 }

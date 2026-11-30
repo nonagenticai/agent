@@ -77,6 +77,14 @@ Product-route writes are allowed, and only with `PROOF_PROVISION=1`:
   have no inference-router fallback: unbound, every question is skipped and no gate
   can fire, so AC-1 could only be `not_covered`. The key is sent once and never
   logged; the journey records the binding.
+- **cut and apply the release the published binding serves** (`PROOF_PUBLISH=1`,
+  owner decision 2026-11-30). PUB-1 proves the released design through the job's
+  PUBLISHED customer web-chat binding, which answers from the applied release, not
+  the draft. After the provisioning writes above (they generate newer template
+  tags), the step cuts a release with `apply: true`, adopting every `newer_pins`
+  tag, and records the release id. When the draft already matches the current
+  release nothing is cut. A readiness refusal is recorded and PUB-1 stays
+  `not_covered` with that reason — never a pass.
 
 No tenant is created and no row is inserted directly; every write above is a
 product route. If the tenant's corpus yields no question for any required kind,

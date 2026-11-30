@@ -57,6 +57,8 @@ const TENANT = env('PROOF_TENANT');
 const TOKEN = env('PROOF_SA_TOKEN') || env('PROOF_TOKEN');
 const JOB = env('PROOF_JOB');
 const PROVISION = env('PROOF_PROVISION') === '1';
+// PUB-1's one live write (owner decision 2026-11-30): cut and apply the release the published binding serves.
+const PUBLISH = env('PROOF_PUBLISH') === '1';
 const PACKS = env('PROOF_PACKS');
 const OUT = env('PROOF_JOURNEY', path.join(here, '..', 'target', 'proof', 'journey.json'));
 // Wide enough that a bare host anywhere in a kind's top chunk set is seen (AW-2), and that a
@@ -361,6 +363,70 @@ async function chooseBinding(job) {
 }
 
 /**
+ * The job's PUBLISHED customer web-chat binding, when it has one. PUB-1 proves the released design through it:
+ * unlike the TEST binding it answers from the applied release, not from the job's draft. The binding env is `prod`
+ * in the current product (`published` accepted for older stores).
+ */
+async function choosePublished(job) {
+  const list = itemsOf((await api('GET', `/api/jobs/${job}/channel-bindings`)).json);
+  return (
+    list.find(
+      (b) =>
+        b.kind === 'web_chat' &&
+        b.side === 'customer' &&
+        b.enabled !== false &&
+        (b.env === 'prod' || b.env === 'published'),
+    ) ?? null
+  );
+}
+
+/**
+ * PUB-1's provisioning (`PROOF_PUBLISH=1`, owner decision 2026-11-30): make the published binding serve the
+ * current draft by cutting a release that adopts every newer template tag (the proof's pinned packs generate
+ * those tags) and applying it. Idempotent: when the draft already matches the current release nothing is cut.
+ * A refusal (a readiness blocker) is RECORDED and returned, never worked around.
+ */
+async function publishRelease(job) {
+  const target = (await api('GET', `/api/jobs/${job}/target`)).json ?? {};
+  const status = (await api('GET', `/api/jobs/${job}/releases/status`)).json ?? {};
+  const adopt = (status.newer_pins ?? []).map((p) => ({ layer: p.layer, version: p.latest }));
+  if (!status.base_changed && !(status.draft_count > 0) && !adopt.length) {
+    console.log('[discover] the draft already matches the current release: no cut');
+    return { skipped: 'draft_matches_current', status: { base_changed: false, draft_count: 0 } };
+  }
+  const body = {
+    apply: true,
+    selection_seen_at: target.selection_updated_at ?? null,
+    ...(adopt.length ? { adopt_pins: adopt } : {}),
+  };
+  const cut = await api('POST', `/api/jobs/${job}/releases`, body, {
+    accept: [200, 201, 202, 204, 409, 422, 404],
+  });
+  if (cut.status >= 400) {
+    console.log(`[discover] release not cut (${cut.status}): ${String(cut.text).slice(0, 300)}`);
+    return { blocked: cut.json ?? { status: cut.status }, status };
+  }
+  const release = cut.json?.release ?? null;
+  const out = {
+    release_id: release?.id ?? null,
+    created: cut.json?.created === true,
+    applied: cut.json?.applied === true,
+    adopt_pins: adopt.length,
+  };
+  if (!out.applied && out.release_id) {
+    const a = await api('POST', `/api/jobs/${job}/releases/${out.release_id}/apply`, undefined, {
+      accept: [200, 201, 202, 204, 409, 422],
+    });
+    out.apply_status = a.status;
+    out.applied = a.json?.applied === true;
+    if (a.status >= 400) out.blocked = a.json ?? { status: a.status };
+  }
+  if (out.applied) console.log(`[discover] release ${out.release_id} cut and applied (adopted ${out.adopt_pins} pin(s))`);
+  else console.log(`[discover] release ${out.release_id} not applied: ${JSON.stringify(out.blocked ?? {}).slice(0, 300)}`);
+  return out;
+}
+
+/**
  * The binding's own durable limits (`settings.limits`, each 1..1000). A proof run
  * opens one session per webchat scenario from one client IP, which the default
  * per-IP hour budget refuses after a few attempts — retried runs then fail on the
@@ -475,6 +541,17 @@ async function main() {
     `[discover] customer web chat ${binding.env} ${binding.label ?? ''} ${binding.external_id} ` +
       `(answers from the ${binding.env === 'test' ? 'draft' : 'published release'})`,
   );
+  // PUB-1: the published binding serves the applied release, not the draft. The cut (PROOF_PUBLISH) happens
+  // after the provisioning writes below, so it adopts the tags those writes generate.
+  const published = await choosePublished(job.key);
+  if (published) {
+    console.log(
+      `[discover] published customer web chat ${published.label ?? ''} ${published.external_id} ` +
+        `(answers from the applied release)`,
+    );
+  } else {
+    console.log('[discover] no published customer web-chat binding: PUB-1 cannot be covered');
+  }
 
   const kinds = (await api('GET', `/api/jobs/${job.key}/knowledge-kinds`)).json ?? {};
   const rows = kinds.rows ?? [];
@@ -486,6 +563,8 @@ async function main() {
   // idempotent; every write is recorded in the journey.
   const fixture = PROVISION ? await ensureLinkFixture(job.key) : null;
   const gates = await ensureGatesProvider();
+  // After the provisioning writes (they generate the newer tags the cut adopts) and before the journey is written.
+  const publishedRelease = PUBLISH ? await publishRelease(job.key) : null;
 
   const coverage = (await api('GET', `/api/jobs/${job.key}/knowledge/coverage`)).json ?? {};
   const rows2 = kinds.rows ?? rows;
@@ -634,6 +713,15 @@ async function main() {
     job: job.key,
     binding: { id: binding.id, env: binding.env, widget_key: binding.external_id },
     demo_page: await demoPage(binding),
+    published: published
+      ? {
+          id: published.id,
+          env: published.env,
+          widget_key: published.external_id,
+          demo_page: `${EDGE}/webchat/demo?key=${encodeURIComponent(published.external_id)}`,
+        }
+      : null,
+    published_release: publishedRelease,
     knowledge: chosen,
     link,
     link_fixture: fixture

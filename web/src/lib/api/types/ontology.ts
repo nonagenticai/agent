@@ -483,9 +483,10 @@ export type GateRunPoint = 'request' | 'tool' | 'response';
 /** How a question fires (`fire_when`; UX reference: care-bus-agents gates): `gte` / `lt` compare the answer's value (noul: p(true), choice:
  *  top confidence, score: level) with `threshold`; `in` fires when the chosen option is one of `fire_values`. */
 export type GateFireWhen = 'gte' | 'lt' | 'in';
-/** What a fired question does: hand the conversation to a person, block (redact / regenerate) the text, or only
- *  annotate the turn with the verdict (routing signal). */
-export type GateAction = 'handover' | 'block' | 'annotate';
+/** What a fired question does (F-18): hand the conversation to a person, offer a person, ask the customer to
+ *  confirm, block (redact / warn / fall back), or only annotate / route the turn (a hint, no decision change). */
+export type GateAction =
+	'handover' | 'block' | 'annotate' | 'offer_human' | 'confirm' | 'redact_warn' | 'fallback' | 'route_hint';
 /** What the gate point decided for the turn. */
 export type GateDecision = 'allow' | 'block' | 'handover';
 
@@ -498,6 +499,10 @@ export interface GateRule {
 	/** Below this confidence the answer is “unsure”: the question does not fire and its fail policy applies (fail
 	 *  closed → a person takes over). null = any confidence. */
 	min_confidence: number | null;
+	/** F-18, choice / score only: the question fires only when the top answer beats the second by at least this
+	 *  much. An answer under it does not fire and is not “unsure” (the fail policy is untouched). null = any
+	 *  margin. */
+	margin: number | null;
 }
 
 export interface GateOption {

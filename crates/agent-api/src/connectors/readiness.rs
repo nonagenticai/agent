@@ -866,7 +866,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "key": key, "object": object, "verb": verb, "variant": "*", "discriminator": null,
                 "overridden": [], "inherited": [], "description": "", "retail": null, "stages": [],
-                "error_states": [], "side_effect": "W"
+                "extra_errors": [], "error_states": [], "side_effect": "W"
             }))
             .expect("an operation row")
         };

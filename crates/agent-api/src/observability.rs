@@ -164,9 +164,10 @@ pub const ZERO_COUNTERS: &[(&str, &[(&str, &str)])] = &[
     ("agent_strata_ambiguous_root_total", &[("op", "eval_run")]),
 ];
 
-/// The commit of this image for `agent_build_info{commit}` (B2 T0a): `AGENT_GIT_SHA`, which `Dockerfile.rust` sets from
-/// the archetype's `GIT_SHA` build arg; trimmed to the 12-character short sha, or `unknown` when unset or blank.
-fn build_commit() -> String {
+/// The commit of this image for `agent_build_info{commit}` (B2 T0a) and `/ready`: `AGENT_GIT_SHA`, which
+/// `Dockerfile.rust` sets from the archetype's `GIT_SHA` build arg; trimmed to the 12-character short sha, or
+/// `unknown` when unset or blank.
+pub(crate) fn build_commit() -> String {
     commit_label(std::env::var("AGENT_GIT_SHA").ok().as_deref())
 }
 

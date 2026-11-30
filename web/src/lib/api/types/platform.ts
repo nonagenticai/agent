@@ -381,6 +381,8 @@ export interface CompileOptions {
 	jobs: { key: string; label: string }[];
 	profiles: { key: string; label: string; industry: string | null }[];
 	dimensions: { key: string; label: string; values: { key: string; label: string }[] }[];
+	/** F-07: the non-provisional tag versions of each layer family, newest first (the "as of" select). */
+	tags: { family: string; versions: number[] }[];
 }
 
 /**
@@ -665,6 +667,20 @@ export interface KeyringKid {
 	configured?: boolean;
 }
 
+/**
+ * P20 (spec 17 F-37): one credential keyring's at-rest rotation status. Key ids and counts only — never a
+ * value. `behind` counts stored values still sealed under a kid that is not `current`; those must be re-wrapped
+ * before that kid leaves the SOPS key set.
+ */
+export interface CredentialKeyStatus {
+	purpose: 'tenant_data' | 'provider_secret';
+	/** `false` = the purpose's keyring is not configured on this deployment. */
+	configured: boolean;
+	current: string | null;
+	kids: { kid: string; configured: boolean; sealed: number }[];
+	behind: number;
+}
+
 /** R2: the newest re-issue / re-mint of a tenant (`licence_reissue`). Never a token. */
 export interface LastReissue {
 	at: Iso;
@@ -685,6 +701,8 @@ export interface LicensingOverview {
 	now: Iso;
 	current_kid: string;
 	keyring: KeyringKid[];
+	/** P20 F-37: the tenant-data and provider-secret keyrings (live only; older callers ignore it). */
+	credential_keys?: CredentialKeyStatus[];
 	tenants: {
 		tenant_id: TenantId;
 		name: string;

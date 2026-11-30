@@ -91,6 +91,7 @@ impl JobOp {
             description: self.description.clone(),
             retail: None,
             stages: Vec::new(),
+            extra_errors: Vec::new(),
             error_states: Vec::new(),
         }
     }

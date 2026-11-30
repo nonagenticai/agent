@@ -147,6 +147,16 @@
 				<span>{writeHint('tenant_admin')} to change identity procedures.</span>
 			</Callout>
 		{/if}
+		{#if !d.procedures.length}
+			<Callout kind="info" title="No identity procedures yet">
+				<span>
+					A procedure is a named chain of tools that produces state for your own systems — a sign-in token or
+					a customer id — and any job can attach the ones it uses. {mayEdit
+						? 'Create one from the button above.'
+						: 'A tenant admin can create one.'}
+				</span>
+			</Callout>
+		{/if}
 		<ul class="stack" data-testid="procedures">
 			{#each d.procedures as p (p.id)}
 				<li>

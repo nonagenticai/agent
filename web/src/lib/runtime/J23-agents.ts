@@ -24,8 +24,8 @@ export const ROLES: Record<RoleKey, { label: string; grant: string; effect: stri
 	},
 	assistant: {
 		label: 'Assistant',
-		grant: 'Defined, disabled in v1. Would allow free LLM tool use behind the same runner checks.',
-		effect: 'off in v1',
+		grant: 'Free LLM tool use behind the same runner checks; enabled per job on Platform › Agent roles.',
+		effect: 'per job',
 	},
 };
 
@@ -156,10 +156,14 @@ export interface FleetTotals {
 
 export function totalsOf(items: BusAgent[], fleet: AgentFleet | null): FleetTotals {
 	const sum = (f: (a: BusAgent) => number) => items.reduce((n, a) => n + f(a), 0);
+	// "Instances running" counts processes whose state is running (A4/C4 audit): an agent's instance list also
+	// carries restarting and stopped processes, and counting those inflated the KPI to hundreds.
+	const running = (a: BusAgent) =>
+		a.instances?.length ? a.instances.filter((i) => i.state === 'running').length : a.consumers;
 	return {
 		agents: items.length,
 		keeping_up: items.filter((a) => healthOf(a, fleet).word === 'ok').length,
-		instances: sum((a) => a.consumers),
+		instances: sum(running),
 		waiting: sum((a) => a.lag),
 		unacked: sum((a) => a.pending),
 		per_min: sum((a) => a.per_min ?? 0),

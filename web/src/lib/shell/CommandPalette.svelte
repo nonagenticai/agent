@@ -23,11 +23,12 @@
 	const results = $derived(paletteRows(pages, hits));
 	const caseStart = $derived(results.findIndex((r) => r.kind === 'case'));
 
-	// Debounced case search; a late answer for an older query is dropped.
+	// Debounced case search; a late answer for an older query is dropped. Cases are tenant-scoped (`/api/search` is
+	// `Member` + RLS), so a super_admin without an active tenant searches pages only — calling it there 403s.
 	$effect(() => {
 		const text = q.trim();
 		const mine = ++seq;
-		if (!open || text.length < 2) {
+		if (!open || !session.member || text.length < 2) {
 			hits = [];
 			return;
 		}
@@ -120,7 +121,7 @@
 				aria-controls="palette-results"
 				aria-activedescendant={results.length ? `palette-opt-${active}` : undefined}
 				aria-label="Search"
-				placeholder="Search pages and cases"
+				placeholder={session.member ? 'Search pages and cases' : 'Search pages'}
 				autocomplete="off"
 				spellcheck="false"
 				oninput={() => (active = 0)}

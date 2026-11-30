@@ -455,10 +455,8 @@ pub async fn fresh_database() -> String {
 pub async fn env_for(url: String) -> TestEnv {
     let vars = base_env(&url);
     let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
-    let state = agent_api::state::build_for_tests(cfg, TEST_SECRET)
-        .await
-        .expect("state");
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let state = state_waited(cfg).await.expect("state");
+    let owner = connect_waited(&url, "owner pool").await;
     let app = agent_api::router(state.clone());
     let e = TestEnv::new(state, app, owner);
     platform::install(&e).await;
@@ -477,7 +475,7 @@ pub async fn try_env() -> anyhow::Result<TestEnv> {
     let url = database().await;
     let vars = base_env(&url);
     let cfg = Config::from_lookup(|k| vars.get(k).cloned())?;
-    let state = agent_api::state::build_for_tests(cfg, TEST_SECRET).await?;
+    let state = state_waited(cfg).await?;
     let owner = PgPool::connect(&url).await?;
     let app = agent_api::router(state.clone());
     let e = TestEnv::new(state, app, owner);
@@ -501,6 +499,62 @@ fn with_user(url: &str, user: &str, password: &str) -> String {
     )
 }
 
+/// Is this the shared test server briefly refusing a connection because every slot is in use, rather than a real
+/// failure? The CI Postgres runs `max_connections=300` for the whole parallel suite; when the slots are out the
+/// server answers "too many clients already" (or the pool gives up waiting for one to free), and the test that
+/// happened to ask at that moment is unrelated to the refusal. Measured on the estate runner 2026-11-30: 1-2 of
+/// 2552 tests per run panicked in harness setup on exactly this before the test body ran.
+/// `msg` must be the error's `{:#}` form (the whole context chain): `Display` alone prints only the outermost
+/// context ("state: connect DATABASE_URL …"), which is exactly how the first version of this probe missed the
+/// saturation it was written for.
+fn saturated(msg: &str) -> bool {
+    msg.contains("pool timed out while waiting for an open connection")
+        || msg.contains("too many clients already")
+        || msg.contains("remaining connection slots are reserved")
+}
+
+/// A single pool connection, waiting out a saturated test server (5 s + 15 s of backoff) instead of failing the
+/// test that happened to ask first; any other error panics immediately.
+async fn connect_waited(url: &str, what: &str) -> PgPool {
+    for n in 1..=3u64 {
+        match PgPool::connect(url).await {
+            Ok(pool) => return pool,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if saturated(&msg) && n < 3 {
+                    eprintln!(
+                        "{what} attempt {n}/3: the test server is saturated ({msg}); waiting"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(5 * n)).await;
+                } else {
+                    panic!("{what}: {msg}");
+                }
+            }
+        }
+    }
+    unreachable!("the loop returns or panics")
+}
+
+/// Build the test state, waiting out a saturated server (5 s + 15 s of backoff); any other boot error is returned
+/// unchanged so a caller that reports errors keeps doing so.
+async fn state_waited(cfg: Config) -> anyhow::Result<AppState> {
+    for n in 1..=3u64 {
+        match agent_api::state::build_for_tests(cfg.clone(), TEST_SECRET).await {
+            Ok(st) => return Ok(st),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if saturated(&msg) && n < 3 {
+                    eprintln!("state attempt {n}/3: the test server is saturated ({msg}); waiting");
+                    tokio::time::sleep(std::time::Duration::from_secs(5 * n)).await;
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    unreachable!("the loop returns")
+}
+
 /// A fresh, empty database on the shared server; returns its URL.
 async fn database() -> String {
     let srv = server().await;
@@ -510,9 +564,7 @@ async fn database() -> String {
         .unwrap()
         .as_nanos();
     let name = format!("agent_t_{}_{nanos}_{n}", std::process::id());
-    let admin = PgPool::connect(&srv.base)
-        .await
-        .expect("connect to the test postgres server");
+    let admin = connect_waited(&srv.base, "connect to the test postgres server").await;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&admin)
         .await
@@ -601,10 +653,8 @@ pub async fn env_bare_with(tweak: impl FnOnce(&mut HashMap<String, String>)) -> 
     let mut vars = base_env(&url);
     tweak(&mut vars);
     let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
-    let state = agent_api::state::build_for_tests(cfg, TEST_SECRET)
-        .await
-        .expect("state");
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let state = state_waited(cfg).await.expect("state");
+    let owner = connect_waited(&url, "owner pool").await;
     let app = agent_api::router(state.clone());
     TestEnv::owned(state, app, owner)
 }

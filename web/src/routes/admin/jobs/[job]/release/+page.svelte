@@ -53,6 +53,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import { L, layerRef, plain, releaseLabel } from '$lib/ui/labels';
 	import TechDetail from '$lib/ui/TechDetail.svelte';
@@ -302,6 +303,20 @@
 		busy = false;
 		refreshAll();
 	}
+	// A draft change is easy to lose and cannot be undone from this page: confirm (the live audit's one Discard
+	// click removed a change for real).
+	let discardTarget = $state<DraftChange | null>(null);
+	let discardOpen = $state(false);
+	function askDiscard(d: DraftChange) {
+		discardTarget = d;
+		discardOpen = true;
+	}
+	async function confirmDiscard() {
+		const d = discardTarget;
+		discardOpen = false;
+		discardTarget = null;
+		if (d) await discard(d);
+	}
 
 	const when = (iso: string | null) =>
 		iso
@@ -505,6 +520,11 @@
 							.join('; ')
 					: 'The selection or the platform layers compile to a different bundle'}
 			/>
+			<span class="muted small">
+				{s.newer_pins.length
+					? `${s.newer_pins.length} template ${s.newer_pins.length === 1 ? 'layer has' : 'layers have'} a newer tag; the next cut can adopt ${s.newer_pins.length === 1 ? 'it' : 'them'}.`
+					: 'The draft compiles to a different bundle than the live release.'}
+			</span>
 		{/if}
 		{#if s.draft_hash}<span class="muted small">
 				Draft compiles to <TechDetail><span class="mono">{s.draft_hash}</span></TechDetail>
@@ -648,7 +668,7 @@
 												type="button"
 												disabled={wd.disabled || busy}
 												title={wd.title ?? 'Throw this change away; the live value stays'}
-												onclick={() => discard(d)}
+												onclick={() => askDiscard(d)}
 											>
 												Discard
 											</button>
@@ -1149,6 +1169,15 @@
 		/>
 	{/if}
 </Drawer>
+
+<ConfirmDrawer
+	bind:open={discardOpen}
+	title="Discard {discardTarget?.label ?? 'this change'}?"
+	body="It leaves the draft; the live value Production serves stays. Re-saving the change is the way back."
+	confirmLabel="Discard change"
+	{busy}
+	onconfirm={confirmDiscard}
+/>
 
 <style>
 	.j14-editsel {

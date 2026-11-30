@@ -59,4 +59,19 @@ describe('J23 logic', () => {
 		expect(totalsOf(items, fleet)).toMatchObject({ agents: 2, keeping_up: 1, waiting: 7, unacked: 4 });
 		expect(verdictOf([base], fleet).title).toBe('All 1 agents are keeping up');
 	});
+
+	it('counts only running instance states in the Instances running KPI', () => {
+		const agent: BusAgent = {
+			...base,
+			consumers: 3,
+			instances: [
+				{ name: 'a', state: 'running', started_at: null, restarts: 0, last_heartbeat: null },
+				{ name: 'b', state: 'stopped', started_at: null, restarts: 1, last_heartbeat: null },
+				{ name: 'c', state: 'restarting', started_at: null, restarts: 0, last_heartbeat: null },
+			],
+		};
+		expect(totalsOf([agent], fleet).instances).toBe(1);
+		// Without an instance list the consumer count stands in.
+		expect(totalsOf([{ ...base, consumers: 3, instances: undefined }], fleet).instances).toBe(3);
+	});
 });

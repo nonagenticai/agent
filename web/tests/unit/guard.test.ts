@@ -308,7 +308,7 @@ describe('live-client guard', () => {
 		expect(Object.keys(httpB6((() => Promise.resolve(undefined)) as never)).sort()).toEqual(
 			[...B6_METHODS].sort(),
 		);
-		expect(B6_METHODS.length).toBe(69);
+		expect(B6_METHODS.length).toBe(70);
 		const sel = emptySelection();
 		const rule = { fire_when: 'gte' as const, threshold: 0.6, fire_values: null, min_confidence: null };
 		const edit = {
@@ -607,6 +607,11 @@ describe('live-client guard', () => {
 				['customer_care_agent', 'qualifier', 'R'],
 				'PATCH /api/platform/agent-roles/{job}/{role}',
 				'PATCH /api/platform/agent-roles/customer_care_agent/qualifier',
+			],
+			setPlatformAgentRoleEnabled: [
+				['customer_care_agent', 'assistant', true],
+				'PUT /api/platform/agent-roles/{job}/{role}/enabled',
+				'PUT /api/platform/agent-roles/customer_care_agent/assistant/enabled',
 			],
 			exportPlatformSeed: [
 				[{ family: 'base', tag: 'v2' }],

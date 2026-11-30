@@ -24,6 +24,7 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ("POST", "/api/jobs", "tenant_admin"),
     ("PATCH", "/api/jobs/{job}", "tenant_admin"),
     ("PUT", "/api/tenant/profile", "tenant_admin"),
+    ("PUT", "/api/tenant/onboarding", "tenant_admin"),
     // A3 (caller identity plan): the tenant's own identity procedures; A2 per-op input policy and job attachments
     ("POST", "/api/iam-procedures", "tenant_admin"),
     ("PUT", "/api/iam-procedures/{id}", "tenant_admin"),
@@ -440,6 +441,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/channel-bindings/{id}/test-message",
         "integrations_manager",
     ),
+    // spec 17 F-35: repairTelegramWebhook
+    (
+        "POST",
+        "/api/jobs/{job}/channel-bindings/{id}/webhook-repair",
+        "integrations_manager",
+    ),
     // admin test-as-customer on a TEST web chat
     (
         "POST",
@@ -689,6 +696,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/validation/draft/run",
         "job_designer",
     ),
+    // F-55: a test-chat exchange saved as a scenario on the job's draft card
+    (
+        "POST",
+        "/api/jobs/{job}/validation/scenarios",
+        "job_designer",
+    ),
 ];
 
 /// The agent-edge internal door (crate::conversations::internal): `EdgeKey` only, no person and no tenant role.
@@ -772,6 +785,10 @@ const ANY_OF: &[(&str, &str)] = &[
         "/api/jobs/{job}/channel-bindings/{id}/identity-secret",
     ),
     ("POST", "/api/jobs/{job}/channel-bindings/{id}/test-message"),
+    (
+        "POST",
+        "/api/jobs/{job}/channel-bindings/{id}/webhook-repair",
+    ),
     ("POST", "/api/jobs/{job}/channel-bindings/{id}/test-session"),
 ];
 

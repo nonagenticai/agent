@@ -46,7 +46,7 @@
 			<span class="rl-node-name">{assistant.role.label}</span>
 			({assistant.role.used_by}) — {assistant.role.enabled
 				? `enabled, ≤ ${assistant.role.max_side_effect}`
-				: 'defined but switched off in v1: no free LLM tool use'}.
+				: 'switched off for this job template'}.
 		</p>
 	{/if}
 

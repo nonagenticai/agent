@@ -523,6 +523,8 @@
 												<button class="btn sm" {...superAdminAttrs(session)} onclick={() => openRehome(u)}>
 													Re-home…
 												</button>
+											{:else}
+												<span class="muted">—</span>
 											{/if}
 										</td>
 									</tr>

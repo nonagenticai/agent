@@ -46,3 +46,17 @@ Feature: The customer web chat presents a clean, grounded answer and reads a com
     When I ask the proof gate message
     Then I receive a handover notice within 120 seconds
     And the handover case is recorded
+
+  # PUB-1 (owner decision 2026-11-30): the job's PUBLISHED binding serves the applied release, not the draft.
+  # PROOF_PUBLISH=1 cuts and applies a release that adopts the proof's pinned packs first; the same knowledge
+  # question must be answered from the release's own passage. No published binding, or a refused cut, is
+  # not_covered with that reason — never a pass.
+  @verify=PUB-1
+  Scenario: The published binding answers from the released design
+    Given the tenant's published web chat binding is available
+    And I open the customer web chat on the published binding
+    When I ask the demo tenant's knowledge question
+    Then I receive a complete answer within 120 seconds
+    And the answer repeats the tenant's own knowledge passage
+    And the answer shows no citation marker
+    And the answer shows no literal newline escape

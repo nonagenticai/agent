@@ -100,6 +100,8 @@
 		if (m.key === 'p50') return `${sign}${fmt.ms(a)}`;
 		return `${sign}${fmt.n(a)}`;
 	}
+	/** A funding lane's share of the window's tokens: the payload carries token COUNTS per lane, not fractions. */
+	const laneShare = (part: number, total: number) => (total > 0 ? part / total : 0);
 </script>
 
 <PageHead
@@ -569,15 +571,17 @@
 				<Kpi label="Tokens" value={fmt.k(a.tokens)} note="{fmt.n(tokensPerCase(a, t.cases))} per case" />
 				<Kpi
 					label="Funded by"
-					value={a.funding.local_gpu >= 0.995
-						? 'Internal GPU'
-						: a.funding.tenant_byo >= 0.995
-							? 'Your own provider'
-							: 'Mixed'}
-					note="internal {fmt.pct(a.funding.local_gpu, 0)} · platform external {fmt.pct(
-						a.funding.platform_external,
+					value={a.tokens === 0
+						? 'No tokens'
+						: laneShare(a.funding.local_gpu, a.tokens) >= 0.995
+							? 'Internal GPU'
+							: laneShare(a.funding.tenant_byo, a.tokens) >= 0.995
+								? 'Your own provider'
+								: 'Mixed'}
+					note="internal {fmt.pct(laneShare(a.funding.local_gpu, a.tokens), 0)} · platform external {fmt.pct(
+						laneShare(a.funding.platform_external, a.tokens),
 						0,
-					)} · your key {fmt.pct(a.funding.tenant_byo, 0)}"
+					)} · your key {fmt.pct(laneShare(a.funding.tenant_byo, a.tokens), 0)}"
 				/>
 			</div>
 			<details class="j2-vol">

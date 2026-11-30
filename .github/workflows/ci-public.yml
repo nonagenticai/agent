@@ -79,6 +79,11 @@ jobs:
     env:
       # Drops the DWARF, which is what makes target/ multi-gigabyte.
       CARGO_PROFILE_DEV_DEBUG: "0"
+      # libtest default is one thread per core; on a large runner that multiplied the parallel harness states
+      # past the test server's max_connections=300 and tests unrelated to a change panicked in setup on a
+      # connection timeout (measured 2026-11-30: 1-2 of 2552 per run). 8 keeps the suite's runtime (it waits on
+      # timeouts, not CPU) while leaving the connection budget headroom.
+      RUST_TEST_THREADS: "8"
       # The suite reads TEST_DATABASE_URL / REDIS_URL and skips testcontainers entirely when set
       # (tests/common/mod.rs, tests/common/redis_env.rs). Without them it reaches for the estate
       # registry, which does not exist here.

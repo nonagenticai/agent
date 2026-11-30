@@ -379,6 +379,11 @@ fn action_text(a: GateAction) -> &'static str {
         GateAction::Handover => "handover",
         GateAction::Block => "block",
         GateAction::Annotate => "annotate",
+        GateAction::OfferHuman => "offer_human",
+        GateAction::Confirm => "confirm",
+        GateAction::RedactWarn => "redact_warn",
+        GateAction::Fallback => "fallback",
+        GateAction::RouteHint => "route_hint",
     }
 }
 

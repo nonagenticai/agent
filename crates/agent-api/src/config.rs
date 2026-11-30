@@ -162,6 +162,10 @@ pub struct Config {
     pub interaction_webhook: Option<InteractionWebhookConfig>,
     /// The agent-edge seam (crate::conversations::internal, crate::conversations::edge_link).
     pub edge: EdgeConfig,
+    /// `TELEGRAM_CHANNEL_API_BASE` (B7 T15b, spec 17 F-35): the Bot API base of the tenant channel bots, the same
+    /// variable agent-edge reads. Unset = `https://api.telegram.org`. Core reads it for the webhook-repair route only;
+    /// the registration otherwise belongs to the operator (docs/runbooks/telegram-test-bot.md) and the edge.
+    pub telegram_channel: crate::channels::telegram::TelegramConfig,
     /// `ATTACHMENT_QUOTA_BYTES` (SW-9): the live attachment bytes one tenant may hold (default 1 GiB,
     /// crate::attachments::store::DEFAULT_QUOTA_BYTES); over it an upload is 413 `attachment_quota`.
     pub attachment_quota_bytes: i64,
@@ -875,6 +879,7 @@ impl Config {
                 timeout_ms: number(&trimmed, "TURNSTILE_TIMEOUT_MS", 5000)?,
             },
         };
+        let telegram_channel = crate::channels::telegram::config_from(&trimmed)?;
         let signup = if mode == Mode::Api && flag(&trimmed, "EARLY_ACCESS_SIGNUP_ENABLED")? {
             Some(signup_from(
                 &trimmed,
@@ -959,6 +964,7 @@ impl Config {
             internal_providers,
             platform_tenant_id,
             edge,
+            telegram_channel,
             attachment_quota_bytes: {
                 let q = number(
                     &trimmed,

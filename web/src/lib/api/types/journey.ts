@@ -1142,6 +1142,25 @@ export interface DraftValidation {
 	impacts: DraftChangeImpact[];
 }
 
+/** F-55: one test-chat exchange saved as a scenario on the job's draft card of an activity. */
+export interface ChatScenarioInput {
+	activity: string;
+	/** What the customer typed. */
+	phrasing: string;
+	/** What the agent replied (what a correct reply does). */
+	expected: string;
+	/** The card scenario style; absent = plain. */
+	style?: ScenarioStyle;
+}
+
+/** `POST /api/jobs/{job}/validation/scenarios` — the saved scenario's card id (`chat-<n>`) and the activity's count. */
+export interface ChatScenarioSaved {
+	id: string;
+	activity: string;
+	/** How many scenarios the job has added to the activity's card. */
+	scenarios: number;
+}
+
 /** `POST …/discovery/imports/preview` (F-52): nothing stored, no model call; sample cells are scrubbed excerpts. */
 export interface DiscoveryPreview {
 	format: 'csv' | 'json' | 'xlsx';

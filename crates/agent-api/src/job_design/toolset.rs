@@ -868,6 +868,7 @@ mod tests {
             description: String::new(),
             retail: None,
             stages: Vec::new(),
+            extra_errors: Vec::new(),
             error_states: Vec::new(),
         }];
         let t = Toolsets::build(&b, [], assistant_on());

@@ -9,6 +9,7 @@
 	import { STAGES } from '$lib/ontology/catalogue';
 	import type { CuratorPack } from '$lib/api/types/ontology';
 	import type { LayerPackRef } from '$lib/api/types/platform';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 
 	let {
 		layer,
@@ -62,6 +63,19 @@
 		busy = false;
 		if (ok) await onchange();
 	}
+	// A pack pin on a shared layer feeds every job built on it; removing it is never one click.
+	let pending = $state<LayerPackRef | null>(null);
+	let confirmOpen = $state(false);
+	function askRemove(r: LayerPackRef) {
+		pending = r;
+		confirmOpen = true;
+	}
+	async function confirmRemove() {
+		const r = pending;
+		confirmOpen = false;
+		pending = null;
+		if (r) await remove(r);
+	}
 </script>
 
 <div class="lk" data-testid="layer-knowledge" data-layer={layer}>
@@ -78,7 +92,7 @@
 						type="button"
 						{...sa}
 						disabled={busy || disabled}
-						onclick={() => remove(r)}
+						onclick={() => askRemove(r)}
 						aria-label="Remove {r.pack} from {layer}"
 					>
 						Remove
@@ -118,6 +132,14 @@
 			No published pack yet: create and publish one in <a href="/platform/knowledge">Platform knowledge</a>.
 		</p>
 	{/if}
+	<ConfirmDrawer
+		bind:open={confirmOpen}
+		title="Remove {pending?.pack ?? 'this pack'} from {layer}?"
+		body="Every job built on this layer stops getting the pack at its next cut. Existing releases keep it."
+		confirmLabel="Remove pin"
+		{busy}
+		onconfirm={confirmRemove}
+	/>
 </div>
 
 <style>

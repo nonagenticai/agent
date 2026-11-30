@@ -191,6 +191,7 @@
 								type="button"
 								disabled={!canWrite}
 								title="Prefill an exclusion of the whole {g.family} family"
+								aria-label="Exclude all {g.family} packs"
 								onclick={() => start(g.family)}
 							>
 								Exclude all {g.family}…
@@ -208,6 +209,7 @@
 									type="button"
 									disabled={!canWrite}
 									title="Prefill an exclusion of {p.key}"
+									aria-label="Exclude {p.pin}"
 									onclick={() => start(p.key)}
 								>
 									Exclude…
