@@ -30,6 +30,7 @@
 	import { CHANNEL_LABEL } from '$lib/conversations/labels';
 	import type { ConversationChannel, ConversationFrame } from '$lib/api/types/conversations';
 	import { workspaceHref } from '$lib/support/links';
+	import { displayName } from '$lib/support/names';
 	import OwnerChip from '$lib/support/ui/OwnerChip.svelte';
 	import VerifiedChip from '$lib/support/ui/VerifiedChip.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
@@ -143,6 +144,9 @@
 	const releaseHref = $derived(`/admin/jobs/${encodeURIComponent(app.job)}/release`);
 	const channelLabel = (c: ConsoleConversation) =>
 		CHANNEL_LABEL[c.case.channel as ConversationChannel] ?? c.case.channel;
+	/** The customer's display name; a raw conversation id never reaches the screen (live audit 2026-12-01). */
+	const customerOf = (c: ConsoleConversation) =>
+		displayName(c.case.customer_name, c.case.channel, c.case.conversation_id);
 	const since = (iso: string) => {
 		const s = Math.max(0, Math.round(((snap?.at_ms ?? Date.now()) - Date.parse(iso)) / 1000));
 		return s < 60
@@ -153,6 +157,17 @@
 	};
 
 	let detailEl: HTMLElement | null = $state(null);
+	/** Back to the list; the detail pane had no close at all (live audit 2026-12-01). */
+	function closeDetail() {
+		pane = 'list';
+		selectedId = null;
+	}
+	function onKey(e: KeyboardEvent) {
+		if (e.key === 'Escape' && pane === 'detail') {
+			e.preventDefault();
+			closeDetail();
+		}
+	}
 	async function pick(c: ConsoleConversation) {
 		selectedId = c.case.case_id;
 		pane = 'detail';
@@ -183,6 +198,8 @@
 		if (soon) clearTimeout(soon);
 	});
 </script>
+
+<svelte:window onkeydown={onKey} />
 
 <div class="l1" data-pane-view={pane}>
 	<section class="l1-flow" aria-label="How a turn flows">
@@ -255,7 +272,7 @@
 							<span class="l1-time">{since(c.case.updated_at)}</span>
 						</div>
 						<span class="l1-need-who">
-							{c.case.customer_name} · {c.case.title}
+							{customerOf(c)} · {c.case.title}
 							<span class="l1-env {c.case.env}">{c.case.env === 'prod' ? 'prod' : 'test · draft'}</span>
 						</span>
 						<span class="l1-need-hint">{a.hint}</span>
@@ -309,7 +326,7 @@
 								<span class="l1-time">{hhmmss(c.case.updated_at)}</span>
 							</span>
 							<span class="l1-row-name">
-								{c.case.customer_name}
+								{customerOf(c)}
 								<VerifiedChip verified={c.case.identity_level >= 2} />
 								<small>· {channelLabel(c)}</small>
 							</span>
@@ -338,12 +355,20 @@
 			{#if selected}
 				{@const c = selected}
 				{@const p = ph(c)}
-				<button type="button" class="btn sm l1-back" onclick={() => (pane = 'list')}>
-					← All conversations
-				</button>
+				<div class="l1-detail-actions" style="display:flex;gap:8px;align-items:center">
+					<button type="button" class="btn sm l1-back" onclick={closeDetail}> ← All conversations </button>
+					<button
+						type="button"
+						class="btn sm l1-close"
+						aria-label="Close the conversation"
+						onclick={closeDetail}
+					>
+						×
+					</button>
+				</div>
 				<header class="l1-detail-head">
 					<div>
-						<h2>{c.case.customer_name} <VerifiedChip verified={c.case.identity_level >= 2} /></h2>
+						<h2>{customerOf(c)} <VerifiedChip verified={c.case.identity_level >= 2} /></h2>
 						<p class="l1-detail-title">{c.case.title}</p>
 					</div>
 					<div class="l1-detail-meta">
