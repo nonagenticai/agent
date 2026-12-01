@@ -77,6 +77,13 @@ impl FromRequestParts<AppState> for EdgeKey {
             ));
         };
         if !key.verify(&parts.headers) {
+            // The edge gives no other signal when it is refused (E-1 follow-through, 2026-12-01): name the reason,
+            // never the key or the header value.
+            tracing::warn!(
+                reason = "edge_key_mismatch",
+                path = %parts.uri.path(),
+                "edge_key_rejected"
+            );
             return Err(ApiError::Unauthenticated);
         }
         Ok(EdgeKey)

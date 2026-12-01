@@ -576,6 +576,20 @@
 		webhook_error: 'Telegram cannot deliver to the webhook',
 	};
 
+	/** The last webhook error in words (the edge stores Telegram's HTTP code or a transport code). */
+	function webhookErrorText(code: string): string {
+		const m = /^webhook_http_(\d{3})$/.exec(code);
+		if (m) {
+			const n = Number(m[1]);
+			if (n === 404)
+				return 'Telegram says the webhook is not registered (404) — Repair webhook re-registers it';
+			if (n === 401 || n === 403) return `Telegram refused the bot's token (${n})`;
+			return `Telegram answered ${n}`;
+		}
+		if (code === 'timeout' || code === 'webhook_timeout') return 'Telegram did not answer in time';
+		return code;
+	}
+
 	/** The webhook health line of a Telegram binding (B7 T15b). */
 	function webhookDetail(w: BindingWebhook | null): string {
 		if (!w) return 'No report from the channel edge yet.';
@@ -583,7 +597,7 @@
 		if (w.down_reason) parts.push(DOWN_REASON[w.down_reason] ?? w.down_reason);
 		parts.push(w.last_update_at ? `last update ${when(w.last_update_at)}` : 'no update seen');
 		if (w.pending_update_count != null) parts.push(`${w.pending_update_count} pending`);
-		if (w.last_error) parts.push(`last error ${w.last_error} (${when(w.last_error_at)})`);
+		if (w.last_error) parts.push(`last error ${webhookErrorText(w.last_error)} (${when(w.last_error_at)})`);
 		parts.push(`reported ${when(w.observed_at)}`);
 		return parts.join(' · ');
 	}

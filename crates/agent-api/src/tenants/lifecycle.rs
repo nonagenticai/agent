@@ -725,6 +725,11 @@ pub async fn offboard(
     {
         tracing::warn!(%tenant, error = %e, "offboard_tenant_revoke_failed");
     }
+    // The platform licensing overview reads the stored verdict: recompute it once now, so a revoked tenant is not
+    // shown `active` until the next refresh tick (live audit 2026-12-01: merqi stayed active 66 minutes).
+    if let Err(e) = crate::licensing::verdict::write(st, tenant).await {
+        tracing::warn!(%tenant, error = %e, "offboard_verdict_write_failed");
+    }
     let mut tx = begin_scoped(&st.db, tenant).await?;
     let stored = readmodel::tenant::offboard(&mut tx, tenant)
         .await?
