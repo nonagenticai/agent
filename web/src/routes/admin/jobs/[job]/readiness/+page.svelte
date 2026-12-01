@@ -55,6 +55,11 @@
 	const writer = $derived(canWrite(session, 'job_designer'));
 	const releaser = $derived(canWrite(session, 'release_manager'));
 
+	// The passing-checks expander is a view the reader opened: keep it open across a refetch (a Refresh used to snap it
+	// shut because the native open attribute was re-initialised with the new board). Key it to the subject checked.
+	let passingOpen = $state<Record<string, boolean>>({});
+	const passingKey = (b: ReadinessBoard) => `${of ?? 'release'}:${b.release?.id ?? 'none'}`;
+
 	type Tone = 'ok' | 'warn' | 'err' | 'muted';
 	function areaChip(b: ReadinessBoard, a: ReadinessArea): { text: string; variant: Tone } {
 		const mine = b.gaps.filter((g) => g.area === a.key);
@@ -198,7 +203,13 @@
 			</section>
 		{/if}
 
-		<details class="j3-passing" data-testid="readiness-passing">
+		{@const pk = passingKey(b)}
+		<details
+			class="j3-passing"
+			data-testid="readiness-passing"
+			open={passingOpen[pk] ?? false}
+			ontoggle={(e) => (passingOpen[pk] = e.currentTarget.open)}
+		>
 			<summary>{passingSummary(c)}</summary>
 			{#if c.passing.length}
 				<ul>

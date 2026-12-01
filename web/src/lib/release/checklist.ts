@@ -64,13 +64,30 @@ function itemOf(g: ReadinessGap): Item {
 
 /** The other gaps (any group) that the same link fixes. */
 export function alsoFixes(b: ReadinessBoard, item: Item): number {
-	return b.gaps.filter((g) => g.key !== item.key && g.href === item.href).length;
+	return uniqueGaps(b.gaps).filter((g) => g.key !== item.key && g.href === item.href).length;
+}
+
+const BLOCKS_RANK: Record<ReadinessGap['blocks'], number> = { apply: 2, go_live: 1, testing: 0 };
+
+/**
+ * Same area + subject + message is one finding, shown once (the readiness board can list a knowledge blocker once per
+ * department and produced six identical cards). If the duplicates disagree on blocking, keep the strongest.
+ */
+export function uniqueGaps(gaps: ReadinessGap[]): ReadinessGap[] {
+	const seen = new Map<string, ReadinessGap>();
+	for (const g of gaps) {
+		const k = `${g.area}\u0000${g.subject}\u0000${g.title}\u0000${g.why}`;
+		const prev = seen.get(k);
+		if (!prev || BLOCKS_RANK[g.blocks] > BLOCKS_RANK[prev.blocks]) seen.set(k, g);
+	}
+	return [...seen.values()];
 }
 
 export function checklistOf(b: ReadinessBoard): Checklist {
-	const mustFix = b.gaps.filter((g) => g.blocks === 'apply').map(itemOf);
-	const noticeable = b.gaps.filter((g) => g.blocks !== 'apply').map(itemOf);
-	const open = new Set(b.gaps.map((g) => g.area));
+	const gaps = uniqueGaps(b.gaps);
+	const mustFix = gaps.filter((g) => g.blocks === 'apply').map(itemOf);
+	const noticeable = gaps.filter((g) => g.blocks !== 'apply').map(itemOf);
+	const open = new Set(gaps.map((g) => g.area));
 	const passing = b.areas.filter((a) => a.status === 'ok' && !open.has(a.key));
 	let firstFix: Item | null = null;
 	let best = -1;

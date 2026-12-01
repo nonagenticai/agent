@@ -3,6 +3,7 @@
 	// a template tag). The caller owns the action; this only asks. Written after the live audit found four
 	// destructive controls that fired on a single click: on a shared platform, "retire" is never one click.
 	import Drawer from './Drawer.svelte';
+	import type { Snippet } from 'svelte';
 
 	let {
 		open = $bindable(false),
@@ -14,7 +15,8 @@
 	}: {
 		open?: boolean;
 		title: string;
-		body?: string;
+		/** Text, or a snippet to preview exactly what the confirmation will change. */
+		body?: string | Snippet;
 		confirmLabel?: string;
 		busy?: boolean;
 		onconfirm: () => void;
@@ -23,7 +25,9 @@
 
 <Drawer bind:open {title}>
 	{#snippet sub()}
-		{#if body}<span>{body}</span>{/if}
+		{#if body}
+			{#if typeof body === 'string'}<span>{body}</span>{:else}{@render body()}{/if}
+		{/if}
 	{/snippet}
 	<div class="row">
 		<button class="btn" type="button" onclick={() => (open = false)}>Cancel</button>

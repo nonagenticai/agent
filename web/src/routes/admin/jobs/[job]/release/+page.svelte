@@ -765,6 +765,7 @@
 													checked={on}
 													disabled={wa.disabled || busy}
 													title={wa.title}
+													aria-label="Adopt template {u.layer} v{u.latest} in this release"
 													data-testid="adopt-{u.layer}"
 													onchange={(e) => toggleAdopt(u.layer, e.currentTarget.checked)}
 												/>

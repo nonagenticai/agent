@@ -43,7 +43,10 @@
 	const instance = $derived(q('instance'));
 	const caseId = $derived(q('case_id'));
 	const before = $derived(q('before'));
-	const filtered = $derived(!!(op || route || outcome || handling || env || instance || caseId));
+	// The tiles count 30 days; their click filters the log to the same window, so it never lists older rows than the
+	// number the tile explains.
+	const after = $derived(q('after'));
+	const filtered = $derived(!!(op || route || outcome || handling || env || instance || caseId || after));
 
 	const stats = new Resource(() => api().operationStats());
 	const unknowns = new Resource(() => api().unknownOutcomes());
@@ -57,6 +60,7 @@
 			instance: instance || undefined,
 			case_id: caseId || undefined,
 			before: before || null,
+			after: after || null,
 		}),
 	);
 	onMount(() => {
@@ -99,7 +103,7 @@
 		if (v.startsWith('h:')) setQuery({ handling: v.slice(2), outcome: '' });
 		else setQuery({ outcome: v, handling: '' });
 	}
-	/** Tile click → the matching log filter. */
+	/** Tile click → the matching log filter, inside the same 30-day window the tile counted. */
 	function filterEnding(e: Ending) {
 		const f: Record<Ending, Record<string, string>> = {
 			ok: { outcome: 'ok', handling: '' },
@@ -108,10 +112,22 @@
 			escalated: { outcome: '', handling: 'escalate' },
 			unknown: { outcome: 'unknown_outcome', handling: '' },
 		};
-		void setQuery(f[e]).then(() => document.getElementById('j22-log')?.scrollIntoView({ block: 'start' }));
+		const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+		void setQuery({ ...f[e], after: since }).then(() =>
+			document.getElementById('j22-log')?.scrollIntoView({ block: 'start' }),
+		);
 	}
 	const clearAll = () =>
-		setQuery({ op: '', route: '', outcome: '', handling: '', env: '', instance: '', case_id: '' });
+		setQuery({
+			op: '',
+			route: '',
+			outcome: '',
+			handling: '',
+			env: '',
+			instance: '',
+			case_id: '',
+			after: '',
+		});
 
 	const both = {
 		get refreshing() {

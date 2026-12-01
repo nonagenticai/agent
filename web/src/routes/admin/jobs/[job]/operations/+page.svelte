@@ -22,6 +22,7 @@
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import MatrixTable from '$lib/ui/MatrixTable.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import { opCounts, opKey, sameOp, targetLabel } from '$lib/connectors/ops';
 	import { unroutedRequired } from '$lib/connectors/routing';
 	import {
@@ -93,9 +94,32 @@
 	const sysHref = (id: string) => `/admin/connections/systems/${encodeURIComponent(id)}`;
 
 	let filter = $state('all');
+	let search = $state('');
 	let bump = $state<{ from: number; to: number; op: string } | null>(null);
 	let rowErr = $state<Record<string, string>>({});
 	let bulk = $state(false);
+	// Bulk accept previews its rows first (register C1-4): four route writes on one click is not a safe default.
+	let confirmAll = $state<Cell[] | null>(null);
+	let confirmEnv = $state<Env>('prod');
+	let confirmOpen = $state(false);
+	function askAcceptAll(cells: Cell[], env: Env) {
+		confirmAll = cells;
+		confirmEnv = env;
+		confirmOpen = true;
+	}
+	async function confirmAcceptAll() {
+		const cells = confirmAll ?? [];
+		confirmOpen = false;
+		confirmAll = null;
+		await acceptAll(cells);
+	}
+	const matchesSearch = (o: ExpectedOperation, q: string) => {
+		const n = q.trim().toLowerCase();
+		if (!n) return true;
+		return `${opKey(o)} ${o.object} ${o.verb} ${o.variant} ${o.stages.join(' ')} ${o.note}`
+			.toLowerCase()
+			.includes(n);
+	};
 
 	// ---- route editor ----
 	let editing = $state(false);
@@ -109,14 +133,16 @@
 	let saving = $state(false);
 
 	const shown = (d: JobOperations) =>
-		d.ops.filter((o) =>
-			filter === 'required'
-				? o.required
-				: filter === 'optional'
-					? !o.required
-					: filter === 'attention'
-						? ENVS.some((e) => needsAttention(cellOf(d, o, e)))
-						: true,
+		d.ops.filter(
+			(o) =>
+				matchesSearch(o, search) &&
+				(filter === 'required'
+					? o.required
+					: filter === 'optional'
+						? !o.required
+						: filter === 'attention'
+							? ENVS.some((e) => needsAttention(cellOf(d, o, e)))
+							: true),
 		);
 	const statsOf = (d: JobOperations, o: ExpectedOperation) =>
 		d.stats.find((s) => s.op === `${o.object}.${o.verb}`);
@@ -516,9 +542,9 @@
 									type="button"
 									{...writeAttrs(session, 'integrations_manager')}
 									disabled={!writable || bulk}
-									onclick={() => acceptAll(sug)}
+									onclick={() => askAcceptAll(sug, env)}
 								>
-									Accept {sug.length} suggestions
+									Preview &amp; accept {sug.length} suggestions
 								</button>
 							{/if}
 						</div>
@@ -621,6 +647,13 @@
 			cls="flush"
 		>
 			{#snippet actions()}
+				<input
+					class="input j6-search"
+					type="search"
+					placeholder="Search operations…"
+					aria-label="Search operations by activity, op or key"
+					bind:value={search}
+				/>
 				<Seg
 					items={[
 						['all', 'All'],
@@ -632,6 +665,11 @@
 					label="Filter operations"
 				/>
 			{/snippet}
+			{#if search.trim()}
+				<p class="muted small j6-search-count" data-testid="operations-search-count">
+					{shown(d).length} of {d.ops.length} operations match “{search.trim()}”.
+				</p>
+			{/if}
 			<MatrixTable
 				rows={shown(d)}
 				columns={COLS}
@@ -725,6 +763,31 @@
 		{#if !writable}<p class="note">
 				{writeHint('integrations_manager')} — routes are read-only for you.
 			</p>{/if}
+
+		<ConfirmDrawer
+			bind:open={confirmOpen}
+			title="Accept {(confirmAll ?? []).length} suggested routes on {confirmEnv}"
+			confirmLabel="Accept {(confirmAll ?? []).length} suggestions"
+			busy={bulk}
+			onconfirm={confirmAcceptAll}
+		>
+			{#snippet body()}
+				<ul class="j6-preview" data-testid="suggestions-preview">
+					{#each confirmAll ?? [] as c (c.key)}
+						<li>
+							<span class="mono">{c.key}</span>
+							{#if c.suggested}
+								→ {targetLabel(c.suggested)}{/if}
+						</li>
+					{/each}
+				</ul>
+				<p class="muted small">
+					Saved to the draft; try them in the test chat, then publish. {confirmEnv === 'prod'
+						? 'Production gets these routes when the next release is applied.'
+						: 'Test only — publishing is not affected.'}
+				</p>
+			{/snippet}
+		</ConfirmDrawer>
 
 		<Drawer bind:open={editing} title={edOp ? `${opKey(edOp)} — ${edEnv}` : 'Route'}>
 			{#snippet sub()}
@@ -1073,6 +1136,17 @@
 	.j6-note {
 		margin: 0 0 14px;
 		font-size: 13px;
+	}
+	.j6-search {
+		min-width: 200px;
+	}
+	.j6-preview {
+		margin: 0 0 8px;
+		padding-left: 18px;
+		font-size: 13px;
+	}
+	.j6-search-count {
+		margin: 0 16px 8px;
 	}
 	.j6-opk {
 		font-size: 12.5px;

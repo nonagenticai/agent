@@ -263,6 +263,7 @@ export function httpB4(req: Req, job: () => string): Pick<Api, B4Method> {
 						instance: f.instance?.trim() || undefined,
 						handling: f.handling,
 						before: f.before,
+						after: f.after,
 					},
 				}),
 			),
