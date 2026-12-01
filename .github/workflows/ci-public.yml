@@ -311,8 +311,8 @@ jobs:
   # finish inside the 1800 s job deadline, and the suite's testcontainers tests cannot run in
   # the Pod at all (no docker). The lint half is the verdict the Pod can actually give.
   gate:
-    uses: nonagenticai/coding/.github/workflows/gate.yml@7abce96e3db82308e466e0f4d3e3804502eda8ab
+    uses: nonagenticai/coding/.github/workflows/gate.yml@f3fc1f5513eee2253bcdb2931ec83d1b381a1dea
     with:
-      client_ref: ee24e1b774fd177c5911c33194093c488ec08836
+      client_ref: f3fc1f5513eee2253bcdb2931ec83d1b381a1dea
       kind: lint
     secrets: inherit
