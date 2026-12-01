@@ -6,7 +6,7 @@ name: agent-local
 
 services:
   postgres-test:
-    image: ${AGENT_PG_REGISTRY:-docker.io/library}/postgres:18-alpine
+    image: ${AGENT_PG_REGISTRY:-docker.io/library}/postgres:19-alpine
     command: [postgres, -c, max_connections=300, -c, fsync=off]
     environment:
       POSTGRES_USER: agent_test_owner
@@ -21,7 +21,7 @@ services:
       timeout: 5s
       retries: 30
   postgres-dev:
-    image: ${AGENT_PG_REGISTRY:-docker.io/library}/postgres:18-alpine
+    image: ${AGENT_PG_REGISTRY:-docker.io/library}/postgres:19-alpine
     command: [postgres, -p, "5433", -c, max_connections=100]
     environment:
       POSTGRES_USER: agent_dev_owner
