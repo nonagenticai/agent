@@ -170,12 +170,15 @@ pub async fn build_plan(
         stores_json["generations"]
             .as_array()
             .map(|a| {
-                a.iter().filter_map(|g| {
-                    Some(StorePlan {
-                        store: format!("generation:{}", g["key"].as_str().unwrap_or("?")),
-                        strata_store_id: Uuid::parse_str(g["strata_store_id"].as_str()?).ok()?,
+                a.iter()
+                    .filter_map(|g| {
+                        Some(StorePlan {
+                            store: format!("generation:{}", g["key"].as_str().unwrap_or("?")),
+                            strata_store_id: Uuid::parse_str(g["strata_store_id"].as_str()?)
+                                .ok()?,
+                        })
                     })
-                })
+                    .collect::<Vec<StorePlan>>()
             })
             .unwrap_or_default(),
     );
