@@ -650,6 +650,15 @@ pub async fn status_with_draft(
             .bind(job.id)
             .fetch_one(&mut *c)
             .await?;
+    // An async cut in flight (migration 0259): the release page resumes polling it after a reload.
+    let cut: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', id, 'state', state, 'phase', phase, 'created_at', created_at) \
+           FROM release_cut WHERE job_id = $1 AND state IN ('queued', 'running') \
+           ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(job.id)
+    .fetch_optional(&mut *c)
+    .await?;
     let status = json!({
         "base_changed": base_changed,
         "approved_waiting": waiting.map(|w| w.release_id.clone()),
@@ -658,6 +667,7 @@ pub async fn status_with_draft(
         "draft_hash": draft_hash,
         "newer_pins": newer,
         "draft_count": draft_count,
+        "cut": cut,
     });
     Ok((status, draft))
 }

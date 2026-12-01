@@ -41,7 +41,12 @@
 						{#if a.detail && a.detail !== a.title}<span>{a.detail}</span>{/if}
 						{#if jobLabel && a.job}<span>{jobLabel(a.job)}</span>{/if}
 						<span>{a.owner_role === 'automatic' ? 'Handled automatically' : ROLE_LABEL[a.owner_role]}</span>
-						{#if a.due_at}<span class="due">Due {when(a.due_at)}</span>{/if}
+						{#if a.due_at}
+							{@const overdue = Date.parse(a.due_at) < Date.now()}
+							<!-- A queue item past its SLA says so: "Due 25 Oct" beside "38 handovers past its SLA" read
+							     like a stale date instead of an overdue one (register B1-4). -->
+							<span class="due" class:overdue>{overdue ? 'Overdue since' : 'Due'} {when(a.due_at)}</span>
+						{/if}
 						<TechDetail><span class="mono">{a.kind} · {a.id}</span></TechDetail>
 						{#if prefs.showTech && a.code}<span class="mono" data-testid="inbox-code">{a.code}</span>{/if}
 					</div>
@@ -102,6 +107,10 @@
 	}
 	.due {
 		color: var(--fg);
+	}
+	.due.overdue {
+		color: var(--warn);
+		font-weight: 600;
 	}
 	.ib-empty {
 		margin: 0;

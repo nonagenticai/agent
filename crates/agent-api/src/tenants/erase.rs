@@ -1,0 +1,460 @@
+//! Tenant erasure (owner decision 2026-12-01): the explicit, irreversible removal of an ARCHIVED tenant's data
+//! and identities. Offboard (lifecycle.rs) stays archive + disable + revoke; this is the separate erasure.
+//!
+//! Guards, all required: a person super_admin; the tenant id in `TENANT_ERASE_ALLOWLIST` (empty = closed, 403
+//! `erase_disabled`); status `archived`; the exact name and id echoed back; the dry-run plan hash, so a plan that
+//! changed under the caller is a 409 and never a surprise purge; and never the caller's own home tenant.
+//!
+//! Order (each step journaled in `tenant_erase`, platform-only, no FK): strata knowledge stores (the tenant's own app
+//! licence may be revoked, so a plane that cannot be built records the store ids as a residual rather than failing
+//! silently), the Keycloak users only this tenant held, then one SECURITY DEFINER call
+//! (`agent_tenant_purge`) that deletes every tenant-scoped row and the tenant. A failed step leaves the tenant in
+//! place and the journal `failed`: a retry is idempotent (strata answers `not_found`, Keycloak `delete_user` is
+//! false, the purge is a no-op on gone rows).
+use axum::Json;
+use axum::extract::State;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::audit::{self, Actor, PlatformEvent};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
+use crate::state::AppState;
+use crate::strata::{self, Service, StrataStoreId};
+use crate::tenancy::SuperAdmin;
+
+#[derive(Deserialize)]
+pub struct TenantPath {
+    tenant_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct EraseBody {
+    confirm_name: String,
+    confirm_id: String,
+    plan_hash: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MemberPlan {
+    pub sub: String,
+    pub email: String,
+    /// False when the identity is kept: the actor, a super_admin, or a member of another tenant.
+    pub delete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StorePlan {
+    /// The agent store key, or `generation:<key>` for a rebuild root.
+    pub store: String,
+    pub strata_store_id: Uuid,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ErasePlan {
+    pub tenant_id: Uuid,
+    pub tenant_name: String,
+    pub status: String,
+    /// Row counts per table (only the non-zero ones).
+    pub tables: Value,
+    pub rows: i64,
+    pub members: Vec<MemberPlan>,
+    pub stores: Vec<StorePlan>,
+    pub residuals: Vec<String>,
+    pub plan_hash: String,
+}
+
+fn tenant_of(p: &TenantPath) -> ApiResult<Uuid> {
+    Uuid::parse_str(&p.tenant_id)
+        .map_err(|_| ApiError::Missing("tenant_not_found", "no such tenant".into()))
+}
+
+fn forbidden(code: &'static str, msg: &str) -> ApiError {
+    ApiError::Forbidden(code, msg.to_string())
+}
+
+/// The dry run (GET) and the read half of the execute: guards, per-table counts, the identities and stores that
+/// would be touched, the residuals that remain, and the hash the execute must echo back.
+pub async fn build_plan(
+    st: &AppState,
+    tenant: Uuid,
+    caller: &crate::auth::Caller,
+) -> ApiResult<ErasePlan> {
+    if !st.cfg.tenant_erase_allowlist.contains(&tenant) {
+        return Err(forbidden(
+            "erase_disabled",
+            "tenant erasure is not enabled for this tenant",
+        ));
+    }
+    if caller.home.as_ref().is_some_and(|h| h.tenant == tenant) {
+        return Err(forbidden(
+            "erase_home_tenant",
+            "the caller's own tenant cannot be erased",
+        ));
+    }
+    // The reads run as agent_platform through the 0258 SECURITY DEFINER functions (the role owns no tenant table).
+    let mut tx = crate::platform_db::begin_platform(&st.db).await?;
+    let (tenant_name, status): (String, String) = sqlx::query_as::<_, (String, String)>(
+        "SELECT name, status FROM agent_platform_tenant_rollup() WHERE id = $1",
+    )
+    .bind(tenant)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::Missing("tenant_not_found", format!("no tenant {tenant}")))?;
+    if status != "archived" {
+        return Err(ApiError::Conflict(
+            "tenant_not_archived",
+            "offboard the tenant first; only an archived tenant can be erased".into(),
+        ));
+    }
+    let tables: Value = sqlx::query_scalar("SELECT agent_tenant_counts($1)")
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+    let rows = tables
+        .as_object()
+        .map(|o| o.values().filter_map(Value::as_i64).sum())
+        .unwrap_or(0);
+    let members_json: Value = sqlx::query_scalar("SELECT agent_tenant_members($1)")
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+    let stores_json: Value = sqlx::query_scalar("SELECT agent_tenant_stores($1)")
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let members: Vec<MemberPlan> = members_json
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|m| {
+                    let sub = m["sub"].as_str().unwrap_or_default().to_string();
+                    let keep_reason = if sub == caller.sub {
+                        Some("the actor")
+                    } else if m["is_super"].as_bool().unwrap_or(false) {
+                        Some("super_admin")
+                    } else if m["elsewhere"].as_bool().unwrap_or(false) {
+                        Some("member elsewhere")
+                    } else {
+                        None
+                    };
+                    MemberPlan {
+                        email: m["email"].as_str().unwrap_or_default().to_string(),
+                        delete: keep_reason.is_none(),
+                        keep_reason,
+                        sub,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let store_of = |s: &Value| -> Option<StorePlan> {
+        Some(StorePlan {
+            store: s["key"].as_str()?.to_string(),
+            strata_store_id: Uuid::parse_str(s["strata_store_id"].as_str()?).ok()?,
+        })
+    };
+    let mut plan_stores: Vec<StorePlan> = stores_json["stores"]
+        .as_array()
+        .map(|a| a.iter().filter_map(store_of).collect::<Vec<StorePlan>>())
+        .unwrap_or_default();
+    plan_stores.extend(
+        stores_json["generations"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| {
+                        Some(StorePlan {
+                            store: format!("generation:{}", g["key"].as_str().unwrap_or("?")),
+                            strata_store_id: Uuid::parse_str(g["strata_store_id"].as_str()?)
+                                .ok()?,
+                        })
+                    })
+                    .collect::<Vec<StorePlan>>()
+            })
+            .unwrap_or_default(),
+    );
+    let unbound = stores_json["unbound"].as_i64().unwrap_or(0);
+
+    let mut residuals = vec![
+        "conversation attachment objects live in the artifact service; there is no delete path from agent"
+            .to_string(),
+        "the licences service keeps the revoked tenant/member licence records (audit)".to_string(),
+    ];
+    if unbound > 0 {
+        residuals.push(format!(
+            "{unbound} knowledge store(s) were never created in strata; nothing to delete there"
+        ));
+    }
+    let plan_hash = hash_plan(tenant, &tenant_name, &tables, &members, &plan_stores);
+    Ok(ErasePlan {
+        tenant_id: tenant,
+        tenant_name,
+        status,
+        tables,
+        rows,
+        members,
+        stores: plan_stores,
+        residuals,
+        plan_hash,
+    })
+}
+
+/// `sha256:` over the tenant, its name, the per-table counts, the deletable identities and the strata stores.
+fn hash_plan(
+    tenant: Uuid,
+    name: &str,
+    tables: &Value,
+    members: &[MemberPlan],
+    stores: &[StorePlan],
+) -> String {
+    let canonical = json!({
+        "tenant": tenant,
+        "name": name,
+        "tables": tables,
+        "members": members.iter().filter(|m| m.delete).map(|m| m.sub.clone()).collect::<Vec<_>>(),
+        "stores": stores.iter().map(|s| s.strata_store_id.to_string()).collect::<Vec<_>>(),
+    });
+    let mut h = Sha256::new();
+    h.update(canonical.to_string().as_bytes());
+    format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+/// `GET /api/tenants/{id}/erase`: the dry run. Nothing is written except the platform audit row.
+pub async fn dry_run(
+    SuperAdmin(caller): SuperAdmin,
+    State(st): State<AppState>,
+    ApiPath(p): ApiPath<TenantPath>,
+) -> ApiResult<Json<Value>> {
+    let tenant = tenant_of(&p)?;
+    let plan = build_plan(&st, tenant, &caller).await?;
+    let _ = audit::record_platform_alone(
+        &st.db,
+        &Actor::person(&caller),
+        PlatformEvent::new("tenant.erase_dry_run", plan.tenant_name.clone())
+            .tenant(tenant)
+            .detail("rows", plan.rows)
+            .detail("stores", plan.stores.len() as i64),
+    )
+    .await;
+    Ok(Json(
+        serde_json::to_value(plan).map_err(|e| ApiError::Internal(e.into()))?,
+    ))
+}
+
+/// `POST /api/tenants/{id}/erase`: the guarded execute (or a dry run when `dry_run` is true).
+pub async fn execute(
+    SuperAdmin(caller): SuperAdmin,
+    State(st): State<AppState>,
+    ApiPath(p): ApiPath<TenantPath>,
+    ApiJson(b): ApiJson<EraseBody>,
+) -> ApiResult<Json<Value>> {
+    let tenant = tenant_of(&p)?;
+    let plan = build_plan(&st, tenant, &caller).await?;
+    if b.dry_run {
+        return Ok(Json(
+            serde_json::to_value(plan).map_err(|e| ApiError::Internal(e.into()))?,
+        ));
+    }
+    if b.confirm_name.trim() != plan.tenant_name.trim() {
+        return Err(ApiError::Unprocessable(
+            "confirm_name_mismatch",
+            "type the tenant's exact name to erase it".into(),
+        ));
+    }
+    if b.confirm_id.trim() != tenant.to_string() {
+        return Err(ApiError::Unprocessable(
+            "confirm_id_mismatch",
+            "echo the tenant id you are erasing".into(),
+        ));
+    }
+    if b.plan_hash != plan.plan_hash {
+        return Err(ApiError::Conflict(
+            "stale_plan",
+            "the tenant changed since the dry run; run it again".into(),
+        ));
+    }
+
+    let journal = insert_journal(&st, tenant, &plan, &caller).await?;
+    match run(&st, tenant, &plan, &caller).await {
+        Ok(steps) => {
+            let body = json!({
+                "tenant_id": tenant,
+                "tenant_name": plan.tenant_name,
+                "journal_id": journal,
+                "plan_hash": plan.plan_hash,
+                "steps": steps,
+            });
+            finish_journal(&st, journal, "done", None, body["steps"].clone()).await?;
+            let _ = audit::record_platform_alone(
+                &st.db,
+                &Actor::person(&caller),
+                PlatformEvent::new("tenant.erase", plan.tenant_name.clone())
+                    .tenant(tenant)
+                    .detail("rows", plan.rows)
+                    .detail("journal_id", journal.to_string()),
+            )
+            .await;
+            Ok(Json(body))
+        }
+        Err(e) => {
+            finish_journal(&st, journal, "failed", Some(&e.to_string()), Value::Null).await?;
+            let _ = audit::record_platform_alone(
+                &st.db,
+                &Actor::person(&caller),
+                PlatformEvent::new("tenant.erase", plan.tenant_name.clone())
+                    .tenant(tenant)
+                    .failed("step_failed")
+                    .detail("journal_id", journal.to_string())
+                    .detail("reason", e.to_string()),
+            )
+            .await;
+            Err(e)
+        }
+    }
+}
+
+/// The external steps, then the purge. Each step's outcome is returned for the journal; an error stops the run
+/// before the purge (the tenant and its rows stay; a retry repeats the idempotent steps).
+async fn run(
+    st: &AppState,
+    tenant: Uuid,
+    plan: &ErasePlan,
+    caller: &crate::auth::Caller,
+) -> ApiResult<Value> {
+    let mut steps = Vec::new();
+
+    // 1. The tenant's strata stores. The tenant's own licence may be revoked at offboard; the bundle minter is the
+    //    documented app-licence route, so a plane is attempted, and a refusal is recorded, never hidden.
+    let mut tx = crate::platform_db::begin_platform(&st.db).await?;
+    let plane = strata::plane_in(st, &mut tx, tenant, Service::Rag)
+        .await
+        .map(|p| p.with_actor(&caller.sub));
+    tx.commit().await?;
+    match plane {
+        Ok(p) => {
+            let mut deleted = 0;
+            for s in &plan.stores {
+                match crate::strata::rag::delete_store(
+                    &st.http,
+                    &p,
+                    StrataStoreId(s.strata_store_id),
+                    true,
+                )
+                .await
+                {
+                    Ok(()) => deleted += 1,
+                    Err(e) if e.code() == "not_found" => deleted += 1,
+                    Err(e) => {
+                        return Err(ApiError::BadGateway(
+                            "strata_error",
+                            format!("knowledge store {} was not deleted: {e}", s.strata_store_id),
+                        ));
+                    }
+                }
+            }
+            steps.push(json!({"step": "strata_stores", "ok": true, "deleted": deleted}));
+        }
+        Err(e) => {
+            steps.push(json!({
+                "step": "strata_stores",
+                "ok": false,
+                "residual": plan.stores.iter().map(|s| s.strata_store_id).collect::<Vec<_>>(),
+                "reason": e.to_string(),
+            }));
+        }
+    }
+
+    // 2. The Keycloak identities only this tenant held.
+    let mut deleted = Vec::new();
+    let mut kept = Vec::new();
+    for m in &plan.members {
+        if !m.delete {
+            kept.push(json!({"sub": m.sub, "reason": m.keep_reason}));
+            continue;
+        }
+        match st.identity.keycloak.delete_user(&m.sub).await {
+            Ok(true) => deleted.push(m.sub.clone()),
+            Ok(false) => deleted.push(m.sub.clone()),
+            Err(e) => {
+                return Err(crate::identity::keycloak_error(&e));
+            }
+        }
+    }
+    steps.push(json!({"step": "keycloak_users", "ok": true, "deleted": deleted, "kept": kept}));
+
+    // 3. The database: every tenant-scoped row, then the tenant.
+    let mut tx = crate::platform_db::begin_platform(&st.db).await?;
+    sqlx::query("SELECT agent_tenant_purge($1)")
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    steps.push(json!({"step": "database", "ok": true, "rows": plan.rows}));
+
+    Ok(Value::Array(steps))
+}
+
+async fn insert_journal(
+    st: &AppState,
+    tenant: Uuid,
+    plan: &ErasePlan,
+    caller: &crate::auth::Caller,
+) -> ApiResult<Uuid> {
+    let mut tx = crate::platform_db::begin_platform(&st.db).await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO tenant_erase (tenant_id, tenant_name, plan_hash, plan, status, actor_sub) \
+         VALUES ($1, $2, $3, $4, 'executing', $5) RETURNING id",
+    )
+    .bind(tenant)
+    .bind(&plan.tenant_name)
+    .bind(&plan.plan_hash)
+    .bind(serde_json::to_value(plan).map_err(|e| ApiError::Internal(e.into()))?)
+    .bind(&caller.sub)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn finish_journal(
+    st: &AppState,
+    id: Uuid,
+    status: &str,
+    error: Option<&str>,
+    steps: Value,
+) -> ApiResult<()> {
+    let mut tx = crate::platform_db::begin_platform(&st.db).await?;
+    if steps.is_null() {
+        sqlx::query(
+            "UPDATE tenant_erase SET status = $2, error = $3, updated_at = clock_timestamp() \
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(error)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE tenant_erase SET status = $2, error = $3, steps = $4, \
+                    updated_at = clock_timestamp() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(error)
+        .bind(steps)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}

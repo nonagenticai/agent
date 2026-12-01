@@ -79,6 +79,7 @@ const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const PUBLISHED_TITLE = WEBCHAT_TITLES[4];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
 const RELEASE_VERDICT_TITLE = 'The journey quotes the release gate instead of its own count';
+const LANE_TITLE = 'A lane\'s "more" expands it in place';
 const WATCH_TITLE = 'Watch brings the conversation detail into view';
 const CREDENTIAL_TITLE = 'The credential keys card names a current key per configured keyring';
 const ONBOARDING_TITLE = 'The workspace home offers the onboarding readiness check';
@@ -91,6 +92,7 @@ const ACCEPTANCE_TITLES = SKIP_CONSOLE
       CONSOLE_TITLE,
       RELEASE_VERDICT_TITLE,
       WATCH_TITLE,
+      LANE_TITLE,
       CREDENTIAL_TITLE,
       ONBOARDING_TITLE,
     ];
@@ -110,16 +112,22 @@ const REQUIRED_IDS = {
   'PUB-1': PUBLISHED_TITLE,
   'RV-C11': RELEASE_VERDICT_TITLE,
   'RV-D1': WATCH_TITLE,
+  'RV-C32': LANE_TITLE,
 };
+// Direct live checks, not Playwright scenarios: RV-CUT (the cut is a durable background job through the public edge),
+// RV-CUTC (a repeated identical cut is served by the durable compile cache) and RV-LAT1 (the admin surfaces answer
+// inside the register's budgets). Their results are asserted below.
+const DIRECT_IDS = new Set(['RV-CUT', 'RV-CUTC', 'RV-LAT1']);
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
     .split(/[;,]/)
     .map((s) => s.trim())
     .filter(Boolean)
     .map((id) => {
+      if (DIRECT_IDS.has(id)) return { id, title: null };
       const title = REQUIRED_IDS[id];
       if (!title) {
-        throw new Error(`PROOF_REQUIRE names an unknown scenario ${id} (known: ${Object.keys(REQUIRED_IDS).join(', ')})`);
+        throw new Error(`PROOF_REQUIRE names an unknown scenario ${id} (known: ${[...Object.keys(REQUIRED_IDS), ...DIRECT_IDS].join(', ')})`);
       }
       return { id, title };
     });
@@ -165,6 +173,148 @@ const MODEL_THEOREMS = [
 const ALLOWED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A person bearer that works NOW: the environment's if it still verifies, else a fresh mint through the machine-wide
+ *  browser lease (a suite bearer lives 300 s; the suite alone outlives it). */
+async function liveToken(journey) {
+  let token = env('PROOF_ADMIN_TOKEN', '') || env('PROOF_SA_TOKEN', '');
+  if (!token) throw new Error('no admin bearer in the environment');
+  const whoami = () =>
+    fetch(`${AGENT_URL}/api/me`, {
+      headers: { authorization: `Bearer ${token}`, 'x-active-tenant-id': journey.tenant },
+    });
+  if ((await whoami()).status !== 401) return token;
+  if (!env('PROOF_LOGIN_EMAIL') || !env('PROOF_LOGIN_PASSWORD')) {
+    throw new Error('the bearer expired and no login credentials are present');
+  }
+  const login = path.join(PROOF_ROOT, 'login-token.mjs');
+  const lease = path.join(process.env.HOME ?? '', '.claude/scripts/browser-lease.py');
+  const stdout = execFileSync(
+    '/usr/bin/python3',
+    [lease, 'run', '--owner', `proof-cut-${process.pid}`, '--wait', '300', '--', process.execPath, login],
+    { env: process.env, encoding: 'utf8' },
+  );
+  const fresh = stdout.trim().split('\n').pop() ?? '';
+  if (!/^eyJ\S*\.\S+\.\S+$/.test(fresh)) throw new Error('the fresh bearer is not a JWT');
+  token = fresh;
+  return token;
+}
+
+/**
+ * RV-CUT / RV-CUTC: the cut is a durable background job (migration 0259): through the public edge POST /releases
+ * answers 202 in seconds with a cut id, and polling reaches a terminal state — the request never holds for the
+ * compile (it used to exceed Cloudflare's 100 s cap). In the demo's steady state (the draft matches the current
+ * release) the worker COMPILES and then refuses `nothing_to_publish`; the refusal is recorded verbatim, and because
+ * the compile ran, a second identical probe must report the durable cache (`cache_source: l2`). No release is
+ * invented: only a real draft change would create one.
+ */
+async function cutProof(journey) {
+  const token = await liveToken(journey);
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'x-active-tenant-id': journey.tenant,
+    'content-type': 'application/json',
+  };
+  const call = async (method, pathname, body) => {
+    const response = await fetch(`${AGENT_URL}${pathname}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let json = null;
+    try {
+      json = await response.json();
+    } catch {
+      /* a non-JSON body is reported by status */
+    }
+    return { status: response.status, json };
+  };
+  const target = await call('GET', `/api/jobs/${journey.job}/target`);
+  if (target.status !== 200) throw new Error(`reading the target answered ${target.status}`);
+  const seen = target.json?.selection_updated_at ?? null;
+  const attempt = async () => {
+    const started = Date.now();
+    const accepted = await call('POST', `/api/jobs/${journey.job}/releases`, {
+      apply: false,
+      selection_seen_at: seen,
+    });
+    const accepted_ms = Date.now() - started;
+    if (accepted.status !== 202 || !accepted.json?.cut?.id) {
+      return {
+        ok: false,
+        error: `POST /releases answered ${accepted.status} ${JSON.stringify(accepted.json).slice(0, 200)} (expected 202 with a cut id)`,
+      };
+    }
+    let state = null;
+    const began = Date.now();
+    while (Date.now() - began < 180_000) {
+      const poll = await call('GET', `/api/jobs/${journey.job}/releases/cuts/${accepted.json.cut.id}`);
+      if (poll.status !== 200) return { ok: false, error: `cut poll answered ${poll.status}` };
+      state = poll.json;
+      if (state.state === 'succeeded' || state.state === 'failed') break;
+      await sleep(2000);
+    }
+    if (!state || (state.state !== 'succeeded' && state.state !== 'failed')) {
+      return { ok: false, error: 'the cut never reached a terminal state within 180 s' };
+    }
+    return {
+      ok: true,
+      accepted_ms,
+      took_ms: Date.now() - started,
+      state: state.state,
+      cache_source: state.cache_source ?? null,
+      outcome:
+        state.state === 'succeeded'
+          ? { release: state.result?.release?.id ?? state.release_id ?? null, created: state.result?.created ?? null }
+          : { refused: state.error?.code ?? null, message: String(state.error?.message ?? '').slice(0, 200) },
+    };
+  };
+  // One active cut per job: a cut someone else is running is waited out once, then reported.
+  let first = await attempt();
+  if (!first.ok && /409/.test(first.error ?? '')) {
+    await sleep(5000);
+    first = await attempt();
+  }
+  const second = first.ok ? await attempt() : null;
+  return { first, second };
+}
+
+/**
+ * RV-LAT1: the admin surfaces answer inside the review's budgets once the cut has warmed the compile cache. Server
+ * time, 3 runs each, median: the page's data wait is what made /admin 10 s in the review (one cold compile per
+ * replica); the browser adds little on top of it.
+ */
+async function latencyProof(journey) {
+  const token = await liveToken(journey);
+  const headers = { authorization: `Bearer ${token}`, 'x-active-tenant-id': journey.tenant };
+  const targets = [
+    ['admin home', '/api/tenant/home', 4000],
+    ['operations matrix', `/api/jobs/${journey.job}/operations`, 3000],
+    ['validation grid', `/api/jobs/${journey.job}/validation`, 3000],
+    ['systems list', '/api/connections/systems', 3000],
+  ];
+  const checks = {};
+  const failures = [];
+  for (const [name, path, budget] of targets) {
+    const times = [];
+    for (let i = 0; i < 3; i += 1) {
+      const t0 = Date.now();
+      const response = await fetch(`${AGENT_URL}${path}`, { headers });
+      const ms = Date.now() - t0;
+      times.push(response.status === 200 ? ms : null);
+      await response.arrayBuffer().catch(() => {});
+    }
+    const answered = times.filter((t) => t !== null).sort((a, b) => a - b);
+    const median = answered.length ? answered[Math.floor(answered.length / 2)] : null;
+    checks[name] = { median_ms: median, budget_ms: budget, runs: times };
+    if (median === null || median > budget) {
+      failures.push(
+        `latency (RV-LAT1): ${name} median ${median ?? 'no answer'} ms (budget ${budget} ms; runs ${times.join(', ')})`,
+      );
+    }
+  }
+  return { checks, ok: failures.length === 0, failures };
+}
 
 async function fetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 60_000 } = {}) {
   const response = await fetch(url, {
@@ -1006,6 +1156,7 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     }
     // A required scenario must CLOSE; a recorded not_covered outside the list stays an honest gap.
     for (const { id, title } of required) {
+      if (!title) continue; // a direct check (RV-CUT / RV-CUTC), asserted after the suite
       const scenario = attestation.bdd.acceptance.find((s) => s.title === title);
       if (!scenario) {
         failures.push(`bdd: required ${id} "${title}" is missing from the suite`);
@@ -1052,9 +1203,26 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
       try {
         let response = await readCase();
         if (response.status === 401 && env('PROOF_LOGIN_EMAIL') && env('PROOF_LOGIN_PASSWORD')) {
+          // A suite bearer lives 300 s; the suite easily outlives it. Re-mint through the machine-wide browser
+          // lease (a shell-launched browser must hold the lease, not bypass it).
+          const login = path.join(PROOF_ROOT, 'login-token.mjs');
+          const lease = path.join(
+            process.env.HOME ?? '',
+            '.claude/scripts/browser-lease.py',
+          );
           const stdout = execFileSync(
-            process.execPath,
-            [path.join(PROOF_ROOT, 'login-token.mjs')],
+            '/usr/bin/python3',
+            [
+              lease,
+              'run',
+              '--owner',
+              `proof-reauth-${process.pid}`,
+              '--wait',
+              '300',
+              '--',
+              process.execPath,
+              login,
+            ],
             { env: process.env, encoding: 'utf8' },
           );
           const fresh = stdout.trim().split('\n').pop() ?? '';
@@ -1082,6 +1250,42 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
   } catch (error) {
     failures.push(`bdd: ${error.message}`);
     attestation.bdd = { error: error.message };
+  }
+
+  // RV-CUT / RV-CUTC: the cut is a durable background job through the public edge (202 + poll, never a held
+  // request), and a repeated identical cut is served by the durable compile cache. Recorded verbatim.
+  try {
+    attestation.cut = await cutProof(journey);
+  } catch (error) {
+    attestation.cut = { error: error.message };
+  }
+  if (required.some((r) => r.id === 'RV-CUT')) {
+    const c = attestation.cut;
+    if (!c?.first?.ok) failures.push(`cut (RV-CUT): ${c?.first?.error ?? c?.error ?? JSON.stringify(c)}`);
+    else if (c.first.accepted_ms > 5000) {
+      failures.push(`cut (RV-CUT): POST /releases took ${c.first.accepted_ms} ms (budget 5000 ms)`);
+    }
+  }
+  if (required.some((r) => r.id === 'RV-CUTC')) {
+    const c = attestation.cut;
+    if (!c?.first?.ok) {
+      failures.push(`cut (RV-CUTC): no completed cut to repeat (${c?.first?.error ?? c?.error ?? 'none'})`);
+    } else if (!c.second?.ok) {
+      failures.push(`cut (RV-CUTC): the repeated cut did not reach a terminal state (${c?.second?.error ?? 'none'})`);
+    } else if (c.second.cache_source !== 'l2') {
+      failures.push(`cut (RV-CUTC): the repeated cut's compile cache was ${c.second.cache_source ?? 'unreported'} (needs l2, the durable cache)`);
+    }
+  }
+  // RV-LAT1 runs after the cut probes, so the cache the cut warmed is what the surfaces are measured on.
+  try {
+    attestation.latency = await latencyProof(journey);
+  } catch (error) {
+    attestation.latency = { error: error.message };
+  }
+  if (required.some((r) => r.id === 'RV-LAT1')) {
+    const l = attestation.latency;
+    if (!l?.checks) failures.push(`latency (RV-LAT1): ${l?.error ?? 'no result'}`);
+    else failures.push(...l.failures);
   }
 
   // KT-1: every required knowledge kind of the demo job resolves (its own store is fed, or a live pack). The

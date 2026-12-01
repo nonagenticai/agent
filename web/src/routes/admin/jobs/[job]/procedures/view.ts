@@ -149,8 +149,7 @@ export function diffSteps(
 	return { marks, removed: base.filter((_, n) => !used.has(n)) };
 }
 
-/**
- * The version customers get in production (D54: only a release makes anything live): the one the live release
+/** The version customers get in production (D54: only a release makes anything live): the one the live release
  * carries, the tenant version winning over the base one it shadows. Null without a release or when the release
  * carries none.
  */
@@ -232,3 +231,12 @@ export const OUTCOME_LABEL: Record<string, [string, 'ok' | 'warn' | 'err' | 'mut
 	handed_over: ['Handed over', 'muted'],
 	refused: ['Refused', 'err'],
 };
+
+/**
+ * The procedure link a context space names, or null when it binds none. A base space with no procedure is valid
+ * (the qualifier answers or hands over); an empty name must never produce the `…/procedures/` href that 404s.
+ */
+export function procedureHref(job: string, procedure: string | null | undefined): string | null {
+	const name = (procedure ?? '').trim();
+	return name ? `/admin/jobs/${job}/procedures/${encodeURIComponent(name)}` : null;
+}

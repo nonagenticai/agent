@@ -27,3 +27,11 @@ Feature: The case verdicts table stacks on a phone
     When I set the viewport to 390 by 844
     And I watch the first conversation that needs me
     Then the conversation detail is in the viewport
+
+  # C3-2: "N more in the list" replaced the page's whole status filter and the
+  # label stayed stale. It now expands that lane in place.
+  @verify=RV-C32
+  Scenario: A lane's "more" expands it in place
+    Given I open the job's cases page
+    When I expand the first lane that has more cases
+    Then the lane shows more cases and the status filter is unchanged

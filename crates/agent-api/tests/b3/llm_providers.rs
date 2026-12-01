@@ -241,7 +241,8 @@ fn use_of<'a>(view: &'a Value, use_name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no use {use_name} in {view}"))
 }
 
-/// Approve and apply the job's draft (`POST …/releases {apply: true}`) as a release manager; the release id.
+/// Approve and apply the job's draft as a release manager; the release id. The cut is queued (migration 0259), so
+/// it is driven to its terminal state before the release is read.
 async fn publish(w: &World, f: &ContractJob, tok: &str) -> String {
     let job = &f.job.job_key;
     let (s, b) = send(&w.app, get(&format!("/api/jobs/{job}/target"), Some(tok))).await;
@@ -250,13 +251,16 @@ async fn publish(w: &World, f: &ContractJob, tok: &str) -> String {
     let (s, b) = w
         .call(tok, "POST", &format!("/api/jobs/{job}/releases"), body)
         .await;
-    assert!(
-        s == StatusCode::CREATED || s == StatusCode::OK,
-        "approve: {s}: {b}"
-    );
-    assert_eq!(b["created"], true, "{b}");
-    assert_eq!(b["applied"], true, "{b}");
-    b["release"]["id"].as_str().unwrap().to_string()
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+    let cut = b["cut"]["id"].as_str().expect("cut id").to_string();
+    let done = design_contract::wait_cut(&w.app, f, tok, &cut).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["created"], true, "{done}");
+    assert_eq!(done["result"]["applied"], true, "{done}");
+    done["result"]["release"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 /// The job gets a complete selection (so it cuts) and a release manager; its token.
@@ -873,9 +877,15 @@ async fn delete_bound_in_approved_unapplied_cut_409() {
     let (s, b) = w
         .call(&rm, "POST", &format!("/api/jobs/{job}/releases"), body)
         .await;
-    assert!(s.is_success(), "approve: {s}: {b}");
-    assert_eq!(b["applied"], false, "{b}");
-    let cut = b["release"]["id"].as_str().unwrap().to_string();
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+    let queued = b["cut"]["id"].as_str().expect("cut id");
+    let done = design_contract::wait_cut(&w.app, &f, &rm, queued).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["applied"], false, "{done}");
+    let cut = done["result"]["release"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (s, b) = w.bind("qualify", None, None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     {

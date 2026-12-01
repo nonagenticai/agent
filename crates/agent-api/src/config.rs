@@ -138,6 +138,9 @@ pub struct Config {
     /// `TENANT_OFFBOARD_SA_{ISSUER,AZP,ROLE}`: the ONE service account that may call `POST /api/tenants/{id}/offboard`
     /// besides a human super_admin. `None` (all three unset) = closed: only a person super_admin offboards.
     pub tenant_offboard_service: Option<OffboardServiceConfig>,
+    /// `TENANT_ERASE_ALLOWLIST`: the tenant ids the super_admin erase route may purge, comma-separated. Empty =
+    /// the route is closed (403 `erase_disabled`): erasure is never a capability the platform grants by default.
+    pub tenant_erase_allowlist: Vec<uuid::Uuid>,
     /// The signup launch prerequisites by NAME and whether each is set (never a value), read whether signup is on
     /// or not (`GET /api/platform/signup-launch`).
     pub signup_launch: Vec<(&'static str, bool)>,
@@ -894,6 +897,7 @@ impl Config {
             Mode::Api => offboard_service_from(&trimmed, &issuers, &super_admin_role)?,
             Mode::Runner => None,
         };
+        let tenant_erase_allowlist = allowlist_from(&trimmed, "TENANT_ERASE_ALLOWLIST")?;
         let signup_launch = SIGNUP_LAUNCH_VARS
             .iter()
             .map(|k| (*k, trimmed(k).is_some()))
@@ -948,6 +952,7 @@ impl Config {
             identity,
             signup,
             tenant_offboard_service,
+            tenant_erase_allowlist,
             signup_launch,
             obs,
             tenant_data_keys,
@@ -1441,6 +1446,22 @@ pub const SIGNUP_LAUNCH_VARS: [&str; 8] = [
     "TELEGRAM_SIGNUP_THREAD_ID",
     "SIGNUP_TELEGRAM_RESIDENCY",
 ];
+
+/// A comma-separated list of tenant uuids; unset or blank = empty (a closed door).
+fn allowlist_from(trimmed: &impl Fn(&str) -> Option<String>, k: &str) -> Result<Vec<uuid::Uuid>> {
+    let Some(raw) = trimmed(k) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in split_list(&raw) {
+        out.push(
+            uuid::Uuid::parse_str(&part).map_err(|_| {
+                anyhow::anyhow!("{k} must be a comma-separated list of tenant uuids")
+            })?,
+        );
+    }
+    Ok(out)
+}
 
 /// `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off` (any case); unset is false; anything else fails.
 pub(crate) fn flag(trimmed: &impl Fn(&str) -> Option<String>, k: &str) -> Result<bool> {

@@ -36,6 +36,19 @@ pub struct RollupRow {
     pub provision: Value,
 }
 
+/// [`RollupRow::stage`] as a pure decision: an archived tenant is never shown as provisioning, however many
+/// offboard-cancelled or failed outbox rows remain.
+fn stage_of(status: &str, open: i64, failed: i64, dead: i64) -> &str {
+    if status == "archived" {
+        return "archived";
+    }
+    if open + failed + dead > 0 {
+        "provisioning"
+    } else {
+        status
+    }
+}
+
 impl RollupRow {
     /// The registry badge: the worst outbox state (dead > failed > pending) and how many rows are in it.
     pub fn badge(&self) -> (&'static str, i64) {
@@ -50,13 +63,16 @@ impl RollupRow {
         }
     }
 
-    /// The lifecycle stage: `provisioning` while any outbox row is open, failed or dead, else the tenant status.
+    /// The lifecycle stage: `archived` is terminal (an offboard cancels provisioning and may leave failed rows
+    /// behind, which must not keep the tenant looking like it is provisioning); else `provisioning` while any
+    /// outbox row is open, failed or dead, else the tenant status.
     pub fn stage(&self) -> &str {
-        if self.prov_open + self.prov_failed + self.prov_dead > 0 {
-            "provisioning"
-        } else {
-            self.t.status.as_str()
-        }
+        stage_of(
+            self.t.status.as_str(),
+            self.prov_open,
+            self.prov_failed,
+            self.prov_dead,
+        )
     }
 
     /// `PlatformTenantRow`: the `Tenant` plus counts and the badge.
@@ -266,4 +282,22 @@ pub async fn footprint(db: &PgPool, r: &RollupRow, bus_up: bool) -> ApiResult<Va
     f.insert("portfolio".into(), portfolio);
     f.insert("history".into(), Value::Array(history));
     Ok(Value::Object(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stage_of;
+
+    #[test]
+    fn archived_wins_over_leftover_provisioning_rows() {
+        assert_eq!(stage_of("archived", 0, 1, 0), "archived");
+        assert_eq!(stage_of("archived", 2, 0, 1), "archived");
+    }
+
+    #[test]
+    fn provisioning_while_rows_remain() {
+        assert_eq!(stage_of("active", 1, 0, 0), "provisioning");
+        assert_eq!(stage_of("active", 0, 0, 0), "active");
+        assert_eq!(stage_of("suspended", 0, 2, 0), "provisioning");
+    }
 }

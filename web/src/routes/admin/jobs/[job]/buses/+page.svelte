@@ -7,6 +7,7 @@
 	import { onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { setQuery } from '$lib/query';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeHint } from '$lib/auth/roles';
 	import { jobPath } from '$lib/scope';
@@ -46,7 +47,9 @@
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 
-	let env = $state<Env>(page.url.searchParams.get('env') === 'test' ? 'test' : 'prod');
+	// The environment is a URL filter (C4-3): a reload or a shared link keeps it.
+	const env = $derived<Env>(page.url.searchParams.get('env') === 'test' ? 'test' : 'prod');
+	const setEnv = (v: string) => void setQuery({ env: v === 'test' ? 'test' : '' });
 	const flow = new Resource(
 		() => api().busFlow(env),
 		(f) => f.topics.length === 0,
@@ -189,6 +192,12 @@
 	const lagOf = (ts: TopicInfo[]) => ts.reduce((a, t) => Math.max(a, ...t.groups.map((g) => g.lag ?? 0)), 0);
 	const deadOfHop = (h: FlowHop, ts: TopicInfo[]) =>
 		ts.filter((t) => h.streams.includes(t.key)).reduce((a, t) => a + t.dead, 0);
+
+	/** The case an entry maps to: an explicit `case_id` in its payload, else its correlation id (the case route's id). */
+	function entryCaseId(e: Entry): string {
+		const c = e.envelope.payload.case_id;
+		return typeof c === 'string' && c ? c : e.envelope.correlation_id;
+	}
 </script>
 
 <PageHead
@@ -202,7 +211,7 @@
 				['prod', 'Production'],
 				['test', 'Test environment'],
 			]}
-			bind:active={env}
+			bind:active={() => env, (v) => setEnv(v)}
 		/>
 		<Freshness resource={both} />
 	{/snippet}
@@ -628,7 +637,15 @@
 								<span class="mono muted">{clock(new Date(e.envelope.published_at_ms).toISOString())}</span>
 								<Chip text={e.envelope.topic} variant={busVariant(t.bus)} />
 								<span>{agentName(e.envelope.from)}</span>
-								<span class="cell-sub mono">{e.envelope.correlation_id} · {e.entry_id}</span>
+								<a
+									class="cell-sub mono"
+									href={jobPath(app.job, `/cases/${encodeURIComponent(entryCaseId(e))}`)}
+									title="Open the case this entry belongs to"
+									onclick={(ev) => ev.stopPropagation()}
+								>
+									{entryCaseId(e)}
+								</a>
+								<span class="cell-sub mono">· {e.entry_id}</span>
 							</summary>
 							<JsonView value={e} />
 						</details>

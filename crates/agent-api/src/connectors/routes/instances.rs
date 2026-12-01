@@ -267,6 +267,24 @@ async fn system_detail(
     subs.sort();
     subs.dedup();
     let names = db::names(&mut tx, &subs).await?;
+    // The jobs that route operations at this instance, from the draft routes (0094). The T11 chain's first link used
+    // to read "No routes yet" on every system beside "19 of 19 routed" (register B4-2): the answer was a hardcoded [].
+    let used_by: Vec<(String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT j.key, r.env, \
+                array_agg(DISTINCT CASE WHEN r.variant = '*' THEN r.object || '.' || r.verb \
+                                        ELSE r.object || '.' || r.verb || ':' || r.variant END) \
+           FROM operation_route r \
+           JOIN jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id \
+          WHERE r.target_kind = 'instance' AND r.instance_id = $1 \
+          GROUP BY j.key, r.env ORDER BY j.key, r.env",
+    )
+    .bind(&inst.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let used_by: Vec<Value> = used_by
+        .into_iter()
+        .map(|(job, env, ops)| json!({"job": job, "env": env, "ops": ops}))
+        .collect();
     tx.commit().await?;
     let newer_version =
         newest.filter(|v| cmp_version(v, &inst.template_version) == std::cmp::Ordering::Greater);
@@ -310,7 +328,7 @@ async fn system_detail(
             "ops": ops,
         },
         "newer_version": newer_version,
-        "used_by": [],
+        "used_by": used_by,
         "op_readiness": op_readiness,
         "names": names,
     })))

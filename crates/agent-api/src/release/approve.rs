@@ -50,8 +50,9 @@ use crate::readiness::{ReadOf, ReadinessCx};
 use crate::state::AppState;
 use crate::tenancy::JobCtx;
 
-/// `POST /api/jobs/{job}/releases` body (fixture `ApproveInput`).
-#[derive(Debug, Clone, Deserialize)]
+/// `POST /api/jobs/{job}/releases` body (fixture `ApproveInput`). Serialize too: an async cut stores it and the
+/// worker replays it (migration 0259).
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveInput {
     pub apply: bool,
@@ -193,6 +194,40 @@ fn to_value<T: serde::Serialize>(what: &str, x: &T) -> ApiResult<Value> {
     serde_json::to_value(x).map_err(|e| internal(format!("{what} does not serialise: {e}")))
 }
 
+/// The cut's cheap, pre-queue refusals (migration 0259): tenant suspended, no selection, a selection the page did
+/// not see (`selection_changed`), a selection without one industry and one or more departments, or an unknown
+/// region. The worker's [`approve`] re-runs every check inside its own transaction; this only refuses an obviously
+/// doomed cut at the door, so the caller's 409/422 still arrives synchronously.
+pub async fn preflight(c: &mut PgConnection, j: &JobCtx, input: &ApproveInput) -> ApiResult<()> {
+    suspended(&mut *c, j).await?;
+    let target: Option<TargetRow> =
+        sqlx::query_as("SELECT selection, updated_at FROM job_target WHERE job_id = $1")
+            .bind(j.job_id)
+            .fetch_optional(&mut *c)
+            .await?;
+    let (stored, updated_at) = match target {
+        Some(t) => (t.selection, t.updated_at),
+        None => (None, None),
+    };
+    let Some(stored) = stored else {
+        return Err(ApiError::Conflict(
+            "selection_missing",
+            "Pick a selection before approving.".into(),
+        ));
+    };
+    if !same_instant(input.selection_seen_at.as_deref(), updated_at) {
+        return Err(ApiError::Conflict(
+            "selection_changed",
+            "The selection changed after you opened this page; review it and approve again.".into(),
+        ));
+    }
+    let sel: Selection = serde_json::from_value(stored)
+        .map_err(|e| internal(format!("job_target.selection is unreadable: {e}")))?;
+    crate::platform::templates::hierarchy_refusal(&sel)?;
+    crate::platform::templates::region_refusal(&mut *c, &sel).await?;
+    Ok(())
+}
+
 /// Cut a release of the job's draft (§5 steps 1–10 and 12; module docs), in the caller's job-scoped transaction
 /// `c`. The caller ran `design::ensure_job`, commits, and then runs the approved hooks when `created`.
 pub async fn approve(
@@ -250,7 +285,7 @@ pub async fn approve(
     let pins = adopted_pins(&mut *c, compiler, &job_pins, &adopt).await?;
     // 5
     let compiled = compiler
-        .compile(&mut *c, &sel, &pins)
+        .compile_cut(&mut *c, &sel, &pins)
         .await
         .map_err(ApiError::from)?;
     if !compiled.violations.is_empty() {

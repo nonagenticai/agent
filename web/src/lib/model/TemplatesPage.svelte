@@ -39,6 +39,8 @@
 	onMount(() => res.refresh());
 
 	let jobFilter = $state('all');
+	// A3-2: the template page had no way to find a layer or a job (dozens of layers, every job).
+	let search = $state('');
 	let openKey = $state<string | null>(null);
 	let tagKey = $state<string | null>(null);
 	let layerOpen = $state(false);
@@ -85,6 +87,13 @@
 	sub="What every job runs, what is waiting to be tagged, and who is behind. Templates are linked, not copied: a job pins one immutable tag per layer (D15)."
 >
 	{#snippet actions()}
+		<input
+			class="input p6-search"
+			type="search"
+			placeholder="Search layers, jobs, tenants…"
+			aria-label="Search template layers and jobs"
+			bind:value={search}
+		/>
 		<a class="btn" href="/platform/objects">Objects</a>
 		<a class="btn" href="/platform/operations">Operations</a>
 	{/snippet}
@@ -94,7 +103,12 @@
 	{#snippet children(c)}
 		{@const n = pipelineCounts(c)}
 		{@const stacks = jobStacks(c)}
-		{@const waves = rolloutWaves(c, WAVE_FALLBACK)}
+		{@const q = search.trim().toLowerCase()}
+		{@const wavesAll = rolloutWaves(c, WAVE_FALLBACK)}
+		<!-- The search narrows both lists: a layer key matches the timelines, a job or tenant the stacks. -->
+		{@const waves = wavesAll
+			.map((w) => ({ ...w, layers: w.layers.filter((l) => !q || l.layer_key.toLowerCase().includes(q)) }))
+			.filter((w) => !q || w.layers.length > 0)}
 
 		<!-- How a template change travels: the model in one line, with the live counts at each stage. -->
 		<ol class="pipe" aria-label="How a template change reaches a job" data-testid="template-pipeline">
@@ -137,7 +151,11 @@
 					]}
 				/>
 			{/snippet}
-			{@const shown = stacks.filter((s) => jobFilter === 'all' || s.behind > 0)}
+			{@const shown = stacks.filter(
+				(s) =>
+					(jobFilter === 'all' || s.behind > 0) &&
+					(!q || `${s.tenant_name} ${s.job} ${s.job_label}`.toLowerCase().includes(q)),
+			)}
 			{#if shown.length === 0}
 				<p class="empty">Every job is on the latest tag of every layer it pins.</p>
 			{/if}
@@ -597,6 +615,9 @@
 	}
 
 	/* Rollout waves + tag timelines */
+	.p6-search {
+		min-width: 220px;
+	}
 	.waves {
 		display: grid;
 		gap: 18px;

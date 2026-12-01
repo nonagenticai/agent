@@ -16,6 +16,7 @@
 	import { api, app, guard } from '$lib/app.svelte';
 	import { ApiError } from '$lib/api/errors';
 	import { Resource } from '$lib/load.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canEditChannels, CHANNELS_HINT, writeAttrs } from '$lib/auth/roles';
 	import { sizeLabel } from '$lib/support/attachments';
@@ -39,6 +40,7 @@
 		WEBCHAT_LIMIT_MIN,
 		WEBCHAT_LIMITS,
 		WEBCHAT_TITLE_MAX,
+		WEBCHAT_SUGGESTION_MAX,
 		IDENTITY_DEFAULT_HOURS,
 		IDENTITY_MODES,
 		identityError,
@@ -166,6 +168,15 @@
 			gBusy = false;
 			gCred = {};
 		}
+	}
+
+	// One shared ask-before-act drawer: on a live channel, Send test, Repair, Publish/Unpublish and Disable are
+	// never one click (live audit 2026-12-01).
+	let confirmOpen = $state(false);
+	let confirmAction = $state<{ title: string; body: string; label: string; run: () => void } | null>(null);
+	function ask(title: string, body: string, label: string, run: () => void) {
+		confirmAction = { title, body, label, run };
+		confirmOpen = true;
 	}
 
 	// ---- Telegram test message (D126.2): one fixed text to the binding's test chat ----
@@ -354,7 +365,7 @@
 		}
 	}
 	// ---- web chat panel: display, limits, key rotation ----
-	let display = $state<Required<WebChatDisplay>>({ title: '', greeting: '', colour: '' });
+	let display = $state({ title: '', greeting: '', colour: '', suggestions: '' });
 	/** Limits as typed (empty = the default). */
 	let limits = $state<Record<keyof WebChatLimits, string>>({
 		sessions_per_ip_hour: '',
@@ -394,7 +405,12 @@
 		idHours = i?.session_hours === undefined ? '' : String(i.session_hours);
 		idJwks = i?.jwks?.length ? JSON.stringify(i.jwks, null, 2) : '';
 		const d = b.settings?.display ?? {};
-		display = { title: d.title ?? '', greeting: d.greeting ?? '', colour: d.colour ?? '' };
+		display = {
+			title: d.title ?? '',
+			greeting: d.greeting ?? '',
+			colour: d.colour ?? '',
+			suggestions: (d.suggestions ?? []).join('\n'),
+		};
 		csat = b.settings?.csat_enabled ?? true;
 		wOrigins = (b.settings?.allowed_origins ?? []).join('\n');
 		const att = attachmentSwitches(b.kind, b.settings);
@@ -415,6 +431,12 @@
 		const out: WebChatDisplay = {};
 		for (const k of ['title', 'greeting', 'colour'] as const)
 			if (display[k].trim()) out[k] = display[k].trim();
+		const suggestions = display.suggestions
+			.split('\n')
+			.map((s) => s.trim())
+			.filter(Boolean)
+			.slice(0, WEBCHAT_SUGGESTION_MAX);
+		if (suggestions.length) out.suggestions = suggestions;
 		return out;
 	}
 	function limitsOf(): WebChatLimits {
@@ -554,6 +576,20 @@
 		webhook_error: 'Telegram cannot deliver to the webhook',
 	};
 
+	/** The last webhook error in words (the edge stores Telegram's HTTP code or a transport code). */
+	function webhookErrorText(code: string): string {
+		const m = /^webhook_http_(\d{3})$/.exec(code);
+		if (m) {
+			const n = Number(m[1]);
+			if (n === 404)
+				return 'Telegram says the webhook is not registered (404) — Repair webhook re-registers it';
+			if (n === 401 || n === 403) return `Telegram refused the bot's token (${n})`;
+			return `Telegram answered ${n}`;
+		}
+		if (code === 'timeout' || code === 'webhook_timeout') return 'Telegram did not answer in time';
+		return code;
+	}
+
 	/** The webhook health line of a Telegram binding (B7 T15b). */
 	function webhookDetail(w: BindingWebhook | null): string {
 		if (!w) return 'No report from the channel edge yet.';
@@ -561,7 +597,7 @@
 		if (w.down_reason) parts.push(DOWN_REASON[w.down_reason] ?? w.down_reason);
 		parts.push(w.last_update_at ? `last update ${when(w.last_update_at)}` : 'no update seen');
 		if (w.pending_update_count != null) parts.push(`${w.pending_update_count} pending`);
-		if (w.last_error) parts.push(`last error ${w.last_error} (${when(w.last_error_at)})`);
+		if (w.last_error) parts.push(`last error ${webhookErrorText(w.last_error)} (${when(w.last_error_at)})`);
 		parts.push(`reported ${when(w.observed_at)}`);
 		return parts.join(' · ');
 	}
@@ -691,7 +727,13 @@
 											data-testid="binding-test-message"
 											disabled={!may || testing === b.id}
 											title={hint}
-											onclick={() => sendTest(b)}
+											onclick={() =>
+												ask(
+													'Send a test message?',
+													'It sends a real message to this binding’s chat.',
+													'Send test message',
+													() => void sendTest(b),
+												)}
 										>
 											{testing === b.id ? 'Sending…' : 'Send test message'}
 										</button>
@@ -701,7 +743,13 @@
 											data-testid="binding-webhook-repair"
 											disabled={!may || repairing === b.id}
 											title={hint}
-											onclick={() => repairWebhook(b)}
+											onclick={() =>
+												ask(
+													'Repair the webhook?',
+													'The bot is re-pointed at this edge. Safe to repeat.',
+													'Repair webhook',
+													() => void repairWebhook(b),
+												)}
 										>
 											{repairing === b.id ? 'Repairing…' : 'Repair webhook'}
 										</button>
@@ -713,7 +761,15 @@
 											data-testid={b.env === 'prod' ? 'binding-unpublish' : 'binding-publish'}
 											disabled={pub.disabled || busy === b.id}
 											title={pub.title}
-											onclick={() => setLive(b, b.env !== 'prod')}
+											onclick={() =>
+												ask(
+													b.env === 'prod' ? 'Unpublish this binding?' : 'Publish this binding?',
+													b.env === 'prod'
+														? 'Customers stop reaching it until it is published again.'
+														: 'Customers reach it from now on.',
+													b.env === 'prod' ? 'Unpublish' : 'Publish',
+													() => void setLive(b, b.env !== 'prod'),
+												)}
 										>
 											{b.env === 'prod' ? 'Unpublish' : 'Publish'}
 										</button>
@@ -724,7 +780,15 @@
 										data-testid="binding-toggle"
 										disabled={!may || busy === b.id}
 										title={hint}
-										onclick={() => toggle(b)}
+										onclick={() =>
+											b.enabled
+												? ask(
+														'Disable this binding?',
+														'Customers stop reaching it until it is enabled again.',
+														'Disable',
+														() => void toggle(b),
+													)
+												: void toggle(b)}
 									>
 										{b.enabled ? 'Disable' : 'Enable'}
 									</button>
@@ -979,6 +1043,16 @@
 														maxlength={WEBCHAT_GREETING_MAX}
 														placeholder="Hi! How can we help?"
 														data-testid="widget-greeting"
+														disabled={!may}></textarea>
+												</label>
+												<label class="field">
+													Suggested questions (one per line, at most {WEBCHAT_SUGGESTION_MAX})
+													<textarea
+														class="input"
+														rows="3"
+														bind:value={display.suggestions}
+														placeholder="Where is my parcel?&#10;How do I return an item?"
+														data-testid="widget-suggestions"
 														disabled={!may}></textarea>
 												</label>
 												<label class="field">
@@ -1402,6 +1476,17 @@
 			</p>{/if}
 	</form>
 </section>
+
+<ConfirmDrawer
+	bind:open={confirmOpen}
+	title={confirmAction?.title ?? ''}
+	body={confirmAction?.body}
+	confirmLabel={confirmAction?.label ?? 'Confirm'}
+	onconfirm={() => {
+		confirmOpen = false;
+		confirmAction?.run();
+	}}
+/>
 
 <style>
 	.cb-act {

@@ -13,6 +13,9 @@
 
 	const next = $derived(status.next_release);
 	const tests = $derived(status.tests);
+	// Staff test chats are the other source of test evidence (J17/testCases): a job can have test chats before it has
+	// any validation questions, and the Test card must never say "No tests yet" beside them.
+	const staffTests = $derived(status.open_cases.staff_tests);
 	// What the Test stage says, in plain words: [headline, detail]
 	const testWords = $derived.by((): [string, string] => {
 		const t = tests;
@@ -30,7 +33,9 @@
 			case 'not_run':
 				return ['Not run', 'run it before each release'];
 			default:
-				return ['No tests yet', 'add questions to check the agent'];
+				return staffTests > 0
+					? [plural(staffTests, 'test chat'), 'no validation questions yet']
+					: ['No tests yet', 'add questions to check the agent'];
 		}
 	});
 	const testVariant = $derived(

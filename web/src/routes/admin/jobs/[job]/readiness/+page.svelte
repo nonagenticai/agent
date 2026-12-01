@@ -55,6 +55,11 @@
 	const writer = $derived(canWrite(session, 'job_designer'));
 	const releaser = $derived(canWrite(session, 'release_manager'));
 
+	// The passing-checks expander is a view the reader opened: keep it open across a refetch (a Refresh used to snap it
+	// shut because the native open attribute was re-initialised with the new board). Key it to the subject checked.
+	let passingOpen = $state<Record<string, boolean>>({});
+	const passingKey = (b: ReadinessBoard) => `${of ?? 'release'}:${b.release?.id ?? 'none'}`;
+
 	type Tone = 'ok' | 'warn' | 'err' | 'muted';
 	function areaChip(b: ReadinessBoard, a: ReadinessArea): { text: string; variant: Tone } {
 		const mine = b.gaps.filter((g) => g.area === a.key);
@@ -93,7 +98,10 @@
 		<section class="j3-hero {tone}" data-testid="readiness-verdict" aria-labelledby="j3-verdict">
 			<div class="j3-hero-text">
 				<div class="j3-rel">
-					{#if b.release}
+					{#if of === 'draft'}
+						<span class="muted">Checking the draft — the next cut</span>
+						<a href={jobPath(app.job, '/readiness')}>Check the current release instead</a>
+					{:else if b.release}
 						<span class="muted">Checking</span>
 						<a href={jobPath(app.job, `/release/${b.release.id}`)}>{releaseLabel(b.release.id)}</a>
 						<Chip text={b.release.state} variant={b.release.state === 'current' ? 'ok' : 'accent'} />
@@ -102,6 +110,7 @@
 								approved by {b.release.approved_by_name} on {day(b.release.approved_at)}
 							</span>
 						{/if}
+						<a href={jobPath(app.job, '/readiness?of=draft')}>Check the draft (the next cut) instead</a>
 					{:else}
 						<span class="muted">No release prepared yet · checking your current setup</span>
 					{/if}
@@ -112,7 +121,7 @@
 						Start with “{plain(c.firstFix.title)}”.{#if also > 0}
 							It also fixes {also} other {also === 1 ? 'item' : 'items'}.{/if}
 					</p>
-				{:else if noRelease}
+				{:else if noRelease && of !== 'draft'}
 					<p>Nothing has been prepared for this agent yet.</p>
 				{/if}
 			</div>
@@ -194,7 +203,13 @@
 			</section>
 		{/if}
 
-		<details class="j3-passing" data-testid="readiness-passing">
+		{@const pk = passingKey(b)}
+		<details
+			class="j3-passing"
+			data-testid="readiness-passing"
+			open={passingOpen[pk] ?? false}
+			ontoggle={(e) => (passingOpen[pk] = e.currentTarget.open)}
+		>
 			<summary>{passingSummary(c)}</summary>
 			{#if c.passing.length}
 				<ul>

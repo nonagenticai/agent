@@ -5,7 +5,9 @@
 	// to the job's draft like Operations & routes does (D54) — the test chat runs it at once, Production when a
 	// release is published. Data: jobTools + jobOperations (connectors), procedures (ontology).
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
 	import { api, app } from '$lib/app.svelte';
+	import { setQuery } from '$lib/query';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeAttrs, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -21,6 +23,7 @@
 		choiceValue,
 		EFFECT,
 		ENVS,
+		filterTools,
 		routeChoices,
 		toolRows,
 		toolSummary,
@@ -59,7 +62,9 @@
 	onMount(() => void res.refresh());
 	const writable = $derived(canWrite(session, 'integrations_manager'));
 
-	let filter = $state('all');
+	// The filter lives in the URL (C4-3): a reload keeps it, and a link can point at one view.
+	const filter = $derived(page.url.searchParams.get('tf') ?? 'all');
+	const setFilter = (v: string) => void setQuery({ tf: v === 'all' || !v ? '' : v });
 	let open = $state(false);
 	let selKey = $state<string | null>(null);
 	let pick = $state<Record<Env, string>>({ prod: '', test: '' });
@@ -86,18 +91,6 @@
 	};
 
 	const rowsOf = (d: Data) => toolRows(d.ops, d.tools, d.procs);
-	function shown(rows: ToolRow[]): ToolRow[] {
-		switch (filter) {
-			case 'changes':
-				return rows.filter((r) => r.op.side_effect !== 'R');
-			case 'reads':
-				return rows.filter((r) => r.op.side_effect === 'R');
-			case 'attention':
-				return rows.filter((r) => blocked(r.prod) || blocked(r.test));
-			default:
-				return rows;
-		}
-	}
 	const sel = $derived.by(() => {
 		if (!selKey || res.value.state !== 'ok') return null;
 		return rowsOf(res.value.data).find((r) => r.key === selKey) ?? null;
@@ -167,7 +160,8 @@
 >
 	{#snippet children(d)}
 		{@const rows = rowsOf(d)}
-		{@const sum = toolSummary(rows)}
+		{@const visible = filterTools(rows, filter)}
+		{@const sum = toolSummary(visible)}
 
 		<section class="j25-sum" aria-label="Tools at a glance" data-testid="tools-summary">
 			<div>
@@ -189,6 +183,13 @@
 			</div>
 		</section>
 
+		<p class="j25-explain muted" data-testid="tools-used-note">
+			Tiles and the list below count the same rows: the filter narrows both. “Used by a procedure step” means
+			a procedure step lists the tool; a tool no step lists is still called by the agent itself while it
+			answers, when the agent's toolset allows it — see
+			<a href={jobPath(app.job, '/toolsets')}>Toolsets</a>.
+		</p>
+
 		<div class="j25-bar">
 			<Seg
 				items={[
@@ -197,7 +198,7 @@
 					['reads', 'Reads only'],
 					['attention', 'Cannot run yet'],
 				]}
-				bind:active={filter}
+				bind:active={() => filter, (v) => setFilter(v)}
 				label="Filter tools"
 			/>
 			<span class="muted">
@@ -206,7 +207,7 @@
 		</div>
 
 		<ul class="j25-list" data-testid="tools">
-			{#each shown(rows) as r (r.key)}
+			{#each visible as r (r.key)}
 				{@const fx = EFFECT[r.op.side_effect]}
 				<li class="j25-tool" class:attn={blocked(r.prod)}>
 					<div class="j25-what">
@@ -465,6 +466,10 @@
 		gap: 8px 14px;
 		margin-bottom: 10px;
 		font-size: 13px;
+	}
+	.j25-explain {
+		margin: -4px 0 12px;
+		font-size: 12.5px;
 	}
 	.j25-list {
 		list-style: none;

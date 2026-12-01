@@ -16,13 +16,18 @@
 		children: Snippet<[T]>;
 		/** Text, or a snippet for an empty state with an action. */
 		empty?: string | Snippet;
-		loading?: string;
+		/** Text, or a snippet when a slow load needs to say how long it has waited. */
+		loading?: string | Snippet;
 	} = $props();
 	const v = $derived(resource.value);
 </script>
 
 {#if v.state === 'loading'}
-	<p class="muted" role="status" data-testid="load-loading">{loading}</p>
+	{#if typeof loading === 'string'}
+		<p class="muted" role="status" data-testid="load-loading">{loading}</p>
+	{:else}
+		<div role="status" data-testid="load-loading">{@render loading()}</div>
+	{/if}
 {:else if v.state === 'unavailable'}
 	<Unavailable reason={v.reason} retry={resource.retry} />
 {:else if v.state === 'empty'}

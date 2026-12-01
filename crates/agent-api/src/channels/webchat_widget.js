@@ -176,7 +176,8 @@
     return null;
   }
 
-  /* Only known fields of the expected shape: title <= 60, greeting <= 280, colour #rrggbb. */
+  /* Only known fields of the expected shape: title <= 60, greeting <= 280, colour #rrggbb, at most 4 questions
+     of <= 80 chars each. */
   function cleanDisplay(d) {
     var out = {};
     if (!d || typeof d !== "object") return out;
@@ -184,6 +185,14 @@
     if (typeof d.greeting === "string" && d.greeting.trim()) out.greeting = d.greeting.trim().slice(0, 280);
     var c = typeof d.colour === "string" ? d.colour : d.color;
     if (typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c)) out.colour = c;
+    if (Array.isArray(d.suggestions)) {
+      var s = [];
+      for (var i = 0; i < d.suggestions.length && s.length < 4; i++) {
+        var q = typeof d.suggestions[i] === "string" ? d.suggestions[i].trim() : "";
+        if (q) s.push(q.slice(0, 80));
+      }
+      if (s.length) out.suggestions = s;
+    }
     return out;
   }
 
@@ -225,6 +234,9 @@
     ".assistant{align-self:flex-start;background:var(--them);color:var(--fg);border-bottom-left-radius:4px}" +
     ".who{align-self:flex-start;margin:4px 0 -4px 4px;color:var(--muted);font-size:12px}" +
     ".empty{color:var(--muted);font-size:13px;text-align:center;margin:auto 0}" +
+    ".suggests{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0}" +
+    ".suggest{font:inherit;font-size:13px;padding:6px 10px;border-radius:999px;border:1px solid var(--line);background:var(--them);color:var(--fg);cursor:pointer;text-align:left}" +
+    ".suggest:hover{border-color:var(--accent)}" +
     ".typing{align-self:flex-start;display:flex;gap:4px;padding:10px 12px;background:var(--them);border-radius:12px}" +
     ".typing[hidden]{display:none}" +
     ".typing span{width:6px;height:6px;border-radius:50%;background:var(--muted);animation:b 1.2s infinite ease-in-out}" +
@@ -890,6 +902,21 @@
       var hint = el("div", "empty");
       hint.textContent = "Ask us anything.";
       list.appendChild(hint);
+    }
+    var suggests = state.display && state.display.suggestions;
+    if (suggests && suggests.length && !state.messages.length) {
+      var sbox = el("div", "suggests", { "aria-label": "Suggested questions" });
+      for (var k = 0; k < suggests.length; k++) {
+        (function (q) {
+          var chip = el("button", "suggest", { type: "button" });
+          chip.textContent = q;
+          chip.addEventListener("click", function () {
+            send(q);
+          });
+          sbox.appendChild(chip);
+        })(suggests[k]);
+      }
+      list.appendChild(sbox);
     }
     for (var i = 0; i < state.messages.length; i++) {
       var m = state.messages[i];

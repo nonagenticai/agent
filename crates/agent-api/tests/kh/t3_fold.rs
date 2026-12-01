@@ -1273,8 +1273,11 @@ async fn an_upgrade_lists_packs_a_wildcard_tombstone_excludes_and_does_not_block
         ),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "{b}");
-    let id = b["release"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {b}");
+    let cut = b["cut"]["id"].as_str().expect("cut id");
+    let done = design_contract::wait_cut(&e.app, &f, &tok, cut).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    let id = done["result"]["release"]["id"].as_str().unwrap().to_owned();
 
     // the job's pack rules: two wildcards and one exact tombstone
     for (key, base_hash) in [

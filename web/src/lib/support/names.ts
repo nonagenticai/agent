@@ -8,7 +8,8 @@ export function displayName(
 	conversationId: string,
 ): string {
 	const n = name?.trim();
-	if (n) return n;
+	// The API falls back to the channel's own id as `customer_name`; a raw id is not a name (live audit 2026-12-01).
+	if (n && !/^wc:/i.test(n) && !/^tg-/i.test(n)) return n;
 	const tail = conversationId.slice(-4);
 	if (channel === 'web_chat') return `Web visitor · ${tail}`;
 	const label = (CHANNEL_LABEL as Record<string, string>)[channel] ?? channel;

@@ -29,6 +29,24 @@
 
 	const res = new Resource(() => api().draftValidation());
 	onMount(() => res.refresh());
+	// A stuck load must say so (register C2-2): elapsed seconds, attempt count, and a clear timeout instead of a
+	// forever "Loading…". 8 s is past the 7 s the review already waited with no answer.
+	const LOAD_TIMEOUT_S = 8;
+	let loadStarted = Date.now();
+	let loadElapsed = $state(0);
+	let loadAttempt = $state(1);
+	onMount(() => {
+		const clock = setInterval(() => {
+			if (res.value.state === 'loading') loadElapsed = Math.floor((Date.now() - loadStarted) / 1000);
+		}, 1000);
+		return () => clearInterval(clock);
+	});
+	function retryLoad() {
+		loadAttempt++;
+		loadStarted = Date.now();
+		loadElapsed = 0;
+		void res.refresh();
+	}
 	const base = $derived(`/admin/jobs/${app.job}`);
 
 	function pageLink(id: string): { title: string; href: string | null } {
@@ -66,7 +84,19 @@
 	const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 </script>
 
-<LoadState resource={res}>
+{#snippet loadingGrid()}
+	<p class="muted" data-testid="j17-loading">
+		Loading the draft test grid… {loadElapsed}s · attempt {loadAttempt}
+	</p>
+	{#if loadElapsed >= LOAD_TIMEOUT_S}
+		<p class="j17-load-timeout" role="alert" data-testid="j17-load-timeout">
+			The validation service has not answered after {loadElapsed}s. It may be slow or down — try again.
+		</p>
+		<button class="btn sm" type="button" onclick={retryLoad}>Try again</button>
+	{/if}
+{/snippet}
+
+<LoadState resource={res} loading={loadingGrid}>
 	{#snippet children(v)}
 		{@const run0 = v.runs[0]}
 		{@const results = resultMap(v)}
@@ -674,6 +704,11 @@
 	}
 	.j17-why {
 		margin: 0;
+		font-size: 13px;
+	}
+	.j17-load-timeout {
+		margin: 4px 0;
+		color: var(--warn);
 		font-size: 13px;
 	}
 	.j17-cause {

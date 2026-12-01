@@ -18,6 +18,7 @@
 	} from '$lib/api/types/conversations';
 	import { watchConversation } from '$lib/conversations/feed';
 	import { CHANNEL_LABEL, clock, stamp } from '$lib/conversations/labels';
+	import { displayName } from '$lib/support/names';
 	import { workspaceHref } from '$lib/support/links';
 	import { zoneLabel } from '$lib/support/time';
 	import ConversationPane from '$lib/support/ui/ConversationPane.svelte';
@@ -71,6 +72,11 @@
 			},
 		});
 
+	/** The customer's readable name: a raw channel id (`wc:…`) never reaches the screen (live audit 2026-12-01). */
+	const nameOf = (r: ConsoleConversationRow) => displayName(r.customer_name, r.channel, r.conversation_id);
+	const caseHref = (r: ConsoleConversationRow) =>
+		r.case_id ? `${job}/cases/${encodeURIComponent(r.case_id)}` : null;
+
 	const ROLE: Record<TranscriptRole, string> = {
 		customer: 'Customer',
 		caller: 'Caller',
@@ -110,7 +116,7 @@
 							<tr data-testid="conv-row" data-id={r.conversation_id} data-owner={r.owner.owner}>
 								<td>
 									<button type="button" class="table-action" onclick={() => show(r)}>
-										{r.customer_name ?? r.conversation_id}
+										{nameOf(r)}
 									</button>{#if r.party}<span class="cell-sub" data-testid="conv-party">
 											{partyName(r.party)}{r.party.subject ? ` · ${r.party.subject}` : ''}
 										</span>{/if}{#if r.open_item_id}<span class="cell-sub">
@@ -121,7 +127,9 @@
 									<span class="chip muted">{CHANNEL_LABEL[r.channel] ?? r.channel}</span>
 								</td>
 								<td data-label="Case">
-									<span class="mono">{r.case_id ?? '—'}</span><span class="cell-sub">{r.status}</span>
+									{#if caseHref(r)}<a class="mono" href={caseHref(r)} data-testid="conv-case">
+											{r.case_id}
+										</a>{:else}<span class="mono">—</span>{/if}<span class="cell-sub">{r.status}</span>
 								</td>
 								<td data-label="Answering"><OwnerChip owner={r.owner} meSub={me} /></td>
 								<td data-label="Last message">
@@ -144,7 +152,7 @@
 	{/snippet}
 </LoadState>
 
-<Drawer bind:open title={row ? (row.customer_name ?? 'Conversation') : 'Conversation'} wide>
+<Drawer bind:open title={row ? nameOf(row) : 'Conversation'} wide>
 	{#snippet sub()}
 		{#if row}{CHANNEL_LABEL[row.channel] ?? row.channel} · {row.case_id ?? 'no case'} · {row.status}{/if}
 	{/snippet}

@@ -8,6 +8,7 @@
 	import { onMount } from 'svelte';
 	import { api, app, guard, switchTenant } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
+	import { visibleItems } from '$lib/status/inbox';
 	import { canTenantAdmin, isSuperAdmin, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
 	import { fmt } from '$lib/format';
@@ -47,6 +48,16 @@
 		() => api().inbox(app.job),
 		() => false,
 	);
+	/** The card's subtitle describes the list under it (register B1-3): counting a different feed said "1 urgent"
+	 *  above three items. Blocking = urgent, action = to review; info is neither. The list is role-filtered exactly
+	 *  as the Inbox renders it. */
+	const needsLine = $derived.by(() => {
+		if (box.value.state !== 'ok') return null;
+		const shown = visibleItems(box.value.data.items, session.effectiveRoles);
+		const urgent = shown.filter((i) => i.severity === 'blocking').length;
+		const review = shown.filter((i) => i.severity === 'action').length;
+		return `${urgent} urgent · ${review} to review`;
+	});
 	const audit = new Resource(() => api().tenantAudit({ job: app.job, view: 'changes', limit: 12 }));
 	/** D54 draft ledger: the job's unpublished changes (the refinements node counts them). */
 	let draftCount = $state<number | null>(null);
@@ -191,7 +202,7 @@
 		<Lifecycle status={st} job={app.job} />
 
 		<div class="grid j1-now">
-			<Card title="Needs you" sub="{st.urgent} urgent · {st.review} to review">
+			<Card title="Needs you" sub={needsLine ?? `${st.urgent} urgent · ${st.review} to review`}>
 				{#if box.value.state === 'loading'}
 					<p class="muted">Loading…</p>
 				{:else if box.value.state === 'unavailable'}

@@ -35,8 +35,10 @@ use crate::state::AppState;
 
 /// The JWKS is cached this long.
 const JWKS_TTL: Duration = Duration::from_secs(600);
-/// An unknown `kid` re-fetches the JWKS (key rotation) at most this often.
-const JWKS_MIN_REFRESH: Duration = Duration::from_secs(30);
+/// An unknown `kid` re-fetches the JWKS (key rotation) at most this often. 30 s measured 2026-12-01 as a
+/// ~2-minute 401 window on a fresh rollout (E-1: `jwks_kid_unknown` for a kid the public JWKS carried); 10 s
+/// shortens the window while still bounding junk-`kid` traffic to one fetch per 10 s.
+const JWKS_MIN_REFRESH: Duration = Duration::from_secs(10);
 
 /// Client role (on the `agent` client): acts in any tenant as its admin, and decides signups.
 pub const SUPER_ADMIN: &str = "super_admin";
