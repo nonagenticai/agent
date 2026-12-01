@@ -819,8 +819,8 @@ function verifierProbe() {
     const out = execFileSync(
       'ssh',
       [
-        '-i',
-        env('STRATO_KEY', `${process.env.HOME}/.ssh/strato-vps`),
+        // the operator's own ssh key, named by STRATO_KEY (or the ssh default): never a host path in this repo
+        ...(env('STRATO_KEY') ? ['-i', env('STRATO_KEY')] : []),
         '-o',
         'ConnectTimeout=10',
         strato,

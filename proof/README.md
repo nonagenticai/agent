@@ -182,7 +182,8 @@ One stdout line, `ATTESTATION <json>` (schema `agent-proof/1`), and the same JSO
   attestation carries the refusal otherwise);
 - E-1: a syntactically valid token with an unknown `kid` answers 401 **and** the
   agent-api log names the rejection reason (`token_rejected reason=…`, read over
-  `STRATO`; unset `STRATO` records `not_covered`, never a pass);
+  `STRATO` with the operator's own key named by `STRATO_KEY`; unset `STRATO`
+  records `not_covered`, never a pass);
 - the service generated ≥ 1 feature from the uploaded Gherkin;
 - the Lean model `valid`, no `sorry`/`admit` token, and every `#print axioms` line
   free of `sorryAx` and non-core axioms;
