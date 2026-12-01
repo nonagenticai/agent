@@ -545,7 +545,9 @@
 										{:else if e.kind === 'comment'}
 											<li class="tl-row mech" data-kind="comment">
 												<span class="k">Note</span>
-												<span>{e.text}{#if e.by}<span class="muted"> · {e.by}</span>{/if}</span>
+												<span>
+													{e.text}{#if e.by}<span class="muted"> · {e.by}</span>{/if}
+												</span>
 											</li>
 										{/if}
 									{/each}
