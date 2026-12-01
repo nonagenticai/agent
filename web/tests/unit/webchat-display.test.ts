@@ -5,14 +5,10 @@ import { displayError, WEBCHAT_SUGGESTION_MAX } from '../../src/lib/api/types/co
 
 describe('displayError suggestions', () => {
 	it('accepts up to four short questions', () => {
-		expect(
-			displayError({ suggestions: ['Where is my parcel?', 'How do I return an item?'] }),
-		).toBeNull();
+		expect(displayError({ suggestions: ['Where is my parcel?', 'How do I return an item?'] })).toBeNull();
 	});
 	it('refuses too many, empty or overlong questions', () => {
-		expect(displayError({ suggestions: Array(WEBCHAT_SUGGESTION_MAX + 1).fill('a') })).toMatch(
-			/At most/,
-		);
+		expect(displayError({ suggestions: Array(WEBCHAT_SUGGESTION_MAX + 1).fill('a') })).toMatch(/At most/);
 		expect(displayError({ suggestions: ['   '] })).toMatch(/1 to/);
 		expect(displayError({ suggestions: ['x'.repeat(81)] })).toMatch(/1 to/);
 	});
