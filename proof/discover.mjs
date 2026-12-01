@@ -389,7 +389,9 @@ async function choosePublished(job) {
 async function publishRelease(job) {
   const target = (await api('GET', `/api/jobs/${job}/target`)).json ?? {};
   const status = (await api('GET', `/api/jobs/${job}/releases/status`)).json ?? {};
-  const adopt = (status.newer_pins ?? []).map((p) => ({ layer: p.layer, version: p.latest }));
+  // `adopt_pins` on the release route is the family (layer) names to move to their newest tag; the route derives
+  // the version itself from `latest_tags`. Sending {layer, version} maps is a 400 invalid_body.
+  const adopt = (status.newer_pins ?? []).map((p) => p.layer);
   if (!status.base_changed && !(status.draft_count > 0) && !adopt.length) {
     console.log('[discover] the draft already matches the current release: no cut');
     return { skipped: 'draft_matches_current', status: { base_changed: false, draft_count: 0 } };

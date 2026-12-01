@@ -952,12 +952,32 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     const gateCaseFile = path.join(WORK_DIR, 'package', '.proof-gate-case.json');
     if (existsSync(gateCaseFile)) {
       const recorded = JSON.parse(await readFile(gateCaseFile, 'utf8'));
-      const token = env('PROOF_ADMIN_TOKEN', '') || env('PROOF_SA_TOKEN', '');
-      try {
-        const response = await fetch(
+      let token = env('PROOF_ADMIN_TOKEN', '') || env('PROOF_SA_TOKEN', '');
+      // Person tokens live 300 s; the suite alone runs ~5 min, so the read that follows it is refused by an
+      // expired bearer (measured 2026-12-01). Re-mint once when the credentials are present.
+      const readCase = () =>
+        fetch(
           `${AGENT_URL}/api/jobs/${journey.job}/cases/${encodeURIComponent(recorded.case_id)}`,
           { headers: { authorization: `Bearer ${token}`, 'x-active-tenant-id': journey.tenant } },
         );
+      try {
+        let response = await readCase();
+        if (response.status === 401 && env('PROOF_LOGIN_EMAIL') && env('PROOF_LOGIN_PASSWORD')) {
+          const stdout = execFileSync(
+            process.execPath,
+            [path.join(PROOF_ROOT, 'login-token.mjs')],
+            { env: process.env, encoding: 'utf8' },
+          );
+          const fresh = stdout.trim().split('\n').pop() ?? '';
+          if (/^eyJ\S*\.\S+\.\S+$/.test(fresh)) {
+            token = fresh;
+            response = await readCase();
+          }
+        }
+        if (!response.ok) {
+          // A refused read is not "no verdict": the case may carry one and the caller was not allowed to see it.
+          throw new Error(`reading the case answered HTTP ${response.status}`);
+        }
         const detail = await response.json();
         const gate = (detail.timeline ?? []).find(
           (e) => e.kind === 'gate' && (e.verdicts ?? []).length > 0,

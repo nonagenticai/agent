@@ -111,6 +111,17 @@ Given("I open the customer web chat", async ({ page }) => {
 Given("the tenant's published web chat binding is available", () => {
   if (!J().published?.widget_key)
     notCovered("the job has no published customer web-chat binding");
+  // A refused cut is the platform working as designed (the design is not ready to publish). The scenario is then an
+  // honest gap carrying the refusal, never a contrived pass and never a silent failure: `notCovered` records the
+  // reason in the attestation. Measured 2026-12-01: Demo Retail's release was refused for unfed own-data knowledge
+  // kinds and untested prod routes.
+  const blocked = (
+    J().published_release as { blocked?: { error?: { message?: string } } } | null
+  )?.blocked;
+  if (blocked)
+    notCovered(
+      `the platform refused the release: ${blocked.error?.message ?? JSON.stringify(blocked).slice(0, 300)}`,
+    );
 });
 
 Given(
