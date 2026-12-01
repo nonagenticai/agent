@@ -440,8 +440,16 @@ async function rewriteConfig(pkg) {
     if (!config.includes('use: {')) throw new Error('the generated config has no use: block for baseURL');
     config = config.replace('use: {', `use: { baseURL: '${AGENT_URL}',`);
   }
-  if (NO_SANDBOX && !config.includes('--no-sandbox')) {
-    config = config.replace('use: {', "use: { launchOptions: { args: ['--no-sandbox'] },");
+  // `PROOF_HOST_RESOLVER` ("MAP host ip,MAP host ip,...") hands Chromium its own resolver, for a box whose DNS
+  // path is broken while the site itself is healthy (measured 2026-12-01: a Cloudflare anycast pair dropped all
+  // traffic from this machine while another edge of the same zone answered 200 — never an /etc/hosts edit).
+  const resolver = env('PROOF_HOST_RESOLVER');
+  const args = [
+    ...(NO_SANDBOX ? ['--no-sandbox'] : []),
+    ...(resolver ? [`--host-resolver-rules=${resolver}`] : []),
+  ];
+  if (args.length && !config.includes('--no-sandbox') && !config.includes('--host-resolver-rules')) {
+    config = config.replace('use: {', `use: { launchOptions: { args: ${JSON.stringify(args)} },`);
   }
   await writeFile(file, config);
 }

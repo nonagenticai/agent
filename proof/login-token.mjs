@@ -35,7 +35,11 @@ const { chromium } = require('playwright');
 
 const browser = await chromium.launch({
   headless: true,
-  ...(NO_SANDBOX ? { args: ['--no-sandbox'] } : {}),
+  args: [
+    ...(NO_SANDBOX ? ['--no-sandbox'] : []),
+    // See run.mjs: a broken local DNS path can be bypassed for the run with PROOF_HOST_RESOLVER.
+    ...(env('PROOF_HOST_RESOLVER') ? [`--host-resolver-rules=${env('PROOF_HOST_RESOLVER')}`] : []),
+  ],
 });
 let token = '';
 try {
