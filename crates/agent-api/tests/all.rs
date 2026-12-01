@@ -105,6 +105,7 @@ mod sw9_attachments_staff;
 mod sw9_webchat_attachments;
 mod tenancy;
 mod tenant_channels;
+mod tenant_erase;
 mod tenant_profile;
 mod tenant_templates;
 mod tenants_read;

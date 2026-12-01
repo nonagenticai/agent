@@ -1,0 +1,235 @@
+//! Tenant erasure (owner decision 2026-12-01): the guarded dry run and purge. The coverage test is the important
+//! one: a migration that adds a `tenant_id` table must extend `agent_tenant_tables()`, or this test fails before the
+//! purge silently leaves rows behind.
+use crate::common;
+use crate::common::{TestEnv, insert_tenant, insert_user, json as req, send, super_admin};
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const A: Uuid = Uuid::from_u128(0xaaaa_0000_0000_0000_0000_0000_0000_0001);
+const B: Uuid = Uuid::from_u128(0xbbbb_0000_0000_0000_0000_0000_0000_0002);
+
+async fn archived(db: &PgPool, id: Uuid, name: &str) {
+    insert_tenant(db, id, name).await;
+    sqlx::query(
+        "UPDATE tenants SET status = 'archived', archived_at = now(), suspended_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn store(db: &PgPool, tenant: Uuid, key: &str) {
+    sqlx::query(
+        "INSERT INTO knowledge_store (tenant_id, id, key, label, kind, region, updated_by) \
+         VALUES ($1, $2, $3, $3, 'leaf', 'eu', 'test')",
+    )
+    .bind(tenant)
+    .bind(Uuid::new_v4())
+    .bind(key)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn env_with_allowlist(ids: &[Uuid]) -> TestEnv {
+    let list = ids
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    common::env_with(|v| {
+        v.insert("TENANT_ERASE_ALLOWLIST".into(), list);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_purge_lists_every_table_that_carries_tenant_id() {
+    let e = common::env_with(|_| {}).await;
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT c.table_name FROM information_schema.columns c \
+          WHERE c.table_schema = 'public' AND c.column_name = 'tenant_id' \
+            AND NOT (c.table_name = ANY (agent_tenant_tables())) ORDER BY 1",
+    )
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert!(
+        missing.is_empty(),
+        "tenant tables the purge does not erase: {missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn erasure_is_closed_without_the_allowlist() {
+    let e = common::env_with(|_| {}).await;
+    archived(&e.owner, A, "Erase me").await;
+    let (status, body) = send(
+        &e.app,
+        req(
+            "GET",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "erase_disabled");
+}
+
+#[tokio::test]
+async fn a_dry_run_reports_the_plan_and_writes_nothing() {
+    let e = env_with_allowlist(&[A]).await;
+    archived(&e.owner, A, "Erase me").await;
+    store(&e.owner, A, "a.store").await;
+    insert_user(&e.owner, "erase-a", A, "agent").await;
+    let (status, plan) = send(
+        &e.app,
+        req(
+            "GET",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["tenant_name"], "Erase me");
+    assert_eq!(plan["status"], "archived");
+    assert!(plan["plan_hash"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(plan["members"][0]["delete"], true);
+    assert_eq!(plan["tables"]["knowledge_store"], 1);
+    // Nothing deleted.
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM knowledge_store WHERE tenant_id = $1")
+        .bind(A)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+}
+
+#[tokio::test]
+async fn the_execute_refuses_a_wrong_name_or_a_stale_plan() {
+    let e = env_with_allowlist(&[A]).await;
+    archived(&e.owner, A, "Erase me").await;
+    let (_, plan) = send(
+        &e.app,
+        req(
+            "GET",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            Value::Null,
+        ),
+    )
+    .await;
+    let hash = plan["plan_hash"].as_str().unwrap().to_string();
+    let wrong =
+        json!({"confirm_name": "Erase me?", "confirm_id": A.to_string(), "plan_hash": hash});
+    let (status, body) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            wrong,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "confirm_name_mismatch");
+
+    // A row appears after the dry run: the plan hash no longer matches.
+    store(&e.owner, A, "late.store").await;
+    let stale = json!({"confirm_name": "Erase me", "confirm_id": A.to_string(), "plan_hash": hash});
+    let (status, body) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            stale,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "stale_plan");
+}
+
+#[tokio::test]
+async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
+    let e = env_with_allowlist(&[A]).await;
+    archived(&e.owner, A, "Erase me").await;
+    insert_tenant(&e.owner, B, "Keep me").await;
+    store(&e.owner, A, "a.store").await;
+    store(&e.owner, B, "b.store").await;
+    insert_user(&e.owner, "erase-a", A, "agent").await;
+    insert_user(&e.owner, "keep-b", B, "agent").await;
+
+    let (_, plan) = send(
+        &e.app,
+        req(
+            "GET",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            Value::Null,
+        ),
+    )
+    .await;
+    let body = json!({
+        "confirm_name": "Erase me",
+        "confirm_id": A.to_string(),
+        "plan_hash": plan["plan_hash"],
+    });
+    let (status, out) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            body,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["tenant_id"], A.to_string());
+
+    let tenants: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
+        .bind(A)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(tenants, 0, "the tenant row is gone");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM knowledge_store WHERE tenant_id = $1")
+        .bind(A)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "tenant-owned rows are gone");
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE tenant_id = $1")
+        .bind(A)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(users, 0);
+
+    // The sibling is untouched.
+    let sibling: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM knowledge_store WHERE tenant_id = $1")
+            .bind(B)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(sibling, 1);
+    let sibling_tenant: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
+        .bind(B)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(sibling_tenant, 1);
+}

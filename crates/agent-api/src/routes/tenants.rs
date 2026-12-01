@@ -52,6 +52,10 @@ pub fn routes() -> Router<AppState> {
             "/api/tenants/{tenant_id}/offboard",
             get(get_offboard).post(offboard),
         )
+        .route(
+            "/api/tenants/{tenant_id}/erase",
+            get(crate::tenants::erase::dry_run).post(crate::tenants::erase::execute),
+        )
         .route("/api/tenants/{tenant_id}/users", get(list_users))
         .route(
             "/api/tenants/{tenant_id}/jobs",

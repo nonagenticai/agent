@@ -146,8 +146,10 @@ pub const TENANT: &[&str] = &[
     "tenant.attachment_quota", // SW-9 (owner 2026-10-28: quota_bytes, null = default; super_admin only)
     "tenant.create",           // B1
     "tenant.draft_change",     // B2 T4 (D69: design::track_tenant)
-    "tenant.import",           // B1
-    "tenant.offboard",         // B1
+    "tenant.erase", // owner 2026-12-01 (an archived tenant's rows and identities; journal id, counts)
+    "tenant.erase_dry_run", // owner 2026-12-01 (the plan a super_admin asked for; nothing changed)
+    "tenant.import", // B1
+    "tenant.offboard", // B1
     "tenant.onboarding_update", // spec 17 F-05 (answered and completed counts only; never the answers)
     "tenant.profile_update",    // TJ D124 (old, new)
     "tenant.rename",            // DR (owner 2026-10-23: old_name, new_name)
