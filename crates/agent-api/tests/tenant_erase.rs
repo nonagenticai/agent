@@ -2,6 +2,7 @@
 //! one: a migration that adds a `tenant_id` table must extend `agent_tenant_tables()`, or this test fails before the
 //! purge silently leaves rows behind.
 use crate::common;
+use crate::common::conv;
 use crate::common::{TestEnv, insert_tenant, insert_user, json as req, send, super_admin};
 
 use axum::http::StatusCode;
@@ -168,6 +169,32 @@ async fn the_execute_refuses_a_wrong_name_or_a_stale_plan() {
     assert_eq!(body["error"]["code"], "stale_plan");
 }
 
+/// A job with one published release and one `release_pack_leaf` row: the guard on that table raises on DELETE
+/// (0126), so this is the shape that made the purge fail live (tenant `agent-proof`, 2026-12-01).
+async fn released(db: &PgPool, tenant: Uuid) {
+    let job = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO jobs (tenant_id, id, key, label, pins, created_by) \
+         VALUES ($1, $2, 'erase_job', 'Erase job', '[]', 'test')",
+    )
+    .bind(tenant)
+    .bind(job)
+    .execute(db)
+    .await
+    .unwrap();
+    conv::fake_release(db, tenant, job, "[]").await;
+    sqlx::query(
+        "INSERT INTO release_pack_leaf (tenant_id, job_id, release_id, pin, leaf_id) \
+         VALUES ($1, $2, $3, 'knowledge@1', gen_random_uuid())",
+    )
+    .bind(tenant)
+    .bind(job)
+    .bind(conv::FAKE_RELEASE)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
     let e = env_with_allowlist(&[A]).await;
@@ -177,6 +204,7 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
     store(&e.owner, B, "b.store").await;
     insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
     insert_user(&e.owner, "keep-b", B, "tenant_admin").await;
+    released(&e.owner, A).await;
 
     let (_, plan) = send(
         &e.app,
@@ -234,6 +262,14 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
         .await
         .unwrap();
     assert_eq!(users, 0);
+    // The guarded release history went with the tenant; the trigger that raises on DELETE did not stop it.
+    let leaves: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM release_pack_leaf WHERE tenant_id = $1")
+            .bind(A)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(leaves, 0);
 
     // The sibling is untouched.
     let sibling: i64 =
