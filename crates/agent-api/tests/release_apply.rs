@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use common::design_contract::ContractJob;
+use common::design_contract::{self, ContractJob};
 use common::{TestEnv, get, insert_user, json as req, person, send};
 
 /// Every role in the contract tenant.

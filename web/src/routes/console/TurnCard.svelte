@@ -7,7 +7,11 @@
 	import AnswerSources from '$lib/grounding/AnswerSources.svelte';
 	import { answerText } from '$lib/format';
 
-	let { turn, working = false }: { turn: Turn; working?: boolean } = $props();
+	let {
+		turn,
+		working = false,
+		customerName = null,
+	}: { turn: Turn; working?: boolean; customerName?: string | null } = $props();
 
 	const step = $derived(working ? stepOf(turn) : null);
 	const okOp = (o: string, state: string) =>
@@ -37,7 +41,7 @@
 	</div>
 	{#if turn.customer}
 		<p class="l1-said l1-said-customer">
-			<span class="l1-who">{turn.customer.author}</span>{turn.customer.text}
+			<span class="l1-who">{customerName ?? turn.customer.author}</span>{turn.customer.text}
 		</p>
 	{/if}
 

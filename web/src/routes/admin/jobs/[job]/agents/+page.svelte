@@ -4,20 +4,24 @@
 	// the message path (each step = an agent role, 12 §2.1 / P15 vocabulary), then Production vs Test env config
 	// (D54: Production serves the published release, the Test env serves the draft), then the numbers per agent.
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
 	import { api, app, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
+	import { setQuery } from '$lib/query';
 	import { jobPath } from '$lib/scope';
 	import { ApiError } from '$lib/api/errors';
 	import type { AgentFleet, AgentServing, BusAgent } from '$lib/api/types/runtime';
 	import { busVariant, streamLabel, when } from '$lib/runtime/labels';
 	import {
 		BEHIND,
+		INSTANCE_STATES,
 		ROLES,
 		STEPS,
 		ago,
 		configState,
+		filterInstances,
 		healthOf,
 		heartbeatAge,
 		plural,
@@ -55,6 +59,25 @@
 	function pick(a: BusAgent) {
 		sel = a;
 		open = true;
+	}
+
+	// The instance table's filter lives in the URL (C4-3): a reload keeps it and a link can point at one view.
+	const iq = $derived(page.url.searchParams.get('iq') ?? '');
+	const ist = $derived(page.url.searchParams.get('ist') ?? '');
+	let iqDraft = $state(page.url.searchParams.get('iq') ?? '');
+	let iqTimer: ReturnType<typeof setTimeout> | undefined;
+	const setIst = (v: string) => void setQuery({ ist: v });
+	function onIqInput(e: Event & { currentTarget: HTMLInputElement }) {
+		iqDraft = e.currentTarget.value;
+		clearTimeout(iqTimer);
+		iqTimer = setTimeout(() => {
+			if (iqDraft.trim() !== iq) void setQuery({ iq: iqDraft.trim() });
+		}, 350);
+	}
+	function clearInstFilter() {
+		clearTimeout(iqTimer);
+		iqDraft = '';
+		void setQuery({ iq: '', ist: '' });
 	}
 
 	const KIND: Record<BusAgent['kind'], string> = {
@@ -310,10 +333,16 @@
 								<td class="r" class:j23-warn-num={(a.errors_1h ?? 0) > 0}>{a.errors_1h ?? '—'}</td>
 								<td class="r">{a.restarts_24h ?? '—'}</td>
 								<td>{fleet ? ago(heartbeatAge(a.last_heartbeat, fleet.as_of)) : when(a.last_heartbeat)}</td>
-								<td class="mono">
+								<td
+									class="mono"
+									title="The agent re-reads its config every 30 s and restarts about 5 s later — no action here."
+								>
 									{cfgText(a.prod, 'prod')}<span class="cell-sub j23-cfg-{ps}">{CFG_LABEL[ps]}</span>
 								</td>
-								<td class="mono">
+								<td
+									class="mono"
+									title="The agent re-reads its config every 30 s and restarts about 5 s later — no action here."
+								>
 									{cfgText(a.test, 'test')}<span class="cell-sub j23-cfg-{ts}">{CFG_LABEL[ts]}</span>
 								</td>
 							</tr>
@@ -408,28 +437,73 @@
 			</table>
 		</div>
 
-		<h3>Instances · {sel.instances?.length ?? sel.consumers}</h3>
+		{#if [sel.prod, sel.test].some((s) => s && s.consumers > 0 && !s.read_at)}
+			<p class="note" data-testid="reread-never">
+				<b>Re-read: never.</b> No action here — the agent process re-reads its config every 30 s and the supervisor
+				restarts it on the new config about 5 s later. If a copy has still not re-read after a minute, the platform
+				team is alerted automatically.
+			</p>
+		{/if}
+
+		{@const allInst = sel.instances ?? []}
+		{@const shownInst = filterInstances(allInst, iq, ist)}
+		{@const instFiltering = iq.trim() !== '' || ist !== ''}
+		<h3>
+			Instances · {instFiltering && sel.instances?.length
+				? `${shownInst.length} of ${allInst.length}`
+				: (sel.instances?.length ?? sel.consumers)}
+		</h3>
 		{#if sel.instances?.length}
-			<div class="tbl-wrap">
-				<table class="tbl dense" data-testid="agent-instances">
-					<thead>
-						<tr>
-							<th>Process</th><th>State</th><th>Started</th><th class="r">Restarts</th><th>Heartbeat</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each sel.instances as i (i.name)}
-							<tr>
-								<td class="mono">{i.name}</td>
-								<td>{i.state}</td>
-								<td>{when(i.started_at)}</td>
-								<td class="r" class:j23-warn-num={i.restarts > 0}>{i.restarts}</td>
-								<td>{fleet ? ago(heartbeatAge(i.last_heartbeat, fleet.as_of)) : when(i.last_heartbeat)}</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
+			<div class="j23-inst-filter">
+				<input
+					class="input"
+					type="search"
+					placeholder="Process name…"
+					aria-label="Filter instances by process name"
+					value={iqDraft}
+					oninput={onIqInput}
+					data-testid="instance-filter-q"
+				/>
+				<select
+					class="input"
+					aria-label="Filter instances by state"
+					value={ist}
+					onchange={(e) => setIst(e.currentTarget.value)}
+					data-testid="instance-filter-state"
+				>
+					<option value="">Any state</option>
+					{#each INSTANCE_STATES as s (s)}<option value={s}>{s}</option>{/each}
+				</select>
+				{#if instFiltering}
+					<button type="button" class="btn sm" onclick={clearInstFilter}>Clear filter</button>
+				{/if}
 			</div>
+			{#if shownInst.length}
+				<div class="tbl-wrap">
+					<table class="tbl dense" data-testid="agent-instances">
+						<thead>
+							<tr>
+								<th>Process</th><th>State</th><th>Started</th><th class="r">Restarts</th><th>Heartbeat</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each shownInst as i (i.name)}
+								<tr>
+									<td class="mono">{i.name}</td>
+									<td>{i.state}</td>
+									<td>{when(i.started_at)}</td>
+									<td class="r" class:j23-warn-num={i.restarts > 0}>{i.restarts}</td>
+									<td>{fleet ? ago(heartbeatAge(i.last_heartbeat, fleet.as_of)) : when(i.last_heartbeat)}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{:else}
+				<p class="muted" data-testid="agent-instances-none">
+					No instance matches the filter. Clear it to see all {plural(allInst.length, 'instance')}.
+				</p>
+			{/if}
 		{:else}
 			<p class="muted">No instance details.</p>
 		{/if}
@@ -472,6 +546,16 @@
 		display: grid;
 		gap: 8px;
 		justify-items: start;
+	}
+	.j23-inst-filter {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin: 6px 0 10px;
+	}
+	.j23-inst-filter .input {
+		width: auto;
+		max-width: 280px;
 	}
 	.j23-verdict {
 		display: flex;

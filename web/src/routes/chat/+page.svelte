@@ -11,7 +11,7 @@
 	import { writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
 	import type { ChatEnv, ChatProfile, TestCase } from '$lib/api/types/live';
-	import type { JobSummary, Paged, Tenant } from '$lib/api/types/core';
+	import type { JobSummary, Paged } from '$lib/api/types/core';
 	import type { DraftSummary, JobLanguagesView } from '$lib/api/types/release';
 	import type { JobJourney } from '$lib/api/types/journey';
 	import { LANGUAGE_LABEL } from '$lib/api/types/core';
@@ -56,10 +56,6 @@
 	let title = $state('');
 	let saving = $state(false);
 
-	const tenant = new Resource<Tenant>(
-		() => api().tenant(session.me?.tenant?.id ?? ''),
-		() => false,
-	);
 	const job = new Resource<JobSummary>(
 		() => api().job(app.job),
 		() => false,
@@ -166,10 +162,8 @@
 		answer: m.text,
 		grounding: groundingOf(m),
 	});
-	const brand = $derived(
-		tenant.value.state === 'ok' ? (tenant.value.data.brand ?? tenant.value.data.name) : 'Care',
-	);
-	const agentName = $derived(prof?.agent_name ?? `${brand} Care`);
+	/** The bot's one display name: the job's chat profile — the same source in every surface, never an invented one. */
+	const agentName = $derived(prof?.agent_name ?? 'Agent');
 	const release = $derived(job.value.state === 'ok' ? (job.value.data.current_release?.id ?? null) : null);
 	const rev = $derived(job.value.state === 'ok' ? `r${job.value.data.draft_rev}` : '');
 	const changes = $derived(draft.value.state === 'ok' ? draft.value.data.changes : []);
@@ -227,7 +221,6 @@
 	const releaseHref = $derived(`/admin/jobs/${encodeURIComponent(app.job)}/release`);
 
 	onMount(async () => {
-		void tenant.refresh();
 		void job.refresh();
 		void draft.refresh();
 		void tests.refresh();

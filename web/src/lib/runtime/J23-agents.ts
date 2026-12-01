@@ -1,7 +1,7 @@
 // J23 Agents — page logic: where each bus agent sits in the message path, which agent role it runs as (12 §2.1, the
 // P15 vocabulary), whether it keeps up (lag / pending / heartbeat), and whether it serves the config it should
 // (Production = published release, Test env = draft revision, D54). Owned by the J23 page.
-import type { AgentFleet, AgentServing, BusAgent } from '$lib/api/types/runtime';
+import type { AgentFleet, AgentInstance, AgentServing, BusAgent } from '$lib/api/types/runtime';
 
 export type RoleKey = 'qualifier' | 'procedure' | 'post_gate' | 'assistant';
 
@@ -248,3 +248,18 @@ export const BEHIND: Record<BehindKind, { label: string; means: string; todo: st
 };
 
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** The states an agent instance can report (the J23 drawer filter's select). */
+export const INSTANCE_STATES = ['running', 'restarting', 'stopped'] as const;
+
+/**
+ * One agent's instances (one process each) narrowed by a consumer-name substring and a state (C4-3: a busy agent
+ * runs hundreds). An empty filter — and an unknown state from a hand-edited URL — keeps every row.
+ */
+export function filterInstances(instances: AgentInstance[], q: string, state: string): AgentInstance[] {
+	const needle = q.trim().toLowerCase();
+	const st = (INSTANCE_STATES as readonly string[]).includes(state) ? state : '';
+	return instances.filter(
+		(i) => (!needle || i.name.toLowerCase().includes(needle)) && (!st || i.state === st),
+	);
+}

@@ -224,3 +224,32 @@ export function matrixTotals(m: MatrixRow[]): {
 		misplaced: judged.reduce((n, r) => n + r.misplaced, 0),
 	};
 }
+
+/**
+ * Run `fn` over `items` with at most `limit` in flight, collecting per-item failures instead of aborting the run.
+ * The matrix builds one layer at a time through this: hundreds of parallel `layerRows` calls stalled the page.
+ */
+export async function boundedMap<T, R>(
+	items: readonly T[],
+	limit: number,
+	fn: (item: T) => Promise<R>,
+): Promise<{ results: R[]; errors: { item: T; error: string }[] }> {
+	const results: R[] = [];
+	const errors: { item: T; error: string }[] = [];
+	let next = 0;
+	const worker = async () => {
+		for (;;) {
+			const i = next++;
+			const item = items[i];
+			if (item === undefined) return;
+			try {
+				results.push(await fn(item));
+			} catch (e) {
+				errors.push({ item, error: (e as Error).message });
+			}
+		}
+	};
+	const width = Math.max(1, Math.min(limit, items.length));
+	await Promise.all(Array.from({ length: width }, worker));
+	return { results, errors };
+}

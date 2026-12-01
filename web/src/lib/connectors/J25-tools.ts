@@ -106,6 +106,23 @@ export function toolRows(d: JobOperations, tools: JobTool[], procs: ProcedureVie
 /** A tool that cannot run for someone on that env (not counting "not offered", which is a choice). */
 export const blocked = (c: Cell) => !c.runs && c.state !== 'not_offered';
 
+/** The list filters of J25 (URL-backed on the page): all, writes, reads, or blocked on either env. */
+export type ToolFilter = 'all' | 'changes' | 'reads' | 'attention';
+
+/** What the tool list shows for one filter — the same array feeds the tiles and the list (one source). */
+export function filterTools(rows: ToolRow[], filter: string): ToolRow[] {
+	switch (filter as ToolFilter) {
+		case 'changes':
+			return rows.filter((r) => r.op.side_effect !== 'R');
+		case 'reads':
+			return rows.filter((r) => r.op.side_effect === 'R');
+		case 'attention':
+			return rows.filter((r) => blocked(r.prod) || blocked(r.test));
+		default:
+			return rows;
+	}
+}
+
 export function toolSummary(rows: ToolRow[]): {
 	total: number;
 	required: number;

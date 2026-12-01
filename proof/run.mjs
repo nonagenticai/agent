@@ -114,9 +114,10 @@ const REQUIRED_IDS = {
   'RV-D1': WATCH_TITLE,
   'RV-C32': LANE_TITLE,
 };
-// Direct live checks, not Playwright scenarios: RV-CUT (the cut is a durable background job through the public edge)
-// and RV-CUTC (a repeated identical cut is served by the durable compile cache). Their results are asserted below.
-const DIRECT_IDS = new Set(['RV-CUT', 'RV-CUTC']);
+// Direct live checks, not Playwright scenarios: RV-CUT (the cut is a durable background job through the public edge),
+// RV-CUTC (a repeated identical cut is served by the durable compile cache) and RV-LAT1 (the admin surfaces answer
+// inside the register's budgets). Their results are asserted below.
+const DIRECT_IDS = new Set(['RV-CUT', 'RV-CUTC', 'RV-LAT1']);
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
     .split(/[;,]/)
@@ -276,6 +277,43 @@ async function cutProof(journey) {
   }
   const second = first.ok ? await attempt() : null;
   return { first, second };
+}
+
+/**
+ * RV-LAT1: the admin surfaces answer inside the review's budgets once the cut has warmed the compile cache. Server
+ * time, 3 runs each, median: the page's data wait is what made /admin 10 s in the review (one cold compile per
+ * replica); the browser adds little on top of it.
+ */
+async function latencyProof(journey) {
+  const token = await liveToken(journey);
+  const headers = { authorization: `Bearer ${token}`, 'x-active-tenant-id': journey.tenant };
+  const targets = [
+    ['admin home', '/api/tenant/home', 4000],
+    ['operations matrix', `/api/jobs/${journey.job}/operations`, 3000],
+    ['validation grid', `/api/jobs/${journey.job}/validation`, 3000],
+    ['systems list', '/api/connections/systems', 3000],
+  ];
+  const checks = {};
+  const failures = [];
+  for (const [name, path, budget] of targets) {
+    const times = [];
+    for (let i = 0; i < 3; i += 1) {
+      const t0 = Date.now();
+      const response = await fetch(`${AGENT_URL}${path}`, { headers });
+      const ms = Date.now() - t0;
+      times.push(response.status === 200 ? ms : null);
+      await response.arrayBuffer().catch(() => {});
+    }
+    const answered = times.filter((t) => t !== null).sort((a, b) => a - b);
+    const median = answered.length ? answered[Math.floor(answered.length / 2)] : null;
+    checks[name] = { median_ms: median, budget_ms: budget, runs: times };
+    if (median === null || median > budget) {
+      failures.push(
+        `latency (RV-LAT1): ${name} median ${median ?? 'no answer'} ms (budget ${budget} ms; runs ${times.join(', ')})`,
+      );
+    }
+  }
+  return { checks, ok: failures.length === 0, failures };
 }
 
 async function fetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 60_000 } = {}) {
@@ -1237,6 +1275,17 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     } else if (c.second.cache_source !== 'l2') {
       failures.push(`cut (RV-CUTC): the repeated cut's compile cache was ${c.second.cache_source ?? 'unreported'} (needs l2, the durable cache)`);
     }
+  }
+  // RV-LAT1 runs after the cut probes, so the cache the cut warmed is what the surfaces are measured on.
+  try {
+    attestation.latency = await latencyProof(journey);
+  } catch (error) {
+    attestation.latency = { error: error.message };
+  }
+  if (required.some((r) => r.id === 'RV-LAT1')) {
+    const l = attestation.latency;
+    if (!l?.checks) failures.push(`latency (RV-LAT1): ${l?.error ?? 'no result'}`);
+    else failures.push(...l.failures);
   }
 
   // KT-1: every required knowledge kind of the demo job resolves (its own store is fed, or a live pack). The

@@ -63,7 +63,15 @@
 								<tr data-testid="industry-{i.industry}">
 									<td><a href={i.href}>{i.label}</a></td>
 									<td><span class="chip {STATUS_CHIP[i.status]}">{i.status}</span></td>
-									<td class="mono">{i.tag ?? '—'}</td>
+									<td class="mono">
+										{#if i.grids.length > 1 && i.grids.some((d) => d.tag)}
+											<!-- No industry-level grid: the tag lives on each department grid, so show those instead of a
+											     dash beside a status that says "tagged" (register A3-2). -->
+											{#each i.grids as d (d.department ?? '')}{#if d.tag}<span class="chip">
+														{d.label}: {d.tag}
+													</span>{/if}{/each}
+										{:else}{i.tag ?? '—'}{/if}
+									</td>
 									<td>
 										{#if i.grids.some((d) => d.department)}
 											{#each i.grids as d (d.department ?? '')}
@@ -78,7 +86,14 @@
 										{:else}<span class="muted">—</span>{/if}
 									</td>
 									<td class="r">{i.activities}</td>
-									<td class="r" class:red={i.red > 0} data-testid="red-{i.industry}">{i.red || '—'}</td>
+									<td class="r" class:red={i.red > 0} data-testid="red-{i.industry}">
+										{#if i.red > 0}
+											{@const redDest = i.grids.find((d) => d.red > 0) ?? null}
+											{#if redDest}<a href={redDest.href} title="Open the grid with red findings">
+													{i.red}
+												</a>{:else}{i.red}{/if}
+										{:else}—{/if}
+									</td>
 								</tr>
 							{/each}
 						</tbody>

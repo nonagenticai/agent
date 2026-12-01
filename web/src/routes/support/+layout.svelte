@@ -1,7 +1,8 @@
 <script lang="ts">
 	// `/support` — the staff workspace (SW T10): inbox 320 px | conversation | context 360 px. One tenant stream
 	// (`SupportApi.events()`) feeds the inbox, the presence line and the open conversation (routed by job +
-	// conversation id); if it drops, a banner shows and the inbox is polled every 10 s until it is back. The URL
+	// conversation id); if it drops, a banner shows, the inbox is polled every 10 s and the stream is retried with an
+	// exponential, jittered backoff until it is back. The URL
 	// names the conversation: `/support/{job}/c/{conversationId}` (SW-8). Keyboard: J/K, T, R, N, E, H, `/`.
 	// Every member may open it (SW-7); writes are gated by role and stay visible, disabled with the reason.
 	import { tick, untrack, type Snippet } from 'svelte';
@@ -19,6 +20,7 @@
 		Episode,
 	} from '$lib/api/types/support';
 	import { createInbox, dueOf, isDenied, rowKey, slaOf } from '$lib/support/inbox.svelte';
+	import { backoffDelay } from '$lib/support/backoff';
 	import { clearDrafts } from '$lib/support/drafts';
 	import { bindKeys } from '$lib/support/keys';
 	import { phonePane, watchLayout, type Layout } from '$lib/support/layout';
@@ -116,6 +118,8 @@
 			let stopped = false;
 			let ctl: AbortController | null = null;
 			let retry: ReturnType<typeof setTimeout> | null = null;
+			/** Failed reconnects since the stream last opened; the retry delay doubles (capped, jittered). */
+			let attempt = 0;
 			const run = async () => {
 				retry = null;
 				// Each run owns its controller: a superseded run (Reconnect now) ends without touching the state.
@@ -129,6 +133,7 @@
 							if (myCtl !== ctl) return;
 							// The FIRST open too: a message that landed between the pane's transcript read and the
 							// stream opening was never framed, so the open conversation reads once more.
+							attempt = 0;
 							if (!streamDown) return resync();
 							streamDown = false;
 							inbox.stopPolling();
@@ -146,14 +151,16 @@
 					/* 503 stream_unavailable, network: handled below */
 				}
 				if (stopped || myCtl !== ctl || inbox.denied) return;
-				// The stream ended or never opened: say so, poll (the open conversation resyncs too), retry in 10 s.
+				// The stream ended or never opened: say so, poll (the fallback data path; the open conversation resyncs
+				// too), and retry on a growing, jittered delay — a fixed cadence hammers an edge that is already failing.
 				streamDown = true;
 				lastSync = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 				inbox.startPolling(10_000, resync);
-				retry = setTimeout(run, 10_000);
+				retry = setTimeout(run, backoffDelay(attempt++));
 			};
 			reconnect = () => {
 				if (retry) clearTimeout(retry);
+				attempt = 0;
 				ctl?.abort();
 				void run();
 			};
@@ -213,6 +220,10 @@
 	const itemId = $derived(owner?.item_id ?? row?.item_id ?? episodes.at(-1)?.item_id ?? null);
 	const caseLabel = $derived(
 		episodes.find((e) => e.item_id === owner?.item_id)?.case_id ?? conv?.case_id ?? null,
+	);
+	/** The case opens on its page (J20); the workspace shows its id as a link, never as plain text. */
+	const caseHref = $derived(
+		caseLabel && job ? `/admin/jobs/${encodeURIComponent(job)}/cases/${encodeURIComponent(caseLabel)}` : null,
 	);
 	const due = $derived(row ? dueOf(row) : null);
 	const sla = $derived(row ? slaOf(row, now) : null);
@@ -539,7 +550,9 @@
 						</button>
 					{/if}
 					<span class="meta">
-						{#if caseLabel}<span class="case">{caseLabel}</span>{/if}
+						{#if caseLabel && caseHref}<a class="case" href={caseHref} data-testid="case-link">
+								{caseLabel}
+							</a>{:else if caseLabel}<span class="case">{caseLabel}</span>{/if}
 						{#if row?.state}<span class="chip muted">{stateWord(row.state)}</span>{/if}
 						{#if due}
 							<span class="due" class:breached={sla === 'breached'} class:risk={sla === 'at_risk'}>

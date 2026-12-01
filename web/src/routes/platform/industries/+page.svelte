@@ -79,6 +79,8 @@
 	const all = $derived(data.value.state === 'ok' ? data.value.data : null);
 	let picked = $state('');
 	const current = $derived(all?.items.find((i) => i.industry === picked) ?? null);
+	// A3-2: the table had no way to find an industry (there are dozens).
+	let search = $state('');
 
 	const KEY_RE = /^[a-z][a-z0-9_]{0,63}$/;
 	const keyOf = (label: string) =>
@@ -226,34 +228,47 @@
 
 			<Card title="Industries" sub="Pick one to edit it, its departments and its knowledge.">
 				{#if d.items.length}
-					<div class="tbl-wrap">
-						<table class="tbl" data-testid="industries">
-							<thead>
-								<tr><th>Industry</th><th>Departments</th><th>Status</th><th>In use</th><th></th></tr>
-							</thead>
-							<tbody>
-								{#each d.items as i (i.industry)}
-									{@const st = status(i)}
-									<tr class:on={picked === i.industry}>
-										<td><strong>{i.label}</strong> <span class="mono muted">{i.industry}</span></td>
-										<td>{i.departments.filter((x) => !x.retired_at).length}</td>
-										<td><Chip text={st.text} variant={st.variant} /></td>
-										<td>{usage(i.jobs)}</td>
-										<td>
-											<button
-												class="btn sm"
-												type="button"
-												aria-pressed={picked === i.industry}
-												onclick={() => (picked = picked === i.industry ? '' : i.industry)}
-											>
-												{picked === i.industry ? 'Close' : 'Open'}
-											</button>
-										</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
-					</div>
+					<input
+						class="input ind-search"
+						type="search"
+						placeholder="Search industries…"
+						aria-label="Search industries by name or key"
+						bind:value={search}
+					/>
+					{@const q = search.trim().toLowerCase()}
+					{@const shown = d.items.filter((i) => `${i.label} ${i.industry}`.toLowerCase().includes(q))}
+					{#if shown.length}
+						<div class="tbl-wrap">
+							<table class="tbl" data-testid="industries">
+								<thead>
+									<tr><th>Industry</th><th>Departments</th><th>Status</th><th>In use</th><th></th></tr>
+								</thead>
+								<tbody>
+									{#each shown as i (i.industry)}
+										{@const st = status(i)}
+										<tr class:on={picked === i.industry}>
+											<td><strong>{i.label}</strong> <span class="mono muted">{i.industry}</span></td>
+											<td>{i.departments.filter((x) => !x.retired_at).length}</td>
+											<td><Chip text={st.text} variant={st.variant} /></td>
+											<td>{usage(i.jobs)}</td>
+											<td>
+												<button
+													class="btn sm"
+													type="button"
+													aria-pressed={picked === i.industry}
+													onclick={() => (picked = picked === i.industry ? '' : i.industry)}
+												>
+													{picked === i.industry ? 'Close' : 'Open'}
+												</button>
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{:else}
+						<p class="muted" data-testid="industries-no-match">No industry matches “{search.trim()}”.</p>
+					{/if}
 				{:else}
 					<p class="muted">No industries yet: create the first one below.</p>
 				{/if}
@@ -458,6 +473,10 @@
 />
 
 <style>
+	.ind-search {
+		max-width: 320px;
+		margin: 0 0 10px;
+	}
 	.ind-grid {
 		display: grid;
 		gap: 16px;

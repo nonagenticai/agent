@@ -20,7 +20,7 @@
 	import { OBJECT_FIELDS, OPS, STAGE_KEYS, STAGE_LABEL, objectKey, opLabel } from '$lib/journey/catalogue';
 	import {
 		derivedOutputs,
-		priorRowSum,
+		priorRowSumWith,
 		ruleChecklist,
 		stageLoad,
 		type RuleStatus,
@@ -216,18 +216,45 @@
 	}
 
 	// ---- priors ----
+	// Edited locally, saved together (register A3-2: a prior used to commit on blur, with no way to review or undo a
+	// mis-typed weight before it became a draft revision).
+	let pendingPriors = $state<Record<string, number>>({});
+	const priorKey = (t: ThemeKey, s: StageKey) => `${t}\u0000${s}`;
+	const pendingPriorCount = $derived(Object.keys(pendingPriors).length);
 	function priorOf(j: IndustryJourney, t: ThemeKey, s: StageKey) {
-		return j.priors.find((p) => p.theme === t && p.stage === s)?.weight ?? 0;
+		return pendingPriors[priorKey(t, s)] ?? j.priors.find((p) => p.theme === t && p.stage === s)?.weight ?? 0;
 	}
-	async function setPrior(t: ThemeKey, s: StageKey, e: Event) {
-		const el = e.currentTarget as HTMLInputElement;
-		const w = Number(el.value);
-		const ok = await guard(
-			() => api().setThemeStagePrior(industry, t, s, w, selectedDepartment()),
-			w === 0 ? 'Prior removed.' : `Prior ${t} → ${s} = ${w}.`,
+	/** The row's Σ as it would be after Save: pending edits count, so the warning follows what you see. */
+	function priorRowTotal(j: IndustryJourney, t: ThemeKey) {
+		return priorRowSumWith(
+			j.priors,
+			j.stages.map((s) => s.key),
+			t,
+			pendingPriors,
 		);
+	}
+	function editPrior(t: ThemeKey, s: StageKey, e: Event) {
+		const w = Number((e.currentTarget as HTMLInputElement).value);
+		pendingPriors = { ...pendingPriors, [priorKey(t, s)]: Number.isFinite(w) ? w : 0 };
+	}
+	function undoPriors() {
+		pendingPriors = {};
+	}
+	async function savePriors() {
+		const n = pendingPriorCount;
+		if (!n) return;
+		const entries = Object.entries(pendingPriors);
+		const ok = await guard(
+			async () => {
+				for (const [k, w] of entries) {
+					const [t, s] = k.split('\u0000') as [ThemeKey, StageKey];
+					await api().setThemeStagePrior(industry, t, s, w, selectedDepartment());
+				}
+			},
+			`Saved ${n} prior ${n === 1 ? 'change' : 'changes'}.`,
+		);
+		if (ok) pendingPriors = {};
 		await res.refresh();
-		if (!ok) el.focus();
 	}
 	const RULE_CHIP: Record<RuleStatus, [string, string]> = {
 		pass: ['Pass', 'ok'],
@@ -495,6 +522,26 @@
 					title="Theme → stage priors"
 					sub="Where does a customer in each theme usually stand? Each row is a distribution over stages (sums to 1) and is the GS gate's prior (11§4.3.1). Darker = more likely; 0 removes the row."
 				>
+					<div class="row priors-actions" data-testid="priors-actions">
+						<button
+							class="btn primary sm"
+							type="button"
+							disabled={!pendingPriorCount}
+							onclick={() => void savePriors()}
+						>
+							Save {pendingPriorCount
+								? `${pendingPriorCount} prior ${pendingPriorCount === 1 ? 'change' : 'changes'}`
+								: 'priors'}
+						</button>
+						<button class="btn sm" type="button" disabled={!pendingPriorCount} onclick={undoPriors}>
+							Undo
+						</button>
+						<span class="muted small">
+							{pendingPriorCount
+								? 'Nothing is saved yet: review the weights, then Save.'
+								: 'Saved priors are live draft rows; a mistyped weight only changes when you Save here.'}
+						</span>
+					</div>
 					<div class="priors">
 						<MatrixTable
 							rows={j.themes}
@@ -505,7 +552,7 @@
 							caption="Theme to stage priors"
 						>
 							{#snippet rowHeader(t)}
-								{@const sum = priorRowSum(j, t.key)}
+								{@const sum = priorRowTotal(j, t.key)}
 								<span class="cell-title">{t.label}</span><span class="cell-sub">
 									escalation {t.escalation_weight} ·
 									<span
@@ -529,7 +576,8 @@
 									value={w}
 									style="--w:{w}"
 									class:zero={w === 0}
-									onchange={(e) => setPrior(t.key, s.key, e)}
+									class:pending={pendingPriors[priorKey(t.key, s.key)] !== undefined}
+									onchange={(e) => editPrior(t.key, s.key, e)}
 								/>
 							{/snippet}
 						</MatrixTable>
@@ -974,6 +1022,15 @@
 	}
 	.prior.zero {
 		color: var(--faint);
+	}
+	.prior.pending {
+		outline: 2px solid var(--warn);
+		outline-offset: 1px;
+	}
+	.priors-actions {
+		gap: 8px;
+		align-items: center;
+		margin-bottom: 8px;
 	}
 	.empty p {
 		margin: 0 0 8px;

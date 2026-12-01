@@ -7,7 +7,9 @@
 	import '$lib/phone-stack.css';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { page as url } from '$app/state';
 	import { api, app } from '$lib/app.svelte';
+	import { setQuery } from '$lib/query';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeAttrs, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -17,10 +19,12 @@
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
+	import Seg from '$lib/ui/Seg.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Meter from '$lib/ui/Meter.svelte';
 	import { checkTarget, shortFp, targetLabel } from '$lib/connectors/ops';
+	import { queryCatalogue, type CatalogueSort } from '$lib/connectors/catalogue-query';
 	import { STATUS_TEXT, t3Summary } from '$lib/connectors/instances';
 	import {
 		blockers,
@@ -183,6 +187,23 @@
 	const statusVariant = (s: ConnectorInstance['status']) =>
 		s === 'ok' ? 'ok' : s === 'untested' || s === 'draft_template' ? 'warn' : 'err';
 	const connectedKeys = $derived(new Set(instances.map((i) => `${i.template_key}@${i.template_version}`)));
+
+	// ---- catalogue search & sort (URL-backed: a reload keeps both, B4-3) ----
+	const catQ = $derived(url.url.searchParams.get('cq') ?? '');
+	const catSort = $derived<CatalogueSort>(url.url.searchParams.get('cs') === 'label' ? 'label' : 'fit');
+	let catText = $state(url.url.searchParams.get('cq') ?? '');
+	let catTimer: ReturnType<typeof setTimeout> | undefined;
+	function onCatInput() {
+		clearTimeout(catTimer);
+		catTimer = setTimeout(() => {
+			if (catText.trim() !== catQ) void setQuery({ cq: catText.trim() });
+		}, 250);
+	}
+	const clearCat = () => {
+		catText = '';
+		void setQuery({ cq: '' });
+	};
+	const visibleCatalogue = $derived(queryCatalogue(catalogueRows, catQ, catSort));
 </script>
 
 <PageHead
@@ -406,13 +427,43 @@
 					yet — look for “fills” below.
 				</p>
 			{/if}
+			<div class="t10-catbar">
+				<label class="field">
+					<span class="label">Search the catalogue</span>
+					<input
+						class="input"
+						type="search"
+						placeholder="Label, template key, vendor or operation"
+						bind:value={catText}
+						oninput={onCatInput}
+						data-testid="catalogue-search"
+					/>
+				</label>
+				<div class="field">
+					<span class="label">Sort</span>
+					<Seg
+						label="Sort the catalogue"
+						items={[
+							['fit', 'Best fit'],
+							['label', 'A–Z'],
+						]}
+						bind:active={() => catSort, (v) => void setQuery({ cs: v === 'label' ? 'label' : '' })}
+					/>
+				</div>
+				{#if catQ}
+					<span class="muted">
+						{visibleCatalogue.length} of {catalogueRows.length} templates match “{catQ}”.
+						<button class="btn sm" type="button" onclick={clearCat}>Clear</button>
+					</span>
+				{/if}
+			</div>
 			<div class="tbl-wrap ph-stack">
 				<table class="tbl" data-testid="catalogue">
 					<thead>
 						<tr><th>System</th><th>Covers your required ops</th><th>Auth</th><th>Status</th><th></th></tr>
 					</thead>
 					<tbody>
-						{#each page.items as row (row.scope + row.key + row.version)}
+						{#each visibleCatalogue as row (row.scope + row.key + row.version)}
 							{@const fills = row.key === 'generic_rest' ? [] : fillsGaps(row, gaps)}
 							<tr>
 								<td>
@@ -467,6 +518,17 @@
 										</button>
 									{:else}
 										<a class="btn sm" href="/admin/connections/templates">Build a template</a>
+									{/if}
+								</td>
+							</tr>
+						{:else}
+							<tr>
+								<td colspan="5" class="muted">
+									{#if catQ}
+										No template matches “{catQ}”.
+										<button class="btn sm" type="button" onclick={clearCat}> Clear search </button>
+									{:else}
+										No templates available.
 									{/if}
 								</td>
 							</tr>
@@ -817,6 +879,18 @@
 		padding: 10px 16px;
 		font-size: 13px;
 		border-bottom: 1px solid var(--line-2);
+	}
+	.t10-catbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-end;
+		gap: 10px 16px;
+		padding: 10px 16px;
+		border-bottom: 1px solid var(--line-2);
+	}
+	.t10-catbar .field {
+		margin: 0;
+		min-width: 240px;
 	}
 	@media (max-width: 900px) {
 		.t10-model {

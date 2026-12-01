@@ -16,6 +16,7 @@
 	import { fmt } from '$lib/format';
 	import { CHANNEL_LABEL, clock, stamp } from '$lib/conversations/labels';
 	import { zoneLabel } from '$lib/support/time';
+	import { customerTurns } from '$lib/support/transcript';
 	import { watchConversation } from '$lib/conversations/feed';
 	import { workspaceHref } from '$lib/support/links';
 	import ConversationPane from '$lib/support/ui/ConversationPane.svelte';
@@ -52,6 +53,30 @@
 		() => api().caseDetail(id),
 		() => false,
 	);
+	/**
+	 * The turns figure is read off the conversation's transcript (a turn = a customer message), so it cannot say
+	 * "0 turns" beside visible messages when the case timeline carries none (CS-101, live audit 2026-12-01). Null
+	 * while the transcript has not loaded: the timeline's own turn count stands in.
+	 */
+	let transcriptTurns = $state<number | null>(null);
+	$effect(() => {
+		const v = detail.value;
+		const conv = v.state === 'ok' ? v.data.case.conversation_id : null;
+		if (!conv) {
+			transcriptTurns = null;
+			return;
+		}
+		let live = true;
+		api()
+			.transcript(app.job, conv)
+			.then((t) => {
+				if (live) transcriptTurns = customerTurns(t.messages);
+			})
+			.catch(() => {});
+		return () => {
+			live = false;
+		};
+	});
 	const overview = new Resource(
 		() => api().jobOverview(),
 		() => false,
@@ -336,7 +361,8 @@
 				<!-- 3b. The same conversation turn by turn, with the machinery between the messages. -->
 				<Card
 					title="Turn by turn"
-					sub="{turns.length} turns · {d.timeline.length} steps · times from the first message"
+					sub="{transcriptTurns ?? turns.length} turns · {d.timeline
+						.length} steps · times from the first message"
 				>
 					<ol class="turns" data-testid="timeline">
 						{#each turns as t (t.n)}
@@ -372,21 +398,21 @@
 									{/if}
 									{#each t.steps as e, i (i)}
 										{#if e.kind === 'gate'}
-											{@const low = [...(e.verdicts ?? [])].sort((a, b) => a.confidence - b.confidence)[0]}
+											<!-- A structured block, not a run-on <details>: verdict + latency on the head, every
+											     verdict row with its question label visible (CS-95, live audit 2026-12-01). -->
 											<li class="tl-row mech" data-kind="gate">
-												<details>
-													<summary>
+												<div class="gate-block">
+													<div class="gate-head">
 														<span class="k">Gate</span>
 														<b>{GATE_POINT[e.point]}</b>
 														<Status
 															word={e.verdict === 'pass' ? 'ok' : e.verdict === 'block' ? 'err' : 'warn'}
 															label={e.verdict}
 														/>
-														{#if low}<span class="cell-sub">
-																lowest {low.label}
-																{low.confidence.toFixed(2)}
-															</span>{/if}
-													</summary>
+														<span class="cell-sub mono" data-testid="gate-latency">
+															{fmt.ms(e.latency_ms)}
+														</span>
+													</div>
 													<div class="tbl-wrap verdicts-wrap ph-stack">
 														<table class="tbl dense verdicts">
 															<thead>
@@ -415,8 +441,7 @@
 															</tbody>
 														</table>
 													</div>
-													<span class="cell-sub mono">{fmt.ms(e.latency_ms)}</span>
-												</details>
+												</div>
 												{#if e.note}<p class="note">{e.note}</p>{/if}
 											</li>
 										{:else if e.kind === 'qualified'}
@@ -991,6 +1016,25 @@
 	.verdicts-wrap {
 		max-width: 640px;
 		margin-top: 6px;
+	}
+	.gate-block {
+		margin: 4px 0;
+		padding: 8px 10px;
+		border: 1px solid var(--line);
+		border-radius: var(--r);
+		background: var(--panel);
+	}
+	.gate-head {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		align-items: center;
+	}
+	.gate-head .k {
+		color: var(--muted);
+		font-size: 11px;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
 	}
 	.verdicts td {
 		overflow-wrap: anywhere;

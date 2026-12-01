@@ -31,6 +31,7 @@
 	import type { ConversationChannel, ConversationFrame } from '$lib/api/types/conversations';
 	import { workspaceHref } from '$lib/support/links';
 	import { displayName } from '$lib/support/names';
+	import { typedHandoverReason } from '$lib/support/transcript';
 	import OwnerChip from '$lib/support/ui/OwnerChip.svelte';
 	import VerifiedChip from '$lib/support/ui/VerifiedChip.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
@@ -266,6 +267,7 @@
 			<ul class="l1-needs-list">
 				{#each needs as c (c.case.case_id)}
 					{@const a = attentionOf(c)!}
+					{@const typed = a.kind === 'handover' ? typedHandoverReason(c.events) : null}
 					<li class="l1-need {a.severity}" class:sel={selected?.case.case_id === c.case.case_id}>
 						<div class="l1-need-top">
 							<b>{a.title}</b>
@@ -276,6 +278,7 @@
 							<span class="l1-env {c.case.env}">{c.case.env === 'prod' ? 'prod' : 'test · draft'}</span>
 						</span>
 						<span class="l1-need-hint">{a.hint}</span>
+						{#if typed}<span class="l1-need-typed" data-testid="needs-typed-reason">“{typed}”</span>{/if}
 						<div class="l1-need-act">
 							<a class="btn sm primary" href={wsHref(c)}>Open in workspace</a>
 							<button type="button" class="btn sm" onclick={() => pick(c)}>Watch</button>
@@ -404,7 +407,11 @@
 
 				<ol class="l1-turns" aria-label="Turns">
 					{#each turns as t, i (t.n)}
-						<TurnCard turn={t} working={p === 'working' && i === turns.length - 1} />
+						<TurnCard
+							turn={t}
+							working={p === 'working' && i === turns.length - 1}
+							customerName={customerOf(c)}
+						/>
 					{/each}
 				</ol>
 			{:else}
