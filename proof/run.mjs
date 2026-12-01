@@ -79,6 +79,7 @@ const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const PUBLISHED_TITLE = WEBCHAT_TITLES[4];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
 const RELEASE_VERDICT_TITLE = 'The journey quotes the release gate instead of its own count';
+const LANE_TITLE = 'A lane\'s "more" expands it in place';
 const WATCH_TITLE = 'Watch brings the conversation detail into view';
 const CREDENTIAL_TITLE = 'The credential keys card names a current key per configured keyring';
 const ONBOARDING_TITLE = 'The workspace home offers the onboarding readiness check';
@@ -91,6 +92,7 @@ const ACCEPTANCE_TITLES = SKIP_CONSOLE
       CONSOLE_TITLE,
       RELEASE_VERDICT_TITLE,
       WATCH_TITLE,
+      LANE_TITLE,
       CREDENTIAL_TITLE,
       ONBOARDING_TITLE,
     ];
@@ -110,6 +112,7 @@ const REQUIRED_IDS = {
   'PUB-1': PUBLISHED_TITLE,
   'RV-C11': RELEASE_VERDICT_TITLE,
   'RV-D1': WATCH_TITLE,
+  'RV-C32': LANE_TITLE,
 };
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
