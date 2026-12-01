@@ -188,6 +188,12 @@ pub struct TemplateProcedure {
 /// The step bodies of a base procedure row's `steps`, all or nothing: one entry that is not a full `ProcedureStep`
 /// (a `note`, a null `operation`) makes the whole list a count only. Dropping just that entry would run the rest
 /// without it — a procedure whose eligibility gate fails to decode would reach its write step ungated.
+///
+/// A count-only list is an EXPECTED template state, not a defect: the KC layer's template rows carry prose steps
+/// (an instruction the agent must follow, `operation: null`) and `note` metadata, and the built-in steps run in
+/// their place. Live 2026-12-01 this logged at warn on every design load (28 of 47 template procedures hold a
+/// prose step, 6 a `note`), which made a normal contract look like a fault; it is `debug` now, and the fallback
+/// below is unchanged.
 pub fn base_steps(
     key: &str,
     fields: &Map<String, Value>,
@@ -203,7 +209,7 @@ pub fn base_steps(
         Ok(defs) => defs,
         Err(e) => {
             if xs.iter().any(Value::is_object) {
-                tracing::warn!(procedure = key, error = %e, "procedure_steps_not_runnable");
+                tracing::debug!(procedure = key, error = %e, "procedure_steps_count_only");
             }
             Vec::new()
         }
