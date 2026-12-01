@@ -174,6 +174,37 @@ const ALLOWED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Mint a person bearer through the machine-wide browser lease. The lease wrapper prints its own ACQUIRED/released
+ *  lines, so the JWT is found by shape, never by position; one retry covers a lease hiccup. */
+function mintBearer(owner) {
+  const login = path.join(PROOF_ROOT, 'login-token.mjs');
+  const lease = path.join(process.env.HOME ?? '', '.claude/scripts/browser-lease.py');
+  let last = '';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const stdout = execFileSync(
+        '/usr/bin/python3',
+        [lease, 'run', '--owner', `${owner}-${process.pid}-${attempt}`, '--wait', '300', '--', process.execPath, login],
+        { env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      // The lease wrapper's buffered status text can land on the same line as the token: strip its status lines
+      // first ("ACQUIRED browser lease …", "released"), then take the line that is exactly a JWT.
+      const cleaned = stdout
+        .replace(/ACQUIRED browser lease[^\n]*/g, '\n')
+        .replace(/^released$/gm, '');
+      const jwt = cleaned
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => /^eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(l));
+      if (jwt) return jwt;
+      last = stdout;
+    } catch (e) {
+      last = `${e?.stdout ?? ''}${e?.stderr ?? ''}` || String(e);
+    }
+  }
+  throw new Error(`the fresh bearer is not a JWT (lease output: ${String(last).replace(/\s+/g, ' ').slice(0, 240)})`);
+}
+
 /** A person bearer that works NOW: the environment's if it still verifies, else a fresh mint through the machine-wide
  *  browser lease (a suite bearer lives 300 s; the suite alone outlives it). */
 async function liveToken(journey) {
@@ -187,16 +218,7 @@ async function liveToken(journey) {
   if (!env('PROOF_LOGIN_EMAIL') || !env('PROOF_LOGIN_PASSWORD')) {
     throw new Error('the bearer expired and no login credentials are present');
   }
-  const login = path.join(PROOF_ROOT, 'login-token.mjs');
-  const lease = path.join(process.env.HOME ?? '', '.claude/scripts/browser-lease.py');
-  const stdout = execFileSync(
-    '/usr/bin/python3',
-    [lease, 'run', '--owner', `proof-cut-${process.pid}`, '--wait', '300', '--', process.execPath, login],
-    { env: process.env, encoding: 'utf8' },
-  );
-  const fresh = stdout.trim().split('\n').pop() ?? '';
-  if (!/^eyJ\S*\.\S+\.\S+$/.test(fresh)) throw new Error('the fresh bearer is not a JWT');
-  token = fresh;
+  token = mintBearer('proof-cut');
   return token;
 }
 
@@ -1205,31 +1227,8 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
         if (response.status === 401 && env('PROOF_LOGIN_EMAIL') && env('PROOF_LOGIN_PASSWORD')) {
           // A suite bearer lives 300 s; the suite easily outlives it. Re-mint through the machine-wide browser
           // lease (a shell-launched browser must hold the lease, not bypass it).
-          const login = path.join(PROOF_ROOT, 'login-token.mjs');
-          const lease = path.join(
-            process.env.HOME ?? '',
-            '.claude/scripts/browser-lease.py',
-          );
-          const stdout = execFileSync(
-            '/usr/bin/python3',
-            [
-              lease,
-              'run',
-              '--owner',
-              `proof-reauth-${process.pid}`,
-              '--wait',
-              '300',
-              '--',
-              process.execPath,
-              login,
-            ],
-            { env: process.env, encoding: 'utf8' },
-          );
-          const fresh = stdout.trim().split('\n').pop() ?? '';
-          if (/^eyJ\S*\.\S+\.\S+$/.test(fresh)) {
-            token = fresh;
-            response = await readCase();
-          }
+          token = mintBearer('proof-reauth');
+          response = await readCase();
         }
         if (!response.ok) {
           // A refused read is not "no verdict": the case may carry one and the caller was not allowed to see it.
