@@ -353,7 +353,8 @@ pub fn check_required_credential(
     Ok(())
 }
 
-/// A web chat `settings.display`: `title` (≤60), `greeting` (≤280), `colour` (`#rrggbb`), nothing else.
+/// A web chat `settings.display`: `title` (≤60), `greeting` (≤280), `colour` (`#rrggbb`), and at most four
+/// `suggestions` of 1..=80 characters each; nothing else.
 fn check_display(d: &Value) -> ApiResult<()> {
     let m = d
         .as_object()
@@ -365,13 +366,23 @@ fn check_display(d: &Value) -> ApiResult<()> {
             "colour" => v.as_str().is_some_and(|s| {
                 s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
             }),
+            "suggestions" => v.as_array().is_some_and(|a| {
+                a.len() <= 4
+                    && a.iter().all(|s| {
+                        s.as_str().is_some_and(|t| {
+                            let t = t.trim();
+                            !t.is_empty() && t.chars().count() <= 80
+                        })
+                    })
+            }),
             _ => false,
         };
         if !ok {
             return Err(invalid(
                 "invalid_settings",
                 format!(
-                    "display.{k}: display takes title (at most 60), greeting (at most 280) and colour (#rrggbb)"
+                    "display.{k}: display takes title (at most 60), greeting (at most 280), colour (#rrggbb) and at \
+                     most four suggestions of 80 characters"
                 ),
             ));
         }
@@ -1942,7 +1953,8 @@ mod tests {
     #[test]
     fn web_chat_display_and_limits_are_checked() {
         let ok = json!({
-            "display": {"title": "Help", "greeting": "Hi!", "colour": "#1a2B3c"},
+            "display": {"title": "Help", "greeting": "Hi!", "colour": "#1a2B3c",
+                        "suggestions": ["Where is my parcel?", "How do I return an item?"]},
             "limits": {"sessions_per_ip_hour": 1, "msgs_per_ip_10m": 1000, "msgs_per_session_hour": 60,
                        "msgs_per_minute": 300},
         });
@@ -1954,6 +1966,10 @@ mod tests {
             json!({"display": {"colour": "#12345g"}}),
             json!({"display": {"font": "serif"}}),
             json!({"display": "Help"}),
+            json!({"display": {"suggestions": ["a", "b", "c", "d", "e"]}}),
+            json!({"display": {"suggestions": ["   "]}}),
+            json!({"display": {"suggestions": ["x".repeat(81)]}}),
+            json!({"display": {"suggestions": "Where is my parcel?"}}),
             json!({"limits": {"msgs_per_minute": 0}}),
             json!({"limits": {"msgs_per_minute": 1001}}),
             json!({"limits": {"msgs_per_minute": 1.5}}),

@@ -40,6 +40,7 @@
 		WEBCHAT_LIMIT_MIN,
 		WEBCHAT_LIMITS,
 		WEBCHAT_TITLE_MAX,
+		WEBCHAT_SUGGESTION_MAX,
 		IDENTITY_DEFAULT_HOURS,
 		IDENTITY_MODES,
 		identityError,
@@ -364,7 +365,7 @@
 		}
 	}
 	// ---- web chat panel: display, limits, key rotation ----
-	let display = $state<Required<WebChatDisplay>>({ title: '', greeting: '', colour: '' });
+	let display = $state({ title: '', greeting: '', colour: '', suggestions: '' });
 	/** Limits as typed (empty = the default). */
 	let limits = $state<Record<keyof WebChatLimits, string>>({
 		sessions_per_ip_hour: '',
@@ -404,7 +405,12 @@
 		idHours = i?.session_hours === undefined ? '' : String(i.session_hours);
 		idJwks = i?.jwks?.length ? JSON.stringify(i.jwks, null, 2) : '';
 		const d = b.settings?.display ?? {};
-		display = { title: d.title ?? '', greeting: d.greeting ?? '', colour: d.colour ?? '' };
+		display = {
+			title: d.title ?? '',
+			greeting: d.greeting ?? '',
+			colour: d.colour ?? '',
+			suggestions: (d.suggestions ?? []).join('\n'),
+		};
 		csat = b.settings?.csat_enabled ?? true;
 		wOrigins = (b.settings?.allowed_origins ?? []).join('\n');
 		const att = attachmentSwitches(b.kind, b.settings);
@@ -425,6 +431,12 @@
 		const out: WebChatDisplay = {};
 		for (const k of ['title', 'greeting', 'colour'] as const)
 			if (display[k].trim()) out[k] = display[k].trim();
+		const suggestions = display.suggestions
+			.split('\n')
+			.map((s) => s.trim())
+			.filter(Boolean)
+			.slice(0, WEBCHAT_SUGGESTION_MAX);
+		if (suggestions.length) out.suggestions = suggestions;
 		return out;
 	}
 	function limitsOf(): WebChatLimits {
@@ -1017,6 +1029,16 @@
 														maxlength={WEBCHAT_GREETING_MAX}
 														placeholder="Hi! How can we help?"
 														data-testid="widget-greeting"
+														disabled={!may}></textarea>
+												</label>
+												<label class="field">
+													Suggested questions (one per line, at most {WEBCHAT_SUGGESTION_MAX})
+													<textarea
+														class="input"
+														rows="3"
+														bind:value={display.suggestions}
+														placeholder="Where is my parcel?&#10;How do I return an item?"
+														data-testid="widget-suggestions"
 														disabled={!may}></textarea>
 												</label>
 												<label class="field">
