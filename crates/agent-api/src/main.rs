@@ -68,6 +68,8 @@ async fn main() -> Result<()> {
     let _validation_grid = agent_api::validation::grid::install(&st);
     // B8: every 120 s take the grid runs / imports whose lease lapsed (a restarted pod's predecessor), so >1 replica is safe
     let _b8_lease_sweep = agent_api::lease::spawn_sweep(st.clone());
+    // The durable release cut (migration 0259): run queued cuts and resume one a restarted pod left, every 15 s
+    let _release_cut_worker = agent_api::release::cut_worker::spawn(st.clone());
     match &st.signup {
         Some(sg) => sg.log_status(),
         None => tracing::info!("early_access_signup_disabled"),

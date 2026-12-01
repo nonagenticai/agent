@@ -5,7 +5,6 @@ import type { Paged, Selection } from '$lib/api/types/core';
 import type {
 	ApplyResult,
 	ApproveInput,
-	ApproveResult,
 	BundleViolation,
 	BusinessRule,
 	RuleDefinition,
@@ -22,6 +21,8 @@ import type {
 	RefinementOp,
 	ReleaseCompare,
 	ReleaseConflict,
+	ReleaseCut,
+	CutAccepted,
 	ReleaseDetail,
 	ReleaseRow,
 	ReleaseStatus,
@@ -48,10 +49,14 @@ export type ReleaseApi = {
 	releaseDetail(id: string): Promise<ReleaseDetail>;
 	/** `GET /api/jobs/{job}/releases/{id}/compare?with=current` — what differs from the current release. */
 	releaseCompare(id: string): Promise<ReleaseCompare>;
-	/** `GET /api/jobs/{job}/releases/status` — `{base_changed, approved_waiting, selection_error, missing_slots}`. */
+	/** `GET /api/jobs/{job}/releases/status` — `{base_changed, approved_waiting, selection_error, missing_slots,
+	 *  cut}`; `cut` is a cut in flight, so the page resumes polling after a reload. */
 	releaseStatus(): Promise<ReleaseStatus>;
-	/** `POST /api/jobs/{job}/releases` `{"apply": bool}` — approve (cut); with apply, release in the same txn. */
-	approveRelease(input: ApproveInput): Promise<ApproveResult>;
+	/** `POST /api/jobs/{job}/releases` `{"apply": bool}` — queue the cut (202); the worker compiles out of the
+	 * request. Poll `releaseCut(id)` until `succeeded` or `failed`. */
+	approveRelease(input: ApproveInput): Promise<CutAccepted>;
+	/** `GET /api/jobs/{job}/releases/cuts/{id}` — the queued cut's state, phase, release and error. */
+	releaseCut(id: string): Promise<ReleaseCut>;
 	/** `POST /api/jobs/{job}/releases/{id}/apply` — make a release current (apply, or roll back to it). */
 	applyRelease(id: string): Promise<ApplyResult>;
 	/** `GET /api/jobs/{job}/release-conflicts?status=open|all`. */

@@ -22,6 +22,7 @@ use agent_api::design::{
     snap_to_json,
 };
 use agent_api::tenancy::{JobCtx, TenantCtx};
+use axum::Router;
 use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -467,11 +468,75 @@ pub async fn approve(e: &TestEnv, f: &ContractJob, tok: &str, apply: bool) -> (S
     assert_eq!(s, StatusCode::OK, "{b}");
     let seen = b["selection_updated_at"].clone();
     let body = json!({"apply": apply, "selection_seen_at": seen});
-    send(
-        &e.app,
-        req("POST", &job_uri(f, "releases"), Some(tok), body),
-    )
-    .await
+    approve_cut(&e.app, f, tok, body).await
+}
+
+/// Drive a queued cut to its terminal state through the API. The route answers 202 and the worker compiles out of
+/// the request (migration 0259); in a test the worker task is spawned by the same runtime, so this polls the status
+/// route. Returns the cut's status body (`state`, `result`/`error`, `cache_source`).
+pub async fn wait_cut(app: &Router, f: &ContractJob, tok: &str, id: &str) -> Value {
+    let path = job_uri(f, &format!("releases/cuts/{id}"));
+    for _ in 0..2400 {
+        let (s, b) = send(app, http_get(&path, Some(tok))).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        if b["state"] == "succeeded" || b["state"] == "failed" {
+            return b;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the cut {id} did not reach a terminal state");
+}
+
+/// The old synchronous cut contract over the async route: POST, drive the queued cut to its terminal state, and
+/// answer what the synchronous route used to answer — 201/200 with `{release, created, applied}` (plus the cut id),
+/// or the refusal's status with `{error}`. A pre-queue refusal (selection, hierarchy, region) is returned as-is.
+pub async fn approve_cut(
+    app: &Router,
+    f: &ContractJob,
+    tok: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let (s, b) = send(app, req("POST", &job_uri(f, "releases"), Some(tok), body)).await;
+    if s != StatusCode::ACCEPTED {
+        return (s, b);
+    }
+    let id = b["cut"]["id"].as_str().expect("cut id").to_string();
+    let done = wait_cut(app, f, tok, &id).await;
+    if done["state"] == "succeeded" {
+        let r = &done["result"];
+        let status = if r["created"] == true {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        (
+            status,
+            json!({"release": r["release"], "created": r["created"], "applied": r["applied"], "cut": id}),
+        )
+    } else {
+        let status = done["error"]["status"]
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+            .and_then(|s| StatusCode::from_u16(s).ok())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, json!({"error": done["error"], "cut": id}))
+    }
+}
+
+/// [`approve_cut`] for a test-owned router (a replaced registry/readiness): the worker is spawned by the same
+/// runtime and runs against the router's state.
+pub async fn approve_on(
+    app: &Router,
+    f: &ContractJob,
+    tok: &str,
+    at: &Value,
+    apply: bool,
+) -> Value {
+    let body = json!({"apply": apply, "selection_seen_at": at});
+    let (s, b) = send(app, req("POST", &job_uri(f, "releases"), Some(tok), body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let id = b["cut"]["id"].as_str().expect("cut id").to_string();
+    wait_cut(app, f, tok, &id).await
 }
 
 /// Give `f`'s job the [`cuttable_selection`] (a tracked write) unless it already has it, then approve and apply its

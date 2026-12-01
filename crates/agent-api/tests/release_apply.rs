@@ -75,13 +75,20 @@ async fn put_languages(app: &Router, f: &ContractJob, tok: &str, langs: Value) {
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
-/// Approve (cut); `apply` = approve and apply in one transaction. Returns `(status, ApproveResult)`.
+/// Approve (cut); `apply` = approve and apply in one transaction. Returns `(status, ApproveResult)`. The route
+/// queues the cut (migration 0259); [`design_contract::approve_on`] drives the worker to its terminal state.
 async fn approve(app: &Router, f: &ContractJob, tok: &str, at: &Value, apply: bool) -> Value {
-    let body = json!({"apply": apply, "selection_seen_at": at});
-    let (s, b) = send(app, req("POST", &uri(f, "releases"), Some(tok), body)).await;
-    assert!(s == StatusCode::CREATED || s == StatusCode::OK, "{s}: {b}");
-    assert_eq!(b["applied"], apply, "apply: true applies (§5 step 13): {b}");
-    b
+    let done = design_contract::approve_on(app, f, tok, at, apply).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(
+        done["result"]["applied"], apply,
+        "apply: true applies (§5 step 13): {done}"
+    );
+    json!({
+        "release": done["result"]["release"],
+        "created": done["result"]["created"],
+        "applied": done["result"]["applied"],
+    })
 }
 
 /// Cut a release (apply false); returns its id.
@@ -367,9 +374,9 @@ async fn already_current_is_noop() {
     assert!(b.get("published").is_none(), "{b}");
     assert_eq!(audits(&e, &f, "release.apply").await.len(), 1);
 
-    // approve again with apply and nothing new: 409 nothing_to_publish
+    // approve again with apply and nothing new: the queued cut fails with nothing_to_publish
     let body = json!({"apply": true, "selection_seen_at": at});
-    let (s, b) = send(&e.app, req("POST", &uri(&f, "releases"), Some(&tok), body)).await;
+    let (s, b) = common::design_contract::approve_cut(&e.app, &f, &tok, body).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert_eq!(code(&b), "nothing_to_publish");
 }

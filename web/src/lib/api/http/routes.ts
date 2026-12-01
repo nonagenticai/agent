@@ -141,6 +141,7 @@ export const ROUTES = {
 	releaseCompare: ['GET /api/jobs/{job}/releases/{id}/compare?with=current'],
 	releaseStatus: ['GET /api/jobs/{job}/releases/status'],
 	approveRelease: ['POST /api/jobs/{job}/releases'],
+	releaseCut: ['GET /api/jobs/{job}/releases/cuts/{id}'],
 	applyRelease: ['POST /api/jobs/{job}/releases/{id}/apply'],
 	releaseConflicts: ['GET /api/jobs/{job}/release-conflicts?status='],
 	resolveConflict: ['POST /api/jobs/{job}/refinements/{revert|rebase}'],

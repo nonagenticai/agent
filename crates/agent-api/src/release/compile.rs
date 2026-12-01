@@ -54,6 +54,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use agent_model::compile::{self as model, Items, Selection};
 use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 
@@ -82,7 +83,7 @@ pub const BUNDLE_CACHE_CAP: usize = 64;
 
 /// A compiled bundle: the bundle, its hash, and what keeps it from being approved (fixture `violationsFor`; 422
 /// `bundle_incomplete` when non-empty).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Compiled {
     pub bundle: Bundle,
     pub bundle_hash: String,
@@ -158,6 +159,22 @@ pub trait TemplateCompiler: Send + Sync + 'static {
         sel: &'a Selection,
         pins: &'a [TemplatePin],
     ) -> BoxFuture<'a, Result<Compiled, CompileError>>;
+    /// Compile for a cut (approve, crate::release::approve step 5). The only compile path that may use the durable
+    /// L2 cache (`release_compile_cache`, migration 0260), so callers must hold a WRITABLE transaction; a cache
+    /// fault never fails the compile (savepoint-guarded). Default: [`Self::compile`].
+    fn compile_cut<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        sel: &'a Selection,
+        pins: &'a [TemplatePin],
+    ) -> BoxFuture<'a, Result<Compiled, CompileError>> {
+        self.compile(c, sel, pins)
+    }
+    /// Where the last [`Self::compile_cut`] result came from: `compiled`, `l1` (in-process) or `l2` (durable).
+    /// Display evidence for the cut status only; the cache keys, not this counter, decide correctness.
+    fn last_compile_source(&self) -> &'static str {
+        "compiled"
+    }
     /// What a selection may name (D65).
     fn options<'a>(&'a self, c: &'a mut PgConnection)
     -> BoxFuture<'a, ApiResult<SelectionOptions>>;
@@ -619,6 +636,8 @@ impl BundleCache {
 /// The production compiler: B6a's pinned compile over the platform's rows (see the module docs for the mapping).
 pub struct LayerCompiler {
     cache: BundleCache,
+    /// Where the last cut compile came from (0 compiled, 1 L1, 2 L2): the cut status's `cache` evidence.
+    source: std::sync::atomic::AtomicU8,
 }
 
 impl Default for LayerCompiler {
@@ -632,6 +651,7 @@ impl LayerCompiler {
     pub fn new() -> Self {
         Self {
             cache: BundleCache::default(),
+            source: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -753,6 +773,104 @@ async fn store_revision(c: &mut PgConnection) -> ApiResult<String> {
 fn cache_key(sel: &Selection, pins: &[TemplatePin], revision: &str) -> ApiResult<String> {
     let v = json!({"selection": sel, "pins": pins, "revision": revision});
     hash::bundle_hash(&v).map_err(|e| ApiError::Internal(anyhow::anyhow!("bundle cache key: {e}")))
+}
+
+/// The durable compile cache's capacity (rows): least-recently written beyond it are trimmed. A speed aid only —
+/// losing a row costs a compile.
+const L2_CACHE_ROWS: i64 = 256;
+
+/// A cached compile under `key`, or `None`. Savepoint-guarded: the SELECT runs in the approve transaction, and a
+/// cache fault must leave that transaction usable (roll back to the savepoint, log, miss).
+async fn l2_load(c: &mut PgConnection, key: &str) -> Option<Compiled> {
+    if sqlx::query("SAVEPOINT release_compile_cache")
+        .execute(&mut *c)
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let payload: Result<Option<Value>, sqlx::Error> =
+        sqlx::query_scalar("SELECT payload FROM release_compile_cache WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&mut *c)
+            .await;
+    match payload {
+        Ok(found) => {
+            let _ = sqlx::query("RELEASE SAVEPOINT release_compile_cache")
+                .execute(&mut *c)
+                .await;
+            let v = found?;
+            match serde_json::from_value::<Compiled>(v) {
+                Ok(hit) => Some(hit),
+                Err(e) => {
+                    tracing::warn!(error = %e, "release_compile_cache_payload_unreadable");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "release_compile_cache_read_failed");
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT release_compile_cache")
+                .execute(&mut *c)
+                .await;
+            let _ = sqlx::query("RELEASE SAVEPOINT release_compile_cache")
+                .execute(&mut *c)
+                .await;
+            None
+        }
+    }
+}
+
+/// Remember a fresh compile under `key` (and trim the LRU tail). Savepoint-guarded like [`l2_load`].
+async fn l2_store(c: &mut PgConnection, key: &str, compiled: &Compiled) {
+    let payload = match serde_json::to_value(compiled) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "release_compile_cache_payload_unwritable");
+            return;
+        }
+    };
+    if sqlx::query("SAVEPOINT release_compile_cache")
+        .execute(&mut *c)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let written = sqlx::query(
+        "INSERT INTO release_compile_cache (key, payload) VALUES ($1, $2) \
+         ON CONFLICT (key) DO UPDATE SET payload = excluded.payload, last_used_at = now()",
+    )
+    .bind(key)
+    .bind(&payload)
+    .execute(&mut *c)
+    .await;
+    let trimmed = match written {
+        Ok(_) => sqlx::query(
+            "DELETE FROM release_compile_cache WHERE key IN (SELECT key FROM release_compile_cache \
+                 ORDER BY last_used_at DESC OFFSET $1)",
+        )
+        .bind(L2_CACHE_ROWS)
+        .execute(&mut *c)
+        .await,
+        Err(e) => Err(e),
+    };
+    match trimmed {
+        Ok(_) => {
+            let _ = sqlx::query("RELEASE SAVEPOINT release_compile_cache")
+                .execute(&mut *c)
+                .await;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "release_compile_cache_write_failed");
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT release_compile_cache")
+                .execute(&mut *c)
+                .await;
+            let _ = sqlx::query("RELEASE SAVEPOINT release_compile_cache")
+                .execute(&mut *c)
+                .await;
+        }
+    }
 }
 
 /// B6a's compile errors: a refusal keeps its status and code, anything else is 422 `compile_failed` with one
@@ -1089,6 +1207,45 @@ impl TemplateCompiler for LayerCompiler {
             self.cache.put(key, compiled.clone());
             Ok(compiled)
         })
+    }
+
+    /// The cut path: the durable L2 (`release_compile_cache`) first, then L1, then the compile. L2 first makes a
+    /// repeated cut's evidence deterministic across pods (a warm row reports `l2`); an L1 hit still refreshes L2.
+    /// A cache fault is logged and skipped inside a savepoint, so it can never fail the approve transaction (which
+    /// writes the release).
+    fn compile_cut<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        sel: &'a Selection,
+        pins: &'a [TemplatePin],
+    ) -> BoxFuture<'a, Result<Compiled, CompileError>> {
+        Box::pin(async move {
+            let revision = store_revision(&mut *c).await?;
+            let key = cache_key(sel, pins, &revision)?;
+            if let Some(hit) = l2_load(&mut *c, &key).await {
+                self.cache.put(key, hit.clone());
+                self.source.store(2, std::sync::atomic::Ordering::Relaxed);
+                return Ok(hit);
+            }
+            if let Some(hit) = self.cache.get(&key) {
+                l2_store(&mut *c, &key, &hit).await;
+                self.source.store(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(hit);
+            }
+            let compiled = self.compile_uncached(c, sel, pins).await?;
+            self.cache.put(key.clone(), compiled.clone());
+            l2_store(&mut *c, &key, &compiled).await;
+            self.source.store(0, std::sync::atomic::Ordering::Relaxed);
+            Ok(compiled)
+        })
+    }
+
+    fn last_compile_source(&self) -> &'static str {
+        match self.source.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => "l1",
+            2 => "l2",
+            _ => "compiled",
+        }
     }
 
     /// D128: the options come from the platform's DB, never compiled in ([`db_options`]).

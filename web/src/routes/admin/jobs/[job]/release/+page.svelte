@@ -29,6 +29,7 @@
 		PublishedChange,
 		ReadinessBoard,
 		ReadinessItem,
+		ReleaseCut,
 		ReleaseReadiness,
 		ReleaseRow,
 		ReleaseStatus,
@@ -229,21 +230,32 @@
 		};
 	}
 
-	/** Approve = cut the draft into an immutable release. Going live is the separate, second step (K41). */
+	/** Approve = cut the draft into an immutable release. Going live is the separate, second step (K41).
+	 *  The cut runs as a durable background job (migration 0259): POST queues it (202), this page polls its state and
+	 *  has no client timeout, so a big base no longer turns the click into a 504. A reload resumes from
+	 *  `status.cut` (`$effect` below). */
 	async function approve() {
 		if (busy || target.value.state !== 'ok') return;
 		const t = target.value.data;
 		busy = true;
 		refusal = null;
+		cutStatus = 'queued';
 		let res: ApproveResult | null = null;
 		const adopting = [...adopt];
 		const out = await guardOutcome(
-			async () =>
-				(res = await api().approveRelease({
+			async () => {
+				const accepted = await api().approveRelease({
 					apply: false,
 					selection_seen_at: seenAt(t),
 					...(adopting.length ? { adopt_pins: adopting } : {}),
-				})),
+				});
+				const done = await pollCut(accepted.cut.id);
+				if (done.state === 'failed') throw cutFailure(done);
+				if (!done.result) {
+					throw new ApiError(500, 'cut_result_missing', 'The cut finished without a result; reload.');
+				}
+				res = done.result;
+			},
 			() => {
 				const r = res!;
 				if (!r.created) return `No changes since ${releaseLabel(r.release.id)}.`;
@@ -255,9 +267,55 @@
 			'Not approved',
 		);
 		busy = false;
+		cutStatus = null;
 		if (out.kind !== 'ok') refusal = toRefusal(out.error);
 		else adopt = [];
 		refreshAll();
+	}
+
+	/** While a cut runs: `queued`, `running`, or the worker's phase (`preparing`, `compiling`, `applying`). */
+	let cutStatus = $state<string | null>(null);
+
+	/** Poll a queued cut to its terminal state; no timeout (the worker still owns it if this page goes away). */
+	async function pollCut(id: string): Promise<ReleaseCut> {
+		for (;;) {
+			const cut = await api().releaseCut(id);
+			cutStatus = cut.state === 'running' ? (cut.phase ?? 'running') : cut.state;
+			if (cut.state === 'succeeded' || cut.state === 'failed') return cut;
+			await new Promise((r) => setTimeout(r, 2000));
+		}
+	}
+
+	/** The cut's stored failure as the refusal the page already renders (blocking/violations included). */
+	function cutFailure(cut: ReleaseCut): ApiError {
+		const e = cut.error ?? { code: 'cut_failed', message: 'The cut failed.' };
+		const { code, message, status, ...details } = e;
+		return ReleaseError.fromApiError(new ApiError(status ?? 500, code, String(message ?? ''), details));
+	}
+
+	/** A cut still running after a reload: resume polling the one the status names. */
+	let resumedCut = $state<string | null>(null);
+	$effect(() => {
+		const v = status.value;
+		if (v.state !== 'ok' || busy) return;
+		const c = v.data.cut;
+		if (!c || resumedCut === c.id) return;
+		resumedCut = c.id;
+		void resumeCut(c.id);
+	});
+	async function resumeCut(id: string) {
+		busy = true;
+		cutStatus = 'queued';
+		try {
+			const done = await pollCut(id);
+			if (done.state === 'failed') refusal = toRefusal(cutFailure(done));
+		} catch (e) {
+			refusal = toRefusal(e);
+		} finally {
+			busy = false;
+			cutStatus = null;
+			refreshAll();
+		}
 	}
 
 	async function applyRow(r: Pick<ReleaseRow, 'id'>, rollback: boolean) {
@@ -529,6 +587,15 @@
 		{#if s.draft_hash}<span class="muted small">
 				Draft compiles to <TechDetail><span class="mono">{s.draft_hash}</span></TechDetail>
 			</span>{/if}
+	</div>
+{/if}
+
+{#if cutStatus}
+	<div class="callout" role="status" data-testid="release-cut-running">
+		<strong>Cutting a release</strong>
+		<span class="muted small">
+			{cutStatus === 'queued' ? 'queued' : cutStatus} — it runs in the background; this page updates when it finishes.
+		</span>
 	</div>
 {/if}
 

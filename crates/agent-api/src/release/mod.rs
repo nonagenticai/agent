@@ -5,6 +5,7 @@ pub mod approve;
 pub mod bundle;
 pub mod compile;
 pub mod conflicts;
+pub mod cut_worker;
 pub mod derive;
 pub mod follow;
 pub mod hash;

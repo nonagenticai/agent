@@ -11,7 +11,7 @@ import type { LiveMethod } from './routes';
 /** The answer type of `m`. */
 type R<M extends keyof Api> = Awaited<ReturnType<Api[M]>>;
 
-/** The 37 B2 methods (plan §4), in route-table order. */
+/** The 38 B2 methods (plan §4), in route-table order. */
 export const B2_METHODS = [
 	'releaseTarget',
 	'saveReleaseTarget',
@@ -20,6 +20,7 @@ export const B2_METHODS = [
 	'releaseCompare',
 	'releaseStatus',
 	'approveRelease',
+	'releaseCut',
 	'applyRelease',
 	'releaseConflicts',
 	'resolveConflict',
@@ -98,6 +99,7 @@ export function httpB2(req: Req, job: () => string): Pick<Api, B2Method> {
 			if (input.adopt_pins !== undefined) body.adopt_pins = input.adopt_pins;
 			return releaseOp(req<R<'approveRelease'>>('POST', `/api/jobs/${j()}/releases`, { body }));
 		},
+		releaseCut: (id) => req<R<'releaseCut'>>('GET', `/api/jobs/${j()}/releases/cuts/${seg(id)}`),
 		applyRelease: (id) =>
 			releaseOp(req<R<'applyRelease'>>('POST', `/api/jobs/${j()}/releases/${seg(id)}/apply`)),
 
