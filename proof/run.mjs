@@ -78,6 +78,8 @@ const WEBCHAT_TITLES = [
 const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const PUBLISHED_TITLE = WEBCHAT_TITLES[4];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
+// B3-4 (register, 2026-12-01): the store document's passages beside Delete.
+const PASSAGES_TITLE = 'A store document shows its source and its passages';
 const RELEASE_VERDICT_TITLE = 'The journey quotes the release gate instead of its own count';
 const LANE_TITLE = 'A lane\'s "more" expands it in place';
 const WATCH_TITLE = 'Watch brings the conversation detail into view';
@@ -113,11 +115,12 @@ const REQUIRED_IDS = {
   'RV-C11': RELEASE_VERDICT_TITLE,
   'RV-D1': WATCH_TITLE,
   'RV-C32': LANE_TITLE,
+  'RV-B34': PASSAGES_TITLE,
 };
 // Direct live checks, not Playwright scenarios: RV-CUT (the cut is a durable background job through the public edge),
 // RV-CUTC (a repeated identical cut is served by the durable compile cache) and RV-LAT1 (the admin surfaces answer
 // inside the register's budgets). Their results are asserted below.
-const DIRECT_IDS = new Set(['RV-CUT', 'RV-CUTC', 'RV-LAT1']);
+const DIRECT_IDS = new Set(['RV-CUT', 'RV-CUTC', 'RV-LAT1', 'RV-E3']);
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
     .split(/[;,]/)
@@ -306,6 +309,87 @@ async function cutProof(journey) {
  * time, 3 runs each, median: the page's data wait is what made /admin 10 s in the review (one cold compile per
  * replica); the browser adds little on top of it.
  */
+/**
+ * RV-E3 (owner decision 2026-12-01): the erasure of a disposable archived tenant destroys its records in every
+ * service — conversation artifacts in artifact_service, licence records in the licences service, strata stores,
+ * Keycloak identities and the agent's own rows. `PROOF_ERASE_TENANT` names the tenant (created and archived
+ * through product routes for this run); `PROOF_ERASE_NAME` its exact name. The agent's plan hash is the guard: a
+ * radius that moved since the dry run refuses. A tenant already gone is a success (the retry path).
+ */
+async function eraseProof(journey) {
+  const tenant = env('PROOF_ERASE_TENANT', '');
+  if (!tenant) {
+    throw new Error(
+      'PROOF_ERASE_TENANT is not set: no disposable tenant was provisioned for the erase',
+    );
+  }
+  const name = env('PROOF_ERASE_NAME', '');
+  const token = await liveToken(journey);
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'x-active-tenant-id': journey.tenant,
+    'content-type': 'application/json',
+  };
+  const call = async (method, pathname, body) => {
+    const response = await fetch(`${AGENT_URL}${pathname}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let json = null;
+    try {
+      json = await response.json();
+    } catch {
+      /* a non-JSON body is reported by status */
+    }
+    return { status: response.status, json };
+  };
+
+  const before = await call('GET', `/api/tenants/${tenant}`);
+  if (before.status === 404) return { tenant, already_erased: true };
+  if (before.status !== 200) {
+    throw new Error(`reading the tenant answered ${before.status}: ${JSON.stringify(before.json).slice(0, 300)}`);
+  }
+  const dry = await call('GET', `/api/tenants/${tenant}/erase`);
+  if (dry.status !== 200) {
+    throw new Error(`the erase dry run answered ${dry.status}: ${JSON.stringify(dry.json).slice(0, 300)}`);
+  }
+  const plan = dry.json ?? {};
+  if (plan.status !== 'archived') throw new Error(`the tenant is ${plan.status}, not archived`);
+  if (!plan.plan_hash) throw new Error('the erase dry run carries no plan_hash');
+
+  const started = Date.now();
+  const erased = await call('POST', `/api/tenants/${tenant}/erase`, {
+    confirm_name: name || plan.tenant_name,
+    confirm_id: tenant,
+    plan_hash: plan.plan_hash,
+  });
+  if (erased.status !== 200) {
+    throw new Error(
+      `the erase execute answered ${erased.status}: ${JSON.stringify(erased.json).slice(0, 400)}`,
+    );
+  }
+  const after = await call('GET', `/api/tenants/${tenant}`);
+  if (after.status !== 404) throw new Error(`the erased tenant still answers ${after.status}`);
+
+  const steps = (erased.json?.steps ?? []).map((s) => ({ step: s.step, ok: s.ok ?? true }));
+  for (const want of ['artifacts', 'licences', 'database']) {
+    if (!steps.some((s) => s.step === want && s.ok)) {
+      throw new Error(
+        `the erase journal has no ok step "${want}": ${JSON.stringify(steps).slice(0, 300)}`,
+      );
+    }
+  }
+  return {
+    tenant,
+    name: plan.tenant_name,
+    artifact_rows: plan.artifact_rows,
+    licence_rows: plan.licence_rows,
+    steps,
+    elapsed_ms: Date.now() - started,
+  };
+}
+
 async function latencyProof(journey) {
   const token = await liveToken(journey);
   const headers = { authorization: `Bearer ${token}`, 'x-active-tenant-id': journey.tenant };
@@ -1198,6 +1282,9 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     if (required.some((r) => r.id === 'F-05') && SKIP_CONSOLE) {
       failures.push('proof: required F-05 but the console scenario was skipped');
     }
+    if (required.some((r) => r.id === 'RV-B34') && SKIP_CONSOLE) {
+      failures.push('proof: required RV-B34 but the console scenario was skipped');
+    }
     if (required.some((r) => r.id === 'PUB-1') && !journey.published?.widget_key) {
       failures.push('proof: required PUB-1 but the journey carries no published binding');
     }
@@ -1249,6 +1336,17 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
   } catch (error) {
     failures.push(`bdd: ${error.message}`);
     attestation.bdd = { error: error.message };
+  }
+
+  // RV-E3: the tenant erasure. It destroys PROOF_ERASE_TENANT (a disposable archived tenant created through
+  // product routes for this run), so it runs ONLY when the id is required — never as an idle side effect.
+  if (required.some((r) => r.id === 'RV-E3')) {
+    try {
+      attestation.erase = await eraseProof(journey);
+    } catch (error) {
+      attestation.erase = { error: error.message };
+      failures.push(`erase (RV-E3): ${error.message}`);
+    }
   }
 
   // RV-CUT / RV-CUTC: the cut is a durable background job through the public edge (202 + poll, never a held
