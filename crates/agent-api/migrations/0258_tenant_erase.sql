@@ -86,6 +86,8 @@ REVOKE ALL ON FUNCTION agent_tenant_counts(uuid) FROM agent_app;
 GRANT EXECUTE ON FUNCTION agent_tenant_counts(uuid) TO agent_platform;
 
 -- The purge itself: break the jobs <-> job_release cycle, delete every tenant-scoped row in order, then the tenant.
+-- `agent_handover_items_owned` (and any sibling) is a VIEW over a table deleted on its own: only real tables are
+-- deleted from (a view cannot be), so the list may carry view names without breaking the purge.
 CREATE OR REPLACE FUNCTION agent_tenant_purge(p_tenant uuid) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public, pg_temp
@@ -95,7 +97,12 @@ DECLARE
 BEGIN
     UPDATE jobs SET current_release_id = NULL WHERE tenant_id = p_tenant;
     FOREACH t IN ARRAY agent_tenant_tables() LOOP
-        EXECUTE format('DELETE FROM %I WHERE tenant_id = $1', t) USING p_tenant;
+        IF EXISTS (
+            SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relname = t AND c.relkind IN ('r', 'p')
+        ) THEN
+            EXECUTE format('DELETE FROM %I WHERE tenant_id = $1', t) USING p_tenant;
+        END IF;
     END LOOP;
     DELETE FROM tenants WHERE id = p_tenant;
 END

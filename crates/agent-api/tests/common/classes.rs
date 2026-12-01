@@ -5,12 +5,15 @@
 //!
 //! - **Tenant**: RLS on with a policy (`tenant_id = app_current_tenant()`), `agent_app` may read it.
 //! - **Platform**: no tenant column; `agent_app` may not write it (B1 X4: written only as `agent_platform`).
+//! - **AppCache**: a platform-wide cache the app itself reads and writes (no tenant column, no RLS; e.g. the
+//!   durable compile cache shared by every tenant), and `agent_platform` may read.
 //! - **Definer**: reached only through SECURITY DEFINER functions: RLS on, no table grant to `agent_app` or
 //!   `agent_platform`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Tenant,
     Platform,
+    AppCache,
     Definer,
 }
 
@@ -240,6 +243,12 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("job_operation", Class::Tenant),
     // 0255 (spec 17 F-05): the tenant onboarding capability questionnaire, one row per tenant
     ("onboarding_questionnaire", Class::Tenant),
+    // 0258 (owner 2026-12-01): the platform-only erasure journal (it outlives the tenant; no FK)
+    ("tenant_erase", Class::Platform),
+    // 0259 (owner 2026-12-01): the durable cut and its compile cache (the cut is tenant data; the cache is
+    // platform-wide because a compile for the same selection is the same bytes for every tenant)
+    ("release_cut", Class::Tenant),
+    ("release_compile_cache", Class::AppCache),
 ];
 
 /// The class of `table`, if listed.

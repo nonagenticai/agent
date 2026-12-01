@@ -42,8 +42,12 @@ async fn env_with_allowlist(ids: &[Uuid]) -> TestEnv {
         .map(Uuid::to_string)
         .collect::<Vec<_>>()
         .join(",");
+    // The erasure deletes the tenants' Keycloak identities too: point the identity client at the fake upstream
+    // (an empty users list answers 404, which `delete_user` treats as already gone).
+    let up = common::fakes::upstream().await;
     common::env_with(|v| {
         v.insert("TENANT_ERASE_ALLOWLIST".into(), list);
+        common::fakes::identity_env(&up, v);
     })
     .await
 }
@@ -51,9 +55,12 @@ async fn env_with_allowlist(ids: &[Uuid]) -> TestEnv {
 #[tokio::test]
 async fn the_purge_lists_every_table_that_carries_tenant_id() {
     let e = common::env_with(|_| {}).await;
+    // `tenant_erase` is the platform-only journal of the erasure itself: it carries the tenant id to record whom was
+    // erased and deliberately OUTLIVES the tenant (no FK), so the purge must not delete it.
     let missing: Vec<String> = sqlx::query_scalar(
         "SELECT c.table_name FROM information_schema.columns c \
           WHERE c.table_schema = 'public' AND c.column_name = 'tenant_id' \
+            AND c.table_name <> 'tenant_erase' \
             AND NOT (c.table_name = ANY (agent_tenant_tables())) ORDER BY 1",
     )
     .fetch_all(&e.owner)
@@ -88,7 +95,7 @@ async fn a_dry_run_reports_the_plan_and_writes_nothing() {
     let e = env_with_allowlist(&[A]).await;
     archived(&e.owner, A, "Erase me").await;
     store(&e.owner, A, "a.store").await;
-    insert_user(&e.owner, "erase-a", A, "agent").await;
+    insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
     let (status, plan) = send(
         &e.app,
         req(
@@ -168,8 +175,8 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
     insert_tenant(&e.owner, B, "Keep me").await;
     store(&e.owner, A, "a.store").await;
     store(&e.owner, B, "b.store").await;
-    insert_user(&e.owner, "erase-a", A, "agent").await;
-    insert_user(&e.owner, "keep-b", B, "agent").await;
+    insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
+    insert_user(&e.owner, "keep-b", B, "tenant_admin").await;
 
     let (_, plan) = send(
         &e.app,
@@ -196,7 +203,17 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{out}");
+    if status != StatusCode::OK {
+        // The journal carries the step's own error text; without it the generic 500 says nothing.
+        let journal: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT status, error FROM tenant_erase WHERE tenant_id = $1 ORDER BY created_at",
+        )
+        .bind(A)
+        .fetch_all(&e.owner)
+        .await
+        .unwrap();
+        panic!("erase failed: {out} journal={journal:?}");
+    }
     assert_eq!(out["tenant_id"], A.to_string());
 
     let tenants: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
