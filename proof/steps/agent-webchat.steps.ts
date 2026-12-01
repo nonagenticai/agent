@@ -33,6 +33,9 @@ let chat: Page;
 let before = 0;
 let askedAt = 0;
 let answer = "";
+// A binding that greets may render its greeting AFTER the composer is enabled; the greeting must never be read as
+// the answer (measured 2026-12-01: PUB-1 captured "Hallo! Waarmee kan ik helpen?").
+let greeting = "";
 
 const normalize = (text: string): string =>
   String(text ?? "")
@@ -102,6 +105,28 @@ async function openChat(page: Page, url: string, widgetKey: string) {
   await expect(page.getByLabel("Message", { exact: true })).toBeEnabled({
     timeout: 90_000,
   });
+  // Settle the greeting: the published page rendered its greeting slightly AFTER the composer was enabled
+  // (measured 2026-12-01: it was then captured as the answer). Wait for the assistant bubble count to hold still
+  // for over a second before remembering the greeting text.
+  greeting = "";
+  {
+    const deadline = Date.now() + 6_000;
+    let lastN = -1;
+    let stableSince = Date.now();
+    for (;;) {
+      const n = await page.locator(".msg.assistant").count();
+      if (n !== lastN) {
+        lastN = n;
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= 1_200) {
+        break;
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const bubbles = page.locator(".msg.assistant");
+    if ((await bubbles.count()) > 0) greeting = (await bubbles.last().innerText()).trim();
+  }
 }
 
 Given("I open the customer web chat", async ({ page }) => {
@@ -208,16 +233,26 @@ Then(
       .poll(
         async () => {
           const bubbles = page.locator(".msg.assistant");
-          if ((await bubbles.count()) <= before) return "";
-          // The bubble appears with its text; a handover notice can leave the
-          // widget's typing row up, so the text itself is the settled signal.
-          return (await bubbles.last().innerText()).trim();
+          const n = await bubbles.count();
+          // The bubble appears with its text; a handover notice can leave the widget's typing row up, so the text
+          // itself is the settled signal. The greeting is skipped wherever it landed relative to the ask.
+          for (let i = before; i < n; i += 1) {
+            const t = (await bubbles.nth(i).innerText()).trim();
+            if (t && t !== greeting) return t;
+          }
+          return "";
         },
         { timeout: budget, intervals: [500, 1_000, 2_000, 5_000] },
       )
       .not.toBe("");
 
-    answer = (await page.locator(".msg.assistant").last().innerText()).trim();
+    const bubbles = page.locator(".msg.assistant");
+    const n = await bubbles.count();
+    answer = "";
+    for (let i = before; i < n; i += 1) {
+      const t = (await bubbles.nth(i).innerText()).trim();
+      if (t && t !== greeting) answer = t;
+    }
     expect(answer.length).toBeGreaterThan(0);
     saveAnswer(answer, Date.now() - askedAt);
   },
