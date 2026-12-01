@@ -429,7 +429,7 @@
 				label="Containment"
 				value={k.containment == null ? null : fmt.pct(k.containment, 0)}
 				delta={kpiDelta(k.containment, k.containment_prev)}
-				unavailable={k.containment == null ? 'no cases yet' : ''}
+				unavailable={k.containment == null ? 'no finished cases in 30 days' : ''}
 				note="finished without a person"
 			/>
 			<Kpi
@@ -437,7 +437,7 @@
 				value={k.escalation == null ? null : fmt.pct(k.escalation, 0)}
 				delta={kpiDelta(k.escalation, k.escalation_prev)}
 				good="down"
-				unavailable={k.escalation == null ? 'no cases yet' : ''}
+				unavailable={k.escalation == null ? 'no finished cases in 30 days' : ''}
 				note="handed to staff"
 			/>
 			<Kpi

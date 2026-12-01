@@ -43,8 +43,15 @@
 		() => false,
 	);
 	const st = $derived(stat.value.state === 'ok' ? stat.value.data : null);
+	/** The platform's own release gate (the list a cut refuses on): the one authority for "blocks a release". */
+	const rr = new Resource(
+		() => api().releaseReadiness(app.job, { of: 'draft' }),
+		() => false,
+	);
+	const rv = $derived(rr.value.state === 'ok' ? rr.value.data : null);
 	onMount(() => {
 		void stat.refresh();
+		void rr.refresh();
 		// `?lens=refined|live` deep-links a lens (e.g. from the release page).
 		const q = new URLSearchParams(window.location.search).get('lens');
 		if (q === 'refined' || q === 'live' || q === 'ready') lens = q;
@@ -223,8 +230,19 @@
 						<span class="muted">enabled activities ready</span>
 						<Meter value={t.enabled ? t.ready / t.enabled : 0} cls={t.gaps ? 's-warn' : 's-ok'} />
 						<span class="note">
-							Ready = every required operation is routed in test and prod (J6) and the knowledge it cites is
-							in your store (J10). Release apply refuses while a required operation is unrouted (K41).
+							Ready = the activity's required operations are routed in test and prod (J6) and the knowledge it
+							cites is in your store (J10).
+						</span>
+						<span class="note" data-testid="journey-release-verdict">
+							{#if rv === null}
+								Checking the platform's release gate…
+							{:else if rv.routing_ready && rv.blocking.length === 0}
+								Release gate: nothing blocks the next cut.
+							{:else}
+								Release gate blocks the next cut on
+								<b>{rv.blocking.length} item{rv.blocking.length === 1 ? '' : 's'}</b> — the same list a cut
+								refuses on; see <a href="{base}/release">Release</a>.
+							{/if}
 						</span>
 					</div>
 					<div class="j4-gaps">
@@ -254,7 +272,7 @@
 							</ul>
 						{:else}
 							<p class="ok-text">
-								Every enabled activity is routed and has its knowledge. Nothing blocks a release.
+								Every enabled activity's required operations are routed and its knowledge is present.
 							</p>
 						{/if}
 					</div>
