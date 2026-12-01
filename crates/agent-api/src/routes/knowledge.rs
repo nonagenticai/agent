@@ -74,7 +74,10 @@ pub fn routes() -> Router<AppState> {
             "/api/knowledge/stores/{id}/upload",
             post(upload).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
         )
-        .route("/api/knowledge/documents/{id}", delete(delete_document))
+        .route(
+            "/api/knowledge/documents/{id}",
+            get(document_detail).delete(delete_document),
+        )
         .route("/api/knowledge/query", post(query))
         .route("/api/knowledge/models", get(models))
 }
@@ -580,6 +583,30 @@ fn doc_json(d: &rag::Document, store: Uuid, uploads: &HashMap<Uuid, UploadLink>)
         "ingest_job_id": up.and_then(|u| ingest_job_of(d, u)),
         "language": language,
     })
+}
+
+/// `GET /api/knowledge/documents/{id}` (member): the document's source and its passages, beside the
+/// console's Delete (register B3-4). Another tenant's document, or a deleted one, is 404.
+async fn document_detail(
+    Member(t): Member,
+    State(st): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> ApiResult<Json<rag::DocumentDetail>> {
+    let mut tx = t.begin(&st.db).await?;
+    let p = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
+        .await?
+        .with_actor(&t.caller.sub);
+    tx.commit().await?;
+    match rag::document_detail(&st.http, &p, id).await {
+        Ok(detail) => Ok(Json(detail)),
+        Err(e) if e.status_and_code() == (StatusCode::NOT_FOUND, "not_found") => {
+            Err(ApiError::Missing(
+                "document_not_found",
+                "No document with that id in this tenant.".into(),
+            ))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// `knowledgeDocuments`.

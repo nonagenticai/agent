@@ -2,7 +2,11 @@
 	// P8 template editing (B8 T4a, F-45–F-49): stage order and new stages, themes with their escalation weight,
 	// per-industry channel status, example messages per stage × channel and stage knowledge kinds. Every control is
 	// one API method of the designer; the grid it answers replaces the page's (`onChanged` refreshes it).
+	//
+	// Register A3-2: the theme escalation weight and the channel status are STAGED — changing one sends nothing;
+	// Save applies them together, Undo discards them. Every other control writes on its own (rename, order, add).
 	import { api, guard } from '$lib/app.svelte';
+	import { pendingEditCount, stagedChannel, stagedWeight } from '$lib/journey/P8JourneyDesigner';
 	import type { ChannelKey, ChannelStatus, IndustryJourney, StageKey } from '$lib/api/types/journey';
 	import Card from '$lib/ui/Card.svelte';
 
@@ -63,14 +67,45 @@
 		);
 		if (!ok) el.focus();
 	}
-	async function weighTheme(key: string, e: Event) {
+	/** Staged theme weights (key → 0–100) and channel statuses: nothing is sent until Save. */
+	let pendingWeights = $state<Record<string, number>>({});
+	let pendingChannels = $state<Record<string, ChannelStatus>>({});
+	const pendingCount = $derived(pendingEditCount(pendingWeights, pendingChannels));
+
+	function stageWeight(key: string, e: Event) {
 		const el = e.currentTarget as HTMLInputElement;
-		const ok = await write(
-			() =>
-				api().updateJourneyTheme(industry, key as never, { escalation_weight: Number(el.value) }, department),
-			`Escalation weight of ${key} saved.`,
-		);
-		if (!ok) el.focus();
+		const value = Number(el.value);
+		if (!Number.isFinite(value)) return;
+		pendingWeights = { ...pendingWeights, [key]: Math.min(100, Math.max(0, Math.round(value))) };
+	}
+
+	/** Save the staged weights and statuses, in order; a failed write keeps the rest staged. */
+	async function saveEdits() {
+		for (const [key, value] of Object.entries(pendingWeights)) {
+			const ok = await write(
+				() => api().updateJourneyTheme(industry, key as never, { escalation_weight: value }, department),
+				`Escalation weight of ${key} saved.`,
+			);
+			if (!ok) return;
+			const rest = { ...pendingWeights };
+			delete rest[key];
+			pendingWeights = rest;
+		}
+		for (const [key, status] of Object.entries(pendingChannels)) {
+			const ok = await write(
+				() => api().setJourneyChannelStatus(industry, key as ChannelKey, status, department),
+				`${key} is ${status.replace('_', ' ')} for ${j.label}.`,
+			);
+			if (!ok) return;
+			const rest = { ...pendingChannels };
+			delete rest[key];
+			pendingChannels = rest;
+		}
+	}
+
+	function undoEdits() {
+		pendingWeights = {};
+		pendingChannels = {};
 	}
 	let tKey = $state('');
 	let tLabel = $state('');
@@ -86,13 +121,9 @@
 	}
 
 	// ---- channels (F-49) ----
-	async function setChannel(key: ChannelKey, e: Event) {
+	function stageChannel(key: ChannelKey, e: Event) {
 		const el = e.currentTarget as HTMLSelectElement;
-		const ok = await write(
-			() => api().setJourneyChannelStatus(industry, key, el.value as ChannelStatus, department),
-			`${key} is ${el.value.replace('_', ' ')} for ${j.label}.`,
-		);
-		if (!ok) el.value = j.channels.find((c) => c.key === key)?.status ?? 'v1';
+		pendingChannels = { ...pendingChannels, [key]: el.value as ChannelStatus };
 	}
 
 	// ---- messages (F-48) ----
@@ -244,8 +275,8 @@
 										max="100"
 										step="1"
 										aria-label="Escalation weight of {t.key}"
-										value={Math.round(t.escalation_weight * 100)}
-										onchange={(e) => weighTheme(t.key, e)}
+										value={stagedWeight(Math.round(t.escalation_weight * 100), pendingWeights, t.key)}
+										oninput={(e) => stageWeight(t.key, e)}
 									/>
 								</td>
 							</tr>
@@ -283,8 +314,8 @@
 									<select
 										class="input"
 										aria-label="Status of {c.label}"
-										value={c.status}
-										onchange={(e) => setChannel(c.key, e)}
+										value={stagedChannel(c.status, pendingChannels, c.key)}
+										onchange={(e) => stageChannel(c.key, e)}
 									>
 										{#each STATUSES as s (s)}<option value={s}>{s.replace('_', ' ')}</option>{/each}
 									</select>
@@ -294,6 +325,17 @@
 						{/each}
 					</tbody>
 				</table>
+			</div>
+			<div class="toolbar">
+				<button type="button" class="btn primary" disabled={pendingCount === 0} onclick={saveEdits}>
+					{pendingCount === 0 ? 'Save' : `Save ${pendingCount} change${pendingCount === 1 ? '' : 's'}`}
+				</button>
+				<button type="button" class="btn" disabled={pendingCount === 0} onclick={undoEdits}>Undo</button>
+				<span class="muted">
+					{pendingCount === 0
+						? 'Weights and channel statuses change only when you Save them here.'
+						: `${pendingCount} staged: nothing is sent until Save.`}
+				</span>
 			</div>
 		</fieldset>
 

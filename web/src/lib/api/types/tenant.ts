@@ -1132,6 +1132,29 @@ export interface KnowledgeDocument {
 	language: string;
 }
 
+/** One passage of a store document, in reading order (strata `chunks.ord`). */
+export interface KnowledgePassage {
+	ord: number;
+	text: string;
+	token_count: number;
+	page_start: number | null;
+	page_end: number | null;
+}
+
+/** `GET /api/knowledge/documents/{id}`: the document's provenance and its passages (register B3-4). The full
+ * source text is not stored upstream (only its hash), so the passages are the retrievable text. */
+export interface KnowledgeDocumentDetail {
+	id: string;
+	store_id: string;
+	source: string;
+	title: string | null;
+	token_count: number;
+	chunk_count: number;
+	/** True when `chunk_count` exceeds the passages returned (the first 200). */
+	truncated: boolean;
+	passages: KnowledgePassage[];
+}
+
 export interface KnowledgeHit {
 	store_id: string;
 	store_path: string[];
