@@ -176,6 +176,34 @@ export interface ReleaseStatus {
 	newer_pins: { layer: string; pinned: number; latest: number; in_release?: string | null }[];
 	/** D54: unpublished draft changes (ledger rows) the next cut would bundle. */
 	draft_count?: number;
+	/** A cut in flight (migration 0259): the page resumes polling after a reload. */
+	cut?: { id: string; state: ReleaseCutState; phase: ReleaseCutPhase; created_at: string } | null;
+}
+
+/** The durable cut's states (agent-api migration 0259). */
+export type ReleaseCutState = 'queued' | 'running' | 'succeeded' | 'failed';
+export type ReleaseCutPhase = 'preparing' | 'compiling' | 'applying' | null;
+
+/** `GET /api/jobs/{job}/releases/cuts/{id}`: the console's poll. */
+export interface ReleaseCut {
+	id: string;
+	state: ReleaseCutState;
+	phase: ReleaseCutPhase;
+	/** Which compile cache served it (compiled | l1 | l2); set once the compile ran, on a refusal too. */
+	cache_source: 'compiled' | 'l1' | 'l2' | null;
+	release_id: string | null;
+	/** On `succeeded`: the cut's outcome; `cache` says which compile cache served it (compiled | l1 | l2). */
+	result: (ApproveResult & { cache?: string }) | null;
+	/** On `failed`: the API error the cut refused with (`blocking`/`violations`/`errors` when it had them). */
+	error: { code: string; message: string; status?: number; [key: string]: unknown } | null;
+	attempts: number;
+	created_at: string;
+	updated_at: string;
+}
+
+/** `POST /api/jobs/{job}/releases`: 202, the cut is queued and runs out of the request. */
+export interface CutAccepted {
+	cut: { id: string; state: ReleaseCutState; created: boolean };
 }
 
 export interface ApproveInput {

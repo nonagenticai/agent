@@ -52,6 +52,10 @@ pub fn routes() -> Router<AppState> {
             "/api/tenants/{tenant_id}/offboard",
             get(get_offboard).post(offboard),
         )
+        .route(
+            "/api/tenants/{tenant_id}/erase",
+            get(erase_dry_run).post(erase_execute),
+        )
         .route("/api/tenants/{tenant_id}/users", get(list_users))
         .route(
             "/api/tenants/{tenant_id}/jobs",
@@ -68,6 +72,25 @@ pub fn routes() -> Router<AppState> {
 /// The licence plan code (`LICENSE_PLAN_CODE`).
 pub fn plan(st: &AppState) -> &str {
     &st.identity.cfg.licenses_admin.plan_code
+}
+
+// The roles walker (tests/roles.rs) resolves a handler's guards from the file that DECLARES its route; the erasure
+// handlers live in crate::tenants::erase, so these thin wrappers carry the same extractors and delegate.
+async fn erase_dry_run(
+    SuperAdmin(caller): SuperAdmin,
+    State(st): State<AppState>,
+    ApiPath(p): ApiPath<crate::tenants::erase::TenantPath>,
+) -> ApiResult<Json<Value>> {
+    crate::tenants::erase::dry_run(SuperAdmin(caller), State(st), ApiPath(p)).await
+}
+
+async fn erase_execute(
+    SuperAdmin(caller): SuperAdmin,
+    State(st): State<AppState>,
+    ApiPath(p): ApiPath<crate::tenants::erase::TenantPath>,
+    ApiJson(b): ApiJson<crate::tenants::erase::EraseBody>,
+) -> ApiResult<Json<Value>> {
+    crate::tenants::erase::execute(SuperAdmin(caller), State(st), ApiPath(p), ApiJson(b)).await
 }
 
 #[derive(Deserialize)]

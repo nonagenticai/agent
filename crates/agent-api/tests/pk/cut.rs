@@ -180,7 +180,7 @@ impl W {
     }
 
     async fn approve(&self) -> (StatusCode, Value) {
-        send(
+        let (s, b) = send(
             &self.e.app,
             req(
                 "POST",
@@ -189,7 +189,33 @@ impl W {
                 json!({"apply": false, "selection_seen_at": self.seen}),
             ),
         )
-        .await
+        .await;
+        if s != StatusCode::ACCEPTED {
+            return (s, b);
+        }
+        // Queued (migration 0259): drive the cut and answer the shape the callers below assert.
+        let id = b["cut"]["id"].as_str().expect("cut id");
+        let done =
+            crate::common::design_contract::wait_cut_at(&self.e.app, &self.job.key, &self.tok, id)
+                .await;
+        if done["state"] == "succeeded" {
+            let r = &done["result"];
+            let status = if r["created"] == true {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            return (
+                status,
+                json!({"release": r["release"], "created": r["created"], "applied": r["applied"]}),
+            );
+        }
+        let status = done["error"]["status"]
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+            .and_then(|s| StatusCode::from_u16(s).ok())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, json!({"error": done["error"]}))
     }
 
     /// A cut that must succeed with a new release; its id.
@@ -665,7 +691,13 @@ async fn no_transaction_is_open_during_the_strata_calls() {
         );
         pause.release.notify_one();
         let (s, b) = call.await.unwrap();
-        assert_eq!(s, StatusCode::CREATED, "{path}: {b}");
+        // The route queues (202) and the worker runs prepare_cut out of the request; wait for that cut to finish so
+        // the next round starts from a settled job.
+        assert_eq!(s, StatusCode::ACCEPTED, "{path}: {b}");
+        let cut = b["cut"]["id"].as_str().expect("cut id");
+        let done =
+            crate::common::design_contract::wait_cut_at(&w.e.app, &w.job.key, &w.tok, cut).await;
+        assert_eq!(done["state"], "succeeded", "{path}: {done}");
     }
 }
 

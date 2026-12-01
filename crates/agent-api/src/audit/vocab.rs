@@ -133,6 +133,9 @@ pub const TENANT: &[&str] = &[
     "provision.succeeded",  // B1
     "release.apply",        // B2 T12
     "release.approve",      // B2 T11
+    "release.cut_failed",   // migration 0259 (the queued cut's stored refusal; async cut worker)
+    "release.cut_requested", // migration 0259 (a cut was queued)
+    "release.cut_started",  // migration 0259 (the worker claimed it and started compiling)
     "release.integrity_error", // B2 T12 (stored bundle no longer hashes; own transaction)
     "release.reapply",      // B2 T12
     "release.rollback",     // B2 T12
@@ -146,8 +149,10 @@ pub const TENANT: &[&str] = &[
     "tenant.attachment_quota", // SW-9 (owner 2026-10-28: quota_bytes, null = default; super_admin only)
     "tenant.create",           // B1
     "tenant.draft_change",     // B2 T4 (D69: design::track_tenant)
-    "tenant.import",           // B1
-    "tenant.offboard",         // B1
+    "tenant.erase", // owner 2026-12-01 (an archived tenant's rows and identities; journal id, counts)
+    "tenant.erase_dry_run", // owner 2026-12-01 (the plan a super_admin asked for; nothing changed)
+    "tenant.import", // B1
+    "tenant.offboard", // B1
     "tenant.onboarding_update", // spec 17 F-05 (answered and completed counts only; never the answers)
     "tenant.profile_update",    // TJ D124 (old, new)
     "tenant.rename",            // DR (owner 2026-10-23: old_name, new_name)
@@ -269,6 +274,8 @@ pub const PLATFORM: &[&str] = &[
     "template.tag",         // B6a
     "tenant.attachment_quota", // SW-9 (owner 2026-10-28: quota_bytes, null = default; super_admin only)
     "tenant.create",           // B1
+    "tenant.erase",            // owner 2026-12-01 (the platform-only journal of an erasure)
+    "tenant.erase_dry_run",    // owner 2026-12-01 (the dry-run plan a super_admin asked for)
     "tenant.import",           // B1
     "tenant.offboard",         // B1
     "tenant.rename",           // DR (owner 2026-10-23: old_name, new_name)

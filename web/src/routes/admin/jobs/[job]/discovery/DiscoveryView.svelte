@@ -7,7 +7,9 @@
 	// separate bill; shown on T5 Usage). Coverage + scorecard and shadow mode stay below.
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { setQuery } from '$lib/query';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeHint, canWrite, writeAttrs } from '$lib/auth/roles';
@@ -25,6 +27,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Meter from '$lib/ui/Meter.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import { STAGE_LABEL } from '$lib/journey/catalogue';
 	import { FUNDING_LABEL, STEP_LABEL, costLine, journeyUi, when } from '$lib/journey/format';
 	import { fmt } from '$lib/format';
@@ -60,6 +63,8 @@
 
 	// ---- upload (previewed first, F-52) ----
 	let uploadOpen = $state(false);
+	// The one-click sample writes 3,120 rows: it asks first (C4-3), because a demo import still mutates the job.
+	let sampleOpen = $state(false);
 	let uploading = $state(false);
 	async function uploaded() {
 		shownId = '';
@@ -144,10 +149,13 @@
 		}
 		return !!ok;
 	}
-	let show = $state('open');
+	// Filters live in the URL (C4-3): a reload keeps them and a link can point at one view.
+	const show = $derived(page.url.searchParams.get('show') ?? 'open');
+	const kindF = $derived(page.url.searchParams.get('kind') ?? 'all');
+	const setShow = (v: string) => void setQuery({ show: v === 'open' ? '' : v });
+	const setKind = (v: string) => void setQuery({ kind: v === 'all' ? '' : v });
 	// Decided in this visit: they stay in the Open view so the decision's outcome (draft → test → publish) is visible.
 	let recent = $state<string[]>([]);
-	let kindF = $state('all');
 	const visible = (ps: DiscoveryProposal[]) =>
 		ps.filter(
 			(p) =>
@@ -268,7 +276,7 @@
 						{#snippet actions()}
 							<Seg
 								label="Show"
-								bind:active={show}
+								bind:active={() => show, (v) => setShow(v)}
 								items={[
 									['open', `Open (${tally.open})`],
 									['decided', `Decided (${ps.length - tally.open})`],
@@ -287,7 +295,7 @@
 												class="btn sm"
 												class:primary={kindF === k}
 												aria-pressed={kindF === k}
-												onclick={() => (kindF = k)}
+												onclick={() => setKind(k)}
 											>
 												{k === 'all' ? 'All kinds' : J18_KIND_LABEL[k as DiscoveryProposal['kind']]} · {n}
 											</button>
@@ -328,7 +336,7 @@
 									class="btn"
 									type="button"
 									{...writeAttrs(session, 'job_designer')}
-									onclick={() => uploadRows('servicenow-export-2026-10.csv', 3120)}
+									onclick={() => (sampleOpen = true)}
 								>
 									Use sample export (3,120 tickets)
 								</button>
@@ -621,6 +629,18 @@
 {/snippet}
 
 <J18ImportDrawer bind:open={uploadOpen} onuploaded={uploaded} />
+
+<ConfirmDrawer
+	bind:open={sampleOpen}
+	title="Import the sample export?"
+	body="This writes 3,120 sample ticket rows into this job as a discovery import and starts classifying them. It is demo data (a ServiceNow export), not your customers' tickets; classification tokens are metered as your usage."
+	confirmLabel="Import 3,120 sample rows"
+	busy={uploading}
+	onconfirm={() => {
+		sampleOpen = false;
+		void uploadRows('servicenow-export-2026-10.csv', 3120);
+	}}
+/>
 
 <style>
 	.wt-in {

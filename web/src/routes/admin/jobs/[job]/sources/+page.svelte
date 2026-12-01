@@ -78,7 +78,6 @@
 	const kindsHref = $derived(jobPath(app.job, '/knowledge-kinds'));
 	const todo = $derived(attention(sourceItems, targetItems, sum, now, kindsHref));
 	const stagesUsed = $derived(new Set(kindRows.map((k) => k.stage)).size);
-	const sourceRuns = $derived(jobItems.filter((j) => j.source_id).length);
 
 	const storeKey = (id: string) => storeItems.find((s) => s.id === id)?.key ?? id;
 	const typeLabel = (t: string) => SOURCE_TYPES.find(([k]) => k === t)?.[1] ?? t;
@@ -136,17 +135,17 @@
 	<div class="t9-step here">
 		<span class="t9-step-n">1</span>
 		<span class="t9-step-t">Sources</span>
-		<span class="t9-step-d">{sourceItems.length} feeds + uploads</span>
+		<span class="t9-step-d">{sourceItems.length} sources</span>
 	</div>
 	<a class="t9-step" href="/admin/knowledge/jobs">
 		<span class="t9-step-n">2</span>
 		<span class="t9-step-t">Ingest jobs</span>
-		<span class="t9-step-d">{sourceRuns} from sources · fetch → index</span>
+		<span class="t9-step-d">{jobItems.length} ingest jobs</span>
 	</a>
 	<a class="t9-step" href="/admin/knowledge/stores">
 		<span class="t9-step-n">3</span>
 		<span class="t9-step-t">Stores</span>
-		<span class="t9-step-d">{feeds.length} in use</span>
+		<span class="t9-step-d">{storeItems.length} stores · {feeds.length} feeding kinds</span>
 	</a>
 	<a class="t9-step" href={kindsHref}>
 		<span class="t9-step-n">4</span>

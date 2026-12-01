@@ -194,8 +194,16 @@ impl W {
             ),
         )
         .await;
-        assert_eq!(s, StatusCode::CREATED, "{b}");
-        b["release"]["id"].as_str().expect("release id").to_string()
+        assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {b}");
+        let cut = b["cut"]["id"].as_str().expect("cut id");
+        let done =
+            crate::common::design_contract::wait_cut_at(&self.e.app, &self.job.key, &self.tok, cut)
+                .await;
+        assert_eq!(done["state"], "succeeded", "{done}");
+        done["result"]["release"]["id"]
+            .as_str()
+            .expect("release id")
+            .to_string()
     }
 
     async fn count(&self, sql: &'static str) -> i64 {

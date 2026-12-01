@@ -103,11 +103,11 @@ async fn publish(app: &Router, f: &ContractJob, tok: &str) {
         ),
     )
     .await;
-    assert!(
-        s == StatusCode::CREATED || s == StatusCode::OK,
-        "approve: {s}: {b}"
-    );
-    assert_eq!(b["applied"], true, "{b}");
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+    let cut = b["cut"]["id"].as_str().expect("cut id");
+    let done = design_contract::wait_cut(app, f, tok, cut).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["applied"], true, "{done}");
 }
 
 /// Resolve `use_` of the job in the live design with `ctx`.

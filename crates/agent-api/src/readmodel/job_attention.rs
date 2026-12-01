@@ -160,11 +160,15 @@ pub async fn bus_facts(st: &AppState, j: &JobCtx, up: bool) -> BusFacts {
             dead: None,
         };
     }
-    let agents = match tokio::time::timeout(STEP, bus_admin::agents(st, j)).await {
+    // The two bus reads are independent: asking them together removes one full Redis round trip from the page.
+    let (agents, dead) = tokio::join!(
+        tokio::time::timeout(STEP, bus_admin::agents(st, j)),
+        dead_letters(root, j),
+    );
+    let agents = match agents {
         Ok(Ok(v)) => Some(v),
         _ => None,
     };
-    let dead = dead_letters(root, j).await;
     BusFacts {
         up: true,
         reported_down: false,

@@ -234,6 +234,8 @@
 							{#if cmp.overall === 'early'}
 								Early read: a verdict needs at least 100 cases on each release.
 							{/if}
+							Each row measures the cases that ran on that release since it went live; the KPIs above use the selected
+							window, so their numbers can differ from this table.
 						</span>
 					</div>
 					{#if cmp.previous}
@@ -434,14 +436,16 @@
 		<!-- 4 · Why do people take over? -->
 		<Card
 			title="Why do people take over?"
-			sub="{fmt.n(handovers)} handovers in the last {days} days, grouped by who can fix the cause."
+			sub="{fmt.n(
+				handovers,
+			)} finished cases ended with a person in the last {days} days, grouped by who can fix the cause. The handover queue also holds items still open, which this count does not include."
 		>
 			{#snippet actions()}
 				<a class="btn sm" href={href('/handover')}>Handover queue</a>
 				<a class="btn sm" href={href('/cases?status=handover')}>Cases with staff</a>
 			{/snippet}
 			{#if groups.length === 0}
-				<div class="empty">No handovers in this window.</div>
+				<div class="empty">No finished case ended with a person in this window.</div>
 			{:else}
 				<div class="j2-owners" data-testid="j2-reasons">
 					{#each groups as g (g.owner)}

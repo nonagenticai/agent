@@ -14,7 +14,7 @@
 	import type { ContextSpace, ProcedureView } from '$lib/api/types/ontology';
 	import Meter from '$lib/ui/Meter.svelte';
 	import StepShape from './StepShape.svelte';
-	import { lanes, reachText, successView } from './view';
+	import { lanes, procedureHref, reachText, successView } from './view';
 	import { areaOfContextSpace } from '$lib/context-space-key';
 
 	let {
@@ -78,7 +78,8 @@
 			{@const slotsDraft = liveSlots.join(',') !== s.required.join(',')}
 			{@const shown = eff ?? l.review[0] ?? l.drafts[0] ?? null}
 			{@const ok = eff ? successView(eff.success_rate) : null}
-			{@const href = `/admin/jobs/${app.job}/procedures/${s.procedure}`}
+			{@const bound = s.procedure.trim() !== ''}
+			{@const href = procedureHref(app.job, s.procedure)}
 			<article class="ps-card" class:ps-none={!eff}>
 				<header class="ps-head">
 					<div>
@@ -137,7 +138,9 @@
 					</dd>
 					<dt>Does</dt>
 					<dd>
-						<a class="mono ps-proc" {href}>{s.procedure}</a>
+						{#if href}<a class="mono ps-proc" {href}>{s.procedure}</a>{:else}<span class="muted">
+								no procedure bound: the qualifier answers or hands over
+							</span>{/if}
 						{#if shown}
 							<StepShape steps={shown.steps} outside={shown.outside_grant} />
 						{/if}
@@ -149,7 +152,9 @@
 								<b class="mono">{eff.version}</b> live · {eff.origin}
 							</a>
 						{:else}
-							<span class="ps-v none">Nothing live: cases are handed over</span>
+							<span class="ps-v none">
+								{bound ? 'Nothing live: cases are handed over' : 'No procedure bound to this space'}
+							</span>
 						{/if}
 						{#if l.pending}
 							<a
@@ -198,7 +203,9 @@
 							</span>{:else}<span class="muted">no runs yet</span>{/if}
 					{:else}
 						<span class="muted">
-							Publish a version and release it to let the agent handle {s.label.toLowerCase()}.
+							{bound
+								? `Publish a version and release it to let the agent handle ${s.label.toLowerCase()}.`
+								: 'No procedure is bound to this space; the qualifier answers or hands over.'}
 						</span>
 					{/if}
 					<a

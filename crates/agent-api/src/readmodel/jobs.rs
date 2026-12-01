@@ -250,7 +250,9 @@ pub async fn newest_tag(conn: &mut PgConnection, j: &JobRow) -> ApiResult<Option
     .await?)
 }
 
-/// `JobBoardRow.newer`: the pins of the newest tagged template that the job does not pin yet.
+/// `JobBoardRow.newer`: the pins of the newest tagged template that the job does not pin yet. Only layers the job
+/// already pins count: a newer job template may pin a different industry or department, and those are a different
+/// selection, not an upgrade (the jobs list used to show ten unrelated layer tags). Register B1-6.
 pub async fn newer(conn: &mut PgConnection, j: &JobRow) -> ApiResult<Vec<Value>> {
     let Some((_, pins)) = newest_tag(conn, j).await? else {
         return Ok(Vec::new());
@@ -260,12 +262,17 @@ pub async fn newer(conn: &mut PgConnection, j: &JobRow) -> ApiResult<Vec<Value>>
         .as_array()
         .map(|a| a.iter().map(pin_key).collect())
         .unwrap_or_default();
+    let families: Vec<&str> = current.iter().filter_map(|(l, _)| *l).collect();
     Ok(pins
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| !current.iter().any(|c| *c == pin_key(p)))
+        .filter(|p| {
+            let (layer, _) = pin_key(p);
+            layer.is_some_and(|l| families.contains(&l))
+                && !current.iter().any(|c| *c == pin_key(p))
+        })
         .collect())
 }
 

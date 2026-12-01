@@ -408,13 +408,47 @@ async function publishRelease(job) {
     console.log(`[discover] release not cut (${cut.status}): ${String(cut.text).slice(0, 300)}`);
     return { blocked: cut.json ?? { status: cut.status }, status };
   }
-  const release = cut.json?.release ?? null;
+  // Migration 0259: the cut is a durable background job — 202 with a cut id, compiled out of the request (it used to
+  // exceed Cloudflare's 100 s origin cap through the edge). Poll to the terminal state; a sync build (201 with the
+  // release) is still read as before so an older deployment can run this same harness.
+  let outcome = cut.json ?? {};
+  if (cut.json?.cut?.id) {
+    const started = Date.now();
+    for (;;) {
+      const poll = await api('GET', `/api/jobs/${job}/releases/cuts/${cut.json.cut.id}`, undefined, {
+        accept: [200, 404],
+      });
+      const state = poll.json ?? {};
+      if (poll.status === 404) {
+        outcome = { failed: { code: 'cut_not_found', message: 'the cut disappeared' } };
+        break;
+      }
+      console.log(`[discover] cut ${cut.json.cut.id} ${state.state}${state.phase ? ` (${state.phase})` : ''} after ${Math.round((Date.now() - started) / 1000)} s`);
+      if (state.state === 'succeeded') {
+        outcome = state.result ?? {};
+        outcome.cache_source = state.cache_source ?? null;
+        break;
+      }
+      if (state.state === 'failed') {
+        outcome = { failed: state.error ?? { code: 'cut_failed' }, cache_source: state.cache_source ?? null };
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+  if (outcome.failed) {
+    console.log(`[discover] release refused: ${JSON.stringify(outcome.failed).slice(0, 300)}`);
+    return { blocked: outcome.failed, status };
+  }
+  const release = outcome.release ?? null;
   const out = {
-    release_id: release?.id ?? null,
-    created: cut.json?.created === true,
-    applied: cut.json?.applied === true,
+    release_id: release?.id ?? outcome.release_id ?? null,
+    created: outcome.created === true,
+    applied: outcome.applied === true,
     adopt_pins: adopt.length,
+    cut_state: outcome.cache_source === undefined ? 'sync' : 'async',
   };
+  if (out.cut_state === 'async') out.cache_source = outcome.cache_source;
   if (!out.applied && out.release_id) {
     const a = await api('POST', `/api/jobs/${job}/releases/${out.release_id}/apply`, undefined, {
       accept: [200, 201, 202, 204, 409, 422],

@@ -3,7 +3,9 @@
 	// seconds while the page is visible and any task is unfinished. Staff answer a task's questions and cancel
 	// tasks; the agent never answers.
 	import { onDestroy } from 'svelte';
+	import { page } from '$app/state';
 	import { api } from '$lib/app.svelte';
+	import { setQuery } from '$lib/query';
 	import { session } from '$lib/auth/session.svelte';
 	import { ApiError } from '$lib/api/errors';
 	import { TASKS_POLL_MS, canAnswerTasks, isTaskTerminal } from '$lib/mcp-tasks/tasks';
@@ -16,7 +18,8 @@
 
 	const canWrite = $derived(canAnswerTasks(session));
 
-	let view = $state<'open' | 'all'>('open');
+	// The filter lives in the URL (C4-3): a reload keeps it and a link can point at one view.
+	const view = $derived<'open' | 'all'>(page.url.searchParams.get('view') === 'all' ? 'all' : 'open');
 	let tasks = $state<McpTaskView[]>([]);
 	let phase = $state<'loading' | 'ok' | 'unavailable'>('loading');
 	let loadError = $state('');
@@ -105,7 +108,13 @@
 	{#snippet actions()}
 		<label class="field">
 			<span class="label">Show</span>
-			<select class="input" bind:value={view} aria-label="Task filter">
+			<select
+				class="input"
+				value={view}
+				onchange={(e) =>
+					void setQuery({ view: (e.currentTarget as HTMLSelectElement).value === 'all' ? 'all' : '' })}
+				aria-label="Task filter"
+			>
 				<option value="open">Open</option>
 				<option value="all">All</option>
 			</select>
@@ -116,7 +125,15 @@
 	{:else if phase === 'unavailable'}
 		<Unavailable reason={loadError} retry={reload} />
 	{:else if tasks.length === 0}
-		<div class="empty">{view === 'open' ? 'No open tasks.' : 'No tasks yet.'}</div>
+		<div class="empty" data-testid="tasks-empty">
+			{#if view === 'open'}
+				No open tasks. A task appears here only while the agent is waiting for a person; answered and
+				cancelled ones are under <a href={`${page.url.pathname}?view=all`}>Show: All</a>.
+			{:else}
+				No tasks yet in this job: the agent has not started any long-running MCP work (a task with questions
+				for staff) in the retained window.
+			{/if}
+		</div>
 	{:else}
 		{#each tasks as t (t.task_id)}
 			<TaskCard task={t} {canWrite} onrefresh={reload} />

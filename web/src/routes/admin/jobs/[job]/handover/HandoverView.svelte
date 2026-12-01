@@ -155,6 +155,9 @@
 	/** A queue row opens its conversation in the workspace (the inbox when the row names none). */
 	const rowHref = (h: HandoverItem) =>
 		h.conversation_id ? workspaceHref(app.job, h.conversation_id) : WORKSPACE_HOME;
+	/** A row opens its case; an item with no case record gets no dead link (its conversation stays the way in). */
+	const caseHref = (h: HandoverItem) =>
+		h.case_ref ? `${job}/cases/${encodeURIComponent(h.case_ref)}` : null;
 
 	// ---- filters ----
 	let fState = $state<StateFilter>('open');
@@ -308,7 +311,7 @@
 
 		<Card cls="flush">
 			<div class="tbl-wrap">
-				<table class="tbl clickable" data-testid="queue">
+				<table class="tbl" data-testid="queue">
 					<thead>
 						<tr><th>Case</th><th>Why</th><th>Priority</th><th>State · assignee</th><th>Due</th></tr>
 					</thead>
@@ -318,14 +321,21 @@
 							{@const c = clockText(activeClock(h, now))}
 							<tr class:j21-over={sla.breached && !isClosed(h.state)} data-testid="row-{h.id}">
 								<td>
-									<a
-										class="table-action mono"
-										href={rowHref(h)}
-										data-testid="open-{h.id}"
-										title="Open in the workspace"
-									>
-										{h.id}
-									</a><span class="cell-title j21-subj">{h.subject}</span><span class="cell-sub">
+									{#if caseHref(h)}
+										<a
+											class="table-action mono"
+											href={caseHref(h)}
+											data-testid="open-{h.id}"
+											title="Open the case"
+										>
+											{h.id}
+										</a>
+									{:else}
+										<span class="mono">{h.id}</span><span class="cell-sub" data-testid="no-case-{h.id}">
+											No case record for this handover —
+											<a href={rowHref(h)}>open the conversation in the workspace</a>.
+										</span>
+									{/if}<span class="cell-title j21-subj">{h.subject}</span><span class="cell-sub">
 										{customerLabel(h)} · {h.queue}
 									</span>
 								</td>
@@ -370,7 +380,7 @@
 					{#each flagged as h (h.id)}
 						{@const p = h.feedback!.proposal}
 						<li>
-							<a class="table-action mono" href={rowHref(h)}>{h.id}</a>
+							<a class="table-action mono" href={caseHref(h) ?? rowHref(h)}>{h.id}</a>
 							<span class="j21-p-body">
 								<b>{p?.label ?? 'No proposal'}</b>
 								<span class="muted">{p ? PROPOSAL_KIND[p.kind] : ''} · flagged by {h.feedback!.by_name}</span>

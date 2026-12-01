@@ -151,3 +151,21 @@ export function stageLoad(j: IndustryJourney) {
 /** Theme row total of the priors; a row should sum to 1 (it is a distribution over stages). */
 export const priorRowSum = (j: Pick<IndustryJourney, 'priors'>, theme: string) =>
 	Math.round(j.priors.filter((p) => p.theme === theme).reduce((n, p) => n + p.weight, 0) * 100) / 100;
+
+/**
+ * The theme→stage row total as it would be after saving `pending` edits (key `<theme>\0<stage>`): the review
+ * makes a row's Σ follow the weights on screen, not only the saved ones (register A3-2).
+ */
+export const priorRowSumWith = (
+	priors: { theme: string; stage: string; weight: number }[],
+	stages: readonly string[],
+	theme: string,
+	pending: Record<string, number>,
+): number => {
+	const sum = stages.reduce((n, stage) => {
+		const key = `${theme}\u0000${stage}`;
+		const saved = priors.find((p) => p.theme === theme && p.stage === stage)?.weight ?? 0;
+		return n + (pending[key] ?? saved);
+	}, 0);
+	return Math.round(sum * 100) / 100;
+};

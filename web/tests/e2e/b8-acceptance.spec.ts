@@ -130,6 +130,23 @@ async function ensureKnowledge(): Promise<void> {
 	await ta.dispose();
 }
 
+/**
+ * Cut a release through the queued route (migration 0259): POST answers 202 with a cut id and the worker compiles
+ * out of the request, so the local stack's cut is driven to its terminal state here. A failed cut throws with the
+ * API's own error (a refusal like `bundle_incomplete` is a missing prerequisite, still a test failure).
+ */
+async function cutRelease(rm: Api, body: Record<string, unknown>): Promise<string> {
+	const posted = ok(await rm.post(J('/releases'), body), 'queue a cut');
+	const cut = await until(
+		'cut terminal',
+		async () => ok(await rm.get(J(`/releases/cuts/${posted.cut?.id}`)), 'cut status'),
+		(c: any) => c?.state === 'succeeded' || c?.state === 'failed',
+		300_000,
+	);
+	if (cut.state === 'failed') throw new Error(`the cut failed: ${JSON.stringify(cut.error)}`);
+	return cut.result?.release?.id as string;
+}
+
 async function ensureRelease(): Promise<string> {
 	if (S.release) return S.release;
 	const rm = await Api.as('rm');
@@ -160,14 +177,12 @@ async function ensureRelease(): Promise<string> {
 		);
 	}
 	const target = ok(await rm.get(J('/target')), 'GET target');
-	const made = await rm.post(J('/releases'), {
+	// A refusal here is a missing prerequisite of the demo job (selection, required knowledge bound), not a test bug.
+	S.release = await cutRelease(rm, {
 		apply: false,
 		selection_seen_at: target.selection_updated_at,
 	});
 	await rm.dispose();
-	// A refusal here is a missing prerequisite of the demo job (selection, required knowledge bound), not a test bug.
-	S.release = ok(made, 'approve a cut (the job must be cuttable: selection set, required knowledge bound)')
-		.release.id as string;
 	return S.release;
 }
 
@@ -1031,12 +1046,7 @@ test('A12 /admin/jobs/[job]/release/[id] (release_manager): approve a cut; Valid
 	// So the cut is approved through the API and the release page is checked for what it shows about it.
 	await signIn(page, 'rm', `/admin/jobs/${S.job}/release`);
 	await expect(page.getByRole('button', { name: /^Approve/ }).first()).toBeVisible();
-	const approve = await rm.post(J('/releases'), {
-		apply: false,
-		selection_seen_at: cur.selection_updated_at,
-	});
-	const made = ok(approve, 'approve');
-	const id = made.release.id as string;
+	const id = await cutRelease(rm, { apply: false, selection_seen_at: cur.selection_updated_at });
 	// the grid is queued by the approve hook (after COMMIT), never by a timer
 	const grid = await until(
 		'grid queued/running',

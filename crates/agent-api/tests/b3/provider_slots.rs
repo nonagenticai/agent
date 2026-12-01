@@ -289,12 +289,15 @@ async fn publish(w: &World, f: &ContractJob, rm: &str) -> String {
     let (s, b) = w
         .call(rm, "POST", &format!("/api/jobs/{job}/releases"), body)
         .await;
-    assert!(
-        s == StatusCode::CREATED || s == StatusCode::OK,
-        "approve: {s}: {b}"
-    );
-    assert_eq!(b["applied"], true, "{b}");
-    b["release"]["id"].as_str().unwrap().to_string()
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+    let queued = b["cut"]["id"].as_str().expect("cut id");
+    let done = crate::common::design_contract::wait_cut(&w.app, f, rm, queued).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["applied"], true, "{done}");
+    done["result"]["release"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 /// Save `embed` (openai_compatible on the mock, key GOOD) at version 0.

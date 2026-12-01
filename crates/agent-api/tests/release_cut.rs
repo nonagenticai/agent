@@ -23,6 +23,7 @@ use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
 
 use common::design_contract::{self, ContractJob};
 use common::{TestEnv, get, insert_user, json as req, person, send};
@@ -79,8 +80,11 @@ async fn put_languages(e: &TestEnv, f: &ContractJob, tok: &str, langs: Value) {
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
+/// POST a cut and drive it to its terminal state (migration 0259: the route answers 202; the worker compiles out of
+/// the request). Answers the synchronous contract the rest of this file asserts: 201/200 `{release, created,
+/// applied}` or the refusal's status `{error}`.
 async fn approve_on(app: &Router, f: &ContractJob, tok: &str, body: Value) -> (StatusCode, Value) {
-    send(app, req("POST", &uri(f, "releases"), Some(tok), body)).await
+    design_contract::approve_cut(app, f, tok, body).await
 }
 
 async fn approve(e: &TestEnv, f: &ContractJob, tok: &str, body: Value) -> (StatusCode, Value) {
@@ -788,7 +792,159 @@ async fn later_draft_write_does_not_change_cut_snapshot() {
     assert_ne!(b["release"]["id"], id.as_str());
 }
 
-// ---- the ReleaseApproved hooks ------------------------------------------------------------------------------------
+// ---- the durable cut (migration 0259) ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cut_queues_202_then_succeeds() {
+    let (e, f, tok) = setup().await;
+    let at = put_target(&e, &f, &tok, sel(&["chat"]), Value::Null).await;
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &uri(&f, "releases"),
+            Some(&tok),
+            json!({"apply": false, "selection_seen_at": at}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert_eq!(b["cut"]["state"], "queued", "{b}");
+    assert_eq!(b["cut"]["created"], true, "{b}");
+    let id = b["cut"]["id"].as_str().unwrap().to_string();
+
+    let done = design_contract::wait_cut(&e.app, &f, &tok, &id).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert!(done["result"]["release"]["id"].is_string(), "{done}");
+    assert_eq!(done["result"]["created"], true, "{done}");
+    let row: (String, i32) =
+        sqlx::query_as("SELECT state, attempts FROM release_cut WHERE job_id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(row, ("succeeded".to_string(), 1));
+}
+
+#[tokio::test]
+async fn identical_request_joins_and_a_different_one_is_refused() {
+    let (e, f, tok) = setup().await;
+    let at = put_target(&e, &f, &tok, sel(&["chat"]), Value::Null).await;
+    // a cut already queued for the job (as another replica would hold it: no lease yet, so nothing runs here).
+    // The stored input is the route's own serialization of ApproveInput (adopt_pins present as null).
+    let stored = json!({"apply": false, "selection_seen_at": at, "adopt_pins": null});
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO release_cut (tenant_id, job_id, job_key, requested_by, input) \
+         VALUES ($1, $2, $3, '{\"sub\":\"u-cut-admin\",\"actor\":\"u-cut-admin\",\"platform\":false}', $4) \
+         RETURNING id",
+    )
+    .bind(f.tenant)
+    .bind(f.job.job_id)
+    .bind(&f.job.job_key)
+    .bind(&stored)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = send(
+        &e.app,
+        req("POST", &uri(&f, "releases"), Some(&tok), stored),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert_eq!(b["cut"]["id"], id.to_string(), "{b}");
+    assert_eq!(b["cut"]["created"], false, "{b}");
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &uri(&f, "releases"),
+            Some(&tok),
+            json!({"apply": true, "selection_seen_at": at}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(code(&b), "cut_in_progress");
+    assert_eq!(
+        count(&e, "SELECT count(*) FROM release_cut WHERE job_id = $1", &f).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_live_lease_is_not_reclaimed_and_a_lapsed_one_is() {
+    let (e, f, tok) = setup().await;
+    let at = put_target(&e, &f, &tok, sel(&["chat"]), Value::Null).await;
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &uri(&f, "releases"),
+            Some(&tok),
+            json!({"apply": false, "selection_seen_at": at}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM release_cut WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE release_cut SET state = 'running', lease_owner = 'other', \
+                leased_until = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let granted: bool = sqlx::query_scalar("SELECT release_cut_claim($1, 'me', 120)")
+        .bind(id)
+        .fetch_one(&e.state.db)
+        .await
+        .unwrap();
+    assert!(!granted, "a live lease is never re-granted");
+    sqlx::query("UPDATE release_cut SET leased_until = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let granted: bool = sqlx::query_scalar("SELECT release_cut_claim($1, 'me', 120)")
+        .bind(id)
+        .fetch_one(&e.state.db)
+        .await
+        .unwrap();
+    assert!(granted, "a lapsed lease is reclaimable");
+}
+
+#[tokio::test]
+async fn a_repeated_cut_is_served_by_the_durable_cache() {
+    let (e, f, tok) = setup().await;
+    let at = put_target(&e, &f, &tok, sel(&["chat"]), Value::Null).await;
+    let body = json!({"apply": false, "selection_seen_at": at});
+    let (s, b) = send(
+        &e.app,
+        req("POST", &uri(&f, "releases"), Some(&tok), body.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let first = design_contract::wait_cut(&e.app, &f, &tok, b["cut"]["id"].as_str().unwrap()).await;
+    assert_eq!(first["state"], "succeeded", "{first}");
+    assert_eq!(first["result"]["created"], true, "{first}");
+
+    // the same draft again: a second cut compiles again (and reuses the newest release) — served by the durable cache
+    let (s, b) = send(&e.app, req("POST", &uri(&f, "releases"), Some(&tok), body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let second =
+        design_contract::wait_cut(&e.app, &f, &tok, b["cut"]["id"].as_str().unwrap()).await;
+    assert_eq!(second["state"], "succeeded", "{second}");
+    assert_eq!(second["result"]["created"], false, "{second}");
+    assert_eq!(
+        second["cache_source"], "l2",
+        "the second identical compile must come from release_compile_cache: {second}"
+    );
+}
 
 type Log = Arc<Mutex<Vec<String>>>;
 

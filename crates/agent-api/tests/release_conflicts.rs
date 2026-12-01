@@ -14,7 +14,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use common::design_contract::ContractJob;
+use common::design_contract::{self, ContractJob};
 use common::{TestEnv, get, insert_user, json as req, person, send};
 
 /// Every role in the contract tenant.
@@ -55,13 +55,16 @@ async fn put_target(app: &Router, f: &ContractJob, tok: &str) -> Value {
     b["selection_updated_at"].clone()
 }
 
-/// Approve (cut); `apply` = approve and apply in one call. Returns the release id.
+/// Approve (cut); `apply` = approve and apply in one call. Returns the release id. The route queues the cut
+/// (migration 0259); [`design_contract::approve_on`] drives the worker to its terminal state.
 async fn approve(app: &Router, f: &ContractJob, tok: &str, at: &Value, apply: bool) -> String {
-    let body = json!({"apply": apply, "selection_seen_at": at});
-    let (s, b) = send(app, req("POST", &uri(f, "releases"), Some(tok), body)).await;
-    assert!(s == StatusCode::CREATED || s == StatusCode::OK, "{s}: {b}");
-    assert_eq!(b["applied"], apply, "{b}");
-    b["release"]["id"].as_str().expect("release id").to_string()
+    let done = design_contract::approve_on(app, f, tok, at, apply).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["applied"], apply, "{done}");
+    done["result"]["release"]["id"]
+        .as_str()
+        .expect("release id")
+        .to_string()
 }
 
 async fn apply(app: &Router, f: &ContractJob, tok: &str, id: &str) {

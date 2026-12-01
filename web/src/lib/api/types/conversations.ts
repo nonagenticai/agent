@@ -406,15 +406,19 @@ export function webChatSnippet(b: string | Pick<ChannelBinding, 'external_id' | 
 
 // ---- B13: web chat widget display + limits (on the binding's settings) --------------------------------------------
 
-/** What the widget shows (B13 §4 `settings.display`): title ≤60, greeting ≤280, colour `#rrggbb`. */
+/** What the widget shows (B13 §4 `settings.display`): title ≤60, greeting ≤280, colour `#rrggbb`, at most four
+ *  suggested questions of ≤80 characters. */
 export interface WebChatDisplay {
 	title?: string;
 	greeting?: string;
 	colour?: string;
+	suggestions?: string[];
 }
 export const WEBCHAT_TITLE_MAX = 60;
 export const WEBCHAT_GREETING_MAX = 280;
 export const WEBCHAT_COLOUR_RE = /^#[0-9a-fA-F]{6}$/;
+export const WEBCHAT_SUGGESTION_MAX = 4;
+export const WEBCHAT_SUGGESTION_CHARS = 80;
 
 /** Fixed-window rate limits of one web chat binding (B13 §3, `settings.limits`); each 1..1000. */
 export interface WebChatLimits {
@@ -447,6 +451,14 @@ export function displayError(d: WebChatDisplay): string | null {
 	if ((d.greeting ?? '').length > WEBCHAT_GREETING_MAX)
 		return `The greeting is ${WEBCHAT_GREETING_MAX} characters at most.`;
 	if (d.colour && !WEBCHAT_COLOUR_RE.test(d.colour)) return 'The colour is #rrggbb (for example #1f6feb).';
+	const suggestions = d.suggestions ?? [];
+	if (suggestions.length > WEBCHAT_SUGGESTION_MAX)
+		return `At most ${WEBCHAT_SUGGESTION_MAX} suggested questions.`;
+	for (const q of suggestions) {
+		const n = Array.from(q.trim()).length;
+		if (n === 0 || n > WEBCHAT_SUGGESTION_CHARS)
+			return `Each suggested question is 1 to ${WEBCHAT_SUGGESTION_CHARS} characters.`;
+	}
 	return null;
 }
 

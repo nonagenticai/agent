@@ -169,8 +169,12 @@
 						<button
 							class="btn primary"
 							type="button"
-							disabled={!!running || !canWrite(session, 'release_manager')}
-							title={canWrite(session, 'release_manager') ? undefined : writeHint('release_manager')}
+							disabled={!!running || !cut.rows.length || !canWrite(session, 'release_manager')}
+							title={!canWrite(session, 'release_manager')
+								? writeHint('release_manager')
+								: !cut.rows.length
+									? 'This cut has no questions yet — add one first.'
+									: undefined}
 							onclick={() => runCut(cut.release.id)}
 						>
 							{#if running === cut.release.id}<span class="spinner" aria-hidden="true"></span> Running…{:else}Run

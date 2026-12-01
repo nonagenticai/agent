@@ -453,6 +453,16 @@ async fn every_public_table_has_a_class() {
                     problems.push(format!("{t}: platform table agent_platform cannot read"));
                 }
             }
+            Class::AppCache => {
+                for p in ["SELECT", "INSERT", "UPDATE"] {
+                    if !priv_of("agent_app", t.clone(), p).await {
+                        problems.push(format!("{t}: app cache without agent_app {p}"));
+                    }
+                }
+                if !priv_of("agent_platform", t.clone(), "SELECT").await {
+                    problems.push(format!("{t}: app cache agent_platform cannot read"));
+                }
+            }
             Class::Definer => {
                 if !rls {
                     problems.push(format!("{t}: definer-only table without RLS"));

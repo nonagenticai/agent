@@ -92,10 +92,16 @@ pub async fn approve(fx: &Fx, at: &Value, apply: bool) -> String {
         req("POST", &uri(fx, "releases"), Some(&fx.tok), body),
     )
     .await;
-    assert!(s == StatusCode::CREATED || s == StatusCode::OK, "{s}: {b}");
-    assert_eq!(b["created"], true, "{b}");
-    assert_eq!(b["applied"], apply, "{b}");
-    b["release"]["id"].as_str().expect("release id").to_string()
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+    let queued = b["cut"]["id"].as_str().expect("cut id");
+    let done = design_contract::wait_cut(&fx.e.app, &fx.f, &fx.tok, queued).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["created"], true, "{done}");
+    assert_eq!(done["result"]["applied"], apply, "{done}");
+    done["result"]["release"]["id"]
+        .as_str()
+        .expect("release id")
+        .to_string()
 }
 
 /// Apply release `id`; returns the direction (`apply` | `rollback` | `reapply`).

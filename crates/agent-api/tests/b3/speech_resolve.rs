@@ -231,11 +231,11 @@ async fn publish(app: &Router, job_key: &str, tok: &str) {
         body,
     )
     .await;
-    assert!(
-        s == StatusCode::CREATED || s == StatusCode::OK,
-        "approve: {s}: {b}"
-    );
-    assert_eq!(b["applied"], true, "{b}");
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+    let cut = b["cut"]["id"].as_str().expect("cut id");
+    let done = design_contract::wait_cut_at(app, job_key, tok, cut).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["applied"], true, "{done}");
 }
 
 /// The job gets a complete selection (so it cuts) and a release manager; its token.

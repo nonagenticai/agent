@@ -402,6 +402,8 @@ export interface OperationCallFilter {
 	/** J22: only failed calls the agent answered (`reply`) or escalated (`escalate`). */
 	handling?: CallHandling | '';
 	before?: string | null;
+	/** J22: only calls at or after this instant — a `30 days` tile click filters the log to the window it counted. */
+	after?: string | null;
 }
 
 /** `GET /api/jobs/{job}/operation-stats` — 30-day per-op aggregate. */

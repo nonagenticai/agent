@@ -185,6 +185,9 @@ struct Filter {
     instance: Option<String>,
     handling: Option<String>,
     before: Option<String>,
+    /// Only calls at or after this instant (the tiles' `30 days` promise: a tile click filters the log to the same
+    /// window the tile counted, so the list can never show older rows than the number it explains).
+    after: Option<String>,
     call_id: Option<String>,
     /// Unchecked calls first (`unknownOutcomes`), then newest first.
     unchecked_first: bool,
@@ -217,9 +220,10 @@ SELECT oc.call_id, oc.case_id, oc.operation, oc.route, oc.instance_id, oc.templa
             AND btrim(split_part(COALESCE(oc.outcome_code, oc.state), ':', 1)) = ANY($9::text[]))) \
    AND ($10::text IS NULL OR (oc.started_at, oc.call_id) < \
         (SELECT b.started_at, b.call_id FROM operation_call b WHERE b.job_id = $1 AND b.call_id = $10)) \
+   AND ($12::text IS NULL OR oc.started_at >= $12::timestamptz) \
    AND ($11::text IS NULL OR oc.call_id = $11) \
- ORDER BY CASE WHEN $12 THEN k.call_id IS NOT NULL ELSE false END, oc.started_at DESC, oc.call_id DESC \
- LIMIT $13";
+ ORDER BY CASE WHEN $13 THEN k.call_id IS NOT NULL ELSE false END, oc.started_at DESC, oc.call_id DESC \
+ LIMIT $14";
 
 async fn calls(
     c: &mut PgConnection,
@@ -239,6 +243,7 @@ async fn calls(
         .bind(en.reply_codes())
         .bind(f.before.clone())
         .bind(f.call_id.clone())
+        .bind(f.after.clone())
         .bind(f.unchecked_first)
         .bind(f.limit)
         .fetch_all(&mut *c)
@@ -306,6 +311,7 @@ struct CallsQuery {
     instance: Option<String>,
     handling: Option<String>,
     before: Option<String>,
+    after: Option<String>,
     limit: Option<String>,
 }
 
@@ -325,6 +331,7 @@ async fn operation_calls(
         instance: given(q.instance),
         handling: given(q.handling),
         before: given(q.before),
+        after: given(q.after),
         limit: limit + 1,
         ..Filter::default()
     };

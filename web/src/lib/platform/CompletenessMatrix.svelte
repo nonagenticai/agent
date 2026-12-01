@@ -4,7 +4,13 @@
 	// Rows load on demand (one `layerRows` call per layer), so the P4 page stays light until someone asks.
 	import type { DepartmentArchetype, Layer, LayerRow } from '$lib/api/types/platform';
 	import Callout from '$lib/ui/Callout.svelte';
-	import { MATRIX_COLUMNS, completenessMatrix, matrixTotals, type MatrixCell } from './completeness';
+	import {
+		MATRIX_COLUMNS,
+		boundedMap,
+		completenessMatrix,
+		matrixTotals,
+		type MatrixCell,
+	} from './completeness';
 
 	let {
 		layers,
@@ -24,6 +30,8 @@
 	let busy = $state(false);
 	let error = $state('');
 	let onlyViolations = $state(false);
+	/** How far the build got: the button says `Building… 37/210` instead of an unexplained "Building…". */
+	let progress = $state<{ done: number; total: number } | null>(null);
 
 	const matrix = $derived(rows ? completenessMatrix(layers, rows, archetypes) : []);
 	const totals = $derived(matrixTotals(matrix));
@@ -32,12 +40,28 @@
 	async function build() {
 		busy = true;
 		error = '';
+		const targets = layers.filter((l) => l.scope !== 'profile');
+		progress = { done: 0, total: targets.length };
 		try {
-			const all = await Promise.all(layers.filter((l) => l.scope !== 'profile').map((l) => load(l.id)));
-			rows = all.flat();
-		} catch (e) {
-			error = (e as Error).message;
+			// Bounded fan-out: one request per layer, six in flight. The old Promise.all over every layer flooded the
+			// API and left the page on "Building…" with nothing moving (register A2-2).
+			const { results, errors } = await boundedMap(targets, 6, async (l) => {
+				try {
+					return await load(l.id);
+				} finally {
+					progress = { done: (progress?.done ?? 0) + 1, total: targets.length };
+				}
+			});
+			rows = results.flat();
+			if (errors.length) {
+				const named = errors
+					.slice(0, 3)
+					.map((e) => `${e.item.id}: ${e.error}`)
+					.join('; ');
+				error = `${errors.length} of ${targets.length} layers could not be read — ${named}${errors.length > 3 ? '…' : ''}`;
+			}
 		} finally {
+			progress = null;
 			busy = false;
 		}
 	}
@@ -58,7 +82,11 @@
 			disabled={busy}
 			data-testid="completeness-build"
 		>
-			{busy ? 'Building…' : rows ? 'Rebuild' : 'Build matrix'}
+			{busy
+				? `Building… ${progress ? `${progress.done}/${progress.total}` : ''}`
+				: rows
+					? 'Rebuild'
+					: 'Build matrix'}
 		</button>
 		{#if rows}
 			<label class="small">
