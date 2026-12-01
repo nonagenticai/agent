@@ -17,7 +17,8 @@
 //!
 //! The plan honours [`QualifiedRequest::knowledge_first`](crate::runtime::domain::QualifiedRequest): the static
 //! knowledge answer runs before the space's mapped procedure. The honest limits: the probe is one extra retrieval
-//! (bounded by [`PROBE_BUDGET`]); a request phrased as a question ("Can you cancel my order?") is answered from
+//! (bounded by [`PROBE_BUDGET`], retried once when a search itself failed — a failed search is not evidence the
+//! question is unanswerable); a request phrased as a question ("Can you cancel my order?") is answered from
 //! the knowledge when the corpus reaches the floor — the space's own kinds and the floor bound it; and a request
 //! for a person never reaches the drain at all (`conversations::internal` asks
 //! [`asks_for_person`](crate::conversations::human::asks_for_person) first).
@@ -114,7 +115,9 @@ fn score(hit: &Hit) -> f32 {
 }
 
 /// The best hit score of one kind, counting only the hits the answer step counts (D109: the tenant's own, or a
-/// platform hit from a searched pin), at or above [`MIN_HIT_SCORE`].
+/// platform hit from a searched pin), at or above [`MIN_HIT_SCORE`]. `Err` is a **failed search**, which must be
+/// told apart from "searched, nothing reached the floor": live 2026-12-01 the same question scored 0.999 twice and
+/// `none` once with no data change, and the turn fell into the qualifier/handover.
 async fn best_for_kind(
     st: &AppState,
     tenant: Uuid,
@@ -123,7 +126,7 @@ async fn best_for_kind(
     stage: &str,
     kind: &str,
     text: &str,
-) -> Option<f32> {
+) -> Result<Option<f32>, ()> {
     let req = QueryReq {
         query: text.to_owned(),
         top_k: Some(3),
@@ -131,8 +134,9 @@ async fn best_for_kind(
     };
     let answer = kinds::search(st, tenant, job, stage, kind, &design.of, &req)
         .await
-        .inspect_err(|e| {
-            tracing::debug!(
+        .map_err(|e| {
+            // At the default level a failed probe was invisible, and it silently routes a knowledge question away.
+            tracing::warn!(
                 tenant = %tenant,
                 job = %job.key,
                 stage,
@@ -140,8 +144,7 @@ async fn best_for_kind(
                 code = e.code(),
                 "knowledge_triage_search_failed"
             );
-        })
-        .ok()?;
+        })?;
     let searched = answer.searched;
     let mut hits: Vec<Hit> = answer
         .resp
@@ -153,9 +156,70 @@ async fn best_for_kind(
         })
         .collect();
     builtin::above_floor(&mut hits, MIN_HIT_SCORE);
-    hits.iter()
+    Ok(hits
+        .iter()
         .map(score)
-        .fold(None, |acc, s| Some(acc.map_or(s, |a: f32| a.max(s))))
+        .fold(None, |acc, s| Some(acc.map_or(s, |a: f32| a.max(s)))))
+}
+
+/// One full probe: every distinct `(stage, kind)` searched once, each space scored, the ceiling logged, and
+/// whether any search errored — the fact that decides a retry.
+async fn probe_once(
+    st: &AppState,
+    tenant: Uuid,
+    job: &JobRef,
+    design: &RuntimeDesign,
+    candidates: &[Candidate],
+    text: &str,
+) -> (Option<String>, bool) {
+    // one search per distinct `(stage, kind)`: several spaces can name the same kind
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (_, scope) in candidates {
+        for pair in scope {
+            if !pairs.contains(pair) {
+                pairs.push(pair.clone());
+            }
+        }
+    }
+    let mut scores: BTreeMap<(String, String), Option<f32>> = BTreeMap::new();
+    let mut errored = false;
+    for (stage, kind) in &pairs {
+        match best_for_kind(st, tenant, job, design, stage, kind, text).await {
+            Ok(best) => {
+                scores.insert((stage.clone(), kind.clone()), best);
+            }
+            Err(()) => {
+                errored = true;
+                scores.insert((stage.clone(), kind.clone()), None);
+            }
+        }
+    }
+    let scored: Vec<(String, Option<f32>)> = candidates
+        .iter()
+        .map(|(key, scope)| {
+            let best = scope
+                .iter()
+                .filter_map(|pair| scores.get(pair).copied().flatten())
+                .fold(None, |acc: Option<f32>, s: f32| {
+                    Some(acc.map_or(s, |a| a.max(s)))
+                });
+            (key.clone(), best)
+        })
+        .collect();
+    let report: Vec<String> = scored
+        .iter()
+        .map(|(key, score)| match score {
+            Some(s) => format!("{key}={s:.3}"),
+            None => format!("{key}=none"),
+        })
+        .collect();
+    tracing::info!(
+        tenant = %tenant,
+        job = %job.key,
+        scores = %report.join(","),
+        "knowledge_triage_scored"
+    );
+    (pick(&scored, MIN_HIT_SCORE), errored)
 }
 
 /// The space the turn should be answered from, if any: the highest-scoring knowledge space whose scope answers
@@ -177,46 +241,20 @@ pub async fn answerable_space(
         return None;
     }
     let probe = async {
-        // one search per distinct `(stage, kind)`: several spaces can name the same kind
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for (_, scope) in &candidates {
-            for pair in scope {
-                if !pairs.contains(pair) {
-                    pairs.push(pair.clone());
-                }
-            }
+        let (first, errored) = probe_once(st, tenant, job, design, &candidates, text).await;
+        if first.is_none() && errored {
+            // A failed search is not evidence the question is unanswerable. One bounded retry keeps a transient
+            // upstream failure from turning a knowledge question into a service case.
+            tracing::warn!(
+                tenant = %tenant,
+                job = %job.key,
+                "knowledge_triage_retry"
+            );
+            return probe_once(st, tenant, job, design, &candidates, text)
+                .await
+                .0;
         }
-        let mut scores: BTreeMap<(String, String), Option<f32>> = BTreeMap::new();
-        for (stage, kind) in &pairs {
-            let best = best_for_kind(st, tenant, job, design, stage, kind, text).await;
-            scores.insert((stage.clone(), kind.clone()), best);
-        }
-        let scored: Vec<(String, Option<f32>)> = candidates
-            .iter()
-            .map(|(key, scope)| {
-                let best = scope
-                    .iter()
-                    .filter_map(|pair| scores.get(pair).copied().flatten())
-                    .fold(None, |acc: Option<f32>, s: f32| {
-                        Some(acc.map_or(s, |a| a.max(s)))
-                    });
-                (key.clone(), best)
-            })
-            .collect();
-        let report: Vec<String> = scored
-            .iter()
-            .map(|(key, score)| match score {
-                Some(s) => format!("{key}={s:.3}"),
-                None => format!("{key}=none"),
-            })
-            .collect();
-        tracing::info!(
-            tenant = %tenant,
-            job = %job.key,
-            scores = %report.join(","),
-            "knowledge_triage_scored"
-        );
-        pick(&scored, MIN_HIT_SCORE)
+        first
     };
     match tokio::time::timeout(PROBE_BUDGET, probe).await {
         Ok(Some(space)) => {

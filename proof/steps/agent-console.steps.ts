@@ -193,6 +193,7 @@ type LaneRun = {
   before: number;
   url: string;
   lane: import("@playwright/test").Locator;
+  more: import("@playwright/test").Locator;
 };
 const laneRuns = new WeakMap<object, LaneRun>();
 
@@ -208,11 +209,18 @@ When("I expand the first lane that has more cases", async ({ page }) => {
   } catch {
     notCovered("no lane holds more than five cases");
   }
-  const lane = more.locator(
-    'xpath=ancestor::section[contains(@class,"j19-lane")]',
+  // Anchor on the lane's own key: the "more" button is removed once the lane expands (`expandedLanes`), so a
+  // locator derived from it matches nothing exactly when the expansion succeeds (run 5: count 0).
+  const key = await more.evaluate(
+    (el) =>
+      (el.closest("section[data-lane]") as HTMLElement | null)?.dataset
+        .lane ?? "",
   );
+  const lane = page.locator(`section[data-lane="${key}"]`).first();
   const before = await lane.locator("a.j19-card").count();
-  laneRuns.set(page, { before, url: page.url(), lane });
+  laneRuns.set(page, { before, url: page.url(), lane, more });
+  // A click that lands before Svelte hydrates is a no-op; the Then step re-clicks if the lane did not grow.
+  await page.waitForTimeout(400);
   await more.click();
 });
 
@@ -222,6 +230,20 @@ Then(
     const run = laneRuns.get(page);
     expect(run, "the lane run recorded by the When step").toBeTruthy();
     if (!run) return;
+    // The expansion is client state: a click before hydration is a no-op, so re-click (bounded) while the lane
+    // still shows its capped count.
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const n = await run.lane.locator("a.j19-card").count();
+      if (n > run.before) break;
+      if (attempt > 0) {
+        try {
+          await run.more.click({ timeout: 2_000 });
+        } catch {
+          /* the button may already be gone: the count check above decides */
+        }
+      }
+      await new Promise((r) => setTimeout(r, 1_500));
+    }
     await expect
       .poll(async () => run.lane.locator("a.j19-card").count(), {
         timeout: 10_000,
