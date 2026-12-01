@@ -363,11 +363,12 @@ impl W {
             json("POST", &self.job_uri("releases"), Some(&rm), body),
         )
         .await;
-        assert!(
-            s == StatusCode::CREATED || s == StatusCode::OK,
-            "publish: {s}: {b}"
-        );
-        assert_eq!(b["applied"], true, "{b}");
+        assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+        let queued = b["cut"]["id"].as_str().expect("cut id");
+        let done =
+            crate::common::design_contract::wait_cut(&self.e.app, &self.f, &rm, queued).await;
+        assert_eq!(done["state"], "succeeded", "{done}");
+        assert_eq!(done["result"]["applied"], true, "{done}");
     }
 
     fn document_reads(&self) -> Vec<String> {

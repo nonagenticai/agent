@@ -267,11 +267,11 @@ impl World {
         let (s, b) = self
             .call(&self.rm, "POST", &format!("/api/jobs/{job}/releases"), body)
             .await;
-        assert!(
-            s == StatusCode::CREATED || s == StatusCode::OK,
-            "publish: {s}: {b}"
-        );
-        assert_eq!(b["applied"], true, "{b}");
+        assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+        let queued = b["cut"]["id"].as_str().expect("cut id");
+        let done = crate::common::design_contract::wait_cut(&self.app, f, &self.rm, queued).await;
+        assert_eq!(done["state"], "succeeded", "{done}");
+        assert_eq!(done["result"]["applied"], true, "{done}");
     }
 
     /// The newest model change of `slot`.

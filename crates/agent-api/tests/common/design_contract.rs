@@ -475,7 +475,12 @@ pub async fn approve(e: &TestEnv, f: &ContractJob, tok: &str, apply: bool) -> (S
 /// the request (migration 0259); in a test the worker task is spawned by the same runtime, so this polls the status
 /// route. Returns the cut's status body (`state`, `result`/`error`, `cache_source`).
 pub async fn wait_cut(app: &Router, f: &ContractJob, tok: &str, id: &str) -> Value {
-    let path = job_uri(f, &format!("releases/cuts/{id}"));
+    wait_cut_at(app, &f.job.job_key, tok, id).await
+}
+
+/// [`wait_cut`] for a caller that has the job key rather than the contract job.
+pub async fn wait_cut_at(app: &Router, job_key: &str, tok: &str, id: &str) -> Value {
+    let path = format!("/api/jobs/{job_key}/releases/cuts/{id}");
     for _ in 0..2400 {
         let (s, b) = send(app, http_get(&path, Some(tok))).await;
         assert_eq!(s, StatusCode::OK, "{b}");

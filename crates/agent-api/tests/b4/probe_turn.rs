@@ -430,9 +430,15 @@ async fn probe_against_release_ignores_draft() {
     let at = b["selection_updated_at"].clone();
     let body = json!({"apply": true, "selection_seen_at": at});
     let (s, b) = call(&fx, "POST", "releases", body).await;
-    assert!(s == StatusCode::CREATED || s == StatusCode::OK, "{s}: {b}");
-    assert_eq!(b["applied"], true, "{b}");
-    let r1 = b["release"]["id"].as_str().expect("release id").to_string();
+    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
+    let queued = b["cut"]["id"].as_str().expect("cut id");
+    let done = design_contract::wait_cut(&fx.e.app, &fx.f, &fx.tok, queued).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["applied"], true, "{done}");
+    let r1 = done["result"]["release"]["id"]
+        .as_str()
+        .expect("release id")
+        .to_string();
     const EDITED: &str = "warm, brief (T9a draft edit)";
     let (s, b) = call(&fx, "PUT", "settings", json!({"stance": EDITED})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
