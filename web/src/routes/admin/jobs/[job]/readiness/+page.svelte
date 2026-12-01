@@ -93,7 +93,10 @@
 		<section class="j3-hero {tone}" data-testid="readiness-verdict" aria-labelledby="j3-verdict">
 			<div class="j3-hero-text">
 				<div class="j3-rel">
-					{#if b.release}
+					{#if of === 'draft'}
+						<span class="muted">Checking the draft — the next cut</span>
+						<a href={jobPath(app.job, '/readiness')}>Check the current release instead</a>
+					{:else if b.release}
 						<span class="muted">Checking</span>
 						<a href={jobPath(app.job, `/release/${b.release.id}`)}>{releaseLabel(b.release.id)}</a>
 						<Chip text={b.release.state} variant={b.release.state === 'current' ? 'ok' : 'accent'} />
@@ -102,6 +105,7 @@
 								approved by {b.release.approved_by_name} on {day(b.release.approved_at)}
 							</span>
 						{/if}
+						<a href={jobPath(app.job, '/readiness?of=draft')}>Check the draft (the next cut) instead</a>
 					{:else}
 						<span class="muted">No release prepared yet · checking your current setup</span>
 					{/if}
@@ -112,7 +116,7 @@
 						Start with “{plain(c.firstFix.title)}”.{#if also > 0}
 							It also fixes {also} other {also === 1 ? 'item' : 'items'}.{/if}
 					</p>
-				{:else if noRelease}
+				{:else if noRelease && of !== 'draft'}
 					<p>Nothing has been prepared for this agent yet.</p>
 				{/if}
 			</div>
