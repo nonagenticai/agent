@@ -300,6 +300,26 @@ pub enum Queued {
 /// Queue a handover item for `case_id` on the open (tenant + job scoped) transaction; the case goes to `handover`.
 /// Out of hours at the database's `now()` (B4 T16a, F-14: [`closed_at_now`]) the item is queued `outside_hours`, its
 /// SLA clocks starting at the scope's next open time. The extra reads are policy / calendar SELECTs: no lock.
+/// One internal comment on an agent-owned case: a `comment` event on the case timeline (append-only). The caller
+/// caps and card-redacts the text.
+pub async fn comment(
+    c: &mut PgConnection,
+    job: &JobRef,
+    case_id: &str,
+    text: &str,
+) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO case_event (tenant_id, job_id, case_id, kind, body) \
+         VALUES (app_current_tenant(), $1, $2, 'comment', $3)",
+    )
+    .bind(job.id)
+    .bind(case_id)
+    .bind(json!({ "text": text, "by": "agent" }))
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn queue(
     c: &mut PgConnection,

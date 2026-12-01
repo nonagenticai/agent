@@ -542,6 +542,11 @@
 												<span class="k err-txt">Alert</span>
 												<span><b class="mono">{e.code}</b> — {e.text}</span>
 											</li>
+										{:else if e.kind === 'comment'}
+											<li class="tl-row mech" data-kind="comment">
+												<span class="k">Note</span>
+												<span>{e.text}{#if e.by}<span class="muted"> · {e.by}</span>{/if}</span>
+											</li>
 										{/if}
 									{/each}
 								</ul>

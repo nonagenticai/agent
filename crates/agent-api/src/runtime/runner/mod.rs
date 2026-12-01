@@ -65,7 +65,7 @@ use super::conditions::{self, StepFact};
 use super::customer_context;
 use super::design::{DesignCache, RuntimeDesign};
 use super::domain::{self, OP_CALL, OP_RESULT, OpCall, OpResult};
-use super::routes::{ResolvedTarget, RouteQuery, RouteResolver, route_kind};
+use super::routes::{ResolvedTarget, RouteQuery, RouteResolver, builtin_family, route_kind};
 use super::scope::{Env, Scope};
 use crate::audit::{self, Actor, Event, Status};
 use crate::conversations::{handover, ownership};
@@ -88,6 +88,10 @@ pub fn consume_options() -> ConsumeOptions {
 }
 /// The longest `operation_call.detail` (0062 CHECK, characters).
 const MAX_DETAIL: usize = 2000;
+/// `case.comment`: the longest comment stored on the case timeline (chars).
+const MAX_CASE_COMMENT: usize = 4000;
+/// `interaction.send`: the longest notice sent to a customer (chars).
+const MAX_INTERACTION_TEXT: usize = 4000;
 /// T6a: the outcome of an `ok` call whose postconditions do not hold.
 pub const POSTCONDITION_FAILED: &str = "postcondition_failed";
 /// T6a: the `denied` outcome of a call whose preconditions do not hold.
@@ -1006,15 +1010,32 @@ impl Runner {
             ResolvedTarget::Instance { .. } => {
                 failed("connector_misconfigured", "No executor ran the call.")
             }
-            ResolvedTarget::Builtin { detail } => match detail.as_deref() {
-                Some("knowledge") => self.knowledge(req, job, design, call).await,
-                Some("rule") => builtin::rule(design, variant_of(&req.operation), &req.inputs),
-                _ => failed(
-                    "not_offered",
-                    format!("{} is not a built-in operation.", req.operation),
-                ),
-            },
+            ResolvedTarget::Builtin { detail } => {
+                // a stored `builtin` row may carry no family: the operation names it then (credential.verify,
+                // interaction.send), exactly as the default route would
+                let family = detail.clone().or_else(|| {
+                    builtin_family(&req.operation)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            (req.operation == "interaction.send")
+                                .then(|| "interaction_send".to_owned())
+                        })
+                });
+                match family.as_deref() {
+                    Some("knowledge") => self.knowledge(req, job, design, call).await,
+                    Some("rule") => builtin::rule(design, variant_of(&req.operation), &req.inputs),
+                    Some("credential") => self.credential_verify(call, design).await,
+                    Some("interaction_send") => self.interaction_send(job, call, &req.inputs).await,
+                    _ => failed(
+                        "not_offered",
+                        format!("{} is not a built-in operation.", req.operation),
+                    ),
+                }
+            }
             ResolvedTarget::AgentCases => {
+                if req.operation.as_str() == "case.comment" {
+                    return self.case_comment(job, call, &req.inputs).await;
+                }
                 let variant = variant_of(&req.operation);
                 if !matches!(variant, "handover" | "complaint") {
                     return failed(
@@ -1125,6 +1146,203 @@ impl Runner {
             }
         }
         run.outcome
+    }
+
+    /// `credential.verify` (K49 built-in, catalogue `builtin: true`): the conversation's own identity satisfies it.
+    /// Customers are known at conversation start (owner KYC ruling 2026-10-26), so it never asks for an order number,
+    /// email or postcode; below the operation's level it answers `identity_required` and the case hands over.
+    async fn credential_verify(&self, call: &OpCall, design: &RuntimeDesign) -> OpOutcome {
+        let need =
+            def_of(design, &op_key_of(call)).map_or(IdentityLevel::Verified, |d| d.identity_level);
+        let level = async {
+            let (mut tx, _) = self.begin().await?;
+            let level = crate::conversations::store::conversation(&mut tx, &call.conversation_id)
+                .await?
+                .map_or(0, |c| c.identity_level());
+            tx.commit().await?;
+            anyhow::Ok(level)
+        }
+        .await;
+        let level = match level {
+            Ok(l) => l,
+            Err(e) => {
+                return failed(
+                    "upstream_unavailable",
+                    format!("the conversation's identity could not be read: {e:#}"),
+                );
+            }
+        };
+        if level < need.rank() {
+            return failed(
+                "identity_required",
+                "the customer is not known to this conversation yet",
+            );
+        }
+        let mut out = Map::new();
+        match def_of(design, &op_key_of(call)) {
+            Some(def) if !def.outputs.is_empty() => {
+                for name in &def.outputs {
+                    let v = match name.as_str() {
+                        "identity_level" => json!(level),
+                        "matched_factors" => json!([]),
+                        "verified" => json!(true),
+                        _ => Value::Null,
+                    };
+                    out.insert(name.clone(), v);
+                }
+            }
+            _ => {
+                out.insert("identity_level".into(), json!(level));
+                out.insert("matched_factors".into(), json!([]));
+            }
+        }
+        outcome(OpState::Ok, None, None, out)
+    }
+
+    /// `case.comment` on the agent's own case store: one capped, card-number-redacted internal comment on the case
+    /// timeline (`case_event` kind `comment`). An external helpdesk is a stored instance route and never reaches here.
+    async fn case_comment(
+        &self,
+        job: &JobRef,
+        call: &OpCall,
+        input: &Map<String, Value>,
+    ) -> OpOutcome {
+        let raw = input
+            .get("comment")
+            .or_else(|| input.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if raw.is_empty() {
+            return failed("invalid_input", "case.comment needs a non-empty comment");
+        }
+        let capped: String = raw.chars().take(MAX_CASE_COMMENT).collect();
+        let text = crate::turn::redact::redact(&capped).text;
+        let run = async {
+            let (mut tx, _) = self.begin().await?;
+            agent_cases::comment(&mut tx, job, &call.case_id, &text).await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+        .await;
+        match run {
+            Ok(()) => {
+                let mut out = Map::new();
+                out.insert("status".into(), json!("ok"));
+                outcome(OpState::Ok, None, None, out)
+            }
+            Err(e) => failed(
+                "upstream_unavailable",
+                format!("the case comment could not be stored: {e:#}"),
+            ),
+        }
+    }
+
+    /// `interaction.send` (K49 default): a confirmation or change notice to the customer over the conversation's own
+    /// channel. The message is stored first under an idempotent external id, then the edge delivers it when it is
+    /// configured; without an edge (or a customer ref) the answer says `stored`, never `sent`.
+    async fn interaction_send(
+        &self,
+        job: &JobRef,
+        call: &OpCall,
+        input: &Map<String, Value>,
+    ) -> OpOutcome {
+        let raw = input
+            .get("content")
+            .or_else(|| input.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let Some(raw) = raw else {
+            return failed(
+                "invalid_input",
+                "interaction.send needs the notice's text in content",
+            );
+        };
+        let capped: String = raw.chars().take(MAX_INTERACTION_TEXT).collect();
+        let text = crate::turn::redact::redact(&capped).text;
+        let key = format!(
+            "interaction:{}",
+            call.idempotency_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or(&call.call_id)
+        );
+        let stored = async {
+            let (mut tx, _) = self.begin().await?;
+            let s = crate::conversations::store::append(
+                &mut tx,
+                crate::conversations::store::NewMessage {
+                    job_id: job.id,
+                    conversation_id: &call.conversation_id,
+                    role: "agent",
+                    author: "agent",
+                    text: &text,
+                    case_id: Some(&call.case_id),
+                    external_id: Some(&key),
+                },
+            )
+            .await?;
+            let id = match s {
+                Some(s) => s.message_id,
+                // a redelivery of the same call: the stored message is this interaction
+                None => {
+                    sqlx::query_scalar(
+                        "SELECT message_id FROM conversation_message \
+                          WHERE conversation_id = $1 AND external_id = $2",
+                    )
+                    .bind(&call.conversation_id)
+                    .bind(&key)
+                    .fetch_one(&mut *tx)
+                    .await?
+                }
+            };
+            let cref =
+                crate::conversations::store::customer_ref(&mut tx, &call.conversation_id).await?;
+            tx.commit().await?;
+            anyhow::Ok((id, cref))
+        }
+        .await;
+        let (id, cref) = match stored {
+            Ok(s) => s,
+            Err(e) => {
+                return failed(
+                    "upstream_unavailable",
+                    format!("the notice could not be stored: {e:#}"),
+                );
+            }
+        };
+        let mut status = "stored";
+        if let Some(edge) = &self.st.edge
+            && let Some((conv, binding)) = cref
+        {
+            match edge
+                .deliver(
+                    &conv,
+                    crate::conversations::edge_link::DeliverKind::Text,
+                    &text,
+                    None,
+                    binding,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => status = "sent",
+                Err(e) => {
+                    // stored and answerable; the edge's own retry is the delivery path, not this call's failure
+                    tracing::warn!(
+                        case_id = %call.case_id,
+                        code = e.code,
+                        "interaction_send_delivery_failed"
+                    );
+                    status = "failed";
+                }
+            }
+        }
+        let mut out = Map::new();
+        out.insert("interaction_id".into(), json!(id));
+        out.insert("delivery_status".into(), json!(status));
+        outcome(OpState::Ok, None, None, out)
     }
 
     /// `case.create{handover|complaint}` in its own transaction.
