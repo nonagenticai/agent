@@ -10,7 +10,7 @@ name: agent-perf
 
 services:
   postgres-perf:
-    image: ${AGENT_PG_REGISTRY:-docker.io/library}/postgres:18-alpine
+    image: ${AGENT_PG_REGISTRY:-docker.io/library}/postgres:19-alpine
     command:
       - postgres
       - -p
