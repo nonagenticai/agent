@@ -1055,9 +1055,26 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
       try {
         let response = await readCase();
         if (response.status === 401 && env('PROOF_LOGIN_EMAIL') && env('PROOF_LOGIN_PASSWORD')) {
+          // A suite bearer lives 300 s; the suite easily outlives it. Re-mint through the machine-wide browser
+          // lease (a shell-launched browser must hold the lease, not bypass it).
+          const login = path.join(PROOF_ROOT, 'login-token.mjs');
+          const lease = path.join(
+            process.env.HOME ?? '',
+            '.claude/scripts/browser-lease.py',
+          );
           const stdout = execFileSync(
-            process.execPath,
-            [path.join(PROOF_ROOT, 'login-token.mjs')],
+            '/usr/bin/python3',
+            [
+              lease,
+              'run',
+              '--owner',
+              `proof-reauth-${process.pid}`,
+              '--wait',
+              '300',
+              '--',
+              process.execPath,
+              login,
+            ],
             { env: process.env, encoding: 'utf8' },
           );
           const fresh = stdout.trim().split('\n').pop() ?? '';
