@@ -77,6 +77,11 @@ pub struct Mock {
     pub regions_down: bool,
     /// `POST /license/revoke` answers the 200 no-op for these licence ids only.
     pub revoke_noop_ids: Vec<String>,
+    /// The radius the licences erase dry run reports: licence rows, and rows still active.
+    pub erase_licences: i64,
+    pub erase_active: i64,
+    /// `POST /internal/tenants/{id}/erase` calls.
+    pub erase_executed: usize,
     /// `GET clients?clientId=` calls (the API must make none: it would need `view-clients`).
     pub client_lookups: usize,
     /// Licences calls in order: `mint:<licence id>`, `revoke:<licence id>` (successful ones).
@@ -564,6 +569,10 @@ pub async fn upstream() -> Upstream {
             "/internal/tenants/{id}/bundles/{key}/ensure",
             post(ensure_bundle),
         )
+        .route(
+            "/internal/tenants/{id}/erase",
+            get(erase_radius).post(erase_execute),
+        )
         .route("/admin/realms/portal/clients", get(find_client))
         .route(
             "/admin/realms/portal/users/{id}/role-mappings/clients/{cid}/composite",
@@ -576,6 +585,47 @@ pub async fn upstream() -> Upstream {
     let url = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     Upstream { url, mock }
+}
+
+/// `GET /internal/tenants/{id}/erase` (the licences erase dry run). The plan hash is a function of the
+/// counts, like the real service's.
+async fn erase_radius(State(mock): State<Shared>, Path(id): Path<String>) -> Response {
+    let g = mock.lock().unwrap_or_else(PoisonError::into_inner);
+    Json(json!({
+        "exists": true,
+        "already_erased": false,
+        "tenant_id": id,
+        "name": "Erase me",
+        "archived": true,
+        "licences": g.erase_licences,
+        "active_licences": g.erase_active,
+        "tokens": 0,
+        "subjects": 0,
+        "grants": 0,
+        "bundles": 0,
+        "plan_hash": format!("fake-plan-{}", g.erase_licences),
+    }))
+    .into_response()
+}
+
+/// `POST /internal/tenants/{id}/erase`: count the call; the real service destroys the rows.
+async fn erase_execute(State(mock): State<Shared>, Path(id): Path<String>) -> Response {
+    let mut g = mock.lock().unwrap_or_else(PoisonError::into_inner);
+    g.erase_executed += 1;
+    Json(json!({
+        "tenant_id": id,
+        "already_erased": false,
+        "erased": {
+            "licences": g.erase_licences,
+            "tokens": 0,
+            "subjects": 0,
+            "grants": 0,
+            "bundles": 0,
+            "dependency_grants": 0,
+            "byo_modes": 0,
+        },
+    }))
+    .into_response()
 }
 
 /// The identity environment (Keycloak admin + licences) pointed at `up`; signup stays dark.

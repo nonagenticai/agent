@@ -53,6 +53,10 @@ pub enum App {
     /// connector executor for an `AuthKind::LicenceBearer` template; NOT in [`ALL`], like [`App::Mcp`], because
     /// nothing is provisioned for it up front.
     Conveyor,
+    /// The agent platform itself (`agent`): the bearer the tenant erasure presents to artifact_service after
+    /// offboard revoked the tenant's own stored licence. In the tenant's bundle, so the shared bundle licence
+    /// mints it; NOT in [`ALL`] (nothing is provisioned).
+    Agent,
 }
 
 /// Every app, in provisioning order (the three the provisioning smoke covers).
@@ -67,6 +71,7 @@ impl App {
             App::StrataIngest => "strata-ingest",
             App::Mcp => "mcp",
             App::Conveyor => "conveyor",
+            App::Agent => "agent",
         }
     }
 }

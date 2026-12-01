@@ -59,6 +59,31 @@ struct WireRevoke {
     revoked: Option<bool>,
 }
 
+/// The licences side of a tenant erase: what it would destroy and the plan hash its execute requires
+/// back. Unknown fields (the service reports more counts) are ignored.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EraseRadius {
+    pub exists: bool,
+    #[serde(default)]
+    pub already_erased: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub licences: i64,
+    #[serde(default)]
+    pub active_licences: i64,
+    #[serde(default)]
+    pub tokens: i64,
+    #[serde(default)]
+    pub subjects: i64,
+    #[serde(default)]
+    pub grants: i64,
+    #[serde(default)]
+    pub bundles: i64,
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+}
+
 /// The name a tenant is registered under in the licences registry, which must match
 /// `^[a-z0-9][a-z0-9-]*$` and is unique per owning app: the tenant name as a slug (at most 40
 /// characters) plus the last 8 hex digits of its id, so two tenants with one name do not collide.
@@ -207,6 +232,43 @@ impl LicensesAdmin {
             })?;
         *ids = Some((app_id.clone(), plan_id.clone()));
         Ok((app_id, plan_id))
+    }
+
+    /// The licences service's erase radius for `tenant` (`GET /internal/tenants/{id}/erase`): the counts it
+    /// would destroy and the plan hash its execute requires back. A tenant it does not know answers
+    /// `exists: false, already_erased: true`.
+    pub async fn erase_radius(&self, tenant: Uuid) -> Result<EraseRadius, UpstreamError> {
+        let what = "licences tenant erase plan";
+        let url = self
+            .base
+            .endpoint(&["internal", "tenants", &tenant.to_string(), "erase"]);
+        let resp = self.send(self.http.get(url), Some(tenant), what).await?;
+        Self::ok_json(resp, what).await
+    }
+
+    /// Destroy `tenant`'s licence records (`POST /internal/tenants/{id}/erase`). The service recomputes its
+    /// radius and refuses a stale `plan_hash`; the caller stops the erasure on any refusal.
+    pub async fn erase_tenant(
+        &self,
+        tenant: Uuid,
+        name: &str,
+        plan_hash: &str,
+    ) -> Result<Value, UpstreamError> {
+        let what = "licences tenant erase";
+        let url = self
+            .base
+            .endpoint(&["internal", "tenants", &tenant.to_string(), "erase"]);
+        let resp = self
+            .send(
+                self.http.post(url).json(&json!({
+                    "confirm_name": name,
+                    "plan_hash": plan_hash,
+                })),
+                Some(tenant),
+                what,
+            )
+            .await?;
+        Self::ok_json(resp, what).await
     }
 
     /// The licences region id of a tenant residency (`eu` / `us`, D66): the active region whose `code` is the
