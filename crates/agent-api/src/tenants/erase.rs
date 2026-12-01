@@ -25,7 +25,7 @@ use crate::strata::{self, Service, StrataStoreId};
 use crate::tenancy::SuperAdmin;
 
 #[derive(Deserialize)]
-struct TenantPath {
+pub struct TenantPath {
     tenant_id: String,
 }
 
@@ -335,7 +335,7 @@ async fn run(
     // 1. The tenant's strata stores. The tenant's own licence may be revoked at offboard; the bundle minter is the
     //    documented app-licence route, so a plane is attempted, and a refusal is recorded, never hidden.
     let mut tx = crate::platform_db::begin_platform(&st.db).await?;
-    let plane = strata::plane_in(st, &mut *tx, tenant, Service::Rag)
+    let plane = strata::plane_in(st, &mut tx, tenant, Service::Rag)
         .await
         .map(|p| p.with_actor(&caller.sub));
     tx.commit().await?;
