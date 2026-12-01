@@ -164,7 +164,7 @@ pub async fn build_plan(
     };
     let mut plan_stores: Vec<StorePlan> = stores_json["stores"]
         .as_array()
-        .map(|a| a.iter().filter_map(store_of).collect())
+        .map(|a| a.iter().filter_map(store_of).collect::<Vec<StorePlan>>())
         .unwrap_or_default();
     plan_stores.extend(
         stores_json["generations"]
@@ -242,7 +242,9 @@ pub async fn dry_run(
             .detail("stores", plan.stores.len() as i64),
     )
     .await;
-    Ok(Json(serde_json::to_value(plan)?))
+    Ok(Json(
+        serde_json::to_value(plan).map_err(|e| ApiError::Internal(e.into()))?,
+    ))
 }
 
 /// `POST /api/tenants/{id}/erase`: the guarded execute (or a dry run when `dry_run` is true).
@@ -255,7 +257,9 @@ pub async fn execute(
     let tenant = tenant_of(&p)?;
     let plan = build_plan(&st, tenant, &caller).await?;
     if b.dry_run {
-        return Ok(Json(serde_json::to_value(plan)?));
+        return Ok(Json(
+            serde_json::to_value(plan).map_err(|e| ApiError::Internal(e.into()))?,
+        ));
     }
     if b.confirm_name.trim() != plan.tenant_name.trim() {
         return Err(ApiError::Unprocessable(
@@ -293,7 +297,7 @@ pub async fn execute(
                 PlatformEvent::new("tenant.erase", plan.tenant_name.clone())
                     .tenant(tenant)
                     .detail("rows", plan.rows)
-                    .detail("journal_id", journal),
+                    .detail("journal_id", journal.to_string()),
             )
             .await;
             Ok(Json(body))
@@ -306,7 +310,7 @@ pub async fn execute(
                 PlatformEvent::new("tenant.erase", plan.tenant_name.clone())
                     .tenant(tenant)
                     .failed("step_failed")
-                    .detail("journal_id", journal)
+                    .detail("journal_id", journal.to_string())
                     .detail("reason", e.to_string()),
             )
             .await;
