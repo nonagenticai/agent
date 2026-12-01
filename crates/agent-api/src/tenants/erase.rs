@@ -222,6 +222,8 @@ pub async fn build_plan(
         status,
         tables,
         rows,
+        artifact_rows,
+        licence_rows,
         members,
         stores: plan_stores,
         residuals,
@@ -519,11 +521,13 @@ async fn artifacts_plan(st: &AppState, tenant: Uuid) -> ApiResult<i64> {
 /// `expected` is the count the plan named; the service refuses a mismatch with 409.
 async fn artifacts_purge(st: &AppState, tenant: Uuid, expected: i64) -> ApiResult<i64> {
     let bearer = artifacts_bearer(st, tenant).await?;
-    let url = format!("{}/api/artifact-purge", st.cfg.artifacts.url);
+    let url = format!(
+        "{}/api/artifact-purge?confirm={expected}",
+        st.cfg.artifacts.url
+    );
     let resp = st
         .http
         .delete(url)
-        .query(&[("confirm", expected.to_string())])
         .bearer_auth(bearer.expose())
         .timeout(st.cfg.artifacts.timeout)
         .send()

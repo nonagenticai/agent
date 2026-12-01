@@ -582,7 +582,7 @@ fn smoke_url(st: &AppState, app: App) -> Option<reqwest::Url> {
             .as_deref()
             .and_then(|u| endpoint(u, &["api", "ingest", "jobs"])),
         // Never provisioned or smoked (not in ALL).
-        App::Mcp | App::Conveyor => None,
+        App::Mcp | App::Conveyor | App::Agent => None,
     }
 }
 
@@ -600,7 +600,9 @@ async fn smoke_request(
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 1,
         })),
-        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor => st.http.get(url.clone()),
+        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor | App::Agent => {
+            st.http.get(url.clone())
+        }
     };
     req = req
         .bearer_auth(bearer)
@@ -640,7 +642,9 @@ async fn smoke(
     let control = smoke_request(st, app, url, &bogus, tenant).await?;
     let refused = match app {
         App::InferenceRouter => matches!(control, 401 | 403),
-        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor => control == 401,
+        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor | App::Agent => {
+            control == 401
+        }
     };
     if !refused {
         return Err(ProvisionError::retry(
