@@ -174,7 +174,16 @@ One stdout line, `ATTESTATION <json>` (schema `agent-proof/1`), and the same JSO
   retriever returned — a failure fallback or handover notice cannot, so a vacuous
   "no markers" pass is impossible;
 - every captured webchat answer free of `[n]` markers and literal `\n`/`\r`, within
-  the latency budget (120 s);
+  the latency budget (120 s); an empty answer is always a failure (PUB-2 — a
+  customer-visible reply is never `""`);
+- KT-1: every required knowledge kind of the demo job resolves (its own store is
+  fed, or a live pack) — an unfed own-data kind fails the run;
+- RV-2a: when `PUB-1` is required, the cut must not have been refused (the
+  attestation carries the refusal otherwise);
+- E-1: a syntactically valid token with an unknown `kid` answers 401 **and** the
+  agent-api log names the rejection reason (`token_rejected reason=…`, read over
+  `STRATO` with the operator's own key named by `STRATO_KEY`; unset `STRATO`
+  records `not_covered`, never a pass);
 - the service generated ≥ 1 feature from the uploaded Gherkin;
 - the Lean model `valid`, no `sorry`/`admit` token, and every `#print axioms` line
   free of `sorryAx` and non-core axioms;

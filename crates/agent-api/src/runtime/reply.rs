@@ -33,6 +33,16 @@ pub const NO_PAYMENT: &str = "I couldn't find a payment for this order. If anyth
 /// reply in the runtime, spec 12 A9; this covers a resolution that still carries one).
 pub const FAQ_FALLBACK: &str = "I couldn't find an answer. A colleague will follow up here.";
 
+/// The floor of every customer-visible answer: an empty turn is the can't-help message, never `""`. A published
+/// binding whose release carries no knowledge must still say something (PUB-2, 2026-12-01).
+pub fn with_floor(text: &str) -> String {
+    if text.trim().is_empty() {
+        FAQ_FALLBACK.to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// What the customer reads for a `not_eligible` case with no reason: a gate other than the platform's `rule.evaluate`
 /// (a connector's own check) carries none on the resolution, since its free text is untrusted (orchestrator).
 pub const NOT_ELIGIBLE: &str = "I can't do that for this order: it doesn't meet the conditions for this request. A colleague can explain the details.";
@@ -1780,6 +1790,16 @@ mod tests {
         assert!(grounding(&bare, None).dont_know);
         let none = res(json!({"case_id": "CS-1", "request_type": "return", "outcome": "resolved"}));
         assert_eq!(grounding(&none, None), ReplyGrounding::default());
+    }
+
+    #[test]
+    fn an_empty_turn_is_the_help_message_never_empty() {
+        assert_eq!(with_floor(""), FAQ_FALLBACK);
+        assert_eq!(with_floor("  \n\t"), FAQ_FALLBACK);
+        assert_eq!(
+            with_floor("The shop carries the risk."),
+            "The shop carries the risk."
+        );
     }
 
     #[test]

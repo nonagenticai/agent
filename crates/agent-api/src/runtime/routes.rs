@@ -2,8 +2,12 @@
 //!
 //! | Operation | Target |
 //! |---|---|
-//! | `knowledge.*`, `rule.evaluate` (any variant) | `builtin` (runs inside agent, K49) |
+//! | `knowledge.search`, `knowledge.answer` | `builtin` (`knowledge`, K49) |
+//! | `rule.evaluate` (any variant) | `builtin` (`rule`, K49) |
+//! | `credential.verify` (plain form) | `builtin` (`credential`: the conversation's KYC identity, never a typed factor) |
 //! | `case.create{handover}`, `case.create{complaint}` | `agent_cases` (the fallback case store) |
+//! | `case.comment` | `agent_cases` (the agent-owned case timeline; a stored instance route overrides) |
+//! | `interaction.send` | `builtin` (`interaction_send`: the conversation's own channel; a stored instance route overrides) |
 //! //! | anything else | `not_offered` |
 //!
 //! B7's `operation_route` rows (0094) are consulted BEFORE these
@@ -75,12 +79,25 @@ impl DefaultRoutes {
         if op == "case.create{handover}" || op == "case.create{complaint}" {
             return ResolvedTarget::AgentCases;
         }
+        // the agent's own case store answers a comment on its case (an external helpdesk is a stored instance route,
+        // which wins before this default)
+        if op == "case.comment" {
+            return ResolvedTarget::AgentCases;
+        }
+        // a confirmation or change notice goes out over the conversation's own channel; a connector route overrides
+        if op == "interaction.send" {
+            return ResolvedTarget::Builtin {
+                detail: Some("interaction_send".to_owned()),
+            };
+        }
         ResolvedTarget::NotOffered
     }
 }
 
-/// The built-in family (`knowledge`, `rule`) of operation `op`, if it is a built-in: `knowledge.search`,
-/// `knowledge.answer` and `rule.evaluate` (any variant, the rule id).
+/// The built-in family (`knowledge`, `rule`, `credential`) of operation `op`, if it is a built-in:
+/// `knowledge.search`, `knowledge.answer`, `rule.evaluate` (any variant, the rule id) and the plain
+/// `credential.verify` (the conversation's KYC identity satisfies it; it never asks for a typed factor, owner KYC
+/// ruling 2026-10-26).
 pub fn builtin_family(op: &str) -> Option<&'static str> {
     let family = op.split('.').next().unwrap_or_default();
     let verb_part = op.split_once('.').map_or("", |(_, v)| v);
@@ -88,6 +105,7 @@ pub fn builtin_family(op: &str) -> Option<&'static str> {
     let builtin = match (family, verb) {
         ("knowledge", "search" | "answer") => Some("knowledge"),
         ("rule", "evaluate") => Some("rule"),
+        ("credential", "verify") => Some("credential"),
         _ => None,
     };
     builtin.filter(|_| verb_part == verb || family == "rule")
@@ -141,6 +159,26 @@ mod tests {
         assert_eq!(
             r.default_target(&q("case.create{handover}", Env::Test)),
             ResolvedTarget::AgentCases
+        );
+        // K49: the identity check runs in agent, so it needs no route and never asks for a typed factor
+        assert_eq!(
+            r.default_target(&q("credential.verify", Env::Prod)),
+            builtin("credential")
+        );
+        // the agent's own case store answers a comment; an external helpdesk is a stored instance route
+        assert_eq!(
+            r.default_target(&q("case.comment", Env::Prod)),
+            ResolvedTarget::AgentCases
+        );
+        // a confirmation or notice goes out over the conversation's own channel
+        assert_eq!(
+            r.default_target(&q("interaction.send", Env::Prod)),
+            builtin("interaction_send")
+        );
+        // a variant of a built-in is not a built-in
+        assert_eq!(
+            r.default_target(&q("credential.verify{x}", Env::Test)),
+            ResolvedTarget::NotOffered
         );
         // anything else is not offered by default
         assert_eq!(

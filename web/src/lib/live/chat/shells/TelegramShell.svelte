@@ -70,7 +70,8 @@
 			>
 				<div class="tg-banner">
 					<svg viewBox="0 0 24 24" aria-hidden="true"><path d={ICON.lock} /></svg>
-					Customers reach this bot on Telegram, the only customer channel in v1. Staff test it here.
+					This is the Telegram preview: customers reach this bot on Telegram, and the web chat is the other customer
+					channel. Staff test it here.
 				</div>
 				{#each lines as m (m.key)}
 					{#if m.role === 'system'}

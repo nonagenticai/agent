@@ -568,6 +568,16 @@ async function main() {
   // After the provisioning writes (they generate the newer tags the cut adopts) and before the journey is written.
   const publishedRelease = PUBLISH ? await publishRelease(job.key) : null;
 
+  // KT-1: the design's required knowledge kinds and whether each resolves (the tenant's own store or a live pack).
+  // The proof gates on it, so a demo tenant whose own-data kinds are unfed cannot read as green.
+  const journeyKinds = (await api('GET', `/api/jobs/${job.key}/journey`)).json?.knowledge_kinds ?? [];
+  const kindsState = journeyKinds.map((k) => ({
+    stage: k.stage,
+    kind: k.kind,
+    required: k.required === true,
+    store: k.store ?? null,
+    present: k.present === true,
+  }));
   const coverage = (await api('GET', `/api/jobs/${job.key}/knowledge/coverage`)).json ?? {};
   const rows2 = kinds.rows ?? rows;
   const candidates = rows2
@@ -725,6 +735,7 @@ async function main() {
       : null,
     published_release: publishedRelease,
     knowledge: chosen,
+    knowledge_kinds: kindsState,
     link,
     link_fixture: fixture
       ? {

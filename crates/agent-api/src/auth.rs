@@ -566,20 +566,23 @@ impl Verifier {
         check_audience: bool,
         allow_service_only: bool,
     ) -> Result<(RawClaims, &str), ApiError> {
-        let header = decode_header(token).map_err(|_| ApiError::Unauthenticated)?;
-        let iss = unverified_iss(token).ok_or(ApiError::Unauthenticated)?;
-        let t = self
-            .issuers
-            .iter()
-            .find(|t| t.issuer == iss)
-            .ok_or(ApiError::Unauthenticated)?;
+        let header =
+            decode_header(token).map_err(|e| rejected("header", format!("{:?}", e.kind())))?;
+        let Some(iss) = unverified_iss(token) else {
+            return Err(rejected("issuer_unreadable", "-"));
+        };
+        let Some(t) = self.issuers.iter().find(|t| t.issuer == iss) else {
+            return Err(rejected("issuer_untrusted", &iss));
+        };
         if t.service_only && !allow_service_only {
-            return Err(ApiError::Unauthenticated);
+            return Err(rejected("service_only_realm", &t.issuer));
         }
         let (key, alg) = match &t.keys {
             Keys::Static(k) => (k.clone(), Algorithm::HS256),
             Keys::Jwks { url, http, cache } => {
-                let kid = header.kid.as_deref().ok_or(ApiError::Unauthenticated)?;
+                let Some(kid) = header.kid.as_deref() else {
+                    return Err(rejected("kid_missing", &t.issuer));
+                };
                 (Self::jwk(url, http, cache, kid).await?, Algorithm::RS256)
             }
         };
@@ -595,10 +598,10 @@ impl Verifier {
         }
         v.leeway = 5;
         let raw = decode::<RawClaims>(token, &key, &v)
-            .map_err(|_| ApiError::Unauthenticated)?
+            .map_err(|e| rejected("invalid", format!("{:?}", e.kind())))?
             .claims;
         if raw.sub.trim().is_empty() {
-            return Err(ApiError::Unauthenticated);
+            return Err(rejected("sub_empty", "-"));
         }
         Ok((raw, t.issuer.as_str()))
     }
@@ -609,7 +612,10 @@ impl Verifier {
     pub async fn verify(&self, token: &str) -> Result<Claims, ApiError> {
         let (mut raw, _) = self.decode_raw(token, true, false).await?;
         if raw.azp.as_deref() != Some(self.client_id.as_str()) {
-            return Err(ApiError::Unauthenticated);
+            return Err(rejected(
+                "azp_mismatch",
+                raw.azp.as_deref().unwrap_or("none"),
+            ));
         }
         let client_roles = raw
             .resource_access
@@ -634,7 +640,7 @@ impl Verifier {
         let iss = iss.to_string();
         let aud = raw.aud.map(Aud::into_vec).unwrap_or_default();
         if aud.is_empty() {
-            return Err(ApiError::Unauthenticated);
+            return Err(rejected("aud_missing", &iss));
         }
         let client_roles = raw
             .resource_access
@@ -687,8 +693,15 @@ impl Verifier {
         if c.last_failed {
             return Err(keycloak_unavailable());
         }
-        Err(ApiError::Unauthenticated)
+        Err(rejected("jwks_kid_unknown", kid))
     }
+}
+
+/// A 401 whose reason is logged (never the token, never in the answer): a rollout window that refuses valid tokens
+/// must be diagnosable from the logs alone (E-1, 2026-12-01).
+fn rejected(reason: &'static str, detail: impl std::fmt::Display) -> ApiError {
+    tracing::warn!(reason, detail = %detail, "token_rejected");
+    ApiError::Unauthenticated
 }
 
 /// A JWKS key source with its own cache.

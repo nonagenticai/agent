@@ -86,6 +86,50 @@ Given('I open a case with gate verdicts', async ({ page }) => {
   notCovered('no case under this job renders a verdicts table with a verdict row');
 });
 
+// C1-1: the journey (J4) quotes the platform's release-readiness verdict, not its own per-activity count.
+Given('I open the job journey', async ({ page }) => {
+  test.setTimeout(Number(process.env.PW_TEST_TIMEOUT_MS ?? 240_000));
+  await signInAdmin(page, `/admin/jobs/${J().job}/journey`);
+});
+
+Then("the journey shows the platform's release verdict", async ({ page }) => {
+  const line = page.getByTestId('journey-release-verdict');
+  await expect(line).toBeVisible({ timeout: 60_000 });
+  await expect(line).toContainText(/Release gate/);
+});
+
+Then('the journey no longer claims release readiness from the activity meter', async ({ page }) => {
+  await expect(page.getByText('Nothing blocks a release.')).toHaveCount(0);
+});
+
+// D-1: Watch must bring the conversation detail pane into the visible area (the console scrolls in `main.content`).
+Given('I open the live console', async ({ page }) => {
+  test.setTimeout(Number(process.env.PW_TEST_TIMEOUT_MS ?? 240_000));
+  await signInAdmin(page, '/console');
+});
+
+Given('the console shows a conversation that needs me', async ({ page }) => {
+  await expect(page.locator('.l1-need').first()).toBeVisible({ timeout: 60_000 });
+});
+
+When('I watch the first conversation that needs me', async ({ page }) => {
+  await page.locator('.l1-need').first().getByRole('button', { name: 'Watch' }).click();
+});
+
+Then('the conversation detail is in the viewport', async ({ page }) => {
+  const detail = page.getByTestId('console-detail');
+  await expect(detail).toBeVisible({ timeout: 30_000 });
+  // the scroll is smooth: poll until the pane's top is inside the viewport (the defect measured it far below)
+  const vh = page.viewportSize()?.height ?? 0;
+  let inView = false;
+  for (let i = 0; i < 40 && !inView; i += 1) {
+    const box = await detail.boundingBox();
+    inView = !!box && box.y >= 0 && box.y < vh;
+    if (!inView) await page.waitForTimeout(250);
+  }
+  expect(inView, 'the conversation detail top inside the viewport after Watch').toBe(true);
+});
+
 When('I set the viewport to {int} by {int}', async ({ page }, width: number, height: number) => {
   await page.setViewportSize({ width, height });
 });

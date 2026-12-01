@@ -251,7 +251,8 @@ pub fn is_builtin_op(op: &OpRef) -> bool {
 }
 
 /// The built-in operations, for messages.
-pub const BUILTIN_OPS_TEXT: &str = "knowledge.search, knowledge.answer and rule.evaluate";
+pub const BUILTIN_OPS_TEXT: &str =
+    "knowledge.search, knowledge.answer, rule.evaluate and credential.verify";
 
 /// TS `suggestRoute` (doc 10 §5.2 step 5): built-in for the [`is_builtin_op`] operations; else the first non-stub
 /// instance on `env` (or `all`) that implements the op (tenant systems before platform connectors, never a draft-
@@ -345,13 +346,15 @@ mod tests {
             ("knowledge", "answer", "*"),
             ("rule", "evaluate", "*"),
             ("rule", "evaluate", "refund_window"),
+            ("credential", "verify", "*"),
+            ("credential", "verify", ""),
         ] {
             assert!(is_builtin_op(&op(o, v, var)), "{o}.{v}{{{var}}}");
         }
         for (o, v, var) in [
             ("knowledge", "search", "x"),
             ("knowledge", "answer", "x"),
-            ("credential", "verify", "*"),
+            ("credential", "verify", "x"),
             ("knowledge", "read", "*"),
             ("order", "read", "*"),
         ] {

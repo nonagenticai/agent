@@ -6,7 +6,7 @@
 	// exclusion lives in strata_rag, not in a job's design). Restore removes it. A single job hides one template pin
 	// on its Knowledge kinds page instead.
 	import { onMount } from 'svelte';
-	import { api, guard } from '$lib/app.svelte';
+	import { api, app, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFn, writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -100,7 +100,8 @@
 
 <Callout kind="info" title="Changes here are live on save">
 	An exclusion applies to every job of this tenant at once — it is not a draft change and needs no release. To
-	leave one pack out of one job only, hide it on that job's Knowledge kinds page.
+	leave one pack out of one job only, hide it on
+	<a href="/admin/jobs/{app.job}/knowledge-kinds">that job's Knowledge kinds page</a>.
 </Callout>
 
 <div class="pk-grid">

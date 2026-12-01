@@ -459,6 +459,7 @@
 										<button
 											class="btn sm"
 											type="button"
+											aria-label="Add instance of {row.label}"
 											{...writeAttrs(session, 'integrations_manager')}
 											onclick={() => startAdd(row)}
 										>

@@ -7,7 +7,7 @@
 	// Production runs the published release; the test env (staff test chat) runs the job's draft (D54).
 	// A real caller reads B12's console rows (the open conversation with its transcript); the job feed and the open
 	// conversation's feed (SSE) re-read it as frames arrive, a slow poll is the safety net. The fixture replays.
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { api, app } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import type { ConsoleConversation, ConsoleSnapshot } from '$lib/api/types/live';
@@ -152,11 +152,17 @@
 				: `${Math.round(s / 3600)} h ago`;
 	};
 
-	function pick(c: ConsoleConversation) {
+	let detailEl: HTMLElement | null = $state(null);
+	async function pick(c: ConsoleConversation) {
 		selectedId = c.case.case_id;
 		pane = 'detail';
 		// the newly opened conversation's transcript (the list carries only its last line)
 		void refresh();
+		// D-1: the console scrolls in `main.content`, and the detail pane lands far below the viewport
+		// (measured 2026-12-01 at 1440, 756 and 390 px); Watch must bring it into view, not just switch it in.
+		await tick();
+		detailEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+		detailEl?.focus({ preventScroll: true });
 	}
 	async function refresh() {
 		try {
@@ -321,7 +327,14 @@
 			</ul>
 		</section>
 
-		<section class="l1-detail" aria-label="Conversation" data-pane="detail" data-testid="console-detail">
+		<section
+			class="l1-detail"
+			aria-label="Conversation"
+			data-pane="detail"
+			data-testid="console-detail"
+			bind:this={detailEl}
+			tabindex="-1"
+		>
 			{#if selected}
 				{@const c = selected}
 				{@const p = ph(c)}

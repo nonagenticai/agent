@@ -78,12 +78,22 @@ const WEBCHAT_TITLES = [
 const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const PUBLISHED_TITLE = WEBCHAT_TITLES[4];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
+const RELEASE_VERDICT_TITLE = 'The journey quotes the release gate instead of its own count';
+const WATCH_TITLE = 'Watch brings the conversation detail into view';
 const CREDENTIAL_TITLE = 'The credential keys card names a current key per configured keyring';
 const ONBOARDING_TITLE = 'The workspace home offers the onboarding readiness check';
 const GATE_TITLE = 'A safety message makes the gate hand over';
 const ACCEPTANCE_TITLES = SKIP_CONSOLE
   ? [...WEBCHAT_TITLES, GATE_TITLE]
-  : [...WEBCHAT_TITLES, GATE_TITLE, CONSOLE_TITLE, CREDENTIAL_TITLE, ONBOARDING_TITLE];
+  : [
+      ...WEBCHAT_TITLES,
+      GATE_TITLE,
+      CONSOLE_TITLE,
+      RELEASE_VERDICT_TITLE,
+      WATCH_TITLE,
+      CREDENTIAL_TITLE,
+      ONBOARDING_TITLE,
+    ];
 
 // `PROOF_REQUIRE=AW-1,AW-2,...` names the scenarios a run must CLOSE. A required scenario that is missing,
 // not_covered or failed fails the run, so a silent gap cannot be read as green; a `not_covered` outside the list
@@ -98,6 +108,8 @@ const REQUIRED_IDS = {
   'F-37': CREDENTIAL_TITLE,
   'F-05': ONBOARDING_TITLE,
   'PUB-1': PUBLISHED_TITLE,
+  'RV-C11': RELEASE_VERDICT_TITLE,
+  'RV-D1': WATCH_TITLE,
 };
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
@@ -764,6 +776,67 @@ async function leanProof() {
 }
 
 /** The app's own /ready answer: liveness, DB, and the short commit the served image was built from. */
+/**
+ * E-1 (2026-12-01): a token the verifier rejects must say why in the API log. A syntactically valid JWT with an
+ * unknown `kid` answers 401 through the same decode path; the log line (a reason, never the token) is read from the
+ * running agent-api pods through STRATO. Without STRATO the probe records not_covered, never a pass.
+ */
+function verifierProbe() {
+  // Built from JSON at run time: a deliberately invalid token, not a credential (a JWT literal trips the secret gate).
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const junk = [
+    b64({ alg: 'RS256', kid: 'proof-sign' }),
+    b64({ iss: 'https://auth.nonagentic.ai/realms/agent', sub: 'proof', aud: 'agent' }),
+    'proof-signature',
+  ].join('.');
+  let status = 0;
+  try {
+    status = Number(
+      execFileSync(
+        'curl',
+        [
+          '-s',
+          '-o',
+          '/dev/null',
+          '-w',
+          '%{http_code}',
+          '--max-time',
+          '15',
+          '-H',
+          `Authorization: Bearer ${junk}`,
+          `${env('AGENT_URL', 'https://agent.nonagentic.ai')}/api/me`,
+        ],
+        { encoding: 'utf8', timeout: 20_000 },
+      ).trim(),
+    );
+  } catch (error) {
+    return { gate: 'fail', reason: `the reject probe failed: ${error.message}` };
+  }
+  if (status !== 401) return { gate: 'fail', status, reason: `a junk token answered ${status}, not 401` };
+  const strato = env('STRATO');
+  if (!strato) return { gate: 'not_covered', status, reason: 'STRATO is not set: the pod log was not read' };
+  try {
+    const out = execFileSync(
+      'ssh',
+      [
+        // the operator's own ssh key, named by STRATO_KEY (or the ssh default): never a host path in this repo
+        ...(env('STRATO_KEY') ? ['-i', env('STRATO_KEY')] : []),
+        '-o',
+        'ConnectTimeout=10',
+        strato,
+        `sudo KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl -n agent logs -l app=agent-api --since=90s --max-log-requests=10 | grep -c token_rejected || true`,
+      ],
+      { encoding: 'utf8', timeout: 30_000 },
+    ).trim();
+    const lines = Number(out.split(/\s+/).pop() || 0);
+    return lines > 0
+      ? { gate: 'pass', status, rejected_lines: lines, reason: 'the API log names the rejection reason' }
+      : { gate: 'fail', status, rejected_lines: 0, reason: 'no token_rejected line in the API log' };
+  } catch (error) {
+    return { gate: 'fail', status, reason: `reading the API log failed: ${error.message}` };
+  }
+}
+
 async function deployment() {
   const r = await fetchJson(`${AGENT_URL}/ready`, { timeoutMs: 20_000 });
   return {
@@ -904,8 +977,9 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
       const answer = attestation.bdd.answers.find(
         (a) => a.title === title || (Array.isArray(a.title_path) && a.title_path.includes(title)),
       );
-      if (!answer?.answer) {
-        failures.push(`bdd: no answer captured for "${title}"`);
+      if (!answer?.answer || !String(answer.answer).trim()) {
+        // PUB-2: a customer-visible reply is never empty; the answer gate is the live invariant behind the fix.
+        failures.push(`bdd: no answer captured for "${title}" (PUB-2: a published reply is never empty)`);
         continue;
       }
       if (/\[\d{1,3}(?:\s*,\s*\d{1,3})*\]/.test(answer.answer)) {
@@ -953,6 +1027,13 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     }
     if (required.some((r) => r.id === 'PUB-1') && !journey.published?.widget_key) {
       failures.push('proof: required PUB-1 but the journey carries no published binding');
+    }
+    // RV-2a: the release the published binding serves must have been cut and applied; a platform refusal is a
+    // failure here, not a reason to soften the claim (the three formerly refused operations are now offered).
+    if (required.some((r) => r.id === 'PUB-1') && journey.published_release?.blocked) {
+      failures.push(
+        `release (RV-2a): required PUB-1 but the cut was refused: ${JSON.stringify(journey.published_release.blocked).slice(0, 400)}`,
+      );
     }
     // The gate scenario records the case it created; its J20 timeline must carry a verdict row (the gate log
     // projection), which is exactly what the fix added.
@@ -1002,6 +1083,25 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     failures.push(`bdd: ${error.message}`);
     attestation.bdd = { error: error.message };
   }
+
+  // KT-1: every required knowledge kind of the demo job resolves (its own store is fed, or a live pack). The
+  // owner's ruling keeps this tenant's content in the database; an unfed kind must not read as green.
+  const kinds = Array.isArray(journey.knowledge_kinds) ? journey.knowledge_kinds : null;
+  if (!kinds || !kinds.length) {
+    failures.push('knowledge (KT-1): the journey carries no knowledge kinds');
+  } else {
+    const missing = kinds.filter((k) => k.required && !k.present);
+    attestation.knowledge_kinds = kinds;
+    if (missing.length) {
+      failures.push(
+        `knowledge (KT-1): required kind(s) not fed: ${missing.map((k) => `${k.stage}|${k.kind}`).join(', ')}`,
+      );
+    }
+  }
+
+  // E-1: a rejected token leaves its reason in the API log (the verifier instrumentation of 2026-12-01).
+  attestation.verifier = verifierProbe();
+  if (attestation.verifier.gate === 'fail') failures.push(`auth (E-1): ${attestation.verifier.reason}`);
 
   attestation.finished_at = new Date().toISOString();
   attestation.failures = failures;

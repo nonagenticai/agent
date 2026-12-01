@@ -280,6 +280,8 @@ export type TimelineEvent =
 			object_change?: ObjectChange;
 	  }
 	| { kind: 'state'; at: Iso; status: CaseStatus; note: string; by?: string }
+	/** `case.comment` on the agent's own case store: an internal note, never a customer-visible reply. */
+	| { kind: 'comment'; at: Iso; text: string; by?: string }
 	/** `cites`: passage kinds; `citations`/`sources`: the chunks it cites (faq_ask shape) — see types/grounding. */
 	| ({ kind: 'reply'; at: Iso; text: string; cites?: string[] } & AnswerGrounding)
 	| { kind: 'alert'; at: Iso; code: string; text: string };

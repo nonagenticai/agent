@@ -93,16 +93,17 @@ export function resolveRoute(data: Omit<JobOperations, 'cells'>, op: OpRef, env:
 }
 
 /** The built-in operations, for messages. */
-export const BUILTIN_OPS_TEXT = 'knowledge.search, knowledge.answer and rule.evaluate';
+export const BUILTIN_OPS_TEXT = 'knowledge.search, knowledge.answer, rule.evaluate and credential.verify';
 
 /**
  * The operations the agent itself runs (`builtin` targets), as Rust `runtime::routes::builtin_family`:
- * `knowledge.search`, `knowledge.answer` (no variant) and `rule.evaluate` (any variant).
+ * `knowledge.search`, `knowledge.answer` and `credential.verify` (no variant), `rule.evaluate` (any variant).
  */
 export function isBuiltinOp(op: OpRef): boolean {
 	const noVariant = !op.variant || op.variant === '*';
 	if (op.object === 'rule') return op.verb === 'evaluate';
 	if (op.object === 'knowledge') return noVariant && (op.verb === 'search' || op.verb === 'answer');
+	if (op.object === 'credential') return noVariant && op.verb === 'verify';
 	return false;
 }
 
