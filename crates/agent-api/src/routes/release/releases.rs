@@ -108,7 +108,7 @@ async fn approve_release(
     let (cut_id, state, created) = match inserted {
         Some((id,)) => {
             audit::record(
-                &mut *tx,
+                &mut tx,
                 &j.t.actor(),
                 Event::new("release.cut_requested", "release", id.to_string()).job(&jr.key),
             )

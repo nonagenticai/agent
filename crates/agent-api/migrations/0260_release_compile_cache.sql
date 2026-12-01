@@ -18,5 +18,8 @@ CREATE TABLE IF NOT EXISTS release_compile_cache (
 );
 CREATE INDEX IF NOT EXISTS release_compile_cache_used ON release_compile_cache (last_used_at DESC);
 REVOKE ALL ON release_compile_cache FROM PUBLIC;
-REVOKE ALL ON release_compile_cache FROM agent_app, agent_runtime;
+REVOKE ALL ON release_compile_cache FROM agent_app, agent_runtime, agent_platform;
+-- Reads from every compiler caller, including the platform compile route's READ ONLY snapshot (agent_platform);
+-- writes only from a tenant transaction (agent_app), always inside a savepoint.
 GRANT SELECT, INSERT, UPDATE, DELETE ON release_compile_cache TO agent_app;
+GRANT SELECT ON release_compile_cache TO agent_platform;

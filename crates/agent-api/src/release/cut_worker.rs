@@ -213,7 +213,7 @@ async fn run_claimed(st: &AppState, id: Uuid, tenant: Uuid, owner: &str) -> Resu
             return Ok(());
         }
         crate::audit::record(
-            &mut *tx,
+            &mut tx,
             &by,
             Event::new("release.cut_started", "release", id.to_string()).job(&j.job_key),
         )
@@ -237,7 +237,7 @@ async fn run_claimed(st: &AppState, id: Uuid, tenant: Uuid, owner: &str) -> Resu
             return Ok(());
         }
     }
-    let cut = approve::approve(&mut tx, &st, &j, &input).await?;
+    let cut = approve::approve(&mut tx, st, &j, &input).await?;
     let release = summary::row(&mut tx, &jr, &cut.release_id).await?;
     let result = json!({
         "release": release,
@@ -316,7 +316,7 @@ async fn fail(st: &AppState, tenant: Uuid, id: Uuid, owner: &str, e: &ApiError) 
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             crate::audit::record(
-                &mut *tx,
+                &mut tx,
                 &Actor::member(sub, platform),
                 Event::new("release.cut_failed", "release", id.to_string())
                     .failed(e.code())

@@ -779,6 +779,15 @@ fn cache_key(sel: &Selection, pins: &[TemplatePin], revision: &str) -> ApiResult
 /// losing a row costs a compile.
 const L2_CACHE_ROWS: i64 = 256;
 
+/// Whether the current transaction accepts writes (`transaction_read_only` = off). A failed read counts as no: the
+/// cache must never fail a compile.
+async fn writable(c: &mut PgConnection) -> bool {
+    sqlx::query_scalar::<_, String>("SELECT current_setting('transaction_read_only')")
+        .fetch_one(&mut *c)
+        .await
+        .is_ok_and(|v| v != "on")
+}
+
 /// A cached compile under `key`, or `None`. Savepoint-guarded: the SELECT runs in the approve transaction, and a
 /// cache fault must leave that transaction usable (roll back to the savepoint, log, miss).
 async fn l2_load(c: &mut PgConnection, key: &str) -> Option<Compiled> {
@@ -1203,8 +1212,18 @@ impl TemplateCompiler for LayerCompiler {
             if let Some(hit) = self.cache.get(&key) {
                 return Ok(hit);
             }
+            // The durable L2 serves every process: a pod that just restarted, or the other replica, answers a
+            // readiness/home read from the row a cut (or an earlier compile) wrote instead of recompiling.
+            if let Some(hit) = l2_load(&mut *c, &key).await {
+                self.cache.put(key, hit.clone());
+                return Ok(hit);
+            }
             let compiled = self.compile_uncached(c, sel, pins).await?;
-            self.cache.put(key, compiled.clone());
+            self.cache.put(key.clone(), compiled.clone());
+            // A read-only caller (the platform compile route's snapshot) reads L2 but never writes it.
+            if writable(c).await {
+                l2_store(&mut *c, &key, &compiled).await;
+            }
             Ok(compiled)
         })
     }
