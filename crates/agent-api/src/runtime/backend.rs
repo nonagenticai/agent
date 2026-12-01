@@ -622,7 +622,8 @@ pub async fn runtime_turn(st: &AppState, req: &InteractionRequest) -> ApiResult<
         }
     };
     Ok(match outcome {
-        Outcome::Replied { text, .. } => text,
+        // never "": an empty turn is the can't-help message (PUB-2)
+        Outcome::Replied { text, .. } => crate::runtime::reply::with_floor(&text),
         Outcome::Queued { .. } | Outcome::StaffControl => String::new(),
     })
 }

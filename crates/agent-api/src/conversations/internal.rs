@@ -1017,7 +1017,8 @@ fn runtime_resp(conversation_id: &str, o: Outcome) -> InboundResp {
         Outcome::Replied { case_id, text, .. } => InboundResp::Answered {
             conversation_id: conversation_id.to_string(),
             case_id: case_id.unwrap_or_default(),
-            text,
+            // never "": a widget whose release carries no answer still says so (PUB-2)
+            text: crate::runtime::reply::with_floor(&text),
         },
         Outcome::Queued { case_id, item_id } => InboundResp::Queued {
             conversation_id: conversation_id.to_string(),

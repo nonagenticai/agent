@@ -291,7 +291,8 @@ impl Interaction {
         let case_id = r.case_id.as_str();
         let conv = case.conversation_id.as_str();
         let reply_key = format!("reply:{}", r.reply_ref());
-        let text = reply::compose(r);
+        // compose never answers "" today; the floor keeps any future arm from doing so (PUB-2)
+        let text = reply::with_floor(&reply::compose(r));
         let s = store::append(
             tx,
             store::NewMessage {
