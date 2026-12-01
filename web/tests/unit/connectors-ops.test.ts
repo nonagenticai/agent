@@ -27,11 +27,13 @@ describe('op keys and counts', () => {
 });
 
 describe('isBuiltinOp', () => {
-	it('matches the runtime builtin_family: knowledge.search/answer without a variant', () => {
+	it('matches the runtime builtin_family: knowledge.search/answer and credential.verify without a variant', () => {
 		for (const [object, verb, variant] of <[string, string, string][]>[
 			['knowledge', 'search', '*'],
 			['knowledge', 'search', ''],
 			['knowledge', 'answer', '*'],
+			['credential', 'verify', '*'],
+			['credential', 'verify', ''],
 			['rule', 'evaluate', '*'],
 			['rule', 'evaluate', 'RET-01'],
 		])
@@ -39,7 +41,7 @@ describe('isBuiltinOp', () => {
 		for (const [object, verb, variant] of <[string, string, string][]>[
 			['knowledge', 'search', 'x'],
 			['knowledge', 'answer', 'x'],
-			['credential', 'verify', '*'],
+			['credential', 'verify', 'x'],
 			['knowledge', 'read', '*'],
 			['order', 'read', '*'],
 		])
