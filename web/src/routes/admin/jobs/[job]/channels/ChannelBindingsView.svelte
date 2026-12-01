@@ -16,6 +16,7 @@
 	import { api, app, guard } from '$lib/app.svelte';
 	import { ApiError } from '$lib/api/errors';
 	import { Resource } from '$lib/load.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canEditChannels, CHANNELS_HINT, writeAttrs } from '$lib/auth/roles';
 	import { sizeLabel } from '$lib/support/attachments';
@@ -166,6 +167,15 @@
 			gBusy = false;
 			gCred = {};
 		}
+	}
+
+	// One shared ask-before-act drawer: on a live channel, Send test, Repair, Publish/Unpublish and Disable are
+	// never one click (live audit 2026-12-01).
+	let confirmOpen = $state(false);
+	let confirmAction = $state<{ title: string; body: string; label: string; run: () => void } | null>(null);
+	function ask(title: string, body: string, label: string, run: () => void) {
+		confirmAction = { title, body, label, run };
+		confirmOpen = true;
 	}
 
 	// ---- Telegram test message (D126.2): one fixed text to the binding's test chat ----
@@ -691,7 +701,13 @@
 											data-testid="binding-test-message"
 											disabled={!may || testing === b.id}
 											title={hint}
-											onclick={() => sendTest(b)}
+											onclick={() =>
+												ask(
+													'Send a test message?',
+													'It sends a real message to this binding’s chat.',
+													'Send test message',
+													() => void sendTest(b),
+												)}
 										>
 											{testing === b.id ? 'Sending…' : 'Send test message'}
 										</button>
@@ -701,7 +717,13 @@
 											data-testid="binding-webhook-repair"
 											disabled={!may || repairing === b.id}
 											title={hint}
-											onclick={() => repairWebhook(b)}
+											onclick={() =>
+												ask(
+													'Repair the webhook?',
+													'The bot is re-pointed at this edge. Safe to repeat.',
+													'Repair webhook',
+													() => void repairWebhook(b),
+												)}
 										>
 											{repairing === b.id ? 'Repairing…' : 'Repair webhook'}
 										</button>
@@ -713,7 +735,15 @@
 											data-testid={b.env === 'prod' ? 'binding-unpublish' : 'binding-publish'}
 											disabled={pub.disabled || busy === b.id}
 											title={pub.title}
-											onclick={() => setLive(b, b.env !== 'prod')}
+											onclick={() =>
+												ask(
+													b.env === 'prod' ? 'Unpublish this binding?' : 'Publish this binding?',
+													b.env === 'prod'
+														? 'Customers stop reaching it until it is published again.'
+														: 'Customers reach it from now on.',
+													b.env === 'prod' ? 'Unpublish' : 'Publish',
+													() => void setLive(b, b.env !== 'prod'),
+												)}
 										>
 											{b.env === 'prod' ? 'Unpublish' : 'Publish'}
 										</button>
@@ -724,7 +754,15 @@
 										data-testid="binding-toggle"
 										disabled={!may || busy === b.id}
 										title={hint}
-										onclick={() => toggle(b)}
+										onclick={() =>
+											b.enabled
+												? ask(
+														'Disable this binding?',
+														'Customers stop reaching it until it is enabled again.',
+														'Disable',
+														() => void toggle(b),
+													)
+												: void toggle(b)}
 									>
 										{b.enabled ? 'Disable' : 'Enable'}
 									</button>
@@ -1402,6 +1440,17 @@
 			</p>{/if}
 	</form>
 </section>
+
+<ConfirmDrawer
+	bind:open={confirmOpen}
+	title={confirmAction?.title ?? ''}
+	body={confirmAction?.body}
+	confirmLabel={confirmAction?.label ?? 'Confirm'}
+	onconfirm={() => {
+		confirmOpen = false;
+		confirmAction?.run();
+	}}
+/>
 
 <style>
 	.cb-act {

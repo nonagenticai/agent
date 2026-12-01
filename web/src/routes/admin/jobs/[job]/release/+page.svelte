@@ -681,8 +681,11 @@
 										<div class="j14-change-head">
 											<Chip text="Template update" variant="warn" />
 											<span class="j14-change-label">{layerRef(u.layer)}</span>
-											{#if u.in_release}XX variant="accent" title="That approved cut already adopts it; it
-												goes live when it is applied" />{/if}
+											{#if u.in_release}<Chip
+													text="In this release"
+													variant="accent"
+													title="That approved cut already adopts it; it goes live when it is applied"
+												/>{/if}
 										</div>
 										<div class="j14-diff">
 											<span class="j14-side live"><span class="j14-tag">Live</span>v{u.pinned}</span>

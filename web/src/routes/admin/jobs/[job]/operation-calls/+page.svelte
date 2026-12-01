@@ -198,7 +198,7 @@
 
 		<Card
 			title="Failure patterns · 30 days"
-			sub="Operation × system, worst failure rate first. Blue = the agent answered the customer; amber = escalated to staff; red = nobody knows yet."
+			sub="Operation × system, worst failure rate first. A failing call was sent and errored; a denied call was refused before sending and is counted on its own tile, not here. Blue = the agent answered the customer; amber = escalated to staff; red = nobody knows yet."
 		>
 			{#snippet actions()}
 				<a class="btn sm" href={jobPath(app.job, '/operations')}>Operations & routes</a>
@@ -207,7 +207,7 @@
 			<J22Patterns patterns={pat.patterns} />
 			<details class="j22-all">
 				<summary>
-					All {s.items.length} operations · {pat.healthy.length} under 2 % failing
+					All {s.items.length} operations · {pat.healthy.length} under 2 % failing (denials counted separately)
 				</summary>
 				<div class="tbl-wrap">
 					<table class="tbl dense clickable" data-testid="op-stats">

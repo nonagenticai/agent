@@ -9,6 +9,7 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import { fmt } from '$lib/format';
 	import type {
 		Channel,
@@ -124,6 +125,14 @@
 							: 'none';
 			return { ...l, fill };
 		});
+
+	// A live door: Send test and Repair are never one click (live audit 2026-12-01).
+	let confirmOpen = $state(false);
+	let confirmAction = $state<{ title: string; body: string; label: string; run: () => void } | null>(null);
+	function ask(title: string, body: string, label: string, run: () => void) {
+		confirmAction = { title, body, label, run };
+		confirmOpen = true;
+	}
 
 	async function send(c: Channel) {
 		sending = true;
@@ -262,7 +271,14 @@
 							disabled={writeAttrs(session, 'integrations_manager').disabled || sending || !tgTest}
 							title={writeAttrs(session, 'integrations_manager').title}
 							data-channel={tgTest?.id}
-							onclick={() => tgTest && send(tgTest)}
+							onclick={() =>
+								tgTest &&
+								ask(
+									'Send a test message?',
+									'Sends through the real path to your Telegram account.',
+									'Send test message',
+									() => void send(tgTest),
+								)}
 						>
 							{sending ? 'Sending…' : 'Send test message'}
 						</button>
@@ -363,7 +379,13 @@
 										{...rp}
 										disabled={rp.disabled || repairing === c.id}
 										title={rp.title}
-										onclick={() => repair(c)}
+										onclick={() =>
+											ask(
+												'Repair the webhook?',
+												'The bot is re-pointed at this edge. Safe to repeat.',
+												'Repair webhook',
+												() => void repair(c),
+											)}
 									>
 										{repairing === c.id ? 'Repairing…' : 'Repair webhook'}
 									</button>
@@ -524,6 +546,17 @@
 		</div>
 	{/snippet}
 </LoadState>
+
+<ConfirmDrawer
+	bind:open={confirmOpen}
+	title={confirmAction?.title ?? ''}
+	body={confirmAction?.body}
+	confirmLabel={confirmAction?.label ?? 'Confirm'}
+	onconfirm={() => {
+		confirmOpen = false;
+		confirmAction?.run();
+	}}
+/>
 
 <style>
 	.t13-jobs {

@@ -41,6 +41,8 @@
 
 	const LIVE_MS = 5000;
 	const LANE_CAP = 5;
+	// "N more" expands that lane in place; it must not replace the page's whole status filter (live audit 2026-12-01).
+	let expandedLanes = $state<Set<string>>(new Set());
 
 	const status = $derived((page.url.searchParams.get('status') ?? 'all') as CaseStatus | 'all');
 	const env = $derived((page.url.searchParams.get('env') ?? 'all') as Env | 'all');
@@ -102,7 +104,6 @@
 	const activityHref = (a: string) => href(`/journey/${encodeURIComponent(a)}`);
 	const open = (id: string) => goto(caseHref(id));
 	const setEnv = (v: string) => void setQuery({ env: v === 'all' ? '' : v, before: '', previous: '' });
-	const showLane = (statusKey: string) => void setQuery({ status: statusKey, before: '', previous: '' });
 	// Type-ahead like the platform audit page: the URL (and the fetch) follows the last keystroke after 350 ms, so
 	// the box is never inert. Enter submits the same query immediately.
 	let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -119,7 +120,6 @@
 		['prod', 'Production'],
 		['test', 'Test'],
 	];
-	const FIRST_STATUS = { agent: 'open', customer: 'identity_required', staff: 'handover', failed: 'failed' };
 </script>
 
 <PageHead
@@ -251,7 +251,7 @@
 							<span class="j19-count">{rows.length}</span>
 						</header>
 						<p class="j19-lane-hint">{l.hint} <span class="muted">{l.next}</span></p>
-						{#each rows.slice(0, LANE_CAP) as c (c.case_id)}
+						{#each expandedLanes.has(l.key) ? rows : rows.slice(0, LANE_CAP) as c (c.case_id)}
 							{@const rel = releaseNote(c, fleet)}
 							{@const sla = slaOf(c, asOf)}
 							<a class="j19-card" class:j19-fresh={fresh.has(c.case_id)} href={caseHref(c.case_id)}>
@@ -280,8 +280,12 @@
 						{:else}
 							<p class="j19-lane-empty">None</p>
 						{/each}
-						{#if rows.length > LANE_CAP}
-							<button class="btn sm" type="button" onclick={() => showLane(FIRST_STATUS[l.key])}>
+						{#if rows.length > LANE_CAP && !expandedLanes.has(l.key)}
+							<button
+								class="btn sm"
+								type="button"
+								onclick={() => (expandedLanes = new Set(expandedLanes).add(l.key))}
+							>
 								{rows.length - LANE_CAP} more in the list
 							</button>
 						{/if}

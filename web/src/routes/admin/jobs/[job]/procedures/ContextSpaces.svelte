@@ -138,9 +138,9 @@
 					</dd>
 					<dt>Does</dt>
 					<dd>
-						{#if href}<a class="mono ps-proc" {href}>{s.procedure}</a>{:else}<span class="muted"
-								>no procedure bound: the qualifier answers or hands over</span
-							>{/if}
+						{#if href}<a class="mono ps-proc" {href}>{s.procedure}</a>{:else}<span class="muted">
+								no procedure bound: the qualifier answers or hands over
+							</span>{/if}
 						{#if shown}
 							<StepShape steps={shown.steps} outside={shown.outside_grant} />
 						{/if}
@@ -152,11 +152,9 @@
 								<b class="mono">{eff.version}</b> live · {eff.origin}
 							</a>
 						{:else}
-							<span class="ps-v none"
-								>{bound
-									? 'Nothing live: cases are handed over'
-									: 'No procedure bound to this space'}</span
-							>
+							<span class="ps-v none">
+								{bound ? 'Nothing live: cases are handed over' : 'No procedure bound to this space'}
+							</span>
 						{/if}
 						{#if l.pending}
 							<a
