@@ -231,7 +231,11 @@ jobs:
         with:
           context: .
           file: Dockerfile.rust
-          build-args: PACKAGE=agent-api
+          # GIT_SHA is what /ready and agent_build_info{commit} name the served build by; without it every
+          # image serves "unknown" and no attestation can bind a run to the build it observed.
+          build-args: |
+            PACKAGE=agent-api
+            GIT_SHA=${{ github.sha }}
           tags: ${{ env.IMG }}
           load: true
           cache-from: type=gha,scope=image-rust
