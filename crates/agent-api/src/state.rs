@@ -329,6 +329,7 @@ fn assemble(cfg: Config, db: PgPool, redis: Option<Bus>) -> Result<AppState> {
     senders.register(Arc::new(
         crate::provision::senders::store_delete::StoreDelete,
     ));
+    senders.register(Arc::new(crate::connectors::webhooks::ConnectorWebhook));
     let events: Arc<dyn EventHub> = Arc::new(LocalHub::default());
     let sse = redis
         .as_ref()

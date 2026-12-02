@@ -24,4 +24,5 @@ pub fn routes() -> Router<AppState> {
         .merge(oauth::routes())
         .merge(platform::routes())
         .merge(tenant_templates::routes())
+        .merge(crate::connectors::webhooks::routes())
 }

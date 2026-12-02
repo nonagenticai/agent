@@ -33,4 +33,5 @@ pub mod tasks;
 pub mod tenant_templates;
 pub mod transport;
 pub mod validate;
+pub mod webhooks;
 pub mod wire;
