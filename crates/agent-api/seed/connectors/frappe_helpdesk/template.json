@@ -871,7 +871,7 @@
   "auth_kind": "api_key_header",
   "transport": "rest",
   "created_at": "2026-10-21T15:56:07.465384+02:00",
-  "auth_detail": "Authorization: token <api_key>:<api_secret> (a dedicated Helpdesk agent user, role Agent) \u00b7 in-cluster http://frappe.frappe.svc.cluster.local:8000 needs no Host header; when config.site_host is set the runner also sends Host: <site_host> (multi-site benches routed by Host)",
+  "auth_detail": "Authorization: token <api_key>:<api_secret> (a dedicated Helpdesk agent user, role Agent) \u00b7 the in-cluster Helpdesk needs no Host header; when config.site_host is set the runner also sends Host: <site_host> (multi-site benches routed by Host)",
   "auth_params": {
     "header": "Authorization",
     "value_template": "token {{secret.api_key}}:{{secret.api_secret}}"
