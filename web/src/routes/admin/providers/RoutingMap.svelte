@@ -168,7 +168,8 @@
 	.rm-route:hover {
 		background: var(--sunk);
 	}
-	.rm-route:focus-visible {
+	.rm-route:focus-visible,
+	.rm-route:focus {
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
 	}

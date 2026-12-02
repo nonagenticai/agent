@@ -242,3 +242,14 @@ regexes = [
 description = "n8n flow fixtures: 'key' is a process key with an s13. prefix, not a credential"
 paths = ['''^fixtures/[abc]\.flow\.json$''']
 regexes = ['''"key"\s*:\s*"s13\.[^"]*"''']
+
+# RFC 7636 (PKCE) appendix B's known-answer test vector: the verifier and its S256
+# challenge are PUBLIC test data published in the RFC, not credentials. The rule is
+# shape-based (43 base64url chars, entropy ≥ 4.35) and both values hit it, which is
+# the rule working as designed. Scoped to the one file that carries the KAT so a real
+# licence token pasted anywhere else still trips; the values are asserted in
+# oauth/mod.rs's unit test.
+[[allowlists]]
+description = "RFC 7636 appendix B PKCE test vector (public known-answer data, not a credential)"
+paths = ['''^crates/agent-api/src/connectors/oauth/mod\.rs$''']
+regexes = ['''dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk''', '''E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM''']

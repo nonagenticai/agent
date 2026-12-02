@@ -384,6 +384,80 @@ pub async fn open_credential(
     fields.map(Some).map_err(|_| credential_unreadable())
 }
 
+/// Apply `updates` to the EXISTING credential's secret fields of `instance_id`, re-sealed under the SAME
+/// `credential_version` (a rotated OAuth token must not bump the version: the in-process token-cache key is
+/// (tenant, instance, credential_version) and must survive a refresh). The AAD reuses that version, a fresh nonce
+/// is minted, the fingerprint is recomputed and `updated_by` becomes `oauth-refresh`. No credential row → `Ok(())`
+/// untouched (there is nothing to persist). A credential that does not open is 409 `credential_unreadable`.
+pub async fn update_secret_fields(
+    conn: &mut PgConnection,
+    keyring: Option<&Keyring>,
+    tenant: Uuid,
+    instance_id: &str,
+    updates: &Map<String, Value>,
+) -> ApiResult<()> {
+    let keyring = configured(keyring)?;
+    let row: Option<(Vec<u8>, Vec<u8>, i32, i32)> = sqlx::query_as(
+        "SELECT ciphertext, nonce, credential_version, dek_version
+           FROM connector_credential WHERE tenant_id = $1 AND instance_id = $2 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(instance_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((mut ciphertext, nonce, credential_version, dek_version)) = row else {
+        return Ok(());
+    };
+    let dek = tenant_dek(conn, keyring, tenant, false)
+        .await?
+        .ok_or_else(credential_unreadable)?;
+    if dek.version != dek_version {
+        return Err(credential_unreadable());
+    }
+    let nonce: [u8; NONCE_LEN] = nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| credential_unreadable())?;
+    let plain = aead_key(&dek)
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(credential_aad(tenant, instance_id, credential_version)),
+            &mut ciphertext,
+        )
+        .map_err(|_| credential_unreadable())?;
+    let parsed = serde_json::from_slice::<Map<String, Value>>(plain);
+    ciphertext.zeroize();
+    let mut fields = parsed.map_err(|_| credential_unreadable())?;
+    for (key, value) in updates {
+        fields.insert(key.clone(), value.clone());
+    }
+    let mut nonce = [0u8; NONCE_LEN];
+    rng().fill(&mut nonce).map_err(|_| seal_failed())?;
+    let mut in_out = serde_json::to_vec(&fields).map_err(|_| seal_failed())?;
+    aead_key(&dek)
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(credential_aad(tenant, instance_id, credential_version)),
+            &mut in_out,
+        )
+        .map_err(|_| seal_failed())?;
+    let fingerprint = fingerprint_of(&dek, &fields);
+    sqlx::query(
+        "UPDATE connector_credential
+            SET ciphertext = $3, nonce = $4, fingerprint = $5,
+                updated_by = 'oauth-refresh', updated_at = now()
+          WHERE tenant_id = $1 AND instance_id = $2",
+    )
+    .bind(tenant)
+    .bind(instance_id)
+    .bind(in_out)
+    .bind(nonce.to_vec())
+    .bind(fingerprint)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// A sealed JSON object under the tenant DEK (a channel binding's credential, B12). `Debug` shows no bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SealedBlob {

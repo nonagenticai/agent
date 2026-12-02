@@ -322,7 +322,7 @@
 					{:else}
 						<p class="note p1-empty">No live tenant is {stage} right now.</p>
 					{/if}
-					<Pagination next={page.next} count={page.items.length} />
+					<Pagination next={page.next} count={shown.length} />
 				{/snippet}
 			</LoadState>
 		{:else}
@@ -427,7 +427,12 @@
 			<Callout kind="err" title={formError.code}>{formError.message}</Callout>
 		{/if}
 		<div class="actions">
-			<button class="btn primary" type="submit" disabled={saving || !session.superAdmin}>
+			<button
+				class="btn primary"
+				type="submit"
+				disabled={saving || !session.superAdmin}
+				title={session.superAdmin ? undefined : 'Only a super admin can create a tenant.'}
+			>
 				{saving ? 'Creating…' : 'Create tenant'}
 			</button>
 		</div>

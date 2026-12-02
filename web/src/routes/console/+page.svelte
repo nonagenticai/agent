@@ -75,7 +75,8 @@
 	const feed = createFeed<BusEvent>({
 		pull: async () => {
 			const r = await api().busBacklog({ after_ms: cursor });
-			agentViews = r.agents;
+			// Paused freezes the agent statuses too: the strip keeps showing what was last observed, not a live poll.
+			if (!paused) agentViews = r.agents;
 			const last = r.items.at(-1);
 			if (last) cursor = last.envelope.published_at_ms;
 			return r.items;
@@ -128,7 +129,6 @@
 	const events = $derived(store.all);
 	const cards = $derived(agentCards(events, agentViews));
 	const agentCard = $derived(store.selected ? null : (cards.find((c) => c.id === selectedAgent) ?? null));
-	const act = $derived(activity(events, filter.caseId));
 	const lanes = $derived(LANES.filter((l) => l.id !== 'dead' || store.dead.length > 0));
 	/** Env per case, from its request.qualified (results inherit it). */
 	const envOfCase = $derived(
@@ -137,6 +137,11 @@
 		),
 	);
 	const filtering = $derived(!!(filter.caseId || filter.env || filter.text.trim() || filter.badOnly));
+	// The Activity panel obeys the same filter as the lanes; it used to take only the case id, so
+	// "Failures only" could leave a healthy outcome on screen.
+	const act = $derived(
+		activity(filtering ? events.filter((e) => matches(e, filter, envOfCase)) : events, filter.caseId),
+	);
 	const shown = (lane: Lane) =>
 		filtering ? store[lane].filter((e) => matches(e, filter, envOfCase)) : store[lane];
 	const fresh = (lane: Lane) => Math.max(0, store.added[lane] - seenAt[lane]);
@@ -217,7 +222,9 @@
 			type="button"
 			onclick={dropAll}
 			disabled={streamStatus !== 'open'}
-			title="Simulate a dropped connection"
+			title={streamStatus === 'open'
+				? 'Simulate a dropped connection'
+				: `Drop is unavailable while the stream is ${FEED_LABEL[streamStatus]}; it reconnects on its own`}
 		>
 			Drop connection
 		</button>

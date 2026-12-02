@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use agent_api::connectors::model::SideEffect;
 use agent_api::connectors::transport::{
-    AuthSpec, CallOptions, CallTarget, Transport, TransportKind, execute, scrub_error,
+    AuthSpec, CallOptions, CallTarget, Transport, TransportKind, auth, execute, scrub_error,
 };
 use agent_api::connectors::wire::{AuthKind, CallSecrets, OpError, RawResponse, RenderedRequest};
 use agent_api::netguard::{self, MAX_BODY_BYTES, Policy, PrivateTarget, SAMPLE_CHARS};
@@ -557,6 +557,52 @@ async fn credential_version_change_invalidates_token() {
         .await
         .unwrap_err();
     assert_eq!(e.code, "invalid_target");
+}
+
+/// The authorization-code call path: an expired stored access token is refreshed once against the token endpoint
+/// (the existing `/token` helper answers a rotated `tok-N`), the outbound call presents the NEW token, and a second
+/// call reuses the stored token without a second mint. The runtime's load-time liveness guard is private to the
+/// executor; this exercises the token presentation it feeds.
+// persistence: covered by the route test in O2
+#[tokio::test]
+async fn authorization_code_refreshes_an_expired_token_then_reuses_it() {
+    let up = start().await;
+    let t = loopback();
+    let spec = AuthSpec::new(AuthKind::Oauth2AuthorizationCode);
+    let mut s = secrets(
+        json!({"token_url": format!("{}/token", up.url), "client_id": "cid"}),
+        json!({
+            "client_secret": CLIENT_SECRET,
+            "refresh_token": "rt-1",
+            "access_token": "stale",
+            "token_expires_at": "0",
+        }),
+    );
+    let m = &up.mock;
+
+    let refreshed = auth::refresh_authorization_code(&t, TENANT, &spec, &s, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(refreshed.access_token, "tok-1");
+    assert_eq!(refreshed.ttl, Duration::from_secs(3600 - 60));
+    assert_eq!(
+        refreshed.refresh_token, None,
+        "this answer rotates no token"
+    );
+    s.secret
+        .insert("access_token".into(), json!(refreshed.access_token));
+
+    let tg = target(&up.url);
+    let r = run(&t, &tg, &spec, &s, get_req("/resource")).await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(seen_header(m, "authorization"), "Bearer tok-1");
+    assert_eq!(r.body["echo"], "[redacted]", "the stored token is scrubbed");
+    run(&t, &tg, &spec, &s, get_req("/resource")).await.unwrap();
+    assert_eq!(
+        m.mints.load(Ordering::SeqCst),
+        1,
+        "the stored token is reused, not re-minted"
+    );
 }
 
 #[tokio::test]

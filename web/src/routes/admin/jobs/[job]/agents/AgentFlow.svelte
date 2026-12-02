@@ -63,8 +63,11 @@
 	</div>
 </div>
 <p class="j23-off muted" data-testid="assistant-off">
-	<span class="j23-role j23-role-assistant">{ROLES.assistant.label}</span> role is off in v1: no agent uses
-	free LLM tool use. The {plural(items.length, 'agent')} above run as qualifier, procedure or post-gate.
+	<span class="j23-role j23-role-assistant">{ROLES.assistant.label}</span> role is set per job: when it is on,
+	an agent answers requests no procedure covers using the activity's toolset. The {plural(
+		items.length,
+		'agent',
+	)} above run as the role shown on their step.
 </p>
 
 <style>

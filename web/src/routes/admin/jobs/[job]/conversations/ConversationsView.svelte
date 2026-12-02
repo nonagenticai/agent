@@ -89,7 +89,7 @@
 <PageHead
 	id="J21"
 	title="Conversations"
-	sub="Every conversation of this job on every channel, and who is answering it. Open one in the workspace to take it and answer the customer."
+	sub="The most recent conversations of this job on every channel, and who is answering each one. Open one in the workspace to take it and answer the customer."
 >
 	{#snippet actions()}
 		<a class="btn primary" href="/support" data-testid="workspace-link">Open the workspace</a>

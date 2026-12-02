@@ -1,0 +1,671 @@
+{
+  "key": "sap_s4hana_cloud",
+  "ops": [
+    {
+      "path": "/sap/opu/odata/sap/API_OUTBOUND_DELIVERY_SRV;v=0002/A_OutbDeliveryHeader('{{canonical.tracking_ref}}')?$format=json",
+      "verb": "read",
+      "method": "GET",
+      "object": "delivery",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "by_tracking_ref",
+      "fixtures": [
+        {
+          "body": {
+            "d": {
+              "DeliveryDate": "/Date(1791590400000)/",
+              "ShippingPoint": "1710",
+              "DeliveryDocument": "80000031",
+              "OverallGoodsMovementStatus": "C"
+            }
+          },
+          "name": "delivery.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (communication arrangement lacks the scenario)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 error.code=/IWBEP/CM_MGW_RT/020"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.d.OverallGoodsMovementStatus",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.d.DeliveryDate",
+          "field": "expected_window",
+          "transform": "odata_date"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "A",
+          "canonical": "created"
+        },
+        {
+          "system": "B",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "C",
+          "canonical": "in_transit"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/sap/opu/odata/sap/API_BILLING_DOCUMENT_SRV/A_BillingDocumentItem?$filter=SalesDocument eq '{{canonical.order_id}}'&$select=BillingDocument,BillingDocumentDate&$top=1&$format=json",
+      "verb": "read",
+      "method": "GET",
+      "object": "document",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "invoice",
+      "fixtures": [
+        {
+          "body": {
+            "d": {
+              "results": [
+                {
+                  "BillingDocument": "90000058",
+                  "BillingDocumentDate": "2026-10-03"
+                }
+              ]
+            }
+          },
+          "name": "document.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (communication arrangement lacks the scenario)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 error.code=/IWBEP/CM_MGW_RT/020"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.d.results[0].BillingDocumentDate",
+          "field": "issue_date",
+          "transform": "iso_date"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/sap/opu/odata/sap/API_SALES_ORDER_SRV/A_SalesOrder('{{canonical.order_id}}')",
+      "verb": "cancel",
+      "method": "DELETE",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "redacted",
+            "status": "ok"
+          },
+          "name": "order.cancel ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (communication arrangement lacks the scenario)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 error.code=/IWBEP/CM_MGW_RT/020"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "on": "order.read answers 404 for the order (already deleted = done) \u2014 verify",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "X",
+      "verify_read": "order.read"
+    },
+    {
+      "path": "/sap/opu/odata/sap/API_SALES_ORDER_SRV/A_SalesOrder?$filter=SoldToParty eq '{{canonical.party_id}}'&$orderby=SalesOrderDate desc&$top=20&$format=json",
+      "verb": "list",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "d": {
+              "results": [
+                {
+                  "SalesOrder": "1000042",
+                  "SoldToParty": "17100001",
+                  "SalesOrderDate": "/Date(1791072000000)/",
+                  "TotalNetAmount": "189.00",
+                  "TransactionCurrency": "EUR",
+                  "OverallSDProcessStatus": "A"
+                }
+              ]
+            }
+          },
+          "name": "order.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (communication arrangement lacks the scenario)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 error.code=/IWBEP/CM_MGW_RT/020"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.d.results[*].SalesOrder",
+          "field": "order_id"
+        },
+        {
+          "path": "$.d.results[*].OverallSDProcessStatus",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.d.results[*].SalesOrderDate",
+          "field": "placed_at",
+          "transform": "odata_date"
+        },
+        {
+          "path": "$.d.results[*].TotalNetAmount",
+          "field": "total",
+          "transform": "to_decimal"
+        }
+      ],
+      "pagination": "$skip += $top (max 3 pages)",
+      "status_map": [
+        {
+          "system": "A",
+          "canonical": "processing"
+        },
+        {
+          "system": "B",
+          "canonical": "processing"
+        },
+        {
+          "system": "C",
+          "canonical": "delivered"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/sap/opu/odata/sap/API_SALES_ORDER_SRV/A_SalesOrder('{{canonical.order_id}}')?$expand=to_Item&$format=json",
+      "verb": "read",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "d": {
+              "to_Item": {
+                "results": [
+                  {
+                    "Material": "LL-THR-0042",
+                    "SalesOrderItem": "10",
+                    "RequestedQuantity": "1"
+                  }
+                ]
+              },
+              "SalesOrder": "1000042",
+              "SoldToParty": "17100001",
+              "SalesOrderDate": "/Date(1791072000000)/",
+              "TotalNetAmount": "189.00",
+              "TransactionCurrency": "EUR",
+              "OverallSDProcessStatus": "B"
+            }
+          },
+          "name": "order.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (communication arrangement lacks the scenario)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 error.code=/IWBEP/CM_MGW_RT/020"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.d.OverallSDProcessStatus",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.d.TotalNetAmount",
+          "field": "total",
+          "transform": "to_decimal"
+        },
+        {
+          "path": "$.d.to_Item.results",
+          "field": "lines"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "A",
+          "canonical": "processing"
+        },
+        {
+          "system": "B",
+          "canonical": "processing"
+        },
+        {
+          "system": "C",
+          "canonical": "delivered"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/sap/opu/odata/sap/API_BUSINESS_PARTNER/A_BusinessPartner('{{canonical.party_id}}')?$format=json",
+      "verb": "read",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "d": {
+              "BusinessPartner": "17100001",
+              "BusinessPartnerCategory": "2",
+              "BusinessPartnerFullName": "Lumen & Loom B.V."
+            }
+          },
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (communication arrangement lacks the scenario)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 error.code=/IWBEP/CM_MGW_RT/020"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.d.BusinessPartnerFullName",
+          "field": "name"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "SAP S/4HANA Cloud",
+  "status": "draft",
+  "vendor": "SAP",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "basic",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "communication user of a communication arrangement (SAP_COM_0109 sales order, SAP_COM_0008 business partner, SAP_COM_0106 delivery, SAP_COM_0120 billing) \u00b7 OAuth 2.0 client credentials on the same arrangement is the alternative",
+  "auth_params": {
+    "csrf_header": "x-csrf-token",
+    "csrf_fetch_path": "/sap/opu/odata/sap/API_SALES_ORDER_SRV/",
+    "password_template": "{{secret.password}}",
+    "username_template": "{{config.username}}"
+  },
+  "description": "Sales orders, business partners, outbound deliveries and billing documents over the OData V2 APIs (SAP Business Accelerator Hub). One write: order.cancel deletes the sales order header (DELETE A_SalesOrder \u2014 only while no delivery or billing follows it; verify on the tenant), after the X-CSRF-Token fetch on the API_SALES_ORDER_SRV service root that auth_params.csrf_fetch_path declares (the runner sends the token and the fetch session cookies on the write). Other B6 writes have no natural single-call SAP OData mapping and are not offered: order.modify takes lines and a delivery address (one PATCH per item / partner address), case.create{return} needs the sold-to party that B6 does not pass, delivery.redirect needs address sub-fields. delivery.read is offered as delivery.read{by_tracking_ref}, keyed by the outbound delivery number (canonical tracking_ref); delivery.read by order_id needs a second call (A_OutbDeliveryItem by ReferenceSDDocument) and is not supported yet. OData V2 dates arrive as /Date(ms)/.",
+  "system_class": "ERP",
+  "alt_transport": null,
+  "vendor_api_pin": "OData V2: API_SALES_ORDER_SRV, API_BUSINESS_PARTNER, API_OUTBOUND_DELIVERY_SRV;v=0002, API_BILLING_DOCUMENT_SRV",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "tenant fair-use (no published quota; 429 + Retry-After honoured)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "e.g. AGENT_COMM_USER",
+      "name": "username",
+      "label": "Communication user",
+      "secret": false
+    },
+    {
+      "name": "password",
+      "label": "Communication user password",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

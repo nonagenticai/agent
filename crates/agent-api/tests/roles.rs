@@ -197,6 +197,28 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/connections/systems/{id}/samples",
         "integrations_manager",
     ),
+    // B7 T9/T10 + 0263: connector outbound webhook subscriptions are job-scoped integrations_manager writes
+    (
+        "POST",
+        "/api/jobs/{job}/connector-webhooks",
+        "integrations_manager",
+    ),
+    (
+        "PATCH",
+        "/api/jobs/{job}/connector-webhooks/{id}",
+        "integrations_manager",
+    ),
+    (
+        "DELETE",
+        "/api/jobs/{job}/connector-webhooks/{id}",
+        "integrations_manager",
+    ),
+    // B7 (2026-12-02): starting an authorization-code connect is an integrations_manager write
+    (
+        "POST",
+        "/api/connections/systems/{id}/oauth/start",
+        "integrations_manager",
+    ),
     // B7 T11: tenant-private connector templates
     ("POST", "/api/connections/templates", "integrations_manager"),
     (

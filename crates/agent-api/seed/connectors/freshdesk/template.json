@@ -1,0 +1,371 @@
+{
+  "key": "freshdesk",
+  "ops": [
+    {
+      "path": "/api/v2/tickets/{{canonical.case_id}}/reply",
+      "verb": "comment",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"body\":\"{{canonical.comment}}\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 80099887766,
+            "body": "We have sent a replacement.",
+            "incoming": false,
+            "ticket_id": 1042
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 \"Validation failed\""
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "on": "GET /api/v2/tickets/{id}/conversations: same body by the API user since the step began",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/api/v2/tickets",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"subject\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"requester_id\":\"{{env.requester_id}}\",\"priority\":2,\"status\":2,\"source\":2,\"tags\":[\"{{step.idempotency_key}}\"]}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 1042,
+            "tags": [
+              "stp_7c1e\u2026"
+            ],
+            "status": 2,
+            "subject": "Throw arrived with a torn seam",
+            "priority": 2,
+            "updated_at": "2026-10-19T14:02:11Z",
+            "requester_id": 80012345678,
+            "responder_id": 80000000017
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 \"Validation failed\""
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        },
+        {
+          "path": "$.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "2",
+          "canonical": "open"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "4",
+          "canonical": "resolved"
+        },
+        {
+          "system": "5",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "on": "ticket tag = step key (GET /api/v2/search/tickets?query=\"tag:\u2026\")",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/v2/tickets/{{canonical.case_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 1042,
+            "tags": [
+              "stp_7c1e\u2026"
+            ],
+            "status": 2,
+            "subject": "Throw arrived with a torn seam",
+            "priority": 2,
+            "updated_at": "2026-10-19T14:02:11Z",
+            "requester_id": 80012345678,
+            "responder_id": 80000000017
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 \"Validation failed\""
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "2",
+          "canonical": "open"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "4",
+          "canonical": "resolved"
+        },
+        {
+          "system": "5",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "Freshdesk",
+  "status": "active",
+  "vendor": "Freshdesk",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "basic",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "API key as username, X as password (apikey:X) of a dedicated agent \u00b7 base URL https://<domain>.freshdesk.com",
+  "auth_params": {
+    "password_template": "X",
+    "username_template": "{{secret.api_key}}"
+  },
+  "description": "Second helpdesk vendor of the same template class as Zendesk: ticket create (requester = env requester_id, a Freshdesk contact id: B6 case.create has no party input), read and public replies over /api/v2. Idempotency tags the ticket with the step key. Status 2/3/4/5 = Open/Pending/Resolved/Closed; custom statuses (6+) are per account and fail as unmapped until mapped.",
+  "system_class": "Helpdesk",
+  "alt_transport": null,
+  "vendor_api_pin": "/api/v2",
+  "rate_limit_model": {
+    "kind": "rpm",
+    "value": "100 / 400 / 700 rpm by plan",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "lumenloom.freshdesk.com",
+      "name": "domain",
+      "label": "Domain",
+      "secret": false
+    },
+    {
+      "hint": "Profile settings \u2192 View API key",
+      "name": "api_key",
+      "label": "API key",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

@@ -1,6 +1,8 @@
 //! The v1 auth kinds (B7 T6): how a call presents the instance credential. Templates here are plain
 //! `{{config.key}}` / `{{secret.key}}` substitution over [`CallSecrets`]. OAuth2 client-credentials tokens are
-//! minted against a netguard-checked token URL and cached in memory per (tenant, instance, credential_version).
+//! minted against a netguard-checked token URL and cached in memory per (tenant, instance, credential_version);
+//! an authorization-code instance presents its stored `secret.access_token`, refreshed by the runtime through
+//! [`refresh_authorization_code`] and written back to the same credential version.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -393,6 +395,17 @@ async fn credential_headers(
                 Some(token),
             )
         }
+        // The authorization code was exchanged once (browser consent); this call presents the stored access token.
+        // The runtime refreshes it before the call when it is missing or near expiry (`refresh_authorization_code`).
+        AuthKind::Oauth2AuthorizationCode => {
+            let token = field(&secrets.secret, "access_token")
+                .ok_or_else(|| auth_failed("the connector is not connected: no access token"))?;
+            one(
+                AUTHORIZATION.as_str(),
+                format!("Bearer {token}"),
+                Some(token),
+            )
+        }
         // the client certificate is presented by the TLS layer (`client_tls`), never in a header
         AuthKind::Mtls => Ok(AuthHeaders::default()),
         AuthKind::BundleToken => Err(OpError::new(
@@ -619,8 +632,112 @@ async fn mint(
     Ok((token, Duration::from_secs(expires_in.saturating_sub(60))))
 }
 
+/// One authorization-code refresh: the token endpoint's answer. `Debug` shows no token bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Refreshed {
+    pub access_token: String,
+    /// A rotated refresh token, when the provider issues one (the caller persists it over the old one).
+    pub refresh_token: Option<String>,
+    /// The access token's lifetime: `expires_in` (default 300) minus the 60 s refresh margin.
+    pub ttl: Duration,
+}
+
+impl std::fmt::Debug for Refreshed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refreshed")
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One `refresh_token` grant: form POST to the (netguarded, pinned) token URL, client authentication as [`mint`]
+/// (`client_secret_post` unless `auth_params.client_auth` is `basic`). A missing `secret.refresh_token` is
+/// `connector_auth_failed`: a not-connected instance must say so, never send an empty grant.
+pub async fn refresh_authorization_code(
+    t: &Transport,
+    tenant: Uuid,
+    spec: &AuthSpec,
+    secrets: &CallSecrets,
+    timeout: Duration,
+) -> Result<Refreshed, OpError> {
+    let token_url = match template_param(spec, "token_url_template") {
+        Some(tpl) => render(tpl, secrets)?,
+        None => field(&secrets.config, "token_url").ok_or_else(|| {
+            misconfigured(
+                "oauth2_authorization_code needs config.token_url or auth_params.token_url_template",
+            )
+        })?,
+    };
+    let url = netguard::check_url(&token_url, t.policy(), tenant)?;
+    let refresh_token = field(&secrets.secret, "refresh_token")
+        .ok_or_else(|| auth_failed("the connector is not connected: no refresh token"))?;
+    let client_id = field(&secrets.config, "client_id")
+        .ok_or_else(|| misconfigured("oauth2_authorization_code needs config.client_id"))?;
+    let client_secret = field(&secrets.secret, "client_secret")
+        .ok_or_else(|| auth_failed("the credential has no secret.client_secret"))?;
+    let basic = template_param(spec, "client_auth") == Some("basic");
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token.as_str()),
+    ];
+    if !basic {
+        form.push(("client_id", client_id.as_str()));
+        form.push(("client_secret", client_secret.as_str()));
+    }
+    let client = netguard::pinned_client(&url, t.policy(), tenant, timeout).await?;
+    let mut req = client
+        .post(url)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ACCEPT, "application/json")
+        .body(form_encode(&form));
+    if basic {
+        req = req.basic_auth(client_id.as_str(), Some(client_secret.as_str()));
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| transport_error(&e, "the token endpoint"))?;
+    let status = resp.status();
+    let bytes = read_capped(&mut resp, "the token endpoint").await?;
+    if !status.is_success() {
+        let code = if matches!(status.as_u16(), 400 | 401 | 403) {
+            "connector_auth_failed"
+        } else {
+            "upstream_unavailable"
+        };
+        return Err(OpError::new(
+            code,
+            format!("the token endpoint answered HTTP {}", status.as_u16()),
+        ));
+    }
+    let body = body_value(&bytes);
+    let access_token = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| auth_failed("the token endpoint answered without an access_token"))?
+        .to_string();
+    let rotated = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let expires_in = match body.get("expires_in") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .unwrap_or(300);
+    Ok(Refreshed {
+        access_token,
+        refresh_token: rotated,
+        ttl: Duration::from_secs(expires_in.saturating_sub(60)),
+    })
+}
+
 /// `application/x-www-form-urlencoded` (the `form` feature of reqwest is not enabled).
-fn form_encode(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn form_encode(pairs: &[(&str, &str)]) -> String {
     let mut out = String::new();
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {

@@ -603,6 +603,7 @@ fn auth_kind_str(k: AuthKind) -> &'static str {
         AuthKind::Basic => "basic",
         AuthKind::BearerStatic => "bearer_static",
         AuthKind::Oauth2ClientCredentials => "oauth2_client_credentials",
+        AuthKind::Oauth2AuthorizationCode => "oauth2_authorization_code",
         AuthKind::BundleToken => "bundle_token",
         AuthKind::LicenceBearer => "licence_bearer",
         AuthKind::Mtls => "mtls",

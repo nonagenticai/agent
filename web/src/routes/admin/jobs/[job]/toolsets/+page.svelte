@@ -446,18 +446,13 @@
 											Narrow
 										</button>
 									{:else if r.expected && !r.granted && ts.role_enabled}
-										<button
-											type="button"
-											class="btn sm"
-											{...writeAttrs(session, 'job_designer')}
-											disabled={!canWrite || busy}
-											title={canWrite
-												? 'Try to add this to the role grant — tenants may only narrow, so this is refused'
-												: writeHint('job_designer')}
-											onclick={() => restore(opLabel(r.op, r.variant))}
+										<!-- Tenants may only narrow a role grant; a missing grant is the platform's to add. -->
+										<span
+											class="cell-sub"
+											title="The template expects this operation but the role grant does not include it; tenants may only take tools away, so this needs the platform."
 										>
-											Grant
-										</button>
+											Not grantable here — ask the platform
+										</span>
 									{/if}
 								</div>
 							</li>

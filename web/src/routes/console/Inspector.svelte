@@ -163,7 +163,7 @@
 			{:else}
 				<div>
 					<h4>XADD {event.stream}</h4>
-					<JsonView value={entry} />
+					<JsonView value={event} />
 				</div>
 				<div>
 					<h4>field "envelope"</h4>

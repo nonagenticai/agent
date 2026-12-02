@@ -2,6 +2,10 @@
 import type { Paged } from '$lib/api/types/core';
 import type {
 	ConnectorInstance,
+	ConnectorWebhookDeleted,
+	ConnectorWebhookPatch,
+	ConnectorWebhookSubscription,
+	CreatedConnectorWebhook,
 	McpImportResult,
 	ConnectorTemplate,
 	ConnectorTemplateDetail,
@@ -14,8 +18,10 @@ import type {
 	Env,
 	JobOperations,
 	JobTool,
+	NewConnectorWebhook,
 	NewConnectorTemplateInput,
 	NewInstanceInput,
+	OauthStart,
 	OpRef,
 	RouteTarget,
 	RouteWriteResult,
@@ -108,6 +114,26 @@ export type ConnectorsApi = {
 	): Promise<ConnectorInstance>;
 	/** `DELETE /api/connections/systems/{id}/mappings/{op}/{field}` — back to the template default. */
 	revertMappingOverride(id: string, op: string, field: string): Promise<ConnectorInstance>;
+	/**
+	 * `POST /api/connections/systems/{id}/oauth/start` — integrations_manager: the provider's authorize URL for an
+	 * authorization-code system (PKCE + state included). 422 `invalid_input` when the pinned template is not
+	 * `oauth2_authorization_code`, it has no `auth_params.authorization_url`, or the system lacks `config.client_id` /
+	 * `secret.client_secret`. The provider returns the browser with `?oauth=connected` or `?oauth_error=<code>`.
+	 */
+	connectorOauthStart(id: string): Promise<OauthStart>;
+
+	// ---- connector webhooks (job-scoped, integrations_manager): the job's case events to the tenant's own URL ----
+	/** `GET /api/jobs/{job}/connector-webhooks` — the job's subscriptions (active first, then newest); no secret. */
+	connectorWebhooks(): Promise<Paged<ConnectorWebhookSubscription>>;
+	/**
+	 * `POST /api/jobs/{job}/connector-webhooks` `{label, url, events?, secret}` → 201. `events` defaults to `["*"]`;
+	 * the URL passes the SSRF guard (422 `invalid_url`), and validation refusals are 422 `invalid_input`.
+	 */
+	createConnectorWebhook(input: NewConnectorWebhook): Promise<CreatedConnectorWebhook>;
+	/** `PATCH /api/jobs/{job}/connector-webhooks/{id}` `{label?, url?, events?, active?}` — the updated row. */
+	updateConnectorWebhook(id: string, patch: ConnectorWebhookPatch): Promise<ConnectorWebhookSubscription>;
+	/** `DELETE /api/jobs/{job}/connector-webhooks/{id}` — a hard off; deliveries already queued give up. */
+	deleteConnectorWebhook(id: string): Promise<ConnectorWebhookDeleted>;
 
 	// ---- tenant-private templates (D31). D69: create / save / status / new version are saved to the draft of every
 	// job (ledger `tenant_template`); validation and contract-test results are not design. ----

@@ -1,6 +1,6 @@
 // P4 Layers: copy and pure helpers for the layer explorer (what each scope is for, what a row does, which
 // template tags compose a layer). No world access; unit tested in tests/unit/platform-P4.test.ts.
-import type { JobTemplateTag, Layer, LayerRow, LayerScope, RowOp } from '$lib/api/types/platform';
+import type { JobTemplateTag, Layer, LayerInput, LayerRow, LayerScope, RowOp } from '$lib/api/types/platform';
 import { layerLabel } from './model';
 
 /** What each scope contributes to a job's compiled config, in compile order (05 §2.1). */
@@ -94,4 +94,23 @@ export function findLayer<L extends Layer>(all: L[], ref: string): L | undefined
 /** `/platform/layers?layer=…` opening one layer (by id or name). */
 export function layerHref(ref: string): string {
 	return `/platform/layers?layer=${encodeURIComponent(ref)}`;
+}
+
+/**
+ * D111: the create body for a region sub-layer of `parent`. The API takes the parent's scope and its
+ * industry/department coordinates; `region` must be one of the platform region-dimension values, and
+ * `label` is the layer's own label (1..=120 characters after trimming).
+ */
+export function regionLayerInput(
+	parent: Pick<Layer, 'scope' | 'industry' | 'department'>,
+	region: string,
+	label: string,
+): LayerInput {
+	return {
+		scope: parent.scope,
+		industry: parent.industry,
+		department: parent.department,
+		region,
+		label: label.trim(),
+	};
 }

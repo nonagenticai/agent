@@ -12,6 +12,10 @@ pub enum AuthKind {
     Basic,
     BearerStatic,
     Oauth2ClientCredentials,
+    /// Authorization-code grant: the person connected the system once (browser consent), and the credential stores
+    /// the resulting `access_token` + optional `refresh_token`. A call presents the stored access token; the runtime
+    /// refreshes it with the refresh token when it is missing or near expiry, re-sealing the same credential version.
+    Oauth2AuthorizationCode,
     BundleToken,
     /// A platform app licence for THIS instance, minted on demand by the executor and carried in the call's
     /// secret map as `licence_token` (S06b: the conveyor's `/mcp`). Never a stored credential: the token lives

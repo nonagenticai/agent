@@ -2,6 +2,7 @@
 //! one: a migration that adds a `tenant_id` table must extend `agent_tenant_tables()`, or this test fails before the
 //! purge silently leaves rows behind.
 use crate::common;
+use crate::common::conv;
 use crate::common::{TestEnv, insert_tenant, insert_user, json as req, send, super_admin};
 
 use axum::http::StatusCode;
@@ -45,9 +46,16 @@ async fn env_with_allowlist(ids: &[Uuid]) -> TestEnv {
     // The erasure deletes the tenants' Keycloak identities too: point the identity client at the fake upstream
     // (an empty users list answers 404, which `delete_user` treats as already gone).
     let up = common::fakes::upstream().await;
+    // The artifact purge: the fake store answers empty, and each erased tenant holds the `agent` bundle token
+    // the purge is presented with (the tenant's own stored licence is revoked at offboard).
+    let artifacts = common::artifacts_fake::artifacts().await;
+    for id in ids {
+        common::minter::grant_shared(*id, "agent", "artifact-purge-token");
+    }
     common::env_with(|v| {
         v.insert("TENANT_ERASE_ALLOWLIST".into(), list);
         common::fakes::identity_env(&up, v);
+        v.insert("ARTIFACTS_URL".into(), artifacts.url.clone());
     })
     .await
 }
@@ -112,6 +120,8 @@ async fn a_dry_run_reports_the_plan_and_writes_nothing() {
     assert!(plan["plan_hash"].as_str().unwrap().starts_with("sha256:"));
     assert_eq!(plan["members"][0]["delete"], true);
     assert_eq!(plan["tables"]["knowledge_store"], 1);
+    assert_eq!(plan["artifact_rows"], 0);
+    assert_eq!(plan["licence_rows"], 0);
     // Nothing deleted.
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM knowledge_store WHERE tenant_id = $1")
         .bind(A)
@@ -168,6 +178,32 @@ async fn the_execute_refuses_a_wrong_name_or_a_stale_plan() {
     assert_eq!(body["error"]["code"], "stale_plan");
 }
 
+/// A job with one published release and one `release_pack_leaf` row: the guard on that table raises on DELETE
+/// (0126), so this is the shape that made the purge fail live (tenant `agent-proof`, 2026-12-01).
+async fn released(db: &PgPool, tenant: Uuid) {
+    let job = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO jobs (tenant_id, id, key, label, pins, created_by) \
+         VALUES ($1, $2, 'erase_job', 'Erase job', '[]', 'test')",
+    )
+    .bind(tenant)
+    .bind(job)
+    .execute(db)
+    .await
+    .unwrap();
+    conv::fake_release(db, tenant, job, "[]").await;
+    sqlx::query(
+        "INSERT INTO release_pack_leaf (tenant_id, job_id, release_id, pin, leaf_id) \
+         VALUES ($1, $2, $3, 'knowledge@1', gen_random_uuid())",
+    )
+    .bind(tenant)
+    .bind(job)
+    .bind(conv::FAKE_RELEASE)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
     let e = env_with_allowlist(&[A]).await;
@@ -177,6 +213,7 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
     store(&e.owner, B, "b.store").await;
     insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
     insert_user(&e.owner, "keep-b", B, "tenant_admin").await;
+    released(&e.owner, A).await;
 
     let (_, plan) = send(
         &e.app,
@@ -215,6 +252,19 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
         panic!("erase failed: {out} journal={journal:?}");
     }
     assert_eq!(out["tenant_id"], A.to_string());
+    let steps = out["steps"].as_array().expect("steps");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "artifacts" && s["ok"] == true),
+        "the artifact purge is a journaled step: {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "licences" && s["ok"] == true),
+        "the licence erase is a journaled step: {steps:?}"
+    );
 
     let tenants: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
         .bind(A)
@@ -234,6 +284,14 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
         .await
         .unwrap();
     assert_eq!(users, 0);
+    // The guarded release history went with the tenant; the trigger that raises on DELETE did not stop it.
+    let leaves: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM release_pack_leaf WHERE tenant_id = $1")
+            .bind(A)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(leaves, 0);
 
     // The sibling is untouched.
     let sibling: i64 =
@@ -249,4 +307,79 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
         .await
         .unwrap();
     assert_eq!(sibling_tenant, 1);
+}
+
+/// A failure late in the run must not erase the record of what already happened: the artifacts and the Keycloak
+/// users are gone by the time the licence erase fails, and a `failed` journal with an empty step list tells an
+/// operator nothing about a retry.
+#[tokio::test]
+async fn a_failed_step_still_journals_the_completed_steps() {
+    let up = common::fakes::upstream().await;
+    let artifacts = common::artifacts_fake::artifacts().await;
+    common::minter::grant_shared(A, "agent", "artifact-purge-token");
+    let e = common::env_with(|v| {
+        v.insert("TENANT_ERASE_ALLOWLIST".into(), A.to_string());
+        common::fakes::identity_env(&up, v);
+        v.insert("ARTIFACTS_URL".into(), artifacts.url.clone());
+    })
+    .await;
+    archived(&e.owner, A, "Erase me").await;
+    store(&e.owner, A, "a.store").await;
+    insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
+
+    let (status, plan) = send(
+        &e.app,
+        req(
+            "GET",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+
+    // The plan's reads succeed; only the licences execute fails, after the artifacts, strata and
+    // Keycloak steps have already run.
+    common::fakes::lock(&up.mock).erase_down = true;
+    let (status, out) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            json!({
+                "confirm_name": "Erase me",
+                "confirm_id": A.to_string(),
+                "plan_hash": plan["plan_hash"],
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        status.is_server_error(),
+        "the licences erase must fail the run: {status} {out}"
+    );
+
+    let (state, steps): (String, Value) = sqlx::query_as(
+        "SELECT status, steps FROM tenant_erase WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(A)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "failed");
+    let steps = steps.as_array().expect("steps is an array");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "artifacts" && s["ok"] == true),
+        "the completed artifact step survives the failure: {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "keycloak_users" && s["ok"] == true),
+        "the completed Keycloak step survives the failure: {steps:?}"
+    );
 }

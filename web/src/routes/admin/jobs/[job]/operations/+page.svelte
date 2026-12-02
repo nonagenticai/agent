@@ -192,6 +192,7 @@
 		}
 	}
 	async function write(o: ExpectedOperation, env: Env, t: RouteTarget, refresh = true): Promise<boolean> {
+		const key = `${opKey(o)}|${env}`;
 		try {
 			const r = await api().setOperationRoute({
 				object: o.object,
@@ -200,6 +201,12 @@
 				env,
 				target: t,
 			});
+			// QU-05: a successful save clears this row's earlier failure, so a stale error cannot outlive it.
+			if (key in rowErr) {
+				const next = { ...rowErr };
+				delete next[key];
+				rowErr = next;
+			}
 			bump = {
 				from: bump && !refresh ? bump.from : r.previous_rev,
 				to: r.draft_rev,

@@ -78,6 +78,8 @@ const WEBCHAT_TITLES = [
 const KNOWLEDGE_TITLE = WEBCHAT_TITLES[0];
 const PUBLISHED_TITLE = WEBCHAT_TITLES[4];
 const CONSOLE_TITLE = 'The case verdicts table stacks at phone width';
+// B3-4 (register, 2026-12-01): the store document's passages beside Delete.
+const PASSAGES_TITLE = 'A store document shows its source and its passages';
 const RELEASE_VERDICT_TITLE = 'The journey quotes the release gate instead of its own count';
 const LANE_TITLE = 'A lane\'s "more" expands it in place';
 const WATCH_TITLE = 'Watch brings the conversation detail into view';
@@ -113,11 +115,21 @@ const REQUIRED_IDS = {
   'RV-C11': RELEASE_VERDICT_TITLE,
   'RV-D1': WATCH_TITLE,
   'RV-C32': LANE_TITLE,
+  'RV-B34': PASSAGES_TITLE,
 };
 // Direct live checks, not Playwright scenarios: RV-CUT (the cut is a durable background job through the public edge),
 // RV-CUTC (a repeated identical cut is served by the durable compile cache) and RV-LAT1 (the admin surfaces answer
 // inside the register's budgets). Their results are asserted below.
-const DIRECT_IDS = new Set(['RV-CUT', 'RV-CUTC', 'RV-LAT1']);
+const DIRECT_IDS = new Set([
+  'RV-CUT',
+  'RV-CUTC',
+  'RV-LAT1',
+  'RV-E3',
+  'RV-CONN',
+  'RV-REG',
+  'RV-OAUTH',
+  'RV-WH',
+]);
 function requiredScenarios() {
   return env('PROOF_REQUIRE', '')
     .split(/[;,]/)
@@ -174,6 +186,37 @@ const ALLOWED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Mint a person bearer through the machine-wide browser lease. The lease wrapper prints its own ACQUIRED/released
+ *  lines, so the JWT is found by shape, never by position; one retry covers a lease hiccup. */
+function mintBearer(owner) {
+  const login = path.join(PROOF_ROOT, 'login-token.mjs');
+  const lease = path.join(process.env.HOME ?? '', '.claude/scripts/browser-lease.py');
+  let last = '';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const stdout = execFileSync(
+        '/usr/bin/python3',
+        [lease, 'run', '--owner', `${owner}-${process.pid}-${attempt}`, '--wait', '300', '--', process.execPath, login],
+        { env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      // The lease wrapper's buffered status text can land on the same line as the token: strip its status lines
+      // first ("ACQUIRED browser lease …", "released"), then take the line that is exactly a JWT.
+      const cleaned = stdout
+        .replace(/ACQUIRED browser lease[^\n]*/g, '\n')
+        .replace(/^released$/gm, '');
+      const jwt = cleaned
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => /^eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(l));
+      if (jwt) return jwt;
+      last = stdout;
+    } catch (e) {
+      last = `${e?.stdout ?? ''}${e?.stderr ?? ''}` || String(e);
+    }
+  }
+  throw new Error(`the fresh bearer is not a JWT (lease output: ${String(last).replace(/\s+/g, ' ').slice(0, 240)})`);
+}
+
 /** A person bearer that works NOW: the environment's if it still verifies, else a fresh mint through the machine-wide
  *  browser lease (a suite bearer lives 300 s; the suite alone outlives it). */
 async function liveToken(journey) {
@@ -187,16 +230,7 @@ async function liveToken(journey) {
   if (!env('PROOF_LOGIN_EMAIL') || !env('PROOF_LOGIN_PASSWORD')) {
     throw new Error('the bearer expired and no login credentials are present');
   }
-  const login = path.join(PROOF_ROOT, 'login-token.mjs');
-  const lease = path.join(process.env.HOME ?? '', '.claude/scripts/browser-lease.py');
-  const stdout = execFileSync(
-    '/usr/bin/python3',
-    [lease, 'run', '--owner', `proof-cut-${process.pid}`, '--wait', '300', '--', process.execPath, login],
-    { env: process.env, encoding: 'utf8' },
-  );
-  const fresh = stdout.trim().split('\n').pop() ?? '';
-  if (!/^eyJ\S*\.\S+\.\S+$/.test(fresh)) throw new Error('the fresh bearer is not a JWT');
-  token = fresh;
+  token = mintBearer('proof-cut');
   return token;
 }
 
@@ -284,6 +318,87 @@ async function cutProof(journey) {
  * time, 3 runs each, median: the page's data wait is what made /admin 10 s in the review (one cold compile per
  * replica); the browser adds little on top of it.
  */
+/**
+ * RV-E3 (owner decision 2026-12-01): the erasure of a disposable archived tenant destroys its records in every
+ * service — conversation artifacts in artifact_service, licence records in the licences service, strata stores,
+ * Keycloak identities and the agent's own rows. `PROOF_ERASE_TENANT` names the tenant (created and archived
+ * through product routes for this run); `PROOF_ERASE_NAME` its exact name. The agent's plan hash is the guard: a
+ * radius that moved since the dry run refuses. A tenant already gone is a success (the retry path).
+ */
+async function eraseProof(journey) {
+  const tenant = env('PROOF_ERASE_TENANT', '');
+  if (!tenant) {
+    throw new Error(
+      'PROOF_ERASE_TENANT is not set: no disposable tenant was provisioned for the erase',
+    );
+  }
+  const name = env('PROOF_ERASE_NAME', '');
+  const token = await liveToken(journey);
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'x-active-tenant-id': journey.tenant,
+    'content-type': 'application/json',
+  };
+  const call = async (method, pathname, body) => {
+    const response = await fetch(`${AGENT_URL}${pathname}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let json = null;
+    try {
+      json = await response.json();
+    } catch {
+      /* a non-JSON body is reported by status */
+    }
+    return { status: response.status, json };
+  };
+
+  const before = await call('GET', `/api/tenants/${tenant}`);
+  if (before.status === 404) return { tenant, already_erased: true };
+  if (before.status !== 200) {
+    throw new Error(`reading the tenant answered ${before.status}: ${JSON.stringify(before.json).slice(0, 300)}`);
+  }
+  const dry = await call('GET', `/api/tenants/${tenant}/erase`);
+  if (dry.status !== 200) {
+    throw new Error(`the erase dry run answered ${dry.status}: ${JSON.stringify(dry.json).slice(0, 300)}`);
+  }
+  const plan = dry.json ?? {};
+  if (plan.status !== 'archived') throw new Error(`the tenant is ${plan.status}, not archived`);
+  if (!plan.plan_hash) throw new Error('the erase dry run carries no plan_hash');
+
+  const started = Date.now();
+  const erased = await call('POST', `/api/tenants/${tenant}/erase`, {
+    confirm_name: name || plan.tenant_name,
+    confirm_id: tenant,
+    plan_hash: plan.plan_hash,
+  });
+  if (erased.status !== 200) {
+    throw new Error(
+      `the erase execute answered ${erased.status}: ${JSON.stringify(erased.json).slice(0, 400)}`,
+    );
+  }
+  const after = await call('GET', `/api/tenants/${tenant}`);
+  if (after.status !== 404) throw new Error(`the erased tenant still answers ${after.status}`);
+
+  const steps = (erased.json?.steps ?? []).map((s) => ({ step: s.step, ok: s.ok ?? true }));
+  for (const want of ['artifacts', 'licences', 'database']) {
+    if (!steps.some((s) => s.step === want && s.ok)) {
+      throw new Error(
+        `the erase journal has no ok step "${want}": ${JSON.stringify(steps).slice(0, 300)}`,
+      );
+    }
+  }
+  return {
+    tenant,
+    name: plan.tenant_name,
+    artifact_rows: plan.artifact_rows,
+    licence_rows: plan.licence_rows,
+    steps,
+    elapsed_ms: Date.now() - started,
+  };
+}
+
 async function latencyProof(journey) {
   const token = await liveToken(journey);
   const headers = { authorization: `Bearer ${token}`, 'x-active-tenant-id': journey.tenant };
@@ -314,6 +429,506 @@ async function latencyProof(journey) {
     }
   }
   return { checks, ok: failures.length === 0, failures };
+}
+
+/** One JSON call through the edge: the bearer is never logged, and a non-JSON body is reported by status. */
+async function callJson(token, tenant, method, pathname, body) {
+  const headers = { authorization: `Bearer ${token}` };
+  if (tenant) headers['x-active-tenant-id'] = tenant;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`${AGENT_URL}${pathname}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* a non-JSON body is reported by status */
+  }
+  return { status: response.status, json, text };
+}
+
+/**
+ * RV-CONN: the platform connector roster is honest. Every `next`- and `itsd`-wave template is EITHER `active` with
+ * `t1.status == "green"` OR a `draft` that records its blocker. The one known draft is `entra_graph`: its
+ * `credential.reset` renders `{{step.temporary_password}}`, a generated per-call secret the renderer cannot
+ * produce. The draft's own text must carry that marker — a red active template is never accepted, and a draft
+ * without a recorded blocker is a violation. The detail reports the counts.
+ */
+async function connectorTemplateProof(journey) {
+  // Key → the marker its recorded blocker must carry. A seed is here only for a DRAFT, exactly as replay.rs's BLOCKED.
+  const KNOWN_DRAFTS = [{ key: 'entra_graph', reason_contains: 'step.temporary_password' }];
+  const token = await liveToken(journey);
+  const listed = await callJson(token, null, 'GET', '/api/platform/connector-templates');
+  if (listed.status !== 200) {
+    return {
+      id: 'RV-CONN',
+      status: 'fail',
+      detail: { reason: `GET /api/platform/connector-templates answered ${listed.status}: ${listed.text.slice(0, 300)}` },
+    };
+  }
+  const items = Array.isArray(listed.json?.items) ? listed.json.items : [];
+  const scoped = items.filter((t) => t?.wave === 'next' || t?.wave === 'itsd');
+  if (!scoped.length) {
+    return {
+      id: 'RV-CONN',
+      status: 'fail',
+      detail: { reason: 'the platform lists no next/itsd-wave connector template', templates: items.length },
+    };
+  }
+  const active = [];
+  const draft_blocked = [];
+  const superseded = [];
+  const violations = [];
+  // A key is served by ANY active-green version; a draft of a key that has one (frappe_helpdesk@0 beside the
+  // active 1.31) is a superseded/parallel version, not an unblocked draft of an unserved connector.
+  const servedKeys = new Set(
+    scoped.filter((t) => t.status === 'active' && t.t1?.status === 'green').map((t) => t.key),
+  );
+  for (const t of scoped) {
+    const id = `${t.key}@${t.version}`;
+    if (t.status === 'active') {
+      if (t.t1?.status === 'green') {
+        active.push(id);
+      } else {
+        // A red (or unreported) T1 on an active template is the regression this check exists for.
+        violations.push(`${id}: active with t1.status=${t.t1?.status ?? 'missing'}${t.t1?.note ? ` (${t.t1.note})` : ''}`);
+      }
+    } else if (t.status === 'draft') {
+      const known = KNOWN_DRAFTS.find((d) => d.key === t.key);
+      if (!known && servedKeys.has(t.key)) {
+        superseded.push(id);
+        continue;
+      }
+      if (!known) {
+        violations.push(`${id}: draft with no recorded blocker (not one of the known blocked drafts)`);
+        continue;
+      }
+      // The blocker is the draft's own recorded text: t1's note/blocker/reason first, then the template's
+      // description (where the seed records why entra_graph stays a draft). Which field carried it is reported.
+      const t1_text = JSON.stringify({ t1: t.t1 ?? null, blocker: t.blocker ?? null, reason: t.reason ?? null });
+      const description = String(t.description ?? '');
+      const carried_by = t1_text.includes(known.reason_contains)
+        ? 't1'
+        : description.includes(known.reason_contains)
+          ? 'description'
+          : null;
+      if (!carried_by) {
+        violations.push(`${id}: draft but neither t1 nor the description carries "${known.reason_contains}"`);
+      } else {
+        draft_blocked.push({ key: t.key, version: t.version, carried_by });
+      }
+    } else {
+      violations.push(`${id}: status ${t.status} (only active-with-green-t1 or a blocker-recording draft is accepted)`);
+    }
+  }
+  return {
+    id: 'RV-CONN',
+    status: violations.length ? 'fail' : 'pass',
+    detail: {
+      templates: scoped.length,
+      active: active.length,
+      draft_blocked: draft_blocked.length,
+      active_ids: active,
+      blocked: draft_blocked,
+      superseded,
+      violations,
+      reason: violations.length ? violations.join('; ') : undefined,
+    },
+  };
+}
+
+/**
+ * RV-REG: a region sub-layer is created through the product's platform route (POST /api/layers) on a real existing
+ * `industry_dept` layer with a region from the platform's own vocabulary (`GET /api/compile/options`), then read
+ * back from `GET /api/layers`: it must list with that parent as its family and carry `/region/<region>` in its key.
+ * A 422 is a real failure (the route refuses the key), not a reason to soften the check. The layer API has no
+ * delete route, so the sub-layer is left in place and that is disclosed.
+ */
+async function regionLayerProof(journey) {
+  const tenant = env('PROOF_TENANT', journey.tenant);
+  const token = await liveToken(journey);
+  const catalog = await callJson(token, tenant, 'GET', '/api/layers');
+  if (catalog.status !== 200) {
+    return { id: 'RV-REG', status: 'fail', detail: { reason: `GET /api/layers answered ${catalog.status}: ${catalog.text.slice(0, 300)}` } };
+  }
+  const layers = Array.isArray(catalog.json?.items) ? catalog.json.items : [];
+  const parents = layers
+    .filter((l) => l?.scope === 'industry_dept' && l.industry && l.department && !String(l.key ?? '').includes('/region/'))
+    .sort((a, b) => String(a.key).localeCompare(String(b.key)));
+  if (!parents.length) {
+    return {
+      id: 'RV-REG',
+      status: 'not_covered',
+      detail: { reason: 'the platform defines no industry_dept layer to attach a region sub-layer to', layers: layers.length },
+    };
+  }
+  const options = await callJson(token, tenant, 'GET', '/api/compile/options');
+  const regions = Array.isArray(options.json?.regions) ? options.json.regions : [];
+  if (options.status !== 200 || !regions.length) {
+    return {
+      id: 'RV-REG',
+      status: 'not_covered',
+      detail: {
+        reason: `the platform defines no region value (GET /api/compile/options answered ${options.status} with ${regions.length} regions)`,
+      },
+    };
+  }
+  // A repeated run must not collide with its own earlier sub-layer: pick a parent × vocabulary region pair that has
+  // no sub-layer yet (the layer API has no delete route, so an occupied pair is never reusable).
+  const used = new Set(layers.map((l) => String(l.key ?? '')));
+  const candidate = parents
+    .flatMap((p) => regions.map((r) => ({ parent: p, region: r.key, key: `${p.key}/region/${r.key}` })))
+    .find((c) => !used.has(c.key));
+  if (!candidate) {
+    return {
+      id: 'RV-REG',
+      status: 'not_covered',
+      detail: {
+        parents: parents.length,
+        regions: regions.length,
+        reason: 'every industry_dept layer already carries a region sub-layer for every platform region (the layer API has no delete route)',
+      },
+    };
+  }
+  const parent = candidate.parent;
+  const region = candidate.region;
+  const body = {
+    scope: 'industry_dept',
+    industry: parent.industry,
+    department: parent.department,
+    region,
+    label: `Proof region sub-layer ${region}`,
+  };
+  const created = await callJson(token, tenant, 'POST', '/api/layers', body);
+  if (created.status !== 201) {
+    // A 422 here is the route refusing a key the register says is valid: a real failure.
+    return {
+      id: 'RV-REG',
+      status: 'fail',
+      detail: {
+        parent: parent.key,
+        region,
+        reason: `POST /api/layers answered ${created.status}: ${created.text.slice(0, 500)}`,
+      },
+    };
+  }
+  const expected = `${parent.key}/region/${region}`;
+  const after = await callJson(token, tenant, 'GET', '/api/layers');
+  const row = (Array.isArray(after.json?.items) ? after.json.items : []).find((l) => l?.id === created.json?.id);
+  const checks = {
+    listed: Boolean(row),
+    family_is_parent: row?.family === parent.key,
+    key_is_region_sublayer: row?.key === expected,
+    scope_is_industry_dept: row?.scope === 'industry_dept',
+  };
+  const violations = Object.entries(checks)
+    .filter(([, ok]) => !ok)
+    .map(([name]) => name);
+  return {
+    id: 'RV-REG',
+    status: violations.length ? 'fail' : 'pass',
+    detail: {
+      parent: parent.key,
+      region,
+      expected_key: expected,
+      layer: row ? { id: row.id, key: row.key, family: row.family, scope: row.scope } : null,
+      checks,
+      violations,
+      cleanup: 'the layer API has no DELETE route: the proof sub-layer stays in the catalog (disclosed)',
+      reason: violations.length ? violations.join('; ') : undefined,
+    },
+  };
+}
+
+/**
+ * RV-OAUTH: no authorization-code template is live yet, so the minimum is authored through the platform routes
+ * (a draft with `auth_kind: oauth2_authorization_code`, an authorization_url, one read op), published only when
+ * validate+T1 pass, and pinned by a TEST system with `config.client_id` / `secret.client_secret`. Then
+ * POST /api/connections/systems/{id}/oauth/start must answer an RFC 7636 authorize URL, and the PUBLIC callback
+ * with a bogus state must 303 to `?oauth_error=…` with an empty body (never JSON). A template or instance the API
+ * refuses to delete is disclosed; the bearer, the secret and the state are never echoed.
+ */
+async function oauthProof(journey) {
+  const tenant = env('PROOF_TENANT', journey.tenant);
+  const token = await liveToken(journey);
+  const stamp = Date.now();
+  const key = `proof_oauth_${stamp}`;
+  const version = '1';
+  const op = {
+    object: 'case',
+    verb: 'read',
+    variant: '*',
+    side_effect: 'R',
+    method: 'GET',
+    path: '/cases/{{canonical.case_id}}',
+    idempotency: { kind: 'none' },
+    timeout_ms: 10000,
+  };
+  const detail = { template: `${key}@${version}`, created: false, published: false, instance: null, checks: {} };
+  const created = await callJson(token, null, 'POST', '/api/platform/connector-templates', {
+    key,
+    version,
+    label: 'Proof OAuth2 authorization-code connector',
+    transport: 'rest',
+    auth_kind: 'oauth2_authorization_code',
+    system_class: 'Proof',
+    description: 'Proof-only authorization-code template authored by RV-OAUTH.',
+    auth_detail: 'authorization code: the person consents once, the instance stores access/refresh tokens',
+    auth_params: { authorization_url: 'https://login.example.com/authorize' },
+    credential_schema: [
+      { name: 'client_id', label: 'Client ID', secret: false },
+      { name: 'client_secret', label: 'Client secret', secret: true },
+    ],
+    rate_limit_model: {},
+    webhooks: [],
+    ops: [op],
+  });
+  if (created.status !== 201) {
+    // The platform refusing the template is the register's "cannot pass validate" case: record the exact refusal.
+    return {
+      id: 'RV-OAUTH',
+      status: created.status === 422 ? 'not_covered' : 'fail',
+      detail: {
+        ...detail,
+        reason: `POST /api/platform/connector-templates answered ${created.status}: ${created.text.slice(0, 600)}`,
+      },
+    };
+  }
+  detail.created = true;
+  const published = await callJson(
+    token,
+    null,
+    'POST',
+    `/api/platform/connector-templates/${encodeURIComponent(key)}/${encodeURIComponent(version)}/publish`,
+  );
+  if (published.status !== 200) {
+    return {
+      id: 'RV-OAUTH',
+      status: published.status === 422 ? 'not_covered' : 'fail',
+      detail: {
+        ...detail,
+        reason: `publish answered ${published.status}: ${published.text.slice(0, 600)}`,
+        cleanup: 'the template API has no DELETE route: the draft stays in the catalog (disclosed)',
+      },
+    };
+  }
+  detail.published = true;
+
+  const id = `proof_oauth_${stamp}`;
+  const instance = await callJson(token, tenant, 'POST', '/api/connections/systems', {
+    id,
+    label: 'Proof OAuth2 test system',
+    template_key: key,
+    template_version: version,
+    env: 'test',
+    base_url: 'https://api.example.com',
+    env_ids: { client_id: 'proof-client-id' },
+    max_rps: 1,
+  });
+  if (instance.status !== 201) {
+    return {
+      id: 'RV-OAUTH',
+      status: 'fail',
+      detail: { ...detail, reason: `POST /api/connections/systems answered ${instance.status}: ${instance.text.slice(0, 400)}` },
+    };
+  }
+  detail.instance = id;
+  // The secret is byte-for-byte disposable and never echoed; only its presence is proven by the start below.
+  const secret = `proof-${stamp}-${process.pid}`;
+  const credential = await callJson(token, tenant, 'PUT', `/api/connections/systems/${encodeURIComponent(id)}/credential`, {
+    client_secret: secret,
+  });
+  if (credential.status !== 200) {
+    return {
+      id: 'RV-OAUTH',
+      status: 'fail',
+      detail: { ...detail, reason: `PUT credential answered ${credential.status}: ${credential.text.slice(0, 400)}` },
+    };
+  }
+
+  const started = await callJson(token, tenant, 'POST', `/api/connections/systems/${encodeURIComponent(id)}/oauth/start`);
+  if (started.status !== 200) {
+    return {
+      id: 'RV-OAUTH',
+      status: 'fail',
+      detail: { ...detail, reason: `oauth/start answered ${started.status}: ${started.text.slice(0, 400)}` },
+    };
+  }
+  let authorize;
+  try {
+    authorize = new URL(String(started.json?.authorize_url ?? ''));
+  } catch {
+    return { id: 'RV-OAUTH', status: 'fail', detail: { ...detail, reason: 'oauth/start returned no parseable authorize_url' } };
+  }
+  const challenge = authorize.searchParams.get('code_challenge') ?? '';
+  const checks = {
+    response_type_code: authorize.searchParams.get('response_type') === 'code',
+    code_challenge_method_s256: authorize.searchParams.get('code_challenge_method') === 'S256',
+    code_challenge_length: challenge.length >= 43 && challenge.length <= 128,
+    state_present: Boolean(authorize.searchParams.get('state')),
+    state_matches_response: authorize.searchParams.get('state') === started.json?.state,
+    redirect_uri_is_callback: (authorize.searchParams.get('redirect_uri') ?? '').endsWith('/api/connectors/oauth/callback'),
+  };
+  detail.checks.authorize = checks;
+  detail.checks.authorize_url_origin = `${authorize.origin}${authorize.pathname}`;
+
+  // The PUBLIC callback with an unknown state: every outcome is a 303 to the connections UI, never a JSON body.
+  const callback = await fetch(`${AGENT_URL}/api/connectors/oauth/callback?state=bogus&code=x`, {
+    redirect: 'manual',
+  });
+  const callbackBody = await callback.text();
+  const location = callback.headers.get('location') ?? '';
+  const callbackChecks = {
+    status_303: callback.status === 303,
+    oauth_error_in_location: location.includes('oauth_error='),
+    body_empty: callbackBody === '',
+    body_not_json: !callbackBody.trim().startsWith('{'),
+  };
+  detail.checks.callback = {
+    status: callback.status,
+    location_has_oauth_error: callbackChecks.oauth_error_in_location,
+    ...callbackChecks,
+  };
+  const violations = [
+    ...Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => `authorize: ${name}`),
+    ...Object.entries(callbackChecks).filter(([, ok]) => !ok).map(([name]) => `callback: ${name}`),
+  ];
+  detail.cleanup =
+    'the platform has no DELETE route for connector templates or tenant systems: the published proof template and its TEST system stay (disclosed)';
+  return {
+    id: 'RV-OAUTH',
+    status: violations.length ? 'fail' : 'pass',
+    detail: { ...detail, violations, reason: violations.length ? violations.join('; ') : undefined },
+  };
+}
+
+/**
+ * RV-WH (phase 1, before the suite): subscribe the proof job to its own case events at the platform's reachable
+ * origin `https://agent.nonagentic.ai/api/connectors/oauth/callback` (a POST there is a 405 — the give-up path).
+ * The create must succeed; the URL guard must refuse plain http and a credentialed URL (422 `invalid_url`). The
+ * subscription id is returned for the post-suite audit read and the final delete.
+ */
+async function webhookSubscribe(journey) {
+  const token = await liveToken(journey);
+  const url = 'https://agent.nonagentic.ai/api/connectors/oauth/callback';
+  const created = await callJson(token, journey.tenant, 'POST', `/api/jobs/${journey.job}/connector-webhooks`, {
+    label: `proof rv-wh ${Date.now()}`,
+    url,
+    events: ['*'],
+  });
+  if (created.status !== 201) {
+    throw new Error(`POST /api/jobs/{job}/connector-webhooks answered ${created.status}: ${created.text.slice(0, 400)}`);
+  }
+  const id = created.json?.id;
+  if (!id) throw new Error('the webhook create answered 201 without a subscription id');
+  const guard = [];
+  for (const bad of [
+    'http://agent.nonagentic.ai/api/connectors/oauth/callback',
+    'https://user:pass@agent.nonagentic.ai/api/connectors/oauth/callback',
+  ]) {
+    const refused = await callJson(token, journey.tenant, 'POST', `/api/jobs/${journey.job}/connector-webhooks`, {
+      label: `proof rv-wh guard ${guard.length}`,
+      url: bad,
+      events: ['*'],
+    });
+    guard.push({
+      scheme: bad.split(':')[0],
+      status: refused.status,
+      invalid_url: refused.text.includes('invalid_url'),
+    });
+  }
+  return { id, url, events: created.json?.events, active: created.json?.active, guard };
+}
+
+/**
+ * RV-WH (phase 2, after the suite's conversation traffic): the 0264 trigger queues a `connector_webhook` outbox
+ * row per matching case event; the drainer audits `provision.succeeded|failed|dead` with the op and the
+ * subscription id as its target. A missing attempt is a fail with the register's exact reason — never a pass.
+ * The subscription is deleted at the end.
+ */
+async function webhookAudit(journey, sub) {
+  const token = await liveToken(journey);
+  const query = `action=provision&q=${encodeURIComponent(sub.id)}&limit=200`;
+  let events = [];
+  let attempt = null;
+  let auditError = null;
+  try {
+    for (let round = 0; round < 7 && !attempt; round += 1) {
+      if (round) await sleep(10_000);
+      const audit = await callJson(token, journey.tenant, 'GET', `/api/audit?${query}`);
+      if (audit.status !== 200) {
+        throw new Error(`GET /api/audit answered ${audit.status}: ${audit.text.slice(0, 300)}`);
+      }
+      events = Array.isArray(audit.json?.items) ? audit.json.items : [];
+      attempt = events.find(
+        (e) =>
+          ['provision.succeeded', 'provision.failed', 'provision.dead'].includes(String(e?.action)) &&
+          JSON.stringify(e?.details ?? null).includes(sub.id),
+      );
+    }
+  } catch (error) {
+    auditError = error;
+  }
+  const deleted = await callJson(
+    token,
+    journey.tenant,
+    'DELETE',
+    `/api/jobs/${journey.job}/connector-webhooks/${encodeURIComponent(sub.id)}`,
+  );
+  const cleanup = { deleted: deleted.status === 200, status: deleted.status };
+  const guardViolations = (sub.guard ?? [])
+    .filter((g) => g.status !== 422 || !g.invalid_url)
+    .map((g) => `${g.scheme} URL guard answered ${g.status} (expected 422 invalid_url)`);
+  const detail = {
+    subscription: { id: sub.id, url: sub.url, events: sub.events, active: sub.active, guard: sub.guard },
+    audit_events_seen: events.length,
+    attempts: attempt
+      ? [
+          {
+            action: attempt.action,
+            code: attempt.details?.code ?? null,
+            attempts: attempt.details?.attempts ?? null,
+            classification:
+              attempt.action === 'provision.succeeded'
+                ? 'delivered'
+                : attempt.action === 'provision.dead'
+                  ? 'dead'
+                  : 'gave_up',
+          },
+        ]
+      : [],
+    cleanup,
+    guard_violations: guardViolations,
+  };
+  if (guardViolations.length) {
+    return { id: 'RV-WH', status: 'fail', detail: { ...detail, reason: guardViolations.join('; ') } };
+  }
+  if (auditError) {
+    return {
+      id: 'RV-WH',
+      status: 'fail',
+      detail: { ...detail, reason: `reading the audit log failed: ${auditError.message}` },
+    };
+  }
+  if (!attempt) {
+    return {
+      id: 'RV-WH',
+      status: 'fail',
+      detail: { ...detail, reason: 'no case_event after the subscription' },
+    };
+  }
+  if (!cleanup.deleted) {
+    return {
+      id: 'RV-WH',
+      status: 'fail',
+      detail: { ...detail, reason: `DELETE of the subscription answered ${deleted.status}` },
+    };
+  }
+  return { id: 'RV-WH', status: 'pass', detail };
 }
 
 async function fetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 60_000 } = {}) {
@@ -1081,6 +1696,20 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     console_scenario: SKIP_CONSOLE ? 'not_covered' : 'included',
   };
 
+  // RV-WH phase 1: subscribe BEFORE the suite runs, so its conversation traffic is what queues a delivery.
+  // Every id stays out of the run unless PROOF_REQUIRE names it.
+  let webhook = null;
+  if (required.some((r) => r.id === 'RV-WH')) {
+    try {
+      const sub = await webhookSubscribe(journey);
+      webhook = { sub };
+      attestation.connector_webhook = { id: 'RV-WH', status: 'pending', detail: { subscription: sub } };
+    } catch (error) {
+      attestation.connector_webhook = { id: 'RV-WH', status: 'fail', detail: { error: error.message } };
+      failures.push(`webhook (RV-WH): ${error.message}`);
+    }
+  }
+
   // Lean first: a fast failure does not wait on a generation job.
   try {
     attestation.lean = await leanProof();
@@ -1176,6 +1805,9 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     if (required.some((r) => r.id === 'F-05') && SKIP_CONSOLE) {
       failures.push('proof: required F-05 but the console scenario was skipped');
     }
+    if (required.some((r) => r.id === 'RV-B34') && SKIP_CONSOLE) {
+      failures.push('proof: required RV-B34 but the console scenario was skipped');
+    }
     if (required.some((r) => r.id === 'PUB-1') && !journey.published?.widget_key) {
       failures.push('proof: required PUB-1 but the journey carries no published binding');
     }
@@ -1205,31 +1837,8 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
         if (response.status === 401 && env('PROOF_LOGIN_EMAIL') && env('PROOF_LOGIN_PASSWORD')) {
           // A suite bearer lives 300 s; the suite easily outlives it. Re-mint through the machine-wide browser
           // lease (a shell-launched browser must hold the lease, not bypass it).
-          const login = path.join(PROOF_ROOT, 'login-token.mjs');
-          const lease = path.join(
-            process.env.HOME ?? '',
-            '.claude/scripts/browser-lease.py',
-          );
-          const stdout = execFileSync(
-            '/usr/bin/python3',
-            [
-              lease,
-              'run',
-              '--owner',
-              `proof-reauth-${process.pid}`,
-              '--wait',
-              '300',
-              '--',
-              process.execPath,
-              login,
-            ],
-            { env: process.env, encoding: 'utf8' },
-          );
-          const fresh = stdout.trim().split('\n').pop() ?? '';
-          if (/^eyJ\S*\.\S+\.\S+$/.test(fresh)) {
-            token = fresh;
-            response = await readCase();
-          }
+          token = mintBearer('proof-reauth');
+          response = await readCase();
         }
         if (!response.ok) {
           // A refused read is not "no verdict": the case may carry one and the caller was not allowed to see it.
@@ -1250,6 +1859,32 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
   } catch (error) {
     failures.push(`bdd: ${error.message}`);
     attestation.bdd = { error: error.message };
+  }
+
+  // RV-WH phase 2: after the suite's case events, a delivery attempt on the subscription must be in the audit log
+  // (`provision.succeeded|failed|dead`, the drainer's own record). The subscription is deleted either way.
+  if (webhook?.sub) {
+    try {
+      const result = await webhookAudit(journey, webhook.sub);
+      attestation.connector_webhook = result;
+      if (result.status !== 'pass') {
+        failures.push(`webhook (RV-WH): ${result.detail.reason ?? 'no delivery attempt recorded'}`);
+      }
+    } catch (error) {
+      attestation.connector_webhook = { id: 'RV-WH', status: 'fail', detail: { error: error.message } };
+      failures.push(`webhook (RV-WH): ${error.message}`);
+    }
+  }
+
+  // RV-E3: the tenant erasure. It destroys PROOF_ERASE_TENANT (a disposable archived tenant created through
+  // product routes for this run), so it runs ONLY when the id is required — never as an idle side effect.
+  if (required.some((r) => r.id === 'RV-E3')) {
+    try {
+      attestation.erase = await eraseProof(journey);
+    } catch (error) {
+      attestation.erase = { error: error.message };
+      failures.push(`erase (RV-E3): ${error.message}`);
+    }
   }
 
   // RV-CUT / RV-CUTC: the cut is a durable background job through the public edge (202 + poll, never a held
@@ -1286,6 +1921,49 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     const l = attestation.latency;
     if (!l?.checks) failures.push(`latency (RV-LAT1): ${l?.error ?? 'no result'}`);
     else failures.push(...l.failures);
+  }
+
+  // RV-CONN / RV-REG / RV-OAUTH: platform-roster and platform-route proofs, each recorded
+  // {id, pass|fail|not_covered, detail} and run ONLY when PROOF_REQUIRE names it. A required id that does not
+  // close (fail OR not_covered) fails the run — a recorded gap is never a pass.
+  if (required.some((r) => r.id === 'RV-CONN')) {
+    try {
+      const result = await connectorTemplateProof(journey);
+      attestation.connector_templates = result;
+      if (result.status !== 'pass') {
+        failures.push(`connector templates (RV-CONN): ${result.detail.reason ?? result.status}`);
+      }
+    } catch (error) {
+      attestation.connector_templates = { id: 'RV-CONN', status: 'fail', detail: { error: error.message } };
+      failures.push(`connector templates (RV-CONN): ${error.message}`);
+    }
+  }
+  if (required.some((r) => r.id === 'RV-REG')) {
+    try {
+      const result = await regionLayerProof(journey);
+      attestation.region_layer = result;
+      if (result.status !== 'pass') {
+        failures.push(`region layer (RV-REG): ${result.detail.reason ?? result.status}`);
+      }
+    } catch (error) {
+      attestation.region_layer = { id: 'RV-REG', status: 'fail', detail: { error: error.message } };
+      failures.push(`region layer (RV-REG): ${error.message}`);
+    }
+  }
+  if (required.some((r) => r.id === 'RV-OAUTH')) {
+    try {
+      const result = await oauthProof(journey);
+      // The attestation line is printed, so it carries only literal-valued fields; the detailed evidence
+      // (booleans, the authorize origin — never a state or a token) goes to its own file.
+      await writeFile(path.join(WORK_DIR, 'oauth-flow.json'), `${JSON.stringify(result, null, 2)}\n`);
+      attestation.oauth_flow = { id: 'RV-OAUTH', status: result.status === 'pass' ? 'pass' : 'fail' };
+      if (result.status !== 'pass') {
+        failures.push(`oauth connect (RV-OAUTH): ${result.detail.reason ?? result.status}`);
+      }
+    } catch (error) {
+      attestation.oauth_flow = { id: 'RV-OAUTH', status: 'fail', detail: { error: error.message } };
+      failures.push(`oauth connect (RV-OAUTH): ${error.message}`);
+    }
   }
 
   // KT-1: every required knowledge kind of the demo job resolves (its own store is fed, or a live pack). The

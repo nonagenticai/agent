@@ -198,6 +198,52 @@ pub async fn documents(
     p.decode("documents", r.body)
 }
 
+/// One passage (chunk) of a document, in reading order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passage {
+    pub ord: i64,
+    pub text: String,
+    #[serde(default)]
+    pub token_count: i64,
+    #[serde(default)]
+    pub page_start: Option<i64>,
+    #[serde(default)]
+    pub page_end: Option<i64>,
+}
+
+/// `GET /api/documents/{id}`: a document's provenance plus its passages. The full source text is not
+/// stored (only its hash), so the passages are the retrievable text (register B3-4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentDetail {
+    pub id: Uuid,
+    pub store_id: Uuid,
+    pub source: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub token_count: i64,
+    #[serde(default)]
+    pub chunk_count: i64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub passages: Vec<Passage>,
+}
+
+/// `GET /api/documents/{id}` → the document's provenance and passages (404 for another tenant's document).
+pub async fn document_detail(
+    http: &reqwest::Client,
+    p: &Plane<'_>,
+    id: Uuid,
+) -> ApiResult<DocumentDetail> {
+    let path = format!("/api/documents/{id}");
+    let r = p
+        .call("document_detail", Method::GET, &path)
+        .send(http)
+        .await?;
+    p.decode("document_detail", r.body)
+}
+
 /// `DELETE /api/documents/{id}` → 204 (404 for another tenant's document).
 pub async fn delete_document(http: &reqwest::Client, p: &Plane<'_>, id: Uuid) -> ApiResult<()> {
     let path = format!("/api/documents/{id}");

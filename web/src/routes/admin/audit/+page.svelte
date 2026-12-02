@@ -92,7 +92,17 @@
 					: 'system';
 	const set = (k: string) => (e: Event) =>
 		void setQuery({ [k]: (e.currentTarget as HTMLSelectElement).value });
-	const CLEAR = { q: '', actor_type: '', actor: '', action: '', status: '', job: '', family: '' };
+	// `before` is the paging cursor: clearing or re-picking any facet must return to the newest page.
+	const CLEAR = {
+		q: '',
+		actor_type: '',
+		actor: '',
+		action: '',
+		status: '',
+		job: '',
+		family: '',
+		before: '',
+	};
 	function clear() {
 		text = '';
 		void setQuery({ ...CLEAR, view: '' });

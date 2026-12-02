@@ -1,0 +1,909 @@
+{
+  "key": "frappe_helpdesk",
+  "ops": [
+    {
+      "path": "/api/resource/HD Ticket Comment",
+      "verb": "comment",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"reference_ticket\":\"{{canonical.case_id}}\",\"content\":\"{{canonical.comment}}<!-- agent:{{step.idempotency_key}} -->\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "5jnkraegns",
+              "content": "[b7-t16] agent comment<!-- agent:b7t16-1792573982-cm -->",
+              "doctype": "HD Ticket Comment",
+              "reference_ticket": "0003"
+            }
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "HD Ticket Comment (reference_ticket, content contains step key)",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/api/resource/HD Ticket",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"subject\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"raised_by\":\"{{canonical.customer_email ?? env.requester_id}}\",\"ticket_type\":\"{{env.default_ticket_type}}\",\"custom_agent_key\":\"{{step.idempotency_key}}\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "0003",
+              "status": "Open",
+              "doctype": "HD Ticket",
+              "subject": "[b7-t16] customer ticket",
+              "modified": "2026-10-21 14:43:03.732334",
+              "priority": "Medium",
+              "raised_by": "b7t16-customer@example.com",
+              "ticket_type": "Question",
+              "opening_date": "2026-10-21",
+              "status_category": "Open",
+              "custom_agent_key": "b7t16-1792573982-a"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.name",
+          "field": "case_id"
+        },
+        {
+          "path": "$.data.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Open",
+          "canonical": "open"
+        },
+        {
+          "system": "Replied",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "Paused",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "Resolved",
+          "canonical": "resolved"
+        },
+        {
+          "system": "Closed",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "HD Ticket.custom_agent_key = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/resource/HD Ticket",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"subject\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"raised_by\":\"{{canonical.customer_email ?? env.requester_id}}\",\"ticket_type\":\"{{env.complaint_ticket_type}}\",\"custom_agent_key\":\"{{step.idempotency_key}}\"}",
+      "variant": "complaint",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "0003",
+              "status": "Open",
+              "doctype": "HD Ticket",
+              "subject": "[b7-t16] customer ticket",
+              "modified": "2026-10-21 14:43:03.732334",
+              "priority": "Medium",
+              "raised_by": "b7t16-customer@example.com",
+              "ticket_type": "Question",
+              "opening_date": "2026-10-21",
+              "status_category": "Open",
+              "custom_agent_key": "b7t16-1792573982-a"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.name",
+          "field": "case_id"
+        },
+        {
+          "path": "$.data.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Open",
+          "canonical": "open"
+        },
+        {
+          "system": "Replied",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "Paused",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "Resolved",
+          "canonical": "resolved"
+        },
+        {
+          "system": "Closed",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "HD Ticket.custom_agent_key = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/resource/HD Ticket",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"subject\":\"Dispute {{canonical.subject_object}}\",\"description\":\"{{canonical.description}}\",\"raised_by\":\"{{canonical.customer_email ?? env.requester_id}}\",\"ticket_type\":\"{{env.dispute_ticket_type}}\",\"custom_agent_key\":\"{{step.idempotency_key}}\"}",
+      "variant": "dispute",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "0003",
+              "status": "Open",
+              "doctype": "HD Ticket",
+              "subject": "[b7-t16] customer ticket",
+              "modified": "2026-10-21 14:43:03.732334",
+              "priority": "Medium",
+              "raised_by": "b7t16-customer@example.com",
+              "ticket_type": "Question",
+              "opening_date": "2026-10-21",
+              "status_category": "Open",
+              "custom_agent_key": "b7t16-1792573982-a"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.name",
+          "field": "case_id"
+        },
+        {
+          "path": "$.data.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Open",
+          "canonical": "open"
+        },
+        {
+          "system": "Replied",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "Paused",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "Resolved",
+          "canonical": "resolved"
+        },
+        {
+          "system": "Closed",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "HD Ticket.custom_agent_key = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/resource/HD Ticket",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"subject\":\"Return {{canonical.subject_object}}\",\"description\":\"Return {{canonical.return_lines}} by {{canonical.return_method}}, refund as {{canonical.refund_type}}\",\"raised_by\":\"{{canonical.customer_email ?? env.requester_id}}\",\"ticket_type\":\"{{env.return_ticket_type}}\",\"custom_agent_key\":\"{{step.idempotency_key}}\"}",
+      "variant": "return",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "0003",
+              "status": "Open",
+              "doctype": "HD Ticket",
+              "subject": "[b7-t16] customer ticket",
+              "modified": "2026-10-21 14:43:03.732334",
+              "priority": "Medium",
+              "raised_by": "b7t16-customer@example.com",
+              "ticket_type": "Question",
+              "opening_date": "2026-10-21",
+              "status_category": "Open",
+              "custom_agent_key": "b7t16-1792573982-a"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.name",
+          "field": "case_id"
+        },
+        {
+          "path": "$.data.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Open",
+          "canonical": "open"
+        },
+        {
+          "system": "Replied",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "Paused",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "Resolved",
+          "canonical": "resolved"
+        },
+        {
+          "system": "Closed",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "HD Ticket.custom_agent_key = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/resource/HD Ticket",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"subject\":\"Warranty claim {{canonical.subject_object}}\",\"description\":\"{{canonical.description}}\",\"raised_by\":\"{{canonical.customer_email ?? env.requester_id}}\",\"ticket_type\":\"{{env.warranty_claim_ticket_type}}\",\"custom_agent_key\":\"{{step.idempotency_key}}\"}",
+      "variant": "warranty_claim",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "0003",
+              "status": "Open",
+              "doctype": "HD Ticket",
+              "subject": "[b7-t16] customer ticket",
+              "modified": "2026-10-21 14:43:03.732334",
+              "priority": "Medium",
+              "raised_by": "b7t16-customer@example.com",
+              "ticket_type": "Question",
+              "opening_date": "2026-10-21",
+              "status_category": "Open",
+              "custom_agent_key": "b7t16-1792573982-a"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.name",
+          "field": "case_id"
+        },
+        {
+          "path": "$.data.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Open",
+          "canonical": "open"
+        },
+        {
+          "system": "Replied",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "Paused",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "Resolved",
+          "canonical": "resolved"
+        },
+        {
+          "system": "Closed",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "HD Ticket.custom_agent_key = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/resource/HD Ticket/{{canonical.case_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "0003",
+              "status": "Open",
+              "doctype": "HD Ticket",
+              "subject": "[b7-t16] customer ticket",
+              "modified": "2026-10-21 14:43:03.732334",
+              "priority": "Medium",
+              "raised_by": "b7t16-customer@example.com",
+              "ticket_type": "Question",
+              "opening_date": "2026-10-21",
+              "status_category": "Open",
+              "custom_agent_key": "b7t16-1792573982-a"
+            }
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Open",
+          "canonical": "open"
+        },
+        {
+          "system": "Replied",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "Paused",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "Resolved",
+          "canonical": "resolved"
+        },
+        {
+          "system": "Closed",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "Frappe Helpdesk",
+  "status": "active",
+  "vendor": "Frappe",
+  "version": "1.31",
+  "webhooks": [],
+  "auth_kind": "api_key_header",
+  "transport": "rest",
+  "created_at": "2026-10-21T15:56:07.465384+02:00",
+  "auth_detail": "Authorization: token <api_key>:<api_secret> (a dedicated Helpdesk agent user, role Agent) \u00b7 the in-cluster Helpdesk needs no Host header; when config.site_host is set the runner also sends Host: <site_host> (multi-site benches routed by Host)",
+  "auth_params": {
+    "header": "Authorization",
+    "value_template": "token {{secret.api_key}}:{{secret.api_secret}}"
+  },
+  "description": "HD Ticket create/read and internal agent comments over the Frappe REST API (/api/resource), verified live against Frappe 15.123.1 + Helpdesk 1.31.0 (B7 T16, 2026-10-21). raised_by is the customer when case.create gets customer_email (Helpdesk accepts an unknown email and creates no Contact), else the service user env.requester_id. Idempotency needs a unique custom field on HD Ticket (fieldname custom_agent_key); a second insert with the same key answers HTTP 417 UniqueValidationError, which maps to invalid_input (the dup_search before the insert is what prevents it). case.comment writes an HD Ticket Comment: internal, not a customer-visible reply (Helpdesk replies go through hd_ticket.reply_via_agent). Helpdesk 1.31 ships the statuses Open, Replied, Resolved and Closed; Paused is mapped for sites that add it. Basic auth (key:secret) is accepted as well as token.",
+  "system_class": "Helpdesk",
+  "alt_transport": null,
+  "vendor_api_pin": "/api/resource (Frappe 15.123, Helpdesk 1.31)",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "site-dependent (Frappe Cloud plan or bench rate_limit; declare per instance)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "User settings \u2192 API access \u2192 Generate keys",
+      "name": "api_key",
+      "label": "API key",
+      "secret": true
+    },
+    {
+      "hint": "shown once, when the keys are generated",
+      "name": "api_secret",
+      "label": "API secret",
+      "secret": true
+    },
+    {
+      "hint": "only when the site name differs from the base URL host",
+      "name": "site_host",
+      "label": "Site host (optional)",
+      "secret": false
+    }
+  ],
+  "platform_connector": false
+}

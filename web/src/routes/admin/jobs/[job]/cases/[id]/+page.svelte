@@ -278,8 +278,9 @@
 							<span class="mono">({task.call.instance})</span>
 							{#if task.confirmedBy}after the customer confirmed “{task.confirmedBy.text}”{/if} at {clock(
 								task.call.at,
-							)}. No answer within {fmt.ms(task.call.latency_ms ?? 0)}, and the verify read got no answer
-							either.
+							)}. No answer within {task.call.latency_ms == null
+								? 'an unknown time'
+								: fmt.ms(task.call.latency_ms)}, and the verify read got no answer either.
 							{#if task.change}<b>{task.change.object} {task.change.ref}</b> is now
 								<i>{task.change.from} → ?</i>{/if}
 						</p>
@@ -595,7 +596,9 @@
 						<dd>{stamp(c.updated_at)}</dd>
 					</dl>
 					<h4>Staff</h4>
-					{#if c.status === 'handover' || (c.owner && c.owner.owner !== 'agent')}
+					{#if ['resolved', 'not_eligible', 'cancelled_offboard'].includes(c.status)}
+						<p class="muted small">The case is closed; nothing to hand over.</p>
+					{:else if c.status === 'handover' || (c.owner && c.owner.owner !== 'agent')}
 						<p class="small">
 							{c.owner?.owner.startsWith('user:') || (!c.owner && c.assignee)
 								? `Held by ${c.owner?.name ?? c.assignee_name ?? c.assignee}.`
@@ -605,8 +608,6 @@
 						{#if c.conversation_id}<a class="btn primary" href={workspaceHref(app.job, c.conversation_id)}>
 								Work it in the workspace
 							</a>{/if}
-					{:else if ['resolved', 'not_eligible', 'cancelled_offboard'].includes(c.status)}
-						<p class="muted small">The case is closed; nothing to hand over.</p>
 					{:else if handoverOpen}
 						<label class="field">
 							<span class="label">Why hand over?</span>

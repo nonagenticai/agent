@@ -11,6 +11,7 @@
 	} from '$lib/api/types/ontology';
 	import '$lib/phone-stack.css';
 	import { STAGES } from '$lib/ontology/catalogue';
+	import { SIDE_EFFECT_LABEL } from '$lib/ontology/shared';
 	import { ROLE_LABEL, cellCounts } from '$lib/ontology/toolsetsJ8';
 
 	let {
@@ -53,7 +54,7 @@
 				{#each roles as r (r.role)}
 					<th class="c" class:off={!r.enabled}>
 						{ROLE_LABEL[r.role]}{#if !r.enabled}<span class="j8m-off"> · off</span>{/if}<span class="j8m-max">
-							max {r.max_side_effect}
+							max {SIDE_EFFECT_LABEL[r.max_side_effect]}
 						</span>
 					</th>
 				{/each}

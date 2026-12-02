@@ -760,6 +760,8 @@ export interface LlmProviderInput {
 	kind?: LlmKind;
 	base_url: string;
 	models: string[];
+	/** Where the provider processes data (region pinning), at most 64 characters. Absent/null = not declared. */
+	region?: string | null;
 	/** Write-only. Absent or '' keeps the stored key; null clears it. */
 	secret?: string | null;
 }
@@ -1130,6 +1132,29 @@ export interface KnowledgeDocument {
 	ingest_job_id: string | null;
 	/** D68: the document's language (BCP-47 primary tag, `nl`), set from the source that produced it. */
 	language: string;
+}
+
+/** One passage of a store document, in reading order (strata `chunks.ord`). */
+export interface KnowledgePassage {
+	ord: number;
+	text: string;
+	token_count: number;
+	page_start: number | null;
+	page_end: number | null;
+}
+
+/** `GET /api/knowledge/documents/{id}`: the document's provenance and its passages (register B3-4). The full
+ * source text is not stored upstream (only its hash), so the passages are the retrievable text. */
+export interface KnowledgeDocumentDetail {
+	id: string;
+	store_id: string;
+	source: string;
+	title: string | null;
+	token_count: number;
+	chunk_count: number;
+	/** True when `chunk_count` exceeds the passages returned (the first 200). */
+	truncated: boolean;
+	passages: KnowledgePassage[];
 }
 
 export interface KnowledgeHit {

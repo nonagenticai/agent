@@ -1,0 +1,622 @@
+{
+  "key": "salesforce_service_cloud",
+  "ops": [
+    {
+      "path": "/services/data/v62.0/sobjects/CaseComment",
+      "verb": "comment",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"ParentId\":\"{{canonical.case_id}}\",\"CommentBody\":\"{{canonical.comment}}\",\"IsPublished\":true}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "00aHn00000QrStUIAV",
+            "errors": [],
+            "success": true
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 INVALID_SESSION_ID"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 403 REQUEST_LIMIT_EXCEEDED"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 INSUFFICIENT_ACCESS"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 400 DUPLICATE_VALUE"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "CaseComment (ParentId, CommentBody) by the integration user since the step began",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/services/data/v62.0/sobjects/Case",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"Subject\":\"{{canonical.subject}}\",\"Description\":\"{{canonical.description}}\",\"ContactId\":\"{{env.requester_id}}\",\"Origin\":\"Web\",\"Type\":\"{{env.default_case_type}}\",\"Agent_Key__c\":\"{{step.idempotency_key}}\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "500Hn00001XyZ1QIAV",
+            "errors": [],
+            "success": true
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 INVALID_SESSION_ID"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 403 REQUEST_LIMIT_EXCEEDED"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 INSUFFICIENT_ACCESS"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 400 DUPLICATE_VALUE"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "Case.Agent_Key__c (external id) = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/services/data/v62.0/sobjects/Case",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"Subject\":\"{{canonical.subject}}\",\"Description\":\"{{canonical.description}}\",\"ContactId\":\"{{env.requester_id}}\",\"Origin\":\"Web\",\"Type\":\"{{env.complaint_case_type}}\",\"Agent_Key__c\":\"{{step.idempotency_key}}\"}",
+      "variant": "complaint",
+      "fixtures": [
+        {
+          "body": {
+            "id": "500Hn00001XyZ1QIAV",
+            "errors": [],
+            "success": true
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 INVALID_SESSION_ID"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 403 REQUEST_LIMIT_EXCEEDED"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 INSUFFICIENT_ACCESS"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 400 DUPLICATE_VALUE"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "Case.Agent_Key__c (external id) = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/services/data/v62.0/sobjects/Case",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"Subject\":\"Return {{canonical.subject_object}}\",\"Description\":\"Return {{canonical.return_lines}} by {{canonical.return_method}}, refund as {{canonical.refund_type}}\",\"ContactId\":\"{{env.requester_id}}\",\"Origin\":\"Web\",\"Type\":\"{{env.return_case_type}}\",\"Agent_Key__c\":\"{{step.idempotency_key}}\"}",
+      "variant": "return",
+      "fixtures": [
+        {
+          "body": {
+            "id": "500Hn00001XyZ1QIAV",
+            "errors": [],
+            "success": true
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 INVALID_SESSION_ID"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 403 REQUEST_LIMIT_EXCEEDED"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 INSUFFICIENT_ACCESS"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 400 DUPLICATE_VALUE"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "Case.Agent_Key__c (external id) = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/services/data/v62.0/sobjects/Case",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"Subject\":\"Warranty claim {{canonical.subject_object}}\",\"Description\":\"{{canonical.description}}\",\"ContactId\":\"{{env.requester_id}}\",\"Origin\":\"Web\",\"Type\":\"{{env.warranty_claim_case_type}}\",\"Agent_Key__c\":\"{{step.idempotency_key}}\"}",
+      "variant": "warranty_claim",
+      "fixtures": [
+        {
+          "body": {
+            "id": "500Hn00001XyZ1QIAV",
+            "errors": [],
+            "success": true
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 INVALID_SESSION_ID"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 403 REQUEST_LIMIT_EXCEEDED"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 INSUFFICIENT_ACCESS"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 400 DUPLICATE_VALUE"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "Case.Agent_Key__c (external id) = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/services/data/v62.0/sobjects/Case/{{canonical.case_id}}?fields=Id,CaseNumber,Status,LastModifiedDate,OwnerId",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "Id": "500Hn00001XyZ1QIAV",
+            "Status": "New",
+            "OwnerId": "005Hn00000AbCdEIAV",
+            "CaseNumber": "00001042",
+            "attributes": {
+              "url": "/services/data/v62.0/sobjects/Case/500Hn00001XyZ1QIAV",
+              "type": "Case"
+            },
+            "LastModifiedDate": "2026-10-19T14:02:11.000+0000"
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 INVALID_SESSION_ID"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 403 REQUEST_LIMIT_EXCEEDED"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 INSUFFICIENT_ACCESS"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 400 DUPLICATE_VALUE"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.Status",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "New",
+          "canonical": "new"
+        },
+        {
+          "system": "Working",
+          "canonical": "open"
+        },
+        {
+          "system": "Escalated",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "Closed",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "Salesforce Service Cloud",
+  "status": "active",
+  "vendor": "Salesforce",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "oauth2_client_credentials",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "OAuth 2.0 client credentials flow of an external client app / connected app with a run-as integration user: POST <my_domain_url>/services/oauth2/token \u00b7 the instance base URL is the My Domain URL",
+  "auth_params": {
+    "token_url_template": "{{config.my_domain_url}}/services/oauth2/token"
+  },
+  "description": "Cases and case comments over the REST API. Idempotency needs a text external-id field Agent_Key__c on Case. The create response carries only the id; status and CaseNumber come from the verify read.",
+  "system_class": "Helpdesk / CRM",
+  "alt_transport": null,
+  "vendor_api_pin": "REST API v62.0",
+  "rate_limit_model": {
+    "kind": "rpm",
+    "value": "rolling 24 h org API allocation (Sforce-Limit-Info); 403 REQUEST_LIMIT_EXCEEDED when spent",
+    "honour_retry_after": false
+  },
+  "credential_schema": [
+    {
+      "hint": "https://northwind.my.salesforce.com",
+      "name": "my_domain_url",
+      "label": "My Domain URL",
+      "secret": false
+    },
+    {
+      "name": "client_id",
+      "label": "Consumer key",
+      "secret": false
+    },
+    {
+      "name": "client_secret",
+      "label": "Consumer secret",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

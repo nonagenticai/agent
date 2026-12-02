@@ -292,6 +292,7 @@ export const TRANSFORMS = [
 	'to_int',
 	'to_decimal',
 	'iso_date',
+	'odata_date',
 	'enum_map',
 	'split_first',
 	'join',

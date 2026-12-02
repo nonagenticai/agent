@@ -39,6 +39,16 @@
 	const snapshot = () =>
 		JSON.stringify([industry, [...departments].sort(), region, description.trim(), [...languages].sort()]);
 	const dirty = $derived(original !== '' && snapshot() !== original);
+	/** AD-06: why Save is unavailable, in words — a disabled Save with no reason is a dead end. */
+	const saveWhy = $derived(
+		!mayEdit
+			? `${writeHint('tenant_admin')} to save.`
+			: languages.length === 0
+				? 'Choose at least one language.'
+				: !dirty
+					? 'Nothing has changed yet.'
+					: undefined,
+	);
 
 	function load(p: TenantProfile) {
 		industry = p.industry;
@@ -201,9 +211,11 @@
 					class="btn primary"
 					type="submit"
 					disabled={!mayEdit || saving || !dirty || languages.length === 0}
+					title={saveWhy}
 				>
 					{saving ? 'Saving…' : 'Save profile'}
 				</button>
+				{#if saveWhy && !saving}<span class="muted small">{saveWhy}</span>{/if}
 			</div>
 		</form>
 	{/snippet}

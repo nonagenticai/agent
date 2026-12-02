@@ -80,7 +80,9 @@
 	async function write(fn: () => Promise<unknown>, ok: string) {
 		if (await guard(fn, `${ok} Saved to draft.`)) {
 			open = false;
-			await res.refresh();
+			// The release-gate verdict is derived from the same draft; refresh it or the page shows a
+			// verdict that predates the change it just saved.
+			await Promise.all([res.refresh(), rr.refresh()]);
 		}
 	}
 
@@ -99,6 +101,7 @@
 		addOpen = true;
 	}
 	async function add() {
+		if (!nSlug.trim() || !nLabel.trim()) return;
 		if (
 			await guard(
 				() =>
@@ -463,6 +466,8 @@
 							class="btn"
 							type="button"
 							{...writeAttrs(session, 'job_designer')}
+							disabled={!can || relabel.trim() === act.label}
+							title={relabel.trim() === act.label ? 'The label already says this.' : undefined}
 							onclick={() => act && write(() => api().relabelJobActivity(act!.key, relabel), 'Label saved.')}
 						>
 							Relabel
@@ -541,19 +546,37 @@
 					class="input"
 					placeholder="gift_wrapping"
 					bind:value={nSlug}
+					disabled={!can}
 				/>
 			</div>
 		</div>
 		<div class="field">
 			<label for="x-label">Label</label>
-			<input id="x-label" class="input" bind:value={nLabel} />
+			<input id="x-label" class="input" bind:value={nLabel} disabled={!can} />
 		</div>
 		<div class="field">
 			<label for="x-trig">Trigger</label>
-			<input id="x-trig" class="input" placeholder="“can you gift wrap it?”" bind:value={nTrigger} />
+			<input
+				id="x-trig"
+				class="input"
+				placeholder="“can you gift wrap it?”"
+				bind:value={nTrigger}
+				disabled={!can}
+			/>
 		</div>
 		<div class="row">
-			<button class="btn primary" type="button" {...writeAttrs(session, 'job_designer')} onclick={add}>
+			<button
+				class="btn primary"
+				type="button"
+				{...writeAttrs(session, 'job_designer')}
+				disabled={!can || !nSlug.trim() || !nLabel.trim()}
+				title={!can
+					? writeHint('job_designer')
+					: !nSlug.trim() || !nLabel.trim()
+						? 'A key and a label are required.'
+						: undefined}
+				onclick={add}
+			>
 				Add extension
 			</button>
 			<button class="btn" type="button" onclick={() => (addOpen = false)}>Cancel</button>

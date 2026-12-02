@@ -80,6 +80,8 @@ pub struct Artifacts {
     pub list_fails: Arc<AtomicBool>,
     /// Every list request that passed authentication.
     pub lists: Arc<AtomicUsize>,
+    /// Tenant purges executed (`DELETE /api/artifact-purge`).
+    pub purges: Arc<AtomicUsize>,
 }
 
 impl Artifacts {
@@ -343,6 +345,32 @@ async fn remove(
     }
 }
 
+/// `GET /api/artifact-purge`: the tenant's stored artifacts (the fake IS one tenant's store).
+async fn purge_plan(State(a): State<Artifacts>) -> Response {
+    let n = a.inner.lock().unwrap().store.len();
+    axum::Json(json!({
+        "tenant_id": "",
+        "artifacts": n,
+        "bytes": 0,
+        "projects": [],
+        "already_erased": n == 0,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/artifact-purge`: drop every stored artifact; an empty store is already erased.
+async fn purge_execute(State(a): State<Artifacts>) -> Response {
+    let n = {
+        let mut g = a.inner.lock().unwrap();
+        let n = g.store.len();
+        g.store.clear();
+        n
+    };
+    a.purges.fetch_add(1, Ordering::SeqCst);
+    axum::Json(json!({"rows_deleted": n, "blobs_deleted": n, "already_erased": n == 0}))
+        .into_response()
+}
+
 /// Start the fake.
 pub async fn artifacts() -> Artifacts {
     let mut a = Artifacts::default();
@@ -353,6 +381,7 @@ pub async fn artifacts() -> Artifacts {
         .route("/projects/{project}/artifacts/upload", post(upload))
         .route("/projects/{project}/artifacts/{id}/download", get(download))
         .route("/projects/{project}/artifacts/{id}", delete(remove))
+        .route("/api/artifact-purge", get(purge_plan).delete(purge_execute))
         .with_state(a.clone());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     a

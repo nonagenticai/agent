@@ -39,12 +39,13 @@
 	let optLabel = $state('');
 	let optDesc = $state('');
 	let busy = $state(false);
+	// The option label belongs to the separate "Add option" form; typing it must not silently
+	// disable Save question (the 2026-12 review found the primary action blocked with no reason).
 	const dirty = $derived(
 		open &&
 			!!gate &&
 			(question !== gate.question ||
-				(gate.threshold_value !== null && threshold !== String(gate.threshold_value)) ||
-				optLabel !== ''),
+				(gate.threshold_value !== null && threshold !== String(gate.threshold_value))),
 	);
 	$effect(() => {
 		void gate;
@@ -128,7 +129,15 @@
 							bind:value={threshold}
 						/>
 					{:else}
-						<input id="gq-th" class="input mono" value={gate.threshold} disabled />
+						<input
+							id="gq-th"
+							class="input mono"
+							value={gate.threshold}
+							disabled
+							title={gate.safety
+								? 'A safety gate keeps its threshold — it fails closed on any true (D29).'
+								: 'This question has no threshold to tune.'}
+						/>
 					{/if}
 				</div>
 				<div class="field">
@@ -144,7 +153,7 @@
 				<br /><span class="mono">{questionRuleText(gate)}</span>
 			</p>
 			<div class="row">
-				<button type="button" class="btn primary" disabled={busy || !dirty || optLabel !== ''} onclick={save}>
+				<button type="button" class="btn primary" disabled={busy || !dirty} onclick={save}>
 					Save question
 				</button>
 			</div>
@@ -268,7 +277,12 @@
 			</form>
 			<h3>Delete</h3>
 			<div class="row">
-				<button type="button" class="btn sm danger" disabled title={del.reason ?? undefined}>
+				<button
+					type="button"
+					class="btn sm danger"
+					disabled={busy || !del.ok}
+					title={del.ok ? undefined : (del.reason ?? undefined)}
+				>
 					Delete question
 				</button>
 				<span class="muted gq-why">{del.reason}</span>

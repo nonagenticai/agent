@@ -10,10 +10,10 @@
 </script>
 
 <section class="card {cls}">
-	{#if title}
+	{#if title || sub || actions}
 		<header class="card-head">
 			<div>
-				<h2>{title}</h2>
+				{#if title}<h2>{title}</h2>{/if}
 				{#if sub}<p>{sub}</p>{/if}
 			</div>
 			{#if actions}<div class="actions">{@render actions()}</div>{/if}

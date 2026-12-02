@@ -54,7 +54,9 @@
 		{@const c = cov.value.data}
 		{@const byLang = gapsByLanguage(c)}
 		{#if c.languages.length === 0}
-			<p class="muted">This job serves no language yet; set its languages first.</p>
+			<p class="muted">
+				This job serves no language yet; <a href={languagesHref}>set its languages</a> first.
+			</p>
 		{:else}
 			{#if c.gaps}
 				<Callout kind="gap" title={`${c.gaps} missing language${c.gaps === 1 ? '' : 's'} on required kinds`}>

@@ -19,22 +19,31 @@
 	} = $props();
 
 	let draft = $state<DraftSummary | null>(null);
+	let err = $state('');
+	async function load() {
+		err = '';
+		try {
+			const d = await api().draftSummary();
+			draft = d;
+			onload?.(d);
+		} catch (e) {
+			draft = null;
+			err = e instanceof Error ? e.message : 'Draft summary unavailable.';
+		}
+	}
 	$effect(() => {
 		void tick;
-		api()
-			.draftSummary()
-			.then((d) => {
-				draft = d;
-				onload?.(d);
-			})
-			.catch(() => (draft = null));
+		void load();
 	});
 	const here = $derived(draft ? draft.changes.filter((c) => c.page === page).length : 0);
 </script>
 
 <div class="draft-bar" class:has={(draft?.count ?? 0) > 0} data-testid="draft-bar">
 	<span class="draft-bar-n">
-		{#if draft === null}
+		{#if err}
+			<span class="err" role="alert">Draft summary failed to load: {err}</span>
+			<button class="btn sm" type="button" onclick={() => void load()}>Retry</button>
+		{:else if draft === null}
 			Changes you save here go to the draft.
 		{:else if draft.count === 0}
 			No unpublished changes — Production runs the published release.

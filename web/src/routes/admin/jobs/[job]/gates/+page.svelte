@@ -134,10 +134,12 @@
 			type="button"
 			class="btn"
 			data-testid="mark-gates-reviewed"
-			disabled={!canWrite || reviewing}
-			title={canWrite
-				? 'You have read these questions and accept them as they are. Saved to draft; changes nothing.'
-				: writeHint('job_designer')}
+			disabled={!canWrite || reviewing || !data?.questions.length}
+			title={!canWrite
+				? writeHint('job_designer')
+				: !data?.questions.length
+					? 'This job has no gates to review.'
+					: 'You have read these questions and accept them as they are. Saved to draft; changes nothing.'}
 			onclick={markReviewed}
 		>
 			Mark gates reviewed
@@ -341,8 +343,8 @@
 					</p>{/if}
 				{#if !sa}
 					<p class="note">
-						Template questions and options come with the templates; you can relabel, hide and tune them, and
-						add yes/no questions of your own.
+						Template questions are read-only; you can relabel or hide their options, tune thresholds, and add
+						questions of your own.
 					</p>
 				{/if}
 				<details class="jg-add">
