@@ -197,3 +197,24 @@ async fn generic_rest_base_is_created_published_and_pinned_by_a_tenant_template(
     let (s, b) = sa(&e, "GET", &format!("{BASE}/generic_rest/2"), json!({})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
+
+/// The authorization-code kind is a first-class `AuthKind`: creating such a platform template must be accepted.
+/// Until 0266 the table's `auth_kind` CHECK lacked the value, so the product answered 500 (RV-OAUTH, the
+/// 2026-12-02 final attestation).
+#[tokio::test]
+async fn authorization_code_template_is_accepted() {
+    let e = common::env_bare_with(with_keys).await;
+    let body = json!({
+        "key": "oauth_proof", "label": "Proof OAuth", "vendor": "Proof", "system_class": "helpdesk",
+        "wave": "w1", "transport": "rest", "auth_kind": "oauth2_authorization_code",
+        "auth_params": {"authorization_url": "https://login.example.com/authorize"},
+        "credential_schema": [
+            {"name": "client_id", "label": "Client ID", "secret": false},
+            {"name": "client_secret", "label": "Client secret", "secret": true}
+        ],
+        "ops": [read_op()]
+    });
+    let (s, b) = sa(&e, "POST", BASE, body).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["auth_kind"], "oauth2_authorization_code");
+}

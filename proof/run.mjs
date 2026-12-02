@@ -20,7 +20,7 @@
  */
 
 import { existsSync, realpathSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -92,6 +92,7 @@ const ACCEPTANCE_TITLES = SKIP_CONSOLE
       ...WEBCHAT_TITLES,
       GATE_TITLE,
       CONSOLE_TITLE,
+      PASSAGES_TITLE,
       RELEASE_VERDICT_TITLE,
       WATCH_TITLE,
       LANE_TITLE,
@@ -815,10 +816,13 @@ async function oauthProof(journey) {
 async function webhookSubscribe(journey) {
   const token = await liveToken(journey);
   const url = 'https://agent.nonagentic.ai/api/connectors/oauth/callback';
+  // The signing secret is a required write-only field (`NewSubscription.secret`, whsec_-prefixed base64).
+  const secret = `whsec_${randomBytes(32).toString('base64')}`;
   const created = await callJson(token, journey.tenant, 'POST', `/api/jobs/${journey.job}/connector-webhooks`, {
     label: `proof rv-wh ${Date.now()}`,
     url,
     events: ['*'],
+    secret,
   });
   if (created.status !== 201) {
     throw new Error(`POST /api/jobs/{job}/connector-webhooks answered ${created.status}: ${created.text.slice(0, 400)}`);
@@ -834,6 +838,7 @@ async function webhookSubscribe(journey) {
       label: `proof rv-wh guard ${guard.length}`,
       url: bad,
       events: ['*'],
+      secret,
     });
     guard.push({
       scheme: bad.split(':')[0],
