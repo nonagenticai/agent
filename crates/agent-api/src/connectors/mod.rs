@@ -16,6 +16,7 @@ pub mod instances;
 pub mod jsonpath;
 pub mod mapping;
 pub mod model;
+pub mod oauth;
 pub mod opkey;
 pub mod overrides;
 pub mod places;

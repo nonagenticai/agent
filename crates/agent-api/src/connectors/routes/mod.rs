@@ -11,6 +11,7 @@ pub mod instances;
 pub mod job_ops;
 pub mod jobs;
 pub mod mcp_import;
+pub mod oauth;
 pub mod platform;
 pub mod tenant_templates;
 
@@ -20,6 +21,7 @@ pub fn routes() -> Router<AppState> {
         .merge(job_ops::routes())
         .merge(jobs::routes())
         .merge(mcp_import::routes())
+        .merge(oauth::routes())
         .merge(platform::routes())
         .merge(tenant_templates::routes())
 }
