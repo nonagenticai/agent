@@ -170,7 +170,7 @@
 			</div>
 			<div>
 				<b class="j25-big">{sum.changes}</b>
-				<span>change your data — the customer confirms first</span>
+				<span>change your data — some ask the customer to confirm first</span>
 			</div>
 			<div>
 				<b class="j25-big">{sum.inProcedures}</b>
@@ -196,7 +196,7 @@
 					['all', 'All'],
 					['changes', 'Changes data'],
 					['reads', 'Reads only'],
-					['attention', 'Cannot run yet'],
+					['attention', 'Cannot run in Production'],
 				]}
 				bind:active={() => filter, (v) => setFilter(v)}
 				label="Filter tools"

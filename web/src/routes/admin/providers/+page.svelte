@@ -26,6 +26,15 @@
 		return TABS.some(([k]) => k === t) ? t : 'llm';
 	};
 	let tab = $state(fromUrl());
+	/** The tab the URL last named (a plain value): a URL change moves the tab; a tab click's own write is not undone. */
+	let urlTab = fromUrl();
+	$effect(() => {
+		const want = fromUrl();
+		if (want !== urlTab) {
+			urlTab = want;
+			tab = want;
+		}
+	});
 	$effect(() => {
 		if (tab !== fromUrl()) void setQuery({ tab: tab === 'llm' ? '' : tab });
 	});
@@ -48,9 +57,16 @@
 	const changed = () => void map.refresh();
 
 	let editor = $state<HTMLElement | null>(null);
-	async function open(t: Route['tab']) {
+	let mapEl = $state<HTMLElement | null>(null);
+	async function open(t: Route['tab'], key: string) {
 		tab = t;
 		await tick();
+		// Focus and scroll the route's node in the map itself, so the clicked route keeps a visible focus.
+		const node = [...(mapEl?.querySelectorAll<HTMLElement>('[data-route]') ?? [])].find(
+			(n) => n.dataset.route === key,
+		);
+		node?.focus({ preventScroll: true });
+		node?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 		editor?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
 	}
 </script>
@@ -64,7 +80,9 @@
 	<LoadState resource={map} loading="Loading the routing map…">
 		{#snippet children(routes)}
 			<ResidencyBanner {routes} />
-			<RoutingMap {routes} onopen={(t) => open(t)} />
+			<div bind:this={mapEl}>
+				<RoutingMap {routes} onopen={(t, key) => open(t, key)} />
+			</div>
 		{/snippet}
 	</LoadState>
 

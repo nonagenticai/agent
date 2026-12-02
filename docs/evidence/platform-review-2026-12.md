@@ -46,7 +46,14 @@ behaviour the code does not have. A finding is fixed in this lane only when its 
 | CA-02 | P2 | A resolved case with a non-agent owner rendered as a live handover | the closed status wins |
 | CA-03 | P2 | The calm empty state claimed staff cannot hold an open case | it names the assigned-staff case |
 
-## Open — P3 (recorded, not fixed in this pass)
+## P3 — fixed in the 2026-12-02 completion pass
+
+Every row below was fixed in this lane; the change is at the surface the row names (console counts follow their
+own filter; disabled controls state their reason; frozen clocks tick; lists page; copy matches the code). Two
+exceptions, reasoned: **C-07 was not a defect** — `api().agentFleet()` is called by the agents page, so nothing
+was removed; **PL-03** has no cost model for the description/industry in the estimate, so the panel now states
+that the range comes from packaged runs and the form's choices are not part of it (an invented model would be
+worse than the honest basis). AD-07's busy integration now titles the control with the reason.
 
 Console: C-04 "Working"/"Waiting" both select the live lane; C-05 phase counts ignore the env filter; C-06
 Drop disabled without a stated reason; C-07 `agentFleet` route has no caller; C-08 agent statuses keep
@@ -82,7 +89,21 @@ y-axis; JN-10 the readiness "Fix" link stays enabled for read-only users.
 Cases: CA-04 a quiet poll leaves earlier rows marked fresh; CA-05 the Live button's copy ignores a `?before=`
 page; CA-06 an unknown latency renders "No answer within 0 ms".
 
-## Areas still under audit at this commit
+## Completion audit — 2026-12-02 (queues, knowledge, shared cards)
 
-Queues (tasks, operation-calls, operations), the knowledge section and the shared admin cards. Their
-findings are added here before the lane's PR opens.
+The three areas the first pass left un-audited. Method unchanged: one area per pass, four lenses.
+
+| id | sev | finding | fix |
+|---|---|---|---|
+| QU-01 | P2 | The operation-calls body sat inside the 30-day stats LoadState, so the all-time "needs a person" unknown-outcome queue and the call log never rendered when stats was empty or failed | the all-time queue renders outside the stats state |
+| QU-02 | P2 | Tasks polling stopped whenever a read returned no non-terminal task, so an empty open inbox never noticed a task starting; no manual refresh | the poll always re-arms; a Refresh control |
+| QU-03 | P3 | `after` was omitted from the operation-calls refresh effect's tracked reads, so a URL change that only moves the 30-day window did not reload | `after` is a tracked read |
+| QU-04 | P3 | "See failed calls" set `outcome: error` but left `handling`, so an active handling filter hid the calls it claimed to show | it clears `handling` |
+| QU-05 | P3 | A failed route write's row error was never cleared by a later successful save | a success deletes the row error |
+| KN-10 | P2 | Kind-scope search was disabled for a root it never asks for: the root select is hidden in that scope, yet submit required a root | submit gates on the root only in tree scope |
+| KN-11 | P3 | The stores Documents list was never re-read after an upload, so "documents appear here once it completes" never happened | upload completion re-reads the selected store's documents |
+| KN-12 | P3 | ModelCard copy claimed a model change is saved to every job's draft and goes live on publish, contradicting the manual per-job rebuild/accept flow | copy states the per-job rebuild and accept |
+| KN-13 | P3 | The search result panel reported the live form's beam/min-score, so later edits rewrote the result's stated routing | the result carries a snapshot of the settings it used |
+| KN-14 | P3 | A failed kinds read became an empty picker with no error or retry, indistinguishable from "no kinds" | the failure is shown with a Retry |
+| SC-01 | P2 | A failed draft-summary read was swallowed as the normal "no summary yet" state while the bar still promised saves go to a draft | an alert with Retry |
+| SC-02 | P3 | `Card` rendered `actions` only inside `{#if title}`, so a card with actions and no title silently lost those controls | actions render whenever provided |

@@ -184,9 +184,14 @@
 			</dd>
 			<dt>Comes from</dt>
 			<dd>
-				The <span class="mono">{gate.layer}</span> template layer. The question{gate.generated_from
-					? ' and its option list'
-					: ''} are read-only here; you refine labels, descriptions, hidden options and the threshold below.
+				{#if gate.origin === 'tenant'}
+					Your team added this question to this job. Its text, options, rule and threshold are yours; it can
+					be deleted below.
+				{:else}
+					The <span class="mono">{gate.layer}</span> template layer. The question{gate.generated_from
+						? ' and its option list'
+						: ''} are read-only here; you refine labels, descriptions, hidden options and the threshold below.
+				{/if}
 			</dd>
 			{#if gate.type !== 'noul'}
 				<dt>Below the line</dt>

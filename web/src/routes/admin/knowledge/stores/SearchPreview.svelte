@@ -8,7 +8,7 @@
 	import { fmt, pages } from '$lib/format';
 	import type { KnowledgeHit, KnowledgeQueryResult, KnowledgeStore } from '$lib/api/types/tenant';
 	import { errText } from '$lib/tenant/ui';
-	import { BEAM_MAX } from '$lib/tenant/retrieval';
+	import { BEAM_MAX, querySettings } from '$lib/tenant/retrieval';
 	import Card from '$lib/ui/Card.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import Meter from '$lib/ui/Meter.svelte';
@@ -25,12 +25,14 @@
 	let scope = $state<'tree' | 'kind'>('tree');
 	let kinds = $state<KnowledgeKindRow[] | null>(null);
 	let kindKey = $state('');
+	let kindsErr = $state('');
 	async function loadKinds() {
 		if (kinds) return;
+		kindsErr = '';
 		try {
 			kinds = (await api().knowledgeKinds()).rows;
-		} catch {
-			kinds = [];
+		} catch (e) {
+			kindsErr = errText(e);
 		}
 	}
 	$effect(() => {
@@ -43,6 +45,8 @@
 	let beam = $state(3);
 	let minScore = $state(0.35);
 	let result = $state<KnowledgeQueryResult | null>(null);
+	/** The values this result actually used; later form edits must not rewrite the shown routing. */
+	let used = $state<{ beam: number; minScore: number; q: string } | null>(null);
 	let queryErr = $state('');
 	let running = $state(false);
 
@@ -50,19 +54,21 @@
 		running = true;
 		queryErr = '';
 		result = null;
+		const settings = querySettings(topK, minScore, beam);
 		try {
 			result = await api().knowledgeQuery({
 				query: q,
 				mode: mode as 'embed' | 'laya' | 'hybrid',
-				top_k: Math.min(50, Math.max(1, Math.round(Number(topK) || 8))),
-				min_score: Math.min(1, Math.max(0, Number(minScore) || 0)),
-				beam: Math.min(BEAM_MAX, Math.max(1, Math.round(Number(beam) || 3))),
+				top_k: settings.top_k,
+				min_score: settings.min_score,
+				beam: settings.beam,
 				...(scope === 'kind' && kindKey
 					? { job: app.job, stage: kindKey.split('|')[0], kind: kindKey.split('|')[1] }
 					: root
 						? { store_id: root }
 						: {}),
 			});
+			used = { beam: settings.beam, minScore: settings.min_score, q: q.trim() };
 		} catch (err) {
 			queryErr = errText(err);
 		}
@@ -92,7 +98,7 @@
 		['search', 'Search', 's-work'],
 		['rerank', 'Rerank', 's-ok'],
 	] as const;
-	const promoteHref = $derived(`/admin/knowledge/eval?add=${encodeURIComponent(q.trim())}`);
+	const promoteHref = $derived(`/admin/knowledge/eval?add=${encodeURIComponent(used?.q ?? q.trim())}`);
 </script>
 
 <Card
@@ -123,13 +129,31 @@
 					bind:value={kindKey}
 					required
 				>
-					<option value="">{kinds === null ? 'Loading kinds…' : 'Pick a kind…'}</option>
+					<option value="">
+						{kinds === null ? (kindsErr ? 'Kinds failed to load' : 'Loading kinds…') : 'Pick a kind…'}
+					</option>
 					{#each kinds ?? [] as k (`${k.stage}|${k.kind}`)}<option value={`${k.stage}|${k.kind}`}>
 							{k.stage} · {k.kind}{k.packs?.length
 								? ` (+${k.packs.length} pack${k.packs.length === 1 ? '' : 's'})`
 								: ''}
 						</option>{/each}
 				</select>
+				{#if kindsErr}
+					<span class="err small" role="alert">
+						{kindsErr}
+						<button
+							class="btn sm"
+							type="button"
+							onclick={() => {
+								kinds = null;
+								kindsErr = '';
+								void loadKinds();
+							}}
+						>
+							Retry
+						</button>
+					</span>
+				{/if}
 			</label>
 		{:else if needRoot}
 			<label class="field">
@@ -188,7 +212,11 @@
 				bind:value={minScore}
 			/>
 		</label>
-		<button class="btn primary" type="submit" disabled={running || !q.trim() || (needRoot && !root)}>
+		<button
+			class="btn primary"
+			type="submit"
+			disabled={running || !q.trim() || (scope === 'tree' && needRoot && !root)}
+		>
 			{running ? 'Searching…' : 'Search'}
 		</button>
 	</form>
@@ -217,7 +245,7 @@
 				<span class="label">Laya</span>
 				{#if !r.laya_consulted}not consulted{:else if r.laya_fallback}<span class="s-warn">
 						fell back to every store ({r.laya_fallback.replace(/_/g, ' ')})
-					</span>{:else}routed with {Number(beam)} branch{Number(beam) === 1 ? '' : 'es'}{/if}
+					</span>{:else}routed with {used?.beam ?? 3} branch{(used?.beam ?? 3) === 1 ? '' : 'es'}{/if}
 			</span>
 			{#if result.skipped_unbound.length}
 				<span class="muted">skipped (not in strata_rag): {result.skipped_unbound.join(', ')}</span>
@@ -246,8 +274,8 @@
 		</div>
 		{#if result.hits.length === 0}
 			<div class="empty">
-				Nothing matched closely enough. Only passages scoring at least {minScore} are shown: try other words or
-				lower the minimum score. If a whole topic is missing, look at the coverage gaps above.
+				Nothing matched closely enough. Only passages scoring at least {used?.minScore ?? minScore} are shown: try
+				other words or lower the minimum score. If a whole topic is missing, look at the coverage gaps above.
 			</div>
 		{:else}
 			<ol class="list-plain sp-hits" data-testid="query-hits">

@@ -86,6 +86,9 @@
 	const job = $derived(`/admin/jobs/${app.job}`);
 	const may = $derived(canEditChannels(session));
 	const hint = $derived(may ? undefined : CHANNELS_HINT);
+	/** AD-07: a control disabled because its binding is mid-action must say so, never lose its title. */
+	const busyWhy = (id: string, base?: string) =>
+		busy === id ? 'This integration is busy with another action; wait for it to finish.' : base;
 	/** D130: publishing a customer channel is a release_manager's call (a tenant_admin holds it, D127). */
 	const pub = $derived(writeAttrs(session, 'release_manager'));
 
@@ -726,7 +729,7 @@
 											type="button"
 											data-testid="binding-test-message"
 											disabled={!may || testing === b.id}
-											title={hint}
+											title={busyWhy(b.id, hint)}
 											onclick={() =>
 												ask(
 													'Send a test message?',
@@ -742,7 +745,7 @@
 											type="button"
 											data-testid="binding-webhook-repair"
 											disabled={!may || repairing === b.id}
-											title={hint}
+											title={busyWhy(b.id, hint)}
 											onclick={() =>
 												ask(
 													'Repair the webhook?',
@@ -760,7 +763,7 @@
 											type="button"
 											data-testid={b.env === 'prod' ? 'binding-unpublish' : 'binding-publish'}
 											disabled={pub.disabled || busy === b.id}
-											title={pub.title}
+											title={busyWhy(b.id, pub.title)}
 											onclick={() =>
 												ask(
 													b.env === 'prod' ? 'Unpublish this binding?' : 'Publish this binding?',
@@ -779,7 +782,7 @@
 										type="button"
 										data-testid="binding-toggle"
 										disabled={!may || busy === b.id}
-										title={hint}
+										title={busyWhy(b.id, hint)}
 										onclick={() =>
 											b.enabled
 												? ask(
@@ -811,7 +814,7 @@
 											type="button"
 											data-testid="binding-delete"
 											disabled={!may || busy === b.id}
-											title={hint}
+											title={busyWhy(b.id, hint)}
 											onclick={() => (confirming = b.id)}
 										>
 											Delete…
@@ -926,7 +929,7 @@
 													type="submit"
 													data-testid="edit-save"
 													disabled={!may || gBusy || !gLabel.trim()}
-													title={hint}
+													title={busyWhy(b.id, hint)}
 												>
 													{gBusy ? 'Saving…' : 'Save'}
 												</button>
@@ -1240,7 +1243,7 @@
 															type="button"
 															data-testid="widget-identity-secret-make"
 															disabled={!may || busy === b.id || b.settings?.identity?.mode !== 'hs256'}
-															title={hint}
+															title={busyWhy(b.id, hint)}
 															onclick={() => makeSecret(b)}
 														>
 															{b.has_credential || idSecret?.id === b.id
@@ -1343,7 +1346,7 @@
 													type="button"
 													data-testid="widget-rotate-start"
 													disabled={!may || busy === b.id}
-													title={hint}
+													title={busyWhy(b.id, hint)}
 													onclick={() => (rotating = b.id)}
 												>
 													Rotate key…

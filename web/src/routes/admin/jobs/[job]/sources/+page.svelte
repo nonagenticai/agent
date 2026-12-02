@@ -64,8 +64,11 @@
 		void targets.refresh();
 		void kinds.refresh();
 		void jobs.refresh();
+		// Relative times ("2 h ago") must move: a value read once at mount goes stale while the page is open.
+		const tick = setInterval(() => (now = Date.now()), 60_000);
+		return () => clearInterval(tick);
 	});
-	const now = Date.now();
+	let now = $state(Date.now());
 	const canWrite = $derived(canWriteFor(session, 'knowledge_manager'));
 	const storeItems = $derived(stores.value.state === 'ok' ? stores.value.data.items : []);
 	const targetItems = $derived(targets.value.state === 'ok' ? targets.value.data : []);

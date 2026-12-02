@@ -7,7 +7,7 @@
 	// from cb:web/src/routes/admin/jobs/[job]/ontology/+page.svelte@45ee128 (entity drawer)
 	import { api, app, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { writeAttrs, isSuperAdmin } from '$lib/auth/roles';
+	import { writeAttrs, writeHint, isSuperAdmin } from '$lib/auth/roles';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import type { ContextSpace, OntologyEntity, OntologyRelation } from '$lib/api/types/ontology';
@@ -272,6 +272,7 @@
 					placeholder="Add a synonym customers use"
 					aria-label="New synonym"
 					disabled={!canWrite}
+					title={canWrite ? undefined : writeHint('job_designer')}
 				/>
 				<button class="btn sm" type="submit" {...writeAttrs(session, 'job_designer')}>Add</button>
 			</form>
@@ -317,16 +318,18 @@
 					placeholder="New attribute, e.g. gift_message"
 					aria-label="New attribute name"
 					disabled={!canWrite}
+					title={canWrite ? undefined : writeHint('job_designer')}
 				/>
 				<select
 					class="input attr-type"
 					bind:value={attrType}
 					aria-label="Attribute type"
 					disabled={!canWrite}
+					title={canWrite ? undefined : writeHint('job_designer')}
 				>
 					{#each ATTR_TYPES as t (t)}<option value={t}>{t}</option>{/each}
 				</select>
-				<label class="attr-pii">
+				<label class="attr-pii" title={canWrite ? undefined : writeHint('job_designer')}>
 					<input type="checkbox" bind:checked={attrPii} disabled={!canWrite} /> personal data
 				</label>
 				<button class="btn sm" type="submit" {...writeAttrs(session, 'job_designer')}>Add attribute</button>

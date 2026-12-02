@@ -64,6 +64,9 @@
 	let repairing = $state<string | null>(null);
 	let picked = $state<string>('');
 	let cause = $state<string>('');
+	// AD-05: "Send test message" only works through a live Telegram door; say why instead of a silent disabled button.
+	const NO_TG_TEST =
+		'No live Telegram channel is connected yet, so there is no door to send a test through. Connect one under the job’s Channels page.';
 
 	// The door shown in the coverage view and the cause shown in the refusal preview: the user's pick, else a
 	// default from the data (the live customer door / staff chat; the actual gate cause / tenant_suspended).
@@ -269,7 +272,7 @@
 							type="button"
 							{...writeAttrs(session, 'integrations_manager')}
 							disabled={writeAttrs(session, 'integrations_manager').disabled || sending || !tgTest}
-							title={writeAttrs(session, 'integrations_manager').title}
+							title={!tgTest ? NO_TG_TEST : writeAttrs(session, 'integrations_manager').title}
 							data-channel={tgTest?.id}
 							onclick={() =>
 								tgTest &&
@@ -283,7 +286,12 @@
 							{sending ? 'Sending…' : 'Send test message'}
 						</button>
 						<span class="muted t13-small">
-							Sends through the real path to your Telegram account; a closed gate returns the refusal instead.
+							{#if tgTest}
+								Sends through the real path to your Telegram account; a closed gate returns the refusal
+								instead.
+							{:else}
+								{NO_TG_TEST}
+							{/if}
 						</span>
 					{/if}
 				</div>

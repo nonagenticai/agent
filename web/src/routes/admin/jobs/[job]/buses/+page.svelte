@@ -691,7 +691,7 @@
 			>
 				Discard
 			</button>
-			<a class="btn sm" href={jobPath(app.job, `/cases/${encodeURIComponent(d.envelope.correlation_id)}`)}>
+			<a class="btn sm" href={jobPath(app.job, `/cases/${encodeURIComponent(entryCaseId(d))}`)}>
 				Open case
 			</a>
 		</div>

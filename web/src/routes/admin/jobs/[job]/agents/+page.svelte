@@ -270,7 +270,7 @@
 					</div>
 					{#if testCopies.length}
 						<div class="j23-meter" aria-label="{testOn} of {testCopies.length} test copies serve the draft">
-							{#each items as a (a.id)}
+							{#each testCopies as a (a.id)}
 								<span
 									class="j23-seg j23-seg-{configState(a.test, fleet, 'test')}"
 									title="{a.name}: {cfgText(a.test, 'test')}"

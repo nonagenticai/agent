@@ -562,6 +562,7 @@
 								class="input"
 								value={industries.find((i) => i.key === industry)?.label ?? industry}
 								disabled
+								title="Your company's industry is already set; it cannot be changed here."
 								data-testid="scratch-industry"
 							/>
 						{/if}

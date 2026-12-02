@@ -278,8 +278,9 @@
 							<span class="mono">({task.call.instance})</span>
 							{#if task.confirmedBy}after the customer confirmed “{task.confirmedBy.text}”{/if} at {clock(
 								task.call.at,
-							)}. No answer within {fmt.ms(task.call.latency_ms ?? 0)}, and the verify read got no answer
-							either.
+							)}. No answer within {task.call.latency_ms == null
+								? 'an unknown time'
+								: fmt.ms(task.call.latency_ms)}, and the verify read got no answer either.
 							{#if task.change}<b>{task.change.object} {task.change.ref}</b> is now
 								<i>{task.change.from} → ?</i>{/if}
 						</p>

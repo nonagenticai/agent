@@ -119,7 +119,11 @@
 						</td>
 					</tr>
 				{:else}
-					<tr><td colspan="10" class="muted">No procedures with this status.</td></tr>
+					<tr>
+						<td colspan="10" class="muted">
+							{rows.length === 0 ? 'No procedures yet.' : 'No procedures with this status.'}
+						</td>
+					</tr>
 				{/each}
 			</tbody>
 		</table>

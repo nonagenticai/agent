@@ -94,7 +94,7 @@
 						<button
 							class="btn sm"
 							type="button"
-							onclick={() => setQuery({ op: p.stat.op, outcome: 'error' })}
+							onclick={() => setQuery({ op: p.stat.op, outcome: 'error', handling: '' })}
 						>
 							See failed calls
 						</button>

@@ -192,6 +192,15 @@
 	const catQ = $derived(url.url.searchParams.get('cq') ?? '');
 	const catSort = $derived<CatalogueSort>(url.url.searchParams.get('cs') === 'label' ? 'label' : 'fit');
 	let catText = $state(url.url.searchParams.get('cq') ?? '');
+	/** The `cq` the URL last named (a plain value): only a URL change rewrites the box, so typing is never clobbered. */
+	let urlCat = url.url.searchParams.get('cq') ?? '';
+	$effect(() => {
+		const q = url.url.searchParams.get('cq') ?? '';
+		if (q !== urlCat) {
+			urlCat = q;
+			catText = q;
+		}
+	});
 	let catTimer: ReturnType<typeof setTimeout> | undefined;
 	function onCatInput() {
 		clearTimeout(catTimer);

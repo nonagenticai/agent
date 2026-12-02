@@ -129,7 +129,15 @@
 							bind:value={threshold}
 						/>
 					{:else}
-						<input id="gq-th" class="input mono" value={gate.threshold} disabled />
+						<input
+							id="gq-th"
+							class="input mono"
+							value={gate.threshold}
+							disabled
+							title={gate.safety
+								? 'A safety gate keeps its threshold — it fails closed on any true (D29).'
+								: 'This question has no threshold to tune.'}
+						/>
 					{/if}
 				</div>
 				<div class="field">
@@ -269,7 +277,12 @@
 			</form>
 			<h3>Delete</h3>
 			<div class="row">
-				<button type="button" class="btn sm danger" disabled title={del.reason ?? undefined}>
+				<button
+					type="button"
+					class="btn sm danger"
+					disabled={busy || !del.ok}
+					title={del.ok ? undefined : (del.reason ?? undefined)}
+				>
 					Delete question
 				</button>
 				<span class="muted gq-why">{del.reason}</span>

@@ -31,7 +31,19 @@
 			<span class="muted small">You can view it; ask a tenant admin to change it.</span>
 		{/if}
 	</div>
-	<a class="btn sm" class:primary href={item.href}>{plain(item.fixLabel)} →</a>
+	{#if canFix}
+		<a class="btn sm" class:primary href={item.href}>{plain(item.fixLabel)} →</a>
+	{:else}
+		<button
+			class="btn sm"
+			class:primary
+			type="button"
+			disabled
+			title="You can view this page, but only {ownerLabel(item.ownerRole)} can change it."
+		>
+			{plain(item.fixLabel)} →
+		</button>
+	{/if}
 </li>
 
 <style>

@@ -73,6 +73,15 @@
 	let testing = $state('');
 	let confirmDelete = $state(false);
 	let useFor = $state<Record<LlmUse, UseForChoice>>(useForInitial(null, null));
+	/** "Use for" as the drawer opened: its checkbox/model edits count toward `dirty`. */
+	let useStart = $state<Record<LlmUse, UseForChoice>>(useForInitial(null, null));
+	const snapshotUseFor = (m: Record<LlmUse, UseForChoice>): Record<LlmUse, UseForChoice> =>
+		Object.fromEntries(LLM_USES.map((u) => [u, { ...m[u] }])) as Record<LlmUse, UseForChoice>;
+	const useForChanged = $derived(
+		LLM_USES.some(
+			(u) => useFor[u].on !== useStart[u].on || (useFor[u].on && useFor[u].model !== useStart[u].model),
+		),
+	);
 	let draftTest = $state<LlmProviderTestResult | null>(null);
 	let draftTestError = $state('');
 	let draftTesting = $state(false);
@@ -90,7 +99,7 @@
 	const hostingManaged = $derived(res.value.state === 'ok' && res.value.data.hosting === 'internal');
 	const dirty = $derived(
 		open &&
-			(editing
+			((editing
 				? name !== editing.name ||
 					kind !== editing.kind ||
 					baseUrl !== editing.base_url ||
@@ -102,7 +111,8 @@
 					baseUrl !== start.baseUrl ||
 					models !== start.models ||
 					region !== start.region ||
-					!!secret),
+					!!secret) ||
+				useForChanged),
 	);
 	// A test result describes the values it ran with; any edit to them makes it stale.
 	$effect(() => {
@@ -129,6 +139,7 @@
 			for (const u of LLM_USES) useFor[u].on = !llmUseProblem(u, want) && want === 'laya';
 			applyPreset(preset);
 		}
+		useStart = snapshotUseFor(useFor);
 		start = { name, baseUrl, models, region };
 		open = true;
 	}
@@ -235,10 +246,17 @@
 			{ provider: string; model: string; voice: string }
 		>,
 	);
+	/** The server binding the selects were last seeded from, per use: a refresh that changed nothing keeps the unsaved pick. */
+	const seeded = new Map<LlmUse, string>();
 	$effect(() => {
 		if (res.value.state !== 'ok') return;
-		for (const u of res.value.data.uses)
-			sel[u.use] = { provider: u.provider_id ?? '', model: u.model ?? '', voice: u.voice ?? '' };
+		for (const u of res.value.data.uses) {
+			const row = { provider: u.provider_id ?? '', model: u.model ?? '', voice: u.voice ?? '' };
+			const sig = JSON.stringify(row);
+			if (seeded.get(u.use) === sig) continue;
+			seeded.set(u.use, sig);
+			sel[u.use] = row;
+		}
 	});
 	const modelsOf = (v: LlmProviders, id: string): string[] =>
 		v.providers.find((p) => p.id === id)?.models ?? [];

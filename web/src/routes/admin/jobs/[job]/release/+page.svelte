@@ -134,6 +134,9 @@
 		async () => (await api().conflictBoard('open')).open,
 		() => false,
 	);
+	/** The History tab pages the (complete) release list client-side so every release is reachable. */
+	const HISTORY_PAGE = 25;
+	let historyPage = $state(0);
 	function refreshAll() {
 		void target.refresh();
 		void status.refresh();
@@ -715,12 +718,9 @@
 									{@const unc = uncoveredChip(d.uncovered)}
 									<li data-draft={d.id}>
 										<div class="j14-change-head">
-											<input
-												type="checkbox"
-												class="pick"
-												checked
-												disabled
-												aria-label="Included: {plain(d.label)}"
+											<Chip
+												text="Included"
+												variant="ok"
 												title="Every saved change goes into the next release. Discard it to leave it out."
 											/>
 											<Chip text={AREA[d.area] ?? d.area} />
@@ -1038,6 +1038,27 @@
 					<div class="empty" data-testid="no-release">No release yet. Approve one on the Changes tab.</div>
 				{/snippet}
 				{#snippet children(page)}
+					{@const total = page.items.length}
+					{@const start = Math.min(historyPage * HISTORY_PAGE, Math.max(0, total - 1))}
+					{@const shown = page.items.slice(start, start + HISTORY_PAGE)}
+					{#if total > HISTORY_PAGE}
+						<div class="j14-hist-page">
+							<button class="btn sm" type="button" disabled={start === 0} onclick={() => (historyPage -= 1)}>
+								Newer
+							</button>
+							<span class="muted small">
+								Showing {start + 1}–{Math.min(start + HISTORY_PAGE, total)} of {total} releases
+							</span>
+							<button
+								class="btn sm"
+								type="button"
+								disabled={start + HISTORY_PAGE >= total}
+								onclick={() => (historyPage += 1)}
+							>
+								Older
+							</button>
+						</div>
+					{/if}
 					<div class="tbl-wrap">
 						<table class="tbl" data-testid="release-history">
 							<thead>
@@ -1047,7 +1068,7 @@
 								</tr>
 							</thead>
 							<tbody>
-								{#each page.items as r (r.id)}
+								{#each shown as r (r.id)}
 									<tr data-release={r.id} data-state={r.state}>
 										<td>
 											<a class="nowrap" href={jobPath(app.job, `/release/${r.id}`)}>{releaseLabel(r.id)}</a>

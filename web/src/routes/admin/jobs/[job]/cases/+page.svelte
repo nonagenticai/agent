@@ -84,8 +84,8 @@
 		const ids = snapshotEnv === env ? changedIds(snapshot, rows) : [];
 		snapshot = rows;
 		snapshotEnv = env;
+		fresh = new Set(ids);
 		if (ids.length) {
-			fresh = new Set(ids);
 			lastMove = { n: ids.length, at: new Date().toLocaleTimeString('en-GB', { hour12: false }) };
 		}
 	});
@@ -132,7 +132,11 @@
 			class:on={live}
 			type="button"
 			aria-pressed={live}
-			title={live ? `Re-reads every ${LIVE_MS / 1000} s` : 'Live updates paused'}
+			title={live
+				? before
+					? `The caseload re-reads every ${LIVE_MS / 1000} s; this earlier page of cases stays as paged`
+					: `Re-reads every ${LIVE_MS / 1000} s`
+				: 'Live updates paused'}
 			onclick={() => (live = !live)}
 		>
 			<span class="j19-pulse" aria-hidden="true"></span>{live ? 'Live' : 'Paused'}

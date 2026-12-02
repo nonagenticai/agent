@@ -59,8 +59,10 @@
 			{:else}
 				Your own providers, with your tokens.
 			{/if}
-			Changing the embedding model re-embeds every document of this tenant; a change is saved to the draft of every
-			job and goes live per job on publish.
+			Changing the embedding model re-embeds every document of this tenant: each job is rebuilt (re-embed, copy
+			or re-ingest) and the change is accepted into that job's draft on
+			<a href="/admin/knowledge/model-changes">Model changes</a>; a job changes model only when its change is
+			published.
 			<a href="/admin/providers?tab=knowledge">Change on Providers</a>
 		</p>
 	{:else}

@@ -68,10 +68,16 @@
 		void unknowns.refresh();
 	});
 	$effect(() => {
-		void [op, route, outcome, handling, env, instance, caseId, before];
+		// QU-03: `after` is a tracked read too — a URL change that only moves the 30-day window must reload.
+		void [op, route, outcome, handling, env, instance, caseId, before, after];
 		log.value = { state: 'loading' };
 		void log.refresh();
 	});
+
+	/** All-time queue badge: the 30-day unknown count, or 0 while stats is empty or unavailable. */
+	const unknown30d = $derived(
+		stats.value.state === 'ok' ? stats.value.data.items.reduce((a, x) => a + mixOf(x).unknown, 0) : 0,
+	);
 
 	const ops = $derived(
 		stats.value.state === 'ok'
@@ -199,19 +205,6 @@
 			</div>
 		</section>
 
-		<LoadState resource={unknowns}>
-			{#snippet empty()}
-				<J22Unknowns items={[]} checked30d={mix.unknown} onchange={() => void both.refresh()} />
-			{/snippet}
-			{#snippet children(u)}
-				<J22Unknowns
-					items={u.items}
-					checked30d={Math.max(0, mix.unknown - u.items.filter((x) => !x.call.check).length)}
-					onchange={() => void both.refresh()}
-				/>
-			{/snippet}
-		</LoadState>
-
 		<Card
 			title="Failure patterns · 30 days"
 			sub="Operation × system, worst failure rate first. A failing call was sent and errored; a denied call was refused before sending and is counted on its own tile, not here. Blue = the agent answered the customer; amber = escalated to staff; red = nobody knows yet."
@@ -261,6 +254,20 @@
 				</div>
 			</details>
 		</Card>
+	{/snippet}
+</LoadState>
+
+<!-- QU-01: the all-time "needs a person" queue is not part of the 30-day stats; it renders whenever it has data. -->
+<LoadState resource={unknowns}>
+	{#snippet empty()}
+		<J22Unknowns items={[]} checked30d={unknown30d} onchange={() => void both.refresh()} />
+	{/snippet}
+	{#snippet children(u)}
+		<J22Unknowns
+			items={u.items}
+			checked30d={Math.max(0, unknown30d - u.items.filter((x) => !x.call.check).length)}
+			onchange={() => void both.refresh()}
+		/>
 	{/snippet}
 </LoadState>
 

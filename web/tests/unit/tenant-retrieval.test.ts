@@ -17,6 +17,7 @@ import {
 	parseIds,
 	questionPatch,
 	questionProblems,
+	querySettings,
 	rankOf,
 	resolveLeaf,
 	verdictOf,
@@ -220,5 +221,16 @@ describe('eval run diff', () => {
 		b.reports[0]!.leaf_accuracy = null;
 		const m = Object.fromEntries(diffRuns(a, b).modes[0]!.metrics.map((x) => [x.key, x]));
 		expect(m.leaf_accuracy).toMatchObject({ next: null, delta: null });
+	});
+});
+
+describe('querySettings', () => {
+	it('clamps and reports the values a search actually used', () => {
+		expect(querySettings(0, 2, 99)).toEqual({ top_k: 1, min_score: 1, beam: 8 });
+		expect(querySettings(999, -1, 0)).toEqual({ top_k: 50, min_score: 0, beam: 1 });
+		expect(querySettings('12', '0.4', '5')).toEqual({ top_k: 12, min_score: 0.4, beam: 5 });
+	});
+	it('defaults blank or invalid input', () => {
+		expect(querySettings('', null, undefined)).toEqual({ top_k: 8, min_score: 0, beam: 3 });
 	});
 });
