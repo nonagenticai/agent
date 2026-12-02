@@ -42,6 +42,9 @@ pub const TENANT: &[&str] = &[
     "connector.tenant_template.save", // B7 T11 (design: draft seam)
     "connector.tenant_template.status", // B7 T11 (design: draft seam)
     "connector.tenant_template.validate", // B7 T11 (result, not design)
+    "connector.webhook.create", // the job's outbound connector webhook (secret length only, never the secret)
+    "connector.webhook.delete", // the job's outbound connector webhook
+    "connector.webhook.update", // the job's outbound connector webhook (secret length only)
     "conversation.assign",      // SW T2 (Assign…: item_id, assignee)
     "conversation.auto_assign", // SW routing (item_id, assignee; the system assigned a queued or stale item)
     "conversation.hand_back",   // SW T2 (items handed back; the note stays out)
