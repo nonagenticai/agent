@@ -15,7 +15,7 @@ use super::opkey::{op_key, same_op};
 use super::wire::AuthKind;
 
 /// The closed transform list a mapping may use (TS `TRANSFORMS`). Anything else is refused at validation.
-pub const TRANSFORMS: [&str; 11] = [
+pub const TRANSFORMS: [&str; 12] = [
     "none",
     "trim",
     "lowercase",
@@ -23,6 +23,7 @@ pub const TRANSFORMS: [&str; 11] = [
     "to_int",
     "to_decimal",
     "iso_date",
+    "odata_date",
     "enum_map",
     "split_first",
     "join",
