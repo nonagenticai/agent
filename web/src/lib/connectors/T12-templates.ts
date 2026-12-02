@@ -127,6 +127,7 @@ export const AUTH_T12: Record<AuthKind, string> = {
 	basic: 'HTTP basic (username + password)',
 	bearer_static: 'Static bearer token',
 	oauth2_client_credentials: 'OAuth2 client credentials',
+	oauth2_authorization_code: 'OAuth2 authorization code (a person connects)',
 	bundle_token: 'Platform licence bundle',
 	licence_bearer: 'Platform licence, minted per call',
 	mtls: 'Mutual TLS (client certificate + key)',

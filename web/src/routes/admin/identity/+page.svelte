@@ -22,15 +22,21 @@
 	interface Data {
 		procedures: IamProcedure[];
 		defs: OpDefLite[];
+		/** Why the tool catalog is empty, when its read failed (the page still lists procedures). */
+		defsError: string;
 	}
 	const res = new Resource<Data>(async () => {
+		let defsError = '';
 		const [procedures, defs] = await Promise.all([
 			api().iamProcedures(),
 			api()
 				.connectorOpDefs()
-				.catch(() => [] as OpDefLite[]),
+				.catch((e) => {
+					defsError = e instanceof Error ? e.message : 'The tool catalog could not be loaded.';
+					return [] as OpDefLite[];
+				}),
 		]);
-		return { procedures, defs };
+		return { procedures, defs, defsError };
 	});
 	onMount(() => void res.refresh());
 	const mayEdit = $derived(canTenantAdmin(session));
@@ -130,8 +136,12 @@
 				class="btn primary"
 				type="button"
 				data-testid="new-procedure"
-				disabled={!mayEdit}
-				title={mayEdit ? undefined : writeHint('tenant_admin')}
+				disabled={!mayEdit || defs.length === 0}
+				title={!mayEdit
+					? writeHint('tenant_admin')
+					: defs.length === 0
+						? res.value.data.defsError || 'The tool catalog is empty — a procedure needs at least one tool.'
+						: undefined}
 				onclick={() => start(defs, null)}
 			>
 				New procedure
@@ -145,6 +155,14 @@
 		{#if !mayEdit}
 			<Callout kind="info" title="Read only">
 				<span>{writeHint('tenant_admin')} to change identity procedures.</span>
+			</Callout>
+		{/if}
+		{#if d.defsError}
+			<Callout kind="gap" title="Tool catalog unavailable">
+				<span>
+					{d.defsError} A procedure cannot be created until the catalog loads; the existing procedures are listed
+					below and can still be opened to read.
+				</span>
 			</Callout>
 		{/if}
 		{#if !d.procedures.length}
@@ -188,7 +206,7 @@
 									: ' Not attached to any job yet.'}
 							</p>
 							<div class="row">
-								<button class="btn sm" type="button" disabled={!mayEdit} onclick={() => start(d.defs, p)}>
+								<button class="btn sm" type="button" onclick={() => start(d.defs, p)}>
 									{mayEdit ? 'Edit' : 'View'}
 								</button>
 								<button

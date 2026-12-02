@@ -123,9 +123,10 @@
 
 <LoadState resource={data}>
 	{#snippet empty()}
-		No conversations for this job yet. Once a release is applied and customers write in, this page answers:
-		are we on target, did the release help, and why do people take over. Try the <a href="/chat">test chat</a>
-		meanwhile, or check what is still missing on <a href={href('/readiness')}>Readiness</a>.
+		No conversations in the last {days} days. Once a release is applied and customers write in, this page answers:
+		are we on target, did the release help, and why do people take over. Try the
+		<a href="/chat">test chat</a> meanwhile, or check what is still missing on
+		<a href={href('/readiness')}>Readiness</a>.
 	{/snippet}
 	{#snippet children(a)}
 		{@const t = totals(a)}

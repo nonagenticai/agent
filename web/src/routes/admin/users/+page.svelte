@@ -43,12 +43,15 @@
 	const activity = new Resource<MemberActivity[]>(() => api().memberActivity());
 	const catalogRes = new Resource<RoleInfo[]>(() => api().roleCatalog());
 	const refreshAll = () => Promise.all([users.refresh(), activity.refresh()]);
+	/** AD-08: `now` must advance — "3 h ago" and the quiet rule were frozen at mount. */
+	let now = $state(Date.now());
 	onMount(() => {
 		refreshAll();
 		catalogRes.refresh();
+		const tick = setInterval(() => (now = Date.now()), 30_000);
+		return () => clearInterval(tick);
 	});
 	const catalog = $derived(catalogRes.value.state === 'ok' ? catalogRes.value.data : []);
-	const now = Date.now();
 	const canWrite = $derived(canWriteFor(session, 'tenant_admin'));
 	const WRITE_HINT = writeHint('tenant_admin');
 	const list = $derived(users.value.state === 'ok' ? users.value.data.items : []);

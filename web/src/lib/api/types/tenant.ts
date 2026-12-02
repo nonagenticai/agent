@@ -760,6 +760,8 @@ export interface LlmProviderInput {
 	kind?: LlmKind;
 	base_url: string;
 	models: string[];
+	/** Where the provider processes data (region pinning), at most 64 characters. Absent/null = not declared. */
+	region?: string | null;
 	/** Write-only. Absent or '' keeps the stored key; null clears it. */
 	secret?: string | null;
 }

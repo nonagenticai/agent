@@ -145,6 +145,12 @@
 		await Promise.all([stores.refresh(), kinds.refresh()]);
 		if (sel) sel = items.find((x) => x.id === sel!.id) ?? null;
 	}
+	/** An upload was queued: re-read the selected store's documents, not just the store tree. */
+	async function afterUpload() {
+		await refreshAll();
+		const fresh = sel && items.find((x) => x.id === sel!.id);
+		if (fresh) await pick(fresh);
+	}
 	async function ensureMissing() {
 		const box: { v: { enqueued: number; stores: string[] } | null } = { v: null };
 		await guard(
@@ -578,7 +584,7 @@
 						</button>
 					</div>
 					{#if sel.kind === 'leaf'}
-						{#key sel.id}<UploadDocs store={sel} ondone={refreshAll} />{/key}
+						{#key sel.id}<UploadDocs store={sel} ondone={afterUpload} />{/key}
 					{/if}
 					{#if confirmStore}
 						<div class="callout err" role="alertdialog" aria-label="Delete store">

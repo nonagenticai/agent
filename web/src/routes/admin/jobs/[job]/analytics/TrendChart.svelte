@@ -32,8 +32,10 @@
 		(['containment', 'handover'] as K[]).map((key, n) => {
 			const vals = points.map((p) => p[key]).filter((v): v is number => v != null);
 			if (key === 'containment' && target != null) vals.push(target);
-			const lo = Math.max(0, Math.floor((Math.min(...vals, 1) - 0.05) * 10) / 10);
-			const hi = Math.min(1, Math.ceil((Math.max(...vals, 0) + 0.05) * 10) / 10);
+			// An empty series (e.g. no handovers in the window) gets a flat domain; the old 1/0 seeds made lo > hi
+			// and drew the y-axis upside down.
+			const lo = vals.length ? Math.max(0, Math.floor((Math.min(...vals) - 0.05) * 10) / 10) : 0;
+			const hi = vals.length ? Math.min(1, Math.ceil((Math.max(...vals) + 0.05) * 10) / 10) : 0;
 			const top = T + n * (PH + GAP);
 			const y = (v: number) => top + PH - ((v - lo) / Math.max(0.01, hi - lo)) * PH;
 			let d = '';

@@ -386,6 +386,9 @@
 													type="button"
 													{...sa}
 													disabled={!!i.retired_at}
+													title={i.retired_at
+														? 'Restore the industry first — a department cannot be offered under a retired parent.'
+														: undefined}
 													onclick={() => setDepartmentRetired(i, dpt, false)}
 												>
 													Restore

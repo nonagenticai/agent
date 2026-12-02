@@ -308,3 +308,78 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
         .unwrap();
     assert_eq!(sibling_tenant, 1);
 }
+
+/// A failure late in the run must not erase the record of what already happened: the artifacts and the Keycloak
+/// users are gone by the time the licence erase fails, and a `failed` journal with an empty step list tells an
+/// operator nothing about a retry.
+#[tokio::test]
+async fn a_failed_step_still_journals_the_completed_steps() {
+    let up = common::fakes::upstream().await;
+    let artifacts = common::artifacts_fake::artifacts().await;
+    common::minter::grant_shared(A, "agent", "artifact-purge-token");
+    let e = common::env_with(|v| {
+        v.insert("TENANT_ERASE_ALLOWLIST".into(), A.to_string());
+        common::fakes::identity_env(&up, v);
+        v.insert("ARTIFACTS_URL".into(), artifacts.url.clone());
+    })
+    .await;
+    archived(&e.owner, A, "Erase me").await;
+    store(&e.owner, A, "a.store").await;
+    insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
+
+    let (status, plan) = send(
+        &e.app,
+        req(
+            "GET",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+
+    // The plan's reads succeed; only the licences execute fails, after the artifacts, strata and
+    // Keycloak steps have already run.
+    common::fakes::lock(&up.mock).erase_down = true;
+    let (status, out) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            json!({
+                "confirm_name": "Erase me",
+                "confirm_id": A.to_string(),
+                "plan_hash": plan["plan_hash"],
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        status.is_server_error(),
+        "the licences erase must fail the run: {status} {out}"
+    );
+
+    let (state, steps): (String, Value) = sqlx::query_as(
+        "SELECT status, steps FROM tenant_erase WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(A)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "failed");
+    let steps = steps.as_array().expect("steps is an array");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "artifacts" && s["ok"] == true),
+        "the completed artifact step survives the failure: {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "keycloak_users" && s["ok"] == true),
+        "the completed Keycloak step survives the failure: {steps:?}"
+    );
+}

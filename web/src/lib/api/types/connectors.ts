@@ -11,6 +11,8 @@ export type Transport =
  * v1 `auth_kind` (K49); `bundle_token` is the strata_rag platform connector's licence bundle. `mtls` presents the
  * credential's `client_cert_pem` + `client_key_pem` secrets as a TLS client certificate (no header); an optional
  * `ca_pem` is then the only trusted root. Certificate verification can never be turned off.
+ * `oauth2_authorization_code` is a one-time browser consent (the Connect button): the provider returns an access
+ * token and an optional refresh token, sealed into the credential and refreshed by the runner.
  */
 export type AuthKind =
 	| 'none'
@@ -18,6 +20,7 @@ export type AuthKind =
 	| 'basic'
 	| 'bearer_static'
 	| 'oauth2_client_credentials'
+	| 'oauth2_authorization_code'
 	| 'bundle_token'
 	| 'licence_bearer'
 	| 'mtls';
@@ -259,6 +262,57 @@ export interface CredentialState {
 	set: boolean;
 	updated_at: Iso | null;
 	fingerprint: string | null;
+}
+
+/**
+ * `POST /api/connections/systems/{id}/oauth/start` (integrations_manager): the provider URL the browser goes to (PKCE
+ * and state are already in it) and the state it carries. 422 `invalid_input` when the pinned template is not
+ * `oauth2_authorization_code`, has no `auth_params.authorization_url`, or the system lacks `config.client_id` /
+ * `secret.client_secret`. After consent the browser returns with `?oauth=connected` or `?oauth_error=<code>`.
+ */
+export interface OauthStart {
+	authorize_url: string;
+	state: string;
+}
+
+/** One `connector_webhook_subscription` row: a job's case events to the tenant's own URL. The secret is never sent. */
+export interface ConnectorWebhookSubscription {
+	id: string;
+	label: string;
+	url: string;
+	/** Event kinds; `*` is every kind. */
+	events: string[];
+	active: boolean;
+	created_at: Iso;
+	updated_at: Iso;
+}
+
+/** `POST /api/jobs/{job}/connector-webhooks` body; `events` defaults to `["*"]` when omitted. */
+export interface NewConnectorWebhook {
+	label: string;
+	url: string;
+	events?: string[];
+	/** Write-only signing secret; never echoed back. */
+	secret: string;
+}
+
+/** The 201 of a create: the row plus the secret's byte length — the only detail ever returned (`secret_length`). */
+export interface CreatedConnectorWebhook extends ConnectorWebhookSubscription {
+	secret_length: number;
+}
+
+/** `PATCH /api/jobs/{job}/connector-webhooks/{id}` body: omitted fields keep their value (an empty patch changes none). */
+export interface ConnectorWebhookPatch {
+	label?: string;
+	url?: string;
+	events?: string[];
+	active?: boolean;
+}
+
+/** Answer of `DELETE /api/jobs/{job}/connector-webhooks/{id}` — a hard off; queued deliveries give up. */
+export interface ConnectorWebhookDeleted {
+	deleted: boolean;
+	id: string;
 }
 
 /** T3 tenant instance test, per (instance, op, env). */

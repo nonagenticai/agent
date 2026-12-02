@@ -100,6 +100,12 @@ export const ROUTES = {
 	systemInsight: ['GET /api/connections/systems/{id}/insight'],
 	saveMappingOverride: ['PUT /api/connections/systems/{id}/mappings/{op}/{field}'],
 	revertMappingOverride: ['DELETE /api/connections/systems/{id}/mappings/{op}/{field}'],
+	// authorization-code Connect (the browser leaves for the provider's consent) + job-scoped connector webhooks
+	connectorOauthStart: ['POST /api/connections/systems/{id}/oauth/start'],
+	connectorWebhooks: ['GET /api/jobs/{job}/connector-webhooks'],
+	createConnectorWebhook: ['POST /api/jobs/{job}/connector-webhooks'],
+	updateConnectorWebhook: ['PATCH /api/jobs/{job}/connector-webhooks/{id}'],
+	deleteConnectorWebhook: ['DELETE /api/jobs/{job}/connector-webhooks/{id}'],
 	connectorTemplates: ['GET /api/platform/connector-templates'],
 	createConnectorTemplate: ['POST /api/platform/connector-templates'],
 	connectorTemplate: ['GET /api/platform/connector-templates/{key}/{version}'],

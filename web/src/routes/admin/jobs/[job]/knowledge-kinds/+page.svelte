@@ -48,6 +48,9 @@
 	const packs = new Resource<PlatformPack[]>(() => api().platformPacks());
 	onMount(() => Promise.all([res.refresh(), tree.refresh(), packs.refresh()]));
 	const listing = $derived(packs.value.state === 'ok' ? packs.value.data : null);
+	// A failed read is not "platform knowledge is off": the picker would vanish silently, so name
+	// the failure and offer the retry beside it.
+	const packsUnavailable = $derived(packs.value.state === 'unavailable' ? packs.value.reason : null);
 	const now = Date.now();
 	const canWrite = $derived(canWriteFn(session, 'job_designer'));
 	// An empty tree is a known state (the tenant has no stores yet), not a failed read: only 'unavailable' is.
@@ -191,6 +194,15 @@
 
 		{#if !canWrite}<p class="note">{writeHint('job_designer')} to bind kinds to stores.</p>{/if}
 
+		{#if packsUnavailable}
+			<Callout kind="gap" title="Platform packs unavailable">
+				<span>
+					{packsUnavailable} Pack pinning is hidden until this loads.
+					<button class="btn sm" type="button" onclick={() => packs.refresh()}>Retry</button>
+				</span>
+			</Callout>
+		{/if}
+
 		{#if sum.toBind.length}
 			<Callout
 				kind="err"
@@ -294,9 +306,15 @@
 												Use {cand}
 											</button>
 										{:else if !r.store && r.required}
-											<a class="j10-create" href={storesHref}>
-												No matching store — create one on Knowledge stores
-											</a>
+											{#if treeKnown}
+												<a class="j10-create" href={storesHref}>
+													No matching store — create one on Knowledge stores
+												</a>
+											{:else}
+												<span class="j10-create muted">
+													The store list is unavailable — retry to see whether a store matches.
+												</span>
+											{/if}
 										{/if}
 										<PackPins
 											row={r}

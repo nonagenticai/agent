@@ -156,13 +156,13 @@
 	const setKind = (v: string) => void setQuery({ kind: v === 'all' ? '' : v });
 	// Decided in this visit: they stay in the Open view so the decision's outcome (draft → test → publish) is visible.
 	let recent = $state<string[]>([]);
-	const visible = (ps: DiscoveryProposal[]) =>
-		ps.filter(
-			(p) =>
-				(show === 'all' ||
-					(show === 'open' ? p.status === 'open' || recent.includes(p.id) : p.status !== 'open')) &&
-				(kindF === 'all' || p.kind === kindF),
-		);
+	const inShow = (p: DiscoveryProposal, mode: string) =>
+		mode === 'all' || (mode === 'open' ? p.status === 'open' || recent.includes(p.id) : p.status !== 'open');
+	const inKind = (p: DiscoveryProposal) => kindF === 'all' || p.kind === kindF;
+	const visible = (ps: DiscoveryProposal[]) => ps.filter((p) => inShow(p, show) && inKind(p));
+	// Each count respects the other filter: the show tally is narrowed by kind, the kind tally by show.
+	const shown = (ps: DiscoveryProposal[], mode: string) =>
+		ps.filter((p) => inShow(p, mode) && inKind(p)).length;
 
 	let shadowEnv = $state<'test' | 'prod'>('test');
 	async function shadow(on: boolean) {
@@ -278,8 +278,8 @@
 								label="Show"
 								bind:active={() => show, (v) => setShow(v)}
 								items={[
-									['open', `Open (${tally.open})`],
-									['decided', `Decided (${ps.length - tally.open})`],
+									['open', `Open (${shown(ps, 'open')})`],
+									['decided', `Decided (${shown(ps, 'decided')})`],
 									['all', 'All'],
 								]}
 							/>
@@ -288,8 +288,8 @@
 							{#if ps.length}
 								<div class="j18-kinds" role="group" aria-label="Kind">
 									{#each ['all', 'new_activity', 'enable_activity', 'knowledge_gap', 'operation_route'] as k (k)}
-										{@const n = ps.filter((p) => k === 'all' || p.kind === k).length}
-										{#if n}
+										{@const n = ps.filter((p) => (k === 'all' || p.kind === k) && inShow(p, show)).length}
+										{#if n || kindF === k}
 											<button
 												type="button"
 												class="btn sm"
@@ -368,7 +368,12 @@
 							{#snippet actions()}
 								{@render deleteBtn(imp)}
 								{#if s.imports.length > 1}
-									<select class="input env" aria-label="Import" bind:value={shownId}>
+									<select
+										class="input env"
+										aria-label="Import"
+										value={imp.id}
+										onchange={(e) => (shownId = e.currentTarget.value)}
+									>
 										{#each s.imports as i (i.id)}<option value={i.id}>{i.file}</option>{/each}
 									</select>
 								{/if}
@@ -431,6 +436,7 @@
 															placeholder={String(v.weight ?? DEFAULT_WEIGHT)}
 															bind:value={weightText[v.activity]}
 															disabled={!can}
+															title={can ? undefined : writeHint('job_designer')}
 														/>
 														<button
 															class="btn sm"

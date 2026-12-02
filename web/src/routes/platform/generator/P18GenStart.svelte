@@ -54,8 +54,19 @@
 	});
 
 	const tenantName = $derived(tenants.find((t) => t.id === tenantId)?.name ?? null);
+	// A tenant run without a tenant would post `tenant_id: null`; the form already says the tenant
+	// is required, so the primary action must be disabled for the same reason it prints.
+	const startGate = $derived(
+		scope === 'tenant' && !tenantId
+			? { disabled: true, title: "Choose the tenant — the run's usage is attributed to it." }
+			: writeAttrsOrSuperAdmin(session, 'job_designer'),
+	);
 
 	async function start() {
+		if (scope === 'tenant' && !tenantId) {
+			error = "Choose the tenant — the run's usage is attributed to it.";
+			return;
+		}
 		busy = true;
 		error = '';
 		try {
@@ -160,7 +171,8 @@
 				<p class="small muted">
 					Range from {est.basis.length
 						? `packaged ${scope} run${est.basis.length > 1 ? 's' : ''} ${est.basis.map((b) => `#${b}`).join(', ')}`
-						: 'a default (no packaged run of this kind yet)'}.
+						: 'a default (no packaged run of this kind yet)'}. The description and the industry/department
+					choices are not part of the range.
 				</p>
 				{#if scope === 'tenant' && !tenantId}
 					<p class="small warn-text">Choose the tenant — the run's usage is attributed to it.</p>
@@ -180,8 +192,8 @@
 			<button
 				class="btn primary"
 				type="button"
-				disabled={busy || writeAttrsOrSuperAdmin(session, 'job_designer').disabled}
-				title={writeAttrsOrSuperAdmin(session, 'job_designer').title}
+				disabled={busy || startGate.disabled}
+				title={startGate.title}
 				onclick={start}
 			>
 				{busy ? 'Starting…' : 'Start run'}

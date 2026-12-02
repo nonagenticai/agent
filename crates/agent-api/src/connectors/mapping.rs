@@ -475,6 +475,22 @@ fn is_decimal(s: &str) -> bool {
         && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// SAP OData V2 dates (`/Date(1791590400000)/`, optionally with a timezone suffix) as RFC 3339.
+fn odata_date(v: &Value) -> Option<String> {
+    let s = match v {
+        Value::String(s) => s.trim(),
+        _ => return None,
+    };
+    let inner = s.strip_prefix("/Date(")?.strip_suffix(")/")?;
+    let end = inner
+        .char_indices()
+        .find(|(_, c)| !(c.is_ascii_digit() || *c == '-'))
+        .map(|(i, _)| i)
+        .unwrap_or(inner.len());
+    let ms: i64 = inner[..end].parse().ok()?;
+    DateTime::<Utc>::from_timestamp_millis(ms).map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
 fn iso_date(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => {
@@ -537,6 +553,7 @@ fn apply_scalar(
             _ => return Err(fail()),
         },
         "iso_date" => Value::String(iso_date(&v).ok_or_else(fail)?),
+        "odata_date" => Value::String(odata_date(&v).ok_or_else(fail)?),
         "enum_map" => {
             let key = match &v {
                 Value::String(s) => s.clone(),
@@ -593,8 +610,8 @@ fn apply(t: &str, v: Value, status_map: &[StatusMapEntry], field: &str) -> Resul
             },
             other => other,
         }),
-        "trim" | "lowercase" | "uppercase" | "to_int" | "to_decimal" | "iso_date" | "enum_map"
-        | "mask_last4" => match v {
+        "trim" | "lowercase" | "uppercase" | "to_int" | "to_decimal" | "iso_date"
+        | "odata_date" | "enum_map" | "mask_last4" => match v {
             Value::Array(items) => items
                 .into_iter()
                 .map(|x| apply_scalar(t, x, status_map, field))
@@ -1243,6 +1260,32 @@ mod tests {
         let err = extract(&o, &BTreeMap::new(), &ok(200, json!({"stdout": "email:x"})))
             .expect_err("lowercase key is not a transform");
         assert_eq!(err.code, "connector_misconfigured");
+    }
+
+    #[test]
+    fn odata_date_reads_sap_odata_dates() {
+        // SAP OData V2 dates are `/Date(<epoch ms>)/`, optionally with a timezone suffix.
+        assert_eq!(
+            odata_date(&json!("/Date(1791590400000)/")).as_deref(),
+            Some("2026-10-10T00:00:00Z")
+        );
+        assert_eq!(
+            odata_date(&json!("/Date(1791590400000+0000)/")).as_deref(),
+            Some("2026-10-10T00:00:00Z")
+        );
+        assert!(odata_date(&json!("2026-10-03")).is_none());
+        let mut o = op("/v1/orders", "");
+        o.field_map = vec![fm("$.d.DeliveryDate", "expected_window", "odata_date")];
+        let out = extract(
+            &o,
+            &BTreeMap::new(),
+            &ok(200, json!({"d": {"DeliveryDate": "/Date(1791590400000)/"}})),
+        )
+        .expect("extract");
+        assert_eq!(
+            out.get("expected_window"),
+            Some(&json!("2026-10-10T00:00:00Z"))
+        );
     }
 
     #[test]

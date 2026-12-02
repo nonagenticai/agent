@@ -218,7 +218,7 @@
 </PageHead>
 
 {#if !admin}
-	<p class="note">You can look but not change: claim, replay and discard need the tenant_admin role.</p>
+	<p class="note">You can look but not change: claim, replay and discard need the operator role.</p>
 {/if}
 
 <LoadState
@@ -691,7 +691,7 @@
 			>
 				Discard
 			</button>
-			<a class="btn sm" href={jobPath(app.job, `/cases/${encodeURIComponent(d.envelope.correlation_id)}`)}>
+			<a class="btn sm" href={jobPath(app.job, `/cases/${encodeURIComponent(entryCaseId(d))}`)}>
 				Open case
 			</a>
 		</div>

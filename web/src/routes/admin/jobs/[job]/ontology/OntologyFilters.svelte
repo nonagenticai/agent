@@ -109,7 +109,12 @@
 				<option value="all">Every activity (whole ontology)</option>
 				{#each spaces as s (s.key)}<option value={s.key}>{s.label} ({s.key})</option>{/each}
 			</select>
-			<label class="check">
+			<label
+				class="check"
+				title={hiddenCount === 0
+					? 'No entities are hidden in this ontology'
+					: 'Show entities hidden from the effective ontology'}
+			>
 				<input type="checkbox" bind:checked={filter.showHidden} disabled={hiddenCount === 0} /> Show hidden ({hiddenCount})
 			</label>
 		</div>

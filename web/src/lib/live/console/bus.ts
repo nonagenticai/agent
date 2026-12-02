@@ -287,7 +287,12 @@ export function matches(e: BusEvent, f: ConsoleFilter, envOfCase: Map<string, st
 	if (f.badOnly && !isBad(e)) return false;
 	if (f.env && (envOf(e) || envOfCase.get(e.envelope.correlation_id) || '') !== f.env) return false;
 	const q = f.text.trim().toLowerCase();
-	if (q && !`${e.envelope.topic} ${e.envelope.correlation_id} ${summary(e)}`.toLowerCase().includes(q))
+	// The rows render the activity sentence (`plain`) beside the topic and the summary; the search
+	// must match what the operator can read, not only the topic, the case id and the summary.
+	if (
+		q &&
+		!`${e.envelope.topic} ${e.envelope.correlation_id} ${plain(e)} ${summary(e)}`.toLowerCase().includes(q)
+	)
 		return false;
 	return true;
 }

@@ -74,7 +74,7 @@
 			<label class="j9try-field">
 				<span class="small">{f.label} <span class="mono muted">{f.key}</span></span>
 				{#if f.kind === 'choice'}
-					<select class="input" bind:value={facts[f.key]}>
+					<select class="input" bind:value={facts[f.key]} onchange={() => (picked = null)}>
 						{#each f.options ?? [] as o (o)}<option value={o}>{o}</option>{/each}
 					</select>
 				{:else}
@@ -83,6 +83,7 @@
 						type={f.kind === 'date' ? 'date' : 'text'}
 						inputmode={f.kind === 'number' ? 'decimal' : undefined}
 						bind:value={facts[f.key]}
+						oninput={() => (picked = null)}
 					/>
 				{/if}
 			</label>

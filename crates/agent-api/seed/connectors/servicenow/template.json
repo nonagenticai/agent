@@ -1,0 +1,864 @@
+{
+  "key": "servicenow",
+  "ops": [
+    {
+      "path": "/api/now/table/incident/{{canonical.case_id}}?sysparm_fields=sys_id,state",
+      "verb": "comment",
+      "method": "PATCH",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"comments\":\"{{canonical.comment}}\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "result": {
+              "state": "2",
+              "sys_id": "9d385017c611228701d22104cc95c371"
+            }
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After (rate limit rule)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (ACL / role)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 \"No Record found\""
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.result.state",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "open"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "6",
+          "canonical": "resolved"
+        },
+        {
+          "system": "7",
+          "canonical": "closed"
+        },
+        {
+          "system": "8",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "sys_journal_field (element_id = case_id, element = comments, value = body) by the integration user since the step began",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/api/now/table/incident?sysparm_exclude_reference_link=true",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"short_description\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"caller_id\":\"{{env.requester_id}}\",\"assignment_group\":\"{{env.assignment_group_id}}\",\"correlation_id\":\"{{step.idempotency_key}}\",\"correlation_display\":\"agent\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "result": {
+              "state": "1",
+              "number": "INC0010042",
+              "sys_id": "9d385017c611228701d22104cc95c371",
+              "correlation_id": "stp_7c1e\u2026",
+              "sys_updated_on": "2026-10-19 14:02:11",
+              "short_description": "VPN token rejected after phone swap"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After (rate limit rule)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (ACL / role)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 \"No Record found\""
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.result.sys_id",
+          "field": "case_id"
+        },
+        {
+          "path": "$.result.state",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "open"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "6",
+          "canonical": "resolved"
+        },
+        {
+          "system": "7",
+          "canonical": "closed"
+        },
+        {
+          "system": "8",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "incident.correlation_id = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/now/table/incident?sysparm_exclude_reference_link=true",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"short_description\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"caller_id\":\"{{env.requester_id}}\",\"assignment_group\":\"{{env.assignment_group_id}}\",\"correlation_id\":\"{{step.idempotency_key}}\",\"correlation_display\":\"agent\"}",
+      "variant": "incident",
+      "fixtures": [
+        {
+          "body": {
+            "result": {
+              "state": "1",
+              "number": "INC0010042",
+              "sys_id": "9d385017c611228701d22104cc95c371",
+              "correlation_id": "stp_7c1e\u2026",
+              "sys_updated_on": "2026-10-19 14:02:11",
+              "short_description": "VPN token rejected after phone swap"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After (rate limit rule)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (ACL / role)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 \"No Record found\""
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.result.sys_id",
+          "field": "case_id"
+        },
+        {
+          "path": "$.result.state",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "open"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "6",
+          "canonical": "resolved"
+        },
+        {
+          "system": "7",
+          "canonical": "closed"
+        },
+        {
+          "system": "8",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "incident.correlation_id = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/now/table/incident?sysparm_exclude_reference_link=true",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"short_description\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"caller_id\":\"{{env.requester_id}}\",\"assignment_group\":\"{{env.assignment_group_id}}\",\"category\":\"{{env.service_request_category}}\",\"correlation_id\":\"{{step.idempotency_key}}\",\"correlation_display\":\"agent\"}",
+      "variant": "service_request",
+      "fixtures": [
+        {
+          "body": {
+            "result": {
+              "state": "1",
+              "number": "INC0010042",
+              "sys_id": "9d385017c611228701d22104cc95c371",
+              "correlation_id": "stp_7c1e\u2026",
+              "sys_updated_on": "2026-10-19 14:02:11",
+              "short_description": "VPN token rejected after phone swap"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After (rate limit rule)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (ACL / role)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 \"No Record found\""
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.result.sys_id",
+          "field": "case_id"
+        },
+        {
+          "path": "$.result.state",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "open"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "6",
+          "canonical": "resolved"
+        },
+        {
+          "system": "7",
+          "canonical": "closed"
+        },
+        {
+          "system": "8",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "incident.correlation_id = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/now/table/incident/{{canonical.case_id}}?sysparm_display_value=all&sysparm_exclude_reference_link=true&sysparm_fields=sys_id,number,state,sys_updated_on,assigned_to",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "result": {
+              "state": {
+                "value": "2",
+                "display_value": "In Progress"
+              },
+              "number": {
+                "value": "INC0010042",
+                "display_value": "INC0010042"
+              },
+              "sys_id": {
+                "value": "9d385017c611228701d22104cc95c371",
+                "display_value": "9d385017c611228701d22104cc95c371"
+              },
+              "assigned_to": {
+                "value": "46d44a23a9fe19810012d100cca80666",
+                "display_value": "Beth Anglin"
+              },
+              "sys_updated_on": {
+                "value": "2026-10-19 14:02:11",
+                "display_value": "2026-10-19 16:02:11"
+              }
+            }
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After (rate limit rule)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (ACL / role)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 \"No Record found\""
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.result.state.value",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "open"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "6",
+          "canonical": "resolved"
+        },
+        {
+          "system": "7",
+          "canonical": "closed"
+        },
+        {
+          "system": "8",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/now/table/kb_knowledge?sysparm_query=workflow_state=published^123TEXTQUERY321={{canonical.query}}&sysparm_fields=number,short_description,text&sysparm_limit=5",
+      "verb": "search",
+      "method": "GET",
+      "object": "knowledge",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "result": [
+              {
+                "text": "<p>Open the Authenticator app\u2026</p>",
+                "number": "KB0010001",
+                "short_description": "Re-enrol your VPN token"
+              }
+            ]
+          },
+          "name": "knowledge.search ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After (rate limit rule)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (ACL / role)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 \"No Record found\""
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.result[*].text",
+          "field": "passages"
+        },
+        {
+          "path": "$.result[*].number",
+          "field": "citations"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/now/table/sys_user/{{canonical.party_id}}?sysparm_fields=sys_id,name,email,mobile_phone,vip",
+      "verb": "read",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "result": {
+              "vip": "false",
+              "name": "Ravi Menon",
+              "email": "Ravi.Menon@northwind.example",
+              "sys_id": "62826bf03710200044e0bfc8bcbe5df1",
+              "mobile_phone": "+44 20 7946 0018"
+            }
+          },
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After (rate limit rule)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (ACL / role)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 \"No Record found\""
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.result.name",
+          "field": "name"
+        },
+        {
+          "path": "$.result.email",
+          "field": "email",
+          "transform": "lowercase"
+        },
+        {
+          "path": "$.result.mobile_phone",
+          "field": "phone"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "itsd",
+  "label": "ServiceNow",
+  "status": "draft",
+  "vendor": "ServiceNow",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "oauth2_client_credentials",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "OAuth client credentials: POST <instance_url>/oauth_token.do (client id/secret in the body) with an OAuth Application Registry entry whose client-credentials user has itil + catalog roles \u00b7 Basic auth of an integration user is the alternative (auth_kind basic)",
+  "auth_params": {
+    "token_url_template": "{{config.instance_url}}/oauth_token.do"
+  },
+  "description": "Table API: incident create/read/comment, sys_user lookup, kb_knowledge search. ITSD is the most repeated job in the evidence. case_id is the incident sys_id (the INC number is not a B6 output). case.create{service_request} files an incident with env service_request_category: a real catalog request (sc_request / RITM via order_now) has its own state model and is not readable through case.read. case.comment writes the customer-visible comments journal. access_grant.create (sc_req_item) is not offered: B6 access_grant.create takes resource/role/period but no grantee, and an RITM without requested_for is raised for the integration user. Idempotency writes the step key into correlation_id. State 1/2/3/6/7/8 = New/In Progress/On Hold/Resolved/Closed/Canceled.",
+  "system_class": "ITSM",
+  "alt_transport": null,
+  "vendor_api_pin": "Table API (Xanadu/Yokohama)",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "per-instance REST rate limit rules (hourly, per user/role); 429 + Retry-After when exceeded",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "https://northwind-dev.service-now.com",
+      "name": "instance_url",
+      "label": "Instance URL",
+      "secret": false
+    },
+    {
+      "name": "client_id",
+      "label": "Client ID",
+      "secret": false
+    },
+    {
+      "name": "client_secret",
+      "label": "Client secret",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

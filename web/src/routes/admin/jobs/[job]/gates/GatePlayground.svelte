@@ -54,6 +54,8 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let result = $state<GateEvaluation | null>(null);
+	/** A tool-point run evaluates the named tool; without one the request would run blank. */
+	const needsTool = $derived(point === 'tool' && !tool.trim());
 
 	// A design change elsewhere on the page (a saved refinement) makes the last result stale.
 	$effect(() => {
@@ -69,6 +71,11 @@
 	}
 	async function run(e?: SubmitEvent) {
 		e?.preventDefault();
+		if (needsTool) {
+			result = null;
+			error = 'Enter the tool name this request would call.';
+			return;
+		}
 		busy = true;
 		error = null;
 		try {
@@ -126,7 +133,14 @@
 			placeholder={point === 'response' ? 'A draft reply the bot would send' : 'A customer message'}
 			bind:value={text}></textarea>
 		<div class="gp-row">
-			<button type="submit" class="btn primary sm" disabled={busy || !text.trim()}>Evaluate</button>
+			<button
+				type="submit"
+				class="btn primary sm"
+				disabled={busy || !text.trim() || needsTool}
+				title={needsTool ? 'Enter the tool name this request would call.' : undefined}
+			>
+				Evaluate
+			</button>
 			<span class="muted gp-samples-l">Samples:</span>
 			{#each SAMPLES as s (s.label)}
 				<button type="button" class="btn sm" disabled={busy} onclick={() => sample(s)}>{s.label}</button>

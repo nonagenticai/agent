@@ -197,11 +197,11 @@
 
 	const stageIndex = (r: JobBoardRow) => STAGES.findIndex((s) => s.key === jobStage(r));
 	const STAGE_VARIANT = { draft: 'muted', ready: 'accent', released: 'warn', serving: 'ok' } as const;
-	/** D59/D60 names of the selection keys; region is a placeholder (recorded, selects nothing). */
+	/** D59/D60 names of the selection keys; a region selects its sub-layers (D111), it is not a placeholder. */
 	const DIM_LABEL: Record<string, string> = {
 		area: 'areas',
 		channel: 'channels',
-		region: 'region (placeholder)',
+		region: 'region',
 	};
 	const dimLabel = (k: string) => DIM_LABEL[k] ?? k.replaceAll('_', ' ');
 	const delta = (now: number | null, prev: number | null | undefined) =>
@@ -562,6 +562,7 @@
 								class="input"
 								value={industries.find((i) => i.key === industry)?.label ?? industry}
 								disabled
+								title="Your company's industry is already set; it cannot be changed here."
 								data-testid="scratch-industry"
 							/>
 						{/if}

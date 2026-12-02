@@ -178,7 +178,10 @@
 			});
 			// D93 (U-07): a slot save updates the tenant's catalogue; every job pinning the old model gets a model change.
 			toast(
-				`Saved: ${s.label} slot, live-tested (v${s.version}). Jobs using the old model get a model change — see Model changes.`,
+				`Saved: ${s.label} slot, live-tested (v${s.version}).` +
+					((s.model ?? '') !== (cur.model ?? '')
+						? ' Jobs using the old model get a model change — see Model changes.'
+						: ''),
 			);
 			tick++;
 			open = false;

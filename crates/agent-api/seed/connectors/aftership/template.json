@@ -1,0 +1,153 @@
+{
+  "key": "aftership",
+  "ops": [
+    {
+      "path": "/tracking/2026-07/trackings?tracking_numbers={{canonical.tracking_ref}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "delivery",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "by_tracking_ref",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "trackings": [
+                {
+                  "tag": "InTransit",
+                  "slug": "dhl",
+                  "checkpoints": [
+                    {
+                      "tag": "InTransit",
+                      "message": "Departed the facility",
+                      "checkpoint_time": "2026-12-02T07:00:00Z"
+                    }
+                  ],
+                  "expected_delivery": "2026-12-05T10:00:00Z"
+                }
+              ]
+            }
+          },
+          "name": "delivery.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "not_found",
+          "system": "meta.code 4004"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.trackings[0].tag",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.data.trackings[0].slug",
+          "field": "carrier"
+        },
+        {
+          "path": "$.data.trackings[0].expected_delivery",
+          "field": "expected_window",
+          "transform": "iso_date"
+        },
+        {
+          "path": "$.data.trackings[0].checkpoints",
+          "field": "events"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "InTransit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "Delivered",
+          "canonical": "delivered"
+        },
+        {
+          "system": "AvailableForPickup",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "Exception",
+          "canonical": "problem"
+        }
+      ],
+      "timeout_ms": 4000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "AfterShip tracking",
+  "status": "active",
+  "vendor": "AfterShip",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "api_key_header",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "header as-api-key",
+  "auth_params": {},
+  "description": "delivery.read enrichment for shops without carrier tracking (WooCommerce).",
+  "system_class": "Delivery tracking",
+  "alt_transport": null,
+  "vendor_api_pin": "path version 2026-07",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "GET 5 rps",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "name": "api_key",
+      "label": "API key (as-api-key)",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

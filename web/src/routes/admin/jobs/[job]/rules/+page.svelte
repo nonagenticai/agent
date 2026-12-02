@@ -57,6 +57,7 @@
 		editing = r;
 		draft = Object.fromEntries(r.values.map((v) => [v.key, v.value ?? '']));
 		impact = [];
+		impactErr = '';
 		valuesOpen = true;
 	}
 	const draftValues = () =>
@@ -64,6 +65,7 @@
 
 	type Impact = { case_id: string; before: RuleEvaluation; after: RuleEvaluation };
 	let impact = $state<Impact[]>([]);
+	let impactErr = $state('');
 	let impactSeq = 0;
 	$effect(() => {
 		const r = editing;
@@ -80,9 +82,15 @@
 						after: await api().evaluateRule(r.id, d.facts, values, d.at),
 					})),
 				);
-				if (seq === impactSeq) impact = rows;
-			} catch {
-				if (seq === impactSeq) impact = [];
+				if (seq === impactSeq) {
+					impact = rows;
+					impactErr = '';
+				}
+			} catch (e) {
+				if (seq === impactSeq) {
+					impact = [];
+					impactErr = e instanceof Error ? e.message : 'Could not re-check recent decisions.';
+				}
 			}
 		}, 150);
 		return () => clearTimeout(t);
@@ -227,8 +235,8 @@
 					? 'is a placeholder'
 					: 'are placeholders'}"
 			>
-				A rule without values cannot be evaluated: the agent hands those cases to a person. This blocks
-				<a href="{base}/readiness">Readiness</a> (go-live), not apply.
+				A rule without values still runs in Try it as a dry run, but every real case goes to a person: the
+				agent does not decide. This blocks <a href="{base}/readiness">Readiness</a> (go-live), not apply.
 			</Callout>
 		{/if}
 		<div class="j9rules" data-testid="business-rules">
@@ -314,7 +322,11 @@
 						the new value.
 					</li>
 				</ul>
-				{#if impact.length}
+				{#if impactErr}
+					<Callout kind="err" title="Could not re-check recent decisions">
+						<span>{impactErr}</span>
+					</Callout>
+				{:else if impact.length}
 					<div class="small muted">Recent decisions, re-checked with these values:</div>
 					<ul class="j9impact-rows">
 						{#each impact as row (row.case_id)}

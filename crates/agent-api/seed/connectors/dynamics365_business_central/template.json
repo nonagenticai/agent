@@ -1,0 +1,506 @@
+{
+  "key": "dynamics365_business_central",
+  "ops": [
+    {
+      "path": "/v2.0/{{config.tenant_id}}/{{config.environment}}/api/v2.0/companies({{config.company_id}})/salesInvoices?$filter=orderId eq {{canonical.order_id}}&$select=id,number,invoiceDate&$top=1",
+      "verb": "read",
+      "method": "GET",
+      "object": "document",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "invoice",
+      "fixtures": [
+        {
+          "body": {
+            "value": [
+              {
+                "id": "9f3c\u2026",
+                "number": "S-INV103058",
+                "invoiceDate": "2026-10-03"
+              }
+            ]
+          },
+          "name": "document.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.value[0].invoiceDate",
+          "field": "issue_date",
+          "transform": "iso_date"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/v2.0/{{config.tenant_id}}/{{config.environment}}/api/v2.0/companies({{config.company_id}})/salesOrders?$filter=customerNumber eq '{{canonical.party_id}}'&$orderby=orderDate desc&$top=20",
+      "verb": "list",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "value": [
+              {
+                "id": "5d115c9c-44e3-ea11-bb43-000d3a2feca1",
+                "number": "S-ORD101042",
+                "status": "Open",
+                "orderDate": "2026-10-02",
+                "customerNumber": "C00017",
+                "totalAmountIncludingTax": 189
+              }
+            ]
+          },
+          "name": "order.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.value[*].id",
+          "field": "order_id"
+        },
+        {
+          "path": "$.value[*].status",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.value[*].orderDate",
+          "field": "placed_at",
+          "transform": "iso_date"
+        },
+        {
+          "path": "$.value[*].totalAmountIncludingTax",
+          "field": "total",
+          "transform": "to_decimal"
+        }
+      ],
+      "pagination": "@odata.nextLink (max 3 pages)",
+      "status_map": [
+        {
+          "system": "Draft",
+          "canonical": "quoted"
+        },
+        {
+          "system": "In Review",
+          "canonical": "quoted"
+        },
+        {
+          "system": "Open",
+          "canonical": "processing"
+        },
+        {
+          "system": "Released",
+          "canonical": "processing"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/v2.0/{{config.tenant_id}}/{{config.environment}}/api/v2.0/companies({{config.company_id}})/salesOrders({{canonical.order_id}})?$expand=salesOrderLines",
+      "verb": "read",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "5d115c9c-44e3-ea11-bb43-000d3a2feca1",
+            "email": "r.vandenberg@example.nl",
+            "number": "S-ORD101042",
+            "status": "Released",
+            "orderDate": "2026-10-02",
+            "fullyShipped": false,
+            "customerNumber": "C00017",
+            "shipToPostCode": "3511 ab",
+            "salesOrderLines": [
+              {
+                "quantity": 1,
+                "sequence": 10000,
+                "lineObjectNumber": "LL-THR-0042"
+              }
+            ],
+            "totalAmountIncludingTax": 189
+          },
+          "name": "order.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.status",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.totalAmountIncludingTax",
+          "field": "total",
+          "transform": "to_decimal"
+        },
+        {
+          "path": "$.salesOrderLines",
+          "field": "lines"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Draft",
+          "canonical": "quoted"
+        },
+        {
+          "system": "In Review",
+          "canonical": "quoted"
+        },
+        {
+          "system": "Open",
+          "canonical": "processing"
+        },
+        {
+          "system": "Released",
+          "canonical": "processing"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/v2.0/{{config.tenant_id}}/{{config.environment}}/api/v2.0/companies({{config.company_id}})/customers({{canonical.party_id}})",
+      "verb": "read",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "a1b2c3d4-0000-4000-8000-00000000c017",
+            "type": "Person",
+            "email": "r.vandenberg@example.nl",
+            "number": "C00017",
+            "displayName": "Rianne van den Berg",
+            "phoneNumber": "+31 6 1234 5678"
+          },
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.displayName",
+          "field": "name"
+        },
+        {
+          "path": "$.email",
+          "field": "email",
+          "transform": "lowercase"
+        },
+        {
+          "path": "$.phoneNumber",
+          "field": "phone"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "Dynamics 365 Business Central",
+  "status": "active",
+  "vendor": "Microsoft",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "oauth2_client_credentials",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "client credentials: POST https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token, scope https://api.businesscentral.dynamics.com/.default \u00b7 base URL https://api.businesscentral.dynamics.com",
+  "auth_params": {
+    "scope_template": "https://api.businesscentral.dynamics.com/.default",
+    "token_url_template": "https://login.microsoftonline.com/{{config.tenant_id}}/oauth2/v2.0/token"
+  },
+  "description": "Sales orders, customers and sales invoices over the Business Central API v2.0 (read-only). A fully shipped and invoiced sales order is removed from salesOrders by Business Central; its history is in salesShipments / salesInvoices. The Entra app must be registered in Business Central (Microsoft Entra applications page) with API.ReadWrite.All.",
+  "system_class": "ERP",
+  "alt_transport": null,
+  "vendor_api_pin": "Business Central API v2.0",
+  "rate_limit_model": {
+    "kind": "rpm",
+    "value": "per-environment OData limits (429 + Retry-After)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "name": "tenant_id",
+      "label": "Directory (tenant) ID",
+      "secret": false
+    },
+    {
+      "hint": "production",
+      "name": "environment",
+      "label": "Environment",
+      "secret": false
+    },
+    {
+      "hint": "GET \u2026/api/v2.0/companies \u2192 id",
+      "name": "company_id",
+      "label": "Company ID",
+      "secret": false
+    },
+    {
+      "name": "client_id",
+      "label": "Application (client) ID",
+      "secret": false
+    },
+    {
+      "name": "client_secret",
+      "label": "Client secret",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

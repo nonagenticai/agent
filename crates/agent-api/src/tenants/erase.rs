@@ -312,8 +312,13 @@ pub async fn execute(
     }
 
     let journal = insert_journal(&st, tenant, &plan, &caller).await?;
-    match run(&st, tenant, &plan, &caller).await {
-        Ok(steps) => {
+    // The caller owns the step list so a failure late in the run still journals what was already
+    // destroyed: the error alone cannot tell an operator that the artifacts are gone and the
+    // Keycloak users are gone, but the tenant rows remain.
+    let mut steps = Vec::new();
+    match run(&st, tenant, &plan, &caller, &mut steps).await {
+        Ok(()) => {
+            let steps = Value::Array(steps);
             let body = json!({
                 "tenant_id": tenant,
                 "tenant_name": plan.tenant_name,
@@ -334,7 +339,14 @@ pub async fn execute(
             Ok(Json(body))
         }
         Err(e) => {
-            finish_journal(&st, journal, "failed", Some(&e.to_string()), Value::Null).await?;
+            finish_journal(
+                &st,
+                journal,
+                "failed",
+                Some(&e.to_string()),
+                Value::Array(steps),
+            )
+            .await?;
             let _ = audit::record_platform_alone(
                 &st.db,
                 &Actor::person(&caller),
@@ -357,9 +369,8 @@ async fn run(
     tenant: Uuid,
     plan: &ErasePlan,
     caller: &crate::auth::Caller,
-) -> ApiResult<Value> {
-    let mut steps = Vec::new();
-
+    steps: &mut Vec<Value>,
+) -> ApiResult<()> {
     // 1. The conversation artifacts. The tenant's own stored licence is revoked at offboard, so the purge is
     //    presented with a short-lived bundle token for the `agent` app; the count is the one the plan named.
     let deleted = artifacts_purge(st, tenant, plan.artifact_rows).await?;
@@ -459,7 +470,7 @@ async fn run(
     tx.commit().await?;
     steps.push(json!({"step": "database", "ok": true, "rows": plan.rows}));
 
-    Ok(Value::Array(steps))
+    Ok(())
 }
 
 /// The artifact-service bearer for a tenant being erased: a short-lived bundle token for the `agent`

@@ -1,0 +1,678 @@
+{
+  "key": "erpnext",
+  "ops": [
+    {
+      "path": "/api/resource/Delivery Note?filters=[[\"Delivery Note Item\",\"against_sales_order\",\"=\",\"{{canonical.order_id}}\"],[\"docstatus\",\"!=\",2]]&fields=[\"name\",\"status\",\"transporter_name\",\"lr_no\",\"lr_date\"]&order_by=posting_date desc&limit_page_length=1",
+      "verb": "read",
+      "method": "GET",
+      "object": "delivery",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": [
+              {
+                "name": "MAT-DN-2026-00031",
+                "lr_no": "3SLLMN0012876",
+                "status": "To Bill",
+                "lr_date": "2026-10-05",
+                "transporter_name": "PostNL"
+              }
+            ]
+          },
+          "name": "delivery.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data[0].status",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.data[0].transporter_name",
+          "field": "carrier"
+        },
+        {
+          "path": "$.data[0].lr_no",
+          "field": "tracking_ref"
+        },
+        {
+          "path": "$.data[0].lr_date",
+          "field": "expected_window",
+          "transform": "iso_date"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Draft",
+          "canonical": "created"
+        },
+        {
+          "system": "To Bill",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "Completed",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "Return Issued",
+          "canonical": "problem"
+        },
+        {
+          "system": "Closed",
+          "canonical": "in_transit"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/resource/Sales Invoice?filters=[[\"Sales Invoice Item\",\"sales_order\",\"=\",\"{{canonical.order_id}}\"],[\"docstatus\",\"=\",1]]&fields=[\"name\",\"posting_date\"]&limit_page_length=1",
+      "verb": "read",
+      "method": "GET",
+      "object": "document",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "invoice",
+      "fixtures": [
+        {
+          "body": {
+            "data": [
+              {
+                "name": "ACC-SINV-2026-00058",
+                "posting_date": "2026-10-03"
+              }
+            ]
+          },
+          "name": "document.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data[0].posting_date",
+          "field": "issue_date",
+          "transform": "iso_date"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/resource/Sales Order?filters=[[\"customer\",\"=\",\"{{canonical.party_id}}\"]]&fields=[\"name\",\"status\",\"transaction_date\",\"grand_total\"]&order_by=transaction_date desc&limit_page_length=20",
+      "verb": "list",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": [
+              {
+                "name": "SAL-ORD-2026-00042",
+                "status": "To Deliver and Bill",
+                "grand_total": 189,
+                "transaction_date": "2026-10-02"
+              }
+            ]
+          },
+          "name": "order.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data[*].name",
+          "field": "order_id"
+        },
+        {
+          "path": "$.data[*].status",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.data[*].transaction_date",
+          "field": "placed_at",
+          "transform": "iso_date"
+        },
+        {
+          "path": "$.data[*].grand_total",
+          "field": "total",
+          "transform": "to_decimal"
+        }
+      ],
+      "pagination": "offset: limit_start += limit_page_length (max 3 pages)",
+      "status_map": [
+        {
+          "system": "Draft",
+          "canonical": "quoted"
+        },
+        {
+          "system": "On Hold",
+          "canonical": "problem"
+        },
+        {
+          "system": "To Deliver and Bill",
+          "canonical": "processing"
+        },
+        {
+          "system": "To Deliver",
+          "canonical": "processing"
+        },
+        {
+          "system": "To Bill",
+          "canonical": "delivered"
+        },
+        {
+          "system": "Completed",
+          "canonical": "delivered"
+        },
+        {
+          "system": "Cancelled",
+          "canonical": "cancelled"
+        },
+        {
+          "system": "Closed",
+          "canonical": "cancelled"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/resource/Sales Order/{{canonical.order_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "SAL-ORD-2026-00042",
+              "items": [
+                {
+                  "qty": 1,
+                  "rate": 189,
+                  "item_code": "LL-THR-0042",
+                  "item_name": "Linen throw, sand"
+                }
+              ],
+              "status": "To Deliver and Bill",
+              "currency": "EUR",
+              "customer": "Lumen & Loom B.V.",
+              "grand_total": 189,
+              "contact_email": "R.vandenberg@example.nl",
+              "delivery_date": "2026-10-09",
+              "transaction_date": "2026-10-02"
+            }
+          },
+          "name": "order.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.status",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$.data.grand_total",
+          "field": "total",
+          "transform": "to_decimal"
+        },
+        {
+          "path": "$.data.items",
+          "field": "lines"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "Draft",
+          "canonical": "quoted"
+        },
+        {
+          "system": "On Hold",
+          "canonical": "problem"
+        },
+        {
+          "system": "To Deliver and Bill",
+          "canonical": "processing"
+        },
+        {
+          "system": "To Deliver",
+          "canonical": "processing"
+        },
+        {
+          "system": "To Bill",
+          "canonical": "delivered"
+        },
+        {
+          "system": "Completed",
+          "canonical": "delivered"
+        },
+        {
+          "system": "Cancelled",
+          "canonical": "cancelled"
+        },
+        {
+          "system": "Closed",
+          "canonical": "cancelled"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/resource/Customer/{{canonical.party_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "CUST-00017",
+              "email_id": "r.vandenberg@example.nl",
+              "mobile_no": "+31 6 1234 5678",
+              "customer_name": "Rianne van den Berg",
+              "customer_type": "Individual"
+            }
+          },
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 DuplicateEntryError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.customer_name",
+          "field": "name"
+        },
+        {
+          "path": "$.data.email_id",
+          "field": "email",
+          "transform": "lowercase"
+        },
+        {
+          "path": "$.data.mobile_no",
+          "field": "phone"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "ERPNext",
+  "status": "active",
+  "vendor": "Frappe",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "api_key_header",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "Authorization: token <api_key>:<api_secret> (a dedicated read-only user) \u00b7 optional Host: <site_host>",
+  "auth_params": {
+    "header": "Authorization",
+    "value_template": "token {{secret.api_key}}:{{secret.api_secret}}"
+  },
+  "description": "Sales Order list/read, Customer, Delivery Note and Sales Invoice lookups over /api/resource (read-only). ERPNext has no proof-of-delivery state: a submitted Delivery Note maps to in_transit, never delivered. Closed sales orders map to cancelled (no further deliveries). Invoice url is not mapped (the PDF is a separate print-format call).",
+  "system_class": "ERP",
+  "alt_transport": null,
+  "vendor_api_pin": "/api/resource (ERPNext v15)",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "site-dependent (Frappe Cloud plan or bench rate_limit; declare per instance)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "User settings \u2192 API access \u2192 Generate keys",
+      "name": "api_key",
+      "label": "API key",
+      "secret": true
+    },
+    {
+      "hint": "shown once, when the keys are generated",
+      "name": "api_secret",
+      "label": "API secret",
+      "secret": true
+    },
+    {
+      "hint": "only when the site name differs from the base URL host",
+      "name": "site_host",
+      "label": "Site host (optional)",
+      "secret": false
+    }
+  ],
+  "platform_connector": false
+}

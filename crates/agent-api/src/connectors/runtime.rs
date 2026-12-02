@@ -26,7 +26,7 @@
 //! registration line in the runner.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -423,6 +423,43 @@ fn op_error(e: &OpError, secrets: &[String]) -> OpOutcome {
     OpOutcome::error(e.code, scrub_detail(&e.detail, secrets))
 }
 
+/// How long before a stored authorization-code access token's expiry it is refreshed: a token closer than this to
+/// expiry is refreshed before the call rather than risk the call racing the expiry.
+const REFRESH_MARGIN_SECS: i64 = 60;
+
+/// Epoch seconds of a stored `token_expires_at` (a JSON number or a decimal string).
+fn epoch_secs(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Now as epoch seconds (the clock a stored `token_expires_at` is compared against).
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Whether a stored credential's `access_token` lives more than [`REFRESH_MARGIN_SECS`] beyond now. A missing or
+/// empty token, or a missing/unreadable expiry, is not live: the token is refreshed.
+fn access_token_is_live(secret: Option<&Map<String, Value>>) -> bool {
+    let Some(secret) = secret else {
+        return false;
+    };
+    let has_token = secret
+        .get("access_token")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    has_token
+        && secret
+            .get("token_expires_at")
+            .and_then(epoch_secs)
+            .is_some_and(|at| at.saturating_sub(unix_now()) > REFRESH_MARGIN_SECS)
+}
+
 /// The published prod route of `operation` (`object.verb{variant}`): its own route, else its `*` route.
 fn live_target(routes: &[OperationRoute], operation: &str) -> Option<RouteTarget> {
     let op = parse_op_key(operation);
@@ -569,6 +606,97 @@ impl ConnectorExecutor {
             .map_err(|e| op_error(&e, &[]))
     }
 
+    /// Ensure an `oauth2_authorization_code` instance carries a live stored access token: one that exists and is
+    /// more than [`REFRESH_MARGIN_SECS`] from expiry is used as-is; otherwise one `refresh_token` grant is made and
+    /// the new token — with any rotated refresh token — is written back. The token endpoint is remote, so the
+    /// refresh runs with no transaction open, and the write lands in a NEW short tenant-scoped transaction against
+    /// the SAME `credential_version` (the in-process token-cache key must survive). A refresh failure is the call's
+    /// outcome with the instance id set.
+    #[allow(clippy::result_large_err)]
+    async fn ensure_authorization_code_token(
+        &self,
+        tenant: Uuid,
+        l: &mut Loaded,
+    ) -> Result<(), OpOutcome> {
+        if access_token_is_live(l.secret.as_ref()) {
+            return Ok(());
+        }
+        let id = l.inst.id.clone();
+        let with_instance = |mut o: OpOutcome| {
+            o.instance_id = Some(id.clone());
+            o
+        };
+        let scrub = l
+            .secret
+            .as_ref()
+            .map(|s| {
+                auth::secret_strings(&CallSecrets {
+                    config: Map::new(),
+                    secret: s.clone(),
+                })
+            })
+            .unwrap_or_default();
+        let auth_spec = AuthSpec {
+            kind: AuthKind::Oauth2AuthorizationCode,
+            params: l.tpl.auth_params.clone(),
+        };
+        let secrets = CallSecrets {
+            config: l.inst.env_map(),
+            secret: l.secret.clone().unwrap_or_default(),
+        };
+        let timeout = Duration::from_millis(l.top.timeout_ms.clamp(100, 30_000));
+        let refreshed = auth::refresh_authorization_code(
+            &self.st.connectors,
+            tenant,
+            &auth_spec,
+            &secrets,
+            timeout,
+        )
+        .await
+        .map_err(|e| with_instance(op_error(&e, &scrub)))?;
+        // `ttl` is already the cache-safe lifetime (`expires_in` minus 60 s); it is what the stored expiry records.
+        let expires_at = unix_now()
+            .saturating_add(i64::try_from(refreshed.ttl.as_secs()).unwrap_or(i64::MAX))
+            .to_string();
+        let mut updates = Map::new();
+        updates.insert(
+            "access_token".to_owned(),
+            Value::String(refreshed.access_token.clone()),
+        );
+        updates.insert(
+            "token_expires_at".to_owned(),
+            Value::String(expires_at.clone()),
+        );
+        if let Some(rotated) = &refreshed.refresh_token {
+            updates.insert("refresh_token".to_owned(), Value::String(rotated.clone()));
+        }
+        let mut tx = tenancy::begin_scoped(&self.st.db, tenant)
+            .await
+            .map_err(|e| with_instance(from_api(&e)))?;
+        custody::update_secret_fields(
+            &mut tx,
+            self.st.tenant_keyring.as_deref(),
+            tenant,
+            &l.inst.id,
+            &updates,
+        )
+        .await
+        .map_err(|e| with_instance(from_api(&e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| with_instance(from_api(&ApiError::from(e))))?;
+        let secret = l.secret.get_or_insert_with(Map::new);
+        secret.insert(
+            "access_token".to_owned(),
+            Value::String(refreshed.access_token),
+        );
+        secret.insert("token_expires_at".to_owned(), Value::String(expires_at));
+        if let Some(rotated) = refreshed.refresh_token {
+            secret.insert("refresh_token".to_owned(), Value::String(rotated));
+        }
+        Ok(())
+    }
+
     /// Instance, template, op, overrides and credential, in one tenant-scoped transaction (closed before the
     /// upstream call). Prod reads the job's current release snapshot first (no release → `no_release`).
     // `Err` is the call's final outcome (an early answer, not an error type); it is built once per call.
@@ -622,6 +750,16 @@ impl ConnectorExecutor {
                     l.secret
                         .get_or_insert_with(Map::new)
                         .insert("licence_token".to_owned(), Value::String(token));
+                }
+                // An authorization-code instance presents its STORED access token; refresh it when it is missing or
+                // within a minute of expiry. `l.secret` is `Some` only for a credential-bearing load: a stub replays
+                // fixtures and a platform instance has no tenant credential, and neither may touch the network.
+                if with_secret
+                    && l.secret.is_some()
+                    && l.tpl.auth_kind == AuthKind::Oauth2AuthorizationCode
+                {
+                    self.ensure_authorization_code_token(req.tenant_id, &mut l)
+                        .await?;
                 }
                 Ok(l)
             }

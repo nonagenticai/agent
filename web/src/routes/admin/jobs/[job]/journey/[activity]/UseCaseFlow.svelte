@@ -17,7 +17,8 @@
 		</ul>
 		<p class="j5-foot">
 			{#if slots.length}
-				Needs <b class="mono">{slots.join(', ')}</b> — asked for if the message does not contain it.
+				Needs <b class="mono">{slots.join(', ')}</b> — resolved from the customer's own order and case data; the
+				agent never asks for it.
 			{:else}
 				No details needed before the agent can act.
 			{/if}

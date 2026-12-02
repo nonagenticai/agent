@@ -1,14 +1,14 @@
 <script lang="ts">
-	// J26 Tasks: the staff inbox of long-running MCP work the agent started. Open tasks are read again every few
-	// seconds while the page is visible and any task is unfinished. Staff answer a task's questions and cancel
-	// tasks; the agent never answers.
+	// J26 Tasks: the staff inbox of long-running MCP work the agent started. The inbox is read again every few
+	// seconds while the page is visible — an empty inbox included, so a task starting later is still noticed — and
+	// Refresh reads it at once. Staff answer a task's questions and cancel tasks; the agent never answers.
 	import { onDestroy } from 'svelte';
 	import { page } from '$app/state';
 	import { api } from '$lib/app.svelte';
 	import { setQuery } from '$lib/query';
 	import { session } from '$lib/auth/session.svelte';
 	import { ApiError } from '$lib/api/errors';
-	import { TASKS_POLL_MS, canAnswerTasks, isTaskTerminal } from '$lib/mcp-tasks/tasks';
+	import { TASKS_POLL_MS, canAnswerTasks } from '$lib/mcp-tasks/tasks';
 	import type { McpTaskView } from '$lib/api/types/mcp-tasks';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Card from '$lib/ui/Card.svelte';
@@ -64,7 +64,9 @@
 		pollErr = '';
 		tasks = items;
 		phase = 'ok';
-		if (items.some((t) => !isTaskTerminal(t.status))) schedule(g, TASKS_POLL_MS);
+		// QU-02: poll on the page's own cadence whether or not a non-terminal task exists — an empty inbox must
+		// notice a task that starts later.
+		schedule(g, TASKS_POLL_MS);
 	}
 
 	function reload() {
@@ -119,6 +121,7 @@
 				<option value="all">All</option>
 			</select>
 		</label>
+		<button class="btn" type="button" onclick={reload}>Refresh</button>
 	{/snippet}
 	{#if phase === 'loading'}
 		<p class="muted">Loading…</p>

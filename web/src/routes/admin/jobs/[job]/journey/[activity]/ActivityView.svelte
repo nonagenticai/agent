@@ -105,6 +105,7 @@
 		{@const a = d.activity}
 		{@const u = d.use_case}
 		{@const progress = towardsTarget(d.metric.current, d.metric.target)}
+		{@const cardNoop = Object.keys(cardPatch(d)).length === 0}
 		<PageHead id="J5" title={a.label} sub="{d.stage.label} stage · {a.actor} activity · {a.key}">
 			{#snippet actions()}
 				<a class="btn" href="{base}/journey">Back to journey</a>
@@ -206,10 +207,7 @@
 					onsubmit={(e) => {
 						e.preventDefault();
 						const patch = cardPatch(d);
-						if (!Object.keys(patch).length) {
-							editingCard = false;
-							return;
-						}
+						if (!Object.keys(patch).length) return;
 						write(
 							() => api().refineJobUseCaseCard(a.key, patch),
 							'Saved to draft: use case card. Test it, then publish.',
@@ -243,7 +241,13 @@
 						<textarea class="input" rows="4" bind:value={cDialogue}></textarea>
 					</label>
 					<div class="row">
-						<button class="btn primary" type="submit" {...writeAttrs(session, 'job_designer')}>
+						<button
+							class="btn primary"
+							type="submit"
+							{...writeAttrs(session, 'job_designer')}
+							disabled={cardNoop}
+							title={cardNoop ? 'No changes to save.' : undefined}
+						>
 							Save card
 						</button>
 						<button class="btn" type="button" onclick={() => (editingCard = false)}>Cancel</button>
@@ -256,6 +260,7 @@
 					class="card j5-rename"
 					onsubmit={(e) => {
 						e.preventDefault();
+						if (!label.trim() || label.trim() === a.label) return;
 						write(
 							() => api().relabelJobActivity(a.key, label),
 							'Saved to draft: new label. Test it, then publish.',
@@ -267,7 +272,17 @@
 						<input class="input" bind:value={label} />
 					</label>
 					<div class="row">
-						<button class="btn primary" type="submit" {...writeAttrs(session, 'job_designer')}>
+						<button
+							class="btn primary"
+							type="submit"
+							{...writeAttrs(session, 'job_designer')}
+							disabled={!label.trim() || label.trim() === a.label}
+							title={!label.trim()
+								? 'Enter a label.'
+								: label.trim() === a.label
+									? 'The label already says this.'
+									: undefined}
+						>
 							Save label
 						</button>
 						{#if a.refinement === 'relabelled'}

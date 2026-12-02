@@ -134,6 +134,9 @@
 		async () => (await api().conflictBoard('open')).open,
 		() => false,
 	);
+	/** The History tab pages the (complete) release list client-side so every release is reachable. */
+	const HISTORY_PAGE = 25;
+	let historyPage = $state(0);
 	function refreshAll() {
 		void target.refresh();
 		void status.refresh();
@@ -213,13 +216,25 @@
 	let editorOpen = $state(false);
 	let editorDirty = $state(false);
 
-	/** `?stale=selection` replays the race where someone saved the selection after this page loaded. */
+	/** `?stale=selection` replays the race where someone saved the selection after this page loaded, ONCE. */
+	let staleOnce = $state(
+		typeof location !== 'undefined' && new URLSearchParams(location.search).get('stale') === 'selection',
+	);
 	function seenAt(t: JobTarget): string | null {
-		const stale =
-			typeof location !== 'undefined' && new URLSearchParams(location.search).get('stale') === 'selection';
-		return stale ? '2026-10-18T07:30:00Z' : t.selection_updated_at;
+		return staleOnce ? '2026-10-18T07:30:00Z' : t.selection_updated_at;
+	}
+	/** The hook is one read: after its refusal (or a reload) it must not poison the next approve. */
+	function clearStale() {
+		if (!staleOnce) return;
+		staleOnce = false;
+		if (typeof window !== 'undefined') {
+			const u = new URL(window.location.href);
+			u.searchParams.delete('stale');
+			window.history.replaceState(window.history.state, '', u);
+		}
 	}
 	function toRefusal(e: unknown, release?: string): Refusal | null {
+		if (e instanceof ApiError && e.code === 'selection_changed') clearStale();
 		if (!(e instanceof ApiError) || e.status === 403) return null;
 		return {
 			code: e.code,
@@ -388,6 +403,14 @@
 	const label = (list: { key: string; label: string }[], k: string | null) =>
 		k == null ? '—' : (list.find((x) => x.key === k)?.label ?? k);
 	const conflictCount = $derived(openCount.value.state === 'ok' ? openCount.value.data : undefined);
+	// Open the section when a conflict first appears; after that the operator may collapse it. The old
+	// `open={conflictsOpen || !!conflictCount}` re-opened it on every render, so it could never be closed.
+	let lastConflictCount = 0;
+	$effect(() => {
+		const n = conflictCount ?? 0;
+		if (n > lastConflictCount) conflictsOpen = true;
+		lastConflictCount = n;
+	});
 	const pageHref = (id: string) => {
 		const p = pageById(id);
 		return p ? { href: hrefOf(p, routesOf(p)[0]!, app.job), title: p.title } : null;
@@ -637,6 +660,7 @@
 					class="btn sm"
 					type="button"
 					onclick={() => {
+						clearStale();
 						refusal = null;
 						refreshAll();
 					}}
@@ -694,12 +718,9 @@
 									{@const unc = uncoveredChip(d.uncovered)}
 									<li data-draft={d.id}>
 										<div class="j14-change-head">
-											<input
-												type="checkbox"
-												class="pick"
-												checked
-												disabled
-												aria-label="Included: {plain(d.label)}"
+											<Chip
+												text="Included"
+												variant="ok"
 												title="Every saved change goes into the next release. Discard it to leave it out."
 											/>
 											<Chip text={AREA[d.area] ?? d.area} />
@@ -783,12 +804,7 @@
 				</LoadState>
 			</Card>
 
-			<details
-				class="conf"
-				data-testid="conflicts-section"
-				open={conflictsOpen || !!conflictCount}
-				ontoggle={(e) => (conflictsOpen = e.currentTarget.open)}
-			>
+			<details class="conf" data-testid="conflicts-section" bind:open={conflictsOpen}>
 				<summary>Conflicts with template updates ({conflictCount ?? 0})</summary>
 				<ConflictsPanel onchange={refreshAll} />
 			</details>
@@ -1022,6 +1038,27 @@
 					<div class="empty" data-testid="no-release">No release yet. Approve one on the Changes tab.</div>
 				{/snippet}
 				{#snippet children(page)}
+					{@const total = page.items.length}
+					{@const start = Math.min(historyPage * HISTORY_PAGE, Math.max(0, total - 1))}
+					{@const shown = page.items.slice(start, start + HISTORY_PAGE)}
+					{#if total > HISTORY_PAGE}
+						<div class="j14-hist-page">
+							<button class="btn sm" type="button" disabled={start === 0} onclick={() => (historyPage -= 1)}>
+								Newer
+							</button>
+							<span class="muted small">
+								Showing {start + 1}–{Math.min(start + HISTORY_PAGE, total)} of {total} releases
+							</span>
+							<button
+								class="btn sm"
+								type="button"
+								disabled={start + HISTORY_PAGE >= total}
+								onclick={() => (historyPage += 1)}
+							>
+								Older
+							</button>
+						</div>
+					{/if}
 					<div class="tbl-wrap">
 						<table class="tbl" data-testid="release-history">
 							<thead>
@@ -1031,7 +1068,7 @@
 								</tr>
 							</thead>
 							<tbody>
-								{#each page.items as r (r.id)}
+								{#each shown as r (r.id)}
 									<tr data-release={r.id} data-state={r.state}>
 										<td>
 											<a class="nowrap" href={jobPath(app.job, `/release/${r.id}`)}>{releaseLabel(r.id)}</a>

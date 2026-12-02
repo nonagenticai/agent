@@ -29,6 +29,25 @@ export const EVAL_MAX_QUESTIONS = 200;
 /** The tenant’s rerank model (its rerank slot, D70) re-scores this many candidates. */
 export const RERANK_CANDIDATES = 8;
 export const BEAM_MAX = 8;
+/** The clamped settings a search preview sends; snapshot them beside its result so later edits do not rewrite it. */
+export function querySettings(
+	topK: unknown,
+	minScore: unknown,
+	beam: unknown,
+): { top_k: number; min_score: number; beam: number } {
+	// Blank or non-numeric input takes the default; a real 0 (or a negative) is a value and clamps to the floor,
+	// so the snapshot reports what the request will actually send rather than silently reverting to a default.
+	const num = (v: unknown, fallback: number): number => {
+		if (v === null || v === undefined || (typeof v === 'string' && v.trim() === '')) return fallback;
+		const n = Number(v);
+		return Number.isFinite(n) ? n : fallback;
+	};
+	return {
+		top_k: Math.min(50, Math.max(1, Math.round(num(topK, 8)))),
+		min_score: Math.min(1, Math.max(0, num(minScore, 0))),
+		beam: Math.min(BEAM_MAX, Math.max(1, Math.round(num(beam, 3)))),
+	};
+}
 export const UPLOAD_MAX_FILES = 20;
 export const UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
 export const UPLOAD_TYPES = ['pdf', 'docx', 'txt', 'md', 'html', 'csv', 'xlsx'] as const;

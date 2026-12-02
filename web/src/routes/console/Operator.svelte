@@ -26,7 +26,7 @@
 		type Phase,
 	} from '$lib/live/console/L1-operator';
 	import { CONSOLE_FRAMES, latestWins } from '$lib/live/console/L1-http';
-	import { watchConversation, watchJob } from '$lib/conversations/feed';
+	import { watchConversation, watchJob, type WatchHandle } from '$lib/conversations/feed';
 	import { CHANNEL_LABEL } from '$lib/conversations/labels';
 	import type { ConversationChannel, ConversationFrame } from '$lib/api/types/conversations';
 	import { workspaceHref } from '$lib/support/links';
@@ -44,7 +44,7 @@
 	let status = $state<FeedStatus>('stopped');
 	let draft = $state<DraftSummary | null>(null);
 	let selectedId = $state<string | null>(null);
-	let show = $state<'all' | 'needs_you' | 'live' | 'staff' | 'done'>('all');
+	let show = $state<'all' | Phase>('all');
 	let env = $state<'all' | 'prod' | 'test'>('all');
 	let pane = $state<'list' | 'detail'>('list');
 	/** The conversation the operator has open (its whole transcript is read). */
@@ -86,13 +86,24 @@
 		}, 250);
 	}
 	// The job's feed: new conversations, customer messages, handovers, owner changes — resubscribed per job.
+	// The two stream handles are kept so "Drop connection" drops the streams that deliver frames, not only
+	// the snapshot feed (the 2026-12 review found the button left both SSE feeds open).
+	let jobWatch: WatchHandle | null = null;
+	let convWatch: WatchHandle | null = null;
 	$effect(() => {
 		void app.job;
-		return watchJob((o) => api().jobEvents(o), { onFrame });
+		const h = watchJob((o) => api().jobEvents(o), { onFrame });
+		jobWatch = h;
+		return () => {
+			jobWatch = null;
+			h();
+		};
 	});
 	/** Simulates a dropped stream (the page's "Drop connection"). */
 	export function drop() {
 		feed.drop();
+		jobWatch?.drop();
+		convWatch?.drop();
 	}
 	$effect(() => {
 		if (!paused && held) {
@@ -104,16 +115,14 @@
 	const all = $derived(snap ? [...snap.conversations].sort(byUrgency) : []);
 	const phases = $derived(new Map(all.map((c) => [c.case.case_id, phaseOf(c)] as [string, Phase])));
 	const ph = (c: ConsoleConversation) => phases.get(c.case.case_id) ?? 'waiting';
-	const count = (p: Phase) => all.filter((c) => ph(c) === p).length;
+	/** The counts row follows the environment filter; otherwise it totals conversations the list hides. */
+	const scoped = $derived(env === 'all' ? all : all.filter((c) => c.case.env === env));
+	const count = (p: Phase) => scoped.filter((c) => ph(c) === p).length;
 	const needs = $derived(all.filter((c) => ph(c) === 'needs_you'));
 	const prod = $derived(all.filter((c) => c.case.env === 'prod'));
 	const test = $derived(all.filter((c) => c.case.env === 'test'));
 	const shown = $derived(
-		all.filter(
-			(c) =>
-				(env === 'all' || c.case.env === env) &&
-				(show === 'all' || (show === 'live' ? ph(c) === 'working' || ph(c) === 'waiting' : ph(c) === show)),
-		),
+		all.filter((c) => (env === 'all' || c.case.env === env) && (show === 'all' || ph(c) === show)),
 	);
 	/** Where the agents are right now: per step, the conversations whose latest turn is at that step. */
 	const atStep = $derived.by(() => {
@@ -134,7 +143,12 @@
 	$effect(() => {
 		const id = watched;
 		if (!id) return;
-		return watchConversation((cid, o) => api().conversationEvents(cid, o), id, { onFrame });
+		const h = watchConversation((cid, o) => api().conversationEvents(cid, o), id, { onFrame });
+		convWatch = h;
+		return () => {
+			convWatch = null;
+			h();
+		};
 	});
 	const turns = $derived(selected ? turnsOf(selected.events) : []);
 	const attention = $derived(selected ? attentionOf(selected) : null);
@@ -233,10 +247,9 @@
 			<button
 				type="button"
 				class="l1-count l1-count-{p}"
-				class:on={show === (p === 'working' || p === 'waiting' ? 'live' : p) &&
-					(p !== 'waiting' || show !== 'live')}
+				class:on={show === p}
 				title={PHASE[p].hint}
-				onclick={() => (show = p === 'working' || p === 'waiting' ? 'live' : p)}
+				onclick={() => (show = p)}
 			>
 				<b>{count(p)}</b><span>{PHASE[p].label}</span>
 			</button>
@@ -305,7 +318,7 @@
 			</header>
 			{#if show !== 'all'}
 				<button type="button" class="l1-filter" onclick={() => (show = 'all')}>
-					Showing: {show === 'live' ? 'agent working or waiting' : PHASE[show].label.toLowerCase()} · show all ✕
+					Showing: {PHASE[show].label.toLowerCase()} · show all ✕
 				</button>
 			{/if}
 			<ul>

@@ -35,8 +35,10 @@ describe('tool list filters', () => {
 		expect(filterTools(rows, 'reads').map((r) => r.key)).toEqual(['case.read', 'order.read']);
 	});
 
-	it('attention keeps a tool that cannot run on either env', () => {
-		expect(filterTools(rows, 'attention').map((r) => r.key)).toEqual(['order.refund', 'order.read']);
+	it('attention keeps only a tool that cannot run in Production, matching its tile', () => {
+		const attention = filterTools(rows, 'attention');
+		expect(attention.map((r) => r.key)).toEqual(['order.refund']);
+		expect(toolSummary(attention).blockedProd).toBe(attention.length);
 	});
 
 	it('tiles and list share one source: the summary counts the filtered rows', () => {

@@ -135,7 +135,7 @@
 					disabledReason={prepareReason}
 					onclick={() => goto(jobPath(app.job, '/release'))}
 				>
-					{L.cut}
+					Go to Release
 				</ActionButton>
 				<button type="button" class="btn" onclick={() => board.refresh()}>Re-check</button>
 			</div>
