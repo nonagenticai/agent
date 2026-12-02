@@ -39,6 +39,7 @@
 		fieldLine,
 		findLayer,
 		kindCounts,
+		regionLayerInput,
 		shortName,
 		tagVersion,
 		templatesFor,
@@ -68,6 +69,25 @@
 	let notice = $state('');
 	let allAdds = $state(false);
 	const ADDS_PREVIEW = 12;
+
+	// Region sub-layers (D111): the vocabulary is the platform region dimension's values, and the
+	// parent must be an existing base/industry/industry_department layer. Both come from the page's
+	// own resources, so the form cannot offer a parent or a region the API would refuse.
+	let regions = $state<{ key: string; label: string }[]>([]);
+	let createOpen = $state(false);
+	let createParentId = $state('');
+	let createRegion = $state('');
+	let createLabel = $state('');
+	let creating = $state(false);
+	let createError = $state('');
+	const catalog = $derived(
+		layersRes.value.state === 'ok' || layersRes.value.state === 'empty' ? layersRes.value.data.items : [],
+	);
+	const regionParents = $derived(
+		catalog.filter(
+			(l) => !l.region && (l.scope === 'base' || l.scope === 'industry' || l.scope === 'industry_dept'),
+		),
+	);
 
 	const OPS: RowOp[] = ['patch', 'tombstone', 'add'];
 	const SECTION: Record<RowOp, { title: string; sub: string }> = {
@@ -187,6 +207,12 @@
 			.departmentArchetypes()
 			.then((a) => (archetypes = a))
 			.catch(() => {});
+		void api()
+			.compileOptions()
+			.then((o) => {
+				regions = o.dimensions.find((d) => d.key === 'region')?.values ?? [];
+			})
+			.catch(() => {});
 		const target = page.url.searchParams.get('row');
 		const layerParam = page.url.searchParams.get('layer');
 		if (target) {
@@ -234,6 +260,44 @@
 			exporting = false;
 		}
 	}
+
+	function openCreateRegion() {
+		createParentId = regionParents[0]?.id ?? '';
+		createRegion = regions[0]?.key ?? '';
+		createLabel = '';
+		createError = '';
+		createOpen = true;
+	}
+
+	async function submitCreateRegion() {
+		const parent = regionParents.find((l) => l.id === createParentId);
+		if (!parent) {
+			createError = 'Pick the parent layer.';
+			return;
+		}
+		if (!createRegion) {
+			createError = 'Pick a region.';
+			return;
+		}
+		const label = createLabel.trim();
+		if (!label) {
+			createError = 'Give the sub-layer a label.';
+			return;
+		}
+		creating = true;
+		createError = '';
+		try {
+			const made = await api().createLayer(regionLayerInput(parent, createRegion, createLabel));
+			createOpen = false;
+			toast(`Created ${layerLabel(made)}.`);
+			await layersRes.refresh();
+			await choose(made);
+		} catch (e) {
+			createError = e instanceof Error ? e.message : 'The layer could not be created.';
+		} finally {
+			creating = false;
+		}
+	}
 </script>
 
 <PageHead
@@ -241,6 +305,9 @@
 	sub="Who authored what, and what each layer changes. A job's config is these layers stacked in order — later layers override or remove what earlier ones added. Read-only; every edit is a new revision."
 >
 	{#snippet actions()}
+		<button class="btn" onclick={openCreateRegion} data-testid="create-region-layer">
+			Add region sub-layer
+		</button>
 		<button class="btn" disabled={exporting} onclick={exportSeed}>
 			{exporting ? 'Exporting…' : 'Export seed'}
 		</button>
@@ -710,7 +777,79 @@
 	{/each}
 </Drawer>
 
+<Drawer bind:open={createOpen} title="Add a region sub-layer">
+	{#snippet sub()}<span>
+			D111: a base, industry or department layer's regional add-on, folded right after its parent when a
+			selection names the region.
+		</span>{/snippet}
+	{#if regions.length === 0}
+		<Callout kind="gap" title="No regions defined">
+			The platform's region dimension has no values yet. Add one on the dimensions page before creating a
+			region sub-layer.
+		</Callout>
+	{:else if regionParents.length === 0}
+		<Callout kind="gap" title="No parent layer">
+			A region sub-layer needs a base, industry or department parent; this platform has none yet.
+		</Callout>
+	{:else}
+		<form
+			class="create-layer"
+			data-testid="region-layer-form"
+			onsubmit={(e) => {
+				e.preventDefault();
+				void submitCreateRegion();
+			}}
+		>
+			<div class="field">
+				<label for="region-parent">Parent layer</label>
+				<select id="region-parent" class="input" bind:value={createParentId} disabled={creating}>
+					{#each regionParents as l (l.id)}
+						<option value={l.id}>{layerLabel(l)}</option>
+					{/each}
+				</select>
+			</div>
+			<div class="field">
+				<label for="region-code">Region</label>
+				<select id="region-code" class="input" bind:value={createRegion} disabled={creating}>
+					{#each regions as r (r.key)}
+						<option value={r.key}>{r.label} ({r.key})</option>
+					{/each}
+				</select>
+			</div>
+			<div class="field">
+				<label for="region-label">Label</label>
+				<input
+					id="region-label"
+					class="input"
+					bind:value={createLabel}
+					disabled={creating}
+					maxlength="120"
+					placeholder="Netherlands"
+				/>
+			</div>
+			{#if createError}<Callout kind="gap" title="Not created">{createError}</Callout>{/if}
+			<div class="create-actions">
+				<button type="button" class="btn" onclick={() => (createOpen = false)} disabled={creating}>
+					Cancel
+				</button>
+				<button type="submit" class="btn primary" disabled={creating}>
+					{creating ? 'Creating…' : 'Create sub-layer'}
+				</button>
+			</div>
+		</form>
+	{/if}
+</Drawer>
+
 <style>
+	.create-layer {
+		display: grid;
+		gap: 12px;
+	}
+	.create-actions {
+		display: flex;
+		justify-content: flex-end;
+		gap: 8px;
+	}
 	/* compile-order strip */
 	.compose {
 		list-style: none;
