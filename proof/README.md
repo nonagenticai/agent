@@ -157,6 +157,17 @@ BDD licence token is needed: it requires `BDD_TRUSTED_TENANT` and `BDD_SERVICE_U
 (the service's in-cluster URL). `run.mjs` takes the HTTP path only when `BDD_URL` and
 `BDD_TENANT` are set and `BDD_PACKAGE_ZIP` is not.
 
+## Direct platform checks
+
+Run only when `PROOF_REQUIRE` names them; each records `{id, pass|fail|not_covered, detail}`.
+
+| id | proof |
+|---|---|
+| RV-CONN | every `next`/`itsd`-wave connector template is `active` with `t1.status=green`, or a `draft` whose own text carries its known blocker (`entra_graph` → `step.temporary_password`) |
+| RV-REG | `POST /api/layers` creates an `industry_dept` region sub-layer under a real parent with a platform region, and `GET /api/layers` lists it with that family and `/region/<r>` key (no delete route: disclosed) |
+| RV-OAUTH | a proof authorization-code template is authored/published, a TEST system connects `oauth/start` (PKCE S256, state, callback redirect), and the public callback with a bogus state 303s to `?oauth_error=` with an empty body |
+| RV-WH | a job webhook to the platform's own 405 origin is created (the URL guard refuses http and credentials), the post-suite audit shows the `provision.*` delivery attempt, then the subscription is deleted |
+
 ## Reading the result
 
 One stdout line, `ATTESTATION <json>` (schema `agent-proof/1`), and the same JSON in
