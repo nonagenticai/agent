@@ -54,6 +54,7 @@ pub fn replay(path: &Path) -> Result<T1Report> {
 // entra_graph: `credential.reset` renders `{{step.temporary_password}}`, a generated per-call secret the
 // renderer does not provide (the contract's `temporary_password_sent` output). The template stays DRAFT with
 // this blocker until a generated step secret lands; the second tuple element is the reason marker.
+#[cfg(test)]
 const BLOCKED: &[(&str, &str)] = &[("entra_graph", "{{step.temporary_password}}")];
 
 #[cfg(test)]

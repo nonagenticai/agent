@@ -173,6 +173,18 @@ struct Consumed {
     dek_version: i32,
 }
 
+/// The consumed state row as `RETURNING` names it.
+#[derive(sqlx::FromRow)]
+struct ConsumedRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    instance_id: String,
+    redirect_uri: String,
+    code_verifier_ciphertext: Vec<u8>,
+    code_verifier_nonce: Vec<u8>,
+    dek_version: i32,
+}
+
 /// One refusal, ready for the 303: the instance whose page to return to (when known) and the code to show.
 struct Failure {
     instance: Option<String>,
@@ -325,7 +337,7 @@ async fn finish(st: &AppState, q: CallbackQuery) -> Result<String, Failure> {
 /// state this tenant never issued (or issued and already used), and is refused without further work.
 async fn consume(db: &PgPool, state: &str) -> ApiResult<Option<Consumed>> {
     let mut tx = platform_db::begin_platform(db).await?;
-    let row: Option<(Uuid, Uuid, String, String, Vec<u8>, Vec<u8>, i32)> = sqlx::query_as(
+    let row: Option<ConsumedRow> = sqlx::query_as(
         "UPDATE connector_oauth_state SET consumed_at = now() \
           WHERE state_hash = $1 AND consumed_at IS NULL AND expires_at > now() \
           RETURNING id, tenant_id, instance_id, redirect_uri, code_verifier_ciphertext, \
@@ -335,17 +347,15 @@ async fn consume(db: &PgPool, state: &str) -> ApiResult<Option<Consumed>> {
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(row.map(
-        |(id, tenant, instance_id, redirect_uri, ciphertext, nonce, dek_version)| Consumed {
-            id,
-            tenant,
-            instance_id,
-            redirect_uri,
-            ciphertext,
-            nonce,
-            dek_version,
-        },
-    ))
+    Ok(row.map(|r| Consumed {
+        id: r.id,
+        tenant: r.tenant_id,
+        instance_id: r.instance_id,
+        redirect_uri: r.redirect_uri,
+        ciphertext: r.code_verifier_ciphertext,
+        nonce: r.code_verifier_nonce,
+        dek_version: r.dek_version,
+    }))
 }
 
 /// 303 to the connections UI (the systems page when the instance is unknown), never a JSON body.

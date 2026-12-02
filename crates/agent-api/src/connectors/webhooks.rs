@@ -476,6 +476,17 @@ struct Subscription {
     secret: Vec<u8>,
 }
 
+/// The subscription row as the delivery query returns it, secret still sealed.
+#[derive(sqlx::FromRow)]
+struct SubscriptionSecretRow {
+    url: String,
+    events: Vec<String>,
+    active: bool,
+    secret_ciphertext: Vec<u8>,
+    secret_nonce: Vec<u8>,
+    secret_dek_version: i32,
+}
+
 /// The subscription, with the secret opened under the tenant DEK. `None` = it was deleted (give up);
 /// `Err` = the drainer should act on the result as it is.
 async fn subscription(
@@ -487,7 +498,7 @@ async fn subscription(
     let mut tx = begin_scoped(&st.db, tenant)
         .await
         .map_err(|_| unavailable())?;
-    let row: Option<(String, Vec<String>, bool, Vec<u8>, Vec<u8>, i32)> = sqlx::query_as(
+    let row: Option<SubscriptionSecretRow> = sqlx::query_as(
         "SELECT url, events, active, secret_ciphertext, secret_nonce, secret_dek_version \
            FROM connector_webhook_subscription WHERE tenant_id = $1 AND id = $2",
     )
@@ -498,7 +509,14 @@ async fn subscription(
     .map_err(|_| unavailable())?;
     let out = match row {
         None => Ok(None),
-        Some((url, events, active, ciphertext, nonce, dek_version)) => {
+        Some(SubscriptionSecretRow {
+            url,
+            events,
+            active,
+            secret_ciphertext: ciphertext,
+            secret_nonce: nonce,
+            secret_dek_version: dek_version,
+        }) => {
             let fields = custody::open_fields(
                 &mut tx,
                 st.tenant_keyring.as_deref(),
