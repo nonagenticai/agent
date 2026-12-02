@@ -153,9 +153,12 @@
 		{@const fleet = p.fleet}
 		{@const v = verdictOf(items, fleet)}
 		{@const t = totalsOf(items, fleet)}
-		{@const prodOn = items.filter((a) => configState(a.prod, fleet!, 'prod') === 'current').length}
+		<!-- `/agent-fleet` may be down: that is "unknown", not a crash. The per-row cells already guard. -->
+		{@const prodOn = fleet ? items.filter((a) => configState(a.prod, fleet, 'prod') === 'current').length : 0}
 		{@const testCopies = items.filter((a) => a.test && a.test.consumers > 0)}
-		{@const testOn = testCopies.filter((a) => configState(a.test, fleet!, 'test') === 'current').length}
+		{@const testOn = fleet
+			? testCopies.filter((a) => configState(a.test, fleet, 'test') === 'current').length
+			: 0}
 
 		<!-- 1. Verdict: is the job being served? -->
 		<section class="j23-verdict j23-v-{v.tone}" data-testid="agents-verdict">

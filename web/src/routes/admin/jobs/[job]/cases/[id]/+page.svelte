@@ -595,7 +595,9 @@
 						<dd>{stamp(c.updated_at)}</dd>
 					</dl>
 					<h4>Staff</h4>
-					{#if c.status === 'handover' || (c.owner && c.owner.owner !== 'agent')}
+					{#if ['resolved', 'not_eligible', 'cancelled_offboard'].includes(c.status)}
+						<p class="muted small">The case is closed; nothing to hand over.</p>
+					{:else if c.status === 'handover' || (c.owner && c.owner.owner !== 'agent')}
 						<p class="small">
 							{c.owner?.owner.startsWith('user:') || (!c.owner && c.assignee)
 								? `Held by ${c.owner?.name ?? c.assignee_name ?? c.assignee}.`
@@ -605,8 +607,6 @@
 						{#if c.conversation_id}<a class="btn primary" href={workspaceHref(app.job, c.conversation_id)}>
 								Work it in the workspace
 							</a>{/if}
-					{:else if ['resolved', 'not_eligible', 'cancelled_offboard'].includes(c.status)}
-						<p class="muted small">The case is closed; nothing to hand over.</p>
 					{:else if handoverOpen}
 						<label class="field">
 							<span class="label">Why hand over?</span>

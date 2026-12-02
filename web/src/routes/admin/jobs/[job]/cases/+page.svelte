@@ -222,7 +222,8 @@
 				</ol>
 			{:else}
 				<p class="j19-calm">
-					No unassigned handovers, no failed writes. The agent and the customers hold every open case.
+					No unassigned handovers and no failed writes. Every other open case is with the agent, the customer,
+					or an assigned staff member.
 				</p>
 			{/if}
 		</section>
