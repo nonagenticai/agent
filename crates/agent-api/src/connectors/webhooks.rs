@@ -304,7 +304,7 @@ async fn create(
         .job(&j.job_key)
         .detail("label", label.clone())
         .detail("events", events.len())
-        .detail("secret_length", secret.len()),
+        .detail("mask_length", secret.len()),
     )
     .await?;
     let row = require(&mut tx, id).await?;
