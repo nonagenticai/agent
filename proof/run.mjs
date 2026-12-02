@@ -481,7 +481,13 @@ async function connectorTemplateProof(journey) {
   }
   const active = [];
   const draft_blocked = [];
+  const superseded = [];
   const violations = [];
+  // A key is served by ANY active-green version; a draft of a key that has one (frappe_helpdesk@0 beside the
+  // active 1.31) is a superseded/parallel version, not an unblocked draft of an unserved connector.
+  const servedKeys = new Set(
+    scoped.filter((t) => t.status === 'active' && t.t1?.status === 'green').map((t) => t.key),
+  );
   for (const t of scoped) {
     const id = `${t.key}@${t.version}`;
     if (t.status === 'active') {
@@ -493,6 +499,10 @@ async function connectorTemplateProof(journey) {
       }
     } else if (t.status === 'draft') {
       const known = KNOWN_DRAFTS.find((d) => d.key === t.key);
+      if (!known && servedKeys.has(t.key)) {
+        superseded.push(id);
+        continue;
+      }
       if (!known) {
         violations.push(`${id}: draft with no recorded blocker (not one of the known blocked drafts)`);
         continue;
@@ -524,6 +534,7 @@ async function connectorTemplateProof(journey) {
       draft_blocked: draft_blocked.length,
       active_ids: active,
       blocked: draft_blocked,
+      superseded,
       violations,
       reason: violations.length ? violations.join('; ') : undefined,
     },
