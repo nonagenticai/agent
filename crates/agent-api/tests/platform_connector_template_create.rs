@@ -216,7 +216,8 @@ async fn t1_runs_records_the_replay() {
 
     let (s, b) = sa(&e, "GET", &format!("{BASE}/t1_proof/1"), json!({})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["t1"]["status"], "green", "{b}");
+    // The detail route wraps the template (plus `names` and `versions`).
+    assert_eq!(b["template"]["t1"]["status"], "green", "{b}");
     assert_eq!(audit_count(&e, "connector_template.t1_run").await, 1);
 }
 
