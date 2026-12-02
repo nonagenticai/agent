@@ -61,10 +61,11 @@
 	let name = $state('');
 	let preset = $state('custom');
 	/** A new provider's values as the drawer opened (a preset fills some in): dirty = changed since. */
-	let start = $state({ name: '', baseUrl: '', models: '' });
+	let start = $state({ name: '', baseUrl: '', models: '', region: '' });
 	let kind = $state<LlmKind>('openai');
 	let baseUrl = $state('');
 	let models = $state('');
+	let region = $state('');
 	let secret = $state('');
 	let clearKey = $state(false);
 	let failure = $state<{ code: string; message: string } | null>(null);
@@ -85,6 +86,8 @@
 	const managed = $derived(editing?.token_mode === 'internal');
 	/** Nothing in the drawer can change: no test-before-save, no Save, no "applied on Save" wording. */
 	const readOnly = $derived(managed || !canWrite);
+	/** The platform's own tenant: its uses are served by its internal providers, so nothing to bind here. */
+	const hostingManaged = $derived(res.value.state === 'ok' && res.value.data.hosting === 'internal');
 	const dirty = $derived(
 		open &&
 			(editing
@@ -92,9 +95,14 @@
 					kind !== editing.kind ||
 					baseUrl !== editing.base_url ||
 					models !== editing.models.join(', ') ||
+					region !== (editing.region ?? '') ||
 					!!secret ||
 					clearKey
-				: name !== start.name || baseUrl !== start.baseUrl || models !== start.models || !!secret),
+				: name !== start.name ||
+					baseUrl !== start.baseUrl ||
+					models !== start.models ||
+					region !== start.region ||
+					!!secret),
 	);
 	// A test result describes the values it ran with; any edit to them makes it stale.
 	$effect(() => {
@@ -111,6 +119,7 @@
 		kind = p?.kind ?? want;
 		baseUrl = p?.base_url ?? '';
 		models = p?.models.join(', ') ?? '';
+		region = p?.region ?? '';
 		secret = '';
 		clearKey = false;
 		failure = null;
@@ -120,7 +129,7 @@
 			for (const u of LLM_USES) useFor[u].on = !llmUseProblem(u, want) && want === 'laya';
 			applyPreset(preset);
 		}
-		start = { name, baseUrl, models };
+		start = { name, baseUrl, models, region };
 		open = true;
 	}
 	/** A new provider starts from a preset: its dialect, endpoint and models are filled in, the token is typed. */
@@ -165,6 +174,7 @@
 				.split(',')
 				.map((m) => m.trim())
 				.filter(Boolean),
+			region: region.trim() || null,
 			secret: clearKey ? null : secret || undefined,
 		};
 		const before = res.value.state === 'ok' ? res.value.data : null;
@@ -473,8 +483,12 @@
 											class="input"
 											aria-label="Provider for {u.use}"
 											bind:value={sel[u.use].provider}
-											disabled={!canWrite}
-											title={canWrite ? undefined : writeHint('integrations_manager')}
+											disabled={!canWrite || hostingManaged}
+											title={!canWrite
+												? writeHint('integrations_manager')
+												: hostingManaged
+													? 'The platform tenant uses its own providers; nothing to configure here.'
+													: undefined}
 										>
 											<option value="">None — {rule.fallback.split(' (')[0]!.toLowerCase()}</option>
 											{#each v.providers as p (p.id)}<option
@@ -493,7 +507,7 @@
 											class="input"
 											aria-label="Model for {u.use}"
 											bind:value={sel[u.use].model}
-											disabled={!canWrite || !sel[u.use].provider}
+											disabled={!canWrite || hostingManaged || !sel[u.use].provider}
 										>
 											{#each modelsOf(v, sel[u.use].provider) as m (m)}<option value={m}>{m}</option>{/each}
 										</select>
@@ -503,7 +517,7 @@
 												aria-label="Voice for tts"
 												placeholder="Voice (provider default)"
 												bind:value={sel.tts.voice}
-												disabled={!canWrite || !sel.tts.provider}
+												disabled={!canWrite || hostingManaged || !sel.tts.provider}
 											/>
 											{#if voiceProblem(sel.tts.voice)}<span class="cell-sub err-text" role="alert">
 													{voiceProblem(sel.tts.voice)}
@@ -517,7 +531,10 @@
 											type="button"
 											aria-label="Bind {u.use}"
 											{...writeAttrs(session, 'integrations_manager')}
-											disabled={!canWrite || !!problem || (u.use === 'tts' && !!voiceProblem(sel.tts.voice))}
+											disabled={!canWrite ||
+												hostingManaged ||
+												!!problem ||
+												(u.use === 'tts' && !!voiceProblem(sel.tts.voice))}
 											onclick={() => bind(v, u.use)}
 										>
 											Bind
@@ -580,6 +597,20 @@
 					autocomplete="off"
 					spellcheck="false"
 				/>
+			</label>
+			<label class="field">
+				<span class="label">Region (optional)</span><input
+					class="input mono"
+					bind:value={region}
+					maxlength="64"
+					placeholder="EU"
+					autocomplete="off"
+					spellcheck="false"
+				/>
+				<span class="cell-sub">
+					Where this provider processes data. The routing map and the residency banner compare it with the
+					tenant's residency; leave empty to declare nothing.
+				</span>
 			</label>
 			<label class="field">
 				<span class="label">Models (comma separated)</span><input

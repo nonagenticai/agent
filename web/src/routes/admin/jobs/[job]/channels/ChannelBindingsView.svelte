@@ -1403,7 +1403,7 @@
 
 		{#if kind === 'web_chat'}
 			<label class="field">
-				Allowed origins (one per line; empty = any)
+				Allowed origins (one per line; empty = the hosted test page only)
 				<textarea
 					class="input mono"
 					rows="2"
@@ -1435,7 +1435,7 @@
 			</label>
 		{/if}
 
-		{#if CREDENTIAL_FIELDS[kind].length}{:else if CREDENTIAL_FIELDS[kind].length}
+		{#if CREDENTIAL_FIELDS[kind].length}
 			<fieldset class="cb-cred">
 				<legend>
 					{credentialRequired(kind)

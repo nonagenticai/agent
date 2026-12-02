@@ -213,13 +213,25 @@
 	let editorOpen = $state(false);
 	let editorDirty = $state(false);
 
-	/** `?stale=selection` replays the race where someone saved the selection after this page loaded. */
+	/** `?stale=selection` replays the race where someone saved the selection after this page loaded, ONCE. */
+	let staleOnce = $state(
+		typeof location !== 'undefined' && new URLSearchParams(location.search).get('stale') === 'selection',
+	);
 	function seenAt(t: JobTarget): string | null {
-		const stale =
-			typeof location !== 'undefined' && new URLSearchParams(location.search).get('stale') === 'selection';
-		return stale ? '2026-10-18T07:30:00Z' : t.selection_updated_at;
+		return staleOnce ? '2026-10-18T07:30:00Z' : t.selection_updated_at;
+	}
+	/** The hook is one read: after its refusal (or a reload) it must not poison the next approve. */
+	function clearStale() {
+		if (!staleOnce) return;
+		staleOnce = false;
+		if (typeof window !== 'undefined') {
+			const u = new URL(window.location.href);
+			u.searchParams.delete('stale');
+			window.history.replaceState(window.history.state, '', u);
+		}
 	}
 	function toRefusal(e: unknown, release?: string): Refusal | null {
+		if (e instanceof ApiError && e.code === 'selection_changed') clearStale();
 		if (!(e instanceof ApiError) || e.status === 403) return null;
 		return {
 			code: e.code,
@@ -388,6 +400,14 @@
 	const label = (list: { key: string; label: string }[], k: string | null) =>
 		k == null ? '—' : (list.find((x) => x.key === k)?.label ?? k);
 	const conflictCount = $derived(openCount.value.state === 'ok' ? openCount.value.data : undefined);
+	// Open the section when a conflict first appears; after that the operator may collapse it. The old
+	// `open={conflictsOpen || !!conflictCount}` re-opened it on every render, so it could never be closed.
+	let lastConflictCount = 0;
+	$effect(() => {
+		const n = conflictCount ?? 0;
+		if (n > lastConflictCount) conflictsOpen = true;
+		lastConflictCount = n;
+	});
 	const pageHref = (id: string) => {
 		const p = pageById(id);
 		return p ? { href: hrefOf(p, routesOf(p)[0]!, app.job), title: p.title } : null;
@@ -637,6 +657,7 @@
 					class="btn sm"
 					type="button"
 					onclick={() => {
+						clearStale();
 						refusal = null;
 						refreshAll();
 					}}
@@ -783,12 +804,7 @@
 				</LoadState>
 			</Card>
 
-			<details
-				class="conf"
-				data-testid="conflicts-section"
-				open={conflictsOpen || !!conflictCount}
-				ontoggle={(e) => (conflictsOpen = e.currentTarget.open)}
-			>
+			<details class="conf" data-testid="conflicts-section" bind:open={conflictsOpen}>
 				<summary>Conflicts with template updates ({conflictCount ?? 0})</summary>
 				<ConflictsPanel onchange={refreshAll} />
 			</details>

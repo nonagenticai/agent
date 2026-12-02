@@ -6,7 +6,7 @@
 	import { onMount } from 'svelte';
 	import { api, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { writeAttrs } from '$lib/auth/roles';
+	import { superAdminAttrs, writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
 	import { jobPath } from '$lib/scope';
 	import { fmt } from '$lib/format';
@@ -322,8 +322,8 @@
 													<button
 														class="btn sm"
 														type="button"
-														{...writeAttrs(session, 'tenant_admin')}
-														disabled={writeAttrs(session, 'tenant_admin').disabled || busy !== ''}
+														{...superAdminAttrs(session)}
+														disabled={superAdminAttrs(session).disabled || busy !== ''}
 														onclick={() => cancel(r)}
 													>
 														Cancel

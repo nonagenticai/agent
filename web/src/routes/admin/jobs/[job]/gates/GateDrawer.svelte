@@ -72,6 +72,19 @@
 
 	const total = $derived(gate ? gate.options.reduce((a, o) => a + o.verdicts, 0) : 0);
 	const tunable = $derived(!!gate && !gate.safety && gate.base_threshold_value !== null);
+	// `type="button"` bypasses the number input's min/max and an empty field becomes 0; both would write a
+	// draft refinement the operator did not mean. Save is offered only for a changed, in-range value.
+	const thresholdValue = $derived(Number(threshold));
+	const thresholdOutOfRange = $derived(
+		threshold.trim() === '' ||
+			Number.isNaN(thresholdValue) ||
+			(gate?.type === 'score'
+				? !Number.isInteger(thresholdValue) ||
+					thresholdValue < 1 ||
+					thresholdValue > (gate?.options.length ?? 0)
+				: thresholdValue < 0.05 || thresholdValue > 1),
+	);
+	const thresholdClean = $derived(!!gate && thresholdValue === gate.threshold_value);
 
 	async function run(fn: () => Promise<unknown>, ok: string) {
 		busy = true;
@@ -306,8 +319,16 @@
 					<button
 						type="button"
 						class="btn sm primary"
-						disabled={!canWrite || busy}
-						title={canWrite ? undefined : writeHint('job_designer')}
+						disabled={!canWrite || busy || thresholdOutOfRange || thresholdClean}
+						title={!canWrite
+							? writeHint('job_designer')
+							: thresholdOutOfRange
+								? gate?.type === 'score'
+									? `Enter a whole number from 1 to ${gate?.options.length ?? 0}.`
+									: 'Enter a value from 0.05 to 1.'
+								: thresholdClean
+									? 'The threshold already has this value.'
+									: undefined}
 						onclick={() => saveThreshold(Number(threshold))}
 					>
 						Save threshold
