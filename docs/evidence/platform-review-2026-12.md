@@ -34,6 +34,17 @@ behaviour the code does not have. A finding is fixed in this lane only when its 
 | GR-03 | P2 | "Save threshold" had no dirty/range guard; `type="button"` bypassed min/max and an empty field wrote 0 | Save needs a changed, in-range value; the reason is on the button |
 | KN-01 | P2 | A failed platform-pack read hid pack pinning silently | the failure is named with a Retry |
 | KN-02 | P2 | With the store tree unavailable, a required unbound kind still said "No matching store — create one" | it says the store list is unavailable |
+| RT-01 | P1 | A failed `/agent-fleet` read crashed the agents page (`configState(a.prod, fleet!, …)`) | the counts are guarded; the per-row cells already were |
+| RT-02 | P2 | The buses read-only note named `tenant_admin`; the gate and the API contract use `operator` | the note names the operator role |
+| RT-03 | P2 | The toolsets "Grant" action can only be refused (tenants may only narrow a grant) | replaced by an explanation; no dead action |
+| JN-01 | P2 | The readiness primary labelled "Cut a release" only navigated to Release | it says "Go to Release" |
+| JN-02 | P2 | Hiding, relabelling or extending left the release-gate verdict stale | `write()` refreshes both resources |
+| JN-03 | P2 | Relabel wrote a refinement even when the label was unchanged | Save requires a change |
+| JN-04 | P2 | "Add extension" submitted empty key/label; its inputs were editable for read-only users | key and label required; inputs gated |
+| JN-05 | P2 | The journey promised asking customers for required inputs (the KYC ruling forbids it) | resolves from the customer's own data; never asks |
+| CA-01 | P2 | The conversations sub promised "every conversation" while only one page is fetched | it names the page |
+| CA-02 | P2 | A resolved case with a non-agent owner rendered as a live handover | the closed status wins |
+| CA-03 | P2 | The calm empty state claimed staff cannot hold an open case | it names the assigned-staff case |
 
 ## Open — P3 (recorded, not fixed in this pass)
 
@@ -60,9 +71,18 @@ Ontology/knowledge: KN-03 rule impact failures are silent; KN-04 hand-edited fac
 KN-05 valueless-rule copy contradicts Try it; KN-06 the procedures empty state conflates "none" with
 "filtered out"; KN-07 "Show hidden" is disabled without a title; KN-08 ontology inputs are role-disabled
 without a title; KN-09 the coverage matrix's "set its languages" is a dead end.
+Runtime: RT-04 the tools "Cannot run yet" filter counts prod or test while its tile counts prod only; RT-05
+toolsets render the raw `max W` enum; RT-06 the agents test meter's denominator differs from its caption; RT-07
+the tools tile promises a customer confirmation the drawer contradicts; RT-08 dead-letter case links use
+`correlation_id` instead of the stream's case identity; RT-09 AgentFlow says the assistant role is off in v1
+while the job configures it.
+Journey: JN-06 the activity rename saves unchanged; JN-07 a no-op Save card closes silently; JN-08 the
+analytics empty state names the job when only the window is empty; JN-09 an empty handover series inverts the
+y-axis; JN-10 the readiness "Fix" link stays enabled for read-only users.
+Cases: CA-04 a quiet poll leaves earlier rows marked fresh; CA-05 the Live button's copy ignores a `?before=`
+page; CA-06 an unknown latency renders "No answer within 0 ms".
 
 ## Areas still under audit at this commit
 
-Cases and conversations; journey/analytics/readiness; runtime configuration (agents, backends, buses,
-tools, toolsets); queues (tasks, operation-calls, operations); the knowledge section; shared admin cards.
-Their findings are added here before the lane's PR opens.
+Queues (tasks, operation-calls, operations), the knowledge section and the shared admin cards. Their
+findings are added here before the lane's PR opens.
