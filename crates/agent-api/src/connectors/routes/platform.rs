@@ -824,7 +824,7 @@ async fn run_template_t1(
         &mut tx,
         &actor,
         on(
-            PlatformEvent::new("connector_template.t1", &p.key),
+            PlatformEvent::new("connector_template.t1_run", &p.key),
             &p.key,
             &p.version,
         )

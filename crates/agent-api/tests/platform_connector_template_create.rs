@@ -217,7 +217,7 @@ async fn t1_runs_records_the_replay() {
     let (s, b) = sa(&e, "GET", &format!("{BASE}/t1_proof/1"), json!({})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["t1"]["status"], "green", "{b}");
-    assert_eq!(audit_count(&e, "connector_template.t1").await, 1);
+    assert_eq!(audit_count(&e, "connector_template.t1_run").await, 1);
 }
 
 /// The authorization-code kind is a first-class `AuthKind`: creating such a platform template must be accepted.
