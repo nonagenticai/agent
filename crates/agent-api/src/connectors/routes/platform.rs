@@ -96,6 +96,10 @@ pub fn routes() -> Router<AppState> {
             post(publish_connector_template),
         )
         .route(
+            "/api/platform/connector-templates/{key}/{version}/t1-runs",
+            post(run_template_t1),
+        )
+        .route(
             "/api/platform/connector-templates/{key}/{version}/t2-runs",
             post(run_template_sandbox),
         )
@@ -777,6 +781,63 @@ async fn publish_connector_template(
     let out = require_template(&mut tx, &p.key, &p.version).await?;
     tx.commit().await?;
     Ok(Json(to_json(&out)?))
+}
+
+/// `POST /api/platform/connector-templates/{key}/{version}/t1-runs` → the T1 fixture replay run against the
+/// template as it stands NOW, recorded on the version whatever its status. Publishing runs the same replay for a
+/// draft; an active version published before the tier existed (frappe_helpdesk@1.31) could never turn green, and a
+/// vendor fixture change could not be re-verified without a new version. Status, ops and published metadata are
+/// untouched; only `t1` moves.
+async fn run_template_t1(
+    SuperAdmin(c): SuperAdmin,
+    State(st): State<AppState>,
+    ApiPath(p): ApiPath<KeyVersion>,
+) -> ApiResult<Json<Value>> {
+    let mut tx = begin_platform(&st.db).await?;
+    let t = require_template(&mut tx, &p.key, &p.version).await?;
+    let issues = validate_template(&t, tenant_templates::op_defs());
+    if !issues.is_empty() {
+        return Err(validation_refusal(&t, &issues)?);
+    }
+    let report = t1::replay(&t);
+    let (status, note) = if report.passed() {
+        ("green", format!("{} fixtures replayed", report.replayed))
+    } else {
+        (
+            "red",
+            format!(
+                "{} of {} fixtures failed",
+                report.failures.len(),
+                report.replayed
+            ),
+        )
+    };
+    let t1 = json!({"status": status, "at": Utc::now(), "note": note});
+    sqlx::query("UPDATE connector_template SET t1 = $3 WHERE key = $1 AND version = $2")
+        .bind(&p.key)
+        .bind(&p.version)
+        .bind(&t1)
+        .execute(&mut *tx)
+        .await?;
+    let actor = Actor::person(&c);
+    audit::record_platform(
+        &mut tx,
+        &actor,
+        on(
+            PlatformEvent::new("connector_template.t1_run", &p.key),
+            &p.key,
+            &p.version,
+        )
+        .detail("fixtures", report.replayed)
+        .detail("failures", report.failures.len()),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "t1": t1,
+        "replayed": report.replayed,
+        "failures": to_json(&report.failures)?,
+    })))
 }
 
 async fn run_template_sandbox(

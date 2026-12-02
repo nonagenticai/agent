@@ -203,6 +203,7 @@ pub const PLATFORM: &[&str] = &[
     "connector_template.publish", // B7 T7 (validator + T1 replay; failed rows carry t1_failed)
     "connector_template.restore", // retire/restore (retired → active; the catalogue offers it again)
     "connector_template.retire", // retire/restore (active → retired; pinned instances keep working)
+    "connector_template.t1_run", // t1-runs (the fixture replay re-run on an existing version)
     "connector_template.t2_run", // B7 T7 (sandbox run; result only)
     "department.create",         // plan 2026-10-30 T3 (industries + departments)
     "department.rename",         // plan 2026-10-30 T3
