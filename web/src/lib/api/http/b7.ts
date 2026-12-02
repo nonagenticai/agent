@@ -28,6 +28,11 @@ export const B7_METHODS = [
 	'systemInsight',
 	'saveMappingOverride',
 	'revertMappingOverride',
+	'connectorOauthStart',
+	'connectorWebhooks',
+	'createConnectorWebhook',
+	'updateConnectorWebhook',
+	'deleteConnectorWebhook',
 	'connectorTemplates',
 	'connectorTemplate',
 	'createConnectorTemplate',
@@ -118,6 +123,22 @@ export function httpB7(req: Req, job: () => string | null = () => null): Pick<Ap
 				'DELETE',
 				`/api/connections/systems/${seg(id)}/mappings/${seg(op)}/${seg(field)}`,
 			),
+		connectorOauthStart: (id) =>
+			req<R<'connectorOauthStart'>>('POST', `/api/connections/systems/${seg(id)}/oauth/start`),
+
+		// ---- job-scoped connector webhooks (the job sends its case events to the tenant's URL)
+		connectorWebhooks: async () =>
+			req<R<'connectorWebhooks'>>('GET', `/api/jobs/${jobSeg()}/connector-webhooks`),
+		createConnectorWebhook: async (input) =>
+			req<R<'createConnectorWebhook'>>('POST', `/api/jobs/${jobSeg()}/connector-webhooks`, {
+				body: input,
+			}),
+		updateConnectorWebhook: async (id, patch) =>
+			req<R<'updateConnectorWebhook'>>('PATCH', `/api/jobs/${jobSeg()}/connector-webhooks/${seg(id)}`, {
+				body: patch,
+			}),
+		deleteConnectorWebhook: async (id) =>
+			req<R<'deleteConnectorWebhook'>>('DELETE', `/api/jobs/${jobSeg()}/connector-webhooks/${seg(id)}`),
 
 		// ---- platform connector templates (super_admin)
 		connectorTemplates: () => req<R<'connectorTemplates'>>('GET', '/api/platform/connector-templates'),

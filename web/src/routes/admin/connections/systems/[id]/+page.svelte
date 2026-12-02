@@ -8,7 +8,7 @@
 	// mapping overrides are design — saved to the draft of every job, live when each job publishes.
 	import '$lib/phone-stack.css';
 	import { page } from '$app/state';
-	import { api, guard } from '$lib/app.svelte';
+	import { api, app, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeAttrs, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -46,7 +46,12 @@
 	import T11Chain from './T11Chain.svelte';
 	import T11Upgrade from './T11Upgrade.svelte';
 	import T11Maps from './T11Maps.svelte';
-	import type { ContractResult, SystemDetail, SystemInsight } from '$lib/api/types/connectors';
+	import type {
+		ConnectorWebhookSubscription,
+		ContractResult,
+		SystemDetail,
+		SystemInsight,
+	} from '$lib/api/types/connectors';
 	import type { OperationCall, OperationStat } from '$lib/api/types/runtime';
 
 	const id = $derived(page.params.id ?? '');
@@ -63,7 +68,9 @@
 
 	$effect(() => {
 		void id;
+		void app.job;
 		void load();
+		void loadHooks();
 	});
 	const writable = $derived(canWrite(session, 'integrations_manager'));
 
@@ -82,6 +89,22 @@
 	let repinning = $state(false);
 	let probeVals = $state<Record<string, string>>({});
 	let probeSaved = $state(false);
+
+	// ---- authorization-code Connect (B7): the browser leaves for the provider's consent and comes back with
+	// `?oauth=connected` or `?oauth_error=<code>` ----
+	const oauth = $derived(page.url?.searchParams.get('oauth') ?? null);
+	const oauthError = $derived(page.url?.searchParams.get('oauth_error') ?? null);
+	let connecting = $state(false);
+	let connectErr = $state<{ code?: string; message: string } | null>(null);
+
+	// ---- job-scoped connector webhooks (B7): the job's case events to the tenant's own HTTPS endpoint ----
+	let hooks = $state<ConnectorWebhookSubscription[]>([]);
+	let hooksErr = $state('');
+	let hookForm = $state({ label: '', url: '', events: '*', secret: '' });
+	let hookSaving = $state(false);
+	let hookCreateErr = $state<{ code?: string; message: string } | null>(null);
+	let hookBusy = $state('');
+	let hookConfirm = $state('');
 
 	async function load() {
 		// Secondary reads run alongside; the page renders as soon as the system itself is read.
@@ -145,6 +168,111 @@
 			]),
 		);
 		mapErr = {};
+	}
+
+	/** A provider/callback error code in words; a provider's own code is shown as itself. */
+	function oauthErrorText(code: string): string {
+		const known: Record<string, string> = {
+			invalid_input:
+				'the system is not set up for authorization-code sign-in (template, authorization URL, or client id/secret missing)',
+			oauth_state_invalid: 'this sign-in link was already used or has expired — start Connect again',
+			access_denied: 'the provider refused the sign-in (access denied)',
+			invalid_client: 'the provider rejected the client id or secret',
+			invalid_grant: 'the provider rejected the authorization code (it may have expired)',
+			invalid_scope: 'the provider refused the requested scope',
+		};
+		return known[code] ?? `the provider reported ${code}`;
+	}
+	async function connectOauth() {
+		connecting = true;
+		connectErr = null;
+		try {
+			const r = await api().connectorOauthStart(id);
+			window.location.assign(r.authorize_url);
+		} catch (e) {
+			const x = e as { code?: string; message?: string };
+			connectErr = { code: x.code, message: x.message ?? 'The sign-in could not be started.' };
+		} finally {
+			connecting = false;
+		}
+	}
+	const eventsOf = (s: string) =>
+		s
+			.split(/[\n,]/)
+			.map((x) => x.trim())
+			.filter(Boolean);
+	async function loadHooks() {
+		if (!app.job) {
+			hooks = [];
+			hooksErr = '';
+			return;
+		}
+		try {
+			hooks = (await api().connectorWebhooks()).items;
+			hooksErr = '';
+		} catch (e) {
+			const x = e as { code?: string; message?: string };
+			hooks = [];
+			hooksErr = `${x.code ?? 'error'} — ${x.message ?? 'Could not read the webhooks.'}`;
+		}
+	}
+	async function createHook() {
+		if (hookSaving || !hookForm.label.trim() || !hookForm.url.trim() || !hookForm.secret) return;
+		hookSaving = true;
+		hookCreateErr = null;
+		try {
+			const events = eventsOf(hookForm.events);
+			await api().createConnectorWebhook({
+				label: hookForm.label.trim(),
+				url: hookForm.url.trim(),
+				...(events.length ? { events } : {}),
+				secret: hookForm.secret,
+			});
+			toast(`Webhook “${hookForm.label.trim()}” added.`);
+			hookForm = { label: '', url: '', events: '*', secret: '' };
+			await loadHooks();
+		} catch (e) {
+			// the API's own 422 message (invalid_input / invalid_url) stays next to the form
+			const x = e as { code?: string; message?: string };
+			hookCreateErr = { code: x.code, message: x.message ?? 'Not added.' };
+		} finally {
+			hookSaving = false;
+		}
+	}
+	async function toggleHook(h: ConnectorWebhookSubscription) {
+		hookBusy = h.id;
+		try {
+			await api().updateConnectorWebhook(h.id, { active: !h.active });
+			toast(h.active ? `“${h.label}” paused.` : `“${h.label}” enabled.`);
+			hookConfirm = '';
+			await loadHooks();
+		} catch (e) {
+			const x = e as { code?: string; message?: string };
+			toast(`${x.code ?? 'error'} — ${x.message ?? 'Not changed.'}`, 'err');
+		} finally {
+			hookBusy = '';
+		}
+	}
+	async function removeHook(h: ConnectorWebhookSubscription) {
+		hookBusy = h.id;
+		try {
+			await api().deleteConnectorWebhook(h.id);
+			hookConfirm = '';
+			toast(`“${h.label}” deleted.`);
+			await loadHooks();
+		} catch (e) {
+			const x = e as { code?: string; message?: string };
+			toast(`${x.code ?? 'error'} — ${x.message ?? 'Not deleted.'}`, 'err');
+		} finally {
+			hookBusy = '';
+		}
+	}
+	function hostOf(url: string): string {
+		try {
+			return new URL(url).host;
+		} catch {
+			return url;
+		}
 	}
 
 	function parseIds(text: string): Record<string, string> {
@@ -326,6 +454,23 @@
 				Provisioned by Agent for this tenant. {i.template_key === 'strata_rag'
 					? 'Each call uses a licence bundle token minted in memory (TTL ≤ 60 min); nothing is stored here.'
 					: 'Runs in-app under row-level security; no credential exists.'}
+			</Callout>
+		{/if}
+
+		{#if oauth === 'connected' && i.credential.set}
+			<Callout kind="info" title="Connected">
+				The provider completed the sign-in and this system has a stored credential. Calls present its access
+				token; the runner refreshes it with the refresh token when it is near expiry.
+			</Callout>
+		{:else if oauth === 'connected'}
+			<Callout kind="gap" title="Signed in, but no credential is stored yet">
+				The provider returned a successful sign-in, but this system still reports no stored credential. Reload
+				the page; if it stays empty, start Connect again.
+			</Callout>
+		{:else if oauthError}
+			<Callout kind="err" title="Connect failed">
+				The authorization-code sign-in did not complete: {oauthErrorText(oauthError)}
+				(<span class="mono">{oauthError}</span>).
 			</Callout>
 		{/if}
 
@@ -962,6 +1107,209 @@
 						</Card>
 					</div>
 
+					{#if d.template.auth_kind === 'oauth2_authorization_code'}
+						<Card
+							title="Sign-in connection"
+							sub="The account owner approves access once in the browser; the provider's tokens are sealed into the credential above and refreshed by the runner."
+						>
+							<dl class="kvs">
+								<dt>State</dt>
+								<dd>
+									{#if i.credential.set}<Chip text="connected" variant="ok" />{:else}<Chip
+											text="not connected"
+											variant="err"
+										/>{/if}
+								</dd>
+								<dt>Credential</dt>
+								<dd>
+									{i.credential.set
+										? `stored ${fmtAt(i.credential.updated_at)} UTC · ${shortFp(i.credential.fingerprint)}`
+										: 'none stored yet — Connect authorizes this system'}
+								</dd>
+							</dl>
+							{#if connectErr}
+								<p class="s-err" role="alert" data-testid="oauth-connect-error">
+									{connectErr.code ? `${connectErr.code} — ` : ''}{connectErr.message}
+								</p>
+							{/if}
+							<div class="actions">
+								<button
+									class="btn primary"
+									type="button"
+									data-testid="oauth-connect"
+									{...writeAttrs(session, 'integrations_manager')}
+									disabled={!writable || connecting}
+									onclick={connectOauth}
+								>
+									{connecting ? 'Starting…' : 'Connect'}
+								</button>
+								{#if !writable}<span class="muted">{writeHint('integrations_manager')}</span>{/if}
+							</div>
+							<p class="note">
+								You leave this page for the provider's sign-in; when it finishes, the browser returns here
+								with the result.
+							</p>
+						</Card>
+					{/if}
+
+					<Card
+						title="Connector webhooks"
+						sub={app.job
+							? `The job ${app.job} sends its case events to these HTTPS endpoints, signed (Standard Webhooks). A secret is write-only and never shown again.`
+							: 'Pick a job to manage its webhook subscriptions.'}
+					>
+						{#if app.job}
+							{#if hooksErr}<p class="s-err" role="alert">{hooksErr}</p>{/if}
+							{#if hooks.length}
+								<div class="tbl-wrap">
+									<table class="tbl" data-testid="connector-webhooks">
+										<thead>
+											<tr>
+												<th>Label</th>
+												<th>URL</th>
+												<th>Events</th>
+												<th>State</th>
+												<th><span class="t11-sr">Actions</span></th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each hooks as h (h.id)}
+												<tr data-testid="connector-webhook-row" data-id={h.id} data-active={h.active}>
+													<td>
+														<b>{h.label}</b>
+														<span class="cell-sub mono">{h.id}</span>
+													</td>
+													<td>
+														<span class="mono">{hostOf(h.url)}</span>
+														<span class="cell-sub">{h.url}</span>
+													</td>
+													<td class="mono t11-small">{h.events.join(', ')}</td>
+													<td>
+														<Chip text={h.active ? 'active' : 'paused'} variant={h.active ? 'ok' : 'muted'} />
+													</td>
+													<td class="t11-nowrap">
+														<button
+															class="btn sm"
+															type="button"
+															data-testid="connector-webhook-toggle"
+															{...writeAttrs(session, 'integrations_manager')}
+															disabled={hookBusy === h.id}
+															onclick={() => toggleHook(h)}
+														>
+															{h.active ? 'Pause' : 'Enable'}
+														</button>
+														{#if hookConfirm === h.id}
+															<span class="row t11-nowrap">
+																<button
+																	class="btn sm danger"
+																	type="button"
+																	data-testid="connector-webhook-delete-confirm"
+																	disabled={hookBusy === h.id}
+																	onclick={() => removeHook(h)}
+																>
+																	Delete webhook
+																</button>
+																<button class="btn sm" type="button" onclick={() => (hookConfirm = '')}>
+																	Cancel
+																</button>
+															</span>
+														{:else}
+															<button
+																class="btn sm danger"
+																type="button"
+																data-testid="connector-webhook-delete"
+																{...writeAttrs(session, 'integrations_manager')}
+																disabled={hookBusy === h.id}
+																onclick={() => (hookConfirm = h.id)}
+															>
+																Delete…
+															</button>
+														{/if}
+													</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{:else if !hooksErr}
+								<p class="muted">No webhook subscriptions for this job yet.</p>
+							{/if}
+							<form
+								class="stack t11-hook"
+								autocomplete="off"
+								onsubmit={(e) => {
+									e.preventDefault();
+									void createHook();
+								}}
+							>
+								<h3 class="label">Add a subscription</h3>
+								<div class="field">
+									<label for="wh-label">Label</label>
+									<input
+										id="wh-label"
+										class="input"
+										bind:value={hookForm.label}
+										maxlength="200"
+										disabled={!writable}
+									/>
+								</div>
+								<div class="field">
+									<label for="wh-url">URL (public HTTPS address)</label>
+									<input
+										id="wh-url"
+										class="input mono"
+										bind:value={hookForm.url}
+										placeholder="https://hooks.example.com/agent"
+										disabled={!writable}
+									/>
+								</div>
+								<div class="field">
+									<label for="wh-events">
+										Events (comma or newline separated; <code>*</code> = every event)
+									</label>
+									<input
+										id="wh-events"
+										class="input mono"
+										bind:value={hookForm.events}
+										disabled={!writable}
+									/>
+								</div>
+								<div class="field">
+									<label for="wh-secret">Signing secret (write-only — it is never shown again)</label>
+									<input
+										id="wh-secret"
+										class="input mono"
+										type="password"
+										autocomplete="new-password"
+										bind:value={hookForm.secret}
+										disabled={!writable}
+									/>
+								</div>
+								{#if hookCreateErr}
+									<p class="s-err" role="alert" data-testid="connector-webhook-add-error">
+										{hookCreateErr.code ? `${hookCreateErr.code} — ` : ''}{hookCreateErr.message}
+									</p>
+								{/if}
+								<div class="actions">
+									<button
+										class="btn primary"
+										type="submit"
+										data-testid="connector-webhook-add"
+										{...writeAttrs(session, 'integrations_manager')}
+										disabled={!writable ||
+											hookSaving ||
+											!hookForm.label.trim() ||
+											!hookForm.url.trim() ||
+											!hookForm.secret}
+									>
+										{hookSaving ? 'Adding…' : 'Add webhook'}
+									</button>
+									{#if !writable}<span class="muted">{writeHint('integrations_manager')}</span>{/if}
+								</div>
+							</form>
+						{/if}
+					</Card>
+
 					<Card title="Limits and webhooks">
 						<dl class="kvs">
 							<dt>Vendor API</dt>
@@ -1248,6 +1596,12 @@
 	}
 	.t11-cred {
 		margin-top: 12px;
+	}
+	.t11-hook {
+		max-width: 640px;
+		margin-top: 12px;
+		padding-top: 12px;
+		border-top: 1px solid var(--line-2);
 	}
 	.t11-panel {
 		display: grid;
