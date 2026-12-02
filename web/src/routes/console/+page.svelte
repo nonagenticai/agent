@@ -128,7 +128,6 @@
 	const events = $derived(store.all);
 	const cards = $derived(agentCards(events, agentViews));
 	const agentCard = $derived(store.selected ? null : (cards.find((c) => c.id === selectedAgent) ?? null));
-	const act = $derived(activity(events, filter.caseId));
 	const lanes = $derived(LANES.filter((l) => l.id !== 'dead' || store.dead.length > 0));
 	/** Env per case, from its request.qualified (results inherit it). */
 	const envOfCase = $derived(
@@ -137,6 +136,11 @@
 		),
 	);
 	const filtering = $derived(!!(filter.caseId || filter.env || filter.text.trim() || filter.badOnly));
+	// The Activity panel obeys the same filter as the lanes; it used to take only the case id, so
+	// "Failures only" could leave a healthy outcome on screen.
+	const act = $derived(
+		activity(filtering ? events.filter((e) => matches(e, filter, envOfCase)) : events, filter.caseId),
+	);
 	const shown = (lane: Lane) =>
 		filtering ? store[lane].filter((e) => matches(e, filter, envOfCase)) : store[lane];
 	const fresh = (lane: Lane) => Math.max(0, store.added[lane] - seenAt[lane]);

@@ -62,4 +62,28 @@ describe('watchConversation', () => {
 		stop();
 		expect(aborted).toBe(true);
 	});
+
+	it('drop() aborts the open stream and reopens after the minimum back-off', async () => {
+		let opened = 0;
+		let aborted = 0;
+		const states: FeedState[] = [];
+		const watch = watchConversation(
+			(_id, o) =>
+				new Promise<void>((resolve) => {
+					opened++;
+					o.signal?.addEventListener('abort', () => {
+						aborted++;
+						resolve();
+					});
+				}),
+			'c1',
+			{ onFrame: () => {}, onState: (s) => states.push(s), minDelayMs: 1 },
+		);
+		await waitFor(() => expect(opened).toBe(1));
+		watch.drop();
+		expect(aborted).toBe(1);
+		await waitFor(() => expect(opened).toBe(2));
+		watch();
+		expect(states).toContain('reconnecting');
+	});
 });

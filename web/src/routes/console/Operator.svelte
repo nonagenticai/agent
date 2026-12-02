@@ -26,7 +26,7 @@
 		type Phase,
 	} from '$lib/live/console/L1-operator';
 	import { CONSOLE_FRAMES, latestWins } from '$lib/live/console/L1-http';
-	import { watchConversation, watchJob } from '$lib/conversations/feed';
+	import { watchConversation, watchJob, type WatchHandle } from '$lib/conversations/feed';
 	import { CHANNEL_LABEL } from '$lib/conversations/labels';
 	import type { ConversationChannel, ConversationFrame } from '$lib/api/types/conversations';
 	import { workspaceHref } from '$lib/support/links';
@@ -86,13 +86,24 @@
 		}, 250);
 	}
 	// The job's feed: new conversations, customer messages, handovers, owner changes — resubscribed per job.
+	// The two stream handles are kept so "Drop connection" drops the streams that deliver frames, not only
+	// the snapshot feed (the 2026-12 review found the button left both SSE feeds open).
+	let jobWatch: WatchHandle | null = null;
+	let convWatch: WatchHandle | null = null;
 	$effect(() => {
 		void app.job;
-		return watchJob((o) => api().jobEvents(o), { onFrame });
+		const h = watchJob((o) => api().jobEvents(o), { onFrame });
+		jobWatch = h;
+		return () => {
+			jobWatch = null;
+			h();
+		};
 	});
 	/** Simulates a dropped stream (the page's "Drop connection"). */
 	export function drop() {
 		feed.drop();
+		jobWatch?.drop();
+		convWatch?.drop();
 	}
 	$effect(() => {
 		if (!paused && held) {
@@ -134,7 +145,12 @@
 	$effect(() => {
 		const id = watched;
 		if (!id) return;
-		return watchConversation((cid, o) => api().conversationEvents(cid, o), id, { onFrame });
+		const h = watchConversation((cid, o) => api().conversationEvents(cid, o), id, { onFrame });
+		convWatch = h;
+		return () => {
+			convWatch = null;
+			h();
+		};
 	});
 	const turns = $derived(selected ? turnsOf(selected.events) : []);
 	const attention = $derived(selected ? attentionOf(selected) : null);

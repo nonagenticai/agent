@@ -39,12 +39,13 @@
 	let optLabel = $state('');
 	let optDesc = $state('');
 	let busy = $state(false);
+	// The option label belongs to the separate "Add option" form; typing it must not silently
+	// disable Save question (the 2026-12 review found the primary action blocked with no reason).
 	const dirty = $derived(
 		open &&
 			!!gate &&
 			(question !== gate.question ||
-				(gate.threshold_value !== null && threshold !== String(gate.threshold_value)) ||
-				optLabel !== ''),
+				(gate.threshold_value !== null && threshold !== String(gate.threshold_value))),
 	);
 	$effect(() => {
 		void gate;
@@ -144,7 +145,7 @@
 				<br /><span class="mono">{questionRuleText(gate)}</span>
 			</p>
 			<div class="row">
-				<button type="button" class="btn primary" disabled={busy || !dirty || optLabel !== ''} onclick={save}>
+				<button type="button" class="btn primary" disabled={busy || !dirty} onclick={save}>
 					Save question
 				</button>
 			</div>
