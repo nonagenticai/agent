@@ -39,7 +39,7 @@ do not change unrelated applications or shared infrastructure as part of this ta
 
 - Keep concurrent feature sessions in separate worktrees. One integration session
   owns the assembled application and the shared local runtime.
-- Run the application and its Node tooling natively against Dockerized Postgres 18,
+- Run the application and its Node tooling natively against Dockerized Postgres 19,
   Redis and other dependencies when needed. Reuse one managed local dependency
   stack; keep test databases separate from development data.
 - On m4, interactive Cargo work goes through `~/.claude/scripts/cargo-guard.py`;
