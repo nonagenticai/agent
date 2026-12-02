@@ -123,6 +123,9 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("connector_instance", Class::Tenant),
     ("connector_credential", Class::Tenant),
     ("connector_contract_result", Class::Tenant),
+    // 0262/0263 (2026-12-02): authorization-code connect state and outbound webhook subscriptions
+    ("connector_oauth_state", Class::Platform),
+    ("connector_webhook_subscription", Class::Tenant),
     ("connector_sample", Class::Tenant),
     // 0094 (B7 T12/T13): draft operation routes and mapping overrides
     ("operation_route", Class::Tenant),

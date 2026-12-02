@@ -214,6 +214,9 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("function", "agent_next_case_id()", "", "EXECUTE"),
     ("function", "agent_next_handover_id()", "", "EXECUTE"),
     ("function", "agent_tenant_dek()", "", "EXECUTE"),
+    // 0264: the case_event trigger enqueues connector webhook deliveries (agent_runtime runs the turn's insert)
+    ("function", "connector_webhook_enqueue()", "", "EXECUTE"),
+    ("table", "connector_webhook_subscription", "", "SELECT"),
     // 0240: the runner starts MCP tasks, polls them and ensures the tenant's MCP binding (sealed token)
     ("table", "mcp_task_answers", "", "INSERT"),
     ("table", "mcp_task_answers", "", "SELECT"),
@@ -349,6 +352,8 @@ const DEFINERS: &[&str] = &[
     "agent_runtime_licence_verdict()",
     // B4 T6: the runner opens a live system's credential (0123)
     "agent_tenant_dek()",
+    // 0264: the case_event trigger enqueues connector webhook deliveries for the tenant's own subscriptions
+    "connector_webhook_enqueue()",
 ];
 
 /// The explicit privileges of `agent_runtime` in `db`'s `public` schema.
