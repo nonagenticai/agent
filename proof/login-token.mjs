@@ -78,4 +78,7 @@ if (!token) {
   console.error('[login-token] no access token was captured: check the credentials and the realm');
   process.exit(1);
 }
-process.stdout.write(token);
+// A trailing newline matters: the lease wrapper prints its "released" line after this stdout,
+// and without the break it merges into the signature (base64 corruption). run.mjs reads the token
+// by whole lines, so the newline is the contract.
+process.stdout.write(`${token}\n`);
