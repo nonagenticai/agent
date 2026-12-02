@@ -1,0 +1,576 @@
+{
+  "key": "dynamics365_customer_service",
+  "ops": [
+    {
+      "path": "/api/data/v9.2/annotations",
+      "verb": "comment",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"subject\":\"Agent comment {{step.idempotency_key}}\",\"notetext\":\"{{canonical.comment}}\",\"objectid_incident@odata.bind\":\"/incidents({{canonical.case_id}})\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "subject": "Agent comment stp_7c1e\u2026",
+            "notetext": "Replacement sent.",
+            "annotationid": "b2e4\u2026"
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "on": "annotation.notetext contains step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/api/data/v9.2/incidents",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"title\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"customerid_contact@odata.bind\":\"/contacts({{env.requester_id}})\",\"caseorigincode\":3,\"casetypecode\":\"{{env.default_casetypecode}}\",\"new_agentkey\":\"{{step.idempotency_key}}\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "title": "Throw arrived with a torn seam",
+            "statecode": 0,
+            "incidentid": "3c1f2d7e-9a6b-ef11-a670-000d3a4b1c2d",
+            "modifiedon": "2026-10-19T14:02:11Z",
+            "statuscode": 1,
+            "ticketnumber": "CAS-01042-Z4K8P7",
+            "_ownerid_value": "7a0c\u2026"
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.incidentid",
+          "field": "case_id"
+        },
+        {
+          "path": "$.statecode",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "0",
+          "canonical": "open"
+        },
+        {
+          "system": "1",
+          "canonical": "resolved"
+        },
+        {
+          "system": "2",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "on": "incident.new_agentkey = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/data/v9.2/incidents",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"title\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"customerid_contact@odata.bind\":\"/contacts({{env.requester_id}})\",\"caseorigincode\":3,\"casetypecode\":\"{{env.complaint_casetypecode}}\",\"new_agentkey\":\"{{step.idempotency_key}}\"}",
+      "variant": "complaint",
+      "fixtures": [
+        {
+          "body": {
+            "title": "Throw arrived with a torn seam",
+            "statecode": 0,
+            "incidentid": "3c1f2d7e-9a6b-ef11-a670-000d3a4b1c2d",
+            "modifiedon": "2026-10-19T14:02:11Z",
+            "statuscode": 1,
+            "ticketnumber": "CAS-01042-Z4K8P7",
+            "_ownerid_value": "7a0c\u2026"
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.incidentid",
+          "field": "case_id"
+        },
+        {
+          "path": "$.statecode",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "0",
+          "canonical": "open"
+        },
+        {
+          "system": "1",
+          "canonical": "resolved"
+        },
+        {
+          "system": "2",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "on": "incident.new_agentkey = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/data/v9.2/incidents",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"title\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"customerid_contact@odata.bind\":\"/contacts({{env.requester_id}})\",\"caseorigincode\":3,\"casetypecode\":\"{{env.service_request_casetypecode}}\",\"new_agentkey\":\"{{step.idempotency_key}}\"}",
+      "variant": "service_request",
+      "fixtures": [
+        {
+          "body": {
+            "title": "Throw arrived with a torn seam",
+            "statecode": 0,
+            "incidentid": "3c1f2d7e-9a6b-ef11-a670-000d3a4b1c2d",
+            "modifiedon": "2026-10-19T14:02:11Z",
+            "statuscode": 1,
+            "ticketnumber": "CAS-01042-Z4K8P7",
+            "_ownerid_value": "7a0c\u2026"
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.incidentid",
+          "field": "case_id"
+        },
+        {
+          "path": "$.statecode",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "0",
+          "canonical": "open"
+        },
+        {
+          "system": "1",
+          "canonical": "resolved"
+        },
+        {
+          "system": "2",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "on": "incident.new_agentkey = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/data/v9.2/incidents({{canonical.case_id}})?$select=incidentid,ticketnumber,statecode,statuscode,modifiedon,_ownerid_value",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "title": "Throw arrived with a torn seam",
+            "statecode": 0,
+            "incidentid": "3c1f2d7e-9a6b-ef11-a670-000d3a4b1c2d",
+            "modifiedon": "2026-10-19T14:02:11Z",
+            "statuscode": 1,
+            "ticketnumber": "CAS-01042-Z4K8P7",
+            "_ownerid_value": "7a0c\u2026"
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.statecode",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "0",
+          "canonical": "open"
+        },
+        {
+          "system": "1",
+          "canonical": "resolved"
+        },
+        {
+          "system": "2",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "Dynamics 365 Customer Service",
+  "status": "active",
+  "vendor": "Microsoft",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "oauth2_client_credentials",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "client credentials: POST https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token, scope <org_url>/.default \u00b7 the app needs an application user with a security role in the environment \u00b7 every call sends Prefer: return=representation and OData-Version 4.0 (auth_params.static_headers)",
+  "auth_params": {
+    "scope_template": "{{config.org_url}}/.default",
+    "static_headers": "{\"Prefer\":\"return=representation\",\"OData-MaxVersion\":\"4.0\",\"OData-Version\":\"4.0\"}",
+    "token_url_template": "https://login.microsoftonline.com/{{config.tenant_id}}/oauth2/v2.0/token"
+  },
+  "description": "Cases (incident) and notes over the Dataverse Web API. The instance base URL is the org URL (https://<org>.crm.dynamics.com) \u2014 the host always comes from the instance. Idempotency needs a text column new_agentkey on incident. case.comment writes an internal note (annotation), not a customer-visible email. statecode 0/1/2 = Active/Resolved/Cancelled.",
+  "system_class": "Helpdesk",
+  "alt_transport": null,
+  "vendor_api_pin": "Dataverse Web API v9.2",
+  "rate_limit_model": {
+    "kind": "rpm",
+    "value": "Dataverse service protection: 6,000 requests / 5 min per user (429 + Retry-After)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "https://northwind.crm4.dynamics.com",
+      "name": "org_url",
+      "label": "Org URL",
+      "secret": false
+    },
+    {
+      "name": "tenant_id",
+      "label": "Directory (tenant) ID",
+      "secret": false
+    },
+    {
+      "name": "client_id",
+      "label": "Application (client) ID",
+      "secret": false
+    },
+    {
+      "name": "client_secret",
+      "label": "Client secret",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

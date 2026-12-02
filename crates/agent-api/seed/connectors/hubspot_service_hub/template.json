@@ -1,0 +1,476 @@
+{
+  "key": "hubspot_service_hub",
+  "ops": [
+    {
+      "path": "/crm/v3/objects/notes",
+      "verb": "comment",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"properties\":{\"hs_note_body\":\"{{canonical.comment}}<!-- agent:{{step.idempotency_key}} -->\"},\"associations\":[{\"to\":{\"id\":\"{{canonical.case_id}}\"},\"types\":[{\"associationCategory\":\"HUBSPOT_DEFINED\",\"associationTypeId\":228}]}]}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "51234567890",
+            "archived": false,
+            "createdAt": "2026-10-19T14:05:00.212Z",
+            "properties": {
+              "hs_note_body": "We have sent a replacement.",
+              "hs_timestamp": "2026-10-19T14:05:00Z"
+            }
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 (TEN_SECONDLY_ROLLING / DAILY)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 MISSING_SCOPES"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 OBJECT_NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 (unique property value exists)"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 VALIDATION_ERROR"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "notes associated to the ticket whose hs_note_body contains step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/crm/v3/objects/tickets",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"properties\":{\"subject\":\"{{canonical.subject}}\",\"content\":\"{{canonical.description}}\",\"hs_pipeline\":\"{{env.pipeline_id}}\",\"hs_pipeline_stage\":\"{{env.new_stage_id}}\",\"agent_key\":\"{{step.idempotency_key}}\"},\"associations\":[{\"to\":{\"id\":\"{{env.requester_id}}\"},\"types\":[{\"associationCategory\":\"HUBSPOT_DEFINED\",\"associationTypeId\":16}]}]}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "18263547001",
+            "archived": false,
+            "createdAt": "2026-10-19T14:02:11.103Z",
+            "updatedAt": "2026-10-19T14:02:11.481Z",
+            "properties": {
+              "subject": "Throw arrived with a torn seam",
+              "hs_pipeline": "0",
+              "hs_object_id": "18263547001",
+              "hubspot_owner_id": "61234567",
+              "hs_pipeline_stage": "1",
+              "hs_lastmodifieddate": "2026-10-19T14:02:11.481Z"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 (TEN_SECONDLY_ROLLING / DAILY)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 MISSING_SCOPES"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 OBJECT_NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 (unique property value exists)"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 VALIDATION_ERROR"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        },
+        {
+          "path": "$.properties.hs_pipeline_stage",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "new"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "4",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "ticket.agent_key (unique custom property) = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/crm/v3/objects/tickets/{{canonical.case_id}}?properties=subject,hs_pipeline_stage,hs_lastmodifieddate,hubspot_owner_id",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "18263547001",
+            "archived": false,
+            "createdAt": "2026-10-19T14:02:11.103Z",
+            "updatedAt": "2026-10-19T14:02:11.481Z",
+            "properties": {
+              "subject": "Throw arrived with a torn seam",
+              "hs_pipeline": "0",
+              "hs_object_id": "18263547001",
+              "hubspot_owner_id": "61234567",
+              "hs_pipeline_stage": "1",
+              "hs_lastmodifieddate": "2026-10-19T14:02:11.481Z"
+            }
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 (TEN_SECONDLY_ROLLING / DAILY)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 MISSING_SCOPES"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 OBJECT_NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 (unique property value exists)"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 VALIDATION_ERROR"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.properties.hs_pipeline_stage",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "new"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_customer"
+        },
+        {
+          "system": "3",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "4",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/crm/v3/objects/contacts/{{canonical.party_id}}?properties=firstname,lastname,email,phone,lifecyclestage",
+      "verb": "read",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "901",
+            "archived": false,
+            "properties": {
+              "email": "R.vandenberg@example.nl",
+              "phone": "+31 6 1234 5678",
+              "lastname": "van den Berg",
+              "firstname": "Rianne",
+              "lifecyclestage": "customer"
+            }
+          },
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 (TEN_SECONDLY_ROLLING / DAILY)"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 MISSING_SCOPES"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 OBJECT_NOT_FOUND"
+        },
+        {
+          "code": "duplicate",
+          "system": "HTTP 409 (unique property value exists)"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 VALIDATION_ERROR"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.properties.firstname",
+          "field": "name"
+        },
+        {
+          "path": "$.properties.email",
+          "field": "email",
+          "transform": "lowercase"
+        },
+        {
+          "path": "$.properties.phone",
+          "field": "phone"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "HubSpot Service Hub",
+  "status": "active",
+  "vendor": "HubSpot",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "bearer_static",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "private app access token (Authorization: Bearer) with scopes tickets, crm.objects.contacts.read \u00b7 base URL https://api.hubapi.com",
+  "auth_params": {},
+  "description": "Tickets via CRM v3 objects: create (associated to the contact env requester_id \u2014 B6 case.create has no party input \u2014, association type 16 ticket\u2192contact \u2014 verify), read, comments as notes associated to the ticket (association type 228 note\u2192ticket \u2014 verify), contact lookup. Idempotency needs a unique single-line ticket property agent_key. Stage map is the default Support Pipeline (0): 1/2/3/4 = New/Waiting on contact/Waiting on us/Closed; custom pipelines have their own stage ids. HubSpot documents hs_timestamp as required on notes and the runner has no clock placeholder \u2014 verify the note create without it. party.read name is firstname only (no concatenation transform).",
+  "system_class": "Helpdesk / CRM",
+  "alt_transport": null,
+  "vendor_api_pin": "CRM API v3 (/crm/v3/objects)",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "private apps: 100\u2013190 requests / 10 s and a daily cap by tier (429 with policyName)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "Settings \u2192 Integrations \u2192 Private apps",
+      "name": "token",
+      "label": "Private app access token",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

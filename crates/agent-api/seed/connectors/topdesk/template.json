@@ -1,0 +1,475 @@
+{
+  "key": "topdesk",
+  "ops": [
+    {
+      "path": "/tas/api/incidents/id/{{canonical.case_id}}",
+      "verb": "comment",
+      "method": "PATCH",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"action\":\"{{canonical.comment}}\",\"actionInvisibleForCaller\":false}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "3a3b7e1c-0a7f-4c5e-9f2d-6c1b2a7d9e01",
+            "closed": false,
+            "number": "I 2610 042",
+            "operator": {
+              "id": "7c0e\u2026",
+              "name": "Service Desk 1st line"
+            },
+            "externalNumber": "stp_7c1e\u2026",
+            "briefDescription": "VPN token rejected after phone swap",
+            "modificationDate": "2026-10-19T14:02:11.000+0000",
+            "processingStatus": {
+              "id": "b1a6\u2026",
+              "name": "In progress"
+            }
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (operator lacks the permission)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.closed",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "false",
+          "canonical": "open"
+        },
+        {
+          "system": "true",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "GET /tas/api/incidents/id/{id}/progresstrail: same memo text by the operator since the step began",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/tas/api/incidents",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"callerLookup\":{\"id\":\"{{env.requester_id}}\"},\"briefDescription\":\"{{canonical.subject}}\",\"request\":\"{{canonical.description}}\",\"entryType\":{\"id\":\"{{env.entry_type_id}}\"},\"operatorGroup\":{\"id\":\"{{env.operator_group_id}}\"},\"externalNumber\":\"{{step.idempotency_key}}\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "3a3b7e1c-0a7f-4c5e-9f2d-6c1b2a7d9e01",
+            "closed": false,
+            "number": "I 2610 042",
+            "operator": {
+              "id": "7c0e\u2026",
+              "name": "Service Desk 1st line"
+            },
+            "externalNumber": "stp_7c1e\u2026",
+            "briefDescription": "VPN token rejected after phone swap",
+            "modificationDate": "2026-10-19T14:02:11.000+0000",
+            "processingStatus": {
+              "id": "b1a6\u2026",
+              "name": "In progress"
+            }
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (operator lacks the permission)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        },
+        {
+          "path": "$.closed",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "false",
+          "canonical": "open"
+        },
+        {
+          "system": "true",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "GET /tas/api/incidents?query=externalNumber==<step key>",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/tas/api/incidents/id/{{canonical.case_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "3a3b7e1c-0a7f-4c5e-9f2d-6c1b2a7d9e01",
+            "closed": false,
+            "number": "I 2610 042",
+            "operator": {
+              "id": "7c0e\u2026",
+              "name": "Service Desk 1st line"
+            },
+            "externalNumber": "stp_7c1e\u2026",
+            "briefDescription": "VPN token rejected after phone swap",
+            "modificationDate": "2026-10-19T14:02:11.000+0000",
+            "processingStatus": {
+              "id": "b1a6\u2026",
+              "name": "In progress"
+            }
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (operator lacks the permission)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.closed",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "false",
+          "canonical": "open"
+        },
+        {
+          "system": "true",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/tas/api/persons/id/{{canonical.party_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "5b1c9a2e-1f3d-4e6a-8b7c-0d9e8f7a6b51",
+            "email": "Ravi.Menon@northwind.example",
+            "dynamicName": "Menon, Ravi",
+            "phoneNumber": "+44 20 7946 0018",
+            "mobileNumber": ""
+          },
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 (operator lacks the permission)"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.dynamicName",
+          "field": "name"
+        },
+        {
+          "path": "$.email",
+          "field": "email",
+          "transform": "lowercase"
+        },
+        {
+          "path": "$.phoneNumber",
+          "field": "phone"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "itsd",
+  "label": "TOPdesk",
+  "status": "draft",
+  "vendor": "TOPdesk",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "basic",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "operator login name + application password (Basic) of a dedicated API operator with incident write and person read permissions; application passwords are created under the operator\u2019s settings",
+  "auth_params": {
+    "password_template": "{{secret.app_password}}",
+    "username_template": "{{config.username}}"
+  },
+  "description": "Incidents over the TOPdesk REST API (/tas/api): create with callerLookup by person id (env requester_id: B6 case.create has no party input), read, caller-visible action, and person lookup. The step key goes into externalNumber. processingStatus names are configured per environment, so the status maps only the fixed closed flag (false \u2192 open, true \u2192 closed). modificationDate arrives as \u2026+0000 and is passed through unconverted. The base URL is the environment URL (https://<customer>.topdesk.net).",
+  "system_class": "ITSM / Helpdesk",
+  "alt_transport": null,
+  "vendor_api_pin": "TOPdesk REST API /tas/api (SaaS, incident API 3.x)",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "no published quota (SaaS fair use); 429 + Retry-After honoured",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "api-agent",
+      "name": "username",
+      "label": "Operator login name",
+      "secret": false
+    },
+    {
+      "hint": "Operator settings \u2192 Application passwords",
+      "name": "app_password",
+      "label": "Application password",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

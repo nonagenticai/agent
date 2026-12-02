@@ -20,6 +20,7 @@ pub mod opkey;
 pub mod overrides;
 pub mod places;
 pub mod readiness;
+pub mod replay;
 pub mod resolve;
 pub mod routes;
 pub mod routes_store;

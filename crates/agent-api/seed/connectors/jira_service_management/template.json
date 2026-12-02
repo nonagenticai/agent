@@ -1,0 +1,602 @@
+{
+  "key": "jira_service_management",
+  "ops": [
+    {
+      "path": "/rest/servicedeskapi/request/{{canonical.case_id}}/comment",
+      "verb": "comment",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"body\":\"{{canonical.comment}}\",\"public\":true}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": "10477",
+            "body": "We have reset your VPN token.",
+            "public": true
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 errorMessage"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "request comments: same body by the service account since the step began",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/rest/servicedeskapi/request",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"serviceDeskId\":\"{{env.service_desk_id}}\",\"requestTypeId\":\"{{env.default_request_type_id}}\",\"requestFieldValues\":{\"summary\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"labels\":[\"{{step.idempotency_key}}\"]}}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "issueId": "10231",
+            "issueKey": "ITSD-142",
+            "createdDate": {
+              "iso8601": "2026-10-19T14:02:11+0000",
+              "epochMillis": 1792418531000
+            },
+            "currentStatus": {
+              "status": "Waiting for support",
+              "statusDate": {
+                "iso8601": "2026-10-19T14:02:11+0000",
+                "epochMillis": 1792418531000
+              },
+              "statusCategory": "NEW"
+            },
+            "requestTypeId": "25",
+            "serviceDeskId": "4"
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 errorMessage"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.issueKey",
+          "field": "case_id"
+        },
+        {
+          "path": "$.currentStatus.statusCategory",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "NEW",
+          "canonical": "open"
+        },
+        {
+          "system": "INDETERMINATE",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "DONE",
+          "canonical": "resolved"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "JQL labels = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/rest/servicedeskapi/request",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"serviceDeskId\":\"{{env.service_desk_id}}\",\"requestTypeId\":\"{{env.incident_request_type_id}}\",\"requestFieldValues\":{\"summary\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"labels\":[\"{{step.idempotency_key}}\"]}}",
+      "variant": "incident",
+      "fixtures": [
+        {
+          "body": {
+            "issueId": "10231",
+            "issueKey": "ITSD-142",
+            "createdDate": {
+              "iso8601": "2026-10-19T14:02:11+0000",
+              "epochMillis": 1792418531000
+            },
+            "currentStatus": {
+              "status": "Waiting for support",
+              "statusDate": {
+                "iso8601": "2026-10-19T14:02:11+0000",
+                "epochMillis": 1792418531000
+              },
+              "statusCategory": "NEW"
+            },
+            "requestTypeId": "25",
+            "serviceDeskId": "4"
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 errorMessage"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.issueKey",
+          "field": "case_id"
+        },
+        {
+          "path": "$.currentStatus.statusCategory",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "NEW",
+          "canonical": "open"
+        },
+        {
+          "system": "INDETERMINATE",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "DONE",
+          "canonical": "resolved"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "JQL labels = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/rest/servicedeskapi/request",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "{\"serviceDeskId\":\"{{env.service_desk_id}}\",\"requestTypeId\":\"{{env.service_request_request_type_id}}\",\"requestFieldValues\":{\"summary\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"labels\":[\"{{step.idempotency_key}}\"]}}",
+      "variant": "service_request",
+      "fixtures": [
+        {
+          "body": {
+            "issueId": "10231",
+            "issueKey": "ITSD-142",
+            "createdDate": {
+              "iso8601": "2026-10-19T14:02:11+0000",
+              "epochMillis": 1792418531000
+            },
+            "currentStatus": {
+              "status": "Waiting for support",
+              "statusDate": {
+                "iso8601": "2026-10-19T14:02:11+0000",
+                "epochMillis": 1792418531000
+              },
+              "statusCategory": "NEW"
+            },
+            "requestTypeId": "25",
+            "serviceDeskId": "4"
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 errorMessage"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.issueKey",
+          "field": "case_id"
+        },
+        {
+          "path": "$.currentStatus.statusCategory",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "NEW",
+          "canonical": "open"
+        },
+        {
+          "system": "INDETERMINATE",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "DONE",
+          "canonical": "resolved"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "JQL labels = step key",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/rest/servicedeskapi/request/{{canonical.case_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "issueId": "10231",
+            "issueKey": "ITSD-142",
+            "createdDate": {
+              "iso8601": "2026-10-19T14:02:11+0000",
+              "epochMillis": 1792418531000
+            },
+            "currentStatus": {
+              "status": "Waiting for support",
+              "statusDate": {
+                "iso8601": "2026-10-19T14:02:11+0000",
+                "epochMillis": 1792418531000
+              },
+              "statusCategory": "NEW"
+            },
+            "requestTypeId": "25",
+            "serviceDeskId": "4"
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429 + Retry-After"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 errorMessage"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.currentStatus.statusCategory",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "NEW",
+          "canonical": "open"
+        },
+        {
+          "system": "INDETERMINATE",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "DONE",
+          "canonical": "resolved"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "Jira Service Management",
+  "status": "active",
+  "vendor": "Atlassian",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "basic",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "Atlassian account email + API token (Basic) of a licensed agent account",
+  "auth_params": {
+    "password_template": "{{secret.api_token}}",
+    "username_template": "{{config.email}}"
+  },
+  "description": "Customer requests via the Service Desk REST API: create per request type (env service_desk_id + <variant>_request_type_id), read and public comments. The idempotency label is written through requestFieldValues.labels, so each request type must expose the Labels field (hidden is fine). statusCategory only distinguishes NEW / INDETERMINATE / DONE: resolved and closed both arrive as DONE.",
+  "system_class": "Helpdesk / ITSM",
+  "alt_transport": null,
+  "vendor_api_pin": "/rest/servicedeskapi (Cloud)",
+  "rate_limit_model": {
+    "kind": "rpm",
+    "value": "Jira Cloud cost-based limits (429 + Retry-After, X-RateLimit-* headers)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "agent@northwind.example",
+      "name": "email",
+      "label": "Account email",
+      "secret": false
+    },
+    {
+      "hint": "id.atlassian.com \u2192 Security \u2192 API tokens",
+      "name": "api_token",
+      "label": "API token",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

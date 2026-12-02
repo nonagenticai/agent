@@ -1,0 +1,349 @@
+{
+  "key": "halo_itsm",
+  "ops": [
+    {
+      "path": "/api/Actions",
+      "verb": "comment",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "[{\"ticket_id\":\"{{canonical.case_id}}\",\"note\":\"{{canonical.comment}}\",\"outcome\":\"Note\",\"hiddenfromuser\":false}]",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 5531,
+            "note": "We have reset your VPN token.",
+            "outcome": "Note",
+            "ticket_id": 1042
+          },
+          "name": "case.comment ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "GET /api/Actions?ticket_id=\u2026: same note by the API agent since the step began",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": null
+    },
+    {
+      "path": "/api/Tickets",
+      "verb": "create",
+      "method": "POST",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "[{\"summary\":\"{{canonical.subject}}\",\"details\":\"{{canonical.description}}\",\"tickettype_id\":\"{{env.tickettype_id}}\",\"user_id\":\"{{env.requester_id}}\",\"customfields\":[{\"name\":\"CFagentKey\",\"value\":\"{{step.idempotency_key}}\"}]}]",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 1042,
+            "summary": "VPN token rejected after phone swap",
+            "agent_id": 7,
+            "status_id": 1,
+            "agent_name": "Beth Anglin",
+            "tickettype_id": 1,
+            "lastactiondate": "2026-10-19T14:02:11.483"
+          },
+          "name": "case.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.id",
+          "field": "case_id"
+        },
+        {
+          "path": "$.status_id",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "open"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "9",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "on": "GET /api/Tickets?search=<step key> on custom field CFagentKey",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "case.read"
+    },
+    {
+      "path": "/api/Tickets/{{canonical.case_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "case",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 1042,
+            "summary": "VPN token rejected after phone swap",
+            "agent_id": 7,
+            "status_id": 1,
+            "agent_name": "Beth Anglin",
+            "tickettype_id": 1,
+            "lastactiondate": "2026-10-19T14:02:11.483"
+          },
+          "name": "case.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.status_id",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "open"
+        },
+        {
+          "system": "2",
+          "canonical": "pending_provider"
+        },
+        {
+          "system": "9",
+          "canonical": "closed"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "itsd",
+  "label": "Halo ITSM",
+  "status": "draft",
+  "vendor": "Halo",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "oauth2_client_credentials",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "client credentials: POST <auth_url>/token, scope all, of an API application (Configuration \u2192 Integrations \u2192 HaloITSM API) with an agent to log in as \u00b7 hosted tenants may also need ?tenant=<name> on the token URL \u00b7 base URL <resource server>",
+  "auth_params": {
+    "scope_template": "all",
+    "token_url_template": "{{config.auth_url}}/token"
+  },
+  "description": "Tickets and actions over the Halo REST API: create (array body, user_id = env requester_id, env tickettype_id), read, and a user-visible Note action. Idempotency needs a ticket custom field CFagentKey. Only the seeded status ids are mapped (1 New, 2 In Progress, 9 Closed); every other status_id is tenant-defined and fails as unmapped_status until added. Assumes POST /api/Tickets and /api/Actions answer the created record as a single object \u2014 verify.",
+  "system_class": "ITSM",
+  "alt_transport": null,
+  "vendor_api_pin": "Halo REST API (/api)",
+  "rate_limit_model": {
+    "kind": "rpm",
+    "value": "hosted: ~700 requests / 5 min per tenant (429)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "https://northwind.haloitsm.com/auth",
+      "name": "auth_url",
+      "label": "Authorisation server",
+      "secret": false
+    },
+    {
+      "name": "client_id",
+      "label": "Client ID",
+      "secret": false
+    },
+    {
+      "name": "client_secret",
+      "label": "Client secret",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

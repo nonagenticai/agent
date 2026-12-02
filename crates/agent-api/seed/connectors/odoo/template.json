@@ -1,0 +1,500 @@
+{
+  "key": "odoo",
+  "ops": [
+    {
+      "path": "/json/2/account.move/search_read",
+      "verb": "read",
+      "method": "POST",
+      "object": "document",
+      "op_kind": "standard",
+      "request": "{\"domain\":[[\"move_type\",\"=\",\"out_invoice\"],[\"state\",\"=\",\"posted\"],[\"invoice_line_ids.sale_line_ids.order_id\",\"=\",{{canonical.order_id}}]],\"fields\":[\"id\",\"name\",\"invoice_date\"],\"order\":\"invoice_date desc\",\"limit\":1}",
+      "variant": "invoice",
+      "fixtures": [
+        {
+          "body": [
+            {
+              "id": 58,
+              "name": "INV/2026/00058",
+              "invoice_date": "2026-10-03"
+            }
+          ],
+          "name": "document.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 AccessError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 MissingError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 422 ValidationError / UserError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$[0].invoice_date",
+          "field": "issue_date",
+          "transform": "iso_date"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/json/2/sale.order/search_read",
+      "verb": "list",
+      "method": "POST",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "{\"domain\":[[\"partner_id\",\"=\",{{canonical.party_id}}]],\"fields\":[\"id\",\"name\",\"state\",\"date_order\",\"amount_total\",\"partner_id\",\"order_line\"],\"order\":\"date_order desc\",\"limit\":20}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": [
+            {
+              "id": 42,
+              "name": "S00042",
+              "state": "sale",
+              "date_order": "2026-10-02 09:14:00",
+              "order_line": [
+                101
+              ],
+              "partner_id": [
+                17,
+                "Rianne van den Berg"
+              ],
+              "amount_total": 189
+            }
+          ],
+          "name": "order.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 AccessError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 MissingError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 422 ValidationError / UserError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$[*].id",
+          "field": "order_id"
+        },
+        {
+          "path": "$[*].state",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$[*].date_order",
+          "field": "placed_at",
+          "transform": "iso_date"
+        },
+        {
+          "path": "$[*].amount_total",
+          "field": "total",
+          "transform": "to_decimal"
+        }
+      ],
+      "pagination": "offset += limit (max 3 pages)",
+      "status_map": [
+        {
+          "system": "draft",
+          "canonical": "quoted"
+        },
+        {
+          "system": "sent",
+          "canonical": "quoted"
+        },
+        {
+          "system": "sale",
+          "canonical": "processing"
+        },
+        {
+          "system": "done",
+          "canonical": "processing"
+        },
+        {
+          "system": "cancel",
+          "canonical": "cancelled"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/json/2/sale.order/read",
+      "verb": "read",
+      "method": "POST",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "{\"ids\":[{{canonical.order_id}}],\"fields\":[\"id\",\"name\",\"state\",\"date_order\",\"amount_total\",\"partner_id\",\"order_line\"]}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": [
+            {
+              "id": 42,
+              "name": "S00042",
+              "state": "sale",
+              "date_order": "2026-10-02 09:14:00",
+              "order_line": [
+                101
+              ],
+              "partner_id": [
+                17,
+                "Rianne van den Berg"
+              ],
+              "amount_total": 189
+            }
+          ],
+          "name": "order.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 AccessError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 MissingError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 422 ValidationError / UserError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$[0].state",
+          "field": "status",
+          "transform": "enum_map"
+        },
+        {
+          "path": "$[0].amount_total",
+          "field": "total",
+          "transform": "to_decimal"
+        },
+        {
+          "path": "$[0].order_line",
+          "field": "lines"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "draft",
+          "canonical": "quoted"
+        },
+        {
+          "system": "sent",
+          "canonical": "quoted"
+        },
+        {
+          "system": "sale",
+          "canonical": "processing"
+        },
+        {
+          "system": "done",
+          "canonical": "processing"
+        },
+        {
+          "system": "cancel",
+          "canonical": "cancelled"
+        }
+      ],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/json/2/res.partner/read",
+      "verb": "read",
+      "method": "POST",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "{\"ids\":[{{canonical.party_id}}],\"fields\":[\"id\",\"name\",\"email\",\"phone\",\"company_type\"]}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": [
+            {
+              "id": 17,
+              "name": "Rianne van den Berg",
+              "email": "R.vandenberg@example.nl",
+              "phone": "+31 6 1234 5678",
+              "company_type": "person"
+            }
+          ],
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 AccessError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 MissingError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 422 ValidationError / UserError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$[0].name",
+          "field": "name"
+        },
+        {
+          "path": "$[0].email",
+          "field": "email",
+          "transform": "lowercase"
+        },
+        {
+          "path": "$[0].phone",
+          "field": "phone"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 10000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "Odoo",
+  "status": "active",
+  "vendor": "Odoo",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "api_key_header",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "Authorization: bearer <API key> of a dedicated read-only user (Preferences \u2192 Account Security \u2192 New API key) \u00b7 X-Odoo-Database names the database on multi-database servers",
+  "auth_params": {
+    "header": "Authorization",
+    "static_headers": "{\"X-Odoo-Database\":\"{{config.database}}\"}",
+    "value_template": "bearer {{secret.api_key}}"
+  },
+  "description": "Read-only sales orders, partners and posted customer invoices over the JSON-2 API (POST /json/2/<model>/<method>, named arguments, the method result as the body). JSON-2 needs Odoo 19+; older versions only offer XML-RPC / JSON-RPC (/jsonrpc), which the runner does not support. Ids are integers: canonical party_id / order_id must arrive as numbers. order.read lines are order_line ids only. The invoice lookup filters account.move by the sale order through invoice_line_ids.sale_line_ids; the invoice url (portal / PDF) is not mapped.",
+  "system_class": "ERP",
+  "alt_transport": null,
+  "vendor_api_pin": "JSON-2 API (Odoo 19)",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "server-dependent (Odoo.sh / on-premise workers; declare per instance)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "hint": "northwind-prod",
+      "name": "database",
+      "label": "Database",
+      "secret": false
+    },
+    {
+      "name": "api_key",
+      "label": "API key",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}

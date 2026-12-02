@@ -1,0 +1,468 @@
+{
+  "key": "woocommerce",
+  "ops": [
+    {
+      "path": "/wp-json/wc/v3/orders/{{canonical.order_id}}",
+      "verb": "cancel",
+      "method": "PUT",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "{\"status\":\"cancelled\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 1042,
+            "total": "59.90",
+            "status": "cancelled",
+            "refunds": []
+          },
+          "name": "order.cancel ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "invalid_input",
+          "system": "HTTP 400 woocommerce_rest_invalid"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.status",
+          "field": "status"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "on": "the order is already cancelled for this order id (status cancelled)",
+        "kind": "dup_search"
+      },
+      "input_types": {},
+      "side_effect": "X",
+      "verify_read": "order.read"
+    },
+    {
+      "path": "/wp-json/wc/v3/orders?customer={{canonical.party_id}}",
+      "verb": "list",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": [
+            {
+              "id": 1042,
+              "total": "59.90",
+              "status": "completed",
+              "date_created": "2026-12-01T09:15:00"
+            }
+          ],
+          "name": "order.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 woocommerce_rest_cannot_view"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$[*].id",
+          "field": "order_id"
+        },
+        {
+          "path": "$[*].status",
+          "field": "status"
+        },
+        {
+          "path": "$[*].date_created",
+          "field": "placed_at",
+          "transform": "iso_date"
+        },
+        {
+          "path": "$[*].total",
+          "field": "total"
+        }
+      ],
+      "pagination": "page / per_page (X-WP-TotalPages)",
+      "status_map": [],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/wp-json/wc/v3/orders/{{canonical.order_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "order",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 1042,
+            "total": "59.90",
+            "status": "completed",
+            "line_items": [
+              {
+                "id": 1,
+                "name": "Wool throw",
+                "total": "49.95",
+                "quantity": 1
+              }
+            ],
+            "payment_method": "ideal",
+            "shipping_lines": [
+              {
+                "method_title": "Flat rate"
+              }
+            ]
+          },
+          "name": "order.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 woocommerce_rest_cannot_view"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.status",
+          "field": "status"
+        },
+        {
+          "path": "$.line_items",
+          "field": "lines"
+        },
+        {
+          "path": "$.total",
+          "field": "total"
+        },
+        {
+          "path": "$.shipping_lines[0].method_title",
+          "field": "delivery_type"
+        },
+        {
+          "path": "$.payment_method",
+          "field": "payment_method_ref"
+        }
+      ],
+      "pagination": "page / per_page (X-WP-TotalPages)",
+      "status_map": [],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/wp-json/wc/v3/customers?email={{canonical.email}}",
+      "verb": "list",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": [
+            {
+              "id": 7,
+              "role": "customer",
+              "email": "r.vandenberg@example.nl"
+            }
+          ],
+          "name": "party.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 woocommerce_rest_cannot_view"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$[*].id",
+          "field": "party_id"
+        },
+        {
+          "path": "$[*].role",
+          "field": "roles"
+        }
+      ],
+      "pagination": "page / per_page (X-WP-TotalPages)",
+      "status_map": [],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/wp-json/wc/v3/orders/{{canonical.order_id}}",
+      "verb": "list",
+      "method": "GET",
+      "object": "payment",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "id": 1042,
+            "total": "59.90",
+            "status": "completed",
+            "date_paid": "2026-12-01T09:20:00",
+            "payment_method": "ideal",
+            "transaction_id": "txn_9f2"
+          },
+          "name": "payment.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "errors": [
+              {
+                "message": "Not Found"
+              }
+            ]
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "errors": "Unauthorized"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 woocommerce_rest_cannot_view"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.transaction_id",
+          "field": "payment_id"
+        },
+        {
+          "path": "$.total",
+          "field": "amount"
+        },
+        {
+          "path": "$.payment_method",
+          "field": "method_ref"
+        },
+        {
+          "path": "$.status",
+          "field": "status"
+        },
+        {
+          "path": "$.date_paid",
+          "field": "date",
+          "transform": "iso_date"
+        }
+      ],
+      "pagination": "page / per_page (X-WP-TotalPages)",
+      "status_map": [],
+      "timeout_ms": 6000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    }
+  ],
+  "wave": "next",
+  "label": "WooCommerce",
+  "status": "active",
+  "vendor": "WooCommerce",
+  "version": "0",
+  "webhooks": [],
+  "auth_kind": "basic",
+  "transport": "rest",
+  "created_at": "2026-10-20T22:04:28.848337+02:00",
+  "auth_detail": "consumer key as username, consumer secret as password",
+  "auth_params": {},
+  "description": "REST wc/v3 with consumer key/secret. No core tracking or returns \u2192 AfterShip + agent_cases. Self-hosted, so the SSRF guard matters most.",
+  "system_class": "Commerce",
+  "alt_transport": null,
+  "vendor_api_pin": "wc/v3",
+  "rate_limit_model": {
+    "kind": "rps",
+    "value": "host-dependent (declare per instance)",
+    "honour_retry_after": true
+  },
+  "credential_schema": [
+    {
+      "name": "consumer_key",
+      "label": "Consumer key",
+      "secret": false
+    },
+    {
+      "name": "consumer_secret",
+      "label": "Consumer secret",
+      "secret": true
+    }
+  ],
+  "platform_connector": false
+}
