@@ -20,9 +20,11 @@ use uuid::Uuid;
 
 use crate::audit::{self, Actor, PlatformEvent};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
+use crate::service_token::UpstreamError;
 use crate::state::AppState;
 use crate::strata::{self, Service, StrataStoreId};
 use crate::tenancy::SuperAdmin;
+use crate::tenants::app_licence;
 
 #[derive(Deserialize)]
 pub struct TenantPath {
@@ -63,6 +65,10 @@ pub struct ErasePlan {
     /// Row counts per table (only the non-zero ones).
     pub tables: Value,
     pub rows: i64,
+    /// Conversation artifacts artifact_service would purge (owner decision 2026-12-01: no blob survives).
+    pub artifact_rows: i64,
+    /// Licence records the licences service would erase (revoked rows included).
+    pub licence_rows: i64,
     pub members: Vec<MemberPlan>,
     pub stores: Vec<StorePlan>,
     pub residuals: Vec<String>,
@@ -184,23 +190,40 @@ pub async fn build_plan(
     );
     let unbound = stores_json["unbound"].as_i64().unwrap_or(0);
 
-    let mut residuals = vec![
-        "conversation attachment objects live in the artifact service; there is no delete path from agent"
-            .to_string(),
-        "the licences service keeps the revoked tenant/member licence records (audit)".to_string(),
-    ];
+    // The two other services that keep tenant data. Both are required: a tenant erased in the agent's own
+    // database while a service that holds its data is unreachable would be the residual this run removes.
+    let artifact_rows = artifacts_plan(st, tenant).await?;
+    let radius = st
+        .identity
+        .licences
+        .erase_radius(tenant)
+        .await
+        .map_err(licences_error)?;
+    let licence_rows = radius.licences;
+
+    let mut residuals = Vec::new();
     if unbound > 0 {
         residuals.push(format!(
             "{unbound} knowledge store(s) were never created in strata; nothing to delete there"
         ));
     }
-    let plan_hash = hash_plan(tenant, &tenant_name, &tables, &members, &plan_stores);
+    let plan_hash = hash_plan(
+        tenant,
+        &tenant_name,
+        &tables,
+        artifact_rows,
+        licence_rows,
+        &members,
+        &plan_stores,
+    );
     Ok(ErasePlan {
         tenant_id: tenant,
         tenant_name,
         status,
         tables,
         rows,
+        artifact_rows,
+        licence_rows,
         members,
         stores: plan_stores,
         residuals,
@@ -208,11 +231,14 @@ pub async fn build_plan(
     })
 }
 
-/// `sha256:` over the tenant, its name, the per-table counts, the deletable identities and the strata stores.
+/// `sha256:` over the tenant, its name, the per-table counts, both external radii, the deletable
+/// identities and the strata stores.
 fn hash_plan(
     tenant: Uuid,
     name: &str,
     tables: &Value,
+    artifact_rows: i64,
+    licence_rows: i64,
     members: &[MemberPlan],
     stores: &[StorePlan],
 ) -> String {
@@ -220,6 +246,8 @@ fn hash_plan(
         "tenant": tenant,
         "name": name,
         "tables": tables,
+        "artifacts": artifact_rows,
+        "licences": licence_rows,
         "members": members.iter().filter(|m| m.delete).map(|m| m.sub.clone()).collect::<Vec<_>>(),
         "stores": stores.iter().map(|s| s.strata_store_id.to_string()).collect::<Vec<_>>(),
     });
@@ -332,7 +360,12 @@ async fn run(
 ) -> ApiResult<Value> {
     let mut steps = Vec::new();
 
-    // 1. The tenant's strata stores. The tenant's own licence may be revoked at offboard; the bundle minter is the
+    // 1. The conversation artifacts. The tenant's own stored licence is revoked at offboard, so the purge is
+    //    presented with a short-lived bundle token for the `agent` app; the count is the one the plan named.
+    let deleted = artifacts_purge(st, tenant, plan.artifact_rows).await?;
+    steps.push(json!({"step": "artifacts", "ok": true, "deleted": deleted, "expected": plan.artifact_rows}));
+
+    // 2. The tenant's strata stores. The tenant's own licence may be revoked at offboard; the bundle minter is the
     //    documented app-licence route, so a plane is attempted, and a refusal is recorded, never hidden.
     let mut tx = crate::platform_db::begin_platform(&st.db).await?;
     let plane = strata::plane_in(st, &mut tx, tenant, Service::Rag)
@@ -373,7 +406,7 @@ async fn run(
         }
     }
 
-    // 2. The Keycloak identities only this tenant held.
+    // 3. The Keycloak identities only this tenant held.
     let mut deleted = Vec::new();
     let mut kept = Vec::new();
     for m in &plan.members {
@@ -391,7 +424,33 @@ async fn run(
     }
     steps.push(json!({"step": "keycloak_users", "ok": true, "deleted": deleted, "kept": kept}));
 
-    // 3. The database: every tenant-scoped row, then the tenant.
+    // 4. The licence records: tokens, licences, grants, bundles and the tenant registry row. The service
+    //    recomputes its own radius; a count that moved since the plan refuses the erase.
+    let radius = st
+        .identity
+        .licences
+        .erase_radius(tenant)
+        .await
+        .map_err(licences_error)?;
+    if radius.licences != plan.licence_rows {
+        return Err(ApiError::Conflict(
+            "stale_plan",
+            "the licence records changed since the dry run; run it again".into(),
+        ));
+    }
+    match radius.plan_hash {
+        Some(hash) => {
+            st.identity
+                .licences
+                .erase_tenant(tenant, &plan.tenant_name, &hash)
+                .await
+                .map_err(licences_error)?;
+            steps.push(json!({"step": "licences", "ok": true, "deleted": plan.licence_rows}));
+        }
+        None => steps.push(json!({"step": "licences", "ok": true, "already_erased": true})),
+    }
+
+    // 5. The database: every tenant-scoped row, then the tenant.
     let mut tx = crate::platform_db::begin_platform(&st.db).await?;
     sqlx::query("SELECT agent_tenant_purge($1)")
         .bind(tenant)
@@ -401,6 +460,105 @@ async fn run(
     steps.push(json!({"step": "database", "ok": true, "rows": plan.rows}));
 
     Ok(Value::Array(steps))
+}
+
+/// The artifact-service bearer for a tenant being erased: a short-lived bundle token for the `agent`
+/// app. The tenant's own stored licence is revoked at offboard and cannot be used.
+async fn artifacts_bearer(st: &AppState, tenant: Uuid) -> ApiResult<app_licence::AppToken> {
+    let mut tx = crate::platform_db::begin_platform(&st.db).await?;
+    let minted = app_licence::token(st, &mut tx, tenant, app_licence::App::Agent).await;
+    tx.commit().await?;
+    minted?.ok_or_else(|| {
+        ApiError::BadGateway(
+            "artifacts_credential_unavailable",
+            "the artifact service credential for this tenant cannot be minted".into(),
+        )
+    })
+}
+
+/// ⛔ Never `{e}`: reqwest's message carries the request URL; only the KIND of failure is kept.
+fn artifacts_error(what: &str, e: &reqwest::Error) -> ApiError {
+    let kind = if e.is_timeout() {
+        "timed out"
+    } else if e.is_connect() {
+        "was unreachable"
+    } else {
+        "failed"
+    };
+    ApiError::BadGateway(
+        "artifacts_error",
+        format!("the artifact service {what} {kind}"),
+    )
+}
+
+/// The artifact purge's dry run: how many artifact rows the tenant still owns.
+async fn artifacts_plan(st: &AppState, tenant: Uuid) -> ApiResult<i64> {
+    let bearer = artifacts_bearer(st, tenant).await?;
+    let url = format!("{}/api/artifact-purge", st.cfg.artifacts.url);
+    let resp = st
+        .http
+        .get(url)
+        .bearer_auth(bearer.expose())
+        .timeout(st.cfg.artifacts.timeout)
+        .send()
+        .await
+        .map_err(|e| artifacts_error("purge dry run", &e))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::BadGateway(
+            "artifacts_error",
+            format!("the artifact purge dry run answered {}", resp.status()),
+        ));
+    }
+    let body: Value = resp.json().await.map_err(|_| {
+        ApiError::BadGateway(
+            "artifacts_error",
+            "the artifact purge dry run answered an unreadable body".into(),
+        )
+    })?;
+    Ok(body["artifacts"].as_i64().unwrap_or(0))
+}
+
+/// `expected` is the count the plan named; the service refuses a mismatch with 409.
+async fn artifacts_purge(st: &AppState, tenant: Uuid, expected: i64) -> ApiResult<i64> {
+    let bearer = artifacts_bearer(st, tenant).await?;
+    let url = format!(
+        "{}/api/artifact-purge?confirm={expected}",
+        st.cfg.artifacts.url
+    );
+    let resp = st
+        .http
+        .delete(url)
+        .bearer_auth(bearer.expose())
+        .timeout(st.cfg.artifacts.timeout)
+        .send()
+        .await
+        .map_err(|e| artifacts_error("purge", &e))?;
+    match resp.status().as_u16() {
+        200 => {
+            let body: Value = resp.json().await.map_err(|_| {
+                ApiError::BadGateway(
+                    "artifacts_error",
+                    "the artifact purge answered an unreadable body".into(),
+                )
+            })?;
+            Ok(body["rows_deleted"].as_i64().unwrap_or(0))
+        }
+        409 => Err(ApiError::Conflict(
+            "stale_plan",
+            "the artifact count changed since the dry run; run it again".into(),
+        )),
+        other => Err(ApiError::BadGateway(
+            "artifacts_error",
+            format!("the artifact purge answered {other}"),
+        )),
+    }
+}
+
+fn licences_error(e: UpstreamError) -> ApiError {
+    match e.status {
+        Some(409) => ApiError::Conflict("licences_refused", e.message),
+        _ => ApiError::BadGateway("licences_unavailable", e.message),
+    }
 }
 
 async fn insert_journal(

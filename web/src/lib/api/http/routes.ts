@@ -234,6 +234,7 @@ export const ROUTES = {
 	deleteKnowledgeStore: ['DELETE /api/knowledge/stores/{id}'],
 	ensureMissingStores: ['POST /api/knowledge/stores/ensure'],
 	deleteKnowledgeDocument: ['DELETE /api/knowledge/documents/{id}'],
+	knowledgeDocument: ['GET /api/knowledge/documents/{id}'],
 	knowledgeQuery: ['POST /api/knowledge/query'],
 	retrievalModels: ['GET /api/knowledge/models'],
 	uploadToStore: ['POST /api/knowledge/stores/{id}/upload'], // multipart

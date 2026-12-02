@@ -254,3 +254,47 @@ Then(
     );
   },
 );
+
+// B3-4: a store document's source and passages, beside Delete.
+Given("I open the job's knowledge stores", async ({ page }) => {
+  test.setTimeout(Number(process.env.PW_TEST_TIMEOUT_MS ?? 240_000));
+  await signInAdmin(page, "/admin/knowledge/stores");
+  // A full page load loses the in-memory bearer's tenant switch; re-arm it before the load.
+  await page.evaluate(
+    (t) => localStorage.setItem("agent-active-tenant", t),
+    J().tenant,
+  );
+  await page.goto("/admin/knowledge/stores", { waitUntil: "domcontentloaded" });
+  await expect(page.getByTestId("store-tree")).toBeVisible({ timeout: 60_000 });
+});
+
+When("I open the first store document", async ({ page }) => {
+  const docs = page.getByTestId("store-docs");
+  // The page auto-selects a leaf; walk the tree's leaves until one shows a document.
+  const leaves = page.getByTestId("store-tree").locator("button.kn-node");
+  const n = Math.min(await leaves.count(), 12);
+  for (let i = 0; i < n; i += 1) {
+    await leaves.nth(i).click().catch(() => {});
+    try {
+      await expect(docs.locator("li").first()).toBeVisible({ timeout: 8_000 });
+      break;
+    } catch {
+      /* this leaf holds no document */
+    }
+  }
+  if ((await docs.locator("li").count()) === 0) {
+    notCovered("no store in this tenant holds a document");
+    return;
+  }
+  await docs.locator("li").first().getByRole("button", { name: "View" }).click();
+});
+
+Then("the document shows its passages beside Delete", async ({ page }) => {
+  const panel = page.getByTestId("doc-passages");
+  await expect(panel).toBeVisible({ timeout: 30_000 });
+  expect(await panel.locator("li").count()).toBeGreaterThan(0);
+  // Beside Delete: the same row still offers Delete, so the view did not replace the action.
+  await expect(
+    page.getByTestId("store-docs").locator("li").first().getByRole("button", { name: "Delete" }),
+  ).toBeVisible();
+});

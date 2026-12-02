@@ -53,6 +53,10 @@ pub enum App {
     /// connector executor for an `AuthKind::LicenceBearer` template; NOT in [`ALL`], like [`App::Mcp`], because
     /// nothing is provisioned for it up front.
     Conveyor,
+    /// The agent platform itself (`agent`): the bearer the tenant erasure presents to artifact_service after
+    /// offboard revoked the tenant's own stored licence. In the tenant's bundle, so the shared bundle licence
+    /// mints it; NOT in [`ALL`] (nothing is provisioned).
+    Agent,
 }
 
 /// Every app, in provisioning order (the three the provisioning smoke covers).
@@ -67,6 +71,7 @@ impl App {
             App::StrataIngest => "strata-ingest",
             App::Mcp => "mcp",
             App::Conveyor => "conveyor",
+            App::Agent => "agent",
         }
     }
 }
@@ -577,7 +582,7 @@ fn smoke_url(st: &AppState, app: App) -> Option<reqwest::Url> {
             .as_deref()
             .and_then(|u| endpoint(u, &["api", "ingest", "jobs"])),
         // Never provisioned or smoked (not in ALL).
-        App::Mcp | App::Conveyor => None,
+        App::Mcp | App::Conveyor | App::Agent => None,
     }
 }
 
@@ -595,7 +600,9 @@ async fn smoke_request(
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 1,
         })),
-        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor => st.http.get(url.clone()),
+        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor | App::Agent => {
+            st.http.get(url.clone())
+        }
     };
     req = req
         .bearer_auth(bearer)
@@ -635,7 +642,9 @@ async fn smoke(
     let control = smoke_request(st, app, url, &bogus, tenant).await?;
     let refused = match app {
         App::InferenceRouter => matches!(control, 401 | 403),
-        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor => control == 401,
+        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor | App::Agent => {
+            control == 401
+        }
     };
     if !refused {
         return Err(ProvisionError::retry(

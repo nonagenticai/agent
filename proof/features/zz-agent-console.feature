@@ -35,3 +35,12 @@ Feature: The case verdicts table stacks on a phone
     Given I open the job's cases page
     When I expand the first lane that has more cases
     Then the lane shows more cases and the status filter is unchanged
+
+  # B3-4 (register, 2026-12-01): a store document showed only its source beside
+  # Delete — its passages were not readable at all (strata had no document read
+  # route). It now has one, and the console shows the passages beside Delete.
+  @verify=RV-B34
+  Scenario: A store document shows its source and its passages
+    Given I open the job's knowledge stores
+    When I open the first store document
+    Then the document shows its passages beside Delete

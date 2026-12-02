@@ -46,9 +46,16 @@ async fn env_with_allowlist(ids: &[Uuid]) -> TestEnv {
     // The erasure deletes the tenants' Keycloak identities too: point the identity client at the fake upstream
     // (an empty users list answers 404, which `delete_user` treats as already gone).
     let up = common::fakes::upstream().await;
+    // The artifact purge: the fake store answers empty, and each erased tenant holds the `agent` bundle token
+    // the purge is presented with (the tenant's own stored licence is revoked at offboard).
+    let artifacts = common::artifacts_fake::artifacts().await;
+    for id in ids {
+        common::minter::grant_shared(*id, "agent", "artifact-purge-token");
+    }
     common::env_with(|v| {
         v.insert("TENANT_ERASE_ALLOWLIST".into(), list);
         common::fakes::identity_env(&up, v);
+        v.insert("ARTIFACTS_URL".into(), artifacts.url.clone());
     })
     .await
 }
@@ -113,6 +120,8 @@ async fn a_dry_run_reports_the_plan_and_writes_nothing() {
     assert!(plan["plan_hash"].as_str().unwrap().starts_with("sha256:"));
     assert_eq!(plan["members"][0]["delete"], true);
     assert_eq!(plan["tables"]["knowledge_store"], 1);
+    assert_eq!(plan["artifact_rows"], 0);
+    assert_eq!(plan["licence_rows"], 0);
     // Nothing deleted.
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM knowledge_store WHERE tenant_id = $1")
         .bind(A)
@@ -243,6 +252,19 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
         panic!("erase failed: {out} journal={journal:?}");
     }
     assert_eq!(out["tenant_id"], A.to_string());
+    let steps = out["steps"].as_array().expect("steps");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "artifacts" && s["ok"] == true),
+        "the artifact purge is a journaled step: {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["step"] == "licences" && s["ok"] == true),
+        "the licence erase is a journaled step: {steps:?}"
+    );
 
     let tenants: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
         .bind(A)

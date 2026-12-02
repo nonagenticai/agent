@@ -15,7 +15,7 @@
 	import { fmt } from '$lib/format';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import type { Paged } from '$lib/api/types/core';
-	import type { KnowledgeDocument, KnowledgeStore } from '$lib/api/types/tenant';
+	import type { KnowledgeDocument, KnowledgeDocumentDetail, KnowledgeStore } from '$lib/api/types/tenant';
 	import type { KnowledgeKinds } from '$lib/api/types/ontology';
 	import { when } from '$lib/tenant/ui';
 	import { storeTree } from '$lib/tenant/sources';
@@ -195,6 +195,23 @@
 			await refreshAll();
 		}
 	}
+	/** Register B3-4: a document's source and its passages, read from strata through the agent. */
+	let viewed = $state<KnowledgeDocumentDetail | null>(null);
+	let viewErr = $state('');
+	async function viewDoc(d: KnowledgeDocument) {
+		if (viewed?.id === d.id) {
+			viewed = null;
+			return;
+		}
+		viewErr = '';
+		try {
+			viewed = await api().knowledgeDocument(d.id);
+		} catch {
+			viewed = null;
+			viewErr = 'Passages could not be read from strata_rag; try again.';
+		}
+	}
+
 	async function removeDoc(d: KnowledgeDocument) {
 		confirmDoc = null;
 		const ok = await guard(
@@ -613,6 +630,9 @@
 									{d.title}<span class="cell-sub mono">{d.source} · added {ago(d.added_at, now)}</span>
 								</span>
 								<span class="muted mono">{fmt.n(d.chunks)} passages</span>
+								<button class="btn sm" type="button" onclick={() => void viewDoc(d)}>
+									{viewed?.id === d.id ? 'Hide' : 'View'}
+								</button>
 								<button
 									class="btn sm"
 									type="button"
@@ -624,6 +644,29 @@
 							</li>
 						{/each}
 					</ul>
+					{#if viewed}
+						<div class="doc-view" data-testid="doc-passages">
+							<div class="muted mono">
+								{viewed.source}{viewed.title ? ` · ${viewed.title}` : ''} · {fmt.n(viewed.chunk_count)} passages{viewed.truncated
+									? ' (the first 200 are shown)'
+									: ''}
+							</div>
+							<ol class="passage-list">
+								{#each viewed.passages as p (p.ord)}
+									<li>
+										<span class="muted mono">
+											{p.ord + 1}{p.page_start
+												? ` · p.${p.page_start}${p.page_end && p.page_end !== p.page_start ? `–${p.page_end}` : ''}`
+												: ''}
+										</span>
+										{p.text}
+									</li>
+								{/each}
+							</ol>
+							<button class="btn sm" type="button" onclick={() => (viewed = null)}>Close</button>
+						</div>
+					{/if}
+					{#if viewErr}<div class="cell-sub">{viewErr}</div>{/if}
 					{#if docs.next}
 						<button class="btn sm" type="button" disabled={loadingMore} onclick={more}>
 							{loadingMore ? 'Loading…' : `Load more (${fmt.n(sel?.documents ?? 0)} in total)`}

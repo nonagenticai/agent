@@ -37,6 +37,7 @@ import type {
 	TenantProfileInput,
 	KnowledgeCoverage,
 	KnowledgeDocument,
+	KnowledgeDocumentDetail,
 	KnowledgeQueryInput,
 	KnowledgeQueryResult,
 	KnowledgeStore,
@@ -276,6 +277,8 @@ export type TenantApi = {
 	ensureMissingStores(): Promise<{ enqueued: number; stores: string[] }>;
 	/** `DELETE /api/knowledge/documents/{id}` (knowledge_manager). */
 	deleteKnowledgeDocument(id: string): Promise<void>;
+	/** `GET /api/knowledge/documents/{id}` — a document's source and its passages (register B3-4). */
+	knowledgeDocument(id: string): Promise<KnowledgeDocumentDetail>;
 	/** `POST /api/knowledge/query` — query playground over bound stores (→ strata_rag `POST /api/query`): per-hit
 	 * dense/lexical/rerank scores, the laya routing taken (`beam` branches) and per-stage `timings_ms`. */
 	knowledgeQuery(input: KnowledgeQueryInput): Promise<KnowledgeQueryResult>;

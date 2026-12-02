@@ -169,3 +169,18 @@ export const priorRowSumWith = (
 	}, 0);
 	return Math.round(sum * 100) / 100;
 };
+
+/**
+ * The escalation weight a theme row SHOWS: its staged edit (0–100), else the stored weight. Staging is local;
+ * nothing is sent until the designer's Save (register A3-2).
+ */
+export const stagedWeight = (stored: number, pending: Record<string, number>, key: string): number =>
+	key in pending ? pending[key]! : stored;
+
+/** The status a channel row SHOWS: its staged edit, else the stored status. */
+export const stagedChannel = <T extends string>(stored: T, pending: Record<string, T>, key: string): T =>
+	key in pending ? pending[key]! : stored;
+
+/** How many edits are staged (the Save button's label and disabled state). */
+export const pendingEditCount = (...maps: Record<string, unknown>[]): number =>
+	maps.reduce((n, m) => n + Object.keys(m).length, 0);

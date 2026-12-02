@@ -13,7 +13,7 @@ import type { LiveMethod } from './routes';
 /** The answer type of `m`. */
 type R<M extends keyof Api> = Awaited<ReturnType<Api[M]>>;
 
-/** The 57 B3 methods (plan §5 + R10 `platformPacks`), in route-table order. */
+/** The 58 B3 methods (plan §5 + R10 `platformPacks`), in route-table order. */
 export const B3_METHODS = [
 	// §5.1 providers (T3, T4, T4b, T4c, T4d)
 	'llmProviders',
@@ -36,6 +36,7 @@ export const B3_METHODS = [
 	'deleteKnowledgeStore',
 	'ensureMissingStores',
 	'deleteKnowledgeDocument',
+	'knowledgeDocument',
 	'knowledgeQuery',
 	'retrievalModels',
 	'uploadToStore',
@@ -140,6 +141,7 @@ export function httpB3(req: Req, job: () => string): Pick<Api, B3Method> {
 		deleteKnowledgeDocument: async (id) => {
 			await req<unknown>('DELETE', `/api/knowledge/documents/${seg(id)}`);
 		},
+		knowledgeDocument: (id) => req<R<'knowledgeDocument'>>('GET', `/api/knowledge/documents/${seg(id)}`),
 		knowledgeQuery: (input) => req<R<'knowledgeQuery'>>('POST', '/api/knowledge/query', { body: input }),
 		retrievalModels: () => req<R<'retrievalModels'>>('GET', '/api/knowledge/models'),
 		uploadToStore: async (storeId, files, language, supersedes) => {
