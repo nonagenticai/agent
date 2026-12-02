@@ -341,7 +341,7 @@ async fn a_failed_step_still_journals_the_completed_steps() {
 
     // The plan's reads succeed; only the licences execute fails, after the artifacts, strata and
     // Keycloak steps have already run.
-    common::lock(&up.mock).erase_down = true;
+    common::fakes::lock(&up.mock).erase_down = true;
     let (status, out) = send(
         &e.app,
         req(
