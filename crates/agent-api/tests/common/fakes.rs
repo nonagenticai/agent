@@ -82,6 +82,8 @@ pub struct Mock {
     pub erase_active: i64,
     /// `POST /internal/tenants/{id}/erase` calls.
     pub erase_executed: usize,
+    /// `POST /internal/tenants/{id}/erase` answers 500 while set (the dry run's GET still succeeds).
+    pub erase_down: bool,
     /// `GET clients?clientId=` calls (the API must make none: it would need `view-clients`).
     pub client_lookups: usize,
     /// Licences calls in order: `mint:<licence id>`, `revoke:<licence id>` (successful ones).
@@ -612,6 +614,9 @@ async fn erase_radius(State(mock): State<Shared>, Path(id): Path<String>) -> Res
 async fn erase_execute(State(mock): State<Shared>, Path(id): Path<String>) -> Response {
     let mut g = mock.lock().unwrap_or_else(PoisonError::into_inner);
     g.erase_executed += 1;
+    if g.erase_down {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     Json(json!({
         "tenant_id": id,
         "already_erased": false,
