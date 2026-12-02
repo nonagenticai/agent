@@ -1942,7 +1942,10 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
   if (required.some((r) => r.id === 'RV-OAUTH')) {
     try {
       const result = await oauthProof(journey);
-      attestation.oauth_flow = result;
+      // The attestation line is printed, so it carries only literal-valued fields; the detailed evidence
+      // (booleans, the authorize origin — never a state or a token) goes to its own file.
+      await writeFile(path.join(WORK_DIR, 'oauth-flow.json'), `${JSON.stringify(result, null, 2)}\n`);
+      attestation.oauth_flow = { id: 'RV-OAUTH', status: result.status === 'pass' ? 'pass' : 'fail' };
       if (result.status !== 'pass') {
         failures.push(`oauth connect (RV-OAUTH): ${result.detail.reason ?? result.status}`);
       }
