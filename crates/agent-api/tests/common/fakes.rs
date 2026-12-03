@@ -84,6 +84,8 @@ pub struct Mock {
     pub erase_executed: usize,
     /// `PATCH /tenants/{id}/archive` calls (the erase archives before destroying the licence records).
     pub archive_calls: Vec<String>,
+    /// `GET /licenses` answers these ids as live licences of the tenant (the erase revokes each before erasing).
+    pub licence_ids: Vec<String>,
     /// `POST /internal/tenants/{id}/erase` answers 500 while set (the dry run's GET still succeeds).
     pub erase_down: bool,
     /// `GET clients?clientId=` calls (the API must make none: it would need `view-clients`).
@@ -569,6 +571,7 @@ pub async fn upstream() -> Upstream {
         .route("/regions", get(regions))
         .route("/licenses/{id}/tokens", post(mint))
         .route("/license/revoke", post(revoke))
+        .route("/licenses", get(list_licenses))
         .route(
             "/internal/tenants/{id}/bundles/{key}/ensure",
             post(ensure_bundle),
@@ -611,6 +614,17 @@ async fn erase_radius(State(mock): State<Shared>, Path(id): Path<String>) -> Res
         "plan_hash": format!("fake-plan-{}", g.erase_licences),
     }))
     .into_response()
+}
+
+/// `GET /licenses`: the live licences the mock was configured with (`revoked_at` null).
+async fn list_licenses(State(mock): State<Shared>) -> Response {
+    let g = mock.lock().unwrap_or_else(PoisonError::into_inner);
+    let rows: Vec<Value> = g
+        .licence_ids
+        .iter()
+        .map(|id| json!({"id": id, "revoked_at": null}))
+        .collect();
+    Json(rows).into_response()
 }
 
 /// `PATCH /tenants/{id}/archive {archived}`: record the call; the real service sets `archived_at`.

@@ -436,8 +436,23 @@ async fn run(
     steps.push(json!({"step": "keycloak_users", "ok": true, "deleted": deleted, "kept": kept}));
 
     // 4. The licence records: tokens, licences, grants, bundles and the tenant registry row. The licences erase
-    //    refuses a tenant that is not archived, and its plan hash covers `archived`; archive HERE, after the
-    //    artifact purge (whose tenant token needs a live bundle), so both this radius and the execute agree.
+    //    refuses a tenant that is not archived AND still holds live licences, while the artifact purge's tenant
+    //    token needed a live bundle — so this step, after the artifact purge, revokes the live licences and only
+    //    then archives (the radius below is derived after both). The ids come from the service: the agent keeps no
+    //    record of the licences licences issued.
+    for licence in st
+        .identity
+        .licences
+        .list_tenant_licences(tenant)
+        .await
+        .map_err(licences_error)?
+    {
+        st.identity
+            .licences
+            .revoke(tenant, &licence)
+            .await
+            .map_err(licences_error)?;
+    }
     st.identity
         .licences
         .archive_tenant(tenant)

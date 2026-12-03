@@ -430,6 +430,34 @@ impl LicensesAdmin {
         Ok(r.revoked == Some(true))
     }
 
+    /// The tenant's licences that are not revoked yet (licences `GET /licenses`, role `license-admin`), as ids.
+    /// The erase needs them to quiesce the tenant: the licences erase refuses one that still holds live licences.
+    pub async fn list_tenant_licences(&self, tenant: Uuid) -> Result<Vec<String>, UpstreamError> {
+        let what = "licences list";
+        let t = tenant.to_string();
+        let url = self
+            .base
+            .endpoint_with_query(&["licenses"], &[("tenant_id", t.as_str())]);
+        let resp = self.send(self.http.get(url), Some(tenant), what).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(UpstreamError::new(
+                Some(status.as_u16()),
+                format!("{what} failed: HTTP {status}"),
+            ));
+        }
+        let body: Value = Self::ok_json(resp, what).await?;
+        Ok(body
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.get("revoked_at").is_none_or(Value::is_null))
+                    .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// Archive the tenant (licences `PATCH /tenants/{id}/archive {"archived": true}`, role `license-admin`).
     /// The licences erase refuses a tenant that is not archived, while the artifact purge's tenant token can only
     /// be minted while the tenant still holds a live bundle — so the erase archives HERE, after the artifact and

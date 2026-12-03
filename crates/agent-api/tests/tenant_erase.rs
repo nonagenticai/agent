@@ -402,6 +402,8 @@ async fn the_execute_archives_the_licences_tenant_before_erasing_it() {
     archived(&e.owner, A, "Erase me").await;
     insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
     released(&e.owner, A).await;
+    let live = vec!["lic-1".to_string(), "lic-2".to_string()];
+    common::fakes::lock(&up.mock).licence_ids = live.clone();
 
     let (status, plan) = send(
         &e.app,
@@ -435,6 +437,10 @@ async fn the_execute_archives_the_licences_tenant_before_erasing_it() {
         mock.archive_calls,
         vec![A.to_string()],
         "the execute archives the licences tenant exactly once"
+    );
+    assert_eq!(
+        mock.revoked, live,
+        "the execute revokes every live licence before erasing the records"
     );
     assert_eq!(
         mock.erase_executed, 1,
