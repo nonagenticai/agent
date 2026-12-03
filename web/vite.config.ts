@@ -15,9 +15,9 @@ export default defineConfig({
 			preprocess: vitePreprocess(),
 			adapter: adapter({ out: 'build' }),
 			// Enforcing CSP (phase 2). Kit augments `script-src` with a nonce on server-rendered
-			// pages; `src/app.html`'s theme script carries `%sveltekit.nonce%`. Deliberately no
-			// `report-uri`/`report-to`: there is no collector, and the gateway's report-only
-			// header still reports.
+			// pages; `src/app.html`'s theme script carries `%sveltekit.nonce%`. The kit directive
+			// set carries no `report-uri`/`report-to`; the gateway's Report-Only header (pointed at
+			// https://csp.nonagentic.ai/csp-report) still reports every violation.
 			csp: {
 				mode: 'auto',
 				directives: {
