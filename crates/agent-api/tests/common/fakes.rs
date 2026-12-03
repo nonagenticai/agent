@@ -515,6 +515,7 @@ async fn revoke(State(m): State<Shared>, Json(b): Json<Value>) -> Response {
         .into_response();
     }
     g.calls.push(format!("revoke:{id}"));
+    g.licence_ids.retain(|known| known != &id);
     g.revoked.push(id);
     Json(json!({"revoked": true})).into_response()
 }

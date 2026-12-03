@@ -440,18 +440,33 @@ async fn run(
     //    token needed a live bundle — so this step, after the artifact purge, revokes the live licences and only
     //    then archives (the radius below is derived after both). The ids come from the service: the agent keeps no
     //    record of the licences licences issued.
-    for licence in st
-        .identity
-        .licences
-        .list_tenant_licences(tenant)
-        .await
-        .map_err(licences_error)?
-    {
-        st.identity
+    // A dependency licence refuses while a remaining active licence still requires it (409
+    // `dependency_still_required`), so revoke in passes: everything revocable now, then re-list and repeat until
+    // none remain. A pass that revokes nothing while licences remain is a real refusal, not a retry.
+    for _pass in 0..4 {
+        let live = st
+            .identity
             .licences
-            .revoke(tenant, &licence)
+            .list_tenant_licences(tenant)
             .await
             .map_err(licences_error)?;
+        if live.is_empty() {
+            break;
+        }
+        let mut revoked = 0usize;
+        for licence in &live {
+            match st.identity.licences.revoke(tenant, licence).await {
+                Ok(_) => revoked += 1,
+                Err(e) if e.status == Some(409) => {}
+                Err(e) => return Err(licences_error(e)),
+            }
+        }
+        if revoked == 0 {
+            return Err(ApiError::Conflict(
+                "licences_not_quiescent",
+                "the licences service still holds licences this tenant cannot revoke".into(),
+            ));
+        }
     }
     st.identity
         .licences
