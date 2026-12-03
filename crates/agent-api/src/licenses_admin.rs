@@ -434,16 +434,11 @@ impl LicensesAdmin {
     /// The erase needs them to quiesce the tenant: the licences erase refuses one that still holds live licences.
     pub async fn list_tenant_licences(&self, tenant: Uuid) -> Result<Vec<String>, UpstreamError> {
         let what = "licences list";
-        let url = self.base.endpoint(&["licenses"]);
-        let resp = self
-            .send(
-                self.http
-                    .get(url)
-                    .query(&[("tenant_id", tenant.to_string())]),
-                Some(tenant),
-                what,
-            )
-            .await?;
+        let t = tenant.to_string();
+        let url = self
+            .base
+            .endpoint_with_query(&["licenses"], &[("tenant_id", t.as_str())]);
+        let resp = self.send(self.http.get(url), Some(tenant), what).await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(UpstreamError::new(
