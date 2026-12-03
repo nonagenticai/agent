@@ -14,6 +14,32 @@ export default defineConfig({
 			alias: { $lib: 'src/lib' },
 			preprocess: vitePreprocess(),
 			adapter: adapter({ out: 'build' }),
+			// Enforcing CSP (phase 2). Kit augments `script-src` with a nonce on server-rendered
+			// pages; `src/app.html`'s theme script carries `%sveltekit.nonce%`. The kit directive
+			// set carries no `report-uri`/`report-to`; the gateway's Report-Only header (pointed at
+			// https://csp.nonagentic.ai/csp-report) still reports every violation.
+			csp: {
+				mode: 'auto',
+				directives: {
+					'default-src': ['self'],
+					'script-src': ['self'],
+					// Font stylesheet from Google Fonts (`src/app.html`); kit leaves
+					// `unsafe-inline` intact because no style nonce is used.
+					'style-src': ['self', 'unsafe-inline', 'https://fonts.googleapis.com'],
+					'font-src': ['self', 'data:', 'https://fonts.gstatic.com'],
+					// `blob:`: support attachments are fetched with the bearer, then shown from
+					// `URL.createObjectURL` (`src/lib/support/ui/AttachmentView.svelte`).
+					'img-src': ['self', 'data:', 'blob:'],
+					// keycloak-js exchanges the PKCE code and refreshes tokens with `fetch()` against
+					// the realm URL (default `https://auth.nonagentic.ai`, `src/lib/auth/config.ts`).
+					'connect-src': ['self', 'https://auth.nonagentic.ai'],
+					'worker-src': ['self', 'blob:'],
+					'object-src': ['none'],
+					'base-uri': ['self'],
+					'frame-ancestors': ['self'],
+					'form-action': ['self'],
+				},
+			},
 		}),
 	],
 	// Local live runs only (scripts/local/b8-acceptance.sh): the app calls same-origin /api, which production's
