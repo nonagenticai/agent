@@ -22,8 +22,11 @@ use crate::job_design::types::{EffGateQuestion, GateType};
 use crate::netguard::{self, Policy};
 use crate::providers::llm::ResolvedLlm;
 
-/// One Laya call's budget (`LAYA_TIMEOUT_MS`).
-pub const LAYA_TIMEOUT: Duration = Duration::from_millis(1500);
+/// One Laya call's budget (`LAYA_TIMEOUT_MS`). Equals the point budget so the two cannot diverge: the
+/// client is built per call, so every call pays a fresh TLS handshake to the public host, and a cold call
+/// from an agent pod measured 1.2-1.5 s on 2026-12-03 (Cloudflare round trip) — the former 1.5 s bound
+/// timed out every turn and failed P1 closed (`gate_unavailable`). A warm connection answers in ~0.2 s.
+pub const LAYA_TIMEOUT: Duration = GATE_BUDGET;
 /// A whole gate point's budget (`GATE_BUDGET_SECS`), whatever the client's own timeout.
 pub const GATE_BUDGET: Duration = Duration::from_secs(3);
 /// Laya's endpoint below the provider's base URL.
