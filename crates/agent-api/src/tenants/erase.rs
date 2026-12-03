@@ -435,8 +435,14 @@ async fn run(
     }
     steps.push(json!({"step": "keycloak_users", "ok": true, "deleted": deleted, "kept": kept}));
 
-    // 4. The licence records: tokens, licences, grants, bundles and the tenant registry row. The service
-    //    recomputes its own radius; a count that moved since the plan refuses the erase.
+    // 4. The licence records: tokens, licences, grants, bundles and the tenant registry row. The licences erase
+    //    refuses a tenant that is not archived, and its plan hash covers `archived`; archive HERE, after the
+    //    artifact purge (whose tenant token needs a live bundle), so both this radius and the execute agree.
+    st.identity
+        .licences
+        .archive_tenant(tenant)
+        .await
+        .map_err(licences_error)?;
     let radius = st
         .identity
         .licences

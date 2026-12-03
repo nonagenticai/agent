@@ -383,3 +383,61 @@ async fn a_failed_step_still_journals_the_completed_steps() {
         "the completed Keycloak step survives the failure: {steps:?}"
     );
 }
+
+/// The licences erase refuses a tenant that is not archived, and the artifact purge's tenant token can only be
+/// minted while the bundle is live — so the execute archives the licences tenant itself, right before the licence
+/// records are destroyed. Without that call the chain deadlocks: `409 tenant_not_archived` (un-archived) versus
+/// `404 no_bundle` (archived before the artifact mint). Found by the 2026-12-02 live proof (RV-E3).
+#[tokio::test]
+async fn the_execute_archives_the_licences_tenant_before_erasing_it() {
+    let up = common::fakes::upstream().await;
+    let artifacts = common::artifacts_fake::artifacts().await;
+    common::minter::grant_shared(A, "agent", "artifact-purge-token");
+    let e = common::env_with(|v| {
+        v.insert("TENANT_ERASE_ALLOWLIST".into(), A.to_string());
+        common::fakes::identity_env(&up, v);
+        v.insert("ARTIFACTS_URL".into(), artifacts.url.clone());
+    })
+    .await;
+    archived(&e.owner, A, "Erase me").await;
+    insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
+    released(&e.owner, A).await;
+
+    let (status, plan) = send(
+        &e.app,
+        req(
+            "GET",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+
+    let (status, out) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/tenants/{A}/erase"),
+            Some(&super_admin()),
+            json!({
+                "confirm_name": "Erase me",
+                "confirm_id": A.to_string(),
+                "plan_hash": plan["plan_hash"],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let mock = common::fakes::lock(&up.mock);
+    assert_eq!(
+        mock.archive_calls,
+        vec![A.to_string()],
+        "the execute archives the licences tenant exactly once"
+    );
+    assert_eq!(
+        mock.erase_executed, 1,
+        "and then erases the licence records"
+    );
+}
