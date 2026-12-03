@@ -430,6 +430,32 @@ impl LicensesAdmin {
         Ok(r.revoked == Some(true))
     }
 
+    /// Archive the tenant (licences `PATCH /tenants/{id}/archive {"archived": true}`, role `license-admin`).
+    /// The licences erase refuses a tenant that is not archived, while the artifact purge's tenant token can only
+    /// be minted while the tenant still holds a live bundle — so the erase archives HERE, after the artifact and
+    /// identity steps and immediately before the licence records are destroyed. Idempotent.
+    pub async fn archive_tenant(&self, tenant: Uuid) -> Result<(), UpstreamError> {
+        let what = "licences tenant archive";
+        let url = self
+            .base
+            .endpoint(&["tenants", &tenant.to_string(), "archive"]);
+        let resp = self
+            .send(
+                self.http.patch(url).json(&json!({ "archived": true })),
+                Some(tenant),
+                what,
+            )
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(UpstreamError::new(
+                Some(status.as_u16()),
+                format!("{what} failed: HTTP {status}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Ensure `bundle_key` for `tenant` (licences `POST /internal/tenants/{id}/bundles/{key}/ensure`, role
     /// `bundle-provisioner` / `license-admin` / `license-manager`): creates the dependency licences of the bundle's
     /// closure apps (held by service subjects), insert-or-adopt, so it is idempotent. `refused` names the apps

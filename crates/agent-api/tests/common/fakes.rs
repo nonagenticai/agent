@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -82,6 +82,8 @@ pub struct Mock {
     pub erase_active: i64,
     /// `POST /internal/tenants/{id}/erase` calls.
     pub erase_executed: usize,
+    /// `PATCH /tenants/{id}/archive` calls (the erase archives before destroying the licence records).
+    pub archive_calls: Vec<String>,
     /// `POST /internal/tenants/{id}/erase` answers 500 while set (the dry run's GET still succeeds).
     pub erase_down: bool,
     /// `GET clients?clientId=` calls (the API must make none: it would need `view-clients`).
@@ -575,6 +577,7 @@ pub async fn upstream() -> Upstream {
             "/internal/tenants/{id}/erase",
             get(erase_radius).post(erase_execute),
         )
+        .route("/tenants/{id}/archive", patch(tenant_archive))
         .route("/admin/realms/portal/clients", get(find_client))
         .route(
             "/admin/realms/portal/users/{id}/role-mappings/clients/{cid}/composite",
@@ -608,6 +611,13 @@ async fn erase_radius(State(mock): State<Shared>, Path(id): Path<String>) -> Res
         "plan_hash": format!("fake-plan-{}", g.erase_licences),
     }))
     .into_response()
+}
+
+/// `PATCH /tenants/{id}/archive {archived}`: record the call; the real service sets `archived_at`.
+async fn tenant_archive(State(mock): State<Shared>, Path(id): Path<String>) -> Response {
+    let mut g = mock.lock().unwrap_or_else(PoisonError::into_inner);
+    g.archive_calls.push(id.clone());
+    Json(json!({"id": id, "archived_at": "2026-12-02T00:00:00Z"})).into_response()
 }
 
 /// `POST /internal/tenants/{id}/erase`: count the call; the real service destroys the rows.
