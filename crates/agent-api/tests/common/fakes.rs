@@ -604,7 +604,9 @@ async fn erase_radius(State(mock): State<Shared>, Path(id): Path<String>) -> Res
         "exists": true,
         "already_erased": false,
         "tenant_id": id,
-        "name": "Erase me",
+        // The registry name is the slugged name the service registered, which is not the tenant's
+        // display name; the execute must echo THIS one (`confirm_name_mismatch` otherwise).
+        "name": "erase-me-0000000a",
         "archived": true,
         "licences": g.erase_licences,
         "active_licences": g.erase_active,
@@ -635,12 +637,25 @@ async fn tenant_archive(State(mock): State<Shared>, Path(id): Path<String>) -> R
     Json(json!({"id": id, "archived_at": "2026-12-02T00:00:00Z"})).into_response()
 }
 
-/// `POST /internal/tenants/{id}/erase`: count the call; the real service destroys the rows.
-async fn erase_execute(State(mock): State<Shared>, Path(id): Path<String>) -> Response {
+/// `POST /internal/tenants/{id}/erase`: count the call; the real service destroys the rows. Like the
+/// real one, it refuses a `confirm_name` that is not the registry name the radius reported (409
+/// `confirm_name_mismatch`) — a caller echoing the tenant's display name must fail here.
+async fn erase_execute(
+    State(mock): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
     let mut g = mock.lock().unwrap_or_else(PoisonError::into_inner);
     g.erase_executed += 1;
     if g.erase_down {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if body["confirm_name"] != "erase-me-0000000a" {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"code": "confirm_name_mismatch"})),
+        )
+            .into_response();
     }
     Json(json!({
         "tenant_id": id,

@@ -487,9 +487,17 @@ async fn run(
     }
     match radius.plan_hash {
         Some(hash) => {
+            // The licences registry name, not the tenant's display name: the service compares
+            // `confirm_name` with the slugged name it registered (`erase-proof-2-bd80007f`), and the
+            // radius is the only place that name comes back. The local derivation is the fallback for
+            // a service version whose radius omits it.
+            let registry_name = radius
+                .name
+                .clone()
+                .unwrap_or_else(|| crate::licenses_admin::registry_name(&plan.tenant_name, tenant));
             st.identity
                 .licences
-                .erase_tenant(tenant, &plan.tenant_name, &hash)
+                .erase_tenant(tenant, &registry_name, &hash)
                 .await
                 .map_err(licences_error)?;
             steps.push(json!({"step": "licences", "ok": true, "deleted": plan.licence_rows}));
