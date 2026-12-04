@@ -2,6 +2,7 @@ import adapter from '@sveltejs/adapter-node';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vitest/config';
+import { CSP_DIRECTIVES } from './csp-directives.ts';
 
 export default defineConfig({
 	plugins: [
@@ -20,25 +21,9 @@ export default defineConfig({
 			// https://csp.nonagentic.ai/csp-report) still reports every violation.
 			csp: {
 				mode: 'auto',
-				directives: {
-					'default-src': ['self'],
-					'script-src': ['self'],
-					// Font stylesheet from Google Fonts (`src/app.html`); kit leaves
-					// `unsafe-inline` intact because no style nonce is used.
-					'style-src': ['self', 'unsafe-inline', 'https://fonts.googleapis.com'],
-					'font-src': ['self', 'data:', 'https://fonts.gstatic.com'],
-					// `blob:`: support attachments are fetched with the bearer, then shown from
-					// `URL.createObjectURL` (`src/lib/support/ui/AttachmentView.svelte`).
-					'img-src': ['self', 'data:', 'blob:'],
-					// keycloak-js exchanges the PKCE code and refreshes tokens with `fetch()` against
-					// the realm URL (default `https://auth.nonagentic.ai`, `src/lib/auth/config.ts`).
-					'connect-src': ['self', 'https://auth.nonagentic.ai'],
-					'worker-src': ['self', 'blob:'],
-					'object-src': ['none'],
-					'base-uri': ['self'],
-					'frame-ancestors': ['self'],
-					'form-action': ['self'],
-				},
+				// R3-006: no 'unsafe-inline' in style-src; style attributes keep it via
+				// style-src-attr. Rationale and the exact policy: csp-directives.ts.
+				directives: CSP_DIRECTIVES,
 			},
 		}),
 	],
