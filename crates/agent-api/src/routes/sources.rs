@@ -43,9 +43,10 @@ use std::time::Duration;
 
 use axum::body::to_bytes;
 use axum::extract::multipart::MultipartError;
-use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
+use axum::http::request::Parts;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
@@ -55,13 +56,16 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::audit::scrub;
-use crate::audit::{self, Event};
+use crate::audit::{self, Actor, Event};
+use crate::channels::core::InternalKey;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::knowledge::runs::{self, StartReq};
+use crate::knowledge::schedule;
 use crate::knowledge::sources::{
     self, CredentialsChange, MappingRow, Scope, SealedChange, SourceType, Stored, invalid,
 };
 use crate::netguard;
+use crate::platform_db;
 use crate::state::AppState;
 use crate::strata::rag::{self, Prune, PruneScope};
 use crate::strata::{self, Service};
@@ -104,6 +108,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/jobs/{job}/sources/{id}/runs", get(runs_list))
         .route("/api/jobs/{job}/sources/{id}/runs/{run}", get(run_one))
+        // The publish trigger (see `RefreshKey`): no person, no job in the path — the source names both.
+        .route(
+            "/api/internal/knowledge/sources/{id}/resync",
+            post(internal_resync),
+        )
 }
 
 /// `{id}` under `/api/jobs/{job}` (serde ignores the `job` key).
@@ -449,6 +458,102 @@ async fn resync(
         sr.mapping = read_mapping(req).await?;
     }
     let started = runs::start(&st, &ctx, id, sr).await?;
+    Ok((started.status, Json(started.run.json())))
+}
+
+/// The publish trigger's door: `Authorization: Bearer $KNOWLEDGE_REFRESH_KEY`, compared in constant time by
+/// [`InternalKey`]. Unset → 503 `refresh_not_configured` (the seam is closed unless an operator opens it);
+/// mismatch → 401. It is its own key, not `EDGE_INTERNAL_KEY`: a deploy pipeline outside the cluster holds this
+/// one, and the edge's key opens the whole internal channel surface.
+pub struct RefreshKey;
+
+impl FromRequestParts<AppState> for RefreshKey {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, ApiError> {
+        let Some(key) = st.cfg.refresh.key.as_deref().and_then(InternalKey::new) else {
+            return Err(ApiError::Unavailable(
+                "refresh_not_configured",
+                "The publish trigger is not configured.".into(),
+                None,
+            ));
+        };
+        if !key.verify(&parts.headers) {
+            // Name the reason, never the key or the header value.
+            tracing::warn!(
+                reason = "refresh_key_mismatch",
+                path = %parts.uri.path(),
+                "refresh_key_rejected"
+            );
+            return Err(ApiError::Unauthenticated);
+        }
+        Ok(RefreshKey)
+    }
+}
+
+/// The publish trigger's actor in `source_run.started_by` and the audit `actor_id`.
+pub const REFRESH_ACTOR: &str = "service:agent-api-source-refresh";
+
+/// A source's owner, resolved without a tenant in scope: the trigger names only the source.
+struct Located {
+    tenant: Uuid,
+    job_id: Uuid,
+    job_key: String,
+}
+
+/// Resolve a source id across the ACTIVE tenants (404 `source_not_found`). A source id carries no tenant and
+/// `source` is row-level secured per tenant, so the lookup scans the active tenants the way the scheduler does;
+/// the trigger fires once per deploy, not per request.
+async fn locate(st: &AppState, id: Uuid) -> ApiResult<Located> {
+    let mut tx = platform_db::begin_platform(&st.db).await?;
+    let tenants: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM agent_list_tenants() WHERE status = 'active'")
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    for tenant in tenants {
+        let mut tx = tenancy::begin_scoped(&st.db, tenant).await?;
+        let row: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT s.job_id, j.key FROM source s \
+               JOIN jobs j ON j.tenant_id = s.tenant_id AND j.id = s.job_id \
+              WHERE s.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if let Some((job_id, job_key)) = row {
+            return Ok(Located {
+                tenant,
+                job_id,
+                job_key,
+            });
+        }
+    }
+    Err(sources::source_not_found())
+}
+
+/// `POST /api/internal/knowledge/sources/{id}/resync` — the publish trigger a site's deploy pipeline fires once
+/// its deploy is green. The run starts through the re-sync button's own path ([`runs::start`]), as the system
+/// actor [`REFRESH_ACTOR`] with no person in scope, and is audited `source.resync {trigger: "publish"}`. It only
+/// starts the run: the ingest itself is strata_ingest's, and an unchanged page costs no embedding downstream.
+async fn internal_resync(
+    _: RefreshKey,
+    State(st): State<AppState>,
+    ApiPath(IdPath { id }): ApiPath<IdPath>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let found = locate(&st, id).await?;
+    let ctx = schedule::system_ctx_as(found.tenant, found.job_id, found.job_key, REFRESH_ACTOR);
+    let started = runs::start(
+        &st,
+        &ctx,
+        id,
+        StartReq {
+            trigger: "publish",
+            actor: Some(Actor::system(REFRESH_ACTOR)),
+            ..StartReq::default()
+        },
+    )
+    .await?;
     Ok((started.status, Json(started.run.json())))
 }
 
