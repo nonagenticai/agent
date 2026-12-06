@@ -462,6 +462,10 @@ fn delivery_body(id: &str, event: &str, created: i64, payload: &Value) -> Value 
 }
 
 /// An HTTP answer for the drainer's classifier: 2xx delivered, 429 / 5xx retried, any other status given up.
+///
+/// Test-only since 2026-12-06: the production path goes through [`http_result_with_answer`], which
+/// adds the endpoint and a bounded body excerpt. The classifier is what these cases pin.
+#[cfg(test)]
 fn http_result(status: u16, retry_after: Option<u64>) -> SendResult {
     SendResult::Http {
         status,
@@ -493,13 +497,13 @@ async fn http_result_with_answer(
     if let Some(endpoint) = redacted_endpoint(url) {
         body["endpoint"] = json!(format!("POST {endpoint}"));
     }
-    if !(200..=299).contains(&status) {
-        if let Ok(bytes) = response.bytes().await {
-            let kept = &bytes[..bytes.len().min(EXCERPT_MAX)];
-            let text = String::from_utf8_lossy(kept).trim().to_owned();
-            if !text.is_empty() {
-                body["body"] = json!(text);
-            }
+    if !(200..=299).contains(&status)
+        && let Ok(bytes) = response.bytes().await
+    {
+        let kept = &bytes[..bytes.len().min(EXCERPT_MAX)];
+        let text = String::from_utf8_lossy(kept).trim().to_owned();
+        if !text.is_empty() {
+            body["body"] = json!(text);
         }
     }
     SendResult::Http {
