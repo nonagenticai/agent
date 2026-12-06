@@ -34,8 +34,10 @@
 //! another replica — and every action is idempotent or remembers its progress in `data` before the next
 //! upstream call, so a lease that lapses under a slow call costs a duplicate no-op, never a duplicate effect.
 //! A transient failure is `pending` with bounded exponential backoff (1, 2, 4 … min, 6 h cap, 10 attempts); a
-//! refusal that will fail identically again is `failed` and stops the chain. The tick only ever runs the steps of an
-//! APPROVED signup (CP decision gate).
+//! refusal that will fail identically again is `failed` and stops the chain — except a deleted Keycloak identity at
+//! `invite_email`, which is `skipped` ([`KEYCLOAK_IDENTITY_MISSING`]): terminal, no operator action possible, and
+//! not counted by the stranded-signup alert. The tick only ever runs the steps of an APPROVED signup (CP decision
+//! gate).
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,6 +105,14 @@ pub const EXISTING_SKIPPED: &str = "existing_identity";
 pub const EXISTING_INVITED: &str = "existing_identity_invite_pending";
 /// 409: the address (or its identity) already has a member row in another workspace.
 pub const BELONGS_ELSEWHERE: &str = "user_belongs_to_another_workspace";
+/// `invite_email` terminal code: Keycloak answered 404 because the identity was deleted (e.g. the tenant was
+/// erased). No retry can revive it, so the step stops as `skipped` (terminal, and not counted by the
+/// stranded-signup alert) instead of spending its remaining attempts.
+pub const KEYCLOAK_IDENTITY_MISSING: &str = "keycloak_identity_missing";
+/// Terminal `code` for a step whose signup was rejected before it could run.
+pub const CANCELLED_REJECTED: &str = "signup_rejected";
+/// Terminal `code` for a step whose workspace was erased: the identity it targets is gone.
+pub const CANCELLED_ERASED: &str = "tenant_erased";
 
 /// Backoff before attempt `attempts + 1`.
 pub fn backoff_secs(attempts: i32) -> f64 {
@@ -142,6 +152,19 @@ fn tick_actor() -> Actor {
 /// The platform-log label of a signup: the workspace name it suggests (never the address).
 pub fn signup_label(a: &Approval) -> String {
     default_tenant_name(a.company.as_deref(), &a.email, Some(a.name.as_str()))
+}
+
+/// The outcome of a failed access email. A 404 means the identity itself is gone (an erased tenant deleted it):
+/// no email can ever be sent, so the step is `skipped` — terminal, and neutral to the stranded-signup alert,
+/// which counts only `failed`. Every other failure is classified by status.
+fn email_failure(e: &AccessError) -> Outcome {
+    if e.error.status == Some(404) {
+        return Outcome::Skip(
+            KEYCLOAK_IDENTITY_MISSING,
+            "the requester's Keycloak identity no longer exists; no email can be sent".into(),
+        );
+    }
+    upstream(e.code, &e.error)
 }
 
 /// An upstream failure as a step outcome: transport, 5xx, 408 and 429 retry; any other status is a refusal.
@@ -455,6 +478,15 @@ pub async fn reject(
         )));
     };
     let rows = store::steps(&mut tx, id).await?;
+    // A rejected signup's journal (an approve may have been abandoned mid-chain) is closed here, in the same
+    // transaction as the decision, so nothing can pick a pending step up later.
+    cancel_steps(
+        &mut tx,
+        id,
+        CANCELLED_REJECTED,
+        "the signup was rejected before this step ran",
+    )
+    .await?;
     let planned = planned_tenant(&rows);
     // Only an identity THIS approval minted (`existing: false`); a pre-existing one is never touched.
     let minted = identity(&rows)
@@ -675,6 +707,54 @@ async fn record_in(
         tracing::warn!(signup = %id, step, status, code, attempts, "signup_provisioning_step")
     }
     Ok(())
+}
+
+/// Terminalise the outstanding (`pending`/`failed`) provisioning steps of `signup` as `skipped` with `code`: the
+/// signup was rejected (or an approve under it was abandoned), so nothing will ever run them. `skipped` is terminal
+/// — the retry tick ignores it and `not_ok` does not report it. Returns the rows changed.
+pub async fn cancel_steps(
+    conn: &mut sqlx::PgConnection,
+    signup: Uuid,
+    code: &str,
+    message: &str,
+) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE signup_provisioning_steps \
+            SET status = 'skipped', code = $2, message = $3, next_attempt_at = NULL, \
+                lease_until = NULL, updated_at = now() \
+          WHERE signup_id = $1 AND status IN ('pending', 'failed')",
+    )
+    .bind(signup)
+    .bind(code)
+    .bind(message)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// The same for every signup that provisioned `tenant`: an erasure deleted the identities those steps target, so a
+/// surviving `invite_email` can only retry a 404 for ever. Must run BEFORE the tenant purge clears
+/// `signup_approvals.approved_tenant_id` (`ON DELETE SET NULL`), or the steps can no longer be found.
+pub async fn cancel_steps_for_tenant(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    code: &str,
+    message: &str,
+) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE signup_provisioning_steps s \
+            SET status = 'skipped', code = $2, message = $3, next_attempt_at = NULL, \
+                lease_until = NULL, updated_at = now() \
+           FROM signup_approvals a \
+          WHERE a.id = s.signup_id AND a.approved_tenant_id = $1 \
+            AND s.status IN ('pending', 'failed')",
+    )
+    .bind(tenant)
+    .bind(code)
+    .bind(message)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// Run every outstanding step of the APPROVED signup `id` in order, as far as they go (the tick and Retry). A
@@ -1432,7 +1512,10 @@ async fn invite_email(
                 json!({"email": EXISTING_ACCESS}),
             )
         }
-        Err(e) => upstream(e.code, &e.error),
+        // A 404 means the identity itself is gone (an erased tenant deleted it): an email can never be sent, so
+        // this is a terminal `skipped` with a reason of its own — never `failed`, which no operator could fix and
+        // which would keep the stranded-signup alert firing for a workspace that no longer exists.
+        Err(e) => email_failure(e),
     };
     (out, Some(sent))
 }
@@ -1977,6 +2060,30 @@ mod tests {
         assert!(retry(Some(408)));
         assert!(!retry(Some(400)));
         assert!(!retry(Some(403)));
+    }
+
+    #[test]
+    fn a_missing_keycloak_identity_is_a_terminal_skip_not_a_failure() {
+        let err = |status: Option<u16>| AccessError {
+            code: "invite_email_failed",
+            error: UpstreamError::new(status, "m"),
+        };
+        match email_failure(&err(Some(404))) {
+            Outcome::Skip(code, note) => {
+                assert_eq!(code, KEYCLOAK_IDENTITY_MISSING);
+                assert!(note.contains("no longer exists"));
+            }
+            _ => panic!("a 404 from execute-actions-email must be a terminal skip"),
+        }
+        // Every other refusal stays `Failed`, and a transient one retries.
+        assert!(matches!(
+            email_failure(&err(Some(400))),
+            Outcome::Fail("invite_email_failed", _)
+        ));
+        assert!(matches!(
+            email_failure(&err(Some(503))),
+            Outcome::Retry("invite_email_failed", _)
+        ));
     }
 
     #[test]

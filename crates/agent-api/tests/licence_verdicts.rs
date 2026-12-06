@@ -460,6 +460,15 @@ async fn pending_licence_age_is_a_gauge() {
         .await
         .unwrap();
     let licensed = tenant(&e.state, &e.owner, Some(("lic-g", "tok-g"))).await;
+    // The platform bootstrap tenant holds no licence by design and must never be gauged (0267).
+    let platform = tenant(&e.state, &e.owner, None).await;
+    sqlx::query(
+        "UPDATE tenants SET platform_owned = true, updated_at = now() - interval '2 hours' WHERE id = $1",
+    )
+    .bind(platform)
+    .execute(&e.owner)
+    .await
+    .unwrap();
     verdict::refresh_pending_gauge(&e.state.db).await.unwrap();
     let text = handle.render();
     let value = |t: Uuid| -> f64 {
@@ -473,4 +482,9 @@ async fn pending_licence_age_is_a_gauge() {
     };
     assert!(value(waiting) >= 7_000.0, "{}", value(waiting));
     assert_eq!(value(licensed), 0.0);
+    let platform_series = format!("agent_licence_pending_seconds{{tenant=\"{platform}\"}}");
+    assert!(
+        !text.contains(platform_series.as_str()),
+        "the platform tenant must not be gauged:\n{text}"
+    );
 }
