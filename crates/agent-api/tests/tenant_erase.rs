@@ -214,6 +214,27 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
     insert_user(&e.owner, "erase-a", A, "tenant_admin").await;
     insert_user(&e.owner, "keep-b", B, "tenant_admin").await;
     released(&e.owner, A).await;
+    // A signup that provisioned this workspace, with its last step still pending: the erase must terminalise it.
+    let signup = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO signup_approvals (id, email, name, source, intake_client, status, \
+                                       approved_tenant_id, decided_at, decided_via) \
+         VALUES ($1, 'erase@example.com', 'Erase A', 'web', 'agent-signup-intake', 'approved', \
+                 $2, now(), 'ui')",
+    )
+    .bind(signup)
+    .bind(A)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO signup_provisioning_steps (signup_id, step, ord, status, next_attempt_at) \
+         VALUES ($1, 'invite_email', 6, 'pending', now())",
+    )
+    .bind(signup)
+    .execute(&e.owner)
+    .await
+    .unwrap();
 
     let (_, plan) = send(
         &e.app,
@@ -265,6 +286,22 @@ async fn the_execute_erases_one_tenant_and_leaves_its_sibling() {
             .any(|s| s["step"] == "licences" && s["ok"] == true),
         "the licence erase is a journaled step: {steps:?}"
     );
+    assert!(
+        steps.iter().any(|s| s["step"] == "signup_steps"
+            && s["ok"] == true
+            && s["cancelled"].as_u64() == Some(1)),
+        "the orphaned signup step is terminalised: {steps:?}"
+    );
+    let (step_status, step_code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, code FROM signup_provisioning_steps \
+          WHERE signup_id = $1 AND step = 'invite_email'",
+    )
+    .bind(signup)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(step_status, "skipped");
+    assert_eq!(step_code.as_deref(), Some("tenant_erased"));
 
     let tenants: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
         .bind(A)

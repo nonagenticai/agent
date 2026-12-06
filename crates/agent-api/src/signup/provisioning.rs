@@ -103,6 +103,13 @@ pub const EXISTING_SKIPPED: &str = "existing_identity";
 pub const EXISTING_INVITED: &str = "existing_identity_invite_pending";
 /// 409: the address (or its identity) already has a member row in another workspace.
 pub const BELONGS_ELSEWHERE: &str = "user_belongs_to_another_workspace";
+/// `invite_email` terminal code: Keycloak answered 404 because the identity was deleted (e.g. the tenant was
+/// erased). No retry can revive it, so the step stops instead of spending its remaining attempts.
+pub const KEYCLOAK_IDENTITY_MISSING: &str = "keycloak_identity_missing";
+/// Terminal `code` for a step whose signup was rejected before it could run.
+pub const CANCELLED_REJECTED: &str = "signup_rejected";
+/// Terminal `code` for a step whose workspace was erased: the identity it targets is gone.
+pub const CANCELLED_ERASED: &str = "tenant_erased";
 
 /// Backoff before attempt `attempts + 1`.
 pub fn backoff_secs(attempts: i32) -> f64 {
@@ -455,6 +462,15 @@ pub async fn reject(
         )));
     };
     let rows = store::steps(&mut tx, id).await?;
+    // A rejected signup's journal (an approve may have been abandoned mid-chain) is closed here, in the same
+    // transaction as the decision, so nothing can pick a pending step up later.
+    cancel_steps(
+        &mut tx,
+        id,
+        CANCELLED_REJECTED,
+        "the signup was rejected before this step ran",
+    )
+    .await?;
     let planned = planned_tenant(&rows);
     // Only an identity THIS approval minted (`existing: false`); a pre-existing one is never touched.
     let minted = identity(&rows)
@@ -675,6 +691,54 @@ async fn record_in(
         tracing::warn!(signup = %id, step, status, code, attempts, "signup_provisioning_step")
     }
     Ok(())
+}
+
+/// Terminalise the outstanding (`pending`/`failed`) provisioning steps of `signup` as `skipped` with `code`: the
+/// signup was rejected (or an approve under it was abandoned), so nothing will ever run them. `skipped` is terminal
+/// — the retry tick ignores it and `not_ok` does not report it. Returns the rows changed.
+pub async fn cancel_steps(
+    conn: &mut sqlx::PgConnection,
+    signup: Uuid,
+    code: &str,
+    message: &str,
+) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE signup_provisioning_steps \
+            SET status = 'skipped', code = $2, message = $3, next_attempt_at = NULL, \
+                lease_until = NULL, updated_at = now() \
+          WHERE signup_id = $1 AND status IN ('pending', 'failed')",
+    )
+    .bind(signup)
+    .bind(code)
+    .bind(message)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// The same for every signup that provisioned `tenant`: an erasure deleted the identities those steps target, so a
+/// surviving `invite_email` can only retry a 404 for ever. Must run BEFORE the tenant purge clears
+/// `signup_approvals.approved_tenant_id` (`ON DELETE SET NULL`), or the steps can no longer be found.
+pub async fn cancel_steps_for_tenant(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    code: &str,
+    message: &str,
+) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE signup_provisioning_steps s \
+            SET status = 'skipped', code = $2, message = $3, next_attempt_at = NULL, \
+                lease_until = NULL, updated_at = now() \
+           FROM signup_approvals a \
+          WHERE a.id = s.signup_id AND a.approved_tenant_id = $1 \
+            AND s.status IN ('pending', 'failed')",
+    )
+    .bind(tenant)
+    .bind(code)
+    .bind(message)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// Run every outstanding step of the APPROVED signup `id` in order, as far as they go (the tick and Retry). A
@@ -1432,6 +1496,12 @@ async fn invite_email(
                 json!({"email": EXISTING_ACCESS}),
             )
         }
+        // A 404 means the identity itself is gone (an erased tenant deleted it): an email can never be sent, so
+        // this is terminal with a reason of its own, not `invite_email_failed` spending the retry budget.
+        Err(e) if e.error.status == Some(404) => Outcome::Fail(
+            KEYCLOAK_IDENTITY_MISSING,
+            "the requester's Keycloak identity no longer exists; no email can be sent".into(),
+        ),
         Err(e) => upstream(e.code, &e.error),
     };
     (out, Some(sent))
