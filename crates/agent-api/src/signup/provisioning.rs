@@ -34,8 +34,10 @@
 //! another replica — and every action is idempotent or remembers its progress in `data` before the next
 //! upstream call, so a lease that lapses under a slow call costs a duplicate no-op, never a duplicate effect.
 //! A transient failure is `pending` with bounded exponential backoff (1, 2, 4 … min, 6 h cap, 10 attempts); a
-//! refusal that will fail identically again is `failed` and stops the chain. The tick only ever runs the steps of an
-//! APPROVED signup (CP decision gate).
+//! refusal that will fail identically again is `failed` and stops the chain — except a deleted Keycloak identity at
+//! `invite_email`, which is `skipped` ([`KEYCLOAK_IDENTITY_MISSING`]): terminal, no operator action possible, and
+//! not counted by the stranded-signup alert. The tick only ever runs the steps of an APPROVED signup (CP decision
+//! gate).
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,7 +106,8 @@ pub const EXISTING_INVITED: &str = "existing_identity_invite_pending";
 /// 409: the address (or its identity) already has a member row in another workspace.
 pub const BELONGS_ELSEWHERE: &str = "user_belongs_to_another_workspace";
 /// `invite_email` terminal code: Keycloak answered 404 because the identity was deleted (e.g. the tenant was
-/// erased). No retry can revive it, so the step stops instead of spending its remaining attempts.
+/// erased). No retry can revive it, so the step stops as `skipped` (terminal, and not counted by the
+/// stranded-signup alert) instead of spending its remaining attempts.
 pub const KEYCLOAK_IDENTITY_MISSING: &str = "keycloak_identity_missing";
 /// Terminal `code` for a step whose signup was rejected before it could run.
 pub const CANCELLED_REJECTED: &str = "signup_rejected";
@@ -149,6 +152,19 @@ fn tick_actor() -> Actor {
 /// The platform-log label of a signup: the workspace name it suggests (never the address).
 pub fn signup_label(a: &Approval) -> String {
     default_tenant_name(a.company.as_deref(), &a.email, Some(a.name.as_str()))
+}
+
+/// The outcome of a failed access email. A 404 means the identity itself is gone (an erased tenant deleted it):
+/// no email can ever be sent, so the step is `skipped` — terminal, and neutral to the stranded-signup alert,
+/// which counts only `failed`. Every other failure is classified by status.
+fn email_failure(e: &AccessError) -> Outcome {
+    if e.error.status == Some(404) {
+        return Outcome::Skip(
+            KEYCLOAK_IDENTITY_MISSING,
+            "the requester's Keycloak identity no longer exists; no email can be sent".into(),
+        );
+    }
+    upstream(e.code, &e.error)
 }
 
 /// An upstream failure as a step outcome: transport, 5xx, 408 and 429 retry; any other status is a refusal.
@@ -1497,12 +1513,9 @@ async fn invite_email(
             )
         }
         // A 404 means the identity itself is gone (an erased tenant deleted it): an email can never be sent, so
-        // this is terminal with a reason of its own, not `invite_email_failed` spending the retry budget.
-        Err(e) if e.error.status == Some(404) => Outcome::Fail(
-            KEYCLOAK_IDENTITY_MISSING,
-            "the requester's Keycloak identity no longer exists; no email can be sent".into(),
-        ),
-        Err(e) => upstream(e.code, &e.error),
+        // this is a terminal `skipped` with a reason of its own — never `failed`, which no operator could fix and
+        // which would keep the stranded-signup alert firing for a workspace that no longer exists.
+        Err(e) => email_failure(e),
     };
     (out, Some(sent))
 }
@@ -2047,6 +2060,30 @@ mod tests {
         assert!(retry(Some(408)));
         assert!(!retry(Some(400)));
         assert!(!retry(Some(403)));
+    }
+
+    #[test]
+    fn a_missing_keycloak_identity_is_a_terminal_skip_not_a_failure() {
+        let err = |status: Option<u16>| AccessError {
+            code: "invite_email_failed",
+            error: UpstreamError::new(status, "m"),
+        };
+        match email_failure(&err(Some(404))) {
+            Outcome::Skip(code, note) => {
+                assert_eq!(code, KEYCLOAK_IDENTITY_MISSING);
+                assert!(note.contains("no longer exists"));
+            }
+            _ => panic!("a 404 from execute-actions-email must be a terminal skip"),
+        }
+        // Every other refusal stays `Failed`, and a transient one retries.
+        assert!(matches!(
+            email_failure(&err(Some(400))),
+            Outcome::Fail("invite_email_failed", _)
+        ));
+        assert!(matches!(
+            email_failure(&err(Some(503))),
+            Outcome::Retry("invite_email_failed", _)
+        ));
     }
 
     #[test]
