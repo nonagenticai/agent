@@ -257,7 +257,22 @@ fn error_text(r: &SendResult) -> Option<String> {
                 .or_else(|| body.get("detail"))
                 .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
                 .unwrap_or_default();
-            format!("HTTP {status} {msg}")
+            // The connector-webhook sender adds the endpoint it called and a bounded excerpt of
+            // the receiver's answer (webhooks.rs `http_result_with_answer`); both land here so a
+            // `failed` row still says WHO refused and WHAT it said once the subscription is gone.
+            let endpoint = body
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let excerpt = body.get("body").and_then(Value::as_str).unwrap_or_default();
+            let mut line = format!("HTTP {status}");
+            for part in [endpoint, msg.as_str(), excerpt] {
+                if !part.is_empty() {
+                    line.push(' ');
+                    line.push_str(part);
+                }
+            }
+            line
         }
         SendResult::Transport(m) => m.clone(),
         SendResult::Wait(c) => format!("waiting: {c}"),
@@ -539,6 +554,50 @@ mod tests {
             retry_after,
             body: json!({}),
         }
+    }
+
+    /// 2026-12-03: 215 connector_webhook rows failed `http_405` and `last_error` was the literal
+    /// string `HTTP 405` — no endpoint, no receiver words — because the webhook sender never read
+    /// the response body. Once the tenant deleted the subscription the failure was unexplainable.
+    #[test]
+    fn a_failed_delivery_keeps_the_endpoint_and_the_receivers_words() {
+        let r = SendResult::Http {
+            status: 405,
+            code: None,
+            retry_after: None,
+            body: json!({
+                "status": 405,
+                "endpoint": "POST https://helpdesk.example.com/hooks/abc",
+                "body": "<html><body><h1>405 Method Not Allowed</h1></body></html>",
+            }),
+        };
+        let text = error_text(&r).expect("a non-2xx answer has error text");
+        assert!(text.starts_with("HTTP 405 POST https://helpdesk.example.com/hooks/abc"));
+        assert!(text.contains("405 Method Not Allowed"));
+    }
+
+    /// The endpoint's own JSON error still wins over the excerpt: the excerpt is only appended, and
+    /// a receiver that names its error must not have that hidden behind an HTML page.
+    #[test]
+    fn a_receivers_own_message_is_still_first_and_kept_once() {
+        let r = SendResult::Http {
+            status: 422,
+            code: None,
+            retry_after: None,
+            body: json!({
+                "status": 422,
+                "endpoint": "POST https://helpdesk.example.com/hooks/abc",
+                "message": "signature verification failed",
+                "body": "{\"message\":\"signature verification failed\"}",
+            }),
+        };
+        let text = error_text(&r).expect("a non-2xx answer has error text");
+        assert!(
+            text.starts_with(
+                "HTTP 422 POST https://helpdesk.example.com/hooks/abc signature verification failed"
+            ),
+            "endpoint and the receiver's own message come first: {text}"
+        );
     }
 
     #[test]

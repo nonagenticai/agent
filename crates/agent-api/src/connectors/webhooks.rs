@@ -47,6 +47,11 @@ use crate::tenancy::{JobRequires, begin_scoped, role};
 pub const OP: &str = "connector_webhook";
 /// The bound on one delivery attempt.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The bound on the receiver's answer kept for diagnosis. Measured 2026-12-03: 215 deliveries
+/// failed http_405 and `last_error` held the literal string `HTTP 405`, because this sender never
+/// read the response body — the endpoint, the method it rejected and the receiver's own words were
+/// all lost when the subscription was deleted minutes later.
+pub const EXCERPT_MAX: usize = 512;
 /// What the receiver sees as the User-Agent.
 pub const AGENT: &str = "agent-connector-webhooks/1";
 /// The give-up code of a payload the sender cannot honour.
@@ -457,6 +462,10 @@ fn delivery_body(id: &str, event: &str, created: i64, payload: &Value) -> Value 
 }
 
 /// An HTTP answer for the drainer's classifier: 2xx delivered, 429 / 5xx retried, any other status given up.
+///
+/// Test-only since 2026-12-06: the production path goes through [`http_result_with_answer`], which
+/// adds the endpoint and a bounded body excerpt. The classifier is what these cases pin.
+#[cfg(test)]
 fn http_result(status: u16, retry_after: Option<u64>) -> SendResult {
     SendResult::Http {
         status,
@@ -464,6 +473,57 @@ fn http_result(status: u16, retry_after: Option<u64>) -> SendResult {
         retry_after,
         body: json!({"status": status}),
     }
+}
+
+/// The answer, made diagnosable after the fact.
+///
+/// `SendResult::Http`'s `body` is what the drainer's `error_text` turns into `last_error`, and it
+/// used to be only `{"status": 405}` — the receiver's own words were never read, and the
+/// subscription URL was gone once the tenant deleted it. Measured 2026-12-03: 215 failed
+/// `connector_webhook` rows, every one of them `HTTP 405`, none diagnosable.
+///
+/// Gains, both bounded and non-secret:
+///   * `endpoint` — `POST scheme://host[:port]/path` with the **query string dropped**, because a
+///     tenant may put a token there and this column is plaintext.
+///   * `body` — at most [`EXCERPT_MAX`] bytes of a NON-2xx answer, so the next 405 says what the
+///     endpoint refused instead of only its status code.
+async fn http_result_with_answer(
+    status: u16,
+    retry_after: Option<u64>,
+    url: &str,
+    response: reqwest::Response,
+) -> SendResult {
+    let mut body = json!({"status": status});
+    if let Some(endpoint) = redacted_endpoint(url) {
+        body["endpoint"] = json!(format!("POST {endpoint}"));
+    }
+    if !(200..=299).contains(&status)
+        && let Ok(bytes) = response.bytes().await
+    {
+        let kept = &bytes[..bytes.len().min(EXCERPT_MAX)];
+        let text = String::from_utf8_lossy(kept).trim().to_owned();
+        if !text.is_empty() {
+            body["body"] = json!(text);
+        }
+    }
+    SendResult::Http {
+        status,
+        code: None,
+        retry_after,
+        body,
+    }
+}
+
+/// `scheme://host[:port]/path` — no query, no userinfo, no fragment. `None` when the URL does not
+/// parse (it cannot: the SSRF guard parsed it before the send).
+fn redacted_endpoint(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let path = parsed.path();
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}{path}", parsed.scheme()),
+        None => format!("{}://{host}{path}", parsed.scheme()),
+    })
 }
 
 /// What one attempt needs from the subscription row. `events` and `active` are read for the log: the event may have
@@ -615,7 +675,7 @@ async fn send(st: &AppState, row: &OutboxRow) -> SendResult {
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse().ok());
-            http_result(r.status().as_u16(), retry_after)
+            http_result_with_answer(r.status().as_u16(), retry_after, &sub.url, r).await
         }
     }
 }
@@ -653,6 +713,26 @@ mod tests {
             delivery_id(Uuid::parse_str("0192a0b0-0000-7000-8000-000000000000").unwrap()),
             id
         );
+    }
+
+    /// The endpoint is recorded WITHOUT its query string: a tenant may carry a token there and
+    /// `provision_outbox.last_error` is plaintext. The port is kept because it distinguishes two
+    /// subscriptions on one host.
+    #[test]
+    fn the_recorded_endpoint_drops_the_query() {
+        assert_eq!(
+            redacted_endpoint("https://helpdesk.example.com/hooks/abc?token=sekrit").as_deref(),
+            Some("https://helpdesk.example.com/hooks/abc")
+        );
+        assert_eq!(
+            redacted_endpoint("https://helpdesk.example.com:8443/hooks/abc#frag").as_deref(),
+            Some("https://helpdesk.example.com:8443/hooks/abc")
+        );
+        assert_eq!(
+            redacted_endpoint("http://10.1.2.3/live").as_deref(),
+            Some("http://10.1.2.3/live")
+        );
+        assert_eq!(redacted_endpoint("not a url"), None);
     }
 
     #[test]
