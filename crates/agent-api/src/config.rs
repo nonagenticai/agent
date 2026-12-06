@@ -165,6 +165,8 @@ pub struct Config {
     pub interaction_webhook: Option<InteractionWebhookConfig>,
     /// The agent-edge seam (crate::conversations::internal, crate::conversations::edge_link).
     pub edge: EdgeConfig,
+    /// The publish-trigger seam (crate::routes::sources, `POST /api/internal/knowledge/sources/{id}/resync`).
+    pub refresh: RefreshConfig,
     /// `TELEGRAM_CHANNEL_API_BASE` (B7 T15b, spec 17 F-35): the Bot API base of the tenant channel bots, the same
     /// variable agent-edge reads. Unset = `https://api.telegram.org`. Core reads it for the webhook-repair route only;
     /// the registration otherwise belongs to the operator (docs/runbooks/telegram-test-bot.md) and the edge.
@@ -466,6 +468,26 @@ impl std::fmt::Debug for EdgeConfig {
 
 /// The shortest `EDGE_INTERNAL_KEY` accepted (characters).
 pub const MIN_EDGE_KEY_CHARS: usize = 32;
+
+/// `KNOWLEDGE_REFRESH_KEY`: the bearer `POST /api/internal/knowledge/sources/{id}/resync` accepts (the
+/// publish trigger a site's deploy pipeline fires). Unset → that route answers 503 `refresh_not_configured`,
+/// so the seam is closed unless an operator opens it. `Debug` shows no key.
+///
+/// Separate from `EDGE_INTERNAL_KEY` on purpose: a caller outside the cluster (a CI job) holds this one, and
+/// the edge's key opens the whole internal channel surface (bindings, inbound, staff replies).
+#[derive(Clone, Default)]
+pub struct RefreshConfig {
+    /// `KNOWLEDGE_REFRESH_KEY` (at least [`MIN_EDGE_KEY_CHARS`]).
+    pub key: Option<String>,
+}
+
+impl std::fmt::Debug for RefreshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshConfig")
+            .field("key", &self.key.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
 
 /// The async interaction callbacks (crate::interaction::webhook): the master key every job's signing secret is derived
 /// from.
@@ -882,6 +904,15 @@ impl Config {
                 timeout_ms: number(&trimmed, "TURNSTILE_TIMEOUT_MS", 5000)?,
             },
         };
+        let refresh = RefreshConfig {
+            key: match trimmed("KNOWLEDGE_REFRESH_KEY") {
+                Some(k) if k.chars().count() >= MIN_EDGE_KEY_CHARS => Some(k),
+                Some(_) => anyhow::bail!(
+                    "KNOWLEDGE_REFRESH_KEY must be at least {MIN_EDGE_KEY_CHARS} characters"
+                ),
+                None => None,
+            },
+        };
         let telegram_channel = crate::channels::telegram::config_from(&trimmed)?;
         let signup = if mode == Mode::Api && flag(&trimmed, "EARLY_ACCESS_SIGNUP_ENABLED")? {
             Some(signup_from(
@@ -969,6 +1000,7 @@ impl Config {
             internal_providers,
             platform_tenant_id,
             edge,
+            refresh,
             telegram_channel,
             attachment_quota_bytes: {
                 let q = number(
