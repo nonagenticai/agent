@@ -63,8 +63,11 @@ impl ConveyorConfig {
         let base_url = crate::config::base_url("CONVEYOR_URL", url)?;
         let secs: u64 =
             crate::config::number(trimmed, "CONVEYOR_TIMEOUT_SECS", DEFAULT_TIMEOUT_SECS)?;
-        if !(1..=600).contains(&secs) {
-            anyhow::bail!("CONVEYOR_TIMEOUT_SECS must be between 1 and 600");
+        // The action itself budgets 1200 s (a full render plus the queue behind it on a
+        // host that serves one render at a time); a cap below that turns ordinary contention
+        // into a spurious `conveyor_unavailable`.
+        if !(1..=1_200).contains(&secs) {
+            anyhow::bail!("CONVEYOR_TIMEOUT_SECS must be between 1 and 1200");
         }
         Ok(Some(Self {
             base_url,
