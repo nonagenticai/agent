@@ -94,10 +94,10 @@ impl DefaultRoutes {
     }
 }
 
-/// The built-in family (`knowledge`, `rule`, `credential`) of operation `op`, if it is a built-in:
-/// `knowledge.search`, `knowledge.answer`, `rule.evaluate` (any variant, the rule id) and the plain
+/// The built-in family (`knowledge`, `rule`, `credential`, `drawing`) of operation `op`, if it is a built-in:
+/// `knowledge.search`, `knowledge.answer`, `rule.evaluate` (any variant, the rule id), the plain
 /// `credential.verify` (the conversation's KYC identity satisfies it; it never asks for a typed factor, owner KYC
-/// ruling 2026-10-26).
+/// ruling 2026-10-26) and `drawing.vectorise` (the customer's image → SVG, through the conveyor).
 pub fn builtin_family(op: &str) -> Option<&'static str> {
     let family = op.split('.').next().unwrap_or_default();
     let verb_part = op.split_once('.').map_or("", |(_, v)| v);
@@ -106,6 +106,8 @@ pub fn builtin_family(op: &str) -> Option<&'static str> {
         ("knowledge", "search" | "answer") => Some("knowledge"),
         ("rule", "evaluate") => Some("rule"),
         ("credential", "verify") => Some("credential"),
+        // the customer's image in this conversation → SVG, through the conveyor (crate::conveyor)
+        ("drawing", "vectorise") => Some("drawing"),
         _ => None,
     };
     builtin.filter(|_| verb_part == verb || family == "rule")
