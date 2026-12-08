@@ -244,15 +244,15 @@ pub fn resolve_route(d: &RouteData, op: &OpRef, env: &str) -> ResolvedRoute {
 }
 
 /// The operations the agent itself runs (`builtin` targets): exactly the runtime's
-/// [`builtin_family`](crate::runtime::routes::builtin_family) — `knowledge.search`, `knowledge.answer` and
-/// `rule.evaluate` (any variant).
+/// [`builtin_family`](crate::runtime::routes::builtin_family) — `knowledge.search`, `knowledge.answer`,
+/// `rule.evaluate` (any variant), `credential.verify` and `drawing.vectorise`.
 pub fn is_builtin_op(op: &OpRef) -> bool {
     crate::runtime::routes::builtin_family(&op_key(op)).is_some()
 }
 
 /// The built-in operations, for messages.
 pub const BUILTIN_OPS_TEXT: &str =
-    "knowledge.search, knowledge.answer, rule.evaluate and credential.verify";
+    "knowledge.search, knowledge.answer, rule.evaluate, credential.verify and drawing.vectorise";
 
 /// TS `suggestRoute` (doc 10 §5.2 step 5): built-in for the [`is_builtin_op`] operations; else the first non-stub
 /// instance on `env` (or `all`) that implements the op (tenant systems before platform connectors, never a draft-

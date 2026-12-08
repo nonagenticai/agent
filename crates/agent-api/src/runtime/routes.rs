@@ -8,6 +8,7 @@
 //! | `case.create{handover}`, `case.create{complaint}` | `agent_cases` (the fallback case store) |
 //! | `case.comment` | `agent_cases` (the agent-owned case timeline; a stored instance route overrides) |
 //! | `interaction.send` | `builtin` (`interaction_send`: the conversation's own channel; a stored instance route overrides) |
+//! | `drawing.vectorise` | `builtin` (`drawing`: the conversation image, vectorised through conveyor) |
 //! //! | anything else | `not_offered` |
 //!
 //! B7's `operation_route` rows (0094) are consulted BEFORE these
@@ -94,10 +95,10 @@ impl DefaultRoutes {
     }
 }
 
-/// The built-in family (`knowledge`, `rule`, `credential`) of operation `op`, if it is a built-in:
-/// `knowledge.search`, `knowledge.answer`, `rule.evaluate` (any variant, the rule id) and the plain
+/// The built-in family (`knowledge`, `rule`, `credential`, `drawing`) of operation `op`, if it is a built-in:
+/// `knowledge.search`, `knowledge.answer`, `rule.evaluate` (any variant, the rule id), the plain
 /// `credential.verify` (the conversation's KYC identity satisfies it; it never asks for a typed factor, owner KYC
-/// ruling 2026-10-26).
+/// ruling 2026-10-26) and `drawing.vectorise` (the customer's image → SVG, through the conveyor).
 pub fn builtin_family(op: &str) -> Option<&'static str> {
     let family = op.split('.').next().unwrap_or_default();
     let verb_part = op.split_once('.').map_or("", |(_, v)| v);
@@ -106,6 +107,8 @@ pub fn builtin_family(op: &str) -> Option<&'static str> {
         ("knowledge", "search" | "answer") => Some("knowledge"),
         ("rule", "evaluate") => Some("rule"),
         ("credential", "verify") => Some("credential"),
+        // the customer's image in this conversation → SVG, through the conveyor (crate::conveyor)
+        ("drawing", "vectorise") => Some("drawing"),
         _ => None,
     };
     builtin.filter(|_| verb_part == verb || family == "rule")
@@ -175,9 +178,18 @@ mod tests {
             r.default_target(&q("interaction.send", Env::Prod)),
             builtin("interaction_send")
         );
+        // the conversation image is vectorised by agent itself, through conveyor
+        assert_eq!(
+            r.default_target(&q("drawing.vectorise", Env::Prod)),
+            builtin("drawing")
+        );
         // a variant of a built-in is not a built-in
         assert_eq!(
             r.default_target(&q("credential.verify{x}", Env::Test)),
+            ResolvedTarget::NotOffered
+        );
+        assert_eq!(
+            r.default_target(&q("drawing.vectorise{x}", Env::Test)),
             ResolvedTarget::NotOffered
         );
         // anything else is not offered by default

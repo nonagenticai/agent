@@ -113,6 +113,12 @@ pub struct Licence {
 }
 
 impl Licence {
+    /// A licence from an already-minted bearer (crate::conveyor): a per-tenant platform token artifact_service
+    /// accepts as any active licence, for callers whose DB role cannot open the tenant's stored licence.
+    pub(crate) fn from_token(tenant: Uuid, token: String) -> Self {
+        Self { tenant, token }
+    }
+
     fn auth(&self) -> Auth<'_> {
         Auth {
             token: Some(&self.token),
