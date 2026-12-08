@@ -1364,7 +1364,7 @@ impl Runner {
                 }
             };
             let id = match crate::attachments::store::newest_customer_image(
-                &mut *tx,
+                &mut tx,
                 &call.conversation_id,
             )
             .await
@@ -1411,7 +1411,7 @@ impl Runner {
             };
             let store = crate::attachments::store::PgAttachmentStore::for_state(&self.st);
             let stored = match store
-                .get_with(&mut *tx, &call.conversation_id, id, &lic)
+                .get_with(&mut tx, &call.conversation_id, id, &lic)
                 .await
             {
                 Ok(s) => s,
