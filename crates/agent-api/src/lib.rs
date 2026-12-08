@@ -13,6 +13,7 @@ pub mod channels;
 pub mod config;
 pub mod connectors;
 pub mod conversations;
+pub mod conveyor;
 pub mod crypto;
 pub mod design;
 pub mod discovery;
