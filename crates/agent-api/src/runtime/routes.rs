@@ -8,6 +8,7 @@
 //! | `case.create{handover}`, `case.create{complaint}` | `agent_cases` (the fallback case store) |
 //! | `case.comment` | `agent_cases` (the agent-owned case timeline; a stored instance route overrides) |
 //! | `interaction.send` | `builtin` (`interaction_send`: the conversation's own channel; a stored instance route overrides) |
+//! | `drawing.vectorise` | `builtin` (`drawing`: the conversation image, vectorised through conveyor) |
 //! //! | anything else | `not_offered` |
 //!
 //! B7's `operation_route` rows (0094) are consulted BEFORE these
@@ -177,9 +178,18 @@ mod tests {
             r.default_target(&q("interaction.send", Env::Prod)),
             builtin("interaction_send")
         );
+        // the conversation image is vectorised by agent itself, through conveyor
+        assert_eq!(
+            r.default_target(&q("drawing.vectorise", Env::Prod)),
+            builtin("drawing")
+        );
         // a variant of a built-in is not a built-in
         assert_eq!(
             r.default_target(&q("credential.verify{x}", Env::Test)),
+            ResolvedTarget::NotOffered
+        );
+        assert_eq!(
+            r.default_target(&q("drawing.vectorise{x}", Env::Test)),
             ResolvedTarget::NotOffered
         );
         // anything else is not offered by default

@@ -31,8 +31,10 @@ use crate::state::AppState;
 use crate::tenants::app_licence::App;
 use crate::upstream::Auth;
 
-/// `CONVEYOR_TIMEOUT_SECS` default: the `media.generate_svg` call (~85 s in production, one render at a time).
-pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// `CONVEYOR_TIMEOUT_SECS` default. It matches `media.generate_svg`'s own budget
+/// (1_200_000 ms): a render is ~85 s, and the host serves one at a time for the
+/// whole estate, so the budget must cover the queue ahead of this call as well.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 1200;
 /// The `documents.create` timeout: an upload, comfortably shorter than a render (but not tiny for a 10 MiB body).
 pub const DOCUMENTS_TIMEOUT: Duration = Duration::from_secs(120);
 /// The largest image the conveyor accepts (decoded bytes), matching the action's own cap.
