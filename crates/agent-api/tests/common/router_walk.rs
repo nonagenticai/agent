@@ -45,6 +45,11 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// `api_serves_no_channel_route`), so the role walk covers agent-api's router only.
 const EDGE_ONLY: [&str; 2] = ["src/channels", "src/bin"];
 
+/// Files whose `#[cfg(test)]` modules mount an axum stub of ANOTHER service's routes.
+/// `src/conveyor.rs` stands up the conveyor's two action paths in a unit test; those are
+/// outbound client paths, not agent-api routes, and must not be walked as writes.
+const TEST_STUBS: [&str; 1] = ["src/conveyor.rs"];
+
 /// Every `src/**/*.rs` as (path relative to the crate, whitespace-collapsed text).
 pub fn sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -127,6 +132,7 @@ pub fn routes() -> Vec<RouteDef> {
     let all: Vec<(String, String)> = sources()
         .into_iter()
         .filter(|(f, _)| EDGE_ONLY.iter().all(|e| !f.starts_with(e)))
+        .filter(|(f, _)| !TEST_STUBS.contains(&f.as_str()))
         .collect();
     let mut out = Vec::new();
     for (file, text) in all.iter().cloned() {

@@ -1026,6 +1026,7 @@ impl Runner {
                     Some("rule") => builtin::rule(design, variant_of(&req.operation), &req.inputs),
                     Some("credential") => self.credential_verify(call, design).await,
                     Some("interaction_send") => self.interaction_send(job, call, &req.inputs).await,
+                    Some("drawing") => self.drawing_vectorise(call).await,
                     _ => failed(
                         "not_offered",
                         format!("{} is not a built-in operation.", req.operation),
@@ -1343,6 +1344,105 @@ impl Runner {
         out.insert("interaction_id".into(), json!(id));
         out.insert("delivery_status".into(), json!(status));
         outcome(OpState::Ok, None, None, out)
+    }
+
+    /// `drawing.vectorise` (K49 built-in): the newest image the CUSTOMER sent in this conversation, uploaded to the
+    /// conveyor and rendered to SVG (crate::conveyor). The runner's role learns only WHICH image the customer sent
+    /// ([`crate::attachments::store::newest_customer_image`]); the bytes are downloaded from artifact_service on a
+    /// per-tenant minted bearer, because `agent_runtime` cannot open the tenant's stored licence. No image →
+    /// `no_customer_image`; over 10 MiB → `image_too_large`; an unset `CONVEYOR_URL` → `conveyor_unconfigured`.
+    async fn drawing_vectorise(&self, call: &OpCall) -> OpOutcome {
+        // 1. which image: the newest the customer sent (id only)
+        let id = {
+            let (mut tx, _) = match self.begin().await {
+                Ok(x) => x,
+                Err(e) => {
+                    return failed(
+                        "upstream_unavailable",
+                        format!("the conversation could not be read: {e:#}"),
+                    );
+                }
+            };
+            let id = match crate::attachments::store::newest_customer_image(
+                &mut tx,
+                &call.conversation_id,
+            )
+            .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    return failed(
+                        "upstream_unavailable",
+                        format!("the conversation's image could not be read: {e}"),
+                    );
+                }
+            };
+            if let Err(e) = tx.commit().await {
+                return failed("upstream_unavailable", format!("{e:#}"));
+            }
+            id
+        };
+        let Some(id) = id else {
+            return failed(
+                crate::conveyor::NO_CUSTOMER_IMAGE,
+                "the conversation has no customer image to vectorise",
+            );
+        };
+        // 2. the conveyor (a `conveyor_unconfigured` refusal when unset) and the per-tenant artifact bearer
+        let conveyor =
+            match crate::conveyor::ConveyorClient::for_tenant(&self.st, self.scope.tenant).await {
+                Ok(c) => c,
+                Err(e) => return failed(e.code(), e.to_string()),
+            };
+        let lic = match crate::conveyor::artifacts_licence(&self.st, self.scope.tenant).await {
+            Ok(l) => l,
+            Err(e) => return failed(e.code(), e.to_string()),
+        };
+        // 3. the bytes
+        let stored = {
+            let (mut tx, _) = match self.begin().await {
+                Ok(x) => x,
+                Err(e) => {
+                    return failed(
+                        "upstream_unavailable",
+                        format!("the conversation could not be read: {e:#}"),
+                    );
+                }
+            };
+            let store = crate::attachments::store::PgAttachmentStore::for_state(&self.st);
+            let stored = match store
+                .get_with(&mut tx, &call.conversation_id, id, &lic)
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    return failed(
+                        "upstream_unavailable",
+                        format!("the conversation's image could not be fetched: {e}"),
+                    );
+                }
+            };
+            if let Err(e) = tx.commit().await {
+                return failed("upstream_unavailable", format!("{e:#}"));
+            }
+            stored
+        };
+        // 4. upload and render (no image here only if it vanished between the two reads: a clean refusal)
+        let image = stored.as_ref().map(|s| crate::conveyor::Image {
+            bytes: s.bytes.as_slice(),
+            content_type: s.meta.media_type.as_str(),
+        });
+        match conveyor.vectorise(image).await {
+            Ok(v) => {
+                let mut out = Map::new();
+                out.insert("svg".into(), json!(v.svg));
+                out.insert("document".into(), json!(v.document.to_string()));
+                out.insert("bytes".into(), json!(v.bytes));
+                out.insert("seconds".into(), json!(v.seconds));
+                outcome(OpState::Ok, None, None, out)
+            }
+            Err(e) => failed(e.code(), e.to_string()),
+        }
     }
 
     /// `case.create{handover|complaint}` in its own transaction.

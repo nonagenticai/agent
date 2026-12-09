@@ -177,6 +177,10 @@ pub struct Config {
     /// `ARTIFACTS_URL` / `ARTIFACTS_TIMEOUT_SECS` (SW-9): the platform artifact_service that holds attachment bytes
     /// (crate::attachments::artifacts).
     pub artifacts: crate::attachments::artifacts::ArtifactsConfig,
+    /// `CONVEYOR_URL` / `CONVEYOR_TIMEOUT_SECS` (crate::conveyor): the conveyor that turns the customer's image
+    /// into an SVG (`drawing.vectorise`). `None` while `CONVEYOR_URL` is unset: the operation is a
+    /// `conveyor_unconfigured` refusal, never a guessed host.
+    pub conveyor: Option<crate::conveyor::ConveyorConfig>,
     /// `SOURCE_SCHEDULE_ENABLED` (B3 T8b, D82): scheduled source re-sync. Default `false`; boot refuses `true`
     /// (`source_schedule_disabled_by_policy`) until the runbook `docs/runbooks/source-schedule-activation.md` lifts it.
     pub source_schedule_enabled: bool,
@@ -1014,6 +1018,7 @@ impl Config {
                 q
             },
             artifacts: crate::attachments::artifacts::ArtifactsConfig::from_lookup(&trimmed)?,
+            conveyor: crate::conveyor::ConveyorConfig::from_lookup(&trimmed)?,
             source_schedule_enabled,
             license_gate_2_enabled,
             license_introspect_url,

@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Acquire, PgConnection, Row};
 use uuid::Uuid;
 
-use super::artifacts::{ArtifactsClient, Fail};
+use super::artifacts::{ArtifactsClient, Fail, Licence};
 use super::validate::{Accepted, reason};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -147,6 +147,45 @@ impl PgAttachmentStore {
             st.cfg.attachment_quota_bytes,
             ArtifactsClient::for_state(st),
         )
+    }
+
+    /// The attachment `id` of `conversation_id`, bytes included, downloaded on an explicit `lic` rather than the
+    /// tenant's stored licence: the runner's `agent_runtime` role cannot open that column, so it presents a
+    /// per-tenant minted bearer instead (crate::conveyor). Same row, same sha256 check as [`AttachmentStore::get`].
+    pub async fn get_with(
+        &self,
+        conn: &mut PgConnection,
+        conversation_id: &str,
+        id: Uuid,
+        lic: &Licence,
+    ) -> ApiResult<Option<StoredAttachment>> {
+        let row = sqlx::query(
+            "SELECT id, artifact_id, conversation_id, message_id, direction, media_type, byte_size, display_name, \
+                    width, height, created_by, created_at, sha256 \
+             FROM conversation_attachment \
+             WHERE id = $1 AND conversation_id = $2 AND tenant_id = app_current_tenant() AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .bind(conversation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let meta = meta_of(&row)?;
+        let sha256: Vec<u8> = row.try_get("sha256")?;
+        let bytes = match self.artifacts.download(lic, meta.artifact_id).await {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                // a live row whose artifact is gone: not "no such attachment" for the person, an outage for us
+                tracing::error!(attachment = %meta.id, "attachment_bytes_missing");
+                return Err(fetch_failed(Fail::Storage));
+            }
+            Err(f) => return Err(fetch_failed(f)),
+        };
+        if Sha256::digest(&bytes).as_slice() != sha256.as_slice() {
+            tracing::error!(attachment = %meta.id, "attachment_bytes_changed");
+            return Err(fetch_failed(Fail::Storage));
+        }
+        Ok(Some(StoredAttachment { meta, bytes }))
     }
 
     /// An upload whose request failed after [`put`](AttachmentStore::put) returned (the audit row or the commit): the
@@ -403,36 +442,10 @@ impl AttachmentStore for PgAttachmentStore {
         conversation_id: &str,
         id: Uuid,
     ) -> ApiResult<Option<StoredAttachment>> {
-        let row = sqlx::query(
-            "SELECT id, artifact_id, conversation_id, message_id, direction, media_type, byte_size, display_name, \
-                    width, height, created_by, created_at, sha256 \
-             FROM conversation_attachment \
-             WHERE id = $1 AND conversation_id = $2 AND tenant_id = app_current_tenant() AND deleted_at IS NULL",
-        )
-        .bind(id)
-        .bind(conversation_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some(row) = row else { return Ok(None) };
-        let meta = meta_of(&row)?;
-        let sha256: Vec<u8> = row.try_get("sha256")?;
         let Some(lic) = self.artifacts.licence(&mut *conn).await? else {
             return Err(fetch_failed(Fail::Storage));
         };
-        let bytes = match self.artifacts.download(&lic, meta.artifact_id).await {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                // a live row whose artifact is gone: not "no such attachment" for the person, an outage for us
-                tracing::error!(attachment = %meta.id, "attachment_bytes_missing");
-                return Err(fetch_failed(Fail::Storage));
-            }
-            Err(f) => return Err(fetch_failed(f)),
-        };
-        if Sha256::digest(&bytes).as_slice() != sha256.as_slice() {
-            tracing::error!(attachment = %meta.id, "attachment_bytes_changed");
-            return Err(fetch_failed(Fail::Storage));
-        }
-        Ok(Some(StoredAttachment { meta, bytes }))
+        self.get_with(conn, conversation_id, id, &lic).await
     }
 
     async fn link_to_message(

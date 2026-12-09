@@ -435,6 +435,20 @@ async fn run(
     }
     steps.push(json!({"step": "keycloak_users", "ok": true, "deleted": deleted, "kept": kept}));
 
+    // 3b. The sign-up journal of every approval that provisioned this tenant. Its Keycloak identity is gone (3), so a
+    //     pending/failed step can only retry a 404. Terminalise it now: the purge in (5) nulls
+    //     `signup_approvals.approved_tenant_id`, after which these steps can no longer be found.
+    let mut tx = crate::platform_db::begin_platform(&st.db).await?;
+    let cancelled = crate::signup::provisioning::cancel_steps_for_tenant(
+        &mut tx,
+        tenant,
+        crate::signup::provisioning::CANCELLED_ERASED,
+        "the workspace was erased; the identity this step targeted is gone",
+    )
+    .await?;
+    tx.commit().await?;
+    steps.push(json!({"step": "signup_steps", "ok": true, "cancelled": cancelled}));
+
     // 4. The licence records: tokens, licences, grants, bundles and the tenant registry row. The licences erase
     //    refuses a tenant that is not archived AND still holds live licences, while the artifact purge's tenant
     //    token needed a live bundle — so this step, after the artifact purge, revokes the live licences and only
