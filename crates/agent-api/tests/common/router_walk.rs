@@ -25,7 +25,8 @@ pub enum Guard {
     Service,
     /// `Member` / `JobMember` / `TenantCtx` / `Caller`: any member (an observer included) or person.
     Member,
-    /// `EdgeKey`: the agent-edge internal door (`EDGE_INTERNAL_KEY`; no person, no tenant role).
+    /// A keyed internal door (`EdgeKey`'s `EDGE_INTERNAL_KEY`, or the publish trigger's
+    /// `KNOWLEDGE_REFRESH_KEY`): no person and no tenant role.
     Internal,
 }
 
@@ -205,7 +206,7 @@ pub fn guards(params: &str) -> Vec<Guard> {
             // (tests/offboard_service.rs covers the service side); walked as SuperAdmin.
             (None, "SuperAdmin" | "SaInTenant" | "Offboarder") => Guard::SuperAdmin,
             (None, "ServiceClaims") => Guard::Service,
-            (None, "EdgeKey") => Guard::Internal,
+            (None, "EdgeKey" | "RefreshKey") => Guard::Internal,
             // `JobCaller` (crate::interaction::apikeys): a member as `JobMember`, or the job's own API key; walked as
             // Member (the interaction routes; tests/api_keys.rs covers the key side)
             (None, "Member" | "JobMember" | "JobCaller" | "TenantCtx" | "Caller") => Guard::Member,

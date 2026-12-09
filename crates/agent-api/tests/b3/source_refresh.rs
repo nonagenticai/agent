@@ -152,7 +152,11 @@ async fn wrong_key_401_no_run() {
     let w = world(true).await;
     let id = w.source("Help centre", true).await;
     let (s, b) = w.trigger(WRONG, &id).await;
-    assert_eq!((s, code(&b)), (StatusCode::UNAUTHORIZED, ""), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNAUTHORIZED, "unauthenticated"),
+        "{b}"
+    );
     assert_eq!(
         w.scalar_i64(
             "SELECT count(*) FROM source_run WHERE source_id = $1::uuid",
