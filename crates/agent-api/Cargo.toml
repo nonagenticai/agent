@@ -25,8 +25,8 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 # SW-9: PDF structure check (every object walked for active-content keys), under a size/time budget.
 lopdf = { version = "0.48.0", default-features = false }
-metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 quick-xml = "0.42.0"
 # B4 T1: the runtime bus (crate::runtime): Redis Streams, Pub/Sub nudges, Lua scripts, a reconnecting manager.
 redis = { version = "1.8.2", features = ["tokio-comp", "streams", "script", "aio", "connection-manager"] }
