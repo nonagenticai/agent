@@ -726,8 +726,10 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The agent-edge internal door (crate::conversations::internal): `EdgeKey` only, no person and no tenant role.
+/// The keyed internal doors: `crate::conversations::internal`'s `EdgeKey`, and the publish trigger's
+/// `KNOWLEDGE_REFRESH_KEY` — no person and no tenant role.
 const INTERNAL: &[(&str, &str)] = &[
+    ("POST", "/api/internal/knowledge/sources/{id}/resync"),
     ("POST", "/api/internal/channel/inbound"),
     ("POST", "/api/internal/channel/attachments"),
     ("POST", "/api/internal/channel/handover/notice-delivered"),

@@ -17,6 +17,7 @@ mod provider_slots;
 mod readiness;
 mod schedule;
 mod schema;
+mod source_refresh;
 mod source_runs;
 mod sources;
 mod speech_resolve;

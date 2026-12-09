@@ -290,9 +290,16 @@ impl Scheduler {
 
 /// The job context a scheduled run starts in: the system caller, no roles (the route guards are not on this path).
 fn system_ctx(tenant: Uuid, job_id: Uuid, job_key: String) -> JobCtx {
+    system_ctx_as(tenant, job_id, job_key, SYSTEM)
+}
+
+/// [`system_ctx`] for another system actor: the publish trigger
+/// (`POST /api/internal/knowledge/sources/{id}/resync`, crate::routes::sources) starts a run with no person in
+/// scope, exactly as a scheduled one does, and names itself in the audit trail.
+pub(crate) fn system_ctx_as(tenant: Uuid, job_id: Uuid, job_key: String, sub: &str) -> JobCtx {
     let caller = Caller {
-        sub: SYSTEM.to_string(),
-        actor: SYSTEM.to_string(),
+        sub: sub.to_string(),
+        actor: sub.to_string(),
         home: None,
         super_admin: false,
         session: "source-schedule".to_string(),
