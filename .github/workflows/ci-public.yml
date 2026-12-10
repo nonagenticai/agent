@@ -274,6 +274,79 @@ jobs:
       - name: audit (production dependencies)
         run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org/
 
+  # The web e2e suite on the REAL local platform stack (scripts/ci/web-e2e.sh): Postgres 19 + Redis
+  # dependency containers, the frozen platform binaries from `cargo build --bins`, the fake IdP/LLM/
+  # strata/artifacts, the in-memory demo_retail fake, the web dev server, the product-route smoke
+  # (journey.json), then Playwright. It takes tens of minutes and boots a browser, so it is
+  # DISPATCH-ONLY: a new job on the PR path would make the first flake a merge blocker.
+  e2e:
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Same profile as the rust job: rust-cache folds this into the key (env-vars below), so the
+      # entry main saved is the one this job restores.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: toolchain follows rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          # GitHub-hosted images ship rustup; the estate's ARC runner image does not. Bootstrap
+          # only when missing, and export the cargo bin dir so every later step sees the toolchain.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show
+          rustc --version
+
+      # Same prefix-key/shared-key/env-vars as the rust job, so this restores what main saved.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          shared-key: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+
+      # platform-stack.sh up --bin target/debug needs agent-api, agent-edge, orchestrator, runner
+      # and interaction; the demo_retail target is the in-memory script, not a binary.
+      - name: build the platform binaries
+        run: cargo build --locked --bins
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: install web dependencies (locked)
+        working-directory: web
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: install Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      # Writes dependencies.env, starts the dependency containers, boots its own stack instance
+      # (PORT_BASE 200), runs the smoke, exports PS_E2E_*, runs Playwright; its trap tears down.
+      - name: web e2e on the local platform stack
+        run: bash scripts/ci/web-e2e.sh
+
+      - name: upload e2e diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics
+          if-no-files-found: ignore
+          path: |
+            web/test-results
+            target/local/platform-stack-e2e/*.log
+            target/local/platform-stack-e2e/*-report.json
+
   # Build (and on main, publish) agent-api. OFF by default: set PUBLISH_IMAGE=true.
   # On a PR this is a build+smoke check only; fork tokens are read-only.
   image-rust:
