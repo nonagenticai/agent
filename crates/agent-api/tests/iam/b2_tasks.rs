@@ -2,11 +2,14 @@
 //! question in the conversation, the user's reply goes to the task as the job's service actor (no model call), the
 //! finished task's result is posted once, and a conversation closed by staff cancels its unfinished tasks. The MCP
 //! server is a stub on loopback offering the tasks extension (the external boundary).
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_api::config::EdgeConfig;
 use agent_api::connectors::transport::Transport;
 use agent_api::connectors::transport::mcp::McpTransport;
+use agent_api::conversations::edge_link::EdgeLink;
 use agent_api::conversations::state::{
     CONVEYOR_PROJECT_ID, CONVEYOR_PROJECT_TASK, FR_PROJECT_ID, FR_PROJECT_TASK,
 };
@@ -22,6 +25,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::world::*;
+use crate::common::conv::{EDGE_KEY, Edge, edge};
 
 const TASKS: &str = "io.modelcontextprotocol/tasks";
 const QUESTION: &str = "t-q:01";
@@ -148,6 +152,22 @@ fn relay(w: &World) -> TaskRelay {
     }
 }
 
+/// [`relay`] with the customer channel pointed at the fake agent-edge, so `staff::notify_customer` really delivers.
+fn relay_with_edge(w: &World, e: &Edge) -> TaskRelay {
+    let cfg = EdgeConfig {
+        internal_key: Some(EDGE_KEY.to_owned()),
+        deliver_url: Some(e.url.clone()),
+        ..EdgeConfig::default()
+    };
+    let mut st = w.e.state.clone();
+    st.edge = EdgeLink::from_config(&cfg, reqwest::Client::new()).map(Arc::new);
+    assert!(st.edge.is_some());
+    TaskRelay {
+        st,
+        root: w.e.state.redis.clone().expect("REDIS_URL set"),
+    }
+}
+
 async fn lines(w: &World, conv: &str) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT text FROM conversation_message WHERE conversation_id = $1 AND role = 'agent' \
@@ -252,6 +272,88 @@ async fn a_tasks_question_is_asked_answered_as_the_job_and_its_result_posted_onc
     let bodies = w.llm.bodies();
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     assert!(system_of(&bodies[0]).contains("[task task_answer]"));
+}
+
+/// R-02: a result the customer channel refuses is not "delivered". The line is stored once, the task's delivery claim
+/// is released so the next sweep retries, and the retry re-sends the SAME line — the stored `external_id` dedupes it,
+/// so the conversation never gains a duplicate `conversation_message` row (nor a second callback).
+#[tokio::test]
+async fn a_result_the_edge_refuses_is_retried_without_a_second_line() {
+    let (w, _seen, conv, case) = world("iam-b2-delivery-retry").await;
+    // a customer-side ref so notify_customer has somewhere to deliver, and an edge that refuses at first
+    sqlx::query(
+        "INSERT INTO channel_conversation_refs \
+            (tenant_id, job_id, conversation_id, side, channel, external_id) \
+         VALUES ($1, $2, $3, 'customer', 'telegram', 'chat-1')",
+    )
+    .bind(w.f.tenant)
+    .bind(w.f.job.job_id)
+    .bind(&conv)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let e = edge().await;
+    e.fail.store(true, Ordering::SeqCst);
+    started(&w, &case, "t-retry-deliver").await;
+    sqlx::query(
+        "UPDATE mcp_tasks SET status = 'completed', terminal_at = now(), result = $2 WHERE task_id = $1",
+    )
+    .bind("t-retry-deliver")
+    .bind(json!({"outcome": "completed", "ok": true, "result": "The refund is approved."}))
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+
+    let r = relay_with_edge(&w, &e);
+    r.sweep().await.unwrap();
+
+    // the line was stored and published, the edge refused: the task is NOT delivered, so the next sweep retries it
+    let delivered: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NOT NULL FROM mcp_tasks WHERE task_id = 't-retry-deliver'",
+    )
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert!(!delivered, "a refused send leaves the task un-delivered");
+    assert_eq!(
+        agent_lines(&w, &conv).await,
+        1,
+        "the line is stored once before the delivery"
+    );
+    assert_eq!(e.delivered().len(), 1, "the edge was asked once");
+
+    // the edge accepts now: the retry re-delivers the same line and marks the task delivered, with no duplicate row
+    e.fail.store(false, Ordering::SeqCst);
+    due_again(&w, "t-retry-deliver").await;
+    r.sweep().await.unwrap();
+    let delivered: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NOT NULL FROM mcp_tasks WHERE task_id = 't-retry-deliver'",
+    )
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert!(delivered, "a successful retry marks the task delivered");
+    assert_eq!(
+        agent_lines(&w, &conv).await,
+        1,
+        "the retry deduped: no duplicate conversation_message row"
+    );
+    assert_eq!(
+        e.delivered().len(),
+        2,
+        "the retry re-sent the line to the edge"
+    );
+}
+
+/// How many `agent` lines the conversation holds (the relay's own rows).
+async fn agent_lines(w: &World, conv: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_message WHERE conversation_id = $1 AND role = 'agent'",
+    )
+    .bind(conv)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap()
 }
 
 /// A customer message the model is given (and the audit keeps), inserted directly: no turn runs for it.
