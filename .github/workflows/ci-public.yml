@@ -152,8 +152,36 @@ jobs:
       # The rules the local git hooks run (scripts/static/gate.sh): a fork PR, or a clone without the
       # hooks, otherwise ships a placeholder macro or a versioned route the rules name. Pinned to the
       # version the hooks use; a newer release is a deliberate bump, not drift.
-      - name: ast-grep rules
-        run: npx --yes @ast-grep/cli@0.51.3 scan -c scripts/static/ast-grep/sgconfig.yml crates
+      #
+      # ⛔ This step must NOT use npx: the rust job runs on arc-large for a same-repo PR, and that
+      # ARC runner image ships Rust but no Node — `npx` exits 127 there (agent run 48577358750, job
+      # 149261368446). Download the pinned prebuilt release instead, the same way the betterleaks and
+      # cargo-audit steps below do. The standalone binary is the same CLI the npm package wraps.
+      - name: ast-grep 0.51.3 (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          version=0.51.3
+          case "$(uname -m)" in
+            x86_64)
+              asset=x86_64-unknown-linux-musl
+              sha=eb8eb81d91cc7a90284068bc69ed0c2427174ba6d3ac60139cf4018d7641e6c6 ;;
+            aarch64|arm64)
+              asset=aarch64-unknown-linux-musl
+              sha=9398d5c057aa9638a67f9fbe75ebe2c68ebce7bce90e65db288e9b11ba6a7b59 ;;
+            *)
+              echo "unsupported architecture: $(uname -m)" >&2
+              exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/ast-grep.zip" \
+            "https://github.com/ast-grep/ast-grep/releases/download/${version}/app-${asset}.zip"
+          echo "${sha}  $RUNNER_TEMP/ast-grep.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ast-grep"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q -o "$RUNNER_TEMP/ast-grep.zip" -d "$RUNNER_TEMP/ast-grep"
+          else
+            python3 -m zipfile -e "$RUNNER_TEMP/ast-grep.zip" "$RUNNER_TEMP/ast-grep"
+          fi
+          "$RUNNER_TEMP/ast-grep/ast-grep" scan -c scripts/static/ast-grep/sgconfig.yml crates
 
       - name: cargo clippy
         run: cargo clippy --all-targets --locked -- -D warnings
