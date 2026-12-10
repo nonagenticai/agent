@@ -945,9 +945,10 @@ async fn sessions(
     let Some(wc) = st.webchat.clone() else {
         return not_configured();
     };
-    let Some(mut origin) = allowed_origin(&st, &wc, &headers) else {
+    let Some(admitted) = allowed_origin(&st, &wc, &headers) else {
         return error(StatusCode::FORBIDDEN, "origin_not_allowed");
     };
+    let mut origin = Some(admitted);
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
     // the body names the binding; `handle_session` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_session(&st, &wc, peer, &headers, body, &mut origin).await;
@@ -1155,9 +1156,10 @@ async fn messages(
     let Some(wc) = st.webchat.clone() else {
         return not_configured();
     };
-    let Some(mut origin) = allowed_origin(&st, &wc, &headers) else {
+    let Some(admitted) = allowed_origin(&st, &wc, &headers) else {
         return error(StatusCode::FORBIDDEN, "origin_not_allowed");
     };
+    let mut origin = Some(admitted);
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
     // the body names the binding; `handle_message` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_message(&st, &wc, peer, &headers, body, &mut origin).await;
@@ -1603,9 +1605,10 @@ async fn upload_attachment(State(st): State<EdgeState>, req: Request) -> Respons
         return not_configured();
     };
     let headers = req.headers().clone();
-    let Some(mut origin) = allowed_origin(&st, wc, &headers) else {
+    let Some(admitted) = allowed_origin(&st, wc, &headers) else {
         return error(StatusCode::FORBIDDEN, "origin_not_allowed");
     };
+    let mut origin = Some(admitted);
     // the multipart body names the conversation, and so the binding; `handle_upload` narrows `origin` to it (S-03)
     let r = handle_upload(&st, &headers, req, &mut origin).await;
     cors_opt(r, origin)
