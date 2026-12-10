@@ -14,7 +14,7 @@
 #    9652 …; databases *_e2e; Redis prefix ps_e2e:; state target/local/platform-stack-e2e);
 # 4. runs the platform-stack smoke, which builds the whole journey through the product's own routes
 #    and writes journey.json;
-# 5. runs `npx playwright test` in web/ with PS_E2E_* exported (NOT scripts/local/web-e2e.sh: that
+# 5. runs `npx playwright test --project=desktop` in web/ with PS_E2E_* exported (NOT scripts/local/web-e2e.sh: that
 #    wraps Playwright in the macOS-only browser lease; CI is already serial).
 # An EXIT trap always stops the stack and removes both containers.
 set -euo pipefail
@@ -121,6 +121,9 @@ export PS_E2E_JOURNEY="$PS_LOCAL_DIR/journey.json"
 # the stack database owner's URL (read-only checks by the acceptance spec); never echoed
 export PS_E2E_OWNER_URL="postgres://agent_dev_owner:$AGENT_DEV_POSTGRES_PASSWORD@127.0.0.1:$PG_HOST_PORT/agent_platform_stack$PS_DB_SUFFIX"
 
-say "running Playwright in $ROOT/web"
+# One project: the suite is serial (workers: 1, one stack, one journey) and the desktop project alone is ~half the
+# run; the phone viewport is covered by the web unit suite's viewport tests. A CI run that covers both exceeds the
+# job's budget on a shared runner.
+say "running Playwright (desktop) in $ROOT/web"
 cd "$ROOT/web"
-npx playwright test
+npx playwright test --project=desktop
