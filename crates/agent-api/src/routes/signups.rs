@@ -24,7 +24,7 @@
 //!   approves into `SIGNUP_TELEGRAM_RESIDENCY`.
 //!
 //! Decisions are platform-audited (`signup.intake` by `system:<intake azp>`, `signup.invite|approve|reject|retry` by the
-//! super_admin's sub or `system:telegram`); the approved tenant's steps audit `tenant.create`, `user.add`,
+//! super_admin's sub or `system:<decider azp>`); the approved tenant's steps audit `tenant.create`, `user.add`,
 //! `license.issue` in its own log.
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -81,7 +81,7 @@ fn signup(st: &AppState) -> ApiResult<Arc<Signup>> {
         .ok_or_else(|| ApiError::Missing("not_found", "route not found".into()))
 }
 
-/// A service actor named by its client: `system:<azp>` (`system:telegram` for a Telegram tap).
+/// A service actor named by its verified client: `system:<azp>` (the signup intake's, or the decider's, `azp`).
 fn system_actor(client: &str) -> Actor {
     Actor {
         id: format!("system:{client}"),
@@ -751,7 +751,8 @@ async fn telegram_decision(
     ApiJson(b): ApiJson<TelegramDecision>,
 ) -> ApiResult<Response> {
     let sg = signup(&st)?;
-    require_decider(&sg.cfg, &caller)?;
+    // The token's verified client (`azp`): the only identity the audit may name as the decider.
+    let client = require_decider(&sg.cfg, &caller)?;
     let id = signup_id(&p.id)?;
     let approve = match b.action.as_str() {
         "approve" => true,
@@ -776,9 +777,12 @@ async fn telegram_decision(
     if a.status != "pending" {
         return Ok(already_decided(&a));
     }
-    let by = format!("telegram:{}", b.telegram_user_id);
+    // S-04: the body's `telegramUserId` is an unverified caller claim, never the decider. Attribution names the
+    // token's verified client; the claim only reaches the outbound Telegram notice, where it is shown as context
+    // ("Telegram (<id>)"), not as who decided.
+    let by = client.clone();
     let via = format!("Telegram ({})", b.telegram_user_id);
-    let actor = system_actor("telegram");
+    let actor = system_actor(&client);
     let out = if approve {
         telegram_approve(&st, &sg, &a, &by, &via, &actor).await
     } else {
