@@ -43,7 +43,9 @@
 //! events, so any edge replica serves any customer (the edge keeps no fan-out and has no Redis). `/internal/deliver`
 //! of a web chat only accepts the message and names its id; agent-api publishes it. Core unreachable → a 200 stream
 //! that asks the browser to retry in 5 s and ends; core silent for [`UPSTREAM_IDLE`] (it sends a keep-alive every
-//! 15 s) or its stream ended → the stream ends and the browser reconnects (the history read covers any gap). At most
+//! 15 s) or its stream ended → the stream ends and the browser reconnects (the history read covers any gap). An
+//! upstream chunk that would exceed the unparsed-buffer cap is a truncated answer: one `error`
+//! `{code: "upstream_overflow"}` event, then the same end and reconnect. At most
 //! [`MAX_STREAMS_PER_CONVERSATION`] streams per conversation per replica (a reload plus a second tab); one more is
 //! 429 `rate_limited` with `Retry-After`, before core is asked. An env
 //! (`WEBCHAT_BINDINGS`) key has no core conversation and so no stream. Web chat bindings may also come from core
@@ -798,8 +800,10 @@ fn not_configured() -> Response {
     error(StatusCode::NOT_FOUND, "web_chat_not_configured")
 }
 
-/// The request's `Origin` when it is allowed: the env allow-list (plus the edge's own origin), or any core web chat
-/// binding's `settings.allowed_origins` (the message route then checks the named binding's own list).
+/// The request's `Origin` when it is allowed on this edge at all: the env allow-list (plus the edge's own origin), or
+/// any core web chat binding's `settings.allowed_origins`. This is the pre-body gate only (the preflight has no body
+/// naming a binding, and an upload names one in its multipart body); a data response is admitted by
+/// [`allowed_origin_for`] for the binding it actually serves.
 fn allowed_origin(st: &EdgeState, wc: &WebChat, headers: &HeaderMap) -> Option<HeaderValue> {
     let o = headers.get(ORIGIN)?;
     let s = o.to_str().ok()?;
@@ -810,6 +814,19 @@ fn allowed_origin(st: &EdgeState, wc: &WebChat, headers: &HeaderMap) -> Option<H
             .iter()
             .any(|b| b.allowed_origins().iter().any(|a| a == s));
     ok.then(|| o.clone())
+}
+
+/// The request's `Origin` when it is allowed for the binding being served (S-03): the env allow-list (plus the edge's
+/// own origin) or that binding's own `settings.allowed_origins`. An empty list admits only the hosted test page (the
+/// edge's own origin), never another tenant's allow-listed site.
+fn allowed_origin_for(
+    wc: &WebChat,
+    headers: &HeaderMap,
+    binding: &bindings::Binding,
+) -> Option<HeaderValue> {
+    let o = headers.get(ORIGIN)?;
+    let s = o.to_str().ok()?;
+    (wc.origin_allowed(s) || binding.allowed_origins().iter().any(|a| a == s)).then(|| o.clone())
 }
 
 fn with_cors(mut r: Response, origin: HeaderValue) -> Response {
@@ -928,12 +945,13 @@ async fn sessions(
     let Some(wc) = st.webchat.clone() else {
         return not_configured();
     };
-    let Some(origin) = allowed_origin(&st, &wc, &headers) else {
+    let Some(mut origin) = allowed_origin(&st, &wc, &headers) else {
         return error(StatusCode::FORBIDDEN, "origin_not_allowed");
     };
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
-    let r = handle_session(&st, &wc, peer, &headers, body).await;
-    with_cors(r, origin)
+    // the body names the binding; `handle_session` clears `origin` when it does not allow this Origin (S-03)
+    let r = handle_session(&st, &wc, peer, &headers, body, &mut origin).await;
+    cors_opt(r, origin)
 }
 
 async fn handle_session(
@@ -942,6 +960,7 @@ async fn handle_session(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
     body: Body,
+    origin: &mut Option<HeaderValue>,
 ) -> Response {
     let Ok(raw) = axum::body::to_bytes(body, 8 * 1024).await else {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
@@ -957,13 +976,18 @@ async fn handle_session(
     if assertion.is_some_and(|a| a.is_empty() || a.len() > MAX_ASSERTION_BYTES) {
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     }
-    let origin = headers
+    let origin_str = headers
         .get(ORIGIN)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
     let ip = client_ip(headers, peer);
     if wc.cfg.bindings.contains_key(&b.widget_key) {
+        // an env binding has no per-binding allow-list: only the edge's own list applies (S-03)
+        if !wc.origin_allowed(&origin_str) {
+            *origin = None;
+            return error(StatusCode::FORBIDDEN, "origin_not_allowed");
+        }
         // an env binding has no core to verify with: an assertion is never honoured, so it is refused like a bad one
         if assertion.is_some() {
             return error(StatusCode::UNAUTHORIZED, "assertion_invalid");
@@ -1001,8 +1025,12 @@ async fn handle_session(
     let (Some(binding_id), Some(core)) = (bd.id, st.core.as_deref()) else {
         return error(StatusCode::NOT_FOUND, "widget_not_found");
     };
-    if !wc.origin_allowed(&origin) && !bd.allowed_origins().contains(&origin) {
-        return error(StatusCode::FORBIDDEN, "origin_not_allowed");
+    match allowed_origin_for(wc, headers, &bd) {
+        Some(o) => *origin = Some(o),
+        None => {
+            *origin = None;
+            return error(StatusCode::FORBIDDEN, "origin_not_allowed");
+        }
     }
     // A pure check here (flood pre-filter); the token is taken only once core issued the session, so a 428
     // `turnstile_required` round-trip and its retry cost one session, not two.
@@ -1012,7 +1040,7 @@ async fn handle_session(
     let req = WebChatSessionReq {
         binding_id,
         widget_key: b.widget_key.clone(),
-        origin,
+        origin: origin_str,
         ip_hash: wc.ip_hash(Some(core), &ip),
         turnstile_token: turnstile_token.map(str::to_string),
         // siteverify's `remoteip` only; agent-api keeps the hash
@@ -1127,12 +1155,13 @@ async fn messages(
     let Some(wc) = st.webchat.clone() else {
         return not_configured();
     };
-    let Some(origin) = allowed_origin(&st, &wc, &headers) else {
+    let Some(mut origin) = allowed_origin(&st, &wc, &headers) else {
         return error(StatusCode::FORBIDDEN, "origin_not_allowed");
     };
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
-    let r = handle_message(&st, &wc, peer, &headers, body).await;
-    with_cors(r, origin)
+    // the body names the binding; `handle_message` clears `origin` when it does not allow this Origin (S-03)
+    let r = handle_message(&st, &wc, peer, &headers, body, &mut origin).await;
+    cors_opt(r, origin)
 }
 
 async fn handle_message(
@@ -1141,6 +1170,7 @@ async fn handle_message(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
     body: Body,
+    origin: &mut Option<HeaderValue>,
 ) -> Response {
     let declared = headers
         .get(CONTENT_LENGTH)
@@ -1156,7 +1186,19 @@ async fn handle_message(
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     };
     let (scope, binding_id) = match wc.cfg.bindings.get(&b.widget_key) {
-        Some(s) => (s.clone(), None),
+        Some(s) => {
+            // an env binding has no per-binding allow-list: only the edge's own list applies (S-03)
+            if !wc.origin_allowed(
+                headers
+                    .get(ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default(),
+            ) {
+                *origin = None;
+                return error(StatusCode::FORBIDDEN, "origin_not_allowed");
+            }
+            (s.clone(), None)
+        }
         None => {
             let Some(bd) = st
                 .bindings
@@ -1164,12 +1206,12 @@ async fn handle_message(
             else {
                 return error(StatusCode::NOT_FOUND, "widget_not_found");
             };
-            let origin = headers
-                .get(ORIGIN)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default();
-            if !wc.origin_allowed(origin) && !bd.allowed_origins().iter().any(|a| a == origin) {
-                return error(StatusCode::FORBIDDEN, "origin_not_allowed");
+            match allowed_origin_for(wc, headers, &bd) {
+                Some(o) => *origin = Some(o),
+                None => {
+                    *origin = None;
+                    return error(StatusCode::FORBIDDEN, "origin_not_allowed");
+                }
             }
             (bd.scope, bd.id)
         }
@@ -1433,7 +1475,8 @@ fn raw_param(q: Option<&str>, name: &str) -> Option<String> {
 }
 
 /// The conversation's core id when the web chat is on with a core link, the id is well formed and the token
-/// verifies; otherwise the error answer. A present but foreign `Origin` is 403.
+/// verifies; otherwise the error answer. The `Origin` must be allowed for the binding the token names (S-03): another
+/// tenant's allow-listed site is not a CORS origin for this conversation, and a foreign one is 403.
 fn conversation_access(
     st: &EdgeState,
     headers: &HeaderMap,
@@ -1443,21 +1486,25 @@ fn conversation_access(
     let (Some(wc), Some(core)) = (st.webchat.as_deref(), st.core.as_deref()) else {
         return Err((StatusCode::NOT_FOUND, "web_chat_not_configured"));
     };
-    let origin = match headers.get(ORIGIN) {
-        None => None,
-        Some(_) => match allowed_origin(st, wc, headers) {
-            Some(o) => Some(o),
-            None => return Err((StatusCode::FORBIDDEN, "origin_not_allowed")),
-        },
-    };
     let core_id = valid_conversation_id(id)
         .then(|| raw_param(query, "token"))
         .flatten()
         .and_then(|t| verify_token(&core.key, id, &t));
-    match core_id {
-        Some(c) => Ok((c, origin)),
-        None => Err((StatusCode::FORBIDDEN, "invalid_token")),
-    }
+    let Some(core_id) = core_id else {
+        return Err((StatusCode::FORBIDDEN, "invalid_token"));
+    };
+    // the token carries `<core conversation id>~<binding id>`: that binding, not any binding, owns the allow-list
+    let Some(binding) = token_binding(st, &core_id) else {
+        return Err((StatusCode::NOT_FOUND, "widget_not_found"));
+    };
+    let origin = match headers.get(ORIGIN) {
+        None => None,
+        Some(_) => match allowed_origin_for(wc, headers, &binding) {
+            Some(o) => Some(o),
+            None => return Err((StatusCode::FORBIDDEN, "origin_not_allowed")),
+        },
+    };
+    Ok((core_id, origin))
 }
 
 fn cors_opt(r: Response, origin: Option<HeaderValue>) -> Response {
@@ -1467,11 +1514,20 @@ fn cors_opt(r: Response, origin: Option<HeaderValue>) -> Response {
     }
 }
 
+/// The edge binding a verified conversation token's id names (`<core conversation id>~<binding id>`); `None` when
+/// the binding is no longer known.
+fn token_binding(st: &EdgeState, token_core_id: &str) -> Option<bindings::Binding> {
+    token_core_id
+        .rsplit_once('~')
+        .and_then(|(_, b)| Uuid::parse_str(b).ok())
+        .and_then(|b| st.bindings.by_id(b))
+}
+
 /// The core conversation id and binding scope a verified token carries (`<core conversation id>~<binding id>`);
 /// `None` when its binding is no longer known.
 fn core_scope(st: &EdgeState, core_id: &str) -> Option<(String, HistoryScope)> {
-    let (c, b) = core_id.rsplit_once('~')?;
-    let b = st.bindings.by_id(Uuid::parse_str(b).ok()?)?;
+    let (c, _) = core_id.rsplit_once('~')?;
+    let b = token_binding(st, core_id)?;
     Some((
         c.to_string(),
         HistoryScope {
@@ -1486,10 +1542,7 @@ fn core_scope(st: &EdgeState, core_id: &str) -> Option<(String, HistoryScope)> {
 /// names, from the edge's binding cache. An unknown binding answers true: the history route refuses it anyway, and the
 /// upload route is the authority on files.
 fn customer_files_on(st: &EdgeState, token_core_id: &str) -> bool {
-    token_core_id
-        .rsplit_once('~')
-        .and_then(|(_, b)| Uuid::parse_str(b).ok())
-        .and_then(|b| st.bindings.by_id(b))
+    token_binding(st, token_core_id)
         .map(|b| {
             crate::conversations::attachment_settings::Switches::of("web_chat", &b.settings)
                 .customer
@@ -1550,13 +1603,20 @@ async fn upload_attachment(State(st): State<EdgeState>, req: Request) -> Respons
         return not_configured();
     };
     let headers = req.headers().clone();
-    let Some(origin) = allowed_origin(&st, wc, &headers) else {
+    let Some(mut origin) = allowed_origin(&st, wc, &headers) else {
         return error(StatusCode::FORBIDDEN, "origin_not_allowed");
     };
-    with_cors(handle_upload(&st, &headers, req).await, origin)
+    // the multipart body names the conversation, and so the binding; `handle_upload` narrows `origin` to it (S-03)
+    let r = handle_upload(&st, &headers, req, &mut origin).await;
+    cors_opt(r, origin)
 }
 
-async fn handle_upload(st: &EdgeState, headers: &HeaderMap, req: Request) -> Response {
+async fn handle_upload(
+    st: &EdgeState,
+    headers: &HeaderMap,
+    req: Request,
+    origin: &mut Option<HeaderValue>,
+) -> Response {
     let declared = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -1609,12 +1669,16 @@ async fn handle_upload(st: &EdgeState, headers: &HeaderMap, req: Request) -> Res
     if token.contains(['&', '#', ' ']) {
         return error(StatusCode::FORBIDDEN, "invalid_token");
     }
-    let (core_id, origin) =
+    let (core_id, admitted) =
         match conversation_access(st, headers, &conversation, Some(&format!("token={token}"))) {
             Ok(a) => a,
-            Err((status, code)) => return error(status, code),
+            Err((status, code)) => {
+                *origin = None;
+                return error(status, code);
+            }
         };
-    drop(origin);
+    // the binding the token names admitted this Origin; `conversation_access` refused it otherwise (S-03)
+    *origin = admitted;
     let Some(core) = st.core.as_deref() else {
         return not_configured();
     };
@@ -1805,11 +1869,16 @@ async fn events(
                         .data(json!(ev).to_string());
                     return Some((e, Some((resp, buf))));
                 }
-                // ended, failed, silent past three keep-alives or flooding: end; the browser reconnects
                 match tokio::time::timeout(UPSTREAM_IDLE, resp.chunk()).await {
                     Ok(Ok(Some(c))) if buf.len() + c.len() <= UPSTREAM_MAX_BUFFER => {
                         buf.extend_from_slice(&c)
                     }
+                    // a chunk past the buffer cap truncates the answer: name it instead of ending as if complete (R-06)
+                    Ok(Ok(Some(_))) => {
+                        tracing::warn!(channel = CHANNEL, "channel_stream_overflow");
+                        return Some((error_event("upstream_overflow"), None));
+                    }
+                    // ended, failed or silent past three keep-alives: end; the browser reconnects
                     _ => return None,
                 }
             }
@@ -2106,6 +2175,45 @@ mod tests {
         ] {
             assert!(normalize_origin(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_origin_is_admitted_only_for_the_binding_being_served() {
+        let wc = WebChat::new(WebChatConfig {
+            bindings: BTreeMap::new(),
+            allowed_origins: BTreeSet::from(["https://edge.example".to_string()]),
+            public_url: "https://chat.nonagentic.ai".to_string(),
+        });
+        let binding = |origins: &[&str]| {
+            let mut b = bindings::Binding::from_env(
+                ChannelKind::WebChat,
+                "wk_abcdefghijklmnopqrstuvwx",
+                Scope {
+                    tenant: Uuid::nil(),
+                    job_id: Uuid::nil(),
+                    job_key: String::new(),
+                },
+            );
+            b.settings = json!({ "allowed_origins": origins });
+            b
+        };
+        let headers = |origin: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(ORIGIN, HeaderValue::from_static(origin));
+            h
+        };
+        let shop = binding(&["https://shop.example"]);
+        let other = binding(&["https://other.example"]);
+        // the tenant's own site passes for its own binding, never for another tenant's (S-03)
+        assert!(allowed_origin_for(&wc, &headers("https://shop.example"), &shop).is_some());
+        assert!(allowed_origin_for(&wc, &headers("https://shop.example"), &other).is_none());
+        assert!(allowed_origin_for(&wc, &headers("https://other.example"), &shop).is_none());
+        // the edge's own origin (the hosted test page) is admitted whatever the binding lists
+        assert!(allowed_origin_for(&wc, &headers("https://chat.nonagentic.ai"), &other).is_some());
+        // an empty binding list stays "the hosted test page only"
+        let empty = binding(&[]);
+        assert!(allowed_origin_for(&wc, &headers("https://shop.example"), &empty).is_none());
+        assert!(allowed_origin_for(&wc, &headers("https://chat.nonagentic.ai"), &empty).is_some());
     }
 
     #[test]
