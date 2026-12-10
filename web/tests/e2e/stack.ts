@@ -220,7 +220,15 @@ export async function customerChat(cust: Customer | null, opening: string): Prom
 		edge(
 			'POST',
 			'/api/webchat/messages',
-			{ widget_key: key, visitor_id: visitor, messages: [{ role: 'user', text }], ...conv, ...extra },
+			{
+				widget_key: key,
+				visitor_id: visitor,
+				// required (R-03): the retry dedupe key; one per logical message
+				message_id: randomUUID(),
+				messages: [{ role: 'user', text }],
+				...conv,
+				...extra,
+			},
 			bearer,
 		);
 	const f = await send(opening);

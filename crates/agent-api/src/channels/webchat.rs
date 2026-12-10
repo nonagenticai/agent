@@ -7,7 +7,10 @@
 //! POST    /api/webchat/sessions   {widget_key, turnstile_token?} → 201 {session_token, expires_at, display,
 //!                                 csat_enabled} (B13); 428 turnstile_required {site_key} | 403 turnstile_failed (B14)
 //! OPTIONS /api/webchat/sessions   CORS preflight
-//! POST    /api/webchat/messages   {widget_key, visitor_id, messages:[{role,text}], stream?} → {text} | SSE delta…done
+//! POST    /api/webchat/messages   {widget_key, visitor_id, message_id, messages:[{role,text}], stream?}
+//!                                 → {text} | SSE delta…done; `message_id` (required, `[A-Za-z0-9_-]{8,64}`) is the
+//!                                 retry dedupe key — a retried request with the same id is not appended, answered
+//!                                 or metered again (R-03)
 //!                                 (`Authorization: Bearer <session_token>`; required on a core binding, B13)
 //! OPTIONS /api/webchat/messages   CORS preflight (exact allow-listed origins, no cookies)
 //! GET     /webchat/widget.js      the embeddable widget
@@ -206,6 +209,13 @@ pub fn valid_visitor_id(v: &str) -> bool {
     (8..=64).contains(&v.len())
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// R-03: the message id is required and well-shaped. Core keys its retry dedupe on it
+/// (`conversations::internal`, `turn`), so a missing or defaulted id would let a retried HTTP request append,
+/// answer and meter the same message twice.
+fn valid_message_id(m: Option<&str>) -> bool {
+    m.is_some_and(valid_visitor_id)
 }
 
 /// The origin in its canonical form (lowercase, no trailing slash), or None unless it is `https://host[:port]` or
@@ -1097,7 +1107,8 @@ struct WireBody {
     conversation_id: Option<String>,
     #[serde(default)]
     token: Option<String>,
-    /// B12: the widget's id for this message (`[A-Za-z0-9_-]{8,64}`), agent-api's retry dedupe key.
+    /// B12: the widget's id for this message (`[A-Za-z0-9_-]{8,64}`), agent-api's retry dedupe key. Required
+    /// (R-03): absent or malformed → 422 `invalid_message_id`, never defaulted, or a retry is a second message.
     #[serde(default)]
     message_id: Option<String>,
     /// SW-9: ids of the customer's uploaded files this message carries (at most [`MAX_MESSAGE_ATTACHMENTS`]).
@@ -1221,6 +1232,11 @@ async fn handle_message(
     let scope = &scope;
     if !valid_visitor_id(&b.visitor_id) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_visitor_id");
+    }
+    // R-03: required, never defaulted — core dedupes a retried request on this id, so generating one per request
+    // would append, answer and meter a retry a second time.
+    if !valid_message_id(b.message_id.as_deref()) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_message_id");
     }
     // B13: `(session id, token)`. A core binding requires a session (agent-api checks it); an env key accepts its
     // own edge-signed token, or none (a widget cached from before sessions).
@@ -1357,11 +1373,14 @@ async fn core_message(
         (None, Some(sid)) => session_conversation_id(sid),
         (None, None) => new_conversation_id(),
     };
-    let message_id = b
+    // validated in `handle_message` (R-03); there is no fallback id, or a retry would be a second message
+    let Some(message_id) = b
         .message_id
         .clone()
-        .filter(|m| valid_visitor_id(m))
-        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        .filter(|m| valid_message_id(Some(m.as_str())))
+    else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_message_id");
+    };
     let text = b
         .messages
         .last()
@@ -2229,6 +2248,18 @@ mod tests {
         assert!(valid_visitor_id("a1b2c3d4"));
         assert!(!valid_visitor_id("short"));
         assert!(!valid_visitor_id("has space 123"));
+    }
+
+    #[test]
+    fn a_message_id_is_required_and_well_shaped() {
+        // R-03: the request's only dedupe key; absent is refused, not defaulted
+        assert!(valid_message_id(Some("a1b2c3d4")));
+        assert!(valid_message_id(Some(
+            "0b9c1e2a-3f45-4c6d-8e7f-a1b2c3d4e5f6"
+        )));
+        assert!(!valid_message_id(None));
+        assert!(!valid_message_id(Some("short")));
+        assert!(!valid_message_id(Some("has space 123")));
     }
 
     #[test]
