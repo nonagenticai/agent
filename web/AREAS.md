@@ -1,6 +1,14 @@
 # Agent web — area ownership (U1)
 
-Read this first. Every page in spec 14 §2 is in `src/lib/pages.ts` and has a placeholder route file. You own one
+> **Status 2026-12:** the area build-out this file was written for is finished and the fixture world is gone
+> from the app. The console boots a live client (`src/lib/api/live-client.ts`, built in
+> `src/lib/app.svelte.ts`) and every page calls the real API; the in-memory fixture world survives only as
+> test support under `tests/support`, and `src/` never imports it. Where an instruction below names
+> `fixture-client.ts`, `fixtures/*`, `fixtureConfig.fail/deny`, `?fail=`/`?deny=` in the browser, or "fake
+> timers replaying fixture rows", read it as the old fixture era: the live equivalents are the API itself,
+> `Resource`/`LoadState` for reads, and the SSE feeds in `src/lib/conversations/feed.ts`.
+
+Read this first. Every page in spec 14 §2 is in `src/lib/pages.ts` and had a placeholder route file. You own one
 area: replace your placeholders, add your types/methods/fixtures. **Edit only the files listed for your area.**
 Foundation files (`pages.ts`, `world.ts`, `client.ts`, `fixture-client.ts`, `fixture-helpers.ts`, `areas/core.ts`,
 `types/core.ts`, `fixtures/core.ts`, `app.svelte.ts`, `auth/*`, `+layout.svelte`, `src/lib/ui/*`) are read-only; ask

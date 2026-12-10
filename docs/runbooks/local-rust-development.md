@@ -31,7 +31,7 @@ does not authorize production changes or removal of CI gates.
   with `--locked`, and use the Node version selected by the web workflow. The
   installed Homebrew Rust version is not evidence that the matching toolchain is
   installed.
-- Use one managed Docker dependency stack for Postgres 18, Redis (matching CI's
+- Use one managed Docker dependency stack for Postgres 19, Redis (matching CI's
   configured version) and other services needed by the implemented feature. Keep
   source code and the Rust toolchain on the host; rebuilding application images is
   not the edit/test loop. Use native ARM dependency images on Apple Silicon.
