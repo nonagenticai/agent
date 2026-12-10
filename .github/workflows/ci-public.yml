@@ -157,17 +157,22 @@ jobs:
       # ARC runner image ships Rust but no Node — `npx` exits 127 there (agent run 48577358750, job
       # 149261368446). Download the pinned prebuilt release instead, the same way the betterleaks and
       # cargo-audit steps below do. The standalone binary is the same CLI the npm package wraps.
+      #
+      # ⛔ Use the gnu build, not musl: the 0.51.3 `-musl` asset is dynamically linked against
+      # /lib/ld-musl-x86_64.so.1, which is absent on the runner — execve then fails ENOENT ("cannot
+      # execute: required file not found"), a 127 that reads like "no binary" but is a missing loader
+      # (run 48585351919). The gnu build needs only glibc (<= 2.34), which every Ubuntu-based runner has.
       - name: ast-grep 0.51.3 (pinned, sha256-verified)
         run: |
           set -euo pipefail
           version=0.51.3
           case "$(uname -m)" in
             x86_64)
-              asset=x86_64-unknown-linux-musl
-              sha=eb8eb81d91cc7a90284068bc69ed0c2427174ba6d3ac60139cf4018d7641e6c6 ;;
+              asset=x86_64-unknown-linux-gnu
+              sha=22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47 ;;
             aarch64|arm64)
-              asset=aarch64-unknown-linux-musl
-              sha=9398d5c057aa9638a67f9fbe75ebe2c68ebce7bce90e65db288e9b11ba6a7b59 ;;
+              asset=aarch64-unknown-linux-gnu
+              sha=5b44fd68e78744934b359b07badce347d4197ed50b341d50f1f99d056ecedb08 ;;
             *)
               echo "unsupported architecture: $(uname -m)" >&2
               exit 1 ;;
