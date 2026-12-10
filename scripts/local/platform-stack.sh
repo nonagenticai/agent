@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Interactive PLATFORM STACK on this Mac: the real binaries, the fake IdP/LLM/Strata, the web dev server, so a human can
-# click through the platform end to end. Never runs Cargo: BIN_DIR is a frozen dir from the integration owner.
+# Interactive PLATFORM STACK on this Mac: the real platform binaries, the fake IdP/LLM/Strata/artifacts and the
+# DB-authored demo_retail backend (ps-fake-demo.mjs), the web dev server, so a human can click through the platform
+# end to end. Never runs Cargo: BIN_DIR is a frozen dir from the integration owner.
 #
 #   scripts/local/platform-stack.sh up    --bin <dir> [--real-llm]   boot ONLY the platform (migrations, NO seed) + fakes
 #   scripts/local/platform-stack.sh onboard                          the tenant-admin journey, steps 1-5 (see below), leaves
@@ -11,17 +12,17 @@
 # The platform pre-builds NO tenant, job, procedure or demo data. The journey is the owner's: a customer signs up
 # (POST /api/signup-approvals/intake, the website/chat intake door), the platform admin (sa) approves it in the signups
 # queue (POST /api/signup-approvals/{id}/approve), which creates the tenant, its tenant_admin identity and seat; that admin (ta) configures a job from platform templates, uploads own
-# knowledge and a procedure, connects an integration (demo-backends is only the TARGET), sets channels and staff, tests,
+# knowledge and a procedure, connects an integration (the demo_retail fake is only the TARGET), sets channels and staff, tests,
 # publishes; then a customer chats, asks for a person and a staff agent (ag) replies.
 #
-# <dir> must hold executables: agent-api agent-edge orchestrator runner interaction (demo-backends optional: fd7543d6 has none, the
-# frozen $MAIN/target/local/platform-stack/bin-1650/demo-backends is used as the tenant's external system).
+# <dir> must hold executables: agent-api agent-edge orchestrator runner interaction. The tenant's external system is
+# scripts/local/ps-fake-demo.mjs, which serves the demo_retail connector template's DB-authored ops in memory (no demo-backends binary).
 # Ports (internal = external; never 8000; all checked free by `up`; disjoint from kc-acceptance 8097-8099/9098-9099/
 # 9352-9356, b8-acceptance 9350-9354 and web 3000, so they can run side by side):
-#   web 3100 | agent-api 8198 (metrics 9198) | agent-edge 8199 (metrics 9199) | demo-backends 8197
+#   web 3100 | agent-api 8198 (metrics 9198) | agent-edge 8199 (metrics 9199) | demo_retail fake 8197
 #   fake IdP 9452 | fake LLM 9453 | fake Strata 9454 -> b8 strata 9456 | fake licences/KC-admin 9455 | fake artifacts 9457
 # Dependencies (shared docker stack, target/local/dependencies.env sourced, never printed): postgres-dev :5433, redis-dev
-# :6380. OWN databases: agent_platform_stack (api+daemons) and agent_platform_demo (demo-backends); Redis prefix ps:.
+# :6380. OWN databases: agent_platform_stack (api+daemons) and agent_platform_demo (unused by the in-memory demo fake); Redis prefix ps:.
 # `down` keeps the data; `reset` drops ONLY those two databases and deletes the ps:* keys (PORT_BASE / PS_DB_SUFFIX /
 # PS_LOCAL_DIR: a second instance with shifted ports, its own databases + Redis prefix, its own state; see below).
 # State: target/local/platform-stack/ (*.pid, *.log, keys.env 0600, *.env files that hold references only,
@@ -250,8 +251,7 @@ EDGE_ANSWER_TIMEOUT_S=120
 WEBCHAT_PUBLIC_URL=$EDGE
 ENV
   cat > "$LOCAL/demo.env" <<ENV
-DATABASE_URL=postgres://agent_demo:\${AGENT_DEMO_POSTGRES_PASSWORD}@127.0.0.1:$PG/$DEMO_DB
-DEMO_BACKENDS_BIND=127.0.0.1:$DEMO
+PS_DEMO_PORT=$DEMO
 LOG_FORMAT=pretty
 ENV
 }
@@ -266,21 +266,13 @@ parse_up_args() {
 
 up() {
   parse_up_args "$@"
-  [ -n "$BIN_DIR" ] || die "up needs --bin <dir> with agent-api agent-edge orchestrator runner interaction demo-backends"
+  [ -n "$BIN_DIR" ] || die "up needs --bin <dir> with agent-api agent-edge orchestrator runner interaction"
   BIN_DIR="$(cd "$BIN_DIR" && pwd)"
   command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 24 ] || die "node >= 24 needed"
   command -v npm >/dev/null || die "npm not found"
   local webdir="${PS_WEB_DIR:-$ROOT/web}"
   [ -x "$webdir/node_modules/.bin/vite" ] || die "$webdir/node_modules/.bin/vite missing: install the web dependencies THERE (cd $webdir && npm ci); this script never installs into another worktree"
   local n; for n in agent-api agent-edge orchestrator runner interaction; do binary "$n" >/dev/null; done
-  # fd7543d6 has no demo-backends crate. It stays the tenant's EXTERNAL REST system (from the platform: a customer endpoint),
-  # taken from the frozen bin-1650 build when --bin does not hold it.
-  DEMO_BIN="$BIN_DIR/demo-backends"
-  if [ ! -x "$DEMO_BIN" ]; then
-    DEMO_BIN="$MAIN/target/local/platform-stack/bin-1650/demo-backends"
-    [ -x "$DEMO_BIN" ] || die "no demo-backends in $BIN_DIR and no fallback at $DEMO_BIN"
-    say "demo-backends not in --bin: using the fallback $DEMO_BIN (the tenant's external system, not part of the platform)"
-  fi
   load_deps
   docker ps --format '{{.Names}} {{.Status}}' | grep -q '^agent-local-postgres-dev-1 .*healthy' || die "postgres-dev is not healthy (docker compose -f compose.local.yml up -d postgres-dev redis-dev)"
   docker ps --format '{{.Names}} {{.Status}}' | grep -q '^agent-local-redis-dev-1 .*healthy' || die "redis-dev is not healthy"
@@ -317,8 +309,8 @@ up() {
   for p in $IDP $ADMIN $STRATA $B8STRATA $ARTIFACTS; do wait_http "http://127.0.0.1:$p/health" 20 "fake:$p"; done
   [ "$REAL" = 1 ] || wait_http "http://127.0.0.1:$LLM/health" 20 "llm"
   say "fakes up; LLM $LLM_URL"
-  launch demo demo.env "$DEMO_BIN"; wait_http "http://127.0.0.1:$DEMO/health" 60 demo
-  # connectors call localhost:$DEMO and localhost resolves to ::1 first; demo-backends binds 127.0.0.1 only
+  launch demo demo.env node "$T/ps-fake-demo.mjs"; wait_http "http://127.0.0.1:$DEMO/health" 60 demo
+  # connectors call localhost:$DEMO and localhost resolves to ::1 first; the demo fake binds 127.0.0.1 only
   launch relay6 - env KC_RELAY_PORT=$DEMO node "$T/kc-loopback6.mjs"
   launch api api.env "$(binary agent-api)"; wait_http "$API/health" "${PS_API_WAIT:-300}" api   # migrates on boot (no seed)
   for n in orchestrator runner interaction; do launch "$n" daemon.env "$(binary "$n")"; done
