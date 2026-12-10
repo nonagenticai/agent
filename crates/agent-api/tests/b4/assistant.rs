@@ -863,3 +863,58 @@ async fn assistant_usage_row_per_llm_call() {
         );
     }
 }
+
+/// A claim whose model call was never sent (the attempt died on a state/plan/conversation read) is released by the
+/// redelivery and the round runs: the customer is answered now, not by the deadline sweep an hour later.
+#[tokio::test]
+async fn a_claim_that_never_sent_its_model_call_is_retried() {
+    let ax = setup("t7a-claim-abandoned", true).await;
+    let fx = &ax.fx;
+    conversation(fx, "CS-1").await;
+    claim(fx, "CS-1", 0).await;
+    let o = orchestrator(fx, assistant(fx, &[]));
+    start(fx, &o, &request("CS-1", 2, None)).await;
+    let res = resolution(fx, "CS-1").await;
+    assert_eq!(res.outcome, CaseOutcome::Resolved, "{res:?}");
+    assert_eq!(res.facts["assistant"]["answer"], "All done.");
+    assert_eq!(ax.llm.requests().len(), 1, "the abandoned round ran once");
+}
+
+/// A claim whose model call was sent is never repeated: the round is answered by the attempt that sent it, and a
+/// redelivery is a no-op (one model call per round, so one meter per round).
+#[tokio::test]
+async fn a_claim_that_sent_its_model_call_is_never_repeated() {
+    let ax = setup("t7a-claim-sent", true).await;
+    let fx = &ax.fx;
+    conversation(fx, "CS-1").await;
+    claim(fx, "CS-1", 0).await;
+    marked(fx, "CS-1", 0).await;
+    let o = orchestrator(fx, assistant(fx, &[]));
+    start(fx, &o, &request("CS-1", 2, None)).await;
+    assert!(
+        resolutions(fx, "CS-1").await.is_empty(),
+        "the round is not re-run"
+    );
+    assert!(ax.llm.requests().is_empty(), "no second model call");
+}
+
+/// Round `round`'s model call claimed by an earlier attempt (`assistant:llm:<round>`).
+async fn claim(fx: &Fx, case: &str, round: usize) {
+    field(fx, case, &format!("assistant:llm:{round}")).await;
+}
+
+/// Round `round`'s model call recorded as sent (`assistant:call:<round>`).
+async fn marked(fx: &Fx, case: &str, round: usize) {
+    field(fx, case, &format!("assistant:call:{round}")).await;
+}
+
+async fn field(fx: &Fx, case: &str, field: &str) {
+    let key = agent_api::runtime::case::CaseStore::new(fx.bus.clone()).key(case);
+    let _: () = redis::cmd("HSET")
+        .arg(key)
+        .arg(field)
+        .arg(1)
+        .query_async(&mut fx.bus.conn())
+        .await
+        .unwrap();
+}

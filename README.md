@@ -15,7 +15,7 @@ container and scales its processes independently.
 | | |
 |---|---|
 | **Runtime** | Rust 1.99.1 (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)); Node.js >= 26 for `web/` |
-| **Depends on** | PostgreSQL 18 and a Keycloak OIDC realm; Redis 8.10.1 for the Redis-backed runtime |
+| **Depends on** | PostgreSQL 19 and a Keycloak OIDC realm; Redis 8.10.1 for the Redis-backed runtime |
 | **Runs on** | A container ([`Dockerfile.rust`](Dockerfile.rust), [`web/Dockerfile`](web/Dockerfile)) or a host process |
 
 | Path | What |
@@ -44,7 +44,7 @@ npm ci
 npm run dev        # http://127.0.0.1:3000
 ```
 
-Running `agent-api` itself needs PostgreSQL 18 and a Keycloak realm; Redis is optional, and
+Running `agent-api` itself needs PostgreSQL 19 and a Keycloak realm; Redis is optional, and
 several runtime features (the scope registry, the inbox sweeper) need it.
 [`compose.local.yml`](compose.local.yml) starts dev and test instances of the first two;
 it reads its passwords from the environment and refuses to start without them, so export
@@ -141,7 +141,7 @@ npm run build
 ```
 
 CI is [`.github/workflows/ci-public.yml`](.github/workflows/ci-public.yml): secret scan, a
-private-reference scan, the Rust suite against a live PostgreSQL 18 and Redis, the web
+private-reference scan, the Rust suite against a live PostgreSQL 19 and Redis, the web
 checks, and `cargo audit`. Image build, smoke test and GHCR publish run only when the
 repository variable `PUBLISH_IMAGE` is `true`.
 

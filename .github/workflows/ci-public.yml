@@ -124,7 +124,7 @@ jobs:
       #     dynamic shared memory there (53100 dsm_impl.c).
       #   NO --tmpfs for the data directory: a tmpfs is RAM-backed and capped at half the RAM,
       #     while every test that needs a fresh database creates one (53100 md.c).
-      - name: start Postgres 18 and Redis
+      - name: start Postgres 19 and Redis
         run: |
           set -euo pipefail
           docker run -d --rm --name ci-pg \
@@ -148,6 +148,45 @@ jobs:
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
+
+      # The rules the local git hooks run (scripts/static/gate.sh): a fork PR, or a clone without the
+      # hooks, otherwise ships a placeholder macro or a versioned route the rules name. Pinned to the
+      # version the hooks use; a newer release is a deliberate bump, not drift.
+      #
+      # ⛔ This step must NOT use npx: the rust job runs on arc-large for a same-repo PR, and that
+      # ARC runner image ships Rust but no Node — `npx` exits 127 there (agent run 48577358750, job
+      # 149261368446). Download the pinned prebuilt release instead, the same way the betterleaks and
+      # cargo-audit steps below do. The standalone binary is the same CLI the npm package wraps.
+      #
+      # ⛔ Use the gnu build, not musl: the 0.51.3 `-musl` asset is dynamically linked against
+      # /lib/ld-musl-x86_64.so.1, which is absent on the runner — execve then fails ENOENT ("cannot
+      # execute: required file not found"), a 127 that reads like "no binary" but is a missing loader
+      # (run 48585351919). The gnu build needs only glibc (<= 2.34), which every Ubuntu-based runner has.
+      - name: ast-grep 0.51.3 (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          version=0.51.3
+          case "$(uname -m)" in
+            x86_64)
+              asset=x86_64-unknown-linux-gnu
+              sha=22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47 ;;
+            aarch64|arm64)
+              asset=aarch64-unknown-linux-gnu
+              sha=5b44fd68e78744934b359b07badce347d4197ed50b341d50f1f99d056ecedb08 ;;
+            *)
+              echo "unsupported architecture: $(uname -m)" >&2
+              exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/ast-grep.zip" \
+            "https://github.com/ast-grep/ast-grep/releases/download/${version}/app-${asset}.zip"
+          echo "${sha}  $RUNNER_TEMP/ast-grep.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ast-grep"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q -o "$RUNNER_TEMP/ast-grep.zip" -d "$RUNNER_TEMP/ast-grep"
+          else
+            python3 -m zipfile -e "$RUNNER_TEMP/ast-grep.zip" "$RUNNER_TEMP/ast-grep"
+          fi
+          "$RUNNER_TEMP/ast-grep/ast-grep" scan -c scripts/static/ast-grep/sgconfig.yml crates
 
       - name: cargo clippy
         run: cargo clippy --all-targets --locked -- -D warnings

@@ -46,6 +46,7 @@
 	} from '$lib/platform/layers-P4';
 	import { compileHref, selectionOfLayer } from '$lib/platform/compileDiff';
 	import CompletenessMatrix from '$lib/platform/CompletenessMatrix.svelte';
+	import { enrichmentNote, type Enrichment } from './enrichment';
 
 	const layersRes = new Resource(() => api().layerCatalog());
 	let summaries = $state<Record<string, LayerSummary>>({});
@@ -54,6 +55,8 @@
 	let archetypes = $state<DepartmentArchetype[]>([]);
 	const archetypeOfLayer = (l: Layer) =>
 		l.extends ? (archetypes.find((a) => a.key === l.extends) ?? null) : null;
+	/** Enrichment reads that failed: the page works without them, and says so once rather than showing them empty. */
+	let enrichFailed = $state<Enrichment[]>([]);
 	/** Compile references: context (industry, department) for a job layer's compile-preview link. */
 	let known = $state<CompileTarget[]>([]);
 	let selected = $state<Layer | null>(null);
@@ -190,29 +193,33 @@
 		await layersRes.refresh();
 		const v = layersRes.value;
 		if (v.state !== 'ok') return;
-		// Rollups and templates enrich the page; it still works without them.
+		// Rollups and templates enrich the page; it still works without them — but a failed read must not leave a
+		// selector looking empty (that reads as "none defined"), so each failure is named once, at the top.
+		const failed = (what: Enrichment) => () => {
+			if (!enrichFailed.includes(what)) enrichFailed = [...enrichFailed, what];
+		};
 		void api()
 			.layerSummaries()
 			.then((s) => (summaries = Object.fromEntries(s.map((x) => [x.layer_id, x]))))
-			.catch(() => {});
+			.catch(failed('rollups'));
 		void api()
 			.compileReferences()
 			.then((r) => (known = r.map((x) => ({ selection: x.selection, job: x.job }))))
-			.catch(() => {});
+			.catch(failed('targets'));
 		void api()
 			.platformJobTemplates()
 			.then((t) => (templates = t))
-			.catch(() => {});
+			.catch(failed('templates'));
 		void api()
 			.departmentArchetypes()
 			.then((a) => (archetypes = a))
-			.catch(() => {});
+			.catch(failed('archetypes'));
 		void api()
 			.compileOptions()
 			.then((o) => {
 				regions = o.dimensions.find((d) => d.key === 'region')?.values ?? [];
 			})
-			.catch(() => {});
+			.catch(failed('regions'));
 		const target = page.url.searchParams.get('row');
 		const layerParam = page.url.searchParams.get('layer');
 		if (target) {
@@ -315,6 +322,12 @@
 </PageHead>
 
 {#if notice}<Callout kind="gap" title="Deep link">{notice}</Callout>{/if}
+
+{#if enrichFailed.length}
+	<Callout kind="gap" title="Part of this page could not be read">
+		{enrichmentNote(enrichFailed) ?? ''}
+	</Callout>
+{/if}
 
 <LoadState resource={layersRes} loading="Loading layers…" empty="No layers yet.">
 	{#snippet children(cat)}
@@ -782,7 +795,11 @@
 			D111: a base, industry or department layer's regional add-on, folded right after its parent when a
 			selection names the region.
 		</span>{/snippet}
-	{#if regions.length === 0}
+	{#if regions.length === 0 && enrichFailed.includes('regions')}
+		<Callout kind="gap" title="Regions could not be read">
+			The platform's region dimension could not be read, so this page cannot say which regions exist.
+		</Callout>
+	{:else if regions.length === 0}
 		<Callout kind="gap" title="No regions defined">
 			The platform's region dimension has no values yet. Add one on the dimensions page before creating a
 			region sub-layer.
