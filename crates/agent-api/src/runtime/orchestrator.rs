@@ -118,6 +118,14 @@ fn assistant_claim_field(round: usize) -> String {
     format!("assistant:llm:{round}")
 }
 
+/// T7a: the case hash field saying round `round`'s model call was **sent** (set immediately before the request).
+/// A claim without it died before the model was called (a failed state read, plan, conversation or binding
+/// lookup), so its redelivery may safely run the round again; with it, the call happened and a repeat would be a
+/// second model call and a second meter.
+fn assistant_call_field(round: usize) -> String {
+    format!("assistant:call:{round}")
+}
+
 /// T6a: the procedure-level checks of a plan: a designed procedure's own ([`DesignProcedures`]), else the built-in
 /// ones of [`builtin_checks`] / [`knowledge_checks`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1942,7 +1950,22 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 .await;
         };
         if !self.assistant_claim(&req.case_id, round).await? {
-            return Ok(());
+            // A redelivery. The claim is taken before the model is called, so a round that died in between leaves a
+            // claim and no reply: the case would wait for its deadline with the customer unanswered. A claim whose
+            // model call was never sent is released and the round runs again; a sent call is never repeated (one
+            // model call per round, ever, so one meter per round).
+            if self.assistant_call_sent(&req.case_id, round).await? {
+                return Ok(());
+            }
+            self.release_assistant_claim(&req.case_id, round).await?;
+            if !self.assistant_claim(&req.case_id, round).await? {
+                // Another replica won the release race and runs the round.
+                return Ok(());
+            }
+            tracing::warn!(
+                case_id = %req.case_id, round,
+                "assistant round retried: the earlier claim never sent its model call"
+            );
         }
         let now = self.cases.now_ms().await?;
         let mut state = match self.assistant_state(&req.case_id).await? {
@@ -2125,6 +2148,8 @@ impl<P: ProcedureSource> Orchestrator<P> {
             &state.messages,
             &assistant::tools::specs(&state.tools),
         );
+        // every fallible read is behind us: from here the round owns a model call, and a redelivery must not repeat it
+        self.mark_assistant_call(&req.case_id, round).await?;
         let (reply, usage) = assistant_turn::chat(&model, &body).await;
         self.assistant_usage(&a, &job, req, conv.as_ref(), &usage)
             .await?;
@@ -2347,6 +2372,35 @@ impl<P: ProcedureSource> Orchestrator<P> {
             .conn()
             .hset_nx(self.cases.key(case_id), assistant_claim_field(round), 1)
             .await?)
+    }
+
+    /// Whether round `round`'s model call was sent (see [`assistant_call_field`]).
+    async fn assistant_call_sent(&self, case_id: &str, round: usize) -> Result<bool> {
+        Ok(self
+            .bus
+            .conn()
+            .hexists(self.cases.key(case_id), assistant_call_field(round))
+            .await?)
+    }
+
+    /// Record that round `round`'s model call is about to be sent; [`assistant_call_field`].
+    async fn mark_assistant_call(&self, case_id: &str, round: usize) -> Result<()> {
+        let _: bool = self
+            .bus
+            .conn()
+            .hset_nx(self.cases.key(case_id), assistant_call_field(round), 1)
+            .await?;
+        Ok(())
+    }
+
+    /// Drop round `round`'s claim. Only after proving its model call was never sent.
+    async fn release_assistant_claim(&self, case_id: &str, round: usize) -> Result<()> {
+        let _: i64 = self
+            .bus
+            .conn()
+            .hdel(self.cases.key(case_id), assistant_claim_field(round))
+            .await?;
+        Ok(())
     }
 
     async fn assistant_state(&self, case_id: &str) -> Result<Option<LoopState>> {
