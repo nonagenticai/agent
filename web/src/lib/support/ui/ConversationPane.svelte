@@ -17,6 +17,7 @@
 		MessageView,
 	} from '$lib/api/types/support';
 	import { refusalText } from '$lib/support/attachments';
+	import { feedStopped } from '$lib/support/feed-stop';
 	import type { Row } from '$lib/support/rows';
 	import { newerOwner } from '$lib/support/owner';
 	import Transcript from './Transcript.svelte';
@@ -144,7 +145,10 @@
 				if (n.done || stop) break;
 				onFrame(n.value);
 			}
-		})().catch(() => {});
+		})().catch((e: unknown) => {
+			// The feed ended in error: the pane is no longer live and must not look it.
+			if (!stop) error = feedStopped(e);
+		});
 		return () => {
 			stop = true;
 			void it.return?.();

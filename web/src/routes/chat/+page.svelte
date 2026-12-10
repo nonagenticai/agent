@@ -17,10 +17,12 @@
 	import { LANGUAGE_LABEL } from '$lib/api/types/core';
 	// The polite unavailable reply (gate 2, K35) comes from the API, never from the fixtures.
 	let REFUSAL_TEXT = $state('');
+	// A failed read must not print an empty quote: the explainer says the sentence is unavailable instead.
+	let refusalUnavailable = $state(false);
 	void api()
 		.chatProfile()
 		.then((p) => (REFUSAL_TEXT = p.refusal_text))
-		.catch(() => {});
+		.catch(() => (refusalUnavailable = true));
 	import { FEED_LABEL } from '$lib/live/feed';
 	import { LiveChat } from '$lib/live/chat/session.svelte';
 	import { chatLines } from '$lib/live/chat/looks';
@@ -695,7 +697,11 @@
 
 		<details class="l2-refusal">
 			<summary>What a customer sees when the licence or tenant is not active (gate 2, K35)</summary>
-			<blockquote class="refusal">{REFUSAL_TEXT}</blockquote>
+			{#if refusalUnavailable}
+				<p class="muted" role="alert">Unavailable — the refusal text could not be read from the API.</p>
+			{:else}
+				<blockquote class="refusal">{REFUSAL_TEXT}</blockquote>
+			{/if}
 			<p class="note">
 				No reason and no internals are shown to the customer. The turn still answers 202; one audit event per
 				tenant per hour (licence.gate_refused). Try it as the Owner acting in Rivervale Energy (suspended).
