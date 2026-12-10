@@ -124,7 +124,7 @@ jobs:
       #     dynamic shared memory there (53100 dsm_impl.c).
       #   NO --tmpfs for the data directory: a tmpfs is RAM-backed and capped at half the RAM,
       #     while every test that needs a fresh database creates one (53100 md.c).
-      - name: start Postgres 18 and Redis
+      - name: start Postgres 19 and Redis
         run: |
           set -euo pipefail
           docker run -d --rm --name ci-pg \
@@ -148,6 +148,12 @@ jobs:
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
+
+      # The rules the local git hooks run (scripts/static/gate.sh): a fork PR, or a clone without the
+      # hooks, otherwise ships a placeholder macro or a versioned route the rules name. Pinned to the
+      # version the hooks use; a newer release is a deliberate bump, not drift.
+      - name: ast-grep rules
+        run: npx --yes @ast-grep/cli@0.51.3 scan -c scripts/static/ast-grep/sgconfig.yml crates
 
       - name: cargo clippy
         run: cargo clippy --all-targets --locked -- -D warnings
