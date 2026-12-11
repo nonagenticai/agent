@@ -68,13 +68,15 @@ const BUSY_WAIT: Duration = Duration::from_secs(2);
 const SERVICE: &str = "service:agent-api-runtime";
 
 /// How a runtime turn ended for the customer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    /// The agent's line is stored (and, for a case reply, grounded): `text` is what the customer is sent.
+    /// The agent's line is stored (and, for a case reply, grounded): `text` is what the customer is sent, and
+    /// `citations` are the `AnswerSource` JSON objects the reply cited (empty when it cited none).
     Replied {
         message_id: Uuid,
         case_id: Option<String>,
         text: String,
+        citations: Vec<serde_json::Value>,
     },
     /// The turn queued a handover item (a request gate's handover): a person answers.
     Queued { case_id: String, item_id: String },
@@ -286,10 +288,23 @@ impl RuntimeBackend {
         .fetch_optional(&mut *tx)
         .await?;
         let out = if let Some(first) = line {
+            // The reply's grounding was committed with it (interaction::write, §0 R3); its `sources` are the
+            // citations the public web chat relays (title + `provenance.source_url`) on its `done` frame.
+            let citations: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT sources FROM answer_grounding \
+                  WHERE tenant_id = app_current_tenant() AND job_id = $1 AND message_id = $2",
+            )
+            .bind(scope.job_id)
+            .bind(first.message_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|v: serde_json::Value| v.as_array().cloned())
+            .unwrap_or_default();
             Some(Outcome::Replied {
                 message_id: first.message_id,
                 case_id: first.case_id.clone(),
                 text: first.text.clone(),
+                citations,
             })
         } else if ownership::silenced(&ownership::read(&mut tx, conversation_id).await?.owner) {
             // SW-1: anyone but the agent owns the conversation; an open item says who answers
@@ -526,8 +541,12 @@ pub async fn runtime_ready(st: &AppState, req: &InteractionRequest) -> Result<()
 
 /// D109/A4: one request with a party of the interaction API as a runtime turn (module doc): 409 `job_not_live`, 503
 /// `unavailable` (not served, or no reply within [`REPLY_WAIT`]), 409 `conversation_busy` / `conversation_ended`.
-/// The reply text; empty when a person answers (a handover queued, staff in control).
-pub async fn runtime_turn(st: &AppState, req: &InteractionRequest) -> ApiResult<String> {
+/// The reply text and the `AnswerSource` JSON objects it cited (empty when it cited none); the text is empty when a
+/// person answers (a handover queued, staff in control).
+pub async fn runtime_turn(
+    st: &AppState,
+    req: &InteractionRequest,
+) -> ApiResult<(String, Vec<serde_json::Value>)> {
     let scope = JobScope {
         tenant: req.tenant,
         job_id: req.job_id,
@@ -622,11 +641,14 @@ pub async fn runtime_turn(st: &AppState, req: &InteractionRequest) -> ApiResult<
             .await?
         }
     };
-    Ok(match outcome {
+    let (text, citations) = match outcome {
         // never "": an empty turn is the can't-help message (PUB-2)
-        Outcome::Replied { text, .. } => crate::runtime::reply::with_floor(&text),
-        Outcome::Queued { .. } | Outcome::StaffControl => String::new(),
-    })
+        Outcome::Replied {
+            text, citations, ..
+        } => (crate::runtime::reply::with_floor(&text), citations),
+        Outcome::Queued { .. } | Outcome::StaffControl => (String::new(), Vec::new()),
+    };
+    Ok((text, citations))
 }
 
 /// An async request's `callback_url` (read from its delivery row, which intake validated) becomes the conversation's
@@ -832,10 +854,18 @@ pub fn runtime_stream(
 ) -> BoxStream<'static, Result<BackendEvent, BackendError>> {
     stream::once(async move {
         let events = match runtime_turn(&st, &req).await {
-            Ok(text) if text.is_empty() => vec![Ok(BackendEvent::Done { usage: None })],
-            Ok(text) => vec![
+            Ok((text, citations)) if text.is_empty() => {
+                vec![Ok(BackendEvent::Done {
+                    usage: None,
+                    citations,
+                })]
+            }
+            Ok((text, citations)) => vec![
                 Ok(BackendEvent::Delta(text)),
-                Ok(BackendEvent::Done { usage: None }),
+                Ok(BackendEvent::Done {
+                    usage: None,
+                    citations,
+                }),
             ],
             Err(e) => vec![Err(backend_error(e))],
         };

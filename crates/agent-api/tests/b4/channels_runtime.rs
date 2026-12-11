@@ -274,7 +274,10 @@ impl InteractionBackend for Grounded {
     ) -> BoxStream<'static, Result<BackendEvent, BackendError>> {
         stream::iter(vec![
             Ok(BackendEvent::Delta(GROUNDED.into())),
-            Ok(BackendEvent::Done { usage: None }),
+            Ok(BackendEvent::Done {
+                usage: None,
+                citations: Vec::new(),
+            }),
         ])
         .boxed()
     }

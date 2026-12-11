@@ -1316,7 +1316,18 @@ async fn handle_message(
         return stream_answer(events, st.answer_deadline);
     }
     match tokio::time::timeout(st.answer_deadline, collect(events)).await {
-        Ok(Ok(r)) => Json(json!({"text": r.text})).into_response(),
+        Ok(Ok(r)) => {
+            let citations = r
+                .grounding
+                .as_ref()
+                .map(|g| public_citations(&g.sources))
+                .unwrap_or_default();
+            let mut body = json!({ "text": r.text });
+            if !citations.is_empty() {
+                body["citations"] = json!(citations);
+            }
+            Json(body).into_response()
+        }
         Ok(Err(e)) => {
             let code = public_code(&e);
             tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
@@ -1984,13 +1995,37 @@ fn public_code(e: &BackendError) -> &'static str {
     }
 }
 
+/// A citation as the public web chat relays it: the source's title and its `provenance.source_url` only. The
+/// `excerpt` (and the chunk/store identifiers) never leave the platform. A source whose URL is not `http(s)` is
+/// dropped: a visitor cannot follow it, and it is never rendered as a link.
+fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    sources
+        .iter()
+        .filter_map(|s| {
+            let url = s
+                .get("provenance")
+                .and_then(|p| p.get("source_url"))
+                .and_then(serde_json::Value::as_str)?;
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return None;
+            }
+            let title = s
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(url);
+            Some(json!({ "title": title, "provenance": { "source_url": url } }))
+        })
+        .collect()
+}
+
 fn error_event(code: &'static str) -> Event {
     Event::default()
         .event("error")
         .data(json!({"code": code}).to_string())
 }
 
-/// SSE: `delta` `{text}` …, then `done` `{}`; or one `error` `{code}`. The deadline bounds the whole answer.
+/// SSE: `delta` `{text}` …, then `done`; the `done` frame carries `{"citations":[…]}` when the answer cited sources
+/// (title + `provenance.source_url`), else `{}`; or one `error` `{code}`. The deadline bounds the whole answer.
 fn stream_answer(
     events: BoxStream<'static, Result<BackendEvent, BackendError>>,
     deadline: Duration,
@@ -2010,8 +2045,13 @@ fn stream_answer(
                     tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
                     return Some((error_event(code), None));
                 }
-                Ok(Some(Ok(BackendEvent::Done { .. }))) => {
-                    return Some((Event::default().event("done").data("{}"), None));
+                Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
+                    let data = if citations.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        json!({ "citations": public_citations(&citations) }).to_string()
+                    };
+                    return Some((Event::default().event("done").data(data), None));
                 }
                 Ok(Some(Ok(BackendEvent::Delta(t)))) if t.is_empty() => continue,
                 Ok(Some(Ok(BackendEvent::Delta(t)))) => {
@@ -2353,5 +2393,83 @@ mod tests {
             None
         );
         assert_eq!(upstream_sign_in(": keep-alive"), None);
+    }
+
+    #[test]
+    fn a_public_citation_is_its_title_and_url_only() {
+        // what the done frame may reveal: the title and the source URL. Never the excerpt (customer data), the
+        // chunk id or the store path, and never a non-http(s) link the visitor could not safely follow.
+        let out = public_citations(&[
+            json!({
+                "chunk_id": "c1",
+                "title": "Returns",
+                "excerpt": "a customer's own words",
+                "store_path": ["tenant/secret"],
+                "provenance": {"source_url": "https://shop.example/returns", "page": 2},
+            }),
+            json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
+            json!({"title": "No URL"}),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                json!({"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}})
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_two_source_answer_puts_two_citations_on_the_done_frame() {
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+
+        let sources = json!([
+            {"title": "Returns", "excerpt": "customer data", "provenance": {"source_url": "https://shop.example/returns"}},
+            {"title": "Shipping", "provenance": {"source_url": "https://shop.example/shipping"}},
+        ]);
+        let events = futures_util::stream::iter(vec![
+            Ok(BackendEvent::Delta("Refunds take 14 days.".into())),
+            Ok(BackendEvent::Done {
+                usage: None,
+                citations: sources.as_array().cloned().unwrap_or_default(),
+            }),
+        ])
+        .boxed();
+        let body = stream_answer(events, Duration::from_secs(5))
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let s = String::from_utf8_lossy(&body);
+        assert!(s.contains("event: delta"), "{s}");
+        assert!(s.contains("event: done"), "{s}");
+        assert!(s.contains("https://shop.example/returns"), "{s}");
+        assert!(s.contains("https://shop.example/shipping"), "{s}");
+        // the excerpt is dropped at the wire
+        assert!(!s.contains("excerpt"), "{s}");
+        assert!(!s.contains("customer data"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_citations_ends_with_an_empty_done() {
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+
+        let events = futures_util::stream::iter(vec![Ok(BackendEvent::Done {
+            usage: None,
+            citations: Vec::new(),
+        })])
+        .boxed();
+        let body = stream_answer(events, Duration::from_secs(5))
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let s = String::from_utf8_lossy(&body);
+        assert!(s.contains("event: done"), "{s}");
+        assert!(s.contains("{}"), "{s}");
+        assert!(!s.contains("citations"), "{s}");
     }
 }
