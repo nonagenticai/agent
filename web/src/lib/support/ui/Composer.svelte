@@ -49,6 +49,8 @@
 	let area = $state<HTMLTextAreaElement | null>(null);
 	let canned = $state<CannedReply[] | null>(null);
 	let cannedFailed = $state(false);
+	/** Bumped per `/canned` read; a reply carrying an older number is dropped (see the effect). */
+	let cannedRead = 0;
 	let active = $state(0);
 	let dismissed = $state(false);
 
@@ -135,10 +137,16 @@
 		if (canned !== null) return;
 		canned = [];
 		cannedFailed = false;
+		// A read that lands after the list closed belongs to the previous opening: ignore it, so the next
+		// `/` reads fresh instead of showing the old result (or the old failure) with no refetch.
+		const read = ++cannedRead;
 		api()
 			.canned(job)
-			.then((l) => (canned = l))
+			.then((l) => {
+				if (read === cannedRead) canned = l;
+			})
 			.catch(() => {
+				if (read !== cannedRead) return;
 				// Never "no saved replies yet": that reads as an empty library, not a failed read.
 				canned = [];
 				cannedFailed = true;
