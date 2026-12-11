@@ -1542,18 +1542,23 @@ pub async fn park(bus: &Bus, conversation_id: &str, pause: &InputPause) -> ApiRe
         .map_err(crate::turn::redis_failed)
 }
 
-/// Drop the conversation's open question when it belongs to `task_id` (the task ended).
+/// Drop the conversation's open question when it belongs to `task_id` (the task ended). A failed drop is logged:
+/// the pause would survive and could consume the next message, and only the log says why (the consumption path
+/// refuses a pause whose task is no longer `input_required`, so the damage is bounded but visible here).
 async fn clear_task_pause(bus: &Bus, conversation_id: &str, task_id: &str) {
     if parked(bus, conversation_id)
         .await
         .is_some_and(|p| p.task.is_some_and(|t| t.task_id == task_id))
     {
         let key = crate::turn::chat_key(bus, conversation_id, "");
-        let _: redis::RedisResult<i64> = redis::cmd("HDEL")
+        let dropped: redis::RedisResult<i64> = redis::cmd("HDEL")
             .arg(&key)
             .arg(INPUT_FIELD)
             .query_async(&mut bus.conn())
             .await;
+        if let Err(e) = dropped {
+            tracing::warn!(kind = ?e.kind(), conversation = %conversation_id, task_id, "task_pause_clear_failed");
+        }
     }
 }
 

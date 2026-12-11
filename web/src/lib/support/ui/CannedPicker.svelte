@@ -7,11 +7,14 @@
 		replies,
 		query = '',
 		active = 0,
+		error = false,
 		onPick,
 	}: {
 		replies: CannedReply[];
 		query?: string;
 		active?: number;
+		/** The read failed: say so, never "no saved replies yet" (that reads as an empty library). */
+		error?: boolean;
 		onPick: (r: CannedReply) => void;
 	} = $props();
 </script>
@@ -25,8 +28,12 @@
 			</button>
 		</li>
 	{:else}
-		<li class="none" role="presentation">
-			{query ? `No saved reply matches “${query}”` : 'No saved replies yet'}
+		<li class="none" role="presentation" data-testid="canned-none">
+			{error
+				? 'Saved replies could not be loaded. Press Esc and type again to retry.'
+				: query
+					? `No saved reply matches “${query}”`
+					: 'No saved replies yet'}
 		</li>
 	{/each}
 </ul>

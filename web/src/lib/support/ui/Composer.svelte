@@ -48,6 +48,9 @@
 	let draft = $state(saved.text);
 	let area = $state<HTMLTextAreaElement | null>(null);
 	let canned = $state<CannedReply[] | null>(null);
+	let cannedFailed = $state(false);
+	/** Bumped per `/canned` read; a reply carrying an older number is dropped (see the effect). */
+	let cannedRead = 0;
 	let active = $state(0);
 	let dismissed = $state(false);
 
@@ -125,13 +128,29 @@
 	);
 
 	$effect(() => {
-		if (picking && canned === null) {
-			canned = [];
-			api()
-				.canned(job)
-				.then((l) => (canned = l))
-				.catch(() => (canned = []));
+		if (!picking) {
+			// Closing the list forgets the read, so the next `/` retries a failed one.
+			canned = null;
+			cannedFailed = false;
+			return;
 		}
+		if (canned !== null) return;
+		canned = [];
+		cannedFailed = false;
+		// A read that lands after the list closed belongs to the previous opening: ignore it, so the next
+		// `/` reads fresh instead of showing the old result (or the old failure) with no refetch.
+		const read = ++cannedRead;
+		api()
+			.canned(job)
+			.then((l) => {
+				if (read === cannedRead) canned = l;
+			})
+			.catch(() => {
+				if (read !== cannedRead) return;
+				// Never "no saved replies yet": that reads as an empty library, not a failed read.
+				canned = [];
+				cannedFailed = true;
+			});
 	});
 	$effect(() => {
 		query;
@@ -214,7 +233,7 @@
 			</button>
 		{/if}
 	</div>
-	{#if picking}<CannedPicker replies={shown} {query} {active} onPick={pick} />{/if}
+	{#if picking}<CannedPicker replies={shown} {query} {active} error={cannedFailed} onPick={pick} />{/if}
 	<textarea
 		bind:this={area}
 		bind:value={draft}

@@ -68,6 +68,71 @@ jobs:
       - name: scan tracked files
         run: bash scripts/ci/no-private-refs.sh
 
+  # The local static gate's third check (scripts/static/gate.sh → scripts/static/sqlcheck.py) ran in no
+  # workflow: a literal `sqlx::query("…")` naming a wrong table, column or typo only failed when some DB
+  # test happened to run it. This applies the migrations to a scratch database and asks Postgres to
+  # PREPARE every literal — no compile, no test suite. A job of its own on GitHub-hosted: the rust job's
+  # arc-large runner image is not guaranteed to ship Python, and this needs nothing but Docker.
+  sqlcheck:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # Same pin and hashes as the rust job's step (it is the binary `gate.sh` expects on PATH).
+      - name: ast-grep 0.51.3 (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          version=0.51.3
+          case "$(uname -m)" in
+            x86_64)
+              asset=x86_64-unknown-linux-gnu
+              sha=22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47 ;;
+            aarch64|arm64)
+              asset=aarch64-unknown-linux-gnu
+              sha=5b44fd68e78744934b359b07badce347d4197ed50b341d50f1f99d056ecedb08 ;;
+            *)
+              echo "unsupported architecture: $(uname -m)" >&2
+              exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/ast-grep.zip" \
+            "https://github.com/ast-grep/ast-grep/releases/download/${version}/app-${asset}.zip"
+          echo "${sha}  $RUNNER_TEMP/ast-grep.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ast-grep"
+          unzip -q -o "$RUNNER_TEMP/ast-grep.zip" -d "$RUNNER_TEMP/ast-grep"
+
+      - name: start Postgres 19 (scratch server) and its roles
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name ci-pg \
+            -e POSTGRES_PASSWORD=postgres \
+            --shm-size=1g \
+            -p 127.0.0.1:5432:5432 \
+            postgres:19 -c fsync=off
+          for _ in $(seq 1 60); do
+            docker exec ci-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec ci-pg pg_isready -h 127.0.0.1 -U postgres
+          # 0031 VERIFIES the platform role and a SET-only membership (it never creates them); the test
+          # harness creates the same pair once per test server. 0001's CREATE IF NOT EXISTS is then a no-op.
+          docker exec ci-pg createdb -U postgres agent_sqlcheck
+          docker exec ci-pg psql -U postgres -d agent_sqlcheck -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE agent_app NOLOGIN NOSUPERUSER NOBYPASSRLS" \
+            -c "CREATE ROLE agent_platform NOLOGIN NOSUPERUSER NOBYPASSRLS" \
+            -c "GRANT agent_platform TO agent_app WITH INHERIT FALSE, SET TRUE"
+
+      - name: sqlcheck (every literal SQL PREPAREd against the migrated schema)
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/sqlcheck"
+          "$RUNNER_TEMP/sqlcheck/bin/pip" install --quiet --disable-pip-version-check \
+            'psycopg[binary]>=3.3'
+          PATH="$RUNNER_TEMP/ast-grep:$PATH" \
+            AGENT_SQLCHECK_URL=postgres://postgres:postgres@127.0.0.1:5432/agent_sqlcheck \
+            "$RUNNER_TEMP/sqlcheck/bin/python" scripts/static/sqlcheck.py
+
   rust:
     if: ${{ !github.event.repository.private }}
     # The estate's Rust-check pool for trusted events; a FORK PR stays on GitHub-hosted,
