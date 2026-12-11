@@ -1,8 +1,8 @@
-//! The people/credential half of the Frappe Helpdesk connector (`frappe_helpdesk@1.32`).
+//! The people/credential half of the Frappe Helpdesk connector (`frappe_helpdesk@1.33`).
 //!
 //! The IT-service-desk demo asks the agent to resolve a person, create a new hire, disable a leaver and send a
 //! password-reset email — all against the same Helpdesk site that stores the tickets. Those operations are new
-//! in 1.32 and this test pins the shipped definition: the catalogue entry `party.update{disable}` exists with
+//! in 1.33 and this test pins the shipped definition: the catalogue entry `party.update{disable}` exists with
 //! the contract the template relies on, the seed validates against that catalogue, and every fixture the seed
 //! carries replays through the mapping engine.
 use agent_api::connectors::model::{Idempotency, SideEffect};
@@ -21,7 +21,7 @@ fn seed() -> PathBuf {
 #[test]
 fn the_seed_is_1_32_and_carries_the_people_ops() {
     let t = replay::load(&seed()).expect("the seed parses");
-    assert_eq!(t.version, "1.32");
+    assert_eq!(t.version, "1.33");
     let keys: Vec<String> = t.ops.iter().map(|o| op_key(&o.op_ref())).collect();
     for key in [
         "party.list",
@@ -34,7 +34,7 @@ fn the_seed_is_1_32_and_carries_the_people_ops() {
         "access_grant.create",
         "access_grant.revoke",
     ] {
-        assert!(keys.iter().any(|k| k == key), "{key} missing from 1.32");
+        assert!(keys.iter().any(|k| k == key), "{key} missing from 1.33");
     }
 }
 
@@ -69,7 +69,7 @@ fn the_catalogue_grants_are_implemented_and_verified() {
         t.ops
             .iter()
             .find(|o| op_key(&o.op_ref()) == k)
-            .unwrap_or_else(|| panic!("{k} missing from 1.32"))
+            .unwrap_or_else(|| panic!("{k} missing from 1.33"))
     };
     let def = |k: &str| {
         def_of(op_defs(), &op(k).op_ref())
