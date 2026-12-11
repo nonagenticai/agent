@@ -248,7 +248,11 @@ async fn finished_test_database_is_removed_after_last_environment() {
         .await
         .expect("a reboot sharing the database keeps it alive");
     drop(other);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Removal is queued onto the process-wide, single-threaded cleanup worker (TestDatabase::drop) which
+    // DROPs databases serially with a 15 s per-drop bound. Under a full-suite run a burst of finishes can
+    // leave a deep backlog, so the deadline here bounds the wait, not the property: the database must still
+    // be gone once the last environment drops.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname=$1)")

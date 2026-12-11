@@ -1089,6 +1089,7 @@
   {
     "identity_level": "2",
     "input_fields": [
+      "party_id",
       "resource",
       "role",
       "period"
@@ -1105,6 +1106,7 @@
   {
     "identity_level": "S",
     "input_fields": [
+      "party_id",
       "grant_id"
     ],
     "object": "access_grant",
