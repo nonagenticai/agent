@@ -1286,12 +1286,15 @@ async fn create_test_session(
     SystemRandom::new()
         .fill(&mut rnd)
         .map_err(|_| ApiError::Internal(anyhow::anyhow!("no randomness for a test session")))?;
+    // A test session for an email-shaped customer ref must carry that email so KYC flows resolve the
+    // party: assertion email -> conversation state `email` -> declared state input `party.list.email`.
+    let email = customer_ref.contains('@').then_some(customer_ref.as_str());
     let assertion = webchat_identity::mint_hs256(
         &key,
         &identity.issuer,
         id,
         &customer_ref,
-        None,
+        email,
         None,
         chrono::Utc::now().timestamp(),
         TEST_SESSION_TTL_S,
