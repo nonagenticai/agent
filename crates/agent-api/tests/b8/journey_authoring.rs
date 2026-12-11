@@ -248,7 +248,12 @@ async fn finished_test_database_is_removed_after_last_environment() {
         .await
         .expect("a reboot sharing the database keeps it alive");
     drop(other);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Cleanup is serialized on one worker thread behind a process-wide queue (see
+    // common::DATABASE_CLEANUP), so under a loaded runner this DROP can queue behind other
+    // tests' drops for many seconds. A 5 s bound flaked at CI: PR #102 (2026-12-11T07:20:04Z)
+    // and PR #104 (2026-12-11T10:49:47Z), both green on rerun. The assertion is unchanged;
+    // only the bound and poll interval are widened to outlast that queue.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname=$1)")
@@ -259,7 +264,7 @@ async fn finished_test_database_is_removed_after_last_environment() {
             if !exists {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     })
     .await
