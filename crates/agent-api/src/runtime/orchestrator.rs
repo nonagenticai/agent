@@ -113,15 +113,18 @@ fn assistant_round_field(round: usize) -> String {
     format!("assistant:round:{round}")
 }
 
-/// T7a: the case hash field claiming round `round`'s model call (set once: a redelivery never calls twice).
-fn assistant_claim_field(round: usize) -> String {
-    format!("assistant:llm:{round}")
+/// T7a: the round lease — exactly one delivery runs round `round`'s pre-call phase. It expires after 20 s (shorter
+/// than the bus's 30 s reclaim idle), so the redelivery that follows a dead attempt finds it free; it is never
+/// released explicitly, the TTL is the recovery path. [`assistant_call_field`], not the lease, decides the model
+/// call: a lease that expires mid-phase can repeat reads, never a call.
+fn assistant_lease_key(case_key: &str, round: usize) -> String {
+    format!("{case_key}:round:{round}:lease")
 }
 
 /// T7a: the case hash field saying round `round`'s model call was **sent** (set immediately before the request).
-/// A claim without it died before the model was called (a failed state read, plan, conversation or binding
-/// lookup), so its redelivery may safely run the round again; with it, the call happened and a repeat would be a
-/// second model call and a second meter.
+/// It is the permanent gate of the call: a round without it died before the model was called (a failed state read,
+/// plan, conversation or binding lookup) and its redelivery may run the round again; with it, the call happened and
+/// a repeat would be a second model call and a second meter.
 fn assistant_call_field(round: usize) -> String {
     format!("assistant:call:{round}")
 }
@@ -1949,23 +1952,24 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 )
                 .await;
         };
-        if !self.assistant_claim(&req.case_id, round).await? {
-            // A redelivery. The claim is taken before the model is called, so a round that died in between leaves a
-            // claim and no reply: the case would wait for its deadline with the customer unanswered. A claim whose
-            // model call was never sent is released and the round runs again; a sent call is never repeated (one
-            // model call per round, ever, so one meter per round).
-            if self.assistant_call_sent(&req.case_id, round).await? {
-                return Ok(());
-            }
-            self.release_assistant_claim(&req.case_id, round).await?;
-            if !self.assistant_claim(&req.case_id, round).await? {
-                // Another replica won the release race and runs the round.
-                return Ok(());
-            }
-            tracing::warn!(
-                case_id = %req.case_id, round,
-                "assistant round retried: the earlier claim never sent its model call"
-            );
+        // A redelivery of a round that already sent its model call is a no-op: one model call per round, ever.
+        if self.assistant_call_sent(&req.case_id, round).await? {
+            return Ok(());
+        }
+        // One delivery runs the round's pre-call phase; the lease expires (20 s, shorter than the bus's 30 s reclaim
+        // idle) so the redelivery that follows a dead attempt takes over. The call marker above, not the lease,
+        // decides the model call: an expiring lease can repeat reads, never a call.
+        let lease = assistant_lease_key(&self.cases.key(&req.case_id), round);
+        let acquired: Option<String> = redis::cmd("SET")
+            .arg(&lease)
+            .arg(1)
+            .arg("NX")
+            .arg("PX")
+            .arg(20_000)
+            .query_async(&mut self.bus.conn())
+            .await?;
+        if acquired.is_none() {
+            return Ok(());
         }
         let now = self.cases.now_ms().await?;
         let mut state = match self.assistant_state(&req.case_id).await? {
@@ -2149,7 +2153,10 @@ impl<P: ProcedureSource> Orchestrator<P> {
             &assistant::tools::specs(&state.tools),
         );
         // every fallible read is behind us: from here the round owns a model call, and a redelivery must not repeat it
-        self.mark_assistant_call(&req.case_id, round).await?;
+        if !self.mark_assistant_call(&req.case_id, round).await? {
+            // Another delivery won the call (possible only when the lease expired mid-phase): one call per round.
+            return Ok(());
+        }
         let (reply, usage) = assistant_turn::chat(&model, &body).await;
         self.assistant_usage(&a, &job, req, conv.as_ref(), &usage)
             .await?;
@@ -2365,15 +2372,6 @@ impl<P: ProcedureSource> Orchestrator<P> {
         Ok(())
     }
 
-    /// Claim round `round`'s model call: true for exactly one caller.
-    async fn assistant_claim(&self, case_id: &str, round: usize) -> Result<bool> {
-        Ok(self
-            .bus
-            .conn()
-            .hset_nx(self.cases.key(case_id), assistant_claim_field(round), 1)
-            .await?)
-    }
-
     /// Whether round `round`'s model call was sent (see [`assistant_call_field`]).
     async fn assistant_call_sent(&self, case_id: &str, round: usize) -> Result<bool> {
         Ok(self
@@ -2383,24 +2381,14 @@ impl<P: ProcedureSource> Orchestrator<P> {
             .await?)
     }
 
-    /// Record that round `round`'s model call is about to be sent; [`assistant_call_field`].
-    async fn mark_assistant_call(&self, case_id: &str, round: usize) -> Result<()> {
-        let _: bool = self
+    /// Record that round `round`'s model call is about to be sent; true for exactly one caller
+    /// ([`assistant_call_field`]).
+    async fn mark_assistant_call(&self, case_id: &str, round: usize) -> Result<bool> {
+        Ok(self
             .bus
             .conn()
             .hset_nx(self.cases.key(case_id), assistant_call_field(round), 1)
-            .await?;
-        Ok(())
-    }
-
-    /// Drop round `round`'s claim. Only after proving its model call was never sent.
-    async fn release_assistant_claim(&self, case_id: &str, round: usize) -> Result<()> {
-        let _: i64 = self
-            .bus
-            .conn()
-            .hdel(self.cases.key(case_id), assistant_claim_field(round))
-            .await?;
-        Ok(())
+            .await?)
     }
 
     async fn assistant_state(&self, case_id: &str) -> Result<Option<LoopState>> {

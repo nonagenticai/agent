@@ -864,14 +864,16 @@ async fn assistant_usage_row_per_llm_call() {
     }
 }
 
-/// A claim whose model call was never sent (the attempt died on a state/plan/conversation read) is released by the
-/// redelivery and the round runs: the customer is answered now, not by the deadline sweep an hour later.
+/// A round whose attempt died before the model was called (a failed state/plan/conversation read) is run by the
+/// redelivery: the customer is answered now, not by the deadline sweep an hour later. The dead attempt's lease is
+/// gone (its TTL), and no `assistant:call` marker exists, so the redelivery owns the round.
 #[tokio::test]
-async fn a_claim_that_never_sent_its_model_call_is_retried() {
-    let ax = setup("t7a-claim-abandoned", true).await;
+async fn a_round_whose_attempt_died_before_the_call_is_retried() {
+    let ax = setup("t7a-lease-abandoned", true).await;
     let fx = &ax.fx;
     conversation(fx, "CS-1").await;
-    claim(fx, "CS-1", 0).await;
+    lease(fx, "CS-1", 0, 20_000).await;
+    drop_lease(fx, "CS-1", 0).await;
     let o = orchestrator(fx, assistant(fx, &[]));
     start(fx, &o, &request("CS-1", 2, None)).await;
     let res = resolution(fx, "CS-1").await;
@@ -880,14 +882,13 @@ async fn a_claim_that_never_sent_its_model_call_is_retried() {
     assert_eq!(ax.llm.requests().len(), 1, "the abandoned round ran once");
 }
 
-/// A claim whose model call was sent is never repeated: the round is answered by the attempt that sent it, and a
+/// A round whose model call was sent is never repeated: the round is answered by the attempt that sent it, and a
 /// redelivery is a no-op (one model call per round, so one meter per round).
 #[tokio::test]
-async fn a_claim_that_sent_its_model_call_is_never_repeated() {
-    let ax = setup("t7a-claim-sent", true).await;
+async fn a_round_that_sent_its_model_call_is_never_repeated() {
+    let ax = setup("t7a-call-sent", true).await;
     let fx = &ax.fx;
     conversation(fx, "CS-1").await;
-    claim(fx, "CS-1", 0).await;
     marked(fx, "CS-1", 0).await;
     let o = orchestrator(fx, assistant(fx, &[]));
     start(fx, &o, &request("CS-1", 2, None)).await;
@@ -898,9 +899,46 @@ async fn a_claim_that_sent_its_model_call_is_never_repeated() {
     assert!(ax.llm.requests().is_empty(), "no second model call");
 }
 
-/// Round `round`'s model call claimed by an earlier attempt (`assistant:llm:<round>`).
-async fn claim(fx: &Fx, case: &str, round: usize) {
-    field(fx, case, &format!("assistant:llm:{round}")).await;
+/// A redelivery that arrives while another delivery holds the round's lease is a no-op: one delivery runs a
+/// round's pre-call phase at a time (the release-then-re-claim of #96 let two deliveries both run it).
+#[tokio::test]
+async fn a_redelivery_while_another_delivery_holds_the_round_lease_is_a_no_op() {
+    let ax = setup("t7a-lease-held", true).await;
+    let fx = &ax.fx;
+    conversation(fx, "CS-1").await;
+    lease(fx, "CS-1", 0, 20_000).await;
+    let o = orchestrator(fx, assistant(fx, &[]));
+    start(fx, &o, &request("CS-1", 2, None)).await;
+    assert!(
+        resolutions(fx, "CS-1").await.is_empty(),
+        "the other delivery runs the round"
+    );
+    assert!(ax.llm.requests().is_empty(), "no model call from this one");
+}
+
+/// Hold round `round`'s lease as a delivery that is still running (the `SET … NX PX` the orchestrator takes).
+async fn lease(fx: &Fx, case: &str, round: usize, px_ms: usize) {
+    let key = agent_api::runtime::case::CaseStore::new(fx.bus.clone()).key(case);
+    let got: Option<String> = redis::cmd("SET")
+        .arg(format!("{key}:round:{round}:lease"))
+        .arg(1)
+        .arg("NX")
+        .arg("PX")
+        .arg(px_ms)
+        .query_async(&mut fx.bus.conn())
+        .await
+        .unwrap();
+    assert!(got.is_some(), "the test holds the lease");
+}
+
+/// Drop round `round`'s lease, as the TTL does after a delivery that died mid-phase.
+async fn drop_lease(fx: &Fx, case: &str, round: usize) {
+    let key = agent_api::runtime::case::CaseStore::new(fx.bus.clone()).key(case);
+    let _: i64 = redis::cmd("DEL")
+        .arg(format!("{key}:round:{round}:lease"))
+        .query_async(&mut fx.bus.conn())
+        .await
+        .unwrap();
 }
 
 /// Round `round`'s model call recorded as sent (`assistant:call:<round>`).
