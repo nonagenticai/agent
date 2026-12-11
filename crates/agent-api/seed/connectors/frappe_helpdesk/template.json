@@ -862,7 +862,7 @@
       "verify_read": null
     },
     {
-      "path": "/api/method/frappe.client.get_list?doctype=User&filters=%5B%5B%22name%22%2C%22%3D%22%2C%22{{canonical.email}}%22%5D%5D&fields=%5B%22name%22%2C%22full_name%22%2C%22enabled%22%5D",
+      "path": "/api/method/frappe.client.get_list?doctype=User&filters=[[\"name\",\"=\",\"{{canonical.email}}\"]]&fields=[\"name\",\"full_name\",\"enabled\"]",
       "verb": "list",
       "method": "GET",
       "object": "party",
@@ -1333,7 +1333,7 @@
       "verify_read": "party.read"
     },
     {
-      "path": "/api/resource/MSP Access Grant?filters=%5B%5B%22party%22%2C%22%3D%22%2C%22{{canonical.party_id}}%22%5D%5D&fields=%5B%22name%22%2C%22resource%22%2C%22role%22%2C%22status%22%5D&limit_page_length=20",
+      "path": "/api/resource/MSP%20Access%20Grant?filters=[[\"party\",\"=\",\"{{canonical.party_id}}\"]]&fields=[\"name\",\"resource\",\"role\",\"status\"]&limit_page_length=20",
       "verb": "list",
       "method": "GET",
       "object": "access_grant",
@@ -1767,7 +1767,7 @@
   "label": "Frappe Helpdesk",
   "status": "active",
   "vendor": "Frappe",
-  "version": "1.32",
+  "version": "1.33",
   "webhooks": [],
   "auth_kind": "api_key_header",
   "transport": "rest",
@@ -1777,7 +1777,7 @@
     "header": "Authorization",
     "value_template": "token {{secret.api_key}}:{{secret.api_secret}}"
   },
-  "description": "HD Ticket create/read and internal agent comments over the Frappe REST API (/api/resource), verified live against Frappe 15.123.1 + Helpdesk 1.31.0 (B7 T16, 2026-10-21). raised_by is the customer when case.create gets customer_email (Helpdesk accepts an unknown email and creates no Contact), else the service user env.requester_id. Idempotency needs a unique custom field on HD Ticket (fieldname custom_agent_key); a second insert with the same key answers HTTP 417 UniqueValidationError, which maps to invalid_input (the dup_search before the insert is what prevents it). case.comment writes an HD Ticket Comment: internal, not a customer-visible reply (Helpdesk replies go through hd_ticket.reply_via_agent). Helpdesk 1.31 ships the statuses Open, Replied, Resolved and Closed; Paused is mapped for sites that add it. Basic auth (key:secret) is accepted as well as token. 1.32 adds the people and credential operations the IT-service-desk demo needs: party.list/read/create (HD User rows by email; party_id is the User name, i.e. the email; party.read also accepts credential_id as a fallback, so it can read back an X write whose inputs name the credential), party.update{disable} (PUT User enabled=0, keeping the row) and credential.reset (the site's password-reset email; credential_id is the User name/email and no password is ever set or stored). party.create and credential.reset declare an Idempotency-Key header, which Frappe ignores: a retried create can duplicate, so the step key is the guard. Verified live 2026-12-11 against the same site with a dedicated System Manager service user (User create and write are System Manager permissions in Frappe). 1.32 also carries the MSP access-grant store on the same site: MSP Access Grant rows keyed by party (the HD User name/email), with access_grant.list (filtered by the caller's party, capped at 20), access_grant.create (party + resource + role + period, status active) and access_grant.revoke (PUT status revoked, keeping the row). Revoke declares party_id so its verify_read (access_grant.list) renders; the verify confirms the party's list is readable, not the row's value. party.update (bare) writes first_name through an optional placeholder, and its postal_address, billing_address and tax_id inputs stay in the catalogue unwritten (Frappe's User doctype has no such fields).",
+  "description": "HD Ticket create/read and internal agent comments over the Frappe REST API (/api/resource), verified live against Frappe 15.123.1 + Helpdesk 1.31.0 (B7 T16, 2026-10-21). raised_by is the customer when case.create gets customer_email (Helpdesk accepts an unknown email and creates no Contact), else the service user env.requester_id. Idempotency needs a unique custom field on HD Ticket (fieldname custom_agent_key); a second insert with the same key answers HTTP 417 UniqueValidationError, which maps to invalid_input (the dup_search before the insert is what prevents it). case.comment writes an HD Ticket Comment: internal, not a customer-visible reply (Helpdesk replies go through hd_ticket.reply_via_agent). Helpdesk 1.31 ships the statuses Open, Replied, Resolved and Closed; Paused is mapped for sites that add it. Basic auth (key:secret) is accepted as well as token. 1.32 adds the people and credential operations the IT-service-desk demo needs: party.list/read/create (HD User rows by email; party_id is the User name, i.e. the email; party.read also accepts credential_id as a fallback, so it can read back an X write whose inputs name the credential), party.update{disable} (PUT User enabled=0, keeping the row) and credential.reset (the site's password-reset email; credential_id is the User name/email and no password is ever set or stored). party.create and credential.reset declare an Idempotency-Key header, which Frappe ignores: a retried create can duplicate, so the step key is the guard. Verified live 2026-12-11 against the same site with a dedicated System Manager service user (User create and write are System Manager permissions in Frappe). 1.32 also carries the MSP access-grant store on the same site: MSP Access Grant rows keyed by party (the HD User name/email), with access_grant.list (filtered by the caller's party, capped at 20), access_grant.create (party + resource + role + period, status active) and access_grant.revoke (PUT status revoked, keeping the row). Revoke declares party_id so its verify_read (access_grant.list) renders; the verify confirms the party's list is readable, not the row's value. party.update (bare) writes first_name through an optional placeholder, and its postal_address, billing_address and tax_id inputs stay in the catalogue unwritten (Frappe's User doctype has no such fields). 1.33 fixes the two list operations: their filter JSON is sent raw in the query and encoded once by the transport; 1.32 pre-encoded it and the upstream saw a double-encoded filter (HTTP 500).",
   "system_class": "Helpdesk",
   "alt_transport": null,
   "vendor_api_pin": "/api/resource + /api/method (Frappe 15.123, Helpdesk 1.31)",
