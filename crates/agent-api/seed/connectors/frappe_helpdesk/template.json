@@ -860,13 +860,484 @@
       "input_types": {},
       "side_effect": "R",
       "verify_read": null
+    },
+    {
+      "path": "/api/method/frappe.client.get_list?doctype=User&filters=%5B%5B%22name%22%2C%22%3D%22%2C%22{{canonical.email}}%22%5D%5D&fields=%5B%22name%22%2C%22full_name%22%2C%22enabled%22%5D",
+      "verb": "list",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "message": [
+              {
+                "name": "jordan.lee@example.com",
+                "full_name": "Jordan Lee",
+                "enabled": 1
+              }
+            ]
+          },
+          "name": "party.list ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "exc_type": "AuthenticationError"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.message[*].name",
+          "field": "party_id",
+          "transform": "none"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/resource/User/{{canonical.credential_id ?? canonical.party_id}}",
+      "verb": "read",
+      "method": "GET",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "jordan.lee@example.com",
+              "full_name": "Jordan Lee",
+              "mobile_no": "+31 6 0000 0000",
+              "enabled": 1
+            }
+          },
+          "name": "party.read ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "exc_type": "AuthenticationError"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": {
+            "exc_type": "PermissionError"
+          },
+          "name": "no doctype access",
+          "status": 403,
+          "outcome": "403 \u2192 connector_misconfigured"
+        },
+        {
+          "body": {
+            "exc_type": "DoesNotExistError"
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.full_name",
+          "field": "name",
+          "transform": "none"
+        },
+        {
+          "path": "$.data.name",
+          "field": "email",
+          "transform": "lowercase"
+        },
+        {
+          "path": "$.data.mobile_no",
+          "field": "phone",
+          "transform": "none"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "input_types": {},
+      "side_effect": "R",
+      "verify_read": null
+    },
+    {
+      "path": "/api/resource/User",
+      "verb": "create",
+      "method": "POST",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "{\"email\":\"{{canonical.email}}\",\"first_name\":\"{{canonical.name}}\",\"enabled\":1,\"send_welcome_email\":0,\"user_type\":\"System User\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "priya.patel@example.com",
+              "full_name": "Priya Patel",
+              "enabled": 1
+            }
+          },
+          "name": "party.create ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "exc_type": "AuthenticationError"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": {
+            "exc_type": "PermissionError"
+          },
+          "name": "no doctype access",
+          "status": 403,
+          "outcome": "403 \u2192 connector_misconfigured"
+        },
+        {
+          "body": {
+            "exc_type": "UniqueValidationError"
+          },
+          "name": "duplicate user",
+          "status": 417,
+          "outcome": "invalid_input"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.name",
+          "field": "party_id",
+          "transform": "none"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "header": "Idempotency-Key",
+        "kind": "header"
+      },
+      "input_types": {},
+      "side_effect": "W",
+      "verify_read": "party.read"
+    },
+    {
+      "path": "/api/resource/User/{{canonical.party_id}}",
+      "verb": "update",
+      "method": "PUT",
+      "object": "party",
+      "op_kind": "standard",
+      "request": "{\"enabled\":0}",
+      "variant": "disable",
+      "fixtures": [
+        {
+          "body": {
+            "data": {
+              "name": "jordan.lee@example.com",
+              "enabled": 0
+            }
+          },
+          "name": "party.update{disable} ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "exc_type": "AuthenticationError"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": {
+            "exc_type": "PermissionError"
+          },
+          "name": "no doctype access",
+          "status": 403,
+          "outcome": "403 \u2192 connector_misconfigured"
+        },
+        {
+          "body": {
+            "exc_type": "DoesNotExistError"
+          },
+          "name": "not found",
+          "status": 404,
+          "outcome": "not_found"
+        },
+        {
+          "body": {
+            "exc_type": "UniqueValidationError"
+          },
+          "name": "duplicate user",
+          "status": 417,
+          "outcome": "invalid_input"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "not_found",
+          "system": "HTTP 404 DoesNotExistError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$.data.enabled",
+          "field": "status",
+          "transform": "enum_map"
+        }
+      ],
+      "pagination": null,
+      "status_map": [
+        {
+          "system": "1",
+          "canonical": "enabled"
+        },
+        {
+          "system": "0",
+          "canonical": "disabled"
+        }
+      ],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "header": "Idempotency-Key",
+        "kind": "header"
+      },
+      "input_types": {},
+      "side_effect": "X",
+      "verify_read": "party.read"
+    },
+    {
+      "path": "/api/method/frappe.core.doctype.user.user.reset_password",
+      "verb": "reset",
+      "method": "POST",
+      "object": "credential",
+      "op_kind": "standard",
+      "request": "{\"user\":\"{{canonical.credential_id}}\"}",
+      "variant": "*",
+      "fixtures": [
+        {
+          "body": {
+            "_server_messages": "[{\"message\": \"If this email is registered with us, we have sent password reset instructions to it. Please check your inbox.\", \"title\": \"Password Reset\"}]"
+          },
+          "name": "credential.reset ok",
+          "status": 200,
+          "outcome": "ok"
+        },
+        {
+          "body": {
+            "exc_type": "AuthenticationError"
+          },
+          "name": "expired credential",
+          "status": 401,
+          "outcome": "401 \u2192 connector_auth_failed"
+        },
+        {
+          "body": {
+            "exc_type": "PermissionError"
+          },
+          "name": "no doctype access",
+          "status": 403,
+          "outcome": "403 \u2192 connector_misconfigured"
+        },
+        {
+          "body": null,
+          "name": "upstream timeout",
+          "status": 0,
+          "outcome": "timeout (fault injection)"
+        }
+      ],
+      "fault_map": [
+        {
+          "code": "connector_auth_failed",
+          "system": "HTTP 401 AuthenticationError"
+        },
+        {
+          "code": "connector_misconfigured",
+          "system": "HTTP 403 PermissionError"
+        },
+        {
+          "code": "invalid_input",
+          "system": "HTTP 417 ValidationError"
+        },
+        {
+          "code": "rate_limited",
+          "system": "HTTP 429"
+        },
+        {
+          "code": "upstream_unavailable",
+          "system": "HTTP 5xx"
+        }
+      ],
+      "field_map": [
+        {
+          "path": "$._server_messages",
+          "field": "status",
+          "transform": "none"
+        }
+      ],
+      "pagination": null,
+      "status_map": [],
+      "timeout_ms": 8000,
+      "idempotency": {
+        "header": "Idempotency-Key",
+        "kind": "header"
+      },
+      "input_types": {},
+      "side_effect": "X",
+      "verify_read": "party.read"
     }
   ],
   "wave": "next",
   "label": "Frappe Helpdesk",
   "status": "active",
   "vendor": "Frappe",
-  "version": "1.31",
+  "version": "1.32",
   "webhooks": [],
   "auth_kind": "api_key_header",
   "transport": "rest",
@@ -876,10 +1347,10 @@
     "header": "Authorization",
     "value_template": "token {{secret.api_key}}:{{secret.api_secret}}"
   },
-  "description": "HD Ticket create/read and internal agent comments over the Frappe REST API (/api/resource), verified live against Frappe 15.123.1 + Helpdesk 1.31.0 (B7 T16, 2026-10-21). raised_by is the customer when case.create gets customer_email (Helpdesk accepts an unknown email and creates no Contact), else the service user env.requester_id. Idempotency needs a unique custom field on HD Ticket (fieldname custom_agent_key); a second insert with the same key answers HTTP 417 UniqueValidationError, which maps to invalid_input (the dup_search before the insert is what prevents it). case.comment writes an HD Ticket Comment: internal, not a customer-visible reply (Helpdesk replies go through hd_ticket.reply_via_agent). Helpdesk 1.31 ships the statuses Open, Replied, Resolved and Closed; Paused is mapped for sites that add it. Basic auth (key:secret) is accepted as well as token.",
+  "description": "HD Ticket create/read and internal agent comments over the Frappe REST API (/api/resource), verified live against Frappe 15.123.1 + Helpdesk 1.31.0 (B7 T16, 2026-10-21). raised_by is the customer when case.create gets customer_email (Helpdesk accepts an unknown email and creates no Contact), else the service user env.requester_id. Idempotency needs a unique custom field on HD Ticket (fieldname custom_agent_key); a second insert with the same key answers HTTP 417 UniqueValidationError, which maps to invalid_input (the dup_search before the insert is what prevents it). case.comment writes an HD Ticket Comment: internal, not a customer-visible reply (Helpdesk replies go through hd_ticket.reply_via_agent). Helpdesk 1.31 ships the statuses Open, Replied, Resolved and Closed; Paused is mapped for sites that add it. Basic auth (key:secret) is accepted as well as token. 1.32 adds the people and credential operations the IT-service-desk demo needs: party.list/read/create (HD User rows by email; party_id is the User name, i.e. the email; party.read also accepts credential_id as a fallback, so it can read back an X write whose inputs name the credential), party.update{disable} (PUT User enabled=0, keeping the row) and credential.reset (the site's password-reset email; credential_id is the User name/email and no password is ever set or stored). party.create and credential.reset declare an Idempotency-Key header, which Frappe ignores: a retried create can duplicate, so the step key is the guard. Verified live 2026-12-11 against the same site with a dedicated System Manager service user (User create and write are System Manager permissions in Frappe).",
   "system_class": "Helpdesk",
   "alt_transport": null,
-  "vendor_api_pin": "/api/resource (Frappe 15.123, Helpdesk 1.31)",
+  "vendor_api_pin": "/api/resource + /api/method (Frappe 15.123, Helpdesk 1.31)",
   "rate_limit_model": {
     "kind": "rps",
     "value": "site-dependent (Frappe Cloud plan or bench rate_limit; declare per instance)",
