@@ -2409,11 +2409,22 @@ async fn tick_lost_race_revokes_the_losing_token() {
     let (e, up) = reconcile_env().await;
     let t = Uuid::new_v4();
     common::insert_tenant(&e.owner, t, "Racer").await;
-    lock(&up.mock).mint_delay_ms = 400;
-    let (r1, r2) = tokio::join!(
-        agent_api::signup::provisioning::reconcile(&e.state),
-        agent_api::signup::provisioning::reconcile(&e.state),
-    );
+    // A fixed delay only makes the two passes overlap when the scheduler cooperates; under load the second
+    // pass can start after the winner stored and never reach the mint. A barrier releases both passes from
+    // the fake mint together, so both deterministically read licence_id NULL, mint, and race the store.
+    {
+        let mut g = lock(&up.mock);
+        g.mint_delay_ms = 0;
+        g.mint_barrier = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
+    }
+    let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            agent_api::signup::provisioning::reconcile(&e.state),
+            agent_api::signup::provisioning::reconcile(&e.state),
+        )
+    })
+    .await
+    .expect("both reconcile passes reach the fake mint");
     let stored = r1.unwrap().tenant_licences + r2.unwrap().tenant_licences;
     assert_eq!(stored, 1, "one pass stores");
     let lic: Option<String> = sqlx::query_scalar("SELECT licence_id FROM tenants WHERE id = $1")

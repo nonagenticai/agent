@@ -14,7 +14,7 @@ pub mod router_walk;
 pub mod state;
 pub mod strata_fake;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,6 +56,28 @@ struct DatabaseCleanup {
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+/// Completion signal for the process-wide cleanup worker: a test that asserts "the last environment removed
+/// its database" waits on the worker's own progress rather than polling a clock, so a deep full-suite backlog
+/// cannot turn a correct run red. Every worker completion wakes the waiters.
+struct DatabaseRemovals {
+    state: std::sync::Mutex<DatabaseRemovalState>,
+    done: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct DatabaseRemovalState {
+    /// Databases queued for `DROP DATABASE` but not yet attempted by the worker.
+    pending: HashSet<String>,
+    /// Databases the worker has attempted: `true` when the drop succeeded, `false` when it errored or timed out.
+    completed: HashMap<String, bool>,
+}
+
+static DATABASE_REMOVALS: std::sync::LazyLock<DatabaseRemovals> =
+    std::sync::LazyLock::new(|| DatabaseRemovals {
+        state: std::sync::Mutex::new(DatabaseRemovalState::default()),
+        done: std::sync::Condvar::new(),
+    });
+
 static DATABASE_CLEANUP: std::sync::LazyLock<DatabaseCleanup> = std::sync::LazyLock::new(|| {
     let (sender, receiver) = std::sync::mpsc::channel::<CleanupRequest>();
     let worker = std::thread::spawn(move || {
@@ -77,9 +99,18 @@ static DATABASE_CLEANUP: std::sync::LazyLock<DatabaseCleanup> = std::sync::LazyL
                 })
                 .await
             });
-            if !matches!(result, Ok(Ok(()))) {
+            let removed = matches!(result, Ok(Ok(())));
+            if !removed {
                 eprintln!("test database cleanup failed (no connection details printed)");
             }
+            let mut state = DATABASE_REMOVALS
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending.remove(&name);
+            state.completed.insert(name, removed);
+            drop(state);
+            DATABASE_REMOVALS.done.notify_all();
         }
     });
     // SAFETY: this callback uses only this process's cleanup queue, and cannot unwind across the C boundary.
@@ -117,7 +148,41 @@ impl Drop for TestDatabase {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
+            DATABASE_REMOVALS
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .insert(self.name.clone());
             let _ = sender.send((self.admin.clone(), self.name.clone()));
+        }
+    }
+}
+
+/// Wait until the process-wide cleanup worker has attempted `name`'s `DROP DATABASE`, returning whether the
+/// drop succeeded. The queue is shared by every test thread and binary in this process, so a deep backlog is
+/// normal; `idle_timeout` bounds each wake-up, not the whole wait, so only a worker that makes no progress at
+/// all fails the wait. The error carries the number of drops still queued (the backlog the caller names).
+pub fn wait_for_database_removal(
+    name: &str,
+    idle_timeout: std::time::Duration,
+) -> Result<bool, usize> {
+    let tracker = &*DATABASE_REMOVALS;
+    let mut state = tracker
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(&removed) = state.completed.get(name) {
+            return Ok(removed);
+        }
+        let (next, wait) = tracker
+            .done
+            .wait_timeout(state, idle_timeout)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state = next;
+        if wait.timed_out() {
+            return Err(state.pending.len());
         }
     }
 }
