@@ -2046,10 +2046,14 @@ fn stream_answer(
                     return Some((error_event(code), None));
                 }
                 Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
-                    let data = if citations.is_empty() {
+                    // Filter before deciding emptiness: a real answer can cite only platform-only sources
+                    // (`provenance: null`), which `public_citations` drops. The non-stream path filters first too,
+                    // so both must agree that "nothing survives" is the empty frame `{}`.
+                    let public = public_citations(&citations);
+                    let data = if public.is_empty() {
                         "{}".to_string()
                     } else {
-                        json!({ "citations": public_citations(&citations) }).to_string()
+                        json!({ "citations": public }).to_string()
                     };
                     return Some((Event::default().event("done").data(data), None));
                 }
@@ -2471,5 +2475,39 @@ mod tests {
         assert!(s.contains("event: done"), "{s}");
         assert!(s.contains("{}"), "{s}");
         assert!(!s.contains("citations"), "{s}");
+    }
+
+    /// The empty case when sources are present but none survives `public_citations` (platform-only hits carry
+    /// `provenance: null`, and a non-http(s) URL is unfollowable): the done frame is `{}`, never `{"citations":[]}`.
+    /// This is the exact disagreement the stream and non-stream paths had — the stream checked emptiness before
+    /// filtering.
+    #[tokio::test]
+    async fn an_answer_whose_sources_are_all_unfollowable_ends_with_an_empty_done() {
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+
+        let citations = json!([
+            {"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}},
+            {"title": "Platform hit", "provenance": null},
+            {"title": "No url at all"}
+        ]);
+        let events = futures_util::stream::iter(vec![Ok(BackendEvent::Done {
+            usage: None,
+            citations: citations.as_array().cloned().unwrap_or_default(),
+        })])
+        .boxed();
+        let body = stream_answer(events, Duration::from_secs(5))
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let s = String::from_utf8_lossy(&body);
+        assert!(s.contains("event: done"), "{s}");
+        assert!(s.contains("{}"), "sources present but none followable: {s}");
+        assert!(
+            !s.contains("citations"),
+            "no empty citations array on the wire: {s}"
+        );
     }
 }

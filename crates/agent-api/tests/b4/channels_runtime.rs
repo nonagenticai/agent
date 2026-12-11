@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use agent_api::interaction::{
-    BackendError, BackendEvent, InteractionBackend, InteractionRequest, InteractionResult, Message,
-    Party, Role, Scope as JobScope, collect,
+    BackendError, BackendEvent, ConversationRef, InteractionBackend, InteractionRequest,
+    InteractionResult, Message, Party, Role, Scope as JobScope, collect,
 };
 use agent_api::knowledge::analytics::ReplyGrounding;
 use agent_api::runtime::Env;
@@ -20,6 +20,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::common::conv::{self, Ctx, code};
 use crate::redis_env as r;
@@ -400,5 +401,142 @@ async fn any_tenant_prod_scope_runs_on_the_runtime_once_served() {
         c.backend.calls(),
         0,
         "the runtime answered, not the playground"
+    );
+}
+
+// ---- the citation SOURCE: the reply's `answer_grounding.sources` are read back into the answer's citations ------
+
+/// Plant an `api` conversation `conv` of the served scope holding customer message `ext`, an agent reply, and — when
+/// `sources` is `Some` — the reply's `answer_grounding` row. The customer message carries `external_id = ext`, so a
+/// request whose `id` is `ext` takes `runtime_turn`'s "already seen" branch and reads this reply (`reply_after`).
+async fn plant_answered_turn(c: &Ctx, conv: &str, ext: &str, sources: Option<serde_json::Value>) {
+    sqlx::query(
+        "INSERT INTO conversation (tenant_id, job_id, conversation_id, env, channel, customer_id, started_at) \
+         VALUES ($1, $2, $3, 'prod', 'api', 'cust-cite', now())",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(conv)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_conversation_refs \
+            (tenant_id, job_id, conversation_id, side, item_id, channel, external_id, route, updated_at) \
+         VALUES ($1, $2, $3, 'customer', NULL, 'api', $4, '{}', now())",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(conv)
+    .bind(conv)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, role, text, at_ms, external_id) \
+         VALUES ($1, $2, $3, 'customer', 'How long do refunds take?', 1, $4)",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(conv)
+    .bind(ext)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let reply: Uuid = sqlx::query_scalar(
+        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, role, author, text, at_ms) \
+         VALUES ($1, $2, $3, 'agent', 'agent', 'Refunds take 14 days.', 2) RETURNING message_id",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(conv)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    if let Some(sources) = sources {
+        sqlx::query(
+            "INSERT INTO answer_grounding \
+                (tenant_id, job_id, message_id, used_knowledge, citations, dont_know, sources, grounding) \
+             VALUES ($1, $2, $3, true, ARRAY['chunk-1'], false, $4, 'grounded')",
+        )
+        .bind(c.t)
+        .bind(c.job)
+        .bind(reply)
+        .bind(sources)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    }
+}
+
+/// The citations on the served runtime's `Done` event for `req` (`BACKEND.respond`, what the web chat answers with).
+async fn done_citations(c: &Ctx, req: InteractionRequest) -> Vec<serde_json::Value> {
+    let scope = job_scope(c);
+    let rt = RuntimeBackend::serving(&c.e.state, &scope, "prod")
+        .await
+        .expect("the prod scope is served");
+    let mut events = rt.respond(req);
+    while let Some(ev) = events.next().await {
+        if let Ok(BackendEvent::Done { citations, .. }) = ev {
+            return citations;
+        }
+    }
+    panic!("the stream ended without a Done");
+}
+
+fn seen_request(c: &Ctx, conv: &str, id: Uuid) -> InteractionRequest {
+    let mut req = InteractionRequest::new(
+        &job_scope(c),
+        vec![Message::text(Role::User, "How long do refunds take?")],
+    );
+    req.id = id;
+    req.channel = "web_chat".into();
+    req.party = Some(Party::customer("api:cite", None));
+    req.conversation = Some(ConversationRef {
+        channel: "api".into(),
+        id: conv.into(),
+        route: Default::default(),
+    });
+    req
+}
+
+/// FINDING: replacing the `SELECT sources FROM answer_grounding …` read in `runtime::backend::outcome` with an empty
+/// vec must break a test. This is that test: a reply whose grounding carries `provenance.source_url` produces a
+/// non-empty `done.citations` through the real read path (`RuntimeBackend::respond` → `runtime_turn` → `reply_after`
+/// → `outcome`), and a reply with no grounding row produces `done.citations: []`.
+#[tokio::test]
+async fn the_replys_grounding_sources_become_the_done_citations() {
+    let c = conv::setup_runtime(r::api_vars("t9c-cite").await).await;
+
+    // a reply that cited a blog source: the URL must ride back out of `answer_grounding.sources`
+    let cited = format!("conv-cite-{}", Uuid::new_v4().simple());
+    let id = Uuid::now_v7();
+    plant_answered_turn(
+        &c,
+        &cited,
+        &id.to_string(),
+        Some(json!([{
+            "title": "Refunds",
+            "excerpt": "customer data",
+            "provenance": {"source_url": "https://nonagentic.ai/blog/x"}
+        }])),
+    )
+    .await;
+    let citations = done_citations(&c, seen_request(&c, &cited, id)).await;
+    assert!(
+        citations
+            .iter()
+            .any(|s| s["provenance"]["source_url"] == "https://nonagentic.ai/blog/x"),
+        "the reply's grounding URL reached done.citations: {citations:?}"
+    );
+
+    // a reply with NO grounding row: the empty case, on the same read path
+    let bare = format!("conv-bare-{}", Uuid::new_v4().simple());
+    let id = Uuid::now_v7();
+    plant_answered_turn(&c, &bare, &id.to_string(), None).await;
+    let citations = done_citations(&c, seen_request(&c, &bare, id)).await;
+    assert!(
+        citations.is_empty(),
+        "no grounding row: done.citations is empty, not a stale answer's: {citations:?}"
     );
 }
