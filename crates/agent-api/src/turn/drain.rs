@@ -248,7 +248,7 @@ async fn turn(
     };
     // A2: a parked `input_required` question: this message is its answer, stored as state and never shown to the
     // request gate or the qualifier
-    if resume_input(st, bus, ctx, &conv, &design, &msgs).await? {
+    if resume_input(st, bus, ctx, &conv, &design, &msgs, caller.as_deref()).await? {
         return Ok(());
     }
     let text = msgs
@@ -496,20 +496,17 @@ async fn link_messages(
     Ok(())
 }
 
-/// The opted-in API key caller's own instructions stored for this turn (`state::CALLER_INSTRUCTIONS`,
-/// crate::runtime::backend::record_caller_instructions), if any: the `[caller]` section of the assembled system
-/// prompt. The value is the caller's own text and is never logged.
+/// The opted-in API key caller's own instructions stored for this turn (`state::CALLER_INSTRUCTIONS` with its
+/// [`state::CALLER_INSTRUCTIONS_OPTED`] marker, crate::runtime::backend::record_caller_instructions), if any: the
+/// `[caller]` section of the assembled system prompt. The value is the caller's own text and is never logged; a
+/// state without the trusted marker is not a caller section.
 async fn caller_instructions(
     conn: &mut sqlx::PgConnection,
     conversation: &str,
 ) -> ApiResult<Option<String>> {
-    let values = state::load(conn, conversation).await?;
-    Ok(values
-        .get(state::CALLER_INSTRUCTIONS)
-        .and_then(|v| match v {
-            state::StateValue::Value(s) if !s.trim().is_empty() => Some(s.clone()),
-            _ => None,
-        }))
+    Ok(state::caller_instructions(
+        &state::load(conn, conversation).await?,
+    ))
 }
 
 /// A P1 handover verdict (reason `gate_blocked` | `gate_unavailable`, D94): the case of the turn's messages with
@@ -1053,6 +1050,7 @@ async fn resume_input(
     conv: &store::Conv,
     design: &RuntimeDesign,
     msgs: &[(Uuid, String)],
+    caller: Option<&str>,
 ) -> ApiResult<bool> {
     let Some(pause) = take_input(bus, &conv.id).await? else {
         return Ok(false);
@@ -1115,7 +1113,8 @@ async fn resume_input(
         .clone()
         .unwrap_or_else(|| msgs[0].0.to_string());
     save_draft(bus, &conv.id, None).await?;
-    let prompt = prompt::assemble(&design.into(), Some(&conv.channel), None);
+    // the same state as the turn's own prompt: an opted-in caller's section is included here too
+    let prompt = prompt::assemble_with_caller(&design.into(), Some(&conv.channel), None, caller);
     let d = Draft {
         context_space: pause.context_space.clone(),
         slots: pause.slots.clone(),

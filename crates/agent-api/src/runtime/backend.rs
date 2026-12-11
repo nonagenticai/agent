@@ -705,23 +705,18 @@ async fn record_caller(
 const MAX_CALLER_INSTRUCTIONS: usize = 8000;
 
 /// An opted-in API key caller's own instructions (the job's `caller_instructions` setting): the current turn's
-/// `[caller]` section, read by the drain and the assistant when they assemble the system prompt. Per turn: a turn
-/// that carries none (or is not opted in) clears the value, so a later turn of the same conversation never inherits
-/// it. Only the caller's text is stored, never logged.
-async fn record_caller_instructions(
+/// `[caller]` section, read by the drain and the assistant when they assemble the system prompt. This seam is the
+/// only writer: it stores the text with the trusted [`conv_state::CALLER_INSTRUCTIONS_OPTED`] marker (both reserved,
+/// so a tool cannot produce them), and every turn that is not an opted-in caller turn — a key caller without the
+/// setting, any other caller — clears both, so a later turn of the same conversation never inherits it. Only the
+/// caller's text is stored, never logged.
+pub async fn record_caller_instructions(
     tx: &mut PgConnection,
     conversation_id: &str,
     req: &InteractionRequest,
 ) -> ApiResult<()> {
-    // an opted-in key caller (whatever party it names) writes; a key caller's other turns clear a stale value;
-    // every other runtime caller keeps its instructions ignored (D108)
-    let api_key_caller = req
-        .party
-        .as_ref()
-        .is_some_and(|p| p.role == PartyRole::System && p.id.starts_with("api:"));
-    if !api_key_caller && !req.caller_instructions {
-        return Ok(());
-    }
+    // `caller_instructions` is set only by the key guard (crate::interaction::apikeys::JobCaller::stamp) for an
+    // opted-in API key caller; anything else clears a stale value (D108 keeps its instructions ignored)
     let text = if req.caller_instructions {
         req.instructions
             .as_deref()
@@ -752,13 +747,27 @@ async fn record_caller_instructions(
                 None,
             )
             .await?;
+            conv_state::put_value(
+                &mut *tx,
+                conversation_id,
+                conv_state::CALLER_INSTRUCTIONS_OPTED,
+                "1",
+                "interaction",
+                None,
+            )
+            .await?;
         }
         None => {
-            sqlx::query("DELETE FROM conversation_state WHERE conversation_id = $1 AND key = $2")
-                .bind(conversation_id)
-                .bind(conv_state::CALLER_INSTRUCTIONS)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "DELETE FROM conversation_state WHERE conversation_id = $1 AND key = ANY($2)",
+            )
+            .bind(conversation_id)
+            .bind(vec![
+                conv_state::CALLER_INSTRUCTIONS,
+                conv_state::CALLER_INSTRUCTIONS_OPTED,
+            ])
+            .execute(&mut *tx)
+            .await?;
         }
     }
     Ok(())

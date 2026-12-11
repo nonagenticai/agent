@@ -2006,16 +2006,11 @@ impl<P: ProcedureSource> Orchestrator<P> {
         // the conversation, the customer's words and the model binding in one short transaction
         let (mut tx, job, design) = self.design().await?;
         let conv = store::conversation(&mut tx, &req.conversation_id).await?;
-        // an opted-in API key caller's own instructions for this turn (crate::runtime::backend::record_caller_instructions)
-        let caller = crate::conversations::state::load(&mut tx, &req.conversation_id)
-            .await?
-            .get(crate::conversations::state::CALLER_INSTRUCTIONS)
-            .and_then(|v| match v {
-                crate::conversations::state::StateValue::Value(s) if !s.trim().is_empty() => {
-                    Some(s.clone())
-                }
-                _ => None,
-            });
+        // an opted-in API key caller's own instructions for this turn (crate::runtime::backend::record_caller_instructions):
+        // only with the seam's trusted marker, never from a tool-written or stale key
+        let caller = crate::conversations::state::caller_instructions(
+            &crate::conversations::state::load(&mut tx, &req.conversation_id).await?,
+        );
         let text = assistant_turn::customer_text(&mut tx, req).await?;
         let audience: String = sqlx::query_scalar("SELECT audience FROM jobs WHERE id = $1")
             .bind(job.id)
