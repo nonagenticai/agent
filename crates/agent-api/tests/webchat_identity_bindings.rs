@@ -292,6 +292,64 @@ async fn set_env(c: &Ctx, env: &str) {
         .unwrap();
 }
 
+/// An email-shaped customer ref signs that email into the assertion, so KYC resolves the party from
+/// `party.list.email`; a plain label signs none.
+#[tokio::test]
+async fn a_test_session_carries_the_customers_email_only_when_the_ref_is_email_shaped() {
+    use agent_api::conversations::webchat_identity;
+    let c = conv::setup().await;
+    set_env(&c, "test").await;
+    let (st, b) = put_settings(
+        &c,
+        json!({"allowed_origins": ["https://shop.example"], "identity": identity("hs256")}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let (st, b) = rotate(&c, "").await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let key = webchat_identity::HsKey {
+        kid: b["kid"].as_str().unwrap().to_string(),
+        secret: b["secret"].as_str().unwrap().to_string(),
+    };
+    // the route's own construction path: settings.identity -> IdentitySettings
+    let settings: webchat_identity::IdentitySettings =
+        serde_json::from_value(identity("hs256")).unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+
+    let (st, b) = test_session(&c, "u-int", "ada@customer.example").await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let token = b["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#assertion=")
+        .unwrap()
+        .1
+        .to_string();
+    let a = webchat_identity::verify(&settings, c.wc, std::slice::from_ref(&key), &token, now())
+        .expect("the admin's own test assertion verifies");
+    assert_eq!(a.sub, "ada@customer.example");
+    assert_eq!(a.email.as_deref(), Some("ada@customer.example"));
+
+    let (st, b) = test_session(&c, "u-int", "cust-1001").await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let token = b["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#assertion=")
+        .unwrap()
+        .1
+        .to_string();
+    let a = webchat_identity::verify(&settings, c.wc, std::slice::from_ref(&key), &token, now())
+        .expect("the admin's own test assertion verifies");
+    assert_eq!(a.sub, "cust-1001");
+    assert_eq!(a.email, None, "a plain label signs no email");
+}
+
 #[tokio::test]
 async fn test_session_is_refused_for_a_wrong_role_a_live_channel_and_missing_identity() {
     let c = conv::setup().await;
