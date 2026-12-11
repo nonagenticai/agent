@@ -55,9 +55,17 @@ pub mod usage;
 pub mod users;
 pub mod validation;
 
+/// The public listener's router. `/api/internal/*` is also mounted here unless [`router_with`] is told otherwise.
+pub fn router(st: AppState) -> Router {
+    router_with(st, true)
+}
+
 /// Every route. The `/api/signup-approvals` routes exist only while early-access signup is on; while it is
 /// dark they are the unknown-route 404, so the app can deploy before the intake is live.
-pub fn router(st: AppState) -> Router {
+///
+/// `internal_public`: also mount [`internal_routes`] here (the edge and the publish trigger reach the public
+/// listener today, and a deployment flips it off only after it calls `AGENT_INTERNAL_BIND`).
+pub fn router_with(st: AppState, internal_public: bool) -> Router {
     let mut r = Router::new()
         .merge(health::routes())
         .merge(usage::routes())
@@ -97,7 +105,6 @@ pub fn router(st: AppState) -> Router {
         .merge(crate::interaction::apikeys::routes())
         .merge(crate::voice::routes::routes())
         .merge(crate::conversations::routes::routes())
-        .merge(crate::conversations::internal::routes())
         .merge(crate::support::routes::routes())
         .merge(chat::routes())
         .merge(chat_profile::routes())
@@ -125,7 +132,30 @@ pub fn router(st: AppState) -> Router {
     if st.signup.is_some() {
         r = r.merge(signups::routes());
     }
+    if internal_public {
+        r = r.merge(internal_routes());
+    }
     r.fallback(crate::error::fallback)
+        .method_not_allowed_fallback(crate::error::method_not_allowed)
+        .layer(axum::middleware::from_fn(crate::observability::http_layer))
+        .with_state(st)
+}
+
+/// Everything under `/api/internal/*`: the edge seam (channel bindings, inbound, staff, web chat sessions and
+/// attachments) and the publish trigger. Each route carries its own bearer gate (`EDGE_INTERNAL_KEY`,
+/// `KNOWLEDGE_REFRESH_KEY`); this router adds none.
+fn internal_routes() -> Router<AppState> {
+    Router::new()
+        .merge(crate::conversations::internal::routes())
+        .merge(sources::internal_routes())
+}
+
+/// The internal listener (`AGENT_INTERNAL_BIND`): only `/api/internal/*`, for a cluster Service the ingress does
+/// not route — the edge's one shared bearer is then unreachable from the Internet. A deployment mounts it here,
+/// points the edge at it, and only then sets `AGENT_INTERNAL_PUBLIC=false`.
+pub fn internal_router(st: AppState) -> Router {
+    internal_routes()
+        .fallback(crate::error::fallback)
         .method_not_allowed_fallback(crate::error::method_not_allowed)
         .layer(axum::middleware::from_fn(crate::observability::http_layer))
         .with_state(st)
