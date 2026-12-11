@@ -22,13 +22,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Keys the platform writes from the channel/caller; a declaration may read them, never produce them.
-pub const RESERVED_KEYS: [&str; 7] = [
+pub const RESERVED_KEYS: [&str; 9] = [
     "subject",
     "email",
     "name",
     "channel_subject",
     "caller",
     "caller_label",
+    "caller_instructions",
+    "caller_instructions_opted",
     "identity_source",
 ];
 
@@ -768,7 +770,14 @@ mod tests {
                 .code,
             "unknown_operation"
         );
-        for k in ["subject", "email", "caller", "identity_source"] {
+        for k in [
+            "subject",
+            "email",
+            "caller",
+            "caller_instructions",
+            "caller_instructions_opted",
+            "identity_source",
+        ] {
             let p = ToolPolicy {
                 outputs: BTreeMap::from([("f".into(), out(k))]),
                 ..Default::default()

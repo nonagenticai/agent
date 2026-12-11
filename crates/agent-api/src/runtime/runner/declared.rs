@@ -536,6 +536,14 @@ impl Runner {
         let (ident, ordinary): (Vec<&Produced>, Vec<&Produced>) = produced
             .iter()
             .partition(|p| crate::runtime::declared::IDENTITY_KEYS.contains(&p.key.as_str()));
+        // a reserved key is the platform's (crate::runtime::declared::RESERVED_KEYS): validate_policy refuses one at
+        // declaration, and a stored declaration made before the key was reserved must not write it at run time either
+        if let Some(p) = ordinary
+            .iter()
+            .find(|p| crate::runtime::declared::RESERVED_KEYS.contains(&p.key.as_str()))
+        {
+            return Err(("reserved_key", p.key.clone()));
+        }
         if !ident.is_empty() {
             // a policy can never declare these (validate_policy refuses them): this is a stored declaration the
             // platform cannot honour, never a way for a tool to become a person

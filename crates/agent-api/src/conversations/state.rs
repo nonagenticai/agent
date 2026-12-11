@@ -32,6 +32,15 @@ pub const CHANNEL_SUBJECT: &str = "channel_subject";
 pub const CALLER: &str = "caller";
 /// The API key's label.
 pub const CALLER_LABEL: &str = "caller_label";
+/// An opted-in API key caller's own instructions for the current turn (the job's `caller_instructions` setting let
+/// them through, crate::interaction::apikeys): the runtime's assembled system prompt adds them. Per turn, and only
+/// while the request carries them.
+pub const CALLER_INSTRUCTIONS: &str = "caller_instructions";
+/// The trusted marker beside [`CALLER_INSTRUCTIONS`]: written (`"1"`) only by the interaction seam
+/// (crate::runtime::backend::record_caller_instructions) for an opted-in caller's turn and cleared with it. Both
+/// keys are reserved, so no tool can produce the `[caller]` section; a reader that finds instructions without this
+/// marker ignores them.
+pub const CALLER_INSTRUCTIONS_OPTED: &str = "caller_instructions_opted";
 /// The latest `callback_url` of an async `/interactions` request on the conversation (validated at intake, read from
 /// its `interaction_deliveries` row): where a task message the relay posts later reaches an API caller.
 pub const CALLBACK_URL: &str = "callback_url";
@@ -122,6 +131,8 @@ pub fn is_reserved(key: &str) -> bool {
             | CHANNEL_SUBJECT
             | CALLER
             | CALLER_LABEL
+            | CALLER_INSTRUCTIONS
+            | CALLER_INSTRUCTIONS_OPTED
             | IDENTITY_SOURCE
             | IDENTITY_STRENGTH
             | CALLBACK_URL
@@ -171,6 +182,25 @@ impl StateValue {
 /// A row is live while it has no expiry or the expiry is in the future.
 pub fn is_live(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     expires_at.is_none_or(|e| e > now)
+}
+
+/// The opted-in API key caller's instructions of this state map, only when the trusted marker
+/// [`CALLER_INSTRUCTIONS_OPTED`] is present: the seam writes both keys for an opted-in turn and clears both
+/// otherwise (crate::runtime::backend::record_caller_instructions). Instructions without the marker — a stale row
+/// or a pre-reservation tool write — are never a caller section.
+pub fn caller_instructions(values: &BTreeMap<String, StateValue>) -> Option<String> {
+    if values
+        .get(CALLER_INSTRUCTIONS_OPTED)
+        .and_then(StateValue::as_value)
+        != Some("1")
+    {
+        return None;
+    }
+    values
+        .get(CALLER_INSTRUCTIONS)
+        .and_then(StateValue::as_value)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
 }
 
 /// The verified customer of a state map: `subject` present (a plain value) with `identity_source` one of
@@ -658,6 +688,8 @@ mod tests {
             CHANNEL_SUBJECT,
             CALLER,
             CALLER_LABEL,
+            CALLER_INSTRUCTIONS,
+            CALLER_INSTRUCTIONS_OPTED,
             IDENTITY_SOURCE,
             IDENTITY_STRENGTH,
             FR_PROJECT_ID,
@@ -668,6 +700,34 @@ mod tests {
             assert!(is_reserved(k) && valid_key(k));
         }
         assert!(!is_reserved("auth_token"));
+    }
+
+    #[test]
+    fn caller_instructions_need_the_trusted_marker() {
+        let text = map(&[(CALLER_INSTRUCTIONS, v("tenant design text"))]);
+        assert_eq!(
+            caller_instructions(&text),
+            None,
+            "a stale key is not a caller"
+        );
+        let marked = map(&[
+            (CALLER_INSTRUCTIONS, v("tenant design text")),
+            (CALLER_INSTRUCTIONS_OPTED, v("1")),
+        ]);
+        assert_eq!(
+            caller_instructions(&marked).as_deref(),
+            Some("tenant design text")
+        );
+        let blank = map(&[
+            (CALLER_INSTRUCTIONS, v("  ")),
+            (CALLER_INSTRUCTIONS_OPTED, v("1")),
+        ]);
+        assert_eq!(caller_instructions(&blank), None);
+        let secret = map(&[
+            (CALLER_INSTRUCTIONS, StateValue::Secret),
+            (CALLER_INSTRUCTIONS_OPTED, v("1")),
+        ]);
+        assert_eq!(caller_instructions(&secret), None, "never open a secret");
     }
 
     #[test]

@@ -3,11 +3,20 @@
 //! container for this binary).
 use crate::common;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use agent_api::conversations::{state as conv_state, store};
+use agent_api::design::CaseDesign;
+use agent_api::interaction::apikeys::{self, JobCaller};
+use agent_api::interaction::shapes::chat_completions;
 use agent_api::interaction::{
-    BackendError, BackendEvent, InteractionBackend, InteractionRequest, Usage,
+    BackendError, BackendEvent, ConversationRef, InteractionBackend, InteractionRequest, Message,
+    Party, Role, Scope, Usage,
 };
+use agent_api::runtime::backend::record_caller_instructions;
+use agent_api::runtime::prompt;
+use agent_model::compile::Selection;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestEnv, insert_tenant, insert_user, json, person, send};
@@ -477,4 +486,405 @@ async fn unconfigured_backend_is_409_provider_not_configured_sync_and_before_the
             "{uri}: {b}"
         );
     }
+}
+
+// ---- LAYAPROMPT: an opted-in API-key caller supplies the turn prompt, gates still run ------------------------------
+
+/// A key caller of `faq_agent` with the job's opt-in flag.
+fn keyed_caller(caller_instructions: bool) -> JobCaller {
+    JobCaller {
+        tenant: Uuid::new_v4(),
+        job_id: Uuid::new_v4(),
+        job_key: "faq_agent".into(),
+        key: Some(Uuid::new_v4()),
+        caller_instructions,
+    }
+}
+
+/// A chat-completions body through the shape and the guard's stamping, as the route does it.
+fn translated(job: &JobCaller, v: Value) -> InteractionRequest {
+    let body: chat_completions::ChatBody = serde_json::from_value(v).unwrap();
+    let mut t = chat_completions::to_request(body, &Scope::from(job), "api".into()).unwrap();
+    job.stamp(&mut t.req);
+    t.req
+}
+
+/// The assembled turn system message of an empty design, plus `caller`'s section when any.
+fn turn_prompt(caller: Option<&str>) -> prompt::SystemMessage {
+    let case = CaseDesign::Live { release_id: None };
+    let sel = Selection::default();
+    let snap = prompt::Snapshot {
+        case: &case,
+        selection: &sel,
+        instructions: &[],
+        refinements: &[],
+        template_errors: &[],
+    };
+    prompt::assemble_with_caller(&snap, None, None, caller)
+}
+
+/// An env from [`setup`], plus an API key of `faq_agent` (inserted directly) and, when `caller_instructions`, the
+/// job's `settings.caller_instructions` opt-in. Returns the key's secret.
+async fn setup_keyed(caller_instructions: bool) -> (TestEnv, String) {
+    let e = setup(Some(Arc::new(Hello::default()))).await;
+    let (job_id, tenant): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id, tenant_id FROM jobs WHERE key = 'faq_agent'")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    if caller_instructions {
+        sqlx::query(
+            "UPDATE jobs SET settings = jsonb_build_object('caller_instructions', true) WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+    let secret = apikeys::new_secret().unwrap();
+    let prefix: String = secret.chars().take(10).collect();
+    sqlx::query(
+        "INSERT INTO job_api_keys (id, tenant_id, job_id, label, prefix, key_hash, created_by) \
+         VALUES ($1, $2, $3, 'bot', $4, $5, 'test')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(job_id)
+    .bind(&prefix)
+    .bind(apikeys::hash(&secret))
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    (e, secret)
+}
+
+fn keyed_chat(secret: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(CHAT)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// @verify=LAYAPROMPT-1: an opted-in job keeps the caller's system message and the request is still a runtime
+/// (P1 gate) turn, never the playground. The assembled prompt carries the instructions as its `[caller]` section.
+#[tokio::test]
+async fn layaprompt_1_an_opted_in_api_key_supplies_the_turn_prompt_and_the_gate_path_runs() {
+    let (e, secret) = setup_keyed(true).await;
+    let body = json!({"messages": [
+        {"role": "system", "content": "X"},
+        {"role": "user", "content": "hi"}
+    ]});
+    // the guard accepts the key and the request takes the runtime (P1 gate) path: no live release is 409 job_not_live
+    let (s, b) = send(&e.app, keyed_chat(&secret, body.clone())).await;
+    assert_eq!(
+        (s, b["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("job_not_live")),
+        "{b}"
+    );
+    // the same shape at the seam: the system message is kept and reaches the assembled prompt
+    let job = keyed_caller(true);
+    let req = translated(&job, body);
+    assert_eq!(req.instructions.as_deref(), Some("X"));
+    assert!(req.caller_instructions);
+    assert!(
+        agent_api::interaction::is_runtime_caller(&req),
+        "the runtime (and its P1 gate) answers, never the playground"
+    );
+    let m = turn_prompt(req.instructions.as_deref());
+    assert!(m.content().contains("[caller]\nX"), "{}", m.content());
+}
+
+/// @verify=LAYAPROMPT-2: without the setting the caller's system message is dropped and behaviour is unchanged.
+#[test]
+fn layaprompt_2_without_the_setting_the_caller_system_message_is_ignored() {
+    let job = keyed_caller(false);
+    let req = translated(
+        &job,
+        json!({"messages": [
+            {"role": "system", "content": "X"},
+            {"role": "user", "content": "hi"}
+        ]}),
+    );
+    assert!(req.instructions.is_none());
+    assert!(!req.caller_instructions);
+    assert!(agent_api::interaction::is_runtime_caller(&req));
+    assert_eq!(turn_prompt(req.instructions.as_deref()).content(), "");
+}
+
+/// @verify=LAYAPROMPT-3: a member-token call keeps its instructions and skips the runtime gates exactly as before.
+#[tokio::test]
+async fn layaprompt_3_a_member_keeps_instructions_and_skips_the_gates() {
+    let hello = Arc::new(Hello::default());
+    let e = setup(Some(hello.clone())).await;
+    let (s, b) = send(
+        &e.app,
+        post(
+            CHAT,
+            json!({"messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let seen = hello.last.lock().unwrap().clone().unwrap();
+    assert_eq!(seen.instructions.as_deref(), Some("be brief"));
+    assert!(!seen.caller_instructions);
+    assert!(
+        !agent_api::interaction::is_runtime_caller(&seen),
+        "a member without a party is the staff playground"
+    );
+}
+
+// ---- LAYAPROMPT seam proofs: the settings query, the reserved state key, the marker-gated read -------------------
+
+/// The real job guard (`JobCaller::from_request_parts` → `by_key`, with its `jobs.settings` query) behind a test
+/// route that returns what the guard read and stamped (`caller_instructions`, the kept instructions), not a 409
+/// that hides it.
+async fn probe_caller(
+    caller: JobCaller,
+    axum::Json(body): axum::Json<chat_completions::ChatBody>,
+) -> axum::Json<Value> {
+    let mut t = chat_completions::to_request(body, &Scope::from(&caller), "api".into()).unwrap();
+    caller.stamp(&mut t.req);
+    axum::Json(json!({
+        "caller_instructions": caller.caller_instructions,
+        "key": caller.key.is_some(),
+        "party": t.req.party.as_ref().map(|p| p.id.clone()),
+        "instructions": t.req.instructions,
+        "stamped": t.req.caller_instructions,
+    }))
+}
+
+fn probe_app(state: agent_api::state::AppState) -> axum::Router {
+    axum::Router::new()
+        .route("/api/jobs/{job}/probe", axum::routing::post(probe_caller))
+        .with_state(state)
+}
+
+fn probe_req(secret: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/jobs/faq_agent/probe")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// @verify=LAYAPROMPT-4: the opt-in is the job's `settings.caller_instructions`, read by the key guard (`by_key`):
+/// true keeps the caller's system message and stamps the request; absent or false drops it. Asserting the returned
+/// value, not a 409: deleting the settings query (always false) or the stamp's drop fails this test.
+#[tokio::test]
+async fn layaprompt_4_by_key_reads_the_setting_and_stamp_keeps_or_drops_the_instructions() {
+    let (e, secret) = setup_keyed(true).await;
+    let app = probe_app(e.state.clone());
+    let body = || {
+        json!({"messages": [
+            {"role": "system", "content": "X"},
+            {"role": "user", "content": "hi"}
+        ]})
+    };
+    let (s, b) = send(&app, probe_req(&secret, body())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        (b["caller_instructions"].as_bool(), b["key"].as_bool()),
+        (Some(true), Some(true)),
+        "{b}"
+    );
+    assert_eq!(b["instructions"].as_str(), Some("X"), "{b}");
+    assert_eq!(b["stamped"].as_bool(), Some(true), "{b}");
+    assert!(
+        b["party"].as_str().is_some_and(|p| p.starts_with("api:")),
+        "{b}"
+    );
+    for settings in ["{}", r#"{"caller_instructions": false}"#] {
+        sqlx::query("UPDATE jobs SET settings = $1::jsonb WHERE key = 'faq_agent'")
+            .bind(settings)
+            .execute(&e.owner)
+            .await
+            .unwrap();
+        let (s, b) = send(&app, probe_req(&secret, body())).await;
+        assert_eq!(s, StatusCode::OK, "{settings}: {b}");
+        assert_eq!(
+            b["caller_instructions"].as_bool(),
+            Some(false),
+            "{settings}: {b}"
+        );
+        assert_eq!(b["instructions"], Value::Null, "{settings}: {b}");
+        assert_eq!(b["stamped"].as_bool(), Some(false), "{settings}: {b}");
+    }
+}
+
+async fn caller_job(e: &TestEnv) -> (Uuid, Uuid) {
+    sqlx::query_as("SELECT id, tenant_id FROM jobs WHERE key = 'faq_agent'")
+        .fetch_one(&e.owner)
+        .await
+        .unwrap()
+}
+
+/// The intake seam of one request: the job-scoped transaction `record_caller_instructions` runs in.
+async fn seam(
+    e: &TestEnv,
+    tenant: Uuid,
+    job_id: Uuid,
+    conversation: &str,
+    req: &InteractionRequest,
+) {
+    let mut tx = store::begin_job(&e.state.db, tenant, job_id).await.unwrap();
+    record_caller_instructions(&mut tx, conversation, req)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn state_of(
+    e: &TestEnv,
+    tenant: Uuid,
+    job_id: Uuid,
+    conversation: &str,
+) -> BTreeMap<String, conv_state::StateValue> {
+    let mut tx = store::begin_job(&e.state.db, tenant, job_id).await.unwrap();
+    let values = conv_state::load(&mut tx, conversation).await.unwrap();
+    tx.commit().await.unwrap();
+    values
+}
+
+/// @verify=LAYAPROMPT-5: the seam stores the caller's text only with the trusted marker, and every non-opted turn
+/// clears both keys. Deleting `record_caller_instructions` (or its write/clear) fails this test.
+#[tokio::test]
+async fn layaprompt_5_the_seam_writes_and_clears_the_caller_state() {
+    let e = setup(Some(Arc::new(Hello::default()))).await;
+    let (job_id, tenant) = caller_job(&e).await;
+    let scope = Scope {
+        tenant,
+        job_id,
+        job_key: "faq_agent".into(),
+    };
+    let mut tx = store::begin_job(&e.state.db, tenant, job_id).await.unwrap();
+    let conv = store::upsert_customer_conversation(
+        &mut tx,
+        job_id,
+        "api",
+        &ConversationRef {
+            channel: "api".into(),
+            id: Uuid::new_v4().to_string(),
+            route: BTreeMap::new(),
+        },
+        "api:key-1",
+        None,
+        "prod",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut req = InteractionRequest::new(&scope, vec![Message::text(Role::User, "hi")]);
+    req.party = Some(Party::system("api:key-1"));
+
+    // an opted-in caller's turn writes the text and the marker, and the prompt carries the section
+    req.caller_instructions = true;
+    req.instructions = Some("X".into());
+    seam(&e, tenant, job_id, &conv.id, &req).await;
+    let vals = state_of(&e, tenant, job_id, &conv.id).await;
+    assert_eq!(
+        vals.get(conv_state::CALLER_INSTRUCTIONS)
+            .and_then(conv_state::StateValue::as_value),
+        Some("X")
+    );
+    assert_eq!(
+        vals.get(conv_state::CALLER_INSTRUCTIONS_OPTED)
+            .and_then(conv_state::StateValue::as_value),
+        Some("1")
+    );
+    assert_eq!(conv_state::caller_instructions(&vals).as_deref(), Some("X"));
+    assert!(
+        turn_prompt(conv_state::caller_instructions(&vals).as_deref())
+            .content()
+            .contains("[caller]\nX")
+    );
+
+    // the same key caller without the opt-in clears both keys
+    req.caller_instructions = false;
+    req.instructions = None;
+    seam(&e, tenant, job_id, &conv.id, &req).await;
+    let vals = state_of(&e, tenant, job_id, &conv.id).await;
+    assert!(conv_state::caller_instructions(&vals).is_none());
+    for key in [
+        conv_state::CALLER_INSTRUCTIONS,
+        conv_state::CALLER_INSTRUCTIONS_OPTED,
+    ] {
+        assert!(!vals.contains_key(key), "{key} survived a non-opted turn");
+    }
+
+    // so does any other caller's turn (a customer party cannot inherit a caller's section)
+    req.caller_instructions = true;
+    req.instructions = Some("Y".into());
+    seam(&e, tenant, job_id, &conv.id, &req).await;
+    assert!(
+        conv_state::caller_instructions(&state_of(&e, tenant, job_id, &conv.id).await).is_some()
+    );
+    req.party = Some(Party::customer("cust-1", None));
+    req.caller_instructions = false;
+    req.instructions = Some("ignored".into());
+    seam(&e, tenant, job_id, &conv.id, &req).await;
+    let vals = state_of(&e, tenant, job_id, &conv.id).await;
+    assert!(conv_state::caller_instructions(&vals).is_none());
+    assert!(
+        !turn_prompt(conv_state::caller_instructions(&vals).as_deref())
+            .content()
+            .contains("[caller]")
+    );
+}
+
+/// @verify=LAYAPROMPT-6: a caller key in conversation state without the trusted marker — a stale row, or what a
+/// tool could write before the key was reserved — produces no `[caller]` section. Deleting either state read's gate
+/// fails this test.
+#[tokio::test]
+async fn layaprompt_6_a_caller_key_without_the_marker_is_not_a_caller_section() {
+    let e = setup(None).await;
+    let (job_id, tenant) = caller_job(&e).await;
+    let mut tx = store::begin_job(&e.state.db, tenant, job_id).await.unwrap();
+    let conv = store::upsert_customer_conversation(
+        &mut tx,
+        job_id,
+        "api",
+        &ConversationRef {
+            channel: "api".into(),
+            id: Uuid::new_v4().to_string(),
+            route: BTreeMap::new(),
+        },
+        "api:key-2",
+        None,
+        "prod",
+    )
+    .await
+    .unwrap();
+    conv_state::put_value(
+        &mut tx,
+        &conv.id,
+        conv_state::CALLER_INSTRUCTIONS,
+        "tenant-authored design text",
+        "tool:leak",
+        None,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let vals = state_of(&e, tenant, job_id, &conv.id).await;
+    assert_eq!(
+        vals.get(conv_state::CALLER_INSTRUCTIONS)
+            .and_then(conv_state::StateValue::as_value),
+        Some("tenant-authored design text"),
+        "the stale row is present"
+    );
+    assert_eq!(conv_state::caller_instructions(&vals), None);
+    assert!(
+        !turn_prompt(conv_state::caller_instructions(&vals).as_deref())
+            .content()
+            .contains("[caller]")
+    );
 }

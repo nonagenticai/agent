@@ -21,9 +21,11 @@
 //! 3. the channel constraints: the sections of the job's `channel=<c>` dimension layers, only for the turn's
 //!    channel `c`. The fold keeps one view per channel (`FoldedInstruction::view`): a channel layer's `replace` or
 //!    tombstone changes only its own channel's view of the slot;
-//! 4. a caller's task ([`SystemMessage::with_task`], `[task <key>]`: the qualifier's answer contract, the
+//! 4. an opted-in API-key caller's own instructions ([`assemble_with_caller`], `[caller]`: `None` for every other
+//!    caller, so D108 stands);
+//! 5. a caller's task ([`SystemMessage::with_task`], `[task <key>]`: the qualifier's answer contract, the
 //!    assistant's tool rules, T7's answer synthesis);
-//! 5. the retrieved passages, when the caller has any ([`Passage`], `[passages]`), each line opened by its
+//! 6. the retrieved passages, when the caller has any ([`Passage`], `[passages]`), each line opened by its
 //!    citation id.
 //!
 //! **Markers cannot be forged.** Template text is platform-authored; tenant text and passages are not: every line of
@@ -146,6 +148,8 @@ pub enum SectionKind {
     Tenant,
     /// A `channel=<c>` dimension layer of the turn's channel.
     Channel,
+    /// An opted-in caller's own instructions ([`assemble_with_caller`]).
+    Caller,
     /// A caller's task ([`SystemMessage::with_task`]).
     Task,
     /// The retrieved passages.
@@ -349,11 +353,25 @@ fn tenant_version(case: &CaseDesign) -> String {
 }
 
 /// Assemble the ONE system message of `snapshot` for a turn on `channel` (the conversation's channel; `None` = no
-/// channel constraints), with the retrieved `passages` when the caller has any (module docs).
+/// channel constraints), with the retrieved `passages` when the caller has any (module docs). No caller instructions.
 pub fn assemble(
     snapshot: &Snapshot<'_>,
     channel: Option<&str>,
     passages: Option<&[Passage]>,
+) -> SystemMessage {
+    assemble_with_caller(snapshot, channel, passages, None)
+}
+
+/// [`assemble`], plus an opted-in API-key caller's own `instructions` (the job's `caller_instructions` setting,
+/// crate::interaction::apikeys): when present they become a `[caller]` section after the design's layers and before
+/// the task and the passages. The caller text is not platform-authored, so every line that opens with `[` is escaped
+/// exactly like tenant text — it cannot forge a section. The rest of the message (layers, tenant, channel) is
+/// unchanged, so the job design, tools and gates still apply.
+pub fn assemble_with_caller(
+    snapshot: &Snapshot<'_>,
+    channel: Option<&str>,
+    passages: Option<&[Passage]>,
+    caller: Option<&str>,
 ) -> SystemMessage {
     // D8: tenants refine tone / escalation / format only; a refined slot leaves the template's sections out
     let refined: BTreeMap<&str, &Refinement> = snapshot
@@ -442,6 +460,15 @@ pub fn assemble(
             .filter(|g| g.place.channel.is_some())
             .map(|g| section(SectionKind::Channel, g)),
     );
+
+    // an opted-in caller's own instructions: after the design's layers, before the task and the passages
+    if let Some(text) = caller.map(str::trim).filter(|t| !t.is_empty()) {
+        sections.push(Section {
+            kind: SectionKind::Caller,
+            marker: "[caller]".to_owned(),
+            text: defang(text),
+        });
+    }
 
     if let Some(ps) = passages.filter(|ps| !ps.is_empty()) {
         let lines: Vec<String> = ps

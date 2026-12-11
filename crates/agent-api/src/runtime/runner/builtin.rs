@@ -354,7 +354,9 @@ async fn resolve_chat(
 }
 
 /// The chat-completions body of one answer: the ONE system message (the design's layers for `channel`, the
-/// `[task answer]`, the numbered passages) and the customer's question.
+/// `[task answer]`, the numbered passages) and the customer's question. This synthesis call never carries the
+/// `[caller]` section: it has no conversation state to read, and the opted-in caller's text is applied to the turn's
+/// own orchestrator prompt (crate::runtime::orchestrator), not to this grounding answer.
 pub fn answer_body(
     model: &str,
     design: &RuntimeDesign,

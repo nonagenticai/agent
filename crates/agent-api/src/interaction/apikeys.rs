@@ -136,6 +136,9 @@ pub struct JobCaller {
     pub job_key: String,
     /// The API key that authenticated the request; `None` for a member.
     pub key: Option<Uuid>,
+    /// The job's `settings.caller_instructions` (default false): a key caller's own system/instructions reach the
+    /// runtime turn instead of being ignored (D108). Always false for a member.
+    pub caller_instructions: bool,
 }
 
 impl JobCaller {
@@ -145,10 +148,18 @@ impl JobCaller {
         self.key.map(|k| Party::system(format!("api:{k}")))
     }
 
-    /// A key caller's request without a party of its own gets [`JobCaller::party`].
+    /// A key caller's request without a party of its own gets [`JobCaller::party`]. A key caller whose job does not opt
+    /// in keeps today's behaviour: its `instructions` are dropped (D108). A member's are left alone (the staff
+    /// playground applies them and skips the runtime).
     pub fn stamp(&self, req: &mut InteractionRequest) {
         if req.party.is_none() {
             req.party = self.party();
+        }
+        if self.key.is_some() {
+            req.caller_instructions = self.caller_instructions;
+            if !self.caller_instructions {
+                req.instructions = None;
+            }
         }
     }
 }
@@ -175,6 +186,7 @@ impl FromRequestParts<AppState> for JobCaller {
                     job_id: j.job_id,
                     job_key: j.job_key,
                     key: None,
+                    caller_instructions: false,
                 })
             }
         }
@@ -213,10 +225,21 @@ async fn by_key(parts: &mut Parts, st: &AppState, secret: &str) -> ApiResult<Job
             ApiError::Internal(anyhow::anyhow!("job guard on a route without {{job}}"))
         })?;
     let mut tx = begin_scoped(&st.db, tenant).await?;
-    let job_key: Option<String> = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
+    let job = sqlx::query("SELECT key, settings FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(&mut *tx)
         .await?;
+    let job_key: Option<String> = job.as_ref().map(|r| r.get("key"));
+    // the job's opt-in `caller_instructions` setting (jobs.settings JSON, boolean, absent = today's behaviour)
+    let caller_instructions = job
+        .as_ref()
+        .and_then(|r| {
+            r.get::<serde_json::Value, _>("settings")
+                .get("caller_instructions")
+                .cloned()
+        })
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1")
         .bind(tenant)
         .fetch_optional(&mut *tx)
@@ -260,6 +283,7 @@ async fn by_key(parts: &mut Parts, st: &AppState, secret: &str) -> ApiResult<Job
         job_id,
         job_key,
         key: Some(id),
+        caller_instructions,
     })
 }
 
