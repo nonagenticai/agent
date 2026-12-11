@@ -912,21 +912,32 @@ async fn load_draft(bus: &Bus, conversation_id: &str) -> Option<Draft> {
     }
 }
 
+/// Read-and-clear for a parked pause: return `KEYS[1]`'s field `ARGV[1]` and delete it. One script, so there is no
+/// window in which the pause is read but not cleared; a script failure deletes nothing and the caller sees `None`.
+const TAKE_FIELD: &str = r#"
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if v then
+  redis.call('HDEL', KEYS[1], ARGV[1])
+end
+return v
+"#;
+
+/// The conversation's field `field`, read and cleared in one atomic step ([`TAKE_FIELD`]). A Redis error leaves the
+/// field in place and reads as absent, so the turn proceeds as before and the pause is not consumed twice.
+async fn take_field(bus: &Bus, conversation_id: &str, field: &str) -> Option<String> {
+    let key = super::chat_key(bus, conversation_id, "");
+    let raw: redis::RedisResult<Option<String>> = redis::Script::new(TAKE_FIELD)
+        .key(&key)
+        .arg(field)
+        .invoke_async(&mut bus.conn())
+        .await;
+    raw.ok().flatten()
+}
+
 /// The conversation's parked choice (the orchestrator's question about which order), read and cleared: it is answered
 /// by this turn or gone.
 async fn take_choice(bus: &Bus, conversation_id: &str) -> Option<resolve::Choice> {
-    let key = super::chat_key(bus, conversation_id, "");
-    let raw: redis::RedisResult<Option<String>> = redis::cmd("HGET")
-        .arg(&key)
-        .arg("choice")
-        .query_async(&mut bus.conn())
-        .await;
-    let raw = raw.ok().flatten()?;
-    let _: redis::RedisResult<i64> = redis::cmd("HDEL")
-        .arg(&key)
-        .arg("choice")
-        .query_async(&mut bus.conn())
-        .await;
+    let raw = take_field(bus, conversation_id, "choice").await?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -945,20 +956,20 @@ async fn peek_input(bus: &Bus, conversation_id: &str) -> ApiResult<Option<InputP
         .and_then(|r| serde_json::from_str::<InputPause>(r).ok()))
 }
 
-/// The conversation's parked `input_required` question, read and cleared: answered by this turn or gone. A failed
-/// clear is an error too: the turn must not consume the message against a question that stays parked.
+/// The conversation's parked `input_required` question, read and cleared in one atomic step: answered by this turn or
+/// gone, with no window in which it is read but not cleared. A failed script is an error too: the turn must not
+/// consume the message against a question that stays parked.
 async fn take_input(bus: &Bus, conversation_id: &str) -> ApiResult<Option<InputPause>> {
-    let Some(pause) = peek_input(bus, conversation_id).await? else {
-        return Ok(None);
-    };
     let key = super::chat_key(bus, conversation_id, "");
-    let _: i64 = redis::cmd("HDEL")
-        .arg(&key)
+    let raw: Option<String> = redis::Script::new(TAKE_FIELD)
+        .key(&key)
         .arg(INPUT_FIELD)
-        .query_async(&mut bus.conn())
+        .invoke_async(&mut bus.conn())
         .await
         .map_err(super::redis_failed)?;
-    Ok(Some(pause))
+    Ok(raw
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<InputPause>(r).ok()))
 }
 
 /// Park `pause` again (an empty answer, asked once more).
