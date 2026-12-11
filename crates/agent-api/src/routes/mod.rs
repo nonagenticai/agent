@@ -55,7 +55,8 @@ pub mod usage;
 pub mod users;
 pub mod validation;
 
-/// The public listener's router. `/api/internal/*` is also mounted here unless [`router_with`] is told otherwise.
+/// The public listener's router. The edge seam (`/api/internal/channel/*`) is also mounted here unless
+/// [`router_with`] is told otherwise; the publish trigger is always mounted (see [`router_with`]).
 pub fn router(st: AppState) -> Router {
     router_with(st, true)
 }
@@ -63,8 +64,9 @@ pub fn router(st: AppState) -> Router {
 /// Every route. The `/api/signup-approvals` routes exist only while early-access signup is on; while it is
 /// dark they are the unknown-route 404, so the app can deploy before the intake is live.
 ///
-/// `internal_public`: also mount [`internal_routes`] here (the edge and the publish trigger reach the public
-/// listener today, and a deployment flips it off only after it calls `AGENT_INTERNAL_BIND`).
+/// `internal_public`: also mount the edge seam ([`edge_routes`]) here — the edge reaches the public listener
+/// today, and a deployment flips it off only after the edge calls `AGENT_INTERNAL_BIND`. The publish trigger
+/// (`/api/internal/knowledge/…`) is deliberately public either way.
 pub fn router_with(st: AppState, internal_public: bool) -> Router {
     let mut r = Router::new()
         .merge(health::routes())
@@ -132,8 +134,11 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
     if st.signup.is_some() {
         r = r.merge(signups::routes());
     }
+    // The publish trigger stays on the public listener by design: an out-of-cluster deploy pipeline calls it
+    // through the gateway's `/api/internal/knowledge/` route with its own key (gitops agent VS, 2026-12-10).
+    r = r.merge(sources::internal_routes());
     if internal_public {
-        r = r.merge(internal_routes());
+        r = r.merge(edge_routes());
     }
     r.fallback(crate::error::fallback)
         .method_not_allowed_fallback(crate::error::method_not_allowed)
@@ -141,13 +146,17 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .with_state(st)
 }
 
-/// Everything under `/api/internal/*`: the edge seam (channel bindings, inbound, staff, web chat sessions and
-/// attachments) and the publish trigger. Each route carries its own bearer gate (`EDGE_INTERNAL_KEY`,
-/// `KNOWLEDGE_REFRESH_KEY`); this router adds none.
+/// The edge seam: channel bindings, inbound, staff, web chat sessions and attachments — the one shared
+/// `EDGE_INTERNAL_KEY`, and every tenant's decrypted channel credentials behind it. The internal listener always
+/// serves it; the public listener only while `AGENT_INTERNAL_PUBLIC` (the gateway 404s it regardless).
+fn edge_routes() -> Router<AppState> {
+    crate::conversations::internal::routes()
+}
+
+/// The internal listener's routes: the edge seam and the publish trigger. Each route carries its own bearer gate
+/// (`EDGE_INTERNAL_KEY`, `KNOWLEDGE_REFRESH_KEY`); this router adds none.
 fn internal_routes() -> Router<AppState> {
-    Router::new()
-        .merge(crate::conversations::internal::routes())
-        .merge(sources::internal_routes())
+    edge_routes().merge(sources::internal_routes())
 }
 
 /// The internal listener (`AGENT_INTERNAL_BIND`): only `/api/internal/*`, for a cluster Service the ingress does

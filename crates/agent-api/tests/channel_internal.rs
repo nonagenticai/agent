@@ -110,17 +110,23 @@ async fn the_internal_seam_leaves_the_public_listener_when_served_internally() {
         (s, conv::code(&b)),
         (StatusCode::SERVICE_UNAVAILABLE, "edge_not_configured")
     );
-    // the publish trigger moved with it too
-    let (s, _) = send(
-        &internal,
+    // the publish trigger stays on the PUBLIC listener by design: an out-of-cluster deploy pipeline reaches it
+    // through the gateway's /api/internal/knowledge/ route with its own key
+    let resync = || {
         common::json(
             "POST",
             "/api/internal/knowledge/sources/00000000-0000-0000-0000-000000000000/resync",
             None,
             json!({}),
-        ),
-    )
-    .await;
+        )
+    };
+    let (s, _) = send(&public, resync()).await;
+    assert_ne!(
+        s,
+        StatusCode::NOT_FOUND,
+        "resync stays mounted on the public listener"
+    );
+    let (s, _) = send(&internal, resync()).await;
     assert_ne!(s, StatusCode::NOT_FOUND, "the resync route is mounted");
 }
 

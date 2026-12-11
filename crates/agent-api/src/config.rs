@@ -117,8 +117,10 @@ pub struct Config {
     /// `AGENT_INTERNAL_BIND`: a listener that serves **only** `/api/internal/*` (the edge seam, the publish
     /// trigger), for a cluster Service the ingress does not route. Unset: no such listener.
     pub internal_bind: Option<String>,
-    /// `AGENT_INTERNAL_PUBLIC` (default true): also mount `/api/internal/*` on [`Config::bind`]. Set false once the
-    /// edge calls [`Config::internal_bind`], so the ingress cannot reach the seam.
+    /// `AGENT_INTERNAL_PUBLIC` (default true): also mount the edge seam (`/api/internal/channel/*`) on
+    /// [`Config::bind`]. Set false once the edge calls [`Config::internal_bind`], so the ingress cannot reach the
+    /// seam. The publish trigger (`/api/internal/knowledge/…`) stays public by design: an out-of-cluster deploy
+    /// pipeline calls it through the gateway with its own key.
     pub internal_public: bool,
     /// `DATABASE_URL`: the runtime role (`agent_app`: NOSUPERUSER, NOBYPASSRLS, owns no table), so row-level
     /// security applies to every query the API serves. Startup refuses a role that bypasses RLS.
