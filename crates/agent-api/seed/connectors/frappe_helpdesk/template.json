@@ -1368,7 +1368,7 @@
           },
           "name": "expired credential",
           "status": 401,
-          "outcome": "401 → connector_auth_failed"
+          "outcome": "401 \u2192 connector_auth_failed"
         },
         {
           "body": {
@@ -1376,7 +1376,7 @@
           },
           "name": "no doctype access",
           "status": 403,
-          "outcome": "403 → connector_misconfigured"
+          "outcome": "403 \u2192 connector_misconfigured"
         },
         {
           "body": null,
@@ -1475,7 +1475,7 @@
           },
           "name": "expired credential",
           "status": 401,
-          "outcome": "401 → connector_auth_failed"
+          "outcome": "401 \u2192 connector_auth_failed"
         },
         {
           "body": {
@@ -1483,7 +1483,7 @@
           },
           "name": "no doctype access",
           "status": 403,
-          "outcome": "403 → connector_misconfigured"
+          "outcome": "403 \u2192 connector_misconfigured"
         },
         {
           "body": {
@@ -1555,7 +1555,7 @@
       "method": "PUT",
       "object": "access_grant",
       "op_kind": "standard",
-      "request": "{\"status\":\"revoked\"}",
+      "request": "{\"status\":\"revoked\",\"party\":\"{{canonical.party_id}}\"}",
       "variant": "*",
       "fixtures": [
         {
@@ -1581,7 +1581,7 @@
           },
           "name": "expired credential",
           "status": 401,
-          "outcome": "401 → connector_auth_failed"
+          "outcome": "401 \u2192 connector_auth_failed"
         },
         {
           "body": {
@@ -1589,7 +1589,7 @@
           },
           "name": "no doctype access",
           "status": 403,
-          "outcome": "403 → connector_misconfigured"
+          "outcome": "403 \u2192 connector_misconfigured"
         },
         {
           "body": {
@@ -1685,7 +1685,7 @@
           },
           "name": "expired credential",
           "status": 401,
-          "outcome": "401 → connector_auth_failed"
+          "outcome": "401 \u2192 connector_auth_failed"
         },
         {
           "body": {
@@ -1693,7 +1693,7 @@
           },
           "name": "no doctype access",
           "status": 403,
-          "outcome": "403 → connector_misconfigured"
+          "outcome": "403 \u2192 connector_misconfigured"
         },
         {
           "body": {
