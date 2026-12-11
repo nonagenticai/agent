@@ -87,11 +87,12 @@ static DATABASE_CLEANUP: std::sync::LazyLock<DatabaseCleanup> = std::sync::LazyL
             .build()
             .expect("cleanup runtime");
         for (admin, name) in receiver {
+            let database = name.clone();
             let result = rt.block_on(async {
                 tokio::time::timeout(std::time::Duration::from_secs(15), async move {
                     let mut conn = sqlx::PgConnection::connect_with(&admin).await?;
                     sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                        "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
                     )))
                     .execute(&mut conn)
                     .await?;
