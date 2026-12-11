@@ -108,11 +108,15 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/jobs/{job}/sources/{id}/runs", get(runs_list))
         .route("/api/jobs/{job}/sources/{id}/runs/{run}", get(run_one))
-        // The publish trigger (see `RefreshKey`): no person, no job in the path — the source names both.
-        .route(
-            "/api/internal/knowledge/sources/{id}/resync",
-            post(internal_resync),
-        )
+}
+
+/// The publish trigger (see `RefreshKey`): no person, no job in the path — the source names both. Served by the
+/// internal listener (`crate::routes::internal_router`), and by the public one only while `AGENT_INTERNAL_PUBLIC`.
+pub fn internal_routes() -> Router<AppState> {
+    Router::new().route(
+        "/api/internal/knowledge/sources/{id}/resync",
+        post(internal_resync),
+    )
 }
 
 /// `{id}` under `/api/jobs/{job}` (serde ignores the `job` key).

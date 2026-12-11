@@ -3,7 +3,7 @@ use std::future::IntoFuture;
 
 use agent_api::config::Config;
 use agent_api::signup::renotify::Renotice;
-use agent_api::{observability, router, state};
+use agent_api::{internal_router, observability, router_with, state};
 use anyhow::Result;
 use tokio::sync::watch;
 
@@ -18,6 +18,8 @@ async fn main() -> Result<()> {
         std::process::exit(renotify(cfg, &args[1..]).await);
     }
     let bind = cfg.bind.clone();
+    let internal_bind = cfg.internal_bind.clone();
+    let internal_public = cfg.internal_public;
     let metrics_bind = cfg.obs.metrics_bind.clone();
     let st = state::build(cfg).await?;
     let _refresh = observability::spawn_refresh(st.db.clone(), metrics.clone());
@@ -84,11 +86,22 @@ async fn main() -> Result<()> {
         .redis
         .clone()
         .map(|r| observability::spawn_bus_gauges(st.db.clone(), r));
-    let app = router(st);
+    let app = router_with(st.clone(), internal_public);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     let metrics_listener = tokio::net::TcpListener::bind(&metrics_bind).await?;
-    tracing::info!(%bind, %metrics_bind, "agent-api listening");
-    // One SIGTERM stops both listeners.
+    // `AGENT_INTERNAL_BIND`: only `/api/internal/*`, for a cluster Service the ingress does not route (see
+    // crate::routes::internal_router). Unset: no such listener.
+    let internal_listener = match &internal_bind {
+        Some(b) => Some(tokio::net::TcpListener::bind(b).await?),
+        None => None,
+    };
+    tracing::info!(
+        %bind,
+        %metrics_bind,
+        internal = internal_bind.as_deref().unwrap_or("-"),
+        "agent-api listening"
+    );
+    // One SIGTERM stops every listener.
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {
         shutdown().await;
@@ -96,8 +109,21 @@ async fn main() -> Result<()> {
     });
     let api = axum::serve(listener, app).with_graceful_shutdown(stopped(stop_rx.clone()));
     let prom = axum::serve(metrics_listener, observability::metrics_router(metrics))
-        .with_graceful_shutdown(stopped(stop_rx));
-    tokio::try_join!(api.into_future(), prom.into_future())?;
+        .with_graceful_shutdown(stopped(stop_rx.clone()));
+    match internal_listener {
+        Some(l) => {
+            let internal =
+                axum::serve(l, internal_router(st)).with_graceful_shutdown(stopped(stop_rx));
+            tokio::try_join!(
+                api.into_future(),
+                prom.into_future(),
+                internal.into_future()
+            )?;
+        }
+        None => {
+            tokio::try_join!(api.into_future(), prom.into_future())?;
+        }
+    }
     Ok(())
 }
 

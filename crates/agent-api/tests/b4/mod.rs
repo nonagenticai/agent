@@ -35,6 +35,7 @@ mod handover;
 mod hours;
 mod identity_born;
 mod inbox;
+mod inbox_requeue;
 mod interaction;
 mod it_desk_identity;
 mod known_customer_plan;

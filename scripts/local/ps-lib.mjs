@@ -173,6 +173,9 @@ export function templateOps() {
 		tplOp('return', 'list', '*', 'R', 'GET', '/returns?customer_id={{canonical.party_id}}', '', [['$.items[*].return_id', 'return_id'], ['$.items[*].order_id', 'order_id'], ['$.items[*].status', 'status'], ['$.items[*].created_at', 'created_at']], { items: [{ return_id: 'RMA-1', order_id: 'RET-01', status: 'open', created_at: '2026-10-02T00:00:00Z' }] }),
 	];
 }
+// The demo_retail admin seed, shared with the local fake (ps-fake-demo.mjs): what POST /admin/reset restores and
+// GET /customers?q= lists. It matches the party fixtures authored above (C-1 / Ann / ann@example.test).
+export const DEMO_CUSTOMERS = [{ customer_id: 'C-1', email: 'ann@example.test', name: 'Ann' }];
 export async function authorConnectorTemplate() {
 	const body = {
 		key: TEMPLATE.key, version: TEMPLATE.version, label: 'Demo Retail (REST)', vendor: 'Nonagentic', system_class: 'commerce', wave: 'v1',

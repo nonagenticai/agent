@@ -15,7 +15,10 @@
 //! `KEYCLOAK_SERVICE_ONLY_REALMS` (default `secure-apps`: a token from these realms is refused on every PERSON route
 //! and verifies only on the service-account doors), `SIGNUP_INTAKE_ISSUER` / `SIGNUP_DECIDER_ISSUER` (the ONE issuer
 //! each signup door accepts its client from; default `KEYCLOAK_ISSUER`; boot refuses a pin outside the trusted list).
-//! ` `REDIS_URL` + `AGENT_PREFIX`: the B4 runtime bus (optional). `LICENSE_GATE_2_ENABLED` (default `false`):
+//! ` `REDIS_URL` + `AGENT_PREFIX`: the B4 runtime bus (optional). `AGENT_INTERNAL_BIND` (optional): a listener that
+//! serves only `/api/internal/*`, for a cluster Service the ingress does not route; `AGENT_INTERNAL_PUBLIC` (default
+//! `true`) also mounts that seam on the public listener, and is set `false` once the edge calls the internal one.
+//! `LICENSE_GATE_2_ENABLED` (default `false`):
 //! licence gate 2 at tenant-context resolution (spec 04 §4b, crate::licensing::gate::check_request) and
 //! `enforced` in `GET /api/license/status`; with it on, agent-api refuses to boot without `LICENSE_INTROSPECT_URL`
 //! (no verdict would ever be written, so every tenant would be refused). `SOURCE_SCHEDULE_ENABLED=true` is refused
@@ -111,6 +114,14 @@ pub const DEFAULT_PORT: u16 = 8098;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
+    /// `AGENT_INTERNAL_BIND`: a listener that serves **only** `/api/internal/*` (the edge seam, the publish
+    /// trigger), for a cluster Service the ingress does not route. Unset: no such listener.
+    pub internal_bind: Option<String>,
+    /// `AGENT_INTERNAL_PUBLIC` (default true): also mount the edge seam (`/api/internal/channel/*`) on
+    /// [`Config::bind`]. Set false once the edge calls [`Config::internal_bind`], so the ingress cannot reach the
+    /// seam. The publish trigger (`/api/internal/knowledge/…`) stays public by design: an out-of-cluster deploy
+    /// pipeline calls it through the gateway with its own key.
+    pub internal_public: bool,
     /// `DATABASE_URL`: the runtime role (`agent_app`: NOSUPERUSER, NOBYPASSRLS, owns no table), so row-level
     /// security applies to every query the API serves. Startup refuses a role that bypasses RLS.
     pub database_url: String,
@@ -806,6 +817,15 @@ impl Config {
             Some(b) => b,
             None => format!("0.0.0.0:{}", number(&trimmed, "PORT", DEFAULT_PORT)?),
         };
+        let internal_bind = trimmed("AGENT_INTERNAL_BIND");
+        let internal_public = match trimmed("AGENT_INTERNAL_PUBLIC")
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(_) => anyhow::bail!("AGENT_INTERNAL_PUBLIC must be true or false"),
+        };
         let log_format = match trimmed("LOG_FORMAT")
             .map(|v| v.to_ascii_lowercase())
             .as_deref()
@@ -983,6 +1003,8 @@ impl Config {
             keycloak_client_id,
             keycloak_trusted_issuers: issuers.trusted,
             keycloak_service_only_realms: issuers.service_only_realms,
+            internal_bind,
+            internal_public,
             super_admin_role,
             identity,
             signup,

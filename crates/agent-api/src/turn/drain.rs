@@ -116,6 +116,9 @@ pub async fn run_with(st: AppState, ctx: TurnCtx, mut token: String, gates: Gate
         return;
     };
     let Ok(scope) = Scope::new(ctx.tenant, ctx.job_key.clone(), ctx.env) else {
+        // No scoped key exists to release: the acceptance the caller made cannot be undone here, and the lock's
+        // TTL is the only recovery. Named so it is never silent.
+        tracing::warn!(conversation = %ctx.conversation_id, "turn_scope_unbuildable");
         return;
     };
     let bus = root.scoped(&scope);
@@ -133,10 +136,33 @@ pub async fn run_with(st: AppState, ctx: TurnCtx, mut token: String, gates: Gate
                     );
                     if let Err(e) = reply(&st, &bus, &ctx, TURN_FAILED, false).await {
                         tracing::warn!(code = e.status_and_code().1, "turn_failed_notice_failed");
+                        // The ids are taken and nothing answered them: put them back so the sweeper runs the turn
+                        // again, then drop the lock (the sweep skips a locked conversation).
+                        match super::requeue(&bus, &ctx.conversation_id, &ids).await {
+                            Ok(true) => tracing::info!(
+                                conversation = %ctx.conversation_id,
+                                messages = ids.len(),
+                                "turn_requeued"
+                            ),
+                            Ok(false) => tracing::warn!(
+                                conversation = %ctx.conversation_id,
+                                "turn_requeue_budget_exhausted"
+                            ),
+                            Err(e) => {
+                                tracing::warn!(code = e.status_and_code().1, "turn_requeue_failed")
+                            }
+                        }
+                        super::release(&bus, &ctx.conversation_id, &token).await;
+                        return;
                     }
                 }
             }
-            Err(_) => return,
+            Err(e) => {
+                // The inbox was not taken; holding the lock would keep the sweeper off it for LOCK_SECS.
+                tracing::warn!(code = e.status_and_code().1, "turn_take_failed");
+                super::release(&bus, &ctx.conversation_id, &token).await;
+                return;
+            }
         }
         match super::finish(&bus, &ctx.conversation_id, &token).await {
             Ok(Finish::Pending) => continue,
@@ -894,21 +920,35 @@ async fn take_choice(bus: &Bus, conversation_id: &str) -> Option<resolve::Choice
     serde_json::from_str(&raw).ok()
 }
 
-/// The conversation's parked `input_required` question without clearing it.
-async fn peek_input(bus: &Bus, conversation_id: &str) -> Option<InputPause> {
+/// The conversation's parked `input_required` question without clearing it. A Redis failure is an error, never
+/// "nothing parked": treating it as absent would let the question survive and eat the next message.
+async fn peek_input(bus: &Bus, conversation_id: &str) -> ApiResult<Option<InputPause>> {
     let key = super::chat_key(bus, conversation_id, "");
-    let raw: redis::RedisResult<Option<String>> = redis::cmd("HGET")
+    let raw: Option<String> = redis::cmd("HGET")
         .arg(&key)
         .arg(INPUT_FIELD)
         .query_async(&mut bus.conn())
-        .await;
-    serde_json::from_str(&raw.ok().flatten()?).ok()
+        .await
+        .map_err(super::redis_failed)?;
+    Ok(raw
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<InputPause>(r).ok()))
 }
 
-/// The conversation's parked `input_required` question, read and cleared: answered by this turn or gone.
-async fn take_input(bus: &Bus, conversation_id: &str) -> Option<InputPause> {
-    let raw = take_field(bus, conversation_id, INPUT_FIELD).await?;
-    serde_json::from_str(&raw).ok()
+/// The conversation's parked `input_required` question, read and cleared in one atomic step: answered by this turn or
+/// gone, with no window in which it is read but not cleared. A failed script is an error too: the turn must not
+/// consume the message against a question that stays parked.
+async fn take_input(bus: &Bus, conversation_id: &str) -> ApiResult<Option<InputPause>> {
+    let key = super::chat_key(bus, conversation_id, "");
+    let raw: Option<String> = redis::Script::new(TAKE_FIELD)
+        .key(&key)
+        .arg(INPUT_FIELD)
+        .invoke_async(&mut bus.conn())
+        .await
+        .map_err(super::redis_failed)?;
+    Ok(raw
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<InputPause>(r).ok()))
 }
 
 /// Park `pause` again (an empty answer, asked once more).
@@ -944,8 +984,14 @@ pub(super) async fn seal_secret_answer(
     text: &str,
     red: redact::Redacted,
 ) -> redact::Redacted {
-    let Some(pause) = peek_input(bus, conversation_id).await else {
-        return red;
+    let pause = match peek_input(bus, conversation_id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return red,
+        Err(e) => {
+            // Unreadable is not "not secret": seal nothing, and say so (the stored line is the plain text).
+            tracing::warn!(code = e.status_and_code().1, "secret_pause_unreadable");
+            return red;
+        }
     };
     if !pause.secret || !pause.fresh(chrono::Utc::now().timestamp_millis()) {
         return red;
@@ -995,7 +1041,7 @@ async fn resume_input(
     design: &RuntimeDesign,
     msgs: &[(Uuid, String)],
 ) -> ApiResult<bool> {
-    let Some(pause) = take_input(bus, &conv.id).await else {
+    let Some(pause) = take_input(bus, &conv.id).await? else {
         return Ok(false);
     };
     if !pause.fresh(chrono::Utc::now().timestamp_millis()) {

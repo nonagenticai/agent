@@ -189,6 +189,47 @@ pub async fn take_inbox(bus: &Bus, conversation_id: &str) -> ApiResult<Vec<Strin
         .map_err(redis_failed)
 }
 
+/// A conversation may be requeued this many times in [`REQUEUE_WINDOW_SECS`]: enough for a transient failure,
+/// not enough for a permanently failing turn to loop forever.
+const REQUEUE_MAX: i64 = 5;
+const REQUEUE_WINDOW_SECS: i64 = 600;
+
+// ARGV: window secs, max, then the ids. -1: the budget is spent, nothing requeued.
+const REQUEUE: &str = "local t = redis.call('INCR', KEYS[3]) \
+if t == 1 then redis.call('EXPIRE', KEYS[3], ARGV[1]) end \
+if t > tonumber(ARGV[2]) then return -1 end \
+for i = 3, #ARGV do \
+redis.call('HSET', KEYS[2], ARGV[i], 'q') \
+redis.call('RPUSH', KEYS[1], ARGV[i]) \
+end \
+redis.call('EXPIRE', KEYS[1], ARGV[1]) \
+return #ARGV - 2";
+
+/// Put the customer messages `ids` a failed turn consumed back on the conversation's inbox (`queued`, oldest
+/// first), so the [`sweeper`] runs the turn again: a turn whose failure notice could not even be stored would
+/// otherwise leave the customer unanswered forever. `Ok(false)`: the conversation used its requeue budget
+/// ([`REQUEUE_MAX`] in [`REQUEUE_WINDOW_SECS`]); nothing was put back.
+pub async fn requeue(bus: &Bus, conversation_id: &str, ids: &[String]) -> ApiResult<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let script = redis::Script::new(REQUEUE);
+    let mut inv = script.prepare_invoke();
+    inv.key(chat_key(bus, conversation_id, ":inbox"))
+        .key(chat_key(bus, conversation_id, ":msgs"))
+        .key(chat_key(bus, conversation_id, ":requeue"))
+        .arg(REQUEUE_WINDOW_SECS)
+        .arg(REQUEUE_MAX);
+    for id in ids {
+        inv.arg(id.as_str());
+    }
+    let n: i64 = inv
+        .invoke_async(&mut bus.conn())
+        .await
+        .map_err(redis_failed)?;
+    Ok(n > 0)
+}
+
 /// Where a stored customer message is on its way to a turn (`chat:{conv}:msgs`, field = message id, 7 d).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageState {

@@ -81,6 +81,55 @@ async fn the_door_is_key_gated() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
+/// `AGENT_INTERNAL_PUBLIC=false` (the hardening step after the edge calls `AGENT_INTERNAL_BIND`): the public
+/// listener answers 404 for the seam, while the internal listener still mounts it (key-gated: 503 here because the
+/// test edge has no key configured).
+#[tokio::test]
+async fn the_internal_seam_leaves_the_public_listener_when_served_internally() {
+    let env = common::env().await;
+    let public = agent_api::router_with(env.state.clone(), false);
+    let (s, b) = send(
+        &public,
+        get_with(
+            "/api/internal/channel/bindings",
+            Some(&format!("Bearer {EDGE_KEY}")),
+        ),
+    )
+    .await;
+    assert_eq!((s, conv::code(&b)), (StatusCode::NOT_FOUND, "not_found"));
+    let internal = agent_api::internal_router(env.state.clone());
+    let (s, b) = send(
+        &internal,
+        get_with(
+            "/api/internal/channel/bindings",
+            Some(&format!("Bearer {EDGE_KEY}")),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, conv::code(&b)),
+        (StatusCode::SERVICE_UNAVAILABLE, "edge_not_configured")
+    );
+    // the publish trigger stays on the PUBLIC listener by design: an out-of-cluster deploy pipeline reaches it
+    // through the gateway's /api/internal/knowledge/ route with its own key
+    let resync = || {
+        common::json(
+            "POST",
+            "/api/internal/knowledge/sources/00000000-0000-0000-0000-000000000000/resync",
+            None,
+            json!({}),
+        )
+    };
+    let (s, _) = send(&public, resync()).await;
+    assert_ne!(
+        s,
+        StatusCode::NOT_FOUND,
+        "resync stays mounted on the public listener"
+    );
+    let (s, _) = send(&internal, resync()).await;
+    assert_ne!(s, StatusCode::NOT_FOUND, "the resync route is mounted");
+}
+
 /// Create a binding as u-int in `job`: its JSON.
 async fn create(c: &Ctx, job: &str, sub: &str, body: Value) -> Value {
     let (s, b) = c

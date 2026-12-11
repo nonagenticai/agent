@@ -398,19 +398,32 @@
 	/** The customer is a dialog (drawer / sheet) everywhere except the wide layout, where it is the third pane. */
 	const ctxInline = $derived(layout === 'wide');
 	let customerOpen = $state(false);
+	/** The phone sheet's history entry is being pushed: between the push and it landing in `page.state`, the sheet
+	 * looks closed with an entry present, which the effect below would otherwise "correct" with `back()`. */
+	let sheetOpening = $state(false);
 	let customerBtn = $state<HTMLButtonElement | null>(null);
 	/** A phone's sheet is a history entry: the browser's back closes it, like it leaves a conversation. */
 	const sheetEntry = () => !!(page.state as { customer?: boolean } | undefined)?.customer;
-	function showContext() {
+	async function showContext() {
 		if (ctxInline || customerOpen) return;
 		// Safari does not focus a button on click: name the opener so closing returns focus to it.
 		customerBtn?.focus();
-		if (phone) pushState('', { customer: true });
+		// Kit's pushState is async: the entry reaches `page.state` only after it resolves. Setting `customerOpen`
+		// first let the history effect see "open with no entry" and close the sheet, then back() the entry that
+		// arrived — the phone sheet never opened (found by the e2e suite, SW-6).
+		if (phone) {
+			sheetOpening = true;
+			try {
+				await pushState('', { customer: true });
+			} finally {
+				sheetOpening = false;
+			}
+		}
 		customerOpen = true;
 	}
 	function toggleContext() {
 		if (customerOpen) customerOpen = false;
-		else showContext();
+		else void showContext();
 	}
 	$effect(() => {
 		// The inline pane replaces the dialog; another conversation starts closed.
@@ -421,11 +434,13 @@
 		const open = customerOpen;
 		const entry = sheetEntry();
 		const onPhone = phone;
+		const opening = sheetOpening;
 		untrack(() => {
 			if (onPhone) {
 				// Back pressed: the entry is gone, the sheet goes. Closed by its own button: drop the entry too.
+				// While its entry is being pushed the sheet is neither open nor popped: leave both alone.
 				if (open && !entry) customerOpen = false;
-				else if (!open && entry) history.back();
+				else if (!open && entry && !opening) history.back();
 			} else if (entry) {
 				// Grown past a phone with the sheet open: it closes, and so does its history entry.
 				customerOpen = false;

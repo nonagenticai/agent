@@ -62,4 +62,4 @@ pub mod usage;
 pub mod validation;
 pub mod voice;
 
-pub use routes::router;
+pub use routes::{internal_router, router, router_with};

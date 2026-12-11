@@ -1531,6 +1531,19 @@
   {
     "identity_level": "2",
     "input_fields": [
+      "party_id"
+    ],
+    "object": "party",
+    "output_fields": [
+      "status"
+    ],
+    "side_effect": "X",
+    "variant": "disable",
+    "verb": "update"
+  },
+  {
+    "identity_level": "2",
+    "input_fields": [
       "policy_id",
       "reason",
       "requested_end_date",

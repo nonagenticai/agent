@@ -68,6 +68,71 @@ jobs:
       - name: scan tracked files
         run: bash scripts/ci/no-private-refs.sh
 
+  # The local static gate's third check (scripts/static/gate.sh → scripts/static/sqlcheck.py) ran in no
+  # workflow: a literal `sqlx::query("…")` naming a wrong table, column or typo only failed when some DB
+  # test happened to run it. This applies the migrations to a scratch database and asks Postgres to
+  # PREPARE every literal — no compile, no test suite. A job of its own on GitHub-hosted: the rust job's
+  # arc-large runner image is not guaranteed to ship Python, and this needs nothing but Docker.
+  sqlcheck:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # Same pin and hashes as the rust job's step (it is the binary `gate.sh` expects on PATH).
+      - name: ast-grep 0.51.3 (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          version=0.51.3
+          case "$(uname -m)" in
+            x86_64)
+              asset=x86_64-unknown-linux-gnu
+              sha=22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47 ;;
+            aarch64|arm64)
+              asset=aarch64-unknown-linux-gnu
+              sha=5b44fd68e78744934b359b07badce347d4197ed50b341d50f1f99d056ecedb08 ;;
+            *)
+              echo "unsupported architecture: $(uname -m)" >&2
+              exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/ast-grep.zip" \
+            "https://github.com/ast-grep/ast-grep/releases/download/${version}/app-${asset}.zip"
+          echo "${sha}  $RUNNER_TEMP/ast-grep.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ast-grep"
+          unzip -q -o "$RUNNER_TEMP/ast-grep.zip" -d "$RUNNER_TEMP/ast-grep"
+
+      - name: start Postgres 19 (scratch server) and its roles
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name ci-pg \
+            -e POSTGRES_PASSWORD=postgres \
+            --shm-size=1g \
+            -p 127.0.0.1:5432:5432 \
+            postgres:19 -c fsync=off
+          for _ in $(seq 1 60); do
+            docker exec ci-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec ci-pg pg_isready -h 127.0.0.1 -U postgres
+          # 0031 VERIFIES the platform role and a SET-only membership (it never creates them); the test
+          # harness creates the same pair once per test server. 0001's CREATE IF NOT EXISTS is then a no-op.
+          docker exec ci-pg createdb -U postgres agent_sqlcheck
+          docker exec ci-pg psql -U postgres -d agent_sqlcheck -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE agent_app NOLOGIN NOSUPERUSER NOBYPASSRLS" \
+            -c "CREATE ROLE agent_platform NOLOGIN NOSUPERUSER NOBYPASSRLS" \
+            -c "GRANT agent_platform TO agent_app WITH INHERIT FALSE, SET TRUE"
+
+      - name: sqlcheck (every literal SQL PREPAREd against the migrated schema)
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/sqlcheck"
+          "$RUNNER_TEMP/sqlcheck/bin/pip" install --quiet --disable-pip-version-check \
+            'psycopg[binary]>=3.3'
+          PATH="$RUNNER_TEMP/ast-grep:$PATH" \
+            AGENT_SQLCHECK_URL=postgres://postgres:postgres@127.0.0.1:5432/agent_sqlcheck \
+            "$RUNNER_TEMP/sqlcheck/bin/python" scripts/static/sqlcheck.py
+
   rust:
     if: ${{ !github.event.repository.private }}
     # The estate's Rust-check pool for trusted events; a FORK PR stays on GitHub-hosted,
@@ -206,6 +271,36 @@ jobs:
           tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-musl-v0.22.2/cargo-audit" audit
 
+      # Licence / duplicate-version / source policy from deny.toml. Advisories are NOT checked
+      # here — `cargo audit` immediately above plus .cargo/audit.toml own that policy.
+      #
+      # ⛔ cargo-deny publishes NO gnu Linux asset (only the musl one), so unlike ast-grep we
+      # cannot pick gnu. The ast-grep musl trap (a dynamically linked binary needing
+      # /lib/ld-musl-x86_64.so.1) does NOT apply: the cargo-deny musl release is statically
+      # linked (`file` reports "static-pie linked" for x86_64 and "statically linked" for
+      # aarch64), so there is no external loader to miss. Hashes are taken from the release's
+      # own `.sha256` files, verified against a downloaded copy.
+      - name: cargo deny 0.22.3 (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          version=0.22.3
+          case "$(uname -m)" in
+            x86_64)
+              asset=x86_64-unknown-linux-musl
+              sha=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
+            aarch64|arm64)
+              asset=aarch64-unknown-linux-musl
+              sha=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d ;;
+            *)
+              echo "unsupported architecture: $(uname -m)" >&2
+              exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-${asset}.tar.gz"
+          echo "${sha}  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/cargo-deny-${version}-${asset}/cargo-deny" check bans licenses sources
+
   web:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
@@ -243,6 +338,79 @@ jobs:
       # Production dependencies only — dev-chain advisories are Dependabot's job.
       - name: audit (production dependencies)
         run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org/
+
+  # The web e2e suite on the REAL local platform stack (scripts/ci/web-e2e.sh): Postgres 19 + Redis
+  # dependency containers, the frozen platform binaries from `cargo build --bins`, the fake IdP/LLM/
+  # strata/artifacts, the in-memory demo_retail fake, the web dev server, the product-route smoke
+  # (journey.json), then Playwright. It takes tens of minutes and boots a browser, so it is
+  # DISPATCH-ONLY: a new job on the PR path would make the first flake a merge blocker.
+  e2e:
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Same profile as the rust job: rust-cache folds this into the key (env-vars below), so the
+      # entry main saved is the one this job restores.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: toolchain follows rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          # GitHub-hosted images ship rustup; the estate's ARC runner image does not. Bootstrap
+          # only when missing, and export the cargo bin dir so every later step sees the toolchain.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show
+          rustc --version
+
+      # Same prefix-key/shared-key/env-vars as the rust job, so this restores what main saved.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          shared-key: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+
+      # platform-stack.sh up --bin target/debug needs agent-api, agent-edge, orchestrator, runner
+      # and interaction; the demo_retail target is the in-memory script, not a binary.
+      - name: build the platform binaries
+        run: cargo build --locked --bins
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: install web dependencies (locked)
+        working-directory: web
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: install Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      # Writes dependencies.env, starts the dependency containers, boots its own stack instance
+      # (PORT_BASE 200), runs the smoke, exports PS_E2E_*, runs Playwright; its trap tears down.
+      - name: web e2e on the local platform stack
+        run: bash scripts/ci/web-e2e.sh
+
+      - name: upload e2e diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics
+          if-no-files-found: ignore
+          path: |
+            web/test-results
+            target/local/platform-stack-e2e/*.log
+            target/local/platform-stack-e2e/*-report.json
 
   # Build (and on main, publish) agent-api. OFF by default: set PUBLISH_IMAGE=true.
   # On a PR this is a build+smoke check only; fork tokens are read-only.

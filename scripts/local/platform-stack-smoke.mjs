@@ -596,8 +596,22 @@ await step(5, 'test chat answers in the Test env; readiness is cleared through t
 	// the tenant admin picks them on the release target page (PUT /api/jobs/{job}/target), readiness does not ask for them
 	const target = await pickTarget();
 	const cut = await api('ta', 'POST', `/api/jobs/${J.job}/releases`, { apply: false, selection_seen_at: target?.selection_updated_at ?? null });
-	const rel = ok(cut, 'POST releases', [200, 201])?.release;
-	assert(rel?.id, `no release id in ${cut.text.slice(0, 300)}`);
+	// The cut is asynchronous (202 `{cut:{id,state}}`): the worker builds the release from the queued row. Poll the cut
+	// until it settles, then apply the release it produced.
+	ok(cut, 'POST releases', [200, 201, 202]);
+	const cutId = cut.json?.cut?.id ?? cut.json?.release?.id;
+	assert(cutId, `no release or cut id in ${cut.text.slice(0, 300)}`);
+	let rel = cut.json?.release ?? null;
+	let state = cut.json?.cut?.state ?? 'succeeded';
+	for (let i = 0; i < 120 && (state === 'queued' || state === 'running'); i++) {
+		await sleep(500);
+		const cs = await api('ta', 'GET', `/api/jobs/${J.job}/releases/cuts/${encodeURIComponent(cutId)}`);
+		ok(cs, `GET release cut ${cutId}`);
+		state = cs.json?.state;
+		if (cs.json?.release_id) rel = { id: cs.json.release_id };
+	}
+	assert(state !== 'failed', `the release cut failed: ${state}`);
+	assert(rel?.id, `the cut ${cutId} left no release (state ${state})`);
 	const ap = await api('ta', 'POST', `/api/jobs/${J.job}/releases/${encodeURIComponent(rel.id)}/apply`);
 	assert(ap.status !== 409, `apply blocked after readiness was clear (409): ${ap.text.slice(0, 300)}`);
 	ok(ap, `apply ${rel.id}`);
