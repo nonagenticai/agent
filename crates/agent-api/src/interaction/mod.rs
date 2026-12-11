@@ -12,7 +12,9 @@
 //!   key, a connector's customer, a body `party`) is a B4 runtime turn
 //!   (crate::runtime::backend::runtime_stream: its conversation created first, then `turn::accept_message`;
 //!   409 `job_not_live` without a live release that has a runtime design, 503 `unavailable` while no runtime process
-//!   serves the scope; the caller's `instructions` are not applied, D108). Only a request without a party — the
+//!   serves the scope; the caller's `instructions` are not applied, D108 — unless the job's `caller_instructions`
+//!   setting opted an API key in, which then adds them as the turn's `[caller]` section with the gates still run). Only
+//!   a request without a party — the
 //!   staff draft playground: a job member calling without a party — goes to `AppState.interaction`. No caller path
 //!   reaches [`LlmPassthrough`].
 //! - [`ProviderBackend`] (B3 T4d, D101/D102): `AppState.interaction`, the staff playground's backend. The platform

@@ -200,6 +200,10 @@ pub struct InteractionRequest {
     /// Absent = stateless.
     pub conversation: Option<ConversationRef>,
     pub instructions: Option<String>,
+    /// The job's `caller_instructions` setting let this request's `instructions` through (crate::interaction::apikeys
+    /// [`JobCaller`](crate::interaction::apikeys::JobCaller)); the runtime then uses them as the turn's system prompt.
+    /// Always false for a member and for every other caller, so their instructions stay ignored (D108).
+    pub caller_instructions: bool,
     pub input: Vec<Message>,
     /// At most 16 keys; a key at most 64 characters, a value at most 512.
     pub metadata: BTreeMap<String, String>,
@@ -217,6 +221,7 @@ impl InteractionRequest {
             party: None,
             conversation: None,
             instructions: None,
+            caller_instructions: false,
             input,
             metadata: BTreeMap::new(),
         }
