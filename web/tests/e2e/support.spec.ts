@@ -377,7 +377,7 @@ test.describe('desktop', () => {
 		const chat = await queuedConversation(cust);
 		await open(page, chat);
 		const block = page.getByTestId('customer-block');
-		await expect(block.getByText(cust.name)).toBeVisible();
+		await expect(block.getByText(cust.name, { exact: true })).toBeVisible();
 		await expect(block.getByTestId('identity-chip')).toHaveText('Verified · signed in');
 		await expect(page.getByRole('button', { name: 'Link customer' })).toHaveCount(0);
 		await page
