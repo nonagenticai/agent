@@ -645,8 +645,10 @@ async fn layaprompt_3_a_member_keeps_instructions_and_skips_the_gates() {
 /// The real job guard (`JobCaller::from_request_parts` → `by_key`, with its `jobs.settings` query) behind a test
 /// route that returns what the guard read and stamped (`caller_instructions`, the kept instructions), not a 409
 /// that hides it.
-async fn probe_caller(caller: JobCaller, axum::Json(body): axum::Json<Value>) -> axum::Json<Value> {
-    let body: chat_completions::ChatBody = serde_json::from_value(body).unwrap();
+async fn probe_caller(
+    caller: JobCaller,
+    axum::Json(body): axum::Json<chat_completions::ChatBody>,
+) -> axum::Json<Value> {
     let mut t = chat_completions::to_request(body, &Scope::from(&caller), "api".into()).unwrap();
     caller.stamp(&mut t.req);
     axum::Json(json!({
