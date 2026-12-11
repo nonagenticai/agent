@@ -251,6 +251,7 @@ pub fn decode_request(
         party: s.party,
         conversation: s.conversation,
         instructions: s.instructions,
+        caller_instructions: false,
         input,
         metadata: s.metadata,
     };

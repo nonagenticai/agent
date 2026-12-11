@@ -6,9 +6,11 @@
 //! `tools`, any other role or content type is 400 `unsupported_parameter`; every other parameter is ignored.
 //!
 //! D109/D108 (KH T6): for a customer party (an API key, or a body `party`) the request is a runtime turn on a new
-//! conversation seeded with the earlier `user`/`assistant` messages; `instructions` and system/developer messages are NOT applied
-//! (the system message comes from the release's layers only) — they are accepted and ignored. The staff playground
-//! (a member without a party) still sends them to its model.
+//! conversation seeded with the earlier `user`/`assistant` messages; by default `instructions` and system/developer
+//! messages are accepted and IGNORED (the system message comes from the release's layers only). A job with
+//! `settings.caller_instructions = true` is the exception: an API key caller's system/developer messages become the
+//! turn's `[caller]` section, while the release's gates still run (crate::interaction::apikeys). The staff playground
+//! (a member without a party) always sends them to its model.
 //!
 //! Out (sync): a `chat.completion`. Out (stream): `data: <chat.completion.chunk>` lines (the first delta
 //! `{role: "assistant"}`, then `{content}`, the last `{}` with `finish_reason: "stop"` and the usage), then

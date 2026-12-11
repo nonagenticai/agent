@@ -5,9 +5,14 @@ use crate::common;
 
 use std::sync::{Arc, Mutex};
 
+use agent_api::design::CaseDesign;
+use agent_api::interaction::apikeys::{self, JobCaller};
+use agent_api::interaction::shapes::chat_completions;
 use agent_api::interaction::{
-    BackendError, BackendEvent, InteractionBackend, InteractionRequest, Usage,
+    BackendError, BackendEvent, InteractionBackend, InteractionRequest, Scope, Usage,
 };
+use agent_api::runtime::prompt;
+use agent_model::compile::Selection;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestEnv, insert_tenant, insert_user, json, person, send};
@@ -477,4 +482,156 @@ async fn unconfigured_backend_is_409_provider_not_configured_sync_and_before_the
             "{uri}: {b}"
         );
     }
+}
+
+// ---- LAYAPROMPT: an opted-in API-key caller supplies the turn prompt, gates still run ------------------------------
+
+/// A key caller of `faq_agent` with the job's opt-in flag.
+fn keyed_caller(caller_instructions: bool) -> JobCaller {
+    JobCaller {
+        tenant: Uuid::new_v4(),
+        job_id: Uuid::new_v4(),
+        job_key: "faq_agent".into(),
+        key: Some(Uuid::new_v4()),
+        caller_instructions,
+    }
+}
+
+/// A chat-completions body through the shape and the guard's stamping, as the route does it.
+fn translated(job: &JobCaller, v: Value) -> InteractionRequest {
+    let body: chat_completions::ChatBody = serde_json::from_value(v).unwrap();
+    let mut t = chat_completions::to_request(body, &Scope::from(job), "api".into()).unwrap();
+    job.stamp(&mut t.req);
+    t.req
+}
+
+/// The assembled turn system message of an empty design, plus `caller`'s section when any.
+fn turn_prompt(caller: Option<&str>) -> prompt::SystemMessage {
+    let case = CaseDesign::Live { release_id: None };
+    let sel = Selection::default();
+    let snap = prompt::Snapshot {
+        case: &case,
+        selection: &sel,
+        instructions: &[],
+        refinements: &[],
+        template_errors: &[],
+    };
+    prompt::assemble_with_caller(&snap, None, None, caller)
+}
+
+/// An env from [`setup`], plus an API key of `faq_agent` (inserted directly) and, when `caller_instructions`, the
+/// job's `settings.caller_instructions` opt-in. Returns the key's secret.
+async fn setup_keyed(caller_instructions: bool) -> (TestEnv, String) {
+    let e = setup(Some(Arc::new(Hello::default()))).await;
+    let (job_id, tenant): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id, tenant_id FROM jobs WHERE key = 'faq_agent'")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    if caller_instructions {
+        sqlx::query(
+            "UPDATE jobs SET settings = jsonb_build_object('caller_instructions', true) WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+    let secret = apikeys::new_secret().unwrap();
+    let prefix: String = secret.chars().take(10).collect();
+    sqlx::query(
+        "INSERT INTO job_api_keys (id, tenant_id, job_id, label, prefix, key_hash, created_by) \
+         VALUES ($1, $2, $3, 'bot', $4, $5, 'test')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(job_id)
+    .bind(&prefix)
+    .bind(apikeys::hash(&secret))
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    (e, secret)
+}
+
+fn keyed_chat(secret: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(CHAT)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// @verify=LAYAPROMPT-1: an opted-in job keeps the caller's system message and the request is still a runtime
+/// (P1 gate) turn, never the playground. The assembled prompt carries the instructions as its `[caller]` section.
+#[tokio::test]
+async fn layaprompt_1_an_opted_in_api_key_supplies_the_turn_prompt_and_the_gate_path_runs() {
+    let (e, secret) = setup_keyed(true).await;
+    let body = json!({"messages": [
+        {"role": "system", "content": "X"},
+        {"role": "user", "content": "hi"}
+    ]});
+    // the guard accepts the key and the request takes the runtime (P1 gate) path: no live release is 409 job_not_live
+    let (s, b) = send(&e.app, keyed_chat(&secret, body.clone())).await;
+    assert_eq!(
+        (s, b["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("job_not_live")),
+        "{b}"
+    );
+    // the same shape at the seam: the system message is kept and reaches the assembled prompt
+    let job = keyed_caller(true);
+    let req = translated(&job, body);
+    assert_eq!(req.instructions.as_deref(), Some("X"));
+    assert!(req.caller_instructions);
+    assert!(
+        agent_api::interaction::is_runtime_caller(&req),
+        "the runtime (and its P1 gate) answers, never the playground"
+    );
+    let m = turn_prompt(req.instructions.as_deref());
+    assert!(m.content().contains("[caller]\nX"), "{}", m.content());
+}
+
+/// @verify=LAYAPROMPT-2: without the setting the caller's system message is dropped and behaviour is unchanged.
+#[test]
+fn layaprompt_2_without_the_setting_the_caller_system_message_is_ignored() {
+    let job = keyed_caller(false);
+    let req = translated(
+        &job,
+        json!({"messages": [
+            {"role": "system", "content": "X"},
+            {"role": "user", "content": "hi"}
+        ]}),
+    );
+    assert!(req.instructions.is_none());
+    assert!(!req.caller_instructions);
+    assert!(agent_api::interaction::is_runtime_caller(&req));
+    assert_eq!(turn_prompt(req.instructions.as_deref()).content(), "");
+}
+
+/// @verify=LAYAPROMPT-3: a member-token call keeps its instructions and skips the runtime gates exactly as before.
+#[tokio::test]
+async fn layaprompt_3_a_member_keeps_instructions_and_skips_the_gates() {
+    let hello = Arc::new(Hello::default());
+    let e = setup(Some(hello.clone())).await;
+    let (s, b) = send(
+        &e.app,
+        post(
+            CHAT,
+            json!({"messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let seen = hello.last.lock().unwrap().clone().unwrap();
+    assert_eq!(seen.instructions.as_deref(), Some("be brief"));
+    assert!(!seen.caller_instructions);
+    assert!(
+        !agent_api::interaction::is_runtime_caller(&seen),
+        "a member without a party is the staff playground"
+    );
 }

@@ -601,6 +601,7 @@ pub async fn runtime_turn(st: &AppState, req: &InteractionRequest) -> ApiResult<
     if seen.is_none() {
         seed_history(&mut tx, &scope, &conv.id, &author, req).await?;
         record_caller(&mut tx, &scope, &conv.id, req).await?;
+        record_caller_instructions(&mut tx, &conv.id, req).await?;
     }
     record_callback(&mut tx, &scope, &conv.id, req.id).await?;
     tx.commit().await?;
@@ -695,6 +696,70 @@ async fn record_caller(
         ),
     ] {
         conv_state::put_value(&mut *tx, conversation_id, k, &v, &by, None).await?;
+    }
+    Ok(())
+}
+
+/// A conversation state value's bound (crate::conversations::state); a caller instruction longer than this is not
+/// stored (the turn runs on the design's layers, as before).
+const MAX_CALLER_INSTRUCTIONS: usize = 8000;
+
+/// An opted-in API key caller's own instructions (the job's `caller_instructions` setting): the current turn's
+/// `[caller]` section, read by the drain and the assistant when they assemble the system prompt. Per turn: a turn
+/// that carries none (or is not opted in) clears the value, so a later turn of the same conversation never inherits
+/// it. Only the caller's text is stored, never logged.
+async fn record_caller_instructions(
+    tx: &mut PgConnection,
+    conversation_id: &str,
+    req: &InteractionRequest,
+) -> ApiResult<()> {
+    // an opted-in key caller (whatever party it names) writes; a key caller's other turns clear a stale value;
+    // every other runtime caller keeps its instructions ignored (D108)
+    let api_key_caller = req
+        .party
+        .as_ref()
+        .is_some_and(|p| p.role == PartyRole::System && p.id.starts_with("api:"));
+    if !api_key_caller && !req.caller_instructions {
+        return Ok(());
+    }
+    let text = if req.caller_instructions {
+        req.instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    } else {
+        None
+    };
+    let text = match text {
+        Some(t) if t.chars().count() <= MAX_CALLER_INSTRUCTIONS => Some(t),
+        Some(_) => {
+            tracing::warn!(
+                code = "caller_instructions_too_long",
+                "caller_instructions_dropped"
+            );
+            None
+        }
+        None => None,
+    };
+    match text {
+        Some(t) => {
+            conv_state::put_value(
+                &mut *tx,
+                conversation_id,
+                conv_state::CALLER_INSTRUCTIONS,
+                t,
+                "interaction",
+                None,
+            )
+            .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM conversation_state WHERE conversation_id = $1 AND key = $2")
+                .bind(conversation_id)
+                .bind(conv_state::CALLER_INSTRUCTIONS)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     Ok(())
 }

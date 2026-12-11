@@ -2006,6 +2006,16 @@ impl<P: ProcedureSource> Orchestrator<P> {
         // the conversation, the customer's words and the model binding in one short transaction
         let (mut tx, job, design) = self.design().await?;
         let conv = store::conversation(&mut tx, &req.conversation_id).await?;
+        // an opted-in API key caller's own instructions for this turn (crate::runtime::backend::record_caller_instructions)
+        let caller = crate::conversations::state::load(&mut tx, &req.conversation_id)
+            .await?
+            .get(crate::conversations::state::CALLER_INSTRUCTIONS)
+            .and_then(|v| match v {
+                crate::conversations::state::StateValue::Value(s) if !s.trim().is_empty() => {
+                    Some(s.clone())
+                }
+                _ => None,
+            });
         let text = assistant_turn::customer_text(&mut tx, req).await?;
         let audience: String = sqlx::query_scalar("SELECT audience FROM jobs WHERE id = $1")
             .bind(job.id)
@@ -2123,11 +2133,13 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 }
             }
         }
-        // D108 (KH T5): the one system message from the case's design layers, for the conversation's channel
-        let prompt = super::prompt::assemble(
+        // D108 (KH T5): the one system message from the case's design layers, for the conversation's channel; an
+        // opted-in API key caller adds its own `[caller]` section
+        let prompt = super::prompt::assemble_with_caller(
             &design.as_ref().into(),
             conv.as_ref().map(|c| c.channel.as_str()),
             None,
+            caller.as_deref(),
         );
         // the round's markers: kept with the loop state (the test-env trace) and, at round 0, on a `state` event
         state.layers = prompt.layers();

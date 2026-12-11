@@ -32,6 +32,10 @@ pub const CHANNEL_SUBJECT: &str = "channel_subject";
 pub const CALLER: &str = "caller";
 /// The API key's label.
 pub const CALLER_LABEL: &str = "caller_label";
+/// An opted-in API key caller's own instructions for the current turn (the job's `caller_instructions` setting let
+/// them through, crate::interaction::apikeys): the runtime's assembled system prompt adds them. Per turn, and only
+/// while the request carries them.
+pub const CALLER_INSTRUCTIONS: &str = "caller_instructions";
 /// The latest `callback_url` of an async `/interactions` request on the conversation (validated at intake, read from
 /// its `interaction_deliveries` row): where a task message the relay posts later reaches an API caller.
 pub const CALLBACK_URL: &str = "callback_url";
