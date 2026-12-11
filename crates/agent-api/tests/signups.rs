@@ -1285,10 +1285,14 @@ async fn telegram_decision_door_is_c3_and_idempotent() {
             .fetch_one(&e.owner)
             .await
             .unwrap();
-    assert_eq!(
-        (by.as_str(), via.as_str()),
-        ("telegram:4242424", "telegram")
-    );
+    // The decider is the token's verified client, never the body's `telegramUserId` (review S-04).
+    assert_eq!((by.as_str(), via.as_str()), (DECIDER, "telegram"));
+    // The platform audit names that verified client as the actor, and no audit field carries the claim.
+    let rows = platform_rows(&e, "signup.approve").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, format!("system:{DECIDER}"));
+    assert_eq!(rows[0].2["by"], DECIDER);
+    assert!(!rows[0].2.to_string().contains("4242424"), "{}", rows[0].2);
     assert_eq!(lock(&up.mock).emails.len(), 1);
 
     // a second tap (either button) is already_decided and does nothing
@@ -1329,6 +1333,11 @@ async fn telegram_decision_door_is_c3_and_idempotent() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["status"], "rejected");
     assert_eq!(b["summary"], "Rejected: bob@initech.com.");
+    // A reject attributes the verified client too, never the tap's Telegram user id.
+    let rows = platform_rows(&e, "signup.reject").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, format!("system:{DECIDER}"));
+    assert!(!rows[0].2.to_string().contains("4242424"), "{}", rows[0].2);
     // a decided-rejected row: outcome rejected, never a tenantId
     let (s, b) = send(
         &e.app,
@@ -1950,7 +1959,7 @@ async fn telegram_approve_uses_configured_residency() {
     assert_eq!(residency, "us");
     let rows = platform_rows(&e, "signup.approve").await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, "system:telegram");
+    assert_eq!(rows[0].0, format!("system:{DECIDER}"));
 }
 
 #[tokio::test]

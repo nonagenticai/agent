@@ -253,11 +253,22 @@ impl TaskRelay {
                 && mark_notified(&self.st.db, tenant, job, task_id).await?
             {
                 clear_task_pause(&bus, &place.conversation_id, task_id).await;
-                let sent = post(&self.st, &bus, &scope, &place, "escalated", ESCALATED_TEXT).await;
+                let reason: Option<String> = r.get("escalation_reason");
+                let dedupe = format!("escalated:{}", reason.as_deref().unwrap_or("notice"));
+                let sent = post(
+                    &self.st,
+                    &bus,
+                    &scope,
+                    &place,
+                    task_id,
+                    &dedupe,
+                    "escalated",
+                    ESCALATED_TEXT,
+                )
+                .await;
                 if let Err(err) = sent {
                     // The claim is what makes the notice once-only; release it so the next sweep tells them.
                     // A repeat is better than an escalation the requester never hears about.
-                    let reason: Option<String> = r.get("escalation_reason");
                     if let Some(reason) = reason {
                         release_notified(&self.st.db, tenant, job, task_id, &reason).await?;
                     }
@@ -291,7 +302,11 @@ impl TaskRelay {
             return Ok(()); // another poller delivered it
         }
         clear_task_pause(&bus, &place.conversation_id, task_id).await;
-        if let Err(err) = post(&self.st, &bus, &scope, &place, "result", &text).await {
+        if let Err(err) = post(
+            &self.st, &bus, &scope, &place, task_id, "result", "result", &text,
+        )
+        .await
+        {
             // The claim above is what makes delivery once-only; release it so the next sweep retries.
             // A repeat is better than a result the requester never sees.
             if let Err(undo) =
@@ -420,7 +435,18 @@ impl TaskRelay {
         // the relay asks only when the requester has never seen this question
         let pause = task_pause(&place.case_id, task_id, q, &field, collected, true, now);
         park(bus, &place.conversation_id, &pause).await?;
-        post(&self.st, bus, scope, place, "question", &pause.prompt).await
+        let dedupe = format!("question:{}", q.key);
+        post(
+            &self.st,
+            bus,
+            scope,
+            place,
+            task_id,
+            &dedupe,
+            "question",
+            &pause.prompt,
+        )
+        .await
     }
 
     /// Meter the task answer's ONE model call (one `usage_event` row, use [`task_answer::USAGE_LABEL`]), attributed
@@ -496,7 +522,11 @@ impl TaskRelay {
         let mut seq = last_seq;
         for (entry_seq, text) in activity_after(kind, block, last_seq) {
             if !text.is_empty() {
-                post(&self.st, bus, scope, place, "progress", &text).await?;
+                let dedupe = format!("progress:{entry_seq}");
+                post(
+                    &self.st, bus, scope, place, task_id, &dedupe, "progress", &text,
+                )
+                .await?;
             }
             seq = seq.max(entry_seq);
             mark_relayed(&self.st.db, tenant, job, task_id, seq, status).await?;
@@ -585,6 +615,8 @@ impl TaskRelay {
                 bus,
                 scope,
                 place,
+                task_id,
+                "progress:started",
                 "progress",
                 PROJECT_STARTED_TEXT,
             )
@@ -667,7 +699,18 @@ impl TaskRelay {
             }
             let detail = signal["detail"].as_str().unwrap_or("");
             let notice = signal_notice(&severity, detail);
-            let sent = post(&self.st, bus, scope, place, "escalated", &notice).await;
+            let dedupe = format!("escalated:{reason}");
+            let sent = post(
+                &self.st,
+                bus,
+                scope,
+                place,
+                task_id,
+                &dedupe,
+                "escalated",
+                &notice,
+            )
+            .await;
             if let Err(err) = sent {
                 release_notified(&self.st.db, tenant, job, task_id, &reason).await?;
                 return Err(err);
@@ -1564,14 +1607,24 @@ async fn clear_task_pause(bus: &Bus, conversation_id: &str, task_id: &str) {
 
 /// Store `text` as an agent line of the case, publish it on the chat feed and send it to the channel (an `api`
 /// conversation's caller gets it at its callback URL; `kind` is `question`, `result` or `escalated`).
+///
+/// `dedupe` identifies the line within the task (`result`, `question:<key>`, `escalated:<reason>`, `progress:<seq>`):
+/// the stored `external_id` is `<task>:<dedupe>`, so a caller's retry after a failed channel send finds the row
+/// (0061's unique index) and re-sends only the delivery, never a second line or a second callback. `false` from
+/// `staff::notify_customer` (the edge could not deliver a text a retry can help) is an error, so the caller releases
+/// its once-only claim and the next sweep tries again.
+#[allow(clippy::too_many_arguments)]
 async fn post(
     st: &AppState,
     bus: &Bus,
     scope: &JobScope,
     place: &Place,
+    task_id: &str,
+    dedupe: &str,
     kind: &str,
     text: &str,
 ) -> ApiResult<()> {
+    let external_id = format!("mcp:{task_id}:{dedupe}");
     let mut tx = store::begin_job(&st.db, scope.tenant, scope.job_id).await?;
     let stored = store::append(
         &mut tx,
@@ -1582,11 +1635,12 @@ async fn post(
             author: AUTHOR,
             text,
             case_id: Some(&place.case_id),
-            external_id: None,
+            external_id: Some(&external_id),
         },
     )
     .await?;
     tx.commit().await?;
+    let first = stored.is_some();
     let message_id = stored.as_ref().map(|s| s.message_id);
     if let Some(s) = stored {
         let data = json!({
@@ -1595,16 +1649,26 @@ async fn post(
         });
         crate::turn::publish_message(bus, &place.conversation_id, &data).await;
     }
-    staff::notify_customer(st, scope, &place.conversation_id, DeliverKind::Text, text).await;
-    crate::interaction::webhook::notify_message(
-        st,
-        scope,
-        &place.conversation_id,
-        kind,
-        message_id,
-        text,
-    )
-    .await;
+    let delivered =
+        staff::notify_customer(st, scope, &place.conversation_id, DeliverKind::Text, text).await;
+    // A retry that found the row already stored must not fire the callback twice.
+    if first {
+        crate::interaction::webhook::notify_message(
+            st,
+            scope,
+            &place.conversation_id,
+            kind,
+            message_id,
+            text,
+        )
+        .await;
+    }
+    if !delivered {
+        return Err(ApiError::BadGateway(
+            "delivery_failed",
+            "The message is saved but did not reach the customer's channel.".into(),
+        ));
+    }
     Ok(())
 }
 
