@@ -120,7 +120,9 @@ async fn main() -> Result<()> {
                 internal.into_future()
             )?;
         }
-        None => tokio::try_join!(api.into_future(), prom.into_future())?,
+        None => {
+            tokio::try_join!(api.into_future(), prom.into_future())?;
+        }
     }
     Ok(())
 }
