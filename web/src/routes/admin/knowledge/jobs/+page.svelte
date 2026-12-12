@@ -367,17 +367,21 @@
 			<div class="t8-filters">
 				<label class="field">
 					<span class="label">Status</span>
-					<!-- Blank = all statuses (the old empty "All" option). -->
-					<Select class="input" bind:value={status} options={STATUSES} />
+					<!-- The empty choice is "All": it must stay a real option, or the filter can never be cleared. -->
+					<Select
+						class="input"
+						bind:value={status}
+						options={['', ...STATUSES]}
+						labelOf={(s) => (s === '' ? 'All' : s)}
+					/>
 				</label>
 				<label class="field">
 					<span class="label">Store</span>
-					<!-- Blank = all stores (the old empty "All" option). -->
 					<Select
 						class="input"
 						bind:value={store}
-						options={storeItems.filter((s) => s.kind === 'leaf').map((s) => s.id)}
-						labelOf={(id) => storeItems.find((s) => s.id === id)?.key ?? id}
+						options={['', ...storeItems.filter((s) => s.kind === 'leaf').map((s) => s.id)]}
+						labelOf={(id) => (id === '' ? 'All' : (storeItems.find((s) => s.id === id)?.key ?? id))}
 					/>
 				</label>
 			</div>
