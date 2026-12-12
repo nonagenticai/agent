@@ -17,6 +17,7 @@
 	import { ApiError } from '$lib/api/errors';
 	import { Resource } from '$lib/load.svelte';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canEditChannels, CHANNELS_HINT, writeAttrs } from '$lib/auth/roles';
 	import { sizeLabel } from '$lib/support/attachments';
@@ -1116,16 +1117,14 @@
 												<legend>Bot check before a chat starts (Cloudflare Turnstile)</legend>
 												<label class="field">
 													Turnstile
-													<select
+													<Select
 														class="input"
+														options={TURNSTILE_MODES.map((m) => m.mode)}
+														labelOf={(k) => TURNSTILE_MODES.find((m) => m.mode === k)?.label ?? k}
 														bind:value={tsMode}
-														data-testid="widget-turnstile-mode"
+														testid="widget-turnstile-mode"
 														disabled={!may}
-													>
-														{#each TURNSTILE_MODES as m (m.mode)}<option value={m.mode}>
-																{m.label}
-															</option>{/each}
-													</select>
+													/>
 												</label>
 												{#if tsMode === 'platform'}
 													<p class="muted small">
@@ -1164,16 +1163,14 @@
 												</p>
 												<label class="field">
 													Identity
-													<select
+													<Select
 														class="input"
+														options={IDENTITY_MODES.map((m) => m.mode)}
+														labelOf={(k) => IDENTITY_MODES.find((m) => m.mode === k)?.label ?? k}
 														bind:value={idMode}
-														data-testid="widget-identity-mode"
+														testid="widget-identity-mode"
 														disabled={!may}
-													>
-														{#each IDENTITY_MODES as m (m.mode)}<option value={m.mode}>
-																{m.label}
-															</option>{/each}
-													</select>
+													/>
 												</label>
 												{#if idMode !== 'off'}
 													<label class="field">
@@ -1379,17 +1376,25 @@
 	>
 		<label class="field">
 			Channel
-			<select class="input" bind:value={kind} data-testid="binding-kind" disabled={!may}>
-				{#each BINDING_KINDS as k (k)}<option value={k}>{BINDING_KIND_LABEL[k]}</option>{/each}
-			</select>
+			<Select
+				class="input"
+				options={[...BINDING_KINDS]}
+				labelOf={(k) => BINDING_KIND_LABEL[k]}
+				bind:value={kind}
+				testid="binding-kind"
+				disabled={!may}
+			/>
 		</label>
 		<label class="field">
 			Side
-			<select class="input" bind:value={side} data-testid="binding-side" disabled={!may}>
-				{#each sides as s (s)}<option value={s}>
-						{s === 'customer' ? 'Customers reach the job here' : 'Staff get handovers here'}
-					</option>{/each}
-			</select>
+			<Select
+				class="input"
+				options={sides}
+				labelOf={(s) => (s === 'customer' ? 'Customers reach the job here' : 'Staff get handovers here')}
+				bind:value={side}
+				testid="binding-side"
+				disabled={!may}
+			/>
 		</label>
 		<label class="field">
 			Label

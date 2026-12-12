@@ -6,6 +6,7 @@
 	import type { GeneratorDraftItem, GeneratorRun } from '$lib/api/types/journey';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import { ApiError } from '$lib/api/errors';
+	import Select from '$lib/ui/Select.svelte';
 	import {
 		IDEMPOTENCY,
 		IDENTITY_LEVELS,
@@ -108,27 +109,19 @@
 		<div class="row">
 			<div class="field">
 				<label for="op-modality">Modality</label>
-				<select id="op-modality" class="input" bind:value={f.modality}>
-					{#each MODALITIES as m (m)}<option value={m}>{m}</option>{/each}
-				</select>
+				<Select id="op-modality" class="input" options={[...MODALITIES]} bind:value={f.modality} />
 			</div>
 			<div class="field">
 				<label for="op-side">Side effect</label>
-				<select id="op-side" class="input" bind:value={f.side_effect}>
-					{#each SIDE_EFFECTS as s (s)}<option value={s}>{s}</option>{/each}
-				</select>
+				<Select id="op-side" class="input" options={[...SIDE_EFFECTS]} bind:value={f.side_effect} />
 			</div>
 			<div class="field">
 				<label for="op-id">Identity level</label>
-				<select id="op-id" class="input" bind:value={f.identity_level}>
-					{#each IDENTITY_LEVELS as l (l)}<option value={l}>{l}</option>{/each}
-				</select>
+				<Select id="op-id" class="input" options={[...IDENTITY_LEVELS]} bind:value={f.identity_level} />
 			</div>
 			<div class="field">
 				<label for="op-idem">Idempotency</label>
-				<select id="op-idem" class="input" bind:value={f.idempotency}>
-					{#each IDEMPOTENCY as i (i)}<option value={i}>{i}</option>{/each}
-				</select>
+				<Select id="op-idem" class="input" options={[...IDEMPOTENCY]} bind:value={f.idempotency} />
 			</div>
 		</div>
 		<label class="row">

@@ -18,6 +18,7 @@
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Kpi from '$lib/ui/Kpi.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 	import { utc } from '$lib/platform/ui';
 	import { areaDepartments, oldestFrozen, roleOfDim, totals, usageOf } from '$lib/platform/P13Dimensions';
@@ -105,11 +106,18 @@
 		</div>
 		<div class="field">
 			<label for="d-kind">Kind</label>
-			<select id="d-kind" class="input" bind:value={dKind}>
-				<option value="dimension">dimension — selects content in the layer stack</option>
-				<option value="grouping">grouping — groups context spaces (areas)</option>
-				<option value="placeholder">placeholder — recorded, selects nothing</option>
-			</select>
+			<Select
+				id="d-kind"
+				class="input"
+				options={['dimension', 'grouping', 'placeholder']}
+				labelOf={(v) =>
+					v === 'dimension'
+						? 'dimension — selects content in the layer stack'
+						: v === 'grouping'
+							? 'grouping — groups context spaces (areas)'
+							: 'placeholder — recorded, selects nothing'}
+				bind:value={dKind}
+			/>
 		</div>
 		<div class="actions">
 			<button class="btn primary" type="submit" {...superAdminAttrs(session)}>Add dimension</button>

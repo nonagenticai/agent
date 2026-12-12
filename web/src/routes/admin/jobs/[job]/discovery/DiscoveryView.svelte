@@ -16,6 +16,7 @@
 	import type { DiscoveryImport, DiscoveryProposal, DiscoveryState } from '$lib/api/types/journey';
 	import DraftBar from '$lib/release/DraftBar.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import J18Flow from './J18Flow.svelte';
 	import J18ImportDrawer from './J18ImportDrawer.svelte';
 	import { DEFAULT_WEIGHT, MAX_WEIGHT, parseWeight } from './import';
@@ -368,14 +369,14 @@
 							{#snippet actions()}
 								{@render deleteBtn(imp)}
 								{#if s.imports.length > 1}
-									<select
+									<Select
 										class="input env"
-										aria-label="Import"
+										ariaLabel="Import"
+										options={s.imports.map((i) => i.id)}
+										labelOf={(k) => s.imports.find((i) => i.id === k)?.file ?? k}
 										value={imp.id}
-										onchange={(e) => (shownId = e.currentTarget.value)}
-									>
-										{#each s.imports as i (i.id)}<option value={i.id}>{i.file}</option>{/each}
-									</select>
+										onchange={(v) => (shownId = v)}
+									/>
 								{/if}
 							{/snippet}
 							<div class="j18-cov">
@@ -517,10 +518,13 @@
 							</button>
 						{:else}
 							<div class="row">
-								<select class="input env" bind:value={shadowEnv} aria-label="Environment" disabled={!can}>
-									<option value="test">test</option>
-									<option value="prod">prod</option>
-								</select>
+								<Select
+									class="input env"
+									options={['test', 'prod'] as ('test' | 'prod')[]}
+									bind:value={shadowEnv}
+									ariaLabel="Environment"
+									disabled={!can}
+								/>
 								<button
 									class="btn"
 									type="button"

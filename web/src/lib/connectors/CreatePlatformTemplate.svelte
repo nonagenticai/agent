@@ -5,7 +5,52 @@
 	import type { ConnectorTemplate, NewConnectorTemplateInput } from '$lib/api/types/connectors';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { templateHref } from './coverage-P16';
+
+	type Wave = NonNullable<NewConnectorTemplateInput['wave']>;
+	const WAVE_OPTIONS: Wave[] = ['v1', 'next', 'itsd'];
+	const WAVE_LABEL: Partial<Record<Wave, string>> = {
+		v1: 'Customer care',
+		next: 'Next',
+		itsd: 'IT service desk',
+	};
+	const TRANSPORT_OPTIONS: NewConnectorTemplateInput['transport'][] = [
+		'rest',
+		'graphql',
+		'soap',
+		'graph',
+		'ldap',
+		'mcp',
+		'table',
+	];
+	const TRANSPORT_LABEL: Partial<Record<NewConnectorTemplateInput['transport'], string>> = {
+		rest: 'REST',
+		graphql: 'GraphQL',
+		soap: 'SOAP',
+		graph: 'Microsoft Graph',
+		ldap: 'LDAP',
+		mcp: 'MCP',
+		table: 'Table',
+	};
+	const AUTH_OPTIONS: NewConnectorTemplateInput['auth_kind'][] = [
+		'none',
+		'api_key_header',
+		'basic',
+		'bearer_static',
+		'oauth2_client_credentials',
+		'mtls',
+		'bundle_token',
+	];
+	const AUTH_LABEL: Partial<Record<NewConnectorTemplateInput['auth_kind'], string>> = {
+		none: 'None',
+		api_key_header: 'API key in header',
+		basic: 'Basic',
+		bearer_static: 'Static bearer token',
+		oauth2_client_credentials: 'OAuth2 client credentials',
+		mtls: 'Mutual TLS',
+		bundle_token: 'Licence bundle token',
+	};
 
 	let { oncreated }: { oncreated: () => void | Promise<void> } = $props();
 	const blank = (): NewConnectorTemplateInput => ({
@@ -145,52 +190,34 @@
 				/>
 			</div>
 			<div class="field">
-				<label for="new-template-wave">Catalogue group</label><select
+				<label for="new-template-wave">Catalogue group</label><Select
 					id="new-template-wave"
 					class="input"
+					options={WAVE_OPTIONS}
+					labelOf={(v) => WAVE_LABEL[v] ?? v}
 					bind:value={form.wave}
 					disabled={busy}
-				>
-					<option value="v1">Customer care</option><option value="next">Next</option><option value="itsd">
-						IT service desk
-					</option>
-				</select>
+				/>
 			</div>
 			<div class="field">
-				<label for="new-template-transport">Transport</label><select
+				<label for="new-template-transport">Transport</label><Select
 					id="new-template-transport"
 					class="input"
+					options={TRANSPORT_OPTIONS}
+					labelOf={(v) => TRANSPORT_LABEL[v] ?? v}
 					bind:value={form.transport}
 					disabled={busy}
-				>
-					<option value="rest">REST</option><option value="graphql">GraphQL</option><option value="soap">
-						SOAP
-					</option><option value="graph">Microsoft Graph</option><option value="ldap">LDAP</option><option
-						value="mcp"
-					>
-						MCP
-					</option><option value="table">Table</option>
-				</select>
+				/>
 			</div>
 			<div class="field">
-				<label for="new-template-auth">Authentication</label><select
+				<label for="new-template-auth">Authentication</label><Select
 					id="new-template-auth"
 					class="input"
+					options={AUTH_OPTIONS}
+					labelOf={(v) => AUTH_LABEL[v] ?? v}
 					bind:value={form.auth_kind}
 					disabled={busy}
-				>
-					<option value="none">None</option><option value="api_key_header">API key in header</option><option
-						value="basic"
-					>
-						Basic
-					</option><option value="bearer_static">Static bearer token</option><option
-						value="oauth2_client_credentials"
-					>
-						OAuth2 client credentials
-					</option><option value="mtls">Mutual TLS</option><option value="bundle_token">
-						Licence bundle token
-					</option>
-				</select>
+				/>
 			</div>
 			<div class="field">
 				<label for="new-template-auth-detail">Authentication instructions</label><textarea

@@ -3,6 +3,7 @@
 	// to one activity's context space, "Show hidden".
 	// from cb:web/src/routes/admin/jobs/[job]/ontology/+page.svelte@45ee128 (scope bar section)
 	import Seg from '$lib/ui/Seg.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { ContextSpace, OntologyEntity } from '$lib/api/types/ontology';
 	import { distinct, title, type Filter, type Scope } from '$lib/ontology/layout';
 
@@ -105,10 +106,16 @@
 		{/if}
 		<div class="frow">
 			<label class="flabel" for="onto-space">Activity</label>
-			<select id="onto-space" class="input sm" bind:value={filter.space}>
-				<option value="all">Every activity (whole ontology)</option>
-				{#each spaces as s (s.key)}<option value={s.key}>{s.label} ({s.key})</option>{/each}
-			</select>
+			<Select
+				id="onto-space"
+				class="input sm"
+				bind:value={filter.space}
+				options={['all', ...spaces.map((s) => s.key)]}
+				labelOf={(k) => {
+					const s = spaces.find((x) => x.key === k);
+					return k === 'all' ? 'Every activity (whole ontology)' : s ? `${s.label} (${s.key})` : k;
+				}}
+			/>
 			<label
 				class="check"
 				title={hiddenCount === 0

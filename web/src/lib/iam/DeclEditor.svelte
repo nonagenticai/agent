@@ -4,6 +4,7 @@
 	// another tool, or is asked of the user. Each output may be written to a state key. All conversion lives in
 	// `$lib/iam/policy`; this component only edits the rows.
 	import type { DeclForm, InputMode, ToolChoice } from './policy';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		form = $bindable(),
@@ -27,6 +28,13 @@
 		['ask', 'From state: ask the user'],
 	];
 	const outputsOf = (op: string) => tools.find((t) => t.key === op)?.output_fields ?? [];
+	const MODE_KEYS = MODES.map(([v]) => v);
+	const modeLabel = (m: InputMode) => MODES.find(([v]) => v === m)?.[1] ?? m;
+	const OUTPUT_KINDS: ('value' | 'secret')[] = ['value', 'secret'];
+	const OUTPUT_KIND_LABEL: Record<'value' | 'secret', string> = {
+		value: 'Value',
+		secret: 'Secret (sealed, never shown to the model)',
+	};
 </script>
 
 <div class="stack decl" data-testid="{idPrefix}-editor">
@@ -36,14 +44,14 @@
 		{#each form.inputs as r, i (r.field)}
 			<div class="decl-row" data-testid="{idPrefix}-input-{r.field}">
 				<span class="mono decl-field">{r.field}</span>
-				<select
+				<Select
 					class="input"
-					aria-label="Where {r.field} comes from"
-					{disabled}
+					ariaLabel="Where {r.field} comes from"
+					options={MODE_KEYS}
+					labelOf={modeLabel}
 					bind:value={form.inputs[i]!.mode}
-				>
-					{#each MODES as [v, label] (v)}<option value={v}>{label}</option>{/each}
-				</select>
+					{disabled}
+				/>
 				{#if r.mode !== 'model'}
 					<label class="field inline">
 						<span class="label small">State key</span>
@@ -59,28 +67,26 @@
 				{#if r.mode === 'tool'}
 					<label class="field inline">
 						<span class="label small">Tool</span>
-						<select
+						<!-- the empty value shows nothing; it used to read “Choose a tool…” -->
+						<Select
 							class="input"
-							aria-label="Tool that provides {r.field}"
+							ariaLabel="Tool that provides {r.field}"
+							options={tools.map((t) => t.key)}
 							{disabled}
 							bind:value={form.inputs[i]!.tool}
 							onchange={() => (form.inputs[i]!.output = '')}
-						>
-							<option value="" disabled>Choose a tool…</option>
-							{#each tools as t (t.key)}<option value={t.key}>{t.key}</option>{/each}
-						</select>
+						/>
 					</label>
 					<label class="field inline">
 						<span class="label small">Output field</span>
-						<select
+						<!-- the empty value shows nothing; it used to read “Choose a field…” -->
+						<Select
 							class="input"
-							aria-label="Output field that provides {r.field}"
+							ariaLabel="Output field that provides {r.field}"
+							options={outputsOf(r.tool)}
 							{disabled}
 							bind:value={form.inputs[i]!.output}
-						>
-							<option value="" disabled>Choose a field…</option>
-							{#each outputsOf(r.tool) as o (o)}<option value={o}>{o}</option>{/each}
-						</select>
+						/>
 					</label>
 				{:else if r.mode === 'ask'}
 					<label class="field inline wide">
@@ -140,10 +146,14 @@
 							bind:value={form.outputs[i]!.key}
 						/>
 					</label>
-					<select class="input" aria-label="Kind of {r.field}" {disabled} bind:value={form.outputs[i]!.kind}>
-						<option value="value">Value</option>
-						<option value="secret">Secret (sealed, never shown to the model)</option>
-					</select>
+					<Select
+						class="input"
+						ariaLabel="Kind of {r.field}"
+						options={OUTPUT_KINDS}
+						labelOf={(k) => OUTPUT_KIND_LABEL[k]}
+						{disabled}
+						bind:value={form.outputs[i]!.kind}
+					/>
 					<label class="field inline">
 						<span class="label small">Expires after (seconds)</span>
 						<input

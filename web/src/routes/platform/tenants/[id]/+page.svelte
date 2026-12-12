@@ -33,6 +33,7 @@
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import MilestoneChip from '$lib/ui/MilestoneChip.svelte';
 	import StateDiagram from '$lib/ui/StateDiagram.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import OffboardDrawer from '$lib/platform/OffboardDrawer.svelte';
 	import InvitesPanel from '$lib/tenant/InvitesPanel.svelte';
@@ -879,13 +880,16 @@
 	<form class="stack" onsubmit={createJob}>
 		<div class="field">
 			<label for="tpl">Template tag</label>
-			<select id="tpl" class="input" bind:value={template}>
-				{#each templates as t (`${t.layer}@v${t.version}`)}
-					<option value={`${t.layer}@v${t.version}`}>
-						{t.layer}@v{t.version} — {t.label}{t.status === 'draft' ? ' (draft)' : ''}
-					</option>
-				{/each}
-			</select>
+			<Select
+				id="tpl"
+				class="input"
+				options={templates.map((t) => `${t.layer}@v${t.version}`)}
+				labelOf={(id) => {
+					const t = templates.find((x) => `${x.layer}@v${x.version}` === id);
+					return t ? `${t.layer}@v${t.version} — ${t.label}${t.status === 'draft' ? ' (draft)' : ''}` : id;
+				}}
+				bind:value={template}
+			/>
 		</div>
 		{#if chosen}
 			<div class="chips">
@@ -914,10 +918,15 @@
 	<form class="stack" onsubmit={rehome}>
 		<div class="field">
 			<label for="rehome-target">New home tenant</label>
-			<select id="rehome-target" class="input" bind:value={rehomeTarget} required>
-				<option value="" disabled>Pick a live tenant…</option>
-				{#each liveTenants as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
-			</select>
+			<!-- empty value used to read "Pick a live tenant…" (disabled placeholder) -->
+			<Select
+				id="rehome-target"
+				class="input"
+				options={liveTenants.map((t) => t.id)}
+				labelOf={(id) => liveTenants.find((t) => t.id === id)?.name ?? id}
+				bind:value={rehomeTarget}
+				required
+			/>
 		</div>
 		<div class="actions">
 			<button class="btn primary" type="submit" {...superAdminAttrs(session)} disabled={!rehomeTarget}>

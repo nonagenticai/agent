@@ -3,6 +3,7 @@
 	// handover queue's assignees (a super_admin who is not a Support agent member is never offered).
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import { api } from '$lib/app.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { HandoverAssignee } from '$lib/api/types/journey';
 
 	let {
@@ -56,10 +57,13 @@
 	<form class="ad" aria-label="Assign this conversation" onsubmit={submit}>
 		<label class="field">
 			<span>Give it to</span>
-			<select bind:value={pick} aria-label="Support agent">
-				<option value="">Choose a Support agent…</option>
-				{#each people as p (p.sub)}<option value={p.sub}>{p.name}</option>{/each}
-			</select>
+			<!-- the empty value shows nothing; it used to read “Choose a Support agent…” -->
+			<Select
+				ariaLabel="Support agent"
+				options={people.map((p) => p.sub)}
+				labelOf={(sub) => people.find((p) => p.sub === sub)?.name ?? sub}
+				bind:value={pick}
+			/>
 		</label>
 		<p class="muted">They become the owner and can reply at once.</p>
 		{#if error}<p class="err" role="alert">{error}</p>{/if}

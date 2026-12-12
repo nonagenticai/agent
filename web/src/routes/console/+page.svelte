@@ -30,6 +30,7 @@
 	} from '$lib/live/console/bus';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import AgentStrip from './AgentStrip.svelte';
 	import Operator from './Operator.svelte';
 	import './L1-operator.css';
@@ -288,15 +289,21 @@
 				</section>
 				<section aria-label="Filters">
 					<span class="label">Filter</span>
-					<select class="input" bind:value={filter.caseId} aria-label="Filter by case">
-						<option value="">All cases ({store.caseIds.length})</option>
-						{#each store.caseIds as c (c)}<option value={c}>{c}</option>{/each}
-					</select>
-					<select class="input" bind:value={filter.env} aria-label="Filter by env">
-						<option value="">prod and test</option>
-						<option value="prod">prod only (Telegram)</option>
-						<option value="test">test only (staff chat)</option>
-					</select>
+					<!-- empty value used to read "All cases (N)" -->
+					<Select
+						class="input"
+						ariaLabel="Filter by case"
+						options={store.caseIds}
+						bind:value={filter.caseId}
+					/>
+					<!-- empty value used to read "prod and test" -->
+					<Select
+						class="input"
+						ariaLabel="Filter by env"
+						options={['prod', 'test']}
+						labelOf={(v) => (v === 'prod' ? 'prod only (Telegram)' : 'test only (staff chat)')}
+						bind:value={filter.env}
+					/>
 					<input
 						class="input"
 						bind:value={filter.text}

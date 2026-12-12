@@ -5,7 +5,15 @@
 	import type { NewObjectInput } from '$lib/api/types/model';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import AuthoringLayer from './AuthoringLayer.svelte';
+
+	const TIERS: NewObjectInput['tier'][] = ['base', 'industry', 'optional'];
+	const TIER_LABEL: Record<NewObjectInput['tier'], string> = {
+		base: 'Base',
+		industry: 'Industry',
+		optional: 'Optional',
+	};
 
 	let { oncreated }: { oncreated: () => void | Promise<void> } = $props();
 	const blank = (): NewObjectInput => ({
@@ -82,18 +90,14 @@
 				/>
 			</div>
 			<div class="field">
-				<label for="new-object-tier">Tier</label><select
+				<label for="new-object-tier">Tier</label><Select
 					id="new-object-tier"
 					class="input"
+					options={TIERS}
+					labelOf={(t) => TIER_LABEL[t]}
 					bind:value={form.tier}
 					disabled={busy}
-				>
-					<option value="base">Base</option><option value="industry">Industry</option><option
-						value="optional"
-					>
-						Optional
-					</option>
-				</select>
+				/>
 			</div>
 			<div class="field">
 				<label for="new-object-description">Description</label><textarea

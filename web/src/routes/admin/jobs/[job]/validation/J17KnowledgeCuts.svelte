@@ -14,6 +14,7 @@
 	import Tabs from '$lib/ui/Tabs.svelte';
 	import Kpi from '$lib/ui/Kpi.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { journeyUi, when } from '$lib/journey/format';
 	import J17QuestionEditors from './J17QuestionEditors.svelte';
 
@@ -271,11 +272,13 @@
 												{#if r.response}
 													{#if rejecting === r.id}
 														<div class="stack tight">
-															<select class="input" aria-label="Reject reason" bind:value={reason}>
-																{#each Object.entries(REASON) as [k, l] (k)}<option value={k}>
-																		{l}
-																	</option>{/each}
-															</select>
+															<Select
+																class="input"
+																ariaLabel="Reject reason"
+																bind:value={reason}
+																options={Object.keys(REASON) as Exclude<RejectReason, null>[]}
+																labelOf={(k) => REASON[k]}
+															/>
 															<div class="row">
 																<button
 																	class="btn sm danger"

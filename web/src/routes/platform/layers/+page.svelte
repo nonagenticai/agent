@@ -27,6 +27,7 @@
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import JsonView from '$lib/ui/JsonView.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
@@ -819,19 +820,31 @@
 		>
 			<div class="field">
 				<label for="region-parent">Parent layer</label>
-				<select id="region-parent" class="input" bind:value={createParentId} disabled={creating}>
-					{#each regionParents as l (l.id)}
-						<option value={l.id}>{layerLabel(l)}</option>
-					{/each}
-				</select>
+				<Select
+					id="region-parent"
+					class="input"
+					options={regionParents.map((l) => l.id)}
+					labelOf={(id) => {
+						const l = regionParents.find((x) => x.id === id);
+						return l ? layerLabel(l) : id;
+					}}
+					bind:value={createParentId}
+					disabled={creating}
+				/>
 			</div>
 			<div class="field">
 				<label for="region-code">Region</label>
-				<select id="region-code" class="input" bind:value={createRegion} disabled={creating}>
-					{#each regions as r (r.key)}
-						<option value={r.key}>{r.label} ({r.key})</option>
-					{/each}
-				</select>
+				<Select
+					id="region-code"
+					class="input"
+					options={regions.map((r) => r.key)}
+					labelOf={(key) => {
+						const r = regions.find((x) => x.key === key);
+						return r ? `${r.label} (${r.key})` : key;
+					}}
+					bind:value={createRegion}
+					disabled={creating}
+				/>
 			</div>
 			<div class="field">
 				<label for="region-label">Label</label>

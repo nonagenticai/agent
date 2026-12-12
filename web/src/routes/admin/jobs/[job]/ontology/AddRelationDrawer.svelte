@@ -6,6 +6,7 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import type { Cardinality, OntologyEntity, OntologyRelation } from '$lib/api/types/ontology';
 	import { CARDINALITIES, CARDINALITY_LABEL, relationFormErrors } from '$lib/ontology/layout';
@@ -70,10 +71,17 @@
 	<form class="stack" novalidate onsubmit={submit}>
 		<div class="field">
 			<label for="rel-subject">Subject</label>
-			<select id="rel-subject" class="input" bind:value={draft.subject}>
-				<option value="">Pick an entity…</option>
-				{#each pickable as en (en.name)}<option value={en.name}>{en.label} ({en.name})</option>{/each}
-			</select>
+			<!-- Blank = no entity picked yet (the old empty "Pick an entity…" option). -->
+			<Select
+				id="rel-subject"
+				class="input"
+				bind:value={draft.subject}
+				options={pickable.map((en) => en.name)}
+				labelOf={(n) => {
+					const en = pickable.find((x) => x.name === n);
+					return en ? `${en.label} (${en.name})` : n;
+				}}
+			/>
 		</div>
 		<div class="field">
 			<label for="rel-predicate">Predicate</label>
@@ -87,16 +95,27 @@
 		</div>
 		<div class="field">
 			<label for="rel-object">Object</label>
-			<select id="rel-object" class="input" bind:value={draft.object}>
-				<option value="">Pick an entity…</option>
-				{#each pickable as en (en.name)}<option value={en.name}>{en.label} ({en.name})</option>{/each}
-			</select>
+			<!-- Blank = no entity picked yet (the old empty "Pick an entity…" option). -->
+			<Select
+				id="rel-object"
+				class="input"
+				bind:value={draft.object}
+				options={pickable.map((en) => en.name)}
+				labelOf={(n) => {
+					const en = pickable.find((x) => x.name === n);
+					return en ? `${en.label} (${en.name})` : n;
+				}}
+			/>
 		</div>
 		<div class="field">
 			<label for="rel-card">Cardinality</label>
-			<select id="rel-card" class="input" bind:value={draft.cardinality}>
-				{#each CARDINALITIES as c (c)}<option value={c}>{c} · {CARDINALITY_LABEL[c]}</option>{/each}
-			</select>
+			<Select
+				id="rel-card"
+				class="input"
+				bind:value={draft.cardinality}
+				options={[...CARDINALITIES]}
+				labelOf={(c) => `${c} · ${CARDINALITY_LABEL[c]}`}
+			/>
 		</div>
 		{#if draft.subject && draft.object && draft.predicate.trim()}
 			<p class="muted preview">

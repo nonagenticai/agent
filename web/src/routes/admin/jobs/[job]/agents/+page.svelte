@@ -14,6 +14,7 @@
 	import { ApiError } from '$lib/api/errors';
 	import type { AgentFleet, AgentServing, BusAgent } from '$lib/api/types/runtime';
 	import { busVariant, streamLabel, when } from '$lib/runtime/labels';
+	import Select from '$lib/ui/Select.svelte';
 	import {
 		BEHIND,
 		INSTANCE_STATES,
@@ -467,16 +468,16 @@
 					oninput={onIqInput}
 					data-testid="instance-filter-q"
 				/>
-				<select
+				<!-- the empty value shows nothing; it used to read “Any state” -->
+				<Select
 					class="input"
-					aria-label="Filter instances by state"
+					ariaLabel="Filter instances by state"
+					options={['', ...INSTANCE_STATES]}
+					labelOf={(s) => (s === '' ? 'Any state' : s)}
 					value={ist}
-					onchange={(e) => setIst(e.currentTarget.value)}
-					data-testid="instance-filter-state"
-				>
-					<option value="">Any state</option>
-					{#each INSTANCE_STATES as s (s)}<option value={s}>{s}</option>{/each}
-				</select>
+					onchange={(v) => setIst(v)}
+					testid="instance-filter-state"
+				/>
 				{#if instFiltering}
 					<button type="button" class="btn sm" onclick={clearInstFilter}>Clear filter</button>
 				{/if}

@@ -19,6 +19,7 @@
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import ObjectDetailLifecycle from './ObjectDetailLifecycle.svelte';
 	import ObjectDetailContext from './ObjectDetailContext.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type {
 		FieldInput,
 		ObjectCatalog,
@@ -872,9 +873,7 @@
 					</div>
 					<div class="field">
 						<label for="f-type">Type</label>
-						<select id="f-type" class="input" bind:value={fieldForm.data_type}>
-							{#each TYPES as t (t)}<option value={t}>{t}</option>{/each}
-						</select>
+						<Select id="f-type" class="input" options={TYPES} bind:value={fieldForm.data_type} />
 					</div>
 				</div>
 				{#if fieldForm.data_type === 'enum'}
@@ -986,15 +985,24 @@
 				<div class="form-grid">
 					<div class="field">
 						<label for="t-from">From</label>
-						<select id="t-from" class="input" bind:value={trForm.from_status} disabled={!trNew}>
-							{#each d.states as s (s.status)}<option value={s.status}>{s.status}</option>{/each}
-						</select>
+						<Select
+							id="t-from"
+							class="input"
+							options={d.states.map((s) => s.status)}
+							labelOf={(s) => labelOf(d, s)}
+							bind:value={trForm.from_status}
+							disabled={!trNew}
+						/>
 					</div>
 					<div class="field">
 						<label for="t-to">To</label>
-						<select id="t-to" class="input" bind:value={trForm.to_status}>
-							{#each d.states as s (s.status)}<option value={s.status}>{s.status}</option>{/each}
-						</select>
+						<Select
+							id="t-to"
+							class="input"
+							options={d.states.map((s) => s.status)}
+							labelOf={(s) => labelOf(d, s)}
+							bind:value={trForm.to_status}
+						/>
 					</div>
 				</div>
 				<div class="field">
@@ -1038,17 +1046,23 @@
 				<div class="form-grid">
 					<div class="field">
 						<label for="r-target">Target object</label>
-						<select id="r-target" class="input" bind:value={relForm.target} required>
-							<option value="" disabled>Choose an object</option>
-							{#each targets as t (t.object)}<option value={t.object}>{t.label} · {t.object}</option>{/each}
-						</select>
+						<!-- the empty value shows nothing; it used to read “Choose an object” -->
+						<Select
+							id="r-target"
+							class="input"
+							options={targets.map((t) => t.object)}
+							labelOf={(k) => {
+								const t = targets.find((x) => x.object === k);
+								return t ? `${t.label} · ${t.object}` : k;
+							}}
+							bind:value={relForm.target}
+							required
+						/>
 						{#if !targets.length}<span class="muted hint">The object catalogue is not loaded.</span>{/if}
 					</div>
 					<div class="field">
 						<label for="r-card">Cardinality</label>
-						<select id="r-card" class="input" bind:value={relForm.cardinality}>
-							{#each CARDINALITIES as c (c)}<option value={c}>{c}</option>{/each}
-						</select>
+						<Select id="r-card" class="input" options={CARDINALITIES} bind:value={relForm.cardinality} />
 					</div>
 				</div>
 				<div class="row">

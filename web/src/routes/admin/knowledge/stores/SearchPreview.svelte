@@ -13,6 +13,7 @@
 	import Seg from '$lib/ui/Seg.svelte';
 	import Meter from '$lib/ui/Meter.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { KnowledgeKindRow } from '$lib/api/types/ontology';
 	import { layerChip, provenanceHref, provenanceText } from '$lib/pk/pk';
 
@@ -123,21 +124,21 @@
 		</div>
 		{#if scope === 'kind'}
 			<label class="field">
-				<span class="label">Kind of {app.job}</span><select
+				<span class="label">Kind of {app.job}</span>
+				<!-- empty value used to read "Loading kinds…" / "Kinds failed to load" / "Pick a kind…" -->
+				<Select
 					class="input"
-					aria-label="Knowledge kind"
+					ariaLabel="Knowledge kind"
+					options={(kinds ?? []).map((k) => `${k.stage}|${k.kind}`)}
+					labelOf={(id) => {
+						const k = kinds?.find((x) => `${x.stage}|${x.kind}` === id);
+						return k
+							? `${k.stage} · ${k.kind}${k.packs?.length ? ` (+${k.packs.length} pack${k.packs.length === 1 ? '' : 's'})` : ''}`
+							: id;
+					}}
 					bind:value={kindKey}
 					required
-				>
-					<option value="">
-						{kinds === null ? (kindsErr ? 'Kinds failed to load' : 'Loading kinds…') : 'Pick a kind…'}
-					</option>
-					{#each kinds ?? [] as k (`${k.stage}|${k.kind}`)}<option value={`${k.stage}|${k.kind}`}>
-							{k.stage} · {k.kind}{k.packs?.length
-								? ` (+${k.packs.length} pack${k.packs.length === 1 ? '' : 's'})`
-								: ''}
-						</option>{/each}
-				</select>
+				/>
 				{#if kindsErr}
 					<span class="err small" role="alert">
 						{kindsErr}
@@ -157,15 +158,19 @@
 			</label>
 		{:else if needRoot}
 			<label class="field">
-				<span class="label">Store tree</span><select
+				<span class="label">Store tree</span>
+				<!-- empty value used to read "Pick a tree…" -->
+				<Select
 					class="input"
-					aria-label="Store tree"
+					ariaLabel="Store tree"
+					options={roots.map((r) => r.id)}
+					labelOf={(id) => {
+						const r = roots.find((x) => x.id === id);
+						return r ? `${r.label} (${r.key})` : id;
+					}}
 					bind:value={root}
 					required
-				>
-					<option value="">Pick a tree…</option>
-					{#each roots as r (r.id)}<option value={r.id}>{r.label} ({r.key})</option>{/each}
-				</select>
+				/>
 			</label>
 		{/if}
 		<div class="field">

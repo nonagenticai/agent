@@ -3,6 +3,7 @@
 	// the inbox has seen; "Any" clears a filter.
 	import { CHANNEL_LABEL } from '$lib/conversations/labels';
 	import { ITEM_PRIORITIES } from '$lib/journey/J21Handover';
+	import Select from '$lib/ui/Select.svelte';
 	import type { Filters } from '$lib/support/inbox.svelte';
 
 	let {
@@ -37,24 +38,31 @@
 		<div class="pop" role="group" aria-label="Inbox filters">
 			<label>
 				Reason
-				<select value={filters.reason ?? ''} onchange={(e) => set('reason', e.currentTarget.value)}>
-					<option value="">Any</option>
-					{#each reasons as r (r)}<option value={r}>{r}</option>{/each}
-				</select>
+				<!-- the empty value is the "Any" choice: it clears the reason -->
+				<Select
+					options={['', ...reasons]}
+					labelOf={(r) => (r === '' ? 'Any' : r)}
+					value={filters.reason ?? ''}
+					onchange={(v) => set('reason', v)}
+				/>
 			</label>
 			<label>
 				Channel
-				<select value={filters.channel ?? ''} onchange={(e) => set('channel', e.currentTarget.value)}>
-					<option value="">Any</option>
-					{#each channels as c (c)}<option value={c}>{label(c)}</option>{/each}
-				</select>
+				<Select
+					options={['', ...channels]}
+					labelOf={(c) => (c === '' ? 'Any' : label(c))}
+					value={filters.channel ?? ''}
+					onchange={(v) => set('channel', v)}
+				/>
 			</label>
 			<label>
 				Priority
-				<select value={filters.priority ?? ''} onchange={(e) => set('priority', e.currentTarget.value)}>
-					<option value="">Any</option>
-					{#each ITEM_PRIORITIES as p (p)}<option value={p}>{p[0]!.toUpperCase() + p.slice(1)}</option>{/each}
-				</select>
+				<Select
+					options={['', ...ITEM_PRIORITIES]}
+					labelOf={(p) => (p === '' ? 'Any' : p[0]!.toUpperCase() + p.slice(1))}
+					value={filters.priority ?? ''}
+					onchange={(v) => set('priority', v)}
+				/>
 			</label>
 			<div class="row">
 				<button class="btn sm" type="button" disabled={!active} onclick={() => onChange({})}>Clear</button>

@@ -32,6 +32,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import TenantDraftBar from '$lib/release/TenantDraftBar.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	import { FUNDING, INTERNAL_COPY, kindLabel, slotFunding, slotRegion } from './logic';
 
@@ -432,26 +433,25 @@
 			<fieldset class="fs" disabled={!canWrite || busy}>
 				<label class="field">
 					<span class="label">Provider</span>
-					<select
+					<Select
 						class="input"
-						aria-label="Provider"
+						ariaLabel="Provider"
+						options={cur.kinds}
+						labelOf={kindLabel}
 						value={kind}
-						onchange={(e) => pickKind(e.currentTarget.value)}
-					>
-						{#each cur.kinds as k (k)}<option value={k}>{kindLabel(k)}</option>{/each}
-					</select>
+						onchange={(v) => pickKind(v)}
+					/>
 				</label>
 				<label class="field">
 					<span class="label">Model</span>
-					<select
+					<Select
 						class="input mono"
-						aria-label="Model"
+						ariaLabel="Model"
+						options={platformManaged ? offered : [...offered, OTHER]}
+						labelOf={(m) => (m === OTHER ? 'Other model…' : m)}
 						value={modelPick}
-						onchange={(e) => pickModel(e.currentTarget.value)}
-					>
-						{#each offered as m (m)}<option value={m}>{m}</option>{/each}
-						{#if !platformManaged}<option value={OTHER}>Other model…</option>{/if}
-					</select>
+						onchange={(v) => pickModel(v)}
+					/>
 				</label>
 				{#if modelPick === OTHER}
 					<label class="field">

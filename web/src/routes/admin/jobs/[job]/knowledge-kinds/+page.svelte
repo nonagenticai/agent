@@ -22,6 +22,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import MilestoneChip from '$lib/ui/MilestoneChip.svelte';
 	import DraftBar from '$lib/release/DraftBar.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import CoverageMatrix from './CoverageMatrix.svelte';
 	import PackPins from './PackPins.svelte';
 	import type { Paged } from '$lib/api/types/core';
@@ -281,20 +282,23 @@
 										<span class="j10-desc">{r.description}</span>
 									</div>
 									<div class="j10-bind">
-										<select
+										<!-- Blank = no store bound (the old empty "— no store —" option). -->
+										<Select
 											class="input mono sm"
-											aria-label="Store for {r.kind} in {st.label}"
+											ariaLabel={`Store for ${r.kind} in ${st.label}`}
 											value={r.store ?? ''}
+											options={[
+												...d.stores.map((s) => s.path),
+												...(r.store && !d.stores.some((s) => s.path === r.store) ? [r.store] : []),
+											]}
+											labelOf={(p) =>
+												r.store && p === r.store && !d.stores.some((s) => s.path === r.store)
+													? `${p} (gone)`
+													: p}
 											disabled={!canWrite || saving === keyOf(r)}
 											title={canWrite ? undefined : writeHint('job_designer')}
-											onchange={(e) => bind(r, e.currentTarget.value)}
-										>
-											<option value="">— no store —</option>
-											{#each d.stores as s (s.path)}<option value={s.path}>{s.path}</option>{/each}
-											{#if r.store && !d.stores.some((s) => s.path === r.store)}
-												<option value={r.store}>{r.store} (gone)</option>
-											{/if}
-										</select>
+											onchange={(v) => bind(r, v)}
+										/>
 										{#if !r.store && cand}
 											<button
 												type="button"

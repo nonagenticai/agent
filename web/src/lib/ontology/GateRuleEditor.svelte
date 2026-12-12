@@ -5,6 +5,7 @@
 	// rule). The parent saves; this edits a local copy.
 	import { untrack } from 'svelte';
 	import type { GateOption, GateRule, GateType } from '$lib/api/types/ontology';
+	import Select from '$lib/ui/Select.svelte';
 	import { normaliseRule, ruleError, ruleSummary } from './gateRules';
 
 	let {
@@ -57,6 +58,8 @@
 	const err = $derived(ruleError({ type, options }, next));
 	const dirty = $derived(JSON.stringify(next) !== JSON.stringify(normaliseRule(rule)));
 	const subject = $derived(type === 'noul' ? 'p(true)' : type === 'score' ? 'level' : 'confidence');
+	// `in` only exists for a choice gate (it used to be shown disabled on the others).
+	const OP_OPTIONS: GateRule['fire_when'][] = ['gte', 'lt', 'in'];
 	function toggle(k: string, on: boolean) {
 		values = on ? [...values, k] : values.filter((v) => v !== k);
 	}
@@ -66,11 +69,19 @@
 	<div class="gre-row">
 		<label class="gre-f">
 			<span class="label">Fires when</span>
-			<select class="input" aria-label="{id} rule operator" bind:value={op} {disabled}>
-				<option value="gte">{subject} ≥ threshold</option>
-				<option value="lt">{subject} &lt; threshold</option>
-				<option value="in" disabled={type !== 'choice'}>answer is one of… (choice)</option>
-			</select>
+			<Select
+				class="input"
+				ariaLabel="{id} rule operator"
+				options={type === 'choice' ? OP_OPTIONS : OP_OPTIONS.filter((v) => v !== 'in')}
+				labelOf={(v) =>
+					v === 'gte'
+						? `${subject} ≥ threshold`
+						: v === 'lt'
+							? `${subject} < threshold`
+							: 'answer is one of… (choice)'}
+				bind:value={op}
+				{disabled}
+			/>
 		</label>
 		{#if op !== 'in'}
 			<label class="gre-f">

@@ -14,6 +14,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import TaskCard from './TaskCard.svelte';
 
 	const canWrite = $derived(canAnswerTasks(session));
@@ -110,16 +111,13 @@
 	{#snippet actions()}
 		<label class="field">
 			<span class="label">Show</span>
-			<select
+			<Select
 				class="input"
 				value={view}
-				onchange={(e) =>
-					void setQuery({ view: (e.currentTarget as HTMLSelectElement).value === 'all' ? 'all' : '' })}
-				aria-label="Task filter"
-			>
-				<option value="open">Open</option>
-				<option value="all">All</option>
-			</select>
+				options={['open', 'all']}
+				onchange={(v) => void setQuery({ view: v === 'all' ? 'all' : '' })}
+				ariaLabel="Task filter"
+			/>
 		</label>
 		<button class="btn" type="button" onclick={reload}>Refresh</button>
 	{/snippet}

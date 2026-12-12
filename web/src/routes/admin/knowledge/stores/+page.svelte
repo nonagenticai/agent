@@ -14,6 +14,7 @@
 	import { jobPath } from '$lib/scope';
 	import { fmt } from '$lib/format';
 	import { toast } from '$lib/ui/toaster.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { Paged } from '$lib/api/types/core';
 	import type { KnowledgeDocument, KnowledgeDocumentDetail, KnowledgeStore } from '$lib/api/types/tenant';
 	import type { KnowledgeKinds } from '$lib/api/types/ontology';
@@ -508,17 +509,22 @@
 					</label>
 					<label class="field">
 						<span class="label">Kind</span>
-						<select class="input" bind:value={form.kind}>
-							<option value="leaf">Leaf (holds documents)</option>
-							<option value="group">Group (holds stores)</option>
-						</select>
+						<Select
+							class="input"
+							options={['leaf', 'group']}
+							labelOf={(o) => (o === 'leaf' ? 'Leaf (holds documents)' : 'Group (holds stores)')}
+							bind:value={form.kind}
+						/>
 					</label>
 					<label class="field">
 						<span class="label">Parent</span>
-						<select class="input" bind:value={form.parent_id}>
-							<option value="">None (top level)</option>
-							{#each groups as g (g.id)}<option value={g.id}>{g.key}</option>{/each}
-						</select>
+						<!-- empty value used to read "None (top level)" -->
+						<Select
+							class="input"
+							options={groups.map((g) => g.id)}
+							labelOf={(id) => groups.find((g) => g.id === id)?.key ?? id}
+							bind:value={form.parent_id}
+						/>
 					</label>
 					<button
 						class="btn"

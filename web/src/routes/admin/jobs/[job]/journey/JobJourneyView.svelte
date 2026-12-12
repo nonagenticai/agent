@@ -16,6 +16,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Meter from '$lib/ui/Meter.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import { releaseLabel } from '$lib/ui/labels';
@@ -525,17 +526,22 @@
 		<div class="form-grid">
 			<div class="field">
 				<label for="x-stage">Stage</label>
-				<select id="x-stage" class="input" bind:value={nStage}>
-					{#each STAGE_KEYS as k (k)}<option value={k}>{STAGE_LABEL[k]}</option>{/each}
-				</select>
+				<Select
+					id="x-stage"
+					class="input"
+					bind:value={nStage}
+					options={STAGE_KEYS}
+					labelOf={(k) => STAGE_LABEL[k]}
+				/>
 			</div>
 			<div class="field">
 				<label for="x-actor">Actor</label>
-				<select id="x-actor" class="input" bind:value={nActor}>
-					<option value="customer">customer</option>
-					<option value="company">company</option>
-					<option value="employee">employee</option>
-				</select>
+				<Select
+					id="x-actor"
+					class="input"
+					bind:value={nActor}
+					options={['customer', 'company', 'employee'] as Actor[]}
+				/>
 			</div>
 		</div>
 		<div class="field">

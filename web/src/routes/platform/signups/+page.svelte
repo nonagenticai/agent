@@ -25,6 +25,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { maskEmail, utc } from '$lib/platform/ui';
@@ -482,11 +483,15 @@
 				</div>
 				<div class="field">
 					<label for="signup-residency">Data residency</label>
-					<select id="signup-residency" class="input" bind:value={residency} required>
-						<option value="" disabled>Choose…</option>
-						<option value="eu">EU</option>
-						<option value="us">US</option>
-					</select>
+					<!-- empty value used to read "Choose…" (disabled placeholder) -->
+					<Select
+						id="signup-residency"
+						class="input"
+						options={['eu', 'us'] as Residency[]}
+						labelOf={(v) => v.toUpperCase()}
+						bind:value={residency}
+						required
+					/>
 					<span class="cell-sub">Where its knowledge, models and logs live. Cannot be changed later.</span>
 				</div>
 				<div>
@@ -544,18 +549,26 @@
 		</div>
 		<div class="field">
 			<label for="inv-locale">Invite language</label>
-			<select id="inv-locale" class="input" bind:value={inv.locale}>
-				<option value="">English (not told)</option>
-				{#each SIGNUP_LOCALES as l (l)}<option value={l}>{LOCALE_NAMES[l] ?? l} ({l})</option>{/each}
-			</select>
+			<!-- empty value used to read "English (not told)" -->
+			<Select
+				id="inv-locale"
+				class="input"
+				options={[...SIGNUP_LOCALES]}
+				labelOf={(l) => `${LOCALE_NAMES[l] ?? l} (${l})`}
+				bind:value={inv.locale}
+			/>
 		</div>
 		<div class="field">
 			<label for="inv-residency">Data residency</label>
-			<select id="inv-residency" class="input" bind:value={invResidency} required>
-				<option value="" disabled>Choose…</option>
-				<option value="eu">EU</option>
-				<option value="us">US</option>
-			</select>
+			<!-- empty value used to read "Choose…" (disabled placeholder) -->
+			<Select
+				id="inv-residency"
+				class="input"
+				options={['eu', 'us'] as Residency[]}
+				labelOf={(v) => v.toUpperCase()}
+				bind:value={invResidency}
+				required
+			/>
 			<span class="cell-sub">Where its knowledge, models and logs live. Cannot be changed later.</span>
 		</div>
 		<p class="note">

@@ -24,6 +24,7 @@
 	import Tabs from '$lib/ui/Tabs.svelte';
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Provenance from '$lib/platform/Provenance.svelte';
 	import {
 		COMPILE_KINDS,
@@ -298,16 +299,16 @@
 				<form class="stack" onsubmit={compile}>
 					<div class="field">
 						<label for="industry">Industry</label>
-						<select
+						<!-- empty value used to read "Base model only (preview)" -->
+						<Select
 							id="industry"
 							class="input"
 							bind:value={industry}
+							options={(options?.industries ?? []).map((v) => v.key)}
+							labelOf={(key) => options?.industries.find((v) => v.key === key)?.label ?? key}
 							onchange={onIndustry}
 							disabled={!options}
-						>
-							<option value="">Base model only (preview)</option>
-							{#each options?.industries ?? [] as v (v.key)}<option value={v.key}>{v.label}</option>{/each}
-						</select>
+						/>
 					</div>
 					<fieldset class="areas" data-testid="compile-departments" disabled={!industry}>
 						<legend class="label">Departments (in order, primary first)</legend>
@@ -337,19 +338,30 @@
 					{/each}
 					<div class="field">
 						<label for="job">Job</label>
-						<select id="job" class="input" bind:value={job} disabled={!options}>
-							<option value="">Ontology only · no job slice</option>
-							{#each options?.jobs ?? [] as j (j.key)}<option value={j.key}>{j.label}</option>{/each}
-						</select>
+						<!-- empty value used to read "Ontology only · no job slice" -->
+						<Select
+							id="job"
+							class="input"
+							bind:value={job}
+							options={(options?.jobs ?? []).map((j) => j.key)}
+							labelOf={(key) => options?.jobs.find((j) => j.key === key)?.label ?? key}
+							disabled={!options}
+						/>
 					</div>
 					<div class="field">
 						<label for="profile">Business model (profile)</label>
-						<select id="profile" class="input" bind:value={profile} disabled={!options}>
-							<option value="">No profile</option>
-							{#each options?.profiles ?? [] as p (p.key)}<option value={p.key}>
-									{p.label}{p.industry ? ` · ${p.industry}` : ''}
-								</option>{/each}
-						</select>
+						<!-- empty value used to read "No profile" -->
+						<Select
+							id="profile"
+							class="input"
+							bind:value={profile}
+							options={(options?.profiles ?? []).map((p) => p.key)}
+							labelOf={(key) => {
+								const p = options?.profiles.find((x) => x.key === key);
+								return p ? `${p.label}${p.industry ? ` · ${p.industry}` : ''}` : key;
+							}}
+							disabled={!options}
+						/>
 						<span class="hint">
 							Its axis values decide which <a href="/platform/business-models">axis rules</a> fire.
 						</span>
@@ -388,21 +400,17 @@
 								{@const tag = options?.tags.find((t) => t.family === f)}
 								<label class="row">
 									<span class="mono">{f}</span>
-									<select
+									<Select
 										class="input sm"
-										aria-label="As of tag for {f}"
-										value={asOf[f] ?? ''}
-										onchange={(e) => {
-											const v = e.currentTarget.value;
+										ariaLabel="As of tag for {f}"
+										value={String(asOf[f] ?? '')}
+										options={['', ...(tag?.versions ?? []).map(String)]}
+										labelOf={(v) => (v === '' ? 'Newest tag' : `v${v}`)}
+										onchange={(v) => {
 											if (v) asOf[f] = Number(v);
 											else delete asOf[f];
 										}}
-									>
-										<option value="">Newest tag</option>
-										{#each tag?.versions ?? [] as v (v)}
-											<option value={v}>v{v}</option>
-										{/each}
-									</select>
+									/>
 								</label>
 							{/each}
 							{#if pinnedAny}
@@ -432,19 +440,15 @@
 
 		<Card title="Compare with" sub="A reference compile: what a running job uses today.">
 			<div class="stack">
-				<select
+				<Select
 					class="input"
-					aria-label="Compare with"
+					ariaLabel="Compare with"
 					bind:value={refKey}
-					onchange={(e) => {
-						refKey = e.currentTarget.value;
-						void compileReference();
-					}}
+					options={['', ...references.map((r) => r.key)]}
+					labelOf={(k) => (k === '' ? 'Nothing' : (references.find((r) => r.key === k)?.label ?? k))}
+					onchange={() => void compileReference()}
 					disabled={!references.length}
-				>
-					<option value="">Nothing</option>
-					{#each references as r (r.key)}<option value={r.key}>{r.label}</option>{/each}
-				</select>
+				/>
 				{#if ref}
 					<p class="muted small">{ref.note}</p>
 					<div class="row">

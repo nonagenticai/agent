@@ -26,6 +26,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import { when } from '$lib/tenant/ui';
 	import { PACK_KEY_RE, checkCuratorDocument, provenanceText, rfc3339, splitTopics } from '$lib/pk/pk';
@@ -294,10 +295,17 @@
 		</LoadState>
 		<form class="pkc-inline" onsubmit={createStore}>
 			<input class="input mono" bind:value={storeName} placeholder="store-name" aria-label="New store name" />
-			<select class="input" bind:value={storeParent} aria-label="Parent store">
-				<option value="">(root)</option>
-				{#each tree as t (t.s.id)}<option value={t.s.id}>{'· '.repeat(t.depth)}{t.s.name}</option>{/each}
-			</select>
+			<!-- empty value used to read "(root)" -->
+			<Select
+				class="input"
+				ariaLabel="Parent store"
+				options={tree.map((t) => t.s.id)}
+				labelOf={(id) => {
+					const t = tree.find((x) => x.s.id === id);
+					return t ? `${'· '.repeat(t.depth)}${t.s.name}` : id;
+				}}
+				bind:value={storeParent}
+			/>
 			<button class="btn sm" type="submit" {...sa} disabled={sa.disabled || !storeName.trim()}>
 				Create store
 			</button>
@@ -491,10 +499,14 @@
 					</datalist>
 				</label>
 				<label class="field">
-					<span class="label">Stage</span><select class="input" bind:value={stage} aria-label="Stage">
-						<option value="*">* every stage</option>
-						{#each STAGES as [k, l] (k)}<option value={k}>{l}</option>{/each}
-					</select>
+					<span class="label">Stage</span>
+					<Select
+						class="input"
+						ariaLabel="Stage"
+						options={['*', ...STAGES.map(([k]) => k)]}
+						labelOf={(k) => (k === '*' ? '* every stage' : (STAGES.find(([x]) => x === k)?.[1] ?? k))}
+						bind:value={stage}
+					/>
 				</label>
 				<label class="field">
 					<span class="label">Kind</span><input class="input mono" bind:value={kind} aria-label="Kind" />
@@ -531,10 +543,17 @@
 			aria-label="Pack key"
 		/>
 		<input class="input num" type="number" min="1" bind:value={packVersion} aria-label="Version" />
-		<select class="input" bind:value={packStore} aria-label="Store tree">
-			<option value="">Store tree…</option>
-			{#each tree as t (t.s.id)}<option value={t.s.id}>{'· '.repeat(t.depth)}{t.s.name}</option>{/each}
-		</select>
+		<!-- empty value used to read "Store tree…" -->
+		<Select
+			class="input"
+			ariaLabel="Store tree"
+			options={tree.map((t) => t.s.id)}
+			labelOf={(id) => {
+				const t = tree.find((x) => x.s.id === id);
+				return t ? `${'· '.repeat(t.depth)}${t.s.name}` : id;
+			}}
+			bind:value={packStore}
+		/>
 		<button
 			class="btn sm"
 			type="submit"

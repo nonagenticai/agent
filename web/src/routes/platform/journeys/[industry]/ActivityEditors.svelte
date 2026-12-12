@@ -11,6 +11,7 @@
 	} from '$lib/api/types/journey';
 	import type { GridActivity } from '$lib/journey/JourneyGrid.svelte';
 	import { OPS, objectKey, opLabel } from '$lib/journey/catalogue';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		act,
@@ -153,11 +154,12 @@
 			</div>
 			<div class="field">
 				<label for="ae-actor">Actor</label>
-				<select id="ae-actor" class="input" bind:value={actor}>
-					<option value="customer">customer</option>
-					<option value="company">company</option>
-					<option value="employee">employee</option>
-				</select>
+				<Select
+					id="ae-actor"
+					class="input"
+					options={['customer', 'company', 'employee']}
+					bind:value={actor}
+				/>
 			</div>
 		</div>
 		<div class="field">
@@ -209,16 +211,14 @@
 					<tr>
 						<td class="mono">{opLabel(o)}</td>
 						<td>
-							<select
+							<Select
 								class="input"
-								aria-label="Expectation of {opLabel(o)}"
+								ariaLabel="Expectation of {opLabel(o)}"
 								value={o.required ? 'R' : 'O'}
-								onchange={(e) =>
-									expect(opLabel(o), (e.currentTarget as HTMLSelectElement).value as 'R' | 'O')}
-							>
-								<option value="R">required</option>
-								<option value="O">optional</option>
-							</select>
+								options={['R', 'O']}
+								labelOf={(v) => (v === 'R' ? 'required' : 'optional')}
+								onchange={(v) => expect(opLabel(o), v as 'R' | 'O')}
+							/>
 						</td>
 						<td>
 							<button
@@ -240,9 +240,7 @@
 			<div class="form-grid">
 				<div class="field">
 					<label for="ae-op">Operation (of the bound objects)</label>
-					<select id="ae-op" class="input" bind:value={opPick}>
-						{#each opChoices as k (k)}<option value={k} selected={k === opName}>{k}</option>{/each}
-					</select>
+					<Select id="ae-op" class="input" options={opChoices} bind:value={opPick} />
 				</div>
 				<div class="field">
 					<label for="ae-variant">Variant (optional)</label>
@@ -250,10 +248,13 @@
 				</div>
 				<div class="field">
 					<label for="ae-exp">Expectation</label>
-					<select id="ae-exp" class="input" bind:value={opExpect}>
-						<option value="R">required</option>
-						<option value="O">optional</option>
-					</select>
+					<Select
+						id="ae-exp"
+						class="input"
+						options={['R', 'O']}
+						labelOf={(v) => (v === 'R' ? 'required' : 'optional')}
+						bind:value={opExpect}
+					/>
 				</div>
 			</div>
 			<button class="btn" type="button" onclick={addOp}>Expect operation</button>

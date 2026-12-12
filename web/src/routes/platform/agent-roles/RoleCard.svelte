@@ -6,6 +6,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { AgentRoleKey, AgentRoleView, Modality, SideEffect } from '$lib/api/types/ontology';
 	import { OPERATION_CATALOGUE, catalogueOp, opLabel } from '$lib/ontology/catalogue';
 	import { SIDE_EFFECT_LABEL, SIDE_EFFECT_VARIANT, title, when } from '$lib/ontology/shared';
@@ -14,6 +15,8 @@
 
 	let { role, job, onchanged }: { role: AgentRoleView; job: string; onchanged: () => Promise<void> } =
 		$props();
+	/** Remount key: a refused max-side-effect change resets the control to the stored value. */
+	let maxKey = $state(0);
 
 	const isDerived = $derived(role.grants.some((g) => g.derive_from_activity));
 	// D119: qualifier / post-gate grants no layer sets derive from the job's operation expectations
@@ -117,26 +120,24 @@
 		<div class="meta">
 			<label class="field inline">
 				<span class="label">Max side effect</span>
-				<select
-					class="input sm mono"
-					value={role.max_side_effect}
-					disabled={!editable || busy}
-					title={why}
-					onchange={async (e) => {
-						const el = e.currentTarget;
-						const max = el.value as SideEffect;
-						const ok = await run(
-							() => api().setAgentRoleMaxSideEffect(job, role.role as AgentRoleKey, max),
-							`${role.label} max side effect is now ${max}.`,
-						);
-						// A refused change puts the select back on the stored value.
-						if (!ok) el.value = role.max_side_effect;
-					}}
-				>
-					{#each ['R', 'W', 'X', 'P'] as se (se)}<option value={se}>
-							{SIDE_EFFECT_LABEL[se as SideEffect]}
-						</option>{/each}
-				</select>
+				{#key maxKey}
+					<Select
+						class="input sm mono"
+						value={role.max_side_effect}
+						options={['R', 'W', 'X', 'P'] as SideEffect[]}
+						labelOf={(se) => SIDE_EFFECT_LABEL[se]}
+						disabled={!editable || busy}
+						title={why}
+						onchange={async (v) => {
+							const ok = await run(
+								() => api().setAgentRoleMaxSideEffect(job, role.role as AgentRoleKey, v),
+								`${role.label} max side effect is now ${v}.`,
+							);
+							// A refused change puts the select back on the stored value.
+							if (!ok) maxKey++;
+						}}
+					/>
+				{/key}
 			</label>
 			<span class="muted">{role.note}</span>
 			<span class="muted upd">updated {when(role.updated_at)} by {role.updated_by ?? '—'}</span>
@@ -244,12 +245,17 @@
 				</table>
 			</div>
 			<form class="add" onsubmit={add}>
-				<select class="input sm mono" aria-label="Operation" bind:value={op}>
-					<option value="">Add an operation…</option>
-					{#each OPERATION_CATALOGUE as o (o.op)}
-						<option value={o.op}>{o.op} · {o.side_effect} · {title(o.modality)}</option>
-					{/each}
-				</select>
+				<!-- empty value used to read "Add an operation…" -->
+				<Select
+					class="input sm mono"
+					ariaLabel="Operation"
+					options={OPERATION_CATALOGUE.map((o) => o.op)}
+					labelOf={(key) => {
+						const o = OPERATION_CATALOGUE.find((x) => x.op === key);
+						return o ? `${o.op} · ${o.side_effect} · ${title(o.modality)}` : key;
+					}}
+					bind:value={op}
+				/>
 				<input
 					class="input sm mono"
 					aria-label="Variant"

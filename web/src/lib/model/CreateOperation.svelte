@@ -5,8 +5,29 @@
 	import type { IdentityLevel, NewOperationInput, ObjectSummary, OperationRow } from '$lib/api/types/model';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import AuthoringLayer from './AuthoringLayer.svelte';
 	import { EFFECT_LABEL, LEVEL_LABEL } from './ui';
+
+	const LEVELS: IdentityLevel[] = ['0', '1', '2', '3', 'S'];
+	const MODALITY_OPTIONS: NewOperationInput['modality'][] = ['observe', 'do', 'request'];
+	const MODALITY_LABEL: Record<NewOperationInput['modality'], string> = {
+		observe: 'Observe — read state',
+		do: 'Do — change the record',
+		request: 'Request — ask the provider',
+	};
+	const OP_KIND_OPTIONS: NewOperationInput['op_kind'][] = ['standard', 'hosted_payment_link'];
+	const OP_KIND_LABEL: Partial<Record<NewOperationInput['op_kind'], string>> = {
+		standard: 'Standard',
+		hosted_payment_link: 'Hosted payment link',
+	};
+	const SIDE_EFFECTS: NewOperationInput['side_effect'][] = ['R', 'W', 'X', 'P'];
+	const IDEMPOTENCY_OPTIONS: NewOperationInput['idempotency'][] = ['nat', 'key', 'key+dup'];
+	const IDEMPOTENCY_LABEL: Record<NewOperationInput['idempotency'], string> = {
+		nat: 'Natural',
+		key: 'Idempotency key',
+		'key+dup': 'Key and duplicate search',
+	};
 
 	let {
 		objects,
@@ -112,19 +133,20 @@
 		>
 			<AuthoringLayer bind:value={form.layer_key} disabled={busy} />
 			<div class="field">
-				<label for="new-op-object">Object</label><select
+				<label for="new-op-object">Object</label>
+				<!-- the empty value shows nothing; it used to read “Choose an object” -->
+				<Select
 					id="new-op-object"
 					class="input"
+					options={objects.map((o) => o.object)}
+					labelOf={(k) => {
+						const o = objects.find((x) => x.object === k);
+						return o ? `${o.label} · ${o.object}` : k;
+					}}
 					bind:value={form.object}
 					required
 					disabled={busy}
-				>
-					<option value="" disabled>Choose an object</option>{#each objects as o (o.object)}<option
-							value={o.object}
-						>
-							{o.label} · {o.object}
-						</option>{/each}
-				</select>
+				/>
 			</div>
 			<div class="field">
 				<label for="new-op-verb">Verb</label><input
@@ -170,84 +192,71 @@
 				</div>
 			{/if}
 			<div class="field">
-				<label for="new-op-modality">Modality</label><select
+				<label for="new-op-modality">Modality</label><Select
 					id="new-op-modality"
 					class="input"
+					options={MODALITY_OPTIONS}
+					labelOf={(m) => MODALITY_LABEL[m]}
 					bind:value={form.modality}
 					disabled={busy}
-				>
-					<option value="observe">Observe — read state</option><option value="do">
-						Do — change the record
-					</option><option value="request">Request — ask the provider</option>
-				</select>
+				/>
 			</div>
 			<div class="field">
-				<label for="new-op-kind">Operation kind</label><select
+				<label for="new-op-kind">Operation kind</label><Select
 					id="new-op-kind"
 					class="input"
+					options={OP_KIND_OPTIONS}
+					labelOf={(k) => OP_KIND_LABEL[k] ?? k}
 					bind:value={form.op_kind}
 					disabled={busy}
-				>
-					<option value="standard">Standard</option><option value="hosted_payment_link">
-						Hosted payment link
-					</option>
-				</select>
+				/>
 			</div>
 			<div class="field">
-				<label for="new-op-identity">Minimum identity level</label><select
+				<label for="new-op-identity">Minimum identity level</label>
+				<!-- the empty value shows nothing; it used to read “Choose the required level” -->
+				<Select
 					id="new-op-identity"
 					class="input"
+					options={LEVELS}
+					labelOf={(l) => LEVEL_LABEL[l] ?? l}
 					bind:value={form.identity_level}
 					required
 					disabled={busy}
-				>
-					<option value="" disabled>
-						Choose the required level
-					</option>{#each ['0', '1', '2', '3', 'S'] as l}<option value={l}>{LEVEL_LABEL[l]}</option>{/each}
-				</select><span class="muted">The server enforces the contract's minimum level.</span>
+				/><span class="muted">The server enforces the contract's minimum level.</span>
 			</div>
 			<div class="field">
-				<label for="new-op-side-effect">Side effect</label><select
+				<label for="new-op-side-effect">Side effect</label><Select
 					id="new-op-side-effect"
 					class="input"
+					options={SIDE_EFFECTS}
+					labelOf={(e) => `${e} — ${EFFECT_LABEL[e]}`}
 					bind:value={form.side_effect}
 					disabled={busy}
-				>
-					{#each ['R', 'W', 'X', 'P'] as effect}<option value={effect}>
-							{effect} — {EFFECT_LABEL[effect as NewOperationInput['side_effect']]}
-						</option>{/each}
-				</select>
+				/>
 			</div>
 			<label>
 				<input type="checkbox" bind:checked={form.confirm_back} disabled={busy} /> Require customer confirmation
 			</label>
 			<div class="field">
-				<label for="new-op-idempotency">Idempotency</label><select
+				<label for="new-op-idempotency">Idempotency</label><Select
 					id="new-op-idempotency"
 					class="input"
+					options={IDEMPOTENCY_OPTIONS}
+					labelOf={(k) => IDEMPOTENCY_LABEL[k]}
 					bind:value={form.idempotency}
 					disabled={busy}
-				>
-					<option value="nat">Natural</option><option value="key">Idempotency key</option><option
-						value="key+dup"
-					>
-						Key and duplicate search
-					</option>
-				</select>
+				/>
 			</div>
 			<div class="field">
-				<label for="new-op-verify">Verification read</label><select
+				<label for="new-op-verify">Verification read</label>
+				<Select
 					id="new-op-verify"
 					class="input"
+					options={['', ...operations.filter((o) => o.side_effect === 'R').map((o) => o.key)]}
+					labelOf={(k) => (k === '' ? 'None' : k)}
 					bind:value={form.verify_read}
 					disabled={busy}
-				>
-					<option value="">
-						None
-					</option>{#each operations.filter((o) => o.side_effect === 'R') as o (o.key)}<option value={o.key}>
-							{o.key}
-						</option>{/each}
-				</select>
+				/>
 			</div>
 			<div class="field">
 				<label for="new-op-input">Input fields (comma separated)</label><input

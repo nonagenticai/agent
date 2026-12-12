@@ -32,6 +32,7 @@
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import MappingEditor from './MappingEditor.svelte';
 	import SupersedesInput from '$lib/pk/SupersedesInput.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		source,
@@ -282,11 +283,12 @@
 			</label>
 			<label class="field">
 				<span class="label">Authentication</span>
-				<select class="input" bind:value={draft.authType}>
-					<option value="none">None</option>
-					<option value="bearer">Bearer token</option>
-					<option value="header">API key header</option>
-				</select>
+				<Select
+					class="input"
+					bind:value={draft.authType}
+					options={['none', 'bearer', 'header'] as ('none' | 'bearer' | 'header')[]}
+					labelOf={(v) => (v === 'none' ? 'None' : v === 'bearer' ? 'Bearer token' : 'API key header')}
+				/>
 			</label>
 			{#if draft.authType === 'header'}
 				<label class="field">
@@ -300,10 +302,12 @@
 			{#if draft.type === 'datatable'}
 				<label class="field">
 					<span class="label">Format</span>
-					<select class="input" bind:value={draft.format}>
-						<option value="csv">CSV</option>
-						<option value="xlsx">XLSX</option>
-					</select>
+					<Select
+						class="input"
+						bind:value={draft.format}
+						options={['csv', 'xlsx'] as ('csv' | 'xlsx')[]}
+						labelOf={(v) => (v === 'csv' ? 'CSV' : 'XLSX')}
+					/>
 				</label>
 			{/if}
 		{/if}
@@ -344,27 +348,29 @@
 		{/if}
 		<label class="field">
 			<span class="label">Target store</span>
-			<select class="input" bind:value={draft.targetStoreId}>
-				<option value="" disabled>Pick a leaf store</option>
-				{#each storeOptions as s (s.id)}<option value={s.id}>
-						{s.key}{s.strata_store_id ? '' : ' (unbound)'}
-					</option>{/each}
-			</select>
+			<!-- Blank = nothing picked yet (the old disabled "Pick a leaf store" option). -->
+			<Select
+				class="input"
+				bind:value={draft.targetStoreId}
+				options={storeOptions.map((s) => s.id)}
+				labelOf={(id) => {
+					const s = storeOptions.find((x) => x.id === id);
+					return s ? `${s.key}${s.strata_store_id ? '' : ' (unbound)'}` : id;
+				}}
+				placeholder="Pick a leaf store"
+			/>
 		</label>
 		<label class="field">
 			<span class="label">Language of its documents</span>
-			<select
+			<Select
 				class="input"
 				value={shownLanguage}
-				onchange={(e) => (draft.language = e.currentTarget.value)}
-				aria-label="Language of its documents"
-			>
-				{#each languageOptions as l (l)}<option value={l}>
-						{LANGUAGE_LABEL[l] ?? l} ({l}){l === languages[0] ? ' · job default' : ''}{languages.includes(l)
-							? ''
-							: ' · not served'}
-					</option>{/each}
-			</select>
+				options={languageOptions}
+				labelOf={(l) =>
+					`${LANGUAGE_LABEL[l] ?? l} (${l})${l === languages[0] ? ' · job default' : ''}${languages.includes(l) ? '' : ' · not served'}`}
+				onchange={(v) => (draft.language = v)}
+				ariaLabel="Language of its documents"
+			/>
 			{#if draft.language && languages.length && !languages.includes(draft.language)}<span
 					class="cell-sub warn-text"
 				>
@@ -439,14 +445,13 @@
 			{#if preview.sheets.length > 1}
 				<label class="field">
 					<span class="label">Sheet</span>
-					<select
+					<Select
 						class="input"
-						value={preview.sheet}
+						value={preview.sheet ?? ''}
+						options={preview.sheets}
 						disabled={!canWrite || previewing}
-						onchange={(e) => pickSheet(e.currentTarget.value)}
-					>
-						{#each preview.sheets as sh (sh)}<option value={sh}>{sh}</option>{/each}
-					</select>
+						onchange={(v) => pickSheet(v)}
+					/>
 				</label>
 			{/if}
 			<label class="check">

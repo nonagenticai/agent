@@ -17,6 +17,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type {
 		AgentRoleKey,
 		Env,
@@ -255,20 +256,14 @@
 					</label>
 					<label class="j8-calls">
 						Max tool calls per turn
-						<select
+						<!-- Blank = the platform default, {MAX_TOOL_CALLS} (the old "Default ({MAX_TOOL_CALLS})" option). -->
+						<Select
 							value={roleRow.max_tool_calls === null ? '' : String(roleRow.max_tool_calls)}
 							{...writeAttrs(session, 'job_designer')}
 							disabled={!canWrite || busy}
-							onchange={(e) => {
-								const v = e.currentTarget.value;
-								saveRole(roleRow, roleRow.enabled_job, v === '' ? null : Number(v));
-							}}
-						>
-							<option value="">Default ({MAX_TOOL_CALLS})</option>
-							{#each CALL_CHOICES as n (n)}
-								<option value={String(n)}>{n}</option>
-							{/each}
-						</select>
+							options={CALL_CHOICES.map((n) => String(n))}
+							onchange={(v) => saveRole(roleRow, roleRow.enabled_job, v === '' ? null : Number(v))}
+						/>
 					</label>
 					<label class="j8-calls">
 						Turn budget (seconds)

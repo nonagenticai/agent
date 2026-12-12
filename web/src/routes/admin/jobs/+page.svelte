@@ -32,6 +32,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	const res = new Resource<Paged<JobBoardRow>>(() => api().jobBoard());
 	onMount(() => res.refresh());
@@ -485,15 +486,18 @@
 			{#if mode === 'template'}
 				<label class="field">
 					<span class="label">Template</span>
-					<select class="input" bind:value={pick} data-testid="template-select">
-						{#each templates as t (t.template)}
-							<option value={t.template}>
-								{t.recommended ? '★ ' : ''}{t.label} — {t.template}{t.recommended
-									? ' (Recommended for your company)'
-									: ''}
-							</option>
-						{/each}
-					</select>
+					<Select
+						class="input"
+						bind:value={pick}
+						testid="template-select"
+						options={templates.map((t) => t.template)}
+						labelOf={(k) => {
+							const t = templates.find((x) => x.template === k);
+							return t
+								? `${t.recommended ? '★ ' : ''}${t.label} — ${t.template}${t.recommended ? ' (Recommended for your company)' : ''}`
+								: k;
+						}}
+					/>
 				</label>
 				{#if chosen}
 					<p class="muted" data-testid="template-description">
@@ -553,10 +557,14 @@
 					<label class="field">
 						<span class="label">Industry</span>
 						{#if unassigned}
-							<select class="input" bind:value={industry} data-testid="scratch-industry">
-								<option value="">Choose an industry…</option>
-								{#each industries as i (i.key)}<option value={i.key}>{i.label}</option>{/each}
-							</select>
+							<!-- Blank = nothing chosen yet (the old empty "Choose an industry…" option). -->
+							<Select
+								class="input"
+								bind:value={industry}
+								testid="scratch-industry"
+								options={industries.map((i) => i.key)}
+								labelOf={(k) => industries.find((i) => i.key === k)?.label ?? k}
+							/>
 						{:else}
 							<input
 								class="input"
@@ -587,10 +595,14 @@
 					{#if regions.length}
 						<label class="field">
 							<span class="label">Region</span>
-							<select class="input" bind:value={region} data-testid="scratch-region">
-								<option value="">No region</option>
-								{#each regions as r (r.key)}<option value={r.key}>{r.label}</option>{/each}
-							</select>
+							<!-- Blank = no region (the old empty "No region" option). -->
+							<Select
+								class="input"
+								bind:value={region}
+								testid="scratch-region"
+								options={regions.map((r) => r.key)}
+								labelOf={(k) => regions.find((r) => r.key === k)?.label ?? k}
+							/>
 						</label>
 					{/if}
 				{/if}
@@ -598,24 +610,28 @@
 			{#if loaded && allProfiles.length && jobIndustry}
 				<label class="field">
 					<span class="label">Business profile{profileNeeded ? ' (required)' : ''}</span>
-					<select
+					<!-- Blank = no profile chosen yet (the old empty "Choose a profile…" option). -->
+					<Select
 						class="input"
-						data-testid="job-profile"
+						testid="job-profile"
 						bind:value={profileKey}
+						options={profileOptions.map((p) => p.key)}
+						labelOf={(k) => profileOptions.find((p) => p.key === k)?.label ?? k}
 						onchange={() => (profileTouched = true)}
-					>
-						{#if profileNeeded}<option value="">Choose a profile…</option>{/if}
-						{#each profileOptions as p (p.key)}<option value={p.key}>{p.label}</option>{/each}
-					</select>
+					/>
 				</label>
 			{/if}
 			{#if loaded && mode === 'template' && regions.length}
 				<label class="field">
 					<span class="label">Region</span>
-					<select class="input" bind:value={region} data-testid="job-region">
-						<option value="">No region</option>
-						{#each regions as r (r.key)}<option value={r.key}>{r.label}</option>{/each}
-					</select>
+					<!-- Blank = no region (the old empty "No region" option). -->
+					<Select
+						class="input"
+						bind:value={region}
+						testid="job-region"
+						options={regions.map((r) => r.key)}
+						labelOf={(k) => regions.find((r) => r.key === k)?.label ?? k}
+					/>
 					<span class="muted small">Selects the region sub-layers of the knowledge.</span>
 				</label>
 			{/if}

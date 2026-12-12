@@ -14,6 +14,7 @@
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import MatrixTable from '$lib/ui/MatrixTable.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import JourneyGrid, { type GridActivity } from '$lib/journey/JourneyGrid.svelte';
 	import TemplateEditors from './TemplateEditors.svelte';
 	import ActivityEditors from './ActivityEditors.svelte';
@@ -45,6 +46,7 @@
 		() => false,
 	);
 	const list = new Resource(() => api().journeyIndustries());
+	const journeys = $derived(list.value.state === 'ok' ? list.value.data.items : []);
 	onMount(() => {
 		res.refresh();
 		list.refresh();
@@ -285,19 +287,18 @@
 		{#if list.value.state === 'ok'}
 			<label class="field inline">
 				<span class="label">Industry / department</span>
-				<select
+				<Select
 					class="input"
 					value={journeyHref({ industry, department: selectedDepartment() })}
-					onchange={(e) => goto((e.currentTarget as HTMLSelectElement).value)}
-				>
-					{#each list.value.data.items as i (`${i.industry}:${i.department ?? ''}`)}
-						<option value={journeyHref(i)}>
-							{i.label}{i.department
-								? ` / ${i.department_label ?? i.department.replaceAll('_', ' ')}`
-								: ''}{i.status === 'not_started' ? ' — not started' : ''}{i.red ? ` — ${i.red} red` : ''}
-						</option>
-					{/each}
-				</select>
+					options={journeys.map((i) => journeyHref(i))}
+					labelOf={(href) => {
+						const i = journeys.find((x) => journeyHref(x) === href);
+						return i
+							? `${i.label}${i.department ? ` / ${i.department_label ?? i.department.replaceAll('_', ' ')}` : ''}${i.status === 'not_started' ? ' — not started' : ''}${i.red ? ` — ${i.red} red` : ''}`
+							: href;
+					}}
+					onchange={(v) => goto(v)}
+				/>
 			</label>
 		{/if}
 	{/snippet}
@@ -675,16 +676,17 @@
 							<div class="form-grid">
 								<div class="field">
 									<label for="b-obj">Object</label>
-									<select id="b-obj" class="input" bind:value={bObject} onchange={() => (bFields = [])}>
-										{#each Object.keys(OBJECT_FIELDS) as k (k)}<option value={k}>{k}</option>{/each}
-									</select>
+									<Select
+										id="b-obj"
+										class="input"
+										options={Object.keys(OBJECT_FIELDS)}
+										bind:value={bObject}
+										onchange={() => (bFields = [])}
+									/>
 								</div>
 								<div class="field">
 									<label for="b-role">Role</label>
-									<select id="b-role" class="input" bind:value={bRole}>
-										<option value="subject">subject</option>
-										<option value="context">context</option>
-									</select>
+									<Select id="b-role" class="input" options={['subject', 'context']} bind:value={bRole} />
 								</div>
 							</div>
 							<div class="field">
@@ -724,11 +726,13 @@
 						<fieldset class="editor-fields">
 							<legend>Move to another stage</legend>
 							<div class="row">
-								<select class="input" bind:value={moveTo} aria-label="Target stage">
-									{#each STAGE_KEYS.filter((k) => k !== act?.stage) as k (k)}<option value={k}>
-											{STAGE_LABEL[k]}
-										</option>{/each}
-								</select>
+								<Select
+									class="input"
+									ariaLabel="Target stage"
+									options={STAGE_KEYS.filter((k) => k !== act?.stage)}
+									labelOf={(k) => STAGE_LABEL[k]}
+									bind:value={moveTo}
+								/>
 								<button class="btn" type="button" onclick={move}>Move</button>
 							</div>
 						</fieldset>
@@ -741,17 +745,22 @@
 					<div class="form-grid">
 						<div class="field">
 							<label for="n-stage">Stage</label>
-							<select id="n-stage" class="input" bind:value={nStage}>
-								{#each STAGE_KEYS as k (k)}<option value={k}>{STAGE_LABEL[k]}</option>{/each}
-							</select>
+							<Select
+								id="n-stage"
+								class="input"
+								options={STAGE_KEYS}
+								labelOf={(k) => STAGE_LABEL[k]}
+								bind:value={nStage}
+							/>
 						</div>
 						<div class="field">
 							<label for="n-actor">Actor</label>
-							<select id="n-actor" class="input" bind:value={nActor}>
-								<option value="customer">customer</option>
-								<option value="company">company</option>
-								<option value="employee">employee</option>
-							</select>
+							<Select
+								id="n-actor"
+								class="input"
+								options={['customer', 'company', 'employee']}
+								bind:value={nActor}
+							/>
 						</div>
 					</div>
 					<div class="field">

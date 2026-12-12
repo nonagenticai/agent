@@ -23,6 +23,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import LayerKnowledge from './LayerKnowledge.svelte';
 
 	const data = new Resource<PlatformIndustries>(() => api().platformIndustries());
@@ -442,14 +443,15 @@
 								/>
 							</label>
 							<label class="field">
-								<span class="label">Extends</span><select
+								<span class="label">Extends</span>
+								<!-- empty value used to read "No archetype" -->
+								<Select
 									class="input"
+									ariaLabel="Department archetype"
+									options={archetypes.map((a) => a.key)}
+									labelOf={(key) => archetypes.find((a) => a.key === key)?.label ?? key}
 									bind:value={deptExtends}
-									aria-label="Department archetype"
-								>
-									<option value="">No archetype</option>
-									{#each archetypes as a (a.key)}<option value={a.key}>{a.label}</option>{/each}
-								</select>
+								/>
 							</label>
 							<button
 								class="btn primary"

@@ -3,6 +3,7 @@
 	import { api, guard } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { TemplateCatalog } from '$lib/api/types/model';
 
 	let { value = $bindable(''), disabled = false }: { value?: string; disabled?: boolean } = $props();
@@ -26,12 +27,19 @@
 	{#snippet children(c)}
 		<div class="field">
 			<label for="authoring-layer">Template layer</label>
-			<select id="authoring-layer" class="input" bind:value required {disabled}>
-				<option value="" disabled>Choose a layer</option>
-				{#each c.layers as l (l.layer_key)}
-					<option value={l.layer_key}>{l.label} · {l.layer_key}</option>
-				{/each}
-			</select>
+			<!-- the empty value shows nothing; it used to read “Choose a layer” -->
+			<Select
+				id="authoring-layer"
+				class="input"
+				options={c.layers.map((l) => l.layer_key)}
+				labelOf={(k) => {
+					const l = c.layers.find((x) => x.layer_key === k);
+					return l ? `${l.label} · ${l.layer_key}` : k;
+				}}
+				bind:value
+				required
+				{disabled}
+			/>
 			{#if !c.layers.some((l) => l.layer_key === 'base')}
 				<button class="btn" type="button" disabled={disabled || busy} onclick={createBase}>
 					{busy ? 'Creating…' : 'Create base layer'}

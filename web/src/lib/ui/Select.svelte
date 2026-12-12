@@ -22,6 +22,8 @@
 		title,
 		placeholder = 'Type to filter',
 		allowCustom = false,
+		disabledOf = () => false,
+		invalid = false,
 		revertHint = 'No matching option — kept the previous value',
 	}: {
 		value?: T;
@@ -39,6 +41,10 @@
 		title?: string;
 		placeholder?: string;
 		allowCustom?: boolean;
+		/** An option that is shown but cannot be chosen (a provider that cannot serve this use). */
+		disabledOf?: (o: T) => boolean;
+		/** The bound value is not one the field accepts (`aria-invalid`, set by the caller's own validation). */
+		invalid?: boolean;
 		revertHint?: string;
 	} = $props();
 
@@ -76,6 +82,7 @@
 	});
 
 	function commit(o: T) {
+		if (disabledOf(o)) return;
 		value = keyOf(o) as never;
 		onchange?.(keyOf(o));
 		typed = false;
@@ -139,6 +146,7 @@
 		aria-controls={listId}
 		aria-label={ariaLabel}
 		aria-required={required}
+		aria-invalid={invalid ? 'true' : undefined}
 		aria-describedby={refused ? hintId : undefined}
 		aria-activedescendant={open && active >= 0 ? `${listId}-${active}` : undefined}
 		{title}
@@ -166,7 +174,9 @@
 					id="{listId}-{i}"
 					role="option"
 					aria-selected={keyOf(o) === value}
+					aria-disabled={disabledOf(o) ? 'true' : undefined}
 					class:active={i === active}
+					class:unavailable={disabledOf(o)}
 					onmousedown={(e) => {
 						e.preventDefault();
 						commit(o);
@@ -211,6 +221,10 @@
 	.menu li {
 		padding: 0.3rem 0.5rem;
 		cursor: pointer;
+	}
+	.menu li.unavailable {
+		cursor: not-allowed;
+		opacity: 0.55;
 	}
 	.hint {
 		margin: 0.15rem 0 0;

@@ -8,6 +8,7 @@
 	// hidden for this job only ("Hide for this job" = a `knowledge_pack` tombstone refinement, saved to the draft) and
 	// shown again ("Restore"); tenant-wide exclusions are managed on Platform knowledge.
 	import Chip from '$lib/ui/Chip.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { api, guard } from '$lib/app.svelte';
 	import {
 		packRefinementKey,
@@ -146,10 +147,14 @@
 		{/each}
 		{#if addable.length}
 			<span class="add">
-				<select class="input sm mono" aria-label="Platform pack for {row.kind}" bind:value={pick} {disabled}>
-					<option value="">+ platform pack</option>
-					{#each addable as a (a.pin)}<option value={a.pin}>{a.pin}</option>{/each}
-				</select>
+				<!-- Blank = nothing picked yet (the old "+ platform pack" option). -->
+				<Select
+					class="input sm mono"
+					ariaLabel={`Platform pack for ${row.kind}`}
+					bind:value={pick}
+					options={addable.map((a) => a.pin)}
+					{disabled}
+				/>
 				{#if pick}<button type="button" class="btn sm" {disabled} onclick={add}>Pin</button>{/if}
 			</span>
 		{/if}
@@ -192,7 +197,7 @@
 	.pin.off :global(.chip) {
 		text-decoration: line-through;
 	}
-	.input.sm {
+	.add :global(.input.sm) {
 		padding: 3px 6px;
 		font-size: 12px;
 	}

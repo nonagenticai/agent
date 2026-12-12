@@ -9,6 +9,7 @@
 	// version's success criteria). Facts are suggested from B4's FACT_PATHS over the step names and slots the
 	// caller passes; the server validates every list with B4's validator (422 `invalid_condition`).
 	import { COND_OPS, COND_OP_LABEL } from '$lib/ontology/conditions';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		rows = $bindable(),
@@ -46,9 +47,13 @@
 				placeholder="steps.order.outcome"
 				bind:value={r.fact}
 			/>
-			<select class="input op" aria-label="{label} {i + 1} operator" bind:value={r.op}>
-				{#each COND_OPS as op (op)}<option value={op}>{COND_OP_LABEL[op]}</option>{/each}
-			</select>
+			<Select
+				class="input op"
+				ariaLabel="{label} {i + 1} operator"
+				options={COND_OPS}
+				labelOf={(op) => COND_OP_LABEL[op]}
+				bind:value={r.op}
+			/>
 			{#if !noValue(r.op)}
 				<input
 					class="input mono val"

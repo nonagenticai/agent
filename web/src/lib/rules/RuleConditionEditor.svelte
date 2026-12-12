@@ -1,5 +1,12 @@
 <script lang="ts">
-	import type { RuleCondition, RuleFact, RuleDefinition, RuleOperand } from '$lib/api/types/release';
+	import type {
+		RuleComparison,
+		RuleCondition,
+		RuleFact,
+		RuleDefinition,
+		RuleOperand,
+	} from '$lib/api/types/release';
+	import Select from '$lib/ui/Select.svelte';
 	import RuleConditionEditor from './RuleConditionEditor.svelte';
 	let {
 		condition = $bindable(),
@@ -36,79 +43,84 @@
 		};
 	}
 	const keyOf = (operand: RuleOperand) => ('key' in operand ? operand.key : '');
+	const KINDS: RuleCondition['kind'][] = ['compare', 'all', 'any'];
+	const LEFT_KINDS: RuleOperand['kind'][] = ['fact', 'days_since', 'months_since'];
+	const OPS: RuleComparison[] = ['eq', 'ne', 'lt', 'lte', 'gt', 'gte', 'in', 'not_in'];
+	const OP_LABEL: Record<RuleComparison, string> = {
+		eq: 'equals',
+		ne: 'does not equal',
+		lt: 'less than',
+		lte: 'at most',
+		gt: 'greater than',
+		gte: 'at least',
+		in: 'is in list',
+		not_in: 'is not in list',
+	};
+	const RIGHT_KINDS: RuleOperand['kind'][] = ['literal', 'value'];
 </script>
 
 <fieldset class="condition">
 	<legend>{path}</legend>
 	<label>
 		Match
-		<select
+		<!-- `all` / `any` only appear below the nesting limit (they used to be shown disabled) -->
+		<Select
 			class="input"
-			aria-label="{path} match"
+			ariaLabel="{path} match"
+			options={depth >= 7 ? KINDS.filter((k) => k === 'compare') : KINDS}
+			labelOf={(k) => (k === 'compare' ? 'One comparison' : k === 'all' ? 'All conditions' : 'Any condition')}
 			value={condition.kind}
-			onchange={(e) => kind(e.currentTarget.value)}
-		>
-			<option value="compare">One comparison</option>
-			<option value="all" disabled={depth >= 7}>All conditions</option>
-			<option value="any" disabled={depth >= 7}>Any condition</option>
-		</select>
+			onchange={(k) => kind(k)}
+		/>
 	</label>
 	{#if condition.kind === 'compare'}
 		<div class="row">
 			<label>
-				Read as<select
+				Read as<Select
 					class="input"
-					aria-label="{path} read as"
+					ariaLabel="{path} read as"
+					options={LEFT_KINDS}
+					labelOf={(k) =>
+						k === 'fact' ? 'Fact value' : k === 'days_since' ? 'Days since date' : 'Months since date'}
 					value={condition.left.kind}
-					onchange={(e) => leftKind(e.currentTarget.value)}
-				>
-					<option value="fact">Fact value</option><option value="days_since">Days since date</option><option
-						value="months_since"
-					>
-						Months since date
-					</option>
-				</select>
+					onchange={(k) => leftKind(k)}
+				/>
 			</label>
 			<label>
-				Fact<select
+				<!-- the empty value shows nothing; it used to read “Choose fact” -->
+				Fact<Select
 					class="input"
-					aria-label="{path} fact"
+					ariaLabel="{path} fact"
+					options={facts.map((f) => f.key)}
+					labelOf={(k) => facts.find((f) => f.key === k)?.label || k}
 					value={keyOf(condition.left)}
-					onchange={(e) => {
-						if (condition.kind === 'compare' && 'key' in condition.left)
-							condition.left.key = e.currentTarget.value;
+					onchange={(v) => {
+						if (condition.kind === 'compare' && 'key' in condition.left) condition.left.key = v;
 					}}
 					required
-				>
-					<option value="">Choose fact</option>{#each facts as f, i (i)}<option value={f.key}>
-							{f.label || f.key}
-						</option>{/each}
-				</select>
+				/>
 			</label>
 			<label>
-				Comparison<select class="input" aria-label="{path} comparison" bind:value={condition.op}>
-					<option value="eq">equals</option><option value="ne">does not equal</option><option value="lt">
-						less than
-					</option><option value="lte">at most</option><option value="gt">greater than</option><option
-						value="gte"
-					>
-						at least
-					</option><option value="in">is in list</option><option value="not_in">is not in list</option>
-				</select>
+				Comparison<Select
+					class="input"
+					ariaLabel="{path} comparison"
+					options={OPS}
+					labelOf={(o) => OP_LABEL[o]}
+					bind:value={condition.op}
+				/>
 			</label>
 		</div>
 		<div class="row">
 			<label>
-				Compare with<select
+				<!-- “Your threshold” only appears when thresholds exist (it used to be shown disabled) -->
+				Compare with<Select
 					class="input"
-					aria-label="{path} compare with"
+					ariaLabel="{path} compare with"
+					options={values.length ? RIGHT_KINDS : RIGHT_KINDS.filter((k) => k === 'literal')}
+					labelOf={(k) => (k === 'literal' ? 'Fixed value' : 'Your threshold')}
 					value={condition.right.kind}
-					onchange={(e) => rightKind(e.currentTarget.value)}
-				>
-					<option value="literal">Fixed value</option><option value="value" disabled={!values.length}>
-						Your threshold
-					</option>
-				</select>
+					onchange={(k) => rightKind(k)}
+				/>
 			</label>
 			{#if condition.right.kind === 'literal'}
 				<label>
@@ -121,16 +133,15 @@
 				</label>
 			{:else if 'key' in condition.right}
 				<label>
-					Threshold<select
+					<!-- the empty value shows nothing; it used to read “Choose threshold” -->
+					Threshold<Select
 						class="input"
-						aria-label="{path} threshold"
+						ariaLabel="{path} threshold"
+						options={values.map((v) => v.key)}
+						labelOf={(k) => values.find((v) => v.key === k)?.label || k}
 						bind:value={condition.right.key}
 						required
-					>
-						<option value="">Choose threshold</option>{#each values as v, i (i)}<option value={v.key}>
-								{v.label || v.key}
-							</option>{/each}
-					</select>
+					/>
 				</label>
 			{/if}
 		</div>

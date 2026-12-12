@@ -18,6 +18,7 @@
 	import type { McpTaskQuestion, McpTaskView } from '$lib/api/types/mcp-tasks';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Status from '$lib/ui/Status.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		task,
@@ -124,14 +125,13 @@
 						{#if f.kind === 'choice'}
 							<label class="field">
 								<span class="label">{f.name}{f.required ? ' *' : ''}</span>
-								<select
+								<!-- Blank = not answered yet (the old empty "Choose…" option). -->
+								<Select
 									class="input"
 									value={draft(q.key)[f.name] ?? ''}
-									onchange={(e) => (draft(q.key)[f.name] = e.currentTarget.value)}
-								>
-									<option value="">Choose…</option>
-									{#each f.options as o (o)}<option value={o}>{o}</option>{/each}
-								</select>
+									options={f.options}
+									onchange={(v) => (draft(q.key)[f.name] = v)}
+								/>
 							</label>
 						{:else}
 							<label class="field">

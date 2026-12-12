@@ -31,6 +31,7 @@
 	} from '$lib/api/types/tenant';
 	import { isStillDeleting } from '$lib/api/types/tenant';
 	import { toast } from '$lib/ui/toaster.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { when } from '$lib/tenant/ui';
 	import { pagesSummary } from '$lib/tenant/sources';
 	import {
@@ -366,19 +367,18 @@
 			<div class="t8-filters">
 				<label class="field">
 					<span class="label">Status</span>
-					<select class="input" bind:value={status}>
-						<option value="">All</option>
-						{#each STATUSES as s (s)}<option value={s}>{s}</option>{/each}
-					</select>
+					<!-- Blank = all statuses (the old empty "All" option). -->
+					<Select class="input" bind:value={status} options={STATUSES} />
 				</label>
 				<label class="field">
 					<span class="label">Store</span>
-					<select class="input" bind:value={store}>
-						<option value="">All</option>
-						{#each storeItems.filter((s) => s.kind === 'leaf') as s (s.id)}<option value={s.id}>
-								{s.key}
-							</option>{/each}
-					</select>
+					<!-- Blank = all stores (the old empty "All" option). -->
+					<Select
+						class="input"
+						bind:value={store}
+						options={storeItems.filter((s) => s.kind === 'leaf').map((s) => s.id)}
+						labelOf={(id) => storeItems.find((s) => s.id === id)?.key ?? id}
+					/>
 				</label>
 			</div>
 		{/snippet}
