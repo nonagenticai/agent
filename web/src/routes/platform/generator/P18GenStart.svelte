@@ -7,6 +7,7 @@
 	import type { GeneratorEstimate } from '$lib/api/types/journey';
 	import type { TenantSummary } from '$lib/api/types/core';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { ApiError } from '$lib/api/errors';
@@ -112,10 +113,14 @@
 				</p>
 				<div class="field">
 					<label for="g-tenant">Tenant (the run refines its job)</label>
-					<select id="g-tenant" class="input" bind:value={tenantId}>
-						<option value="">Choose a tenant…</option>
-						{#each tenants as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
-					</select>
+					<!-- empty value used to read "Choose a tenant…" -->
+					<Select
+						id="g-tenant"
+						class="input"
+						options={tenants.map((t) => t.id)}
+						labelOf={(id) => tenants.find((t) => t.id === id)?.name ?? id}
+						bind:value={tenantId}
+					/>
 				</div>
 			{/if}
 		</div>

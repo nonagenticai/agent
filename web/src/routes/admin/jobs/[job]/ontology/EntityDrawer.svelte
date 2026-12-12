@@ -10,6 +10,7 @@
 	import { writeAttrs, writeHint, isSuperAdmin } from '$lib/auth/roles';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { ContextSpace, OntologyEntity, OntologyRelation } from '$lib/api/types/ontology';
 	import { usageOf } from '$lib/ontology/J11usage';
 	import { SIDE_EFFECT_LABEL, SIDE_EFFECT_VARIANT } from '$lib/ontology/shared';
@@ -320,15 +321,14 @@
 					disabled={!canWrite}
 					title={canWrite ? undefined : writeHint('job_designer')}
 				/>
-				<select
+				<Select
 					class="input attr-type"
 					bind:value={attrType}
-					aria-label="Attribute type"
+					ariaLabel="Attribute type"
+					options={ATTR_TYPES}
 					disabled={!canWrite}
 					title={canWrite ? undefined : writeHint('job_designer')}
-				>
-					{#each ATTR_TYPES as t (t)}<option value={t}>{t}</option>{/each}
-				</select>
+				/>
 				<label class="attr-pii" title={canWrite ? undefined : writeHint('job_designer')}>
 					<input type="checkbox" bind:checked={attrPii} disabled={!canWrite} /> personal data
 				</label>

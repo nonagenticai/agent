@@ -5,6 +5,7 @@
 	import { api } from '$lib/app.svelte';
 	import type { BusinessRule, RuleEvaluation } from '$lib/api/types/release';
 	import Chip from '$lib/ui/Chip.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { outcomeVariant } from './J9-view';
 
 	let { rule }: { rule: BusinessRule } = $props();
@@ -74,9 +75,12 @@
 			<label class="j9try-field">
 				<span class="small">{f.label} <span class="mono muted">{f.key}</span></span>
 				{#if f.kind === 'choice'}
-					<select class="input" bind:value={facts[f.key]} onchange={() => (picked = null)}>
-						{#each f.options ?? [] as o (o)}<option value={o}>{o}</option>{/each}
-					</select>
+					<Select
+						class="input"
+						bind:value={facts[f.key]}
+						options={f.options ?? []}
+						onchange={() => (picked = null)}
+					/>
 				{:else}
 					<input
 						class="input"

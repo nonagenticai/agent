@@ -18,6 +18,7 @@
 	import Pagination from '$lib/ui/Pagination.svelte';
 	import Freshness from '$lib/ui/Freshness.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { hhmm, utc } from '$lib/platform/ui';
 	import {
 		FAMILIES,
@@ -54,6 +55,12 @@
 	const sum = new Resource<PlatformAuditSummary>(() => api().platformAuditSummary());
 	/** Every tenant, archived ones included (their events stay here). */
 	let tenants = $state<PlatformTenantRow[]>([]);
+	const actionOptions = $derived(sum.value.state === 'ok' ? sum.value.data.actions : action ? [action] : []);
+	const actorRows = $derived(sum.value.state === 'ok' ? sum.value.data.actors : []);
+	const tenantIds = $derived([
+		...tenants.map((t) => t.id),
+		...(tenant && !tenants.some((t) => t.id === tenant) ? [tenant] : []),
+	]);
 	onMount(() => {
 		void sum.refresh();
 		void Promise.all([api().platformTenants(), api().platformTenants({ archived: true })])
@@ -188,37 +195,39 @@
 <div class="p19-filters">
 	<div class="field">
 		<label for="audit-action">Action</label>
-		<select id="audit-action" class="input" bind:value={action}>
-			<option value="">All actions</option>
-			{#if sum.value.state === 'ok'}
-				{#each sum.value.data.actions as a (a)}<option value={a}>{a}</option>{/each}
-			{:else if action}
-				<option value={action}>{action}</option>
-			{/if}
-		</select>
+		<!-- empty value used to read "All actions" -->
+		<Select id="audit-action" class="input" options={actionOptions} bind:value={action} />
 	</div>
 	<div class="field">
 		<label for="audit-actor">Actor</label>
-		<select id="audit-actor" class="input" bind:value={actor}>
-			<option value="">Anyone</option>
-			{#if sum.value.state === 'ok'}
-				{#each sum.value.data.actors as a (a.actor_id)}
-					<option value={a.actor_id}>
-						{a.actor_name || a.actor_id} ({a.actor_type === 'user' ? 'person' : 'system'}, {a.count})
-					</option>
-				{/each}
-			{/if}
-		</select>
+		<!-- empty value used to read "Anyone" -->
+		<Select
+			id="audit-actor"
+			class="input"
+			options={actorRows.map((a) => a.actor_id)}
+			labelOf={(id) => {
+				const a = actorRows.find((x) => x.actor_id === id);
+				return a
+					? `${a.actor_name || a.actor_id} (${a.actor_type === 'user' ? 'person' : 'system'}, ${a.count})`
+					: id;
+			}}
+			bind:value={actor}
+		/>
 	</div>
 	<div class="field">
 		<label for="audit-tenant">Tenant</label>
-		<select id="audit-tenant" class="input" bind:value={tenant} data-testid="audit-tenant">
-			<option value="">Any tenant</option>
-			{#each tenants as t (t.id)}
-				<option value={t.id}>{t.name}{t.status === 'archived' ? ' (archived)' : ''}</option>
-			{/each}
-			{#if tenant && !tenants.some((t) => t.id === tenant)}<option value={tenant}>{tenant}</option>{/if}
-		</select>
+		<!-- empty value used to read "Any tenant" -->
+		<Select
+			id="audit-tenant"
+			class="input"
+			testid="audit-tenant"
+			options={tenantIds}
+			labelOf={(id) => {
+				const t = tenants.find((x) => x.id === id);
+				return t ? `${t.name}${t.status === 'archived' ? ' (archived)' : ''}` : id;
+			}}
+			bind:value={tenant}
+		/>
 	</div>
 	<div class="field">
 		<label for="audit-since">Since (UTC)</label>

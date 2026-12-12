@@ -10,6 +10,7 @@
 	import { writeAttrs } from '$lib/auth/roles';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { grantCovers } from '$lib/api/areas/ontology';
 	import { OPERATION_CATALOGUE, catalogueOp } from '$lib/ontology/catalogue';
@@ -247,25 +248,30 @@
 		</p>
 		<div class="field">
 			<label for="nv-from">Start from</label>
-			<select id="nv-from" class="input" value={form.from} onchange={(e) => copyFrom(e.currentTarget.value)}>
-				<option value="">Empty procedure</option>
-				{#each procedures as p (p.name + '@' + p.version)}
-					<option value="{p.name}@{p.version}">{p.name}@{p.version} ({p.status}, {p.origin})</option>
-				{/each}
-			</select>
+			<!-- Blank = start empty (the old empty "Empty procedure" option). -->
+			<Select
+				id="nv-from"
+				class="input"
+				value={form.from}
+				options={procedures.map((p) => `${p.name}@${p.version}`)}
+				labelOf={(k) => {
+					const p = procedures.find((x) => `${x.name}@${x.version}` === k);
+					return p ? `${p.name}@${p.version} (${p.status}, ${p.origin})` : k;
+				}}
+				onchange={(v) => copyFrom(v)}
+			/>
 		</div>
 		<div class="form-grid">
 			<div class="field">
 				<label for="nv-space">Context space</label>
-				<select
+				<!-- Blank = no space picked yet (the old empty "Pick a space…" option). -->
+				<Select
 					id="nv-space"
 					class="input mono"
 					value={form.context_space}
-					onchange={(e) => pickSpace(e.currentTarget.value)}
-				>
-					<option value="">Pick a space…</option>
-					{#each spaces as s (s.key)}<option value={s.key}>{s.key}</option>{/each}
-				</select>
+					options={spaces.map((s) => s.key)}
+					onchange={(v) => pickSpace(v)}
+				/>
 			</div>
 			<div class="field">
 				<label for="nv-name">Name</label>
@@ -316,10 +322,13 @@
 							</td>
 							<td><input class="input" aria-label="Step {i + 1} name" bind:value={s.name} /></td>
 							<td>
-								<select class="input mono" aria-label="Step {i + 1} operation" bind:value={s.operation}>
-									<option value="">Pick…</option>
-									{#each OPERATION_CATALOGUE as o (o.op)}<option value={o.op}>{o.op}</option>{/each}
-								</select>
+								<!-- Blank = no operation picked yet (the old empty "Pick…" option). -->
+								<Select
+									class="input mono"
+									ariaLabel={`Step ${i + 1} operation`}
+									bind:value={s.operation}
+									options={OPERATION_CATALOGUE.map((o) => o.op)}
+								/>
 							</td>
 							<td>
 								<input
@@ -375,10 +384,8 @@
 											idPrefix="nv-post-{i}"
 										/>
 										<label class="k" for="nv-by-{i}">Performed by</label>
-										<select id="nv-by-{i}" class="input" bind:value={s.performed_by}>
-											<option value="">The procedure role</option>
-											{#each roles as r (r)}<option value={r}>{r}</option>{/each}
-										</select>
+										<!-- Blank = the procedure role (the old empty "The procedure role" option). -->
+										<Select id="nv-by-{i}" class="input" bind:value={s.performed_by} options={roles} />
 										{#if c && takesCap(c.side_effect)}
 											<label class="k" for="nv-cap-{i}">Max per case</label>
 											<input
@@ -450,10 +457,13 @@
 			{/each}
 		</div>
 		<div class="row">
-			<select class="input mono" aria-label="Needed tool" bind:value={toolPick}>
-				<option value="">Pick an operation…</option>
-				{#each OPERATION_CATALOGUE as o (o.op)}<option value={o.op}>{o.op}</option>{/each}
-			</select>
+			<!-- Blank = nothing picked yet (the old empty "Pick an operation…" option). -->
+			<Select
+				class="input mono"
+				ariaLabel="Needed tool"
+				bind:value={toolPick}
+				options={OPERATION_CATALOGUE.map((o) => o.op)}
+			/>
 			<button type="button" class="btn sm" disabled={!toolPick} onclick={addTool}>Add</button>
 		</div>
 

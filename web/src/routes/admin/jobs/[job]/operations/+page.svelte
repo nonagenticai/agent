@@ -23,6 +23,7 @@
 	import Seg from '$lib/ui/Seg.svelte';
 	import MatrixTable from '$lib/ui/MatrixTable.svelte';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { opCounts, opKey, sameOp, targetLabel } from '$lib/connectors/ops';
 	import { unroutedRequired } from '$lib/connectors/routing';
 	import {
@@ -403,17 +404,18 @@
 									<td class="mono">{a.template}@{a.version} <span class="muted">{a.status}</span></td>
 									<td><Chip text={a.side_effect} variant={a.side_effect === 'R' ? 'muted' : 'work'} /></td>
 									<td>
-										<select
+										<Select
 											class="input"
-											aria-label="Identity level for {a.op}"
+											ariaLabel={`Identity level for ${a.op}`}
 											value={levelOf(k)}
-											onchange={(e) => (ownLevel[k] = e.currentTarget.value as JobOp['identity_level'])}
+											options={IDENTITY_LEVELS.map((l) => l.level)}
+											labelOf={(l) => {
+												const x = IDENTITY_LEVELS.find((y) => y.level === l);
+												return x ? `${x.level} · ${x.label}` : l;
+											}}
+											onchange={(v) => (ownLevel[k] = v)}
 											disabled={!designer}
-										>
-											{#each IDENTITY_LEVELS as l (l.level)}
-												<option value={l.level}>{l.level} · {l.label}</option>
-											{/each}
-										</select>
+										/>
 									</td>
 									<td>
 										<button
@@ -835,21 +837,24 @@
 						{#if kind === 'instance'}
 							<div class="field">
 								<label for="rt-inst">System</label>
-								<select id="rt-inst" class="input mono" bind:value={instanceId}>
-									<option value="" disabled>Pick a system…</option>
-									{#each d.instances.filter((i) => (i.env === edEnv || i.env === 'all') && i.template_key !== 'agent_cases') as i (i.id)}
-										{@const impl = (d.implements[i.id] ?? []).some(
+								<!-- Blank = nothing picked yet (the old disabled "Pick a system…" option). -->
+								<Select
+									id="rt-inst"
+									class="input mono"
+									bind:value={instanceId}
+									placeholder="Pick a system…"
+									options={d.instances
+										.filter((i) => (i.env === edEnv || i.env === 'all') && i.template_key !== 'agent_cases')
+										.map((i) => i.id)}
+									labelOf={(id) => {
+										const i = d.instances.find((x) => x.id === id);
+										if (!i) return id;
+										const impl = (d.implements[i.id] ?? []).some(
 											(k) => k === opKey(op) || k === opKey({ ...op, variant: '*' }),
-										)}
-										<option value={i.id}>
-											{i.id} — {i.template_key}@{i.template_version}{i.stub
-												? ' · stub'
-												: ''}{d.draft_instances.includes(i.id) ? ' · draft template' : ''}{impl
-												? ''
-												: ' · does not implement'}
-										</option>
-									{/each}
-								</select>
+										);
+										return `${i.id} — ${i.template_key}@${i.template_version}${i.stub ? ' · stub' : ''}${d.draft_instances.includes(i.id) ? ' · draft template' : ''}${impl ? '' : ' · does not implement'}`;
+									}}
+								/>
 							</div>
 							<div class="field">
 								<label for="rt-detail">Vendor operation note (optional)</label>

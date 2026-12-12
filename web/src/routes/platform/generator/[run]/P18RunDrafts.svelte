@@ -4,6 +4,7 @@
 	import { api } from '$lib/app.svelte';
 	import type { GeneratorDraftItem, GeneratorRun } from '$lib/api/types/journey';
 	import JsonView from '$lib/ui/JsonView.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import P18OperationDrawer from './P18OperationDrawer.svelte';
 
 	let {
@@ -123,11 +124,13 @@
 						</button>
 						<button class="btn sm" type="button" onclick={() => (renaming = null)}>Cancel</button>
 					{:else if merging === it.id}
-						<select class="input" aria-label="Merge into" bind:value={mergeInto}>
-							{#each items.filter((x) => x.id !== it.id) as x (x.id)}<option value={x.id}>
-									{x.title}
-								</option>{/each}
-						</select>
+						<Select
+							class="input"
+							ariaLabel="Merge into"
+							options={items.filter((x) => x.id !== it.id).map((x) => x.id)}
+							labelOf={(id) => items.find((x) => x.id === id)?.title ?? id}
+							bind:value={mergeInto}
+						/>
 						<button
 							class="btn sm primary"
 							type="button"

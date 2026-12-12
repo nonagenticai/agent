@@ -32,6 +32,7 @@
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import LookupNote from '$lib/support/ui/LookupNote.svelte';
 	import Card from '$lib/ui/Card.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import AnswerSources from '$lib/grounding/AnswerSources.svelte';
 	import AnswerFeedback from '$lib/grounding/AnswerFeedback.svelte';
@@ -724,13 +725,15 @@
 		</p>
 		<div class="field">
 			<label class="label" for="scenario-activity">Activity</label>
-			<select id="scenario-activity" class="input" bind:value={scenarioActivity} required>
-				{#each activities as a (a.key)}
-					<option value={a.key}>{a.label}</option>
-				{:else}
-					<option value="">No activities in the draft journey</option>
-				{/each}
-			</select>
+			<!-- with no activities the empty value read "No activities in the draft journey" -->
+			<Select
+				id="scenario-activity"
+				class="input"
+				options={activities.map((a) => a.key)}
+				labelOf={(key) => activities.find((a) => a.key === key)?.label ?? key}
+				bind:value={scenarioActivity}
+				required
+			/>
 		</div>
 		<label class="field">
 			<span class="label">Customer message</span>

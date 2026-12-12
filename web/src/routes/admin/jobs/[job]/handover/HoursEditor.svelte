@@ -5,6 +5,7 @@
 	// (a call-back or a reply). A holiday of the tenant calendar (/admin, Calendar) is closed all day when "Use tenant
 	// calendar" is on.
 	import { WEEKDAYS, type HandoverHours, type Weekday } from '$lib/api/types/journey';
+	import Select from '$lib/ui/Select.svelte';
 	import {
 		MAX_WINDOWS,
 		OUT_OF_HOURS_LABEL,
@@ -135,11 +136,14 @@
 		</label>
 		<label class="field j21-tz">
 			<span class="label">Out of hours</span>
-			<select class="input" data-testid="hours-out" bind:value={value.out_of_hours} {...attrs}>
-				{#each Object.entries(OUT_OF_HOURS_LABEL) as [k, label] (k)}
-					<option value={k}>{label}</option>
-				{/each}
-			</select>
+			<Select
+				class="input"
+				testid="hours-out"
+				bind:value={value.out_of_hours}
+				options={Object.keys(OUT_OF_HOURS_LABEL) as HandoverHours['out_of_hours'][]}
+				labelOf={(k) => OUT_OF_HOURS_LABEL[k]}
+				{...attrs}
+			/>
 		</label>
 	{/if}
 	{#if error}<p class="muted small" data-testid="hours-error">{error}</p>{/if}

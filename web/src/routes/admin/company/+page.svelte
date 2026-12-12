@@ -18,6 +18,7 @@
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	const res = new Resource<TenantProfile>(() => api().tenantProfile());
 	onMount(() => res.refresh());
@@ -131,16 +132,18 @@
 				<fieldset class="stack" disabled={!mayEdit || saving}>
 					<label class="field">
 						<span class="label">Industry</span>
-						<select
+						<Select
 							class="input"
-							data-testid="company-industry"
+							testid="company-industry"
+							options={['unassigned', ...p.options.industries.map((i) => i.key)]}
+							labelOf={(k) =>
+								k === 'unassigned'
+									? 'Not set yet'
+									: (p.options.industries.find((i) => i.key === k)?.label ?? k)}
 							disabled={!mayEdit}
 							bind:value={industry}
 							onchange={() => onIndustry(p)}
-						>
-							<option value="unassigned">Not set yet</option>
-							{#each p.options.industries as i (i.key)}<option value={i.key}>{i.label}</option>{/each}
-						</select>
+						/>
 					</label>
 					<fieldset class="group" data-testid="company-departments">
 						<legend>Departments</legend>
@@ -163,10 +166,15 @@
 					</fieldset>
 					<label class="field">
 						<span class="label">Region</span>
-						<select class="input" data-testid="company-region" bind:value={region}>
-							<option value="">No region</option>
-							{#each p.options.regions as r (r.key)}<option value={r.key}>{r.label}</option>{/each}
-						</select>
+						<!-- the empty value shows nothing; it used to read “No region” -->
+						<Select
+							class="input"
+							testid="company-region"
+							options={['', ...p.options.regions.map((r) => r.key)]}
+							labelOf={(k) =>
+								k === '' ? 'No region' : (p.options.regions.find((r) => r.key === k)?.label ?? k)}
+							bind:value={region}
+						/>
 					</label>
 					<fieldset class="group" data-testid="company-languages">
 						<legend>Languages</legend>

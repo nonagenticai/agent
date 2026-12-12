@@ -3,8 +3,9 @@
 	import { api } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
-	import type { BusinessRule, RuleDefinition, RuleProgram } from '$lib/api/types/release';
+	import type { BusinessRule, RuleDefinition, RuleFact, RuleProgram } from '$lib/api/types/release';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import RuleConditionEditor from './RuleConditionEditor.svelte';
 	let {
@@ -38,6 +39,21 @@
 	let error = $state('');
 	let removing = $state(false);
 	const wa = $derived(writeAttrs(session, 'job_designer'));
+	const FACT_KINDS: RuleFact['kind'][] = ['number', 'text', 'date', 'bool'];
+	const FACT_KIND_LABEL: Partial<Record<RuleFact['kind'], string>> = {
+		number: 'Number',
+		text: 'Text',
+		date: 'Date',
+		bool: 'True or false',
+	};
+	const UNITS: string[] = ['number', 'days', 'months', 'text', 'list'];
+	const UNIT_LABEL: Record<string, string> = {
+		number: 'Number',
+		days: 'Days',
+		months: 'Months',
+		text: 'Text',
+		list: 'Comma-separated list',
+	};
 	const dirty = $derived(JSON.stringify({ form, id, operations }) !== start);
 	$effect(() => {
 		if (!open) return;
@@ -154,11 +170,12 @@
 					</label>
 					<label>Fact {i + 1} label<input class="input" bind:value={f.label} required /></label>
 					<label>
-						Fact {i + 1} type<select class="input" bind:value={f.kind}>
-							<option value="number">Number</option><option value="text">Text</option><option value="date">
-								Date
-							</option><option value="bool">True or false</option>
-						</select>
+						Fact {i + 1} type<Select
+							class="input"
+							options={FACT_KINDS}
+							labelOf={(k) => FACT_KIND_LABEL[k] ?? k}
+							bind:value={f.kind}
+						/>
 					</label>
 					<button class="btn sm" type="button" onclick={() => form.facts.splice(i, 1)}>
 						Remove fact {i + 1}
@@ -187,11 +204,12 @@
 					</label>
 					<label>Threshold {i + 1} label<input class="input" bind:value={v.label} required /></label>
 					<label>
-						Threshold {i + 1} unit<select class="input" bind:value={v.unit}>
-							<option value="number">Number</option><option value="days">Days</option><option value="months">
-								Months
-							</option><option value="text">Text</option><option value="list">Comma-separated list</option>
-						</select>
+						Threshold {i + 1} unit<Select
+							class="input"
+							options={UNITS}
+							labelOf={(u) => UNIT_LABEL[u] ?? u}
+							bind:value={v.unit}
+						/>
 					</label>
 					<button class="btn sm" type="button" onclick={() => form.values.splice(i, 1)}>
 						Remove threshold {i + 1}

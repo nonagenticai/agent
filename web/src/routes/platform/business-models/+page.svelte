@@ -27,6 +27,7 @@
 	import Tabs from '$lib/ui/Tabs.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import MatrixTable from '$lib/ui/MatrixTable.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import MilestoneChip from '$lib/ui/MilestoneChip.svelte';
 	import { describe } from '$lib/platform/model';
 	import { compileHref } from '$lib/platform/compileDiff';
@@ -779,20 +780,22 @@
 					<legend class="label">When (all hold)</legend>
 					{#each clauses as c, i (i)}
 						<div class="form-grid">
-							<select
+							<Select
 								class="input"
-								aria-label={`Axis ${i + 1}`}
+								ariaLabel={`Axis ${i + 1}`}
+								options={d.axes.map((a) => a.key)}
+								labelOf={(key) => d.axes.find((a) => a.key === key)?.label ?? key}
 								bind:value={c.axis}
 								onchange={() => (c.value = '')}
-							>
-								{#each d.axes as a (a.key)}<option value={a.key}>{a.label}</option>{/each}
-							</select>
-							<select class="input" aria-label={`Value ${i + 1}`} bind:value={c.value} required>
-								<option value="">=…</option>
-								{#each d.axes.find((a) => a.key === c.axis)?.values ?? [] as v (v.key)}<option value={v.key}>
-										{v.key}
-									</option>{/each}
-							</select>
+							/>
+							<!-- empty value used to read "=…" -->
+							<Select
+								class="input"
+								ariaLabel={`Value ${i + 1}`}
+								options={(d.axes.find((a) => a.key === c.axis)?.values ?? []).map((v) => v.key)}
+								bind:value={c.value}
+								required
+							/>
 						</div>
 					{/each}
 					<button
@@ -848,10 +851,14 @@
 				</div>
 				<div class="field">
 					<label for="p-industry">Industry</label>
-					<select id="p-industry" class="input" bind:value={pIndustry}>
-						<option value="">Any industry</option>
-						{#each d.industries as i (i.key)}<option value={i.key}>{i.label}</option>{/each}
-					</select>
+					<!-- empty value used to read "Any industry" -->
+					<Select
+						id="p-industry"
+						class="input"
+						options={d.industries.map((i) => i.key)}
+						labelOf={(key) => d.industries.find((i) => i.key === key)?.label ?? key}
+						bind:value={pIndustry}
+					/>
 				</div>
 				<div class="field">
 					<label for="p-desc">Description</label>
@@ -876,12 +883,14 @@
 		<form class="stack" onsubmit={addValue}>
 			<div class="field">
 				<label for="v-parent">Parent (optional)</label>
-				<select id="v-parent" class="input" bind:value={vParent}>
-					<option value="">Top level</option>
-					{#each valueAxis.values.filter((v) => !v.parent) as v (v.key)}<option value={v.key}>
-							{v.label}
-						</option>{/each}
-				</select>
+				<!-- empty value used to read "Top level" -->
+				<Select
+					id="v-parent"
+					class="input"
+					options={valueAxis.values.filter((v) => !v.parent).map((v) => v.key)}
+					labelOf={(key) => valueAxis?.values.find((v) => v.key === key)?.label ?? key}
+					bind:value={vParent}
+				/>
 			</div>
 			<div class="form-grid">
 				<div class="field">
@@ -922,26 +931,31 @@
 		<div class="form-grid">
 			<div class="field">
 				<label for="a-card">Cardinality</label>
-				<select id="a-card" class="input" bind:value={aCardinality}>
-					<option value="one">one — one value per offering</option>
-					<option value="many">many — several values allowed</option>
-				</select>
+				<Select
+					id="a-card"
+					class="input"
+					options={['one', 'many']}
+					labelOf={(v) => (v === 'one' ? 'one — one value per offering' : 'many — several values allowed')}
+					bind:value={aCardinality}
+				/>
 			</div>
 			<div class="field">
 				<label for="a-object">Object</label>
-				<select id="a-object" class="input" bind:value={aObject}>
-					{#each AXIS_OBJECTS as o (o.object)}<option value={o.object}>
-							{o.object} — {o.question}
-						</option>{/each}
-				</select>
+				<Select
+					id="a-object"
+					class="input"
+					options={AXIS_OBJECTS.map((o) => o.object)}
+					labelOf={(key) => {
+						const o = AXIS_OBJECTS.find((x) => x.object === key);
+						return o ? `${o.object} — ${o.question}` : key;
+					}}
+					bind:value={aObject}
+				/>
 			</div>
 			<div class="field">
 				<label for="a-milestone">Milestone (optional)</label>
-				<select id="a-milestone" class="input" bind:value={aMilestone}>
-					<option value="">Default</option>
-					<option value="M1">M1</option>
-					<option value="M4">M4</option>
-				</select>
+				<!-- empty value used to read "Default" -->
+				<Select id="a-milestone" class="input" options={['M1', 'M4']} bind:value={aMilestone} />
 			</div>
 		</div>
 		<div class="actions">

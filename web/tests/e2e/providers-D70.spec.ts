@@ -33,7 +33,9 @@ test('customer tenant: slot drawer has provider, model, URL and a write-only tok
 	const empty = !(await table.locator('tr[data-slot="vision"]').innerText()).includes('local-llm');
 	await table.getByRole('button', { name: 'Vision' }).click();
 	const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
-	await expect(provider.locator('option')).toHaveText(['OpenAI-compatible']);
+	await provider.click();
+	await expect(page.getByRole('option')).toHaveText(['OpenAI-compatible']);
+	await provider.press('Escape');
 	if (empty) {
 		await expect(page.getByRole('combobox', { name: 'Model', exact: true })).toHaveValue(
 			'pixtral-large-latest',
@@ -41,7 +43,8 @@ test('customer tenant: slot drawer has provider, model, URL and a write-only tok
 		await expect(page.getByRole('textbox', { name: 'URL' })).toHaveValue('https://api.mistral.ai/v1');
 	}
 	// the stack's own OpenAI-compatible endpoint (the fake LLM serves `local-llm`): Save runs the live test against it
-	await page.getByRole('combobox', { name: 'Model', exact: true }).selectOption({ label: 'Other model…' });
+	await page.getByRole('combobox', { name: 'Model', exact: true }).fill('Other model…');
+	await page.getByRole('combobox', { name: 'Model', exact: true }).press('Enter');
 	await page.getByRole('textbox', { name: 'Model name' }).fill('local-llm');
 	await page.getByRole('textbox', { name: 'URL' }).fill(process.env.PS_E2E_LLM!);
 	const token = page.getByLabel('Token');
@@ -102,8 +105,10 @@ test('the platform’s own tenant: the slot drawer is read-only (no Save, no oth
 	await expect(page.getByTestId('slot-platform-managed')).toContainText('mlx_api');
 	const model = page.getByRole('combobox', { name: 'Model', exact: true });
 	await expect(model).toBeDisabled();
-	// the platform's one model for the slot, fixed
-	await expect(model.locator('option')).toHaveCount(1);
+	// the platform's one model for the slot, fixed: the control is disabled, so its list never opens and the count
+	// is not observable; assert the fixed value it holds and the absence of the free-form "Model name" escape
+	await expect(model).toHaveValue(/\S/);
+	await expect(page.getByRole('textbox', { name: 'Model name' })).toHaveCount(0);
 	await expect(page.getByRole('combobox', { name: 'Provider', exact: true })).toBeDisabled();
 	await expect(page.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
 	expect(errors).toEqual([]);

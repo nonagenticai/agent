@@ -8,6 +8,7 @@
 	import { CHANNEL_LABEL } from '$lib/conversations/labels';
 	import { workspaceHref } from '$lib/support/links';
 	import { relative } from '$lib/support/time';
+	import Select from '$lib/ui/Select.svelte';
 	import type { CsatReport } from '$lib/api/types/support';
 
 	const RANGES = [7, 30, 90] as const;
@@ -45,9 +46,7 @@
 			<h2>Customer satisfaction</h2>
 			<label class="range">
 				<span class="muted">Asked in the last</span>
-				<select aria-label="Window" bind:value={days}>
-					{#each RANGES as r (r)}<option value={r}>{r} days</option>{/each}
-				</select>
+				<Select ariaLabel="Window" options={[...RANGES]} labelOf={(r) => `${r} days`} bind:value={days} />
 			</label>
 		</header>
 		{#if error}

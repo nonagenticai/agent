@@ -8,6 +8,7 @@
 	import { jobPath } from '$lib/scope';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { GateDecision, GatePoint, GateVerdictRow } from '$lib/api/types/ontology';
 	import { DECISION_TEXT, RUN_POINT, RUN_POINT_LABEL, filterVerdicts } from '$lib/ontology/gateRules';
 
@@ -38,22 +39,27 @@
 		{#snippet children(rows)}
 			{@const shown = filterVerdicts(rows, { point, action, gate, unsure, q })}
 			<div class="vl-f" role="group" aria-label="Filter verdicts">
-				<select class="input" aria-label="Point" bind:value={point}>
-					<option value="all">All points</option>
-					{#each ['P1', 'P2', 'R1'] as const as p (p)}
-						<option value={p}>{p} · {RUN_POINT_LABEL[RUN_POINT[p]]}</option>
-					{/each}
-				</select>
-				<select class="input" aria-label="Decision" bind:value={action}>
-					<option value="all">All decisions</option>
-					{#each ['allow', 'block', 'handover'] as const as a (a)}
-						<option value={a}>{DECISION_TEXT[a]}</option>
-					{/each}
-				</select>
-				<select class="input" aria-label="Question" bind:value={gate}>
-					<option value="all">All questions</option>
-					{#each gatesOf(rows) as g (g)}<option value={g}>{g}</option>{/each}
-				</select>
+				<Select
+					class="input"
+					ariaLabel="Point"
+					bind:value={point}
+					options={['all', 'P1', 'P2', 'R1'] as (GatePoint | 'all')[]}
+					labelOf={(p) => (p === 'all' ? 'All points' : `${p} · ${RUN_POINT_LABEL[RUN_POINT[p]]}`)}
+				/>
+				<Select
+					class="input"
+					ariaLabel="Decision"
+					bind:value={action}
+					options={['all', 'allow', 'block', 'handover'] as (GateDecision | 'all')[]}
+					labelOf={(a) => (a === 'all' ? 'All decisions' : DECISION_TEXT[a])}
+				/>
+				<Select
+					class="input"
+					ariaLabel="Question"
+					bind:value={gate}
+					options={['all', ...gatesOf(rows)]}
+					labelOf={(g) => (g === 'all' ? 'All questions' : g)}
+				/>
 				<label class="vl-chk"><input type="checkbox" bind:checked={unsure} /> Below the line</label>
 				<input
 					class="input vl-q"
@@ -125,7 +131,7 @@
 		align-items: center;
 		margin-bottom: 8px;
 	}
-	.vl-f select {
+	.vl-f :global(input) {
 		width: auto;
 		max-width: 100%;
 	}

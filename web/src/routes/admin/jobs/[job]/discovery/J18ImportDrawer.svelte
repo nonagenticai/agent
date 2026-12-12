@@ -8,6 +8,7 @@
 	import type { DiscoveryPreview } from '$lib/api/types/journey';
 	import { fmt } from '$lib/format';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { IMPORT_ACCEPT, importFileProblem, initialColumns, uploadInput } from './import';
 
 	let { open = $bindable(false), onuploaded }: { open?: boolean; onuploaded: () => void | Promise<void> } =
@@ -99,16 +100,12 @@
 				<div class="row">
 					<div class="field">
 						<label for="disc-text">Text column</label>
-						<select id="disc-text" class="input" bind:value={text}>
-							{#each preview.columns as c (c)}<option value={c}>{c}</option>{/each}
-						</select>
+						<Select id="disc-text" class="input" bind:value={text} options={preview.columns} />
 					</div>
 					<div class="field">
 						<label for="disc-count">Count column (optional)</label>
-						<select id="disc-count" class="input" bind:value={count}>
-							<option value="">Each row is one ticket</option>
-							{#each preview.columns as c (c)}<option value={c}>{c}</option>{/each}
-						</select>
+						<!-- Blank means "each row is one ticket" (the old empty option's wording). -->
+						<Select id="disc-count" class="input" bind:value={count} options={preview.columns} />
 					</div>
 				</div>
 			</div>

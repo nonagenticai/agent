@@ -10,6 +10,7 @@
 	import type { CuratorPack } from '$lib/api/types/ontology';
 	import type { LayerPackRef } from '$lib/api/types/platform';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		layer,
@@ -105,18 +106,28 @@
 	{/if}
 	<form class="lk-add" onsubmit={attach}>
 		<label class="field">
-			<span class="label">Pack</span><select class="input" bind:value={pin} aria-label="Pack for {layer}">
-				<option value="">Choose a published pack…</option>
-				{#each usable as p (`${p.key}@${p.version}`)}<option value="{p.key}@{p.version}">
-						{p.key} v{p.version}
-					</option>{/each}
-			</select>
+			<span class="label">Pack</span>
+			<!-- empty value used to read "Choose a published pack…" -->
+			<Select
+				class="input"
+				ariaLabel="Pack for {layer}"
+				options={usable.map((p) => `${p.key}@${p.version}`)}
+				labelOf={(id) => {
+					const p = usable.find((x) => `${x.key}@${x.version}` === id);
+					return p ? `${p.key} v${p.version}` : id;
+				}}
+				bind:value={pin}
+			/>
 		</label>
 		<label class="field">
-			<span class="label">Stage</span><select class="input" bind:value={stage} aria-label="Stage for {layer}">
-				<option value="*">Every stage</option>
-				{#each STAGES as [k, l] (k)}<option value={k}>{l}</option>{/each}
-			</select>
+			<span class="label">Stage</span>
+			<Select
+				class="input"
+				ariaLabel="Stage for {layer}"
+				options={['*', ...STAGES.map(([k]) => k)]}
+				labelOf={(k) => (k === '*' ? 'Every stage' : (STAGES.find(([x]) => x === k)?.[1] ?? k))}
+				bind:value={stage}
+			/>
 		</label>
 		<label class="field">
 			<span class="label">Kind</span><input

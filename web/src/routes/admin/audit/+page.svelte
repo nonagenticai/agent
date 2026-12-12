@@ -33,6 +33,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	const PAGE = 50;
 	const param = (k: string) => page.url.searchParams.get(k) ?? '';
@@ -90,8 +91,7 @@
 				: e.actor_type === 'ai_agent'
 					? 'AI agent'
 					: 'system';
-	const set = (k: string) => (e: Event) =>
-		void setQuery({ [k]: (e.currentTarget as HTMLSelectElement).value });
+	const set = (k: string, v: string) => void setQuery({ [k]: v });
 	// `before` is the paging cursor: clearing or re-picking any facet must return to the newest page.
 	const CLEAR = {
 		q: '',
@@ -279,18 +279,33 @@
 			placeholder="Search a name, action, object or case id"
 			aria-label="Search audit log"
 		/>
-		<select class="input t4-auto" value={actorType} onchange={set('actor_type')} aria-label="Actor type">
-			<option value="">All actors</option>
-			{#each ACTOR_TYPES as [k, l] (k)}<option value={k}>{l}</option>{/each}
-		</select>
-		<select class="input t4-auto" value={status} onchange={set('status')} aria-label="Status">
-			<option value="">Any status</option>
-			{#each STATUSES as [k, l] (k)}<option value={k}>{l}</option>{/each}
-		</select>
-		<select class="input t4-auto" value={job} onchange={set('job')} aria-label="Job">
-			<option value="">All jobs</option>
-			{#each app.jobs as j (j.key)}<option value={j.key}>{j.label}</option>{/each}
-		</select>
+		<!-- the empty value shows nothing; it used to read “All actors” -->
+		<Select
+			class="input t4-auto"
+			options={['', ...ACTOR_TYPES.map(([k]) => k)]}
+			labelOf={(k) => (k === '' ? 'All actors' : (ACTOR_TYPES.find(([x]) => x === k)?.[1] ?? k))}
+			value={actorType}
+			onchange={(v) => set('actor_type', v)}
+			ariaLabel="Actor type"
+		/>
+		<!-- the empty value shows nothing; it used to read “Any status” -->
+		<Select
+			class="input t4-auto"
+			options={['', ...STATUSES.map(([k]) => k)]}
+			labelOf={(k) => (k === '' ? 'Any status' : (STATUSES.find(([x]) => x === k)?.[1] ?? k))}
+			value={status}
+			onchange={(v) => set('status', v)}
+			ariaLabel="Status"
+		/>
+		<!-- the empty value shows nothing; it used to read “All jobs” -->
+		<Select
+			class="input t4-auto"
+			options={['', ...app.jobs.map((j) => j.key)]}
+			labelOf={(k) => (k === '' ? 'All jobs' : (app.jobs.find((j) => j.key === k)?.label ?? k))}
+			value={job}
+			onchange={(v) => set('job', v)}
+			ariaLabel="Job"
+		/>
 		{#if narrowed || view !== 'changes'}<button class="btn sm" type="button" onclick={clear}>
 				Clear
 			</button>{/if}

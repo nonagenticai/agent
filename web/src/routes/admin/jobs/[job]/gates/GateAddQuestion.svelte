@@ -6,6 +6,7 @@
 	import { draftToast } from '$lib/ontology/gatesJ7';
 	import { ACTION_TEXT, RUN_POINT, RUN_POINT_LABEL, parseTools } from '$lib/ontology/gateRules';
 	import type { GateAction, GateFail, GatePoint } from '$lib/api/types/ontology';
+	import Select from '$lib/ui/Select.svelte';
 
 	/** Every action a question may take when it fires (F-18), in escalation order. */
 	const ACTIONS: GateAction[] = [
@@ -69,11 +70,12 @@
 			</label>
 			<label class="aq-f">
 				<span class="label">Point</span>
-				<select class="input" bind:value={point}>
-					{#each ['P1', 'P2', 'R1'] as const as p (p)}<option value={p}>
-							{p} · {RUN_POINT_LABEL[RUN_POINT[p]]}
-						</option>{/each}
-				</select>
+				<Select
+					class="input"
+					bind:value={point}
+					options={['P1', 'P2', 'R1'] as GatePoint[]}
+					labelOf={(p) => `${p} · ${RUN_POINT_LABEL[RUN_POINT[p]]}`}
+				/>
 			</label>
 		</div>
 		<label class="aq-f">
@@ -97,18 +99,11 @@
 		<div class="aq-row">
 			<label class="aq-f">
 				<span class="label">When true</span>
-				<select class="input" bind:value={action}>
-					{#each ACTIONS as a (a)}
-						<option value={a}>{ACTION_TEXT[a]}</option>
-					{/each}
-				</select>
+				<Select class="input" bind:value={action} options={ACTIONS} labelOf={(a) => ACTION_TEXT[a]} />
 			</label>
 			<label class="aq-f">
 				<span class="label">Fail</span>
-				<select class="input" bind:value={fail}>
-					<option value="open">open</option>
-					<option value="closed">closed</option>
-				</select>
+				<Select class="input" bind:value={fail} options={['open', 'closed'] as GateFail[]} />
 			</label>
 			<label class="aq-f">
 				<span class="label">Min confidence</span><input

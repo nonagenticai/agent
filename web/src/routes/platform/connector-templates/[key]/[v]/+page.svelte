@@ -15,6 +15,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Status from '$lib/ui/Status.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
@@ -542,9 +543,7 @@
 					</div>
 					<div class="field">
 						<label for="op-effect">Side effect</label>
-						<select id="op-effect" class="input" bind:value={draft.side_effect}>
-							{#each EFFECTS as e (e)}<option value={e}>{e}</option>{/each}
-						</select>
+						<Select id="op-effect" class="input" options={[...EFFECTS]} bind:value={draft.side_effect} />
 					</div>
 					<div class="field">
 						<label for="op-method">Method</label><input
@@ -574,12 +573,21 @@
 				<div class="form-grid">
 					<div class="field">
 						<label for="op-idem">Idempotency</label>
-						<select id="op-idem" class="input" bind:value={idemKind} aria-invalid={idemRefused}>
-							<option value="nat">natural (reads)</option>
-							<option value="header">header</option>
-							<option value="dup_search">dup_search</option>
-							<option value="none">none</option>
-						</select>
+						<!-- the old select also carried aria-invalid={idemRefused}; Select has no such prop -->
+						<Select
+							id="op-idem"
+							class="input"
+							options={['nat', 'header', 'dup_search', 'none']}
+							labelOf={(v) =>
+								v === 'nat'
+									? 'natural (reads)'
+									: v === 'header'
+										? 'header'
+										: v === 'dup_search'
+											? 'dup_search'
+											: 'none'}
+							bind:value={idemKind}
+						/>
 					</div>
 					{#if idemKind === 'header' || idemKind === 'dup_search'}
 						<div class="field">

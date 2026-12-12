@@ -9,6 +9,7 @@
 	import { pendingEditCount, stagedChannel, stagedWeight } from '$lib/journey/P8JourneyDesigner';
 	import type { ChannelKey, ChannelStatus, IndustryJourney, StageKey } from '$lib/api/types/journey';
 	import Card from '$lib/ui/Card.svelte';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		j,
@@ -121,9 +122,8 @@
 	}
 
 	// ---- channels (F-49) ----
-	function stageChannel(key: ChannelKey, e: Event) {
-		const el = e.currentTarget as HTMLSelectElement;
-		pendingChannels = { ...pendingChannels, [key]: el.value as ChannelStatus };
+	function stageChannel(key: ChannelKey, status: string) {
+		pendingChannels = { ...pendingChannels, [key]: status as ChannelStatus };
 	}
 
 	// ---- messages (F-48) ----
@@ -237,10 +237,14 @@
 				</div>
 				<div class="field">
 					<label for="te-s-after">After</label>
-					<select id="te-s-after" class="input" bind:value={sAfter}>
-						<option value="">last</option>
-						{#each stages as s (s.key)}<option value={s.key}>{s.label}</option>{/each}
-					</select>
+					<!-- empty value used to read "last" -->
+					<Select
+						id="te-s-after"
+						class="input"
+						options={stages.map((s) => s.key)}
+						labelOf={(k) => stages.find((s) => s.key === k)?.label ?? k}
+						bind:value={sAfter}
+					/>
 				</div>
 			</div>
 			<div class="field">
@@ -311,14 +315,14 @@
 							<tr>
 								<td>{c.label}</td>
 								<td>
-									<select
+									<Select
 										class="input"
-										aria-label="Status of {c.label}"
+										ariaLabel="Status of {c.label}"
 										value={stagedChannel(c.status, pendingChannels, c.key)}
-										onchange={(e) => stageChannel(c.key, e)}
-									>
-										{#each STATUSES as s (s)}<option value={s}>{s.replace('_', ' ')}</option>{/each}
-									</select>
+										options={[...STATUSES]}
+										labelOf={(s) => s.replace('_', ' ')}
+										onchange={(v) => stageChannel(c.key, v)}
+									/>
 								</td>
 								<td class="muted">{c.note || '—'}</td>
 							</tr>
@@ -344,19 +348,23 @@
 			<div class="form-grid">
 				<div class="field">
 					<label for="te-m-stage">Stage</label>
-					<select id="te-m-stage" class="input" bind:value={mStage}>
-						{#each stages as s (s.key)}<option value={s.key} selected={s.key === msgStage}>
-								{s.label}
-							</option>{/each}
-					</select>
+					<Select
+						id="te-m-stage"
+						class="input"
+						options={stages.map((s) => s.key)}
+						labelOf={(k) => stages.find((s) => s.key === k)?.label ?? k}
+						bind:value={mStage}
+					/>
 				</div>
 				<div class="field">
 					<label for="te-m-ch">Channel</label>
-					<select id="te-m-ch" class="input" bind:value={mChannel}>
-						{#each j.channels as c (c.key)}<option value={c.key} selected={c.key === msgChannel}>
-								{c.label}
-							</option>{/each}
-					</select>
+					<Select
+						id="te-m-ch"
+						class="input"
+						options={j.channels.map((c) => c.key)}
+						labelOf={(k) => j.channels.find((c) => c.key === k)?.label ?? k}
+						bind:value={mChannel}
+					/>
 				</div>
 			</div>
 			<div class="field">
@@ -406,10 +414,13 @@
 			<div class="form-grid">
 				<div class="field">
 					<label for="te-k-stage">Stage</label>
-					<select id="te-k-stage" class="input" bind:value={kStage}>
-						<option value="*">every stage (*)</option>
-						{#each stages as s (s.key)}<option value={s.key}>{s.label}</option>{/each}
-					</select>
+					<Select
+						id="te-k-stage"
+						class="input"
+						options={['*', ...stages.map((s) => s.key)]}
+						labelOf={(k) => (k === '*' ? 'every stage (*)' : (stages.find((s) => s.key === k)?.label ?? k))}
+						bind:value={kStage}
+					/>
 				</div>
 				<div class="field">
 					<label for="te-k-kind">Kind</label>

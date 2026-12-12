@@ -5,11 +5,23 @@
 	import { ApiError } from '$lib/api/errors';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeAttrs, writeHint } from '$lib/auth/roles';
-	import type { ToolPolicy } from '$lib/api/types/iam';
+	import type { Confirmation, OnFailure, ToolPolicy } from '$lib/api/types/iam';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import DeclEditor from './DeclEditor.svelte';
 	import { explainCode, formProblem, isEmptyPolicy, toPolicy, toPolicyForm, type ToolChoice } from './policy';
+
+	const CONFIRMATION_OPTIONS: Confirmation[] = ['by_user', 'auto'];
+	const CONFIRMATION_LABEL: Record<Confirmation, string> = {
+		by_user: 'Ask the user to confirm',
+		auto: 'Run automatically',
+	};
+	const ON_FAILURE_OPTIONS: OnFailure[] = ['handover', 'refuse'];
+	const ON_FAILURE_LABEL: Record<OnFailure, string> = {
+		handover: 'Hand over to a person',
+		refuse: 'Refuse',
+	};
 
 	let {
 		op,
@@ -79,27 +91,25 @@
 		</label>
 		<label class="field">
 			<span class="label">Before it runs</span>
-			<select
+			<Select
 				class="input"
-				aria-label="Confirmation"
+				ariaLabel="Confirmation"
+				options={CONFIRMATION_OPTIONS}
+				labelOf={(c) => CONFIRMATION_LABEL[c]}
 				disabled={!writable || saving}
 				bind:value={form.confirmation}
-			>
-				<option value="by_user">Ask the user to confirm</option>
-				<option value="auto">Run automatically</option>
-			</select>
+			/>
 		</label>
 		<label class="field">
 			<span class="label">If an input cannot be resolved</span>
-			<select
+			<Select
 				class="input"
-				aria-label="On failure"
+				ariaLabel="On failure"
+				options={ON_FAILURE_OPTIONS}
+				labelOf={(f) => ON_FAILURE_LABEL[f]}
 				disabled={!writable || saving}
 				bind:value={form.onFailure}
-			>
-				<option value="handover">Hand over to a person</option>
-				<option value="refuse">Refuse</option>
-			</select>
+			/>
 		</label>
 	</section>
 	{#if err}

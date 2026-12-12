@@ -34,6 +34,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import LiveNote from '$lib/release/LiveNote.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import TenantDraftBar from '$lib/release/TenantDraftBar.svelte';
 	import {
 		FUNDING,
@@ -497,9 +498,9 @@
 										<b>{u.label}</b><span class="cell-sub mono">{u.use} · {kindsText(u.use)} only</span>
 									</td>
 									<td>
-										<select
+										<Select
 											class="input"
-											aria-label="Provider for {u.use}"
+											ariaLabel="Provider for {u.use}"
 											bind:value={sel[u.use].provider}
 											disabled={!canWrite || hostingManaged}
 											title={!canWrite
@@ -507,28 +508,35 @@
 												: hostingManaged
 													? 'The platform tenant uses its own providers; nothing to configure here.'
 													: undefined}
-										>
-											<option value="">None — {rule.fallback.split(' (')[0]!.toLowerCase()}</option>
-											{#each v.providers as p (p.id)}<option
-													value={p.id}
-													disabled={!!llmUseProblem(u.use, p.kind)}
-												>
-													{p.name}{llmUseProblem(u.use, p.kind)
-														? ` (${LLM_KIND_LABEL[p.kind]}: cannot serve)`
-														: ''}
-												</option>{/each}
-										</select>
+											options={['', ...v.providers.map((p) => p.id)]}
+											disabledOf={(id) => {
+												const p = v.providers.find((x) => x.id === id);
+												return !!p && !!llmUseProblem(u.use, p.kind);
+											}}
+											labelOf={(id) => {
+												if (id === '') {
+													return `None — ${rule.fallback.split(' (')[0]!.toLowerCase()}`;
+												}
+												const p = v.providers.find((x) => x.id === id);
+												if (!p) return id;
+												return (
+													p.name +
+													(llmUseProblem(u.use, p.kind) ? ` (${LLM_KIND_LABEL[p.kind]}: cannot serve)` : '')
+												);
+											}}
+										/>
 										{#if problem}<span class="cell-sub err-text" role="alert">{problem}</span>{/if}
 									</td>
 									<td>
-										<select
+										<!-- allowCustom: a typed model identifier commits directly; the provider may know models the catalogue does not list -->
+										<Select
 											class="input"
-											aria-label="Model for {u.use}"
+											ariaLabel="Model for {u.use}"
 											bind:value={sel[u.use].model}
+											options={modelsOf(v, sel[u.use].provider)}
 											disabled={!canWrite || hostingManaged || !sel[u.use].provider}
-										>
-											{#each modelsOf(v, sel[u.use].provider) as m (m)}<option value={m}>{m}</option>{/each}
-										</select>
+											allowCustom
+										/>
 										{#if u.use === 'tts'}
 											<input
 												class="input mono"
@@ -587,25 +595,34 @@
 		<fieldset class="fs" disabled={!canWrite || busy || managed}>
 			{#if !editing}
 				<label class="field">
-					<span class="label">Provider</span><select
+					<span class="label">Provider</span>
+					<Select
 						class="input"
-						aria-label="Provider preset"
+						ariaLabel="Provider preset"
+						options={LLM_PRESETS.map((p) => p.key)}
+						labelOf={(key) => LLM_PRESETS.find((p) => p.key === key)?.label ?? key}
 						value={preset}
-						onchange={(e) => applyPreset(e.currentTarget.value)}
-					>
-						{#each LLM_PRESETS as p (p.key)}<option value={p.key}>{p.label}</option>{/each}
-					</select>
+						onchange={(v) => applyPreset(v)}
+					/>
 				</label>
 			{/if}
 			<label class="field">
 				<span class="label">Name</span><input class="input" bind:value={name} placeholder="Mistral EU" />
 			</label>
 			<label class="field">
-				<span class="label">Kind</span><select class="input" bind:value={kind} aria-label="Kind">
-					<option value="openai">{LLM_KIND_LABEL.openai}</option>
-					<option value="laya">{LLM_KIND_LABEL.laya} (gate answers)</option>
-					<option value="w2v">{LLM_KIND_LABEL.w2v} (asr / tts only)</option>
-				</select>
+				<span class="label">Kind</span>
+				<Select
+					class="input"
+					ariaLabel="Kind"
+					bind:value={kind}
+					options={['openai', 'laya', 'w2v'] as LlmKind[]}
+					labelOf={(k) =>
+						k === 'openai'
+							? LLM_KIND_LABEL.openai
+							: k === 'laya'
+								? `${LLM_KIND_LABEL.laya} (gate answers)`
+								: `${LLM_KIND_LABEL.w2v} (asr / tts only)`}
+				/>
 			</label>
 			<label class="field">
 				<span class="label">URL</span><input
@@ -710,10 +727,13 @@
 						{#if problem}
 							<span class="cell-sub" data-testid="use-for-reason-{use}">{problem}</span>
 						{:else if useFor[use].on}
-							<select class="input" aria-label="Model for {use} (drawer)" bind:value={useFor[use].model}>
-								<option value="">First listed model</option>
-								{#each modelList as m (m)}<option value={m}>{m}</option>{/each}
-							</select>
+							<!-- empty value used to read "First listed model" -->
+							<Select
+								class="input"
+								ariaLabel="Model for {use} (drawer)"
+								options={modelList}
+								bind:value={useFor[use].model}
+							/>
 						{:else}
 							<span class="cell-sub">{LLM_USE_RULES[use].purpose}</span>
 						{/if}
@@ -825,7 +845,7 @@
 		gap: 4px;
 		min-width: 0;
 	}
-	.use-row select {
+	.use-row :global(input) {
 		max-width: 100%;
 	}
 	.err-text {

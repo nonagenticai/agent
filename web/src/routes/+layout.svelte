@@ -23,6 +23,7 @@
 	import Sidebar from '$lib/shell/Sidebar.svelte';
 	import UserMenu from '$lib/shell/UserMenu.svelte';
 	import Crumbs from '$lib/shell/Crumbs.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import CommandPalette from '$lib/shell/CommandPalette.svelte';
 	import { crumbsFor } from '$lib/shell/crumbs';
 	import { accessFor, navFor, scopeForRoute, titleForRoute } from '$lib/pages';
@@ -383,11 +384,12 @@
 					{/if}
 					<label class="field">
 						<span class="label">For</span>
-						<select class="input" bind:value={viewAsTtl}>
-							<option value={900}>15 minutes</option>
-							<option value={3600}>1 hour</option>
-							<option value={28800}>8 hours</option>
-						</select>
+						<Select
+							class="input"
+							options={[900, 3600, 28800]}
+							labelOf={(n) => (n === 900 ? '15 minutes' : n === 3600 ? '1 hour' : '8 hours')}
+							bind:value={viewAsTtl}
+						/>
 					</label>
 					{#if viewAsError}<p class="err-text" role="alert">{viewAsError}</p>{/if}
 					<div class="row">

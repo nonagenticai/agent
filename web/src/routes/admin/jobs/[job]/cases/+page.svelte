@@ -17,6 +17,9 @@
 	import { workspaceHref } from '$lib/support/links';
 	import type { CaseRow, CaseStatus, Env } from '$lib/api/types/runtime';
 	import { CASE_STATUSES, STATUS_LABEL, STATUS_WORD, activityLabel, plural, when } from '$lib/runtime/labels';
+	import Select from '$lib/ui/Select.svelte';
+
+	const STATUS_OPTIONS: (CaseStatus | 'all')[] = ['all', ...CASE_STATUSES];
 	import {
 		LANES,
 		URGENCY_LABEL,
@@ -329,19 +332,18 @@
 				<div class="j19-filters">
 					<label class="field">
 						<span class="label">Status</span>
-						<select
+						<Select
 							class="input"
+							options={STATUS_OPTIONS}
+							labelOf={(s) => (s === 'all' ? 'All statuses' : STATUS_LABEL[s])}
 							value={status}
-							onchange={(e) =>
+							onchange={(v) =>
 								setQuery({
-									status: e.currentTarget.value === 'all' ? '' : e.currentTarget.value,
+									status: v === 'all' ? '' : v,
 									before: '',
 									previous: '',
 								})}
-						>
-							<option value="all">All statuses</option>
-							{#each CASE_STATUSES as s (s)}<option value={s}>{STATUS_LABEL[s]}</option>{/each}
-						</select>
+						/>
 					</label>
 					<form
 						class="field"

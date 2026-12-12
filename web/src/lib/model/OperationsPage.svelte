@@ -17,6 +17,7 @@
 	import Tabs from '$lib/ui/Tabs.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 	import type {
@@ -51,6 +52,15 @@
 	} from './operationsP11';
 
 	let { object = '', q = '', op = '' }: { object?: string; q?: string; op?: string } = $props();
+
+	const LEVELS: IdentityLevel[] = ['0', '1', '2', '3', 'S'];
+	const LEVEL_OR_EMPTY: (IdentityLevel | '')[] = ['', ...LEVELS];
+	const IDEMPOTENCIES: Idempotency[] = ['nat', 'key', 'key+dup'];
+	const IDEMPOTENCY_LABEL: Record<Idempotency, string> = {
+		nat: 'Natural',
+		key: 'Idempotency key',
+		'key+dup': 'Key and duplicate search',
+	};
 
 	/** The job template whose agent roles the "who may call it" answer is read from (the retail reference job). */
 	const ROLE_JOB = 'customer_care_agent';
@@ -378,13 +388,17 @@
 		</div>
 		<div class="field">
 			<label for="op-object">Object</label>
-			<select id="op-object" class="input" bind:value={objectF}>
-				<option value="">All objects</option>
-				{#each objects as o (o.object)}<option value={o.object}>{o.label}</option>{/each}
-				{#if objectF && !objects.some((o) => o.object === objectF)}<option value={objectF}>
-						{objectF}
-					</option>{/if}
-			</select>
+			<Select
+				id="op-object"
+				class="input"
+				options={['', ...objects.map((o) => o.object)]}
+				labelOf={(k) => {
+					if (k === '') return 'All objects';
+					const o = objects.find((x) => x.object === k);
+					return o ? o.label : k;
+				}}
+				bind:value={objectF}
+			/>
 		</div>
 		<div class="field">
 			<span class="lbl">Modality</span>
@@ -894,9 +908,7 @@
 				{#if jsonTab === 'success'}
 					<JsonView value={successExample(o, tr.moves[0]?.to ?? tr.initial)} />
 				{:else}
-					<select class="input" bind:value={errCode} aria-label="Error code">
-						{#each o.error_states as e (e)}<option value={e}>{e}</option>{/each}
-					</select>
+					<Select class="input" options={o.error_states} ariaLabel="Error code" bind:value={errCode} />
 					{#if errCode}<JsonView value={errorExample(o, errCode, errors)} />{/if}
 				{/if}
 			{/if}
@@ -927,33 +939,51 @@
 			<div class="form-grid">
 				<div class="field">
 					<label for="ed-identity">Minimum identity level</label>
-					<select id="ed-identity" class="input" bind:value={editForm.identity_level} disabled={editBusy}>
-						{#each ['0', '1', '2', '3', 'S'] as l (l)}<option value={l}>{LEVEL_LABEL[l]}</option>{/each}
-					</select>
+					<Select
+						id="ed-identity"
+						class="input"
+						options={LEVELS}
+						labelOf={(l) => LEVEL_LABEL[l] ?? l}
+						bind:value={editForm.identity_level}
+						disabled={editBusy}
+					/>
 				</div>
 				<div class="field">
 					<label for="ed-effect">Side effect</label>
-					<select id="ed-effect" class="input" bind:value={editForm.side_effect} disabled={editBusy}>
-						{#each RISK_LADDER as fx (fx.effect)}<option value={fx.effect}>
-								{fx.effect} — {fx.label}
-							</option>{/each}
-					</select>
+					<Select
+						id="ed-effect"
+						class="input"
+						options={RISK_LADDER.map((fx) => fx.effect)}
+						labelOf={(e) => {
+							const fx = RISK_LADDER.find((x) => x.effect === e);
+							return fx ? `${fx.effect} — ${fx.label}` : e;
+						}}
+						bind:value={editForm.side_effect}
+						disabled={editBusy}
+					/>
 				</div>
 				<div class="field">
 					<label for="ed-idem">Idempotency</label>
-					<select id="ed-idem" class="input" bind:value={editForm.idempotency} disabled={editBusy}>
-						<option value="nat">Natural</option>
-						<option value="key">Idempotency key</option>
-						<option value="key+dup">Key and duplicate search</option>
-					</select>
+					<Select
+						id="ed-idem"
+						class="input"
+						options={IDEMPOTENCIES}
+						labelOf={(k) => IDEMPOTENCY_LABEL[k]}
+						bind:value={editForm.idempotency}
+						disabled={editBusy}
+					/>
 				</div>
 				{#if row.verb === 'verify'}
 					<div class="field">
 						<label for="ed-raises">Raises identity to</label>
-						<select id="ed-raises" class="input" bind:value={editForm.raises} disabled={editBusy}>
-							<option value="">Nothing</option>
-							{#each ['0', '1', '2', '3', 'S'] as l (l)}<option value={l}>{LEVEL_LABEL[l]}</option>{/each}
-						</select>
+						<Select
+							id="ed-raises"
+							class="input"
+							options={LEVEL_OR_EMPTY}
+							labelOf={(l) => (l === '' ? 'Nothing' : (LEVEL_LABEL[l] ?? l))}
+							bind:value={editForm.raises}
+							disabled={editBusy}
+						/>
 					</div>
 				{/if}
 			</div>
@@ -962,13 +992,14 @@
 			</label>
 			<div class="field">
 				<label for="ed-verify">Verification read</label>
-				<select id="ed-verify" class="input" bind:value={editForm.verify_read} disabled={editBusy}>
-					<option value="">None</option>
-					{#each readOps as r (r.key)}<option value={r.key}>{r.key}</option>{/each}
-					{#if editForm.verify_read && !readOps.some((r) => r.key === editForm.verify_read)}
-						<option value={editForm.verify_read}>{editForm.verify_read}</option>
-					{/if}
-				</select>
+				<Select
+					id="ed-verify"
+					class="input"
+					options={['', ...readOps.map((r) => r.key)]}
+					labelOf={(k) => (k === '' ? 'None' : k)}
+					bind:value={editForm.verify_read}
+					disabled={editBusy}
+				/>
 			</div>
 			<div class="form-grid">
 				<div class="field">

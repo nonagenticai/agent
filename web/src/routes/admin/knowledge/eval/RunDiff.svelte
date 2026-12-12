@@ -7,6 +7,7 @@
 	import { Latest } from '$lib/load.svelte';
 	import { when } from '$lib/tenant/ui';
 	import { COUNT_METRICS, diffModes, diffRuns } from '$lib/tenant/retrieval';
+	import Select from '$lib/ui/Select.svelte';
 
 	let { runs, detail }: { runs: CompletedEvalRun[]; detail: (id: string) => Promise<EvalRunDetail> } =
 		$props();
@@ -53,15 +54,27 @@
 <div class="rd-pick">
 	<label class="field">
 		<span class="label">Older run</span>
-		<select class="input" bind:value={baseId}>
-			{#each runs as r (r.id)}<option value={r.id}>{label(r)}</option>{/each}
-		</select>
+		<Select
+			class="input"
+			bind:value={baseId}
+			options={runs.map((r) => r.id)}
+			labelOf={(id) => {
+				const r = runs.find((x) => x.id === id);
+				return r ? label(r) : id;
+			}}
+		/>
 	</label>
 	<label class="field">
 		<span class="label">Newer run</span>
-		<select class="input" bind:value={nextId}>
-			{#each runs as r (r.id)}<option value={r.id}>{label(r)}</option>{/each}
-		</select>
+		<Select
+			class="input"
+			bind:value={nextId}
+			options={runs.map((r) => r.id)}
+			labelOf={(id) => {
+				const r = runs.find((x) => x.id === id);
+				return r ? label(r) : id;
+			}}
+		/>
 	</label>
 </div>
 {#if modes && base && next}

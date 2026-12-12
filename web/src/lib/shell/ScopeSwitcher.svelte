@@ -8,6 +8,7 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { jobPath, switchJobPath } from '$lib/scope';
 	import { scopeForRoute } from '$lib/pages';
+	import Select from '$lib/ui/Select.svelte';
 	import { L } from '$lib/ui/labels';
 
 	let {
@@ -57,16 +58,16 @@
 	{#if app.jobs.length}
 		<label class="scope-row">
 			<span class="scope-k">{L.job}</span>
-			<select
+			<Select
 				class="input agent-pick"
-				aria-label={L.job}
-				data-testid="agent-switcher"
+				ariaLabel={L.job}
+				testid="agent-switcher"
+				options={[ALL, ...app.jobs.map((j) => j.key)]}
+				labelOf={(k) =>
+					k === ALL ? `All ${L.jobs.toLowerCase()}` : (app.jobs.find((j) => j.key === k)?.label ?? k)}
 				value={inAgent ? app.job : ALL}
-				onchange={(e) => choose(e.currentTarget.value)}
-			>
-				<option value={ALL}>All {L.jobs.toLowerCase()}</option>
-				{#each app.jobs as j (j.key)}<option value={j.key}>{j.label}</option>{/each}
-			</select>
+				onchange={(v) => choose(v)}
+			/>
 		</label>
 	{/if}
 </div>
@@ -123,7 +124,8 @@
 		text-decoration: underline;
 		cursor: pointer;
 	}
-	.agent-pick {
+	/* Global: the class is passed to the shared Select, whose <input> lives outside this component's CSS scope. */
+	:global(.agent-pick) {
 		width: 100%;
 		background: var(--sb-hi, var(--side-hi));
 		color: var(--sb-fg, var(--side-fg));

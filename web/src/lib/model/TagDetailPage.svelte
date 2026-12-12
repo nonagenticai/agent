@@ -12,6 +12,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type { DiffChange, TagDiffRow, TagItem, TemplateTagDetail } from '$lib/api/types/model';
 	import { diffItems, pinRelation, tagHref } from './logic';
 	import { KIND_LABEL, SCOPE_LABEL, shortHash, when } from './ui';
@@ -283,19 +284,21 @@
 				{#if d.versions.length > 1}
 					<label class="cmp">
 						<span>Diff against</span>
-						<select
+						<Select
 							class="input"
+							options={[
+								'' as number | '',
+								...d.versions.filter((v) => v !== d.tag.version && v !== d.previous),
+							]}
+							labelOf={(v) =>
+								v === ''
+									? d.previous === null
+										? 'nothing (first tag)'
+										: `@v${d.previous} (previous)`
+									: `@v${v}`}
 							value={compareWith ?? ''}
-							onchange={(e) =>
-								loadCompare(e.currentTarget.value === '' ? null : Number(e.currentTarget.value))}
-						>
-							<option value="">
-								{d.previous === null ? 'nothing (first tag)' : `@v${d.previous} (previous)`}
-							</option>
-							{#each d.versions.filter((v) => v !== d.tag.version && v !== d.previous) as v (v)}
-								<option value={v}>@v{v}</option>
-							{/each}
-						</select>
+							onchange={(v) => loadCompare(v === '' ? null : Number(v))}
+						/>
 					</label>
 				{/if}
 			{/snippet}

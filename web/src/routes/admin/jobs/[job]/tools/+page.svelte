@@ -33,6 +33,7 @@
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Freshness from '$lib/ui/Freshness.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Seg from '$lib/ui/Seg.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import DraftBar from '$lib/release/DraftBar.svelte';
@@ -391,17 +392,15 @@
 						</div>
 						<span class="cell-sub">{c.why}</span>
 						<div class="row j25-pick">
-							<select
-								aria-label="Who answers {r.key} on {ENV_LABEL[env]}"
+							<Select
+								ariaLabel={`Who answers ${r.key} on ${ENV_LABEL[env]}`}
 								class="input"
 								bind:value={pick[env]}
+								options={choices.map((ch) => ch.value)}
+								labelOf={(v) => choices.find((ch) => ch.value === v)?.label ?? v}
+								placeholder={c.inherited ? `As every ${r.op.object}.${r.op.verb}…` : 'Choose who answers…'}
 								disabled={!writable || saving !== null}
-							>
-								<option value="" disabled>
-									{c.inherited ? `As every ${r.op.object}.${r.op.verb}…` : 'Choose who answers…'}
-								</option>
-								{#each choices as ch (ch.value)}<option value={ch.value}>{ch.label}</option>{/each}
-							</select>
+							/>
 							<button
 								class="btn sm primary"
 								type="button"
@@ -551,7 +550,7 @@
 		border-radius: var(--r);
 		margin-bottom: 8px;
 	}
-	.j25-pick select {
+	.j25-pick :global(input) {
 		flex: 1 1 220px;
 		min-width: 0;
 	}

@@ -41,14 +41,41 @@
 		transportLabel,
 	} from '$lib/connectors/mcp-import';
 	import T12Model from './T12Model.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import type {
 		Idempotency,
+		SideEffect,
 		TenantConnectorTemplate,
 		TenantTemplateOp,
 		TenantTemplatePage,
 		TenantTemplateUsage,
 		McpImportResult,
 	} from '$lib/api/types/connectors';
+
+	const IDEM_OPTIONS: Idempotency['kind'][] = ['nat', 'header', 'dup_search', 'none'];
+	const IDEM_LABEL: Record<Idempotency['kind'], string> = {
+		nat: 'natural (reads)',
+		header: 'header',
+		dup_search: 'dup_search',
+		none: 'none',
+	};
+	const SIDE_EFFECTS: SideEffect[] = ['R', 'W', 'X', 'P'];
+	const SIDE_EFFECT_LABEL: Record<SideEffect, string> = {
+		R: 'R · reads only',
+		W: 'W · writes (reversible)',
+		X: 'X · irreversible write',
+		P: 'P · payment',
+	};
+	const NEW_TRANSPORTS: ('rest' | 'mcp')[] = ['rest', 'mcp'];
+	const NEW_KINDS: ('custom' | 'generic')[] = ['custom', 'generic'];
+	const AUTH_KINDS: TenantConnectorTemplate['auth_kind'][] = [
+		'api_key_header',
+		'basic',
+		'bearer_static',
+		'oauth2_client_credentials',
+		'mtls',
+	];
+	const MCP_AUTH_KINDS: TenantConnectorTemplate['auth_kind'][] = ['none', 'licence_bearer'];
 
 	const list = new Resource<TenantTemplatePage>(() => api().tenantConnectorTemplates());
 	let defs = $state<OpDefLite[]>([]);
@@ -654,12 +681,18 @@
 							{#if dirty}<p class="muted">Save the draft first — an import replaces its operations.</p>{/if}
 							{#if systems.length}
 								<div class="row">
-									<select id="mcp-sys" class="input" aria-label="System" bind:value={impSystem}>
-										<option value="">Choose a system…</option>
-										{#each systems as s (s.instance_id)}
-											<option value={s.instance_id}>{s.label} · {s.env} · {s.instance_id}</option>
-										{/each}
-									</select>
+									<!-- the empty value shows nothing; it used to read “Choose a system…” -->
+									<Select
+										id="mcp-sys"
+										class="input"
+										ariaLabel="System"
+										options={systems.map((s) => s.instance_id)}
+										labelOf={(k) => {
+											const s = systems.find((x) => x.instance_id === k);
+											return s ? `${s.label} · ${s.env} · ${s.instance_id}` : k;
+										}}
+										bind:value={impSystem}
+									/>
 									<button
 										class="btn"
 										type="button"
@@ -837,18 +870,15 @@
 											</div>
 											<div class="field">
 												<label for="op-{i}-idem">Idempotency</label>
-												<select
+												<Select
 													id="op-{i}-idem"
 													class="input"
+													options={IDEM_OPTIONS}
+													labelOf={(k) => IDEM_LABEL[k]}
 													value={o.idempotency.kind}
-													onchange={(e) => setIdem(o, e.currentTarget.value as Idempotency['kind'])}
+													onchange={(v) => setIdem(o, v as Idempotency['kind'])}
 													disabled={!editable}
-												>
-													<option value="nat">natural (reads)</option>
-													<option value="header">header</option>
-													<option value="dup_search">dup_search</option>
-													<option value="none">none</option>
-												</select>
+												/>
 											</div>
 										</div>
 										<div class="t12-own-def" data-testid="t12-own-def-{i}">
@@ -864,17 +894,14 @@
 												<div class="form-grid">
 													<div class="field">
 														<label for="op-{i}-se">Side effect</label>
-														<select
+														<Select
 															id="op-{i}-se"
 															class="input"
+															options={SIDE_EFFECTS}
+															labelOf={(e) => SIDE_EFFECT_LABEL[e]}
 															bind:value={o.def.side_effect}
 															disabled={!editable}
-														>
-															<option value="R">R · reads only</option>
-															<option value="W">W · writes (reversible)</option>
-															<option value="X">X · irreversible write</option>
-															<option value="P">P · payment</option>
-														</select>
+														/>
 													</div>
 													<div class="field">
 														<label for="op-{i}-in">Input fields (comma separated)</label>
@@ -946,36 +973,33 @@
 																/>
 															</td>
 															<td>
-																<select
+																<Select
 																	class="input mono"
-																	aria-label="Field {j + 1} of {k}"
+																	ariaLabel="Field {j + 1} of {k}"
+																	options={[
+																		...(def?.output_fields.includes(f.field) ? [] : [f.field]),
+																		...(def?.output_fields ?? []),
+																	]}
+																	labelOf={(v) =>
+																		def?.output_fields.includes(v) ? v : `${v || '—'} (unknown)`}
 																	bind:value={f.field}
 																	disabled={!editable}
-																>
-																	{#if !def?.output_fields.includes(f.field)}<option value={f.field}>
-																			{f.field || '—'} (unknown)
-																		</option>{/if}
-																	{#each def?.output_fields ?? [] as of (of)}<option value={of}>
-																			{of}
-																		</option>{/each}
-																</select>
+																/>
 															</td>
 															<td>
-																<select
+																<Select
 																	class="input mono"
-																	aria-label="Transform {j + 1} of {k}"
+																	ariaLabel="Transform {j + 1} of {k}"
+																	options={[
+																		...((TRANSFORMS as readonly string[]).includes(f.transform)
+																			? []
+																			: [f.transform]),
+																		...TRANSFORMS,
+																	]}
+																	labelOf={(v) => (transformAllowed(v) ? v : `${v} (not allowed)`)}
 																	bind:value={f.transform}
 																	disabled={!editable}
-																>
-																	{#if !transformAllowed(f.transform)}<option value={f.transform}>
-																			{f.transform} (not allowed)
-																		</option>{:else if !(TRANSFORMS as readonly string[]).includes(f.transform)}<option
-																			value={f.transform}
-																		>
-																			{f.transform}
-																		</option>{/if}
-																	{#each TRANSFORMS as tr (tr)}<option value={tr}>{tr}</option>{/each}
-																</select>
+																/>
 															</td>
 															<td>
 																{#if editable}<button
@@ -1138,40 +1162,49 @@
 		</div>
 		<div class="field">
 			<label for="nt-transport">Transport</label>
-			<select
+			<Select
 				id="nt-transport"
 				class="input"
+				options={NEW_TRANSPORTS}
+				labelOf={(t) =>
+					t === 'rest'
+						? 'REST — declarative calls on generic REST'
+						: "MCP — an MCP server at the system's base URL"}
 				bind:value={nf.transport}
 				onchange={() => {
 					if (nf.transport === 'rest' && (nf.auth_kind === 'none' || nf.auth_kind === 'licence_bearer'))
 						nf.auth_kind = 'api_key_header';
 				}}
-			>
-				<option value="rest">REST — declarative calls on generic REST</option>
-				<option value="mcp">MCP — an MCP server at the system's base URL</option>
-			</select>
+			/>
 		</div>
 		<div class="form-grid">
 			<div class="field">
 				<label for="nt-kind">Kind</label>
-				<select id="nt-kind" class="input" bind:value={nf.kind}>
-					<option value="custom">custom — the definition of one in-house system</option>
-					<option value="generic">generic — a reusable REST shape</option>
-				</select>
+				<Select
+					id="nt-kind"
+					class="input"
+					options={NEW_KINDS}
+					labelOf={(k) =>
+						k === 'custom'
+							? 'custom — the definition of one in-house system'
+							: 'generic — a reusable REST shape'}
+					bind:value={nf.kind}
+				/>
 			</div>
 			<div class="field">
 				<label for="nt-auth">auth_kind</label>
-				<select id="nt-auth" class="input" bind:value={nf.auth_kind}>
-					<option value="api_key_header">api_key_header</option>
-					<option value="basic">basic</option>
-					<option value="bearer_static">bearer_static</option>
-					<option value="oauth2_client_credentials">oauth2_client_credentials</option>
-					<option value="mtls">mtls</option>
-					{#if nf.transport === 'mcp'}<option value="none">none — the platform MCP server</option>{/if}
-					{#if nf.transport === 'mcp'}<option value="licence_bearer">
-							licence_bearer — a platform licence, minted per call
-						</option>{/if}
-				</select>
+				<Select
+					id="nt-auth"
+					class="input"
+					options={nf.transport === 'mcp' ? [...AUTH_KINDS, ...MCP_AUTH_KINDS] : AUTH_KINDS}
+					labelOf={(k) =>
+						k === 'none'
+							? 'none — the platform MCP server'
+							: k === 'licence_bearer'
+								? 'licence_bearer — a platform licence, minted per call'
+								: k}
+					bind:value={nf.auth_kind}
+				/>
 			</div>
 		</div>
 		<div class="field">

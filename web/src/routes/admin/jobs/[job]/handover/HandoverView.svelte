@@ -30,6 +30,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Kpi from '$lib/ui/Kpi.svelte';
 	import DraftBar from '$lib/release/DraftBar.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { clock } from '$lib/conversations/labels';
 	import { zoneLabel } from '$lib/support/time';
 	import { WORKSPACE_HOME, workspaceHref } from '$lib/support/links';
@@ -268,44 +269,59 @@
 		<div class="j21-bar" data-testid="queue-bar">
 			<label class="j21-f">
 				State
-				<select class="input" bind:value={fState} data-testid="filter-state">
-					<option value="open">Open · {s.open}</option>
-					{#each STATES as st (st)}<option value={st}>{STATE[st].label}</option>{/each}
-					<option value="all">All</option>
-				</select>
+				<Select
+					class="input"
+					testid="filter-state"
+					bind:value={fState}
+					options={['open', ...STATES, 'all'] as StateFilter[]}
+					labelOf={(v) => (v === 'open' ? `Open · ${s.open}` : v === 'all' ? 'All' : STATE[v].label)}
+				/>
 			</label>
 			<label class="j21-f">
 				Assignee
-				<select class="input" bind:value={fAssignee} data-testid="filter-assignee">
-					<option value="">Anyone</option>
-					<option value="none">Unassigned</option>
-					{#if me}<option value={me}>Me</option>{/if}
-					{#each page.assignees.filter((a) => a.sub !== me) as a (a.sub)}
-						<option value={a.sub}>{a.name}</option>
-					{/each}
-				</select>
+				<!-- Blank = anyone (the old empty "Anyone" option). -->
+				<Select
+					class="input"
+					testid="filter-assignee"
+					bind:value={fAssignee}
+					options={[
+						'none',
+						...(me ? [me] : []),
+						...page.assignees.filter((a) => a.sub !== me).map((a) => a.sub),
+					]}
+					labelOf={(v) =>
+						v === 'none'
+							? 'Unassigned'
+							: v === me
+								? 'Me'
+								: (page.assignees.find((a) => a.sub === v)?.name ?? v)}
+				/>
 			</label>
 			<label class="j21-f">
 				SLA
-				<select class="input" bind:value={fBreach} data-testid="filter-breach">
-					<option value="any">Any</option>
-					<option value="breached">Breached · {s.breached}</option>
-					<option value="at_risk">At risk · {s.at_risk}</option>
-				</select>
+				<Select
+					class="input"
+					testid="filter-breach"
+					bind:value={fBreach}
+					options={['any', 'breached', 'at_risk'] as BreachFilter[]}
+					labelOf={(v) =>
+						v === 'any' ? 'Any' : v === 'breached' ? `Breached · ${s.breached}` : `At risk · ${s.at_risk}`}
+				/>
 			</label>
 			<label class="j21-f">
 				Reason
-				<select
+				<!-- Blank = any reason (the old empty "Any" option). -->
+				<Select
 					class="input"
-					data-testid="filter-reason"
+					testid="filter-reason"
 					value={fReason ?? ''}
-					onchange={(e) => (fReason = (e.currentTarget.value || null) as HandoverReason | null)}
-				>
-					<option value="">Any</option>
-					{#each REASONS as r (r)}<option value={r}>
-							{REASON[r].label} · {s.byReason[r].open} open
-						</option>{/each}
-				</select>
+					options={REASONS}
+					labelOf={(r) => {
+						const x = r as HandoverReason;
+						return `${REASON[x].label} · ${s.byReason[x].open} open`;
+					}}
+					onchange={(v) => (fReason = (v || null) as HandoverReason | null)}
+				/>
 			</label>
 		</div>
 
@@ -517,16 +533,19 @@
 				</ul>
 			{/if}
 			<div class="row">
-				<select
+				<!-- Blank = nobody picked yet (the old "Add a team member…" option). -->
+				<Select
 					class="input"
-					aria-label="Add a team member"
-					data-testid="staff-add"
+					ariaLabel="Add a team member"
+					testid="staff-add"
 					bind:value={adding}
+					options={pickable.map((c) => c.sub)}
+					labelOf={(v) => {
+						const c = pickable.find((x) => x.sub === v);
+						return c ? (c.name ?? c.email ?? c.sub) : v;
+					}}
 					disabled={!mayEditStaff || pickable.length === 0}
-				>
-					<option value="">Add a team member…</option>
-					{#each pickable as c (c.sub)}<option value={c.sub}>{c.name ?? c.email ?? c.sub}</option>{/each}
-				</select>
+				/>
 				<button
 					class="btn"
 					type="button"
@@ -542,9 +561,14 @@
 			<div class="row">
 				<label class="j21-f">
 					Routing for this job
-					<select class="input" data-testid="staff-mode" bind:value={mode} disabled={!mayEditStaff}>
-						{#each Object.entries(MODE_LABEL) as [k, label] (k)}<option value={k}>{label}</option>{/each}
-					</select>
+					<Select
+						class="input"
+						testid="staff-mode"
+						bind:value={mode}
+						options={Object.keys(MODE_LABEL) as JobRoutingMode[]}
+						labelOf={(k) => MODE_LABEL[k]}
+						disabled={!mayEditStaff}
+					/>
 				</label>
 				{#if mode === 'round_robin'}
 					<label class="j21-f">

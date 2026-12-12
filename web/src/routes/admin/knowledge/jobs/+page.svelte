@@ -31,6 +31,7 @@
 	} from '$lib/api/types/tenant';
 	import { isStillDeleting } from '$lib/api/types/tenant';
 	import { toast } from '$lib/ui/toaster.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { when } from '$lib/tenant/ui';
 	import { pagesSummary } from '$lib/tenant/sources';
 	import {
@@ -366,19 +367,22 @@
 			<div class="t8-filters">
 				<label class="field">
 					<span class="label">Status</span>
-					<select class="input" bind:value={status}>
-						<option value="">All</option>
-						{#each STATUSES as s (s)}<option value={s}>{s}</option>{/each}
-					</select>
+					<!-- The empty choice is "All": it must stay a real option, or the filter can never be cleared. -->
+					<Select
+						class="input"
+						bind:value={status}
+						options={['', ...STATUSES]}
+						labelOf={(s) => (s === '' ? 'All' : s)}
+					/>
 				</label>
 				<label class="field">
 					<span class="label">Store</span>
-					<select class="input" bind:value={store}>
-						<option value="">All</option>
-						{#each storeItems.filter((s) => s.kind === 'leaf') as s (s.id)}<option value={s.id}>
-								{s.key}
-							</option>{/each}
-					</select>
+					<Select
+						class="input"
+						bind:value={store}
+						options={['', ...storeItems.filter((s) => s.kind === 'leaf').map((s) => s.id)]}
+						labelOf={(id) => (id === '' ? 'All' : (storeItems.find((s) => s.id === id)?.key ?? id))}
+					/>
 				</label>
 			</div>
 		{/snippet}

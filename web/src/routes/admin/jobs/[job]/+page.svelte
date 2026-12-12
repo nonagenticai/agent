@@ -31,6 +31,9 @@
 	import Inbox from '$lib/ui/Inbox.svelte';
 	import Lifecycle from '$lib/ui/Lifecycle.svelte';
 	import { LANGUAGE_LABEL, type JobAudience } from '$lib/api/types/core';
+	import Select from '$lib/ui/Select.svelte';
+
+	const AUDIENCES: JobAudience[] = ['customers', 'employees'];
 	import type { JobLanguagesView } from '$lib/api/types/release';
 	import JobLanguages from './refinements/JobLanguages.svelte';
 	import type { Inbox as InboxData } from '$lib/api/types/status';
@@ -181,18 +184,17 @@
 	{/if}
 	<label class="j1-aud">
 		Serves
-		<select
+		<Select
 			class="input"
-			data-testid="job-audience"
-			aria-label="Who does this job serve?"
+			testid="job-audience"
+			ariaLabel="Who does this job serve?"
+			options={AUDIENCES}
+			labelOf={(a) => (a === 'customers' ? 'Customers' : 'Employees')}
 			value={jobAudience}
 			disabled={!mayRename || audienceBusy}
 			title={mayRename ? undefined : writeHint('tenant_admin')}
-			onchange={(e) => void saveAudience(e.currentTarget.value as JobAudience)}
-		>
-			<option value="customers">Customers</option>
-			<option value="employees">Employees</option>
-		</select>
+			onchange={(v) => void saveAudience(v as JobAudience)}
+		/>
 	</label>
 	<span class="muted small" data-testid="job-region-shown">Region <b>{jobRegion ?? 'none'}</b></span>
 </section>

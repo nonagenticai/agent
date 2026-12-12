@@ -17,7 +17,14 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import DeclEditor from '$lib/iam/DeclEditor.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { explainCode, formProblem, toDeclForm, toStep, type DeclForm } from '$lib/iam/policy';
+
+	const STRENGTHS: IdentityStrength[] = ['identified', 'verified'];
+	const STRENGTH_LABEL: Record<IdentityStrength, string> = {
+		identified: 'Identified — we know who they are',
+		verified: 'Verified — the procedure proved it (e.g. a one-time code)',
+	};
 
 	interface Data {
 		procedures: IamProcedure[];
@@ -249,10 +256,13 @@
 					</label>
 					<label class="field">
 						<span class="label">What this procedure establishes</span>
-						<select class="input" aria-label="Identity strength" bind:value={strength}>
-							<option value="identified">Identified — we know who they are</option>
-							<option value="verified">Verified — the procedure proved it (e.g. a one-time code)</option>
-						</select>
+						<Select
+							class="input"
+							ariaLabel="Identity strength"
+							options={STRENGTHS}
+							labelOf={(s) => STRENGTH_LABEL[s]}
+							bind:value={strength}
+						/>
 						<span class="muted small">
 							Identified: the conversation knows the person. Verified: the platform also treats them as a
 							verified customer (their orders and other customer data can be read).
@@ -262,15 +272,14 @@
 						<section class="stack" data-testid="step-{i}">
 							<div class="row">
 								<b>Step {i + 1}</b>
-								<select
+								<!-- the empty value shows nothing; it used to read “Choose a tool…” -->
+								<Select
 									class="input"
-									aria-label="Tool of step {i + 1}"
+									ariaLabel="Tool of step {i + 1}"
+									options={choices(d.defs).map((c) => c.key)}
 									value={s.op}
-									onchange={(e) => pickOp(d.defs, i, e.currentTarget.value)}
-								>
-									<option value="" disabled>Choose a tool…</option>
-									{#each choices(d.defs) as c (c.key)}<option value={c.key}>{c.key}</option>{/each}
-								</select>
+									onchange={(v) => pickOp(d.defs, i, v)}
+								/>
 								<button
 									class="btn sm"
 									type="button"

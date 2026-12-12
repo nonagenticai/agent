@@ -19,6 +19,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import JsonView from '$lib/ui/JsonView.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
 	import LiveNote from '$lib/release/LiveNote.svelte';
 	import TenantDraftBar from '$lib/release/TenantDraftBar.svelte';
@@ -857,11 +858,14 @@
 							<div class="split">
 								<div class="field t11-oppick">
 									<label for="map-op">Operation</label>
-									<select id="map-op" class="input mono" bind:value={mapOp} onchange={() => seedPaths(d)}>
-										{#each mapped as o (o.op)}<option value={o.op}>
-												{o.op}{i.overrides.some((x) => x.op === o.op) ? ' · overridden' : ''}
-											</option>{/each}
-									</select>
+									<Select
+										id="map-op"
+										class="input mono"
+										options={mapped.map((o) => o.op)}
+										labelOf={(k) => `${k}${i.overrides.some((x) => x.op === k) ? ' · overridden' : ''}`}
+										bind:value={mapOp}
+										onchange={() => seedPaths(d)}
+									/>
 								</div>
 								<button
 									class="btn"

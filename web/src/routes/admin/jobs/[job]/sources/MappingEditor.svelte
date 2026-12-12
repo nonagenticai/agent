@@ -5,6 +5,7 @@
 	import { app } from '$lib/app.svelte';
 	import type { MappingTarget, SourceMapping } from '$lib/api/types/tenant';
 	import { mapAllFields, unknownTarget, unmappedCount } from '$lib/tenant/sources';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		rows = $bindable(),
@@ -68,20 +69,21 @@
 						/>
 					</td>
 					<td>
-						<select
+						<Select
 							class="input"
 							value={target(m)}
-							onchange={(e) => setTarget(i, e.currentTarget.value)}
-							aria-label="Ontology attribute"
-							aria-invalid={bad ? 'true' : undefined}
+							onchange={(v) => setTarget(i, v)}
+							ariaLabel="Ontology attribute"
+							invalid={bad}
 							{disabled}
-						>
-							<option value="">Pick an attribute</option>
-							{#if bad}<option value={target(m)}>{target(m)} (unknown)</option>{/if}
-							{#each targets as o (`${o.entity}.${o.attribute}`)}<option value={`${o.entity}.${o.attribute}`}>
-									{o.entity}.{o.attribute}{o.pii ? ' (PII)' : ''} · {o.type}
-								</option>{/each}
-						</select>
+							options={[...(bad ? [target(m)] : []), ...targets.map((o) => `${o.entity}.${o.attribute}`)]}
+							labelOf={(key) => {
+								const o = targets.find((t) => `${t.entity}.${t.attribute}` === key);
+								return o
+									? `${o.entity}.${o.attribute}${o.pii ? ' (PII)' : ''} · ${o.type}`
+									: `${key} (unknown)`;
+							}}
+						/>
 						{#if bad}<span class="cell-sub err-text">
 								Not in this job's ontology: the API refuses it (422 unknown_attribute).
 							</span>{/if}

@@ -23,6 +23,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Meter from '$lib/ui/Meter.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { checkTarget, shortFp, targetLabel } from '$lib/connectors/ops';
 	import { queryCatalogue, type CatalogueSort } from '$lib/connectors/catalogue-query';
 	import { STATUS_TEXT, t3Summary } from '$lib/connectors/instances';
@@ -567,10 +568,12 @@
 				</div>
 				<div class="field">
 					<label for="sys-env">Environment</label>
-					<select id="sys-env" class="input" bind:value={form.env}>
-						<option value="prod">prod</option>
-						<option value="test">test</option>
-					</select>
+					<Select
+						id="sys-env"
+						class="input"
+						options={['prod', 'test'] as ('prod' | 'test')[]}
+						bind:value={form.env}
+					/>
 				</div>
 			</div>
 			<div class="field">

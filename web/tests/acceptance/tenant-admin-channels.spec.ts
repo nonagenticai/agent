@@ -282,7 +282,8 @@ test('2 configure a web chat channel: origin, known customers, photos and PDFs f
 	page,
 }) => {
 	await signIn(page, 'ta', channelsUrl());
-	await page.getByTestId('binding-kind').selectOption('web_chat');
+	await page.getByTestId('binding-kind').fill('web_chat');
+	await page.getByTestId('binding-kind').press('Enter');
 	await page.getByTestId('binding-label').fill('Shop web chat');
 	await page.getByTestId('binding-origins').fill(SITE);
 	await page.getByTestId('binding-create').click();
@@ -292,7 +293,8 @@ test('2 configure a web chat channel: origin, known customers, photos and PDFs f
 	await expect(page.getByTestId('widget-origins')).toHaveValue(SITE);
 	await page.getByTestId('widget-attach-customer').check();
 	await page.getByTestId('widget-attach-staff').check();
-	await page.getByTestId('widget-identity-mode').selectOption('hs256');
+	await page.getByTestId('widget-identity-mode').fill('hs256');
+	await page.getByTestId('widget-identity-mode').press('Enter');
 	await page.getByTestId('widget-identity-issuer').fill(ISSUER);
 	await page.getByTestId('widget-save').click();
 	await expect(page.getByText(/widget saved/)).toBeVisible();

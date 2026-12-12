@@ -14,6 +14,7 @@
 	import { defaultProfile, profileChoices } from '$lib/tenant/profile-default';
 	import { jobPath } from '$lib/scope';
 	import DepartmentPicker from '$lib/ui/DepartmentPicker.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 
 	let {
@@ -107,9 +108,14 @@
 	</fieldset>
 	<div class="field">
 		<label for="sel-industry">Industry</label>
-		<select id="sel-industry" class="input" bind:value={draft.industry} onchange={onIndustry}>
-			{#each o.industries as i (i.key)}<option value={i.key}>{i.label}</option>{/each}
-		</select>
+		<Select
+			id="sel-industry"
+			class="input"
+			bind:value={draft.industry}
+			options={o.industries.map((i) => i.key)}
+			labelOf={(k) => o.industries.find((i) => i.key === k)?.label ?? k}
+			onchange={onIndustry}
+		/>
 	</div>
 	<fieldset class="group" data-testid="sel-departments">
 		<legend>Departments</legend>

@@ -31,6 +31,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Status from '$lib/ui/Status.svelte';
 	import Pagination from '$lib/ui/Pagination.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import J22Patterns from './J22Patterns.svelte';
 	import J22Unknowns from './J22Unknowns.svelte';
 
@@ -279,40 +280,51 @@
 	{#snippet actions()}
 		<label class="field">
 			<span class="label">Operation</span>
-			<select class="input" value={op} onchange={(e) => setQuery({ op: e.currentTarget.value })}>
-				<option value="">All operations</option>
-				{#if op && !ops.includes(op)}<option value={op}>{op}</option>{/if}
-				{#each ops as o (o)}<option value={o}>{o}</option>{/each}
-			</select>
+			<!-- Blank = all operations (the old empty "All operations" option). -->
+			<Select
+				class="input"
+				value={op}
+				options={op && !ops.includes(op) ? [op, ...ops] : ops}
+				onchange={(v) => setQuery({ op: v })}
+			/>
 		</label>
 		<label class="field">
 			<span class="label">System</span>
-			<select class="input" value={instance} onchange={(e) => setQuery({ instance: e.currentTarget.value })}>
-				<option value="">All systems</option>
-				{#each systems as o (o)}<option value={o}>{o}</option>{/each}
-			</select>
+			<!-- Blank = all systems (the old empty "All systems" option). -->
+			<Select class="input" value={instance} options={systems} onchange={(v) => setQuery({ instance: v })} />
 		</label>
 		<label class="field">
 			<span class="label">Route</span>
-			<select class="input" value={route} onchange={(e) => setQuery({ route: e.currentTarget.value })}>
-				<option value="">All routes</option>
-				{#each ROUTES as r (r)}<option value={r}>{ROUTE_LABEL[r]}</option>{/each}
-			</select>
+			<!-- Blank = all routes (the old empty "All routes" option). -->
+			<Select
+				class="input"
+				value={route || undefined}
+				options={ROUTES}
+				labelOf={(r) => ROUTE_LABEL[r]}
+				onchange={(v) => setQuery({ route: v })}
+			/>
 		</label>
 		<label class="field">
 			<span class="label">Env</span>
-			<select class="input" value={env} onchange={(e) => setQuery({ env: e.currentTarget.value })}>
-				<option value="">Prod + test</option>
-				<option value="prod">Production (live)</option>
-				<option value="test">Test (draft)</option>
-			</select>
+			<!-- Blank = prod + test (the old empty "Prod + test" option). -->
+			<Select
+				class="input"
+				value={env || undefined}
+				options={['prod', 'test']}
+				labelOf={(v) => (v === 'prod' ? 'Production (live)' : 'Test (draft)')}
+				onchange={(v) => setQuery({ env: v })}
+			/>
 		</label>
 		<label class="field">
 			<span class="label">Outcome</span>
-			<select class="input" value={outcomeSel} onchange={(e) => pickOutcome(e.currentTarget.value)}>
-				<option value="">All outcomes</option>
-				{#each OUTCOMES as [v, l] (v)}<option value={v}>{l}</option>{/each}
-			</select>
+			<!-- Blank = all outcomes (the old empty "All outcomes" option). -->
+			<Select
+				class="input"
+				value={outcomeSel}
+				options={OUTCOMES.map(([v]) => v)}
+				labelOf={(v) => OUTCOMES.find(([k]) => k === v)?.[1] ?? v}
+				onchange={(v) => pickOutcome(v)}
+			/>
 		</label>
 	{/snippet}
 	{#if caseId || filtered}

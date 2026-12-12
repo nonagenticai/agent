@@ -14,6 +14,7 @@
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import { api, guard, guardOutcome } from '$lib/app.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFor, writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -435,10 +436,17 @@
 		<Freshness resource={runs} />
 		<a class="btn" href="/admin/knowledge/stores#t7-playground">Search preview</a>
 		{#if needRoot}
-			<select class="input" aria-label="Store tree to evaluate" bind:value={evalRoot}>
-				<option value="">Pick a store tree…</option>
-				{#each roots as r (r.id)}<option value={r.id}>{r.label} ({r.key})</option>{/each}
-			</select>
+			<!-- Blank = nothing picked yet (the old empty "Pick a store tree…" option). -->
+			<Select
+				class="input"
+				ariaLabel="Store tree to evaluate"
+				bind:value={evalRoot}
+				options={roots.map((r) => r.id)}
+				labelOf={(id) => {
+					const r = roots.find((x) => x.id === id);
+					return r ? `${r.label} (${r.key})` : id;
+				}}
+			/>
 		{/if}
 		<button
 			class="btn primary"
@@ -565,16 +573,19 @@
 				<label class="ev-pick">
 					<span class="label">Run</span>
 					<!-- Bound to the shown run, so the default (newest completed run) is the selected option, never index -1. -->
-					<select
+					<Select
 						class="input"
 						value={shown?.id ?? ''}
-						onchange={(e) => (shownId = e.currentTarget.value)}
-						data-testid="ev-run-pick"
-					>
-						{#each runList as r, i (r.id)}<option value={r.id}>
-								{when(r.started_at)} · {r.question_count} q · {runLabel(r)}{i === 0 ? ' (latest)' : ''}
-							</option>{/each}
-					</select>
+						options={runList.map((r) => r.id)}
+						labelOf={(id) => {
+							const r = runList.find((x) => x.id === id);
+							return r
+								? `${when(r.started_at)} · ${r.question_count} q · ${runLabel(r)}${runList[0]?.id === r.id ? ' (latest)' : ''}`
+								: id;
+						}}
+						onchange={(v) => (shownId = v)}
+						testid="ev-run-pick"
+					/>
 				</label>
 			{/if}
 		{/snippet}
@@ -647,17 +658,18 @@
 					</label>
 					<label class="field">
 						<span class="label">Leaf store (optional)</span>
-						<select
+						<!-- Blank = any store (the old empty "Any store" option). -->
+						<Select
 							class="input mono"
 							bind:value={form.expected_leaf}
+							options={[
+								...(form.expected_leaf && !leaves.some((s) => s.key === form.expected_leaf)
+									? [form.expected_leaf]
+									: []),
+								...leaves.map((s) => s.key),
+							]}
 							onchange={() => loadDocs(form.expected_leaf)}
-						>
-							<option value="">Any store</option>
-							{#if form.expected_leaf && !leaves.some((s) => s.key === form.expected_leaf)}
-								<option value={form.expected_leaf}>{form.expected_leaf}</option>
-							{/if}
-							{#each leaves as s (s.id)}<option value={s.key}>{s.key}</option>{/each}
-						</select>
+						/>
 					</label>
 					<details class="ev-wide ev-more" bind:open={moreOpen}>
 						<summary>Document or chunk ids</summary>
@@ -790,7 +802,7 @@
 		gap: 6px;
 		align-items: center;
 	}
-	.ev-pick select {
+	.ev-pick :global(input) {
 		max-width: 230px;
 	}
 	.ev-form {

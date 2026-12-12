@@ -25,6 +25,7 @@
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import ApiKeys from '$lib/interact/ApiKeys.svelte';
 
 	type Msg = {
@@ -457,26 +458,29 @@
 	<div class="ia-bar">
 		<div class="field ia-job">
 			<label for="ia-job">Job</label>
-			<select
+			<Select
 				id="ia-job"
 				class="input"
+				options={jobList.map((j) => j.key)}
+				labelOf={(key) => {
+					const j = jobList.find((x) => x.key === key);
+					return j ? `${j.label} (${j.key})` : key;
+				}}
 				value={jobKey}
-				onchange={(e) => chooseJob((e.currentTarget as HTMLSelectElement).value)}
+				onchange={(v) => chooseJob(v)}
 				disabled={busy || rec !== 'idle'}
-			>
-				{#each jobList as j (j.key)}
-					<option value={j.key}>{j.label} ({j.key})</option>
-				{/each}
-			</select>
+			/>
 		</div>
 		<div class="field ia-lang">
 			<label for="ia-lang">Voice language</label>
-			<select id="ia-lang" class="input" bind:value={language}>
-				<option value="">Detect</option>
-				{#each Object.entries(LANGUAGE_LABEL) as [tag, name] (tag)}
-					<option value={tag}>{name}</option>
-				{/each}
-			</select>
+			<!-- empty value used to read "Detect" -->
+			<Select
+				id="ia-lang"
+				class="input"
+				options={Object.keys(LANGUAGE_LABEL)}
+				labelOf={(tag) => LANGUAGE_LABEL[tag] ?? tag}
+				bind:value={language}
+			/>
 		</div>
 		<label class="ia-check"><input type="checkbox" bind:checked={streamOn} /> Stream replies</label>
 		<label class="ia-check">

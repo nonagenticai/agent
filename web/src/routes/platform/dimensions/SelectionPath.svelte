@@ -3,6 +3,7 @@
 	// selection; each step says which value put the layer there, or why a dimension-qualified layer was skipped.
 	import type { DepartmentArchetype, Dimension, DimensionUsage } from '$lib/api/types/platform';
 	import { selectionId, selectionPath } from '$lib/platform/P13Dimensions';
+	import Select from '$lib/ui/Select.svelte';
 
 	let {
 		dims,
@@ -24,16 +25,17 @@
 {:else}
 	<label class="field pick">
 		<span class="label">Selection</span>
-		<select
+		<Select
 			class="input"
-			aria-label="Selection to explain"
+			ariaLabel="Selection to explain"
 			value={selectionId(sel)}
-			onchange={(e) => (picked = e.currentTarget.value)}
-		>
-			{#each usage.selections as s (selectionId(s))}
-				<option value={selectionId(s)}>{s.tenant_name} · {s.job_label}</option>
-			{/each}
-		</select>
+			options={usage.selections.map(selectionId)}
+			labelOf={(id) => {
+				const s = usage.selections.find((x) => selectionId(x) === id);
+				return s ? `${s.tenant_name} · ${s.job_label}` : id;
+			}}
+			onchange={(v) => (picked = v)}
+		/>
 	</label>
 
 	<div class="picks" data-testid="selection-values">

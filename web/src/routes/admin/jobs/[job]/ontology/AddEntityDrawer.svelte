@@ -7,6 +7,7 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import type { EntityInput, OntologyEntity, OntologyScope } from '$lib/api/types/ontology';
 	import { distinct, entityFormErrors, type Filter } from '$lib/ontology/layout';
@@ -140,18 +141,23 @@
 			</div>
 			<div class="field">
 				<label for="ent-scope">Scope</label>
-				<select id="ent-scope" class="input" bind:value={draft.scope}>
-					<option value="generic">Generic</option>
-					<option value="industry">Industry</option>
-					<option value="industry_dept">Specialized (industry × department)</option>
-				</select>
+				<Select
+					id="ent-scope"
+					class="input"
+					bind:value={draft.scope}
+					options={['generic', 'industry', 'industry_dept'] as OntologyScope[]}
+					labelOf={(v) =>
+						v === 'generic'
+							? 'Generic'
+							: v === 'industry'
+								? 'Industry'
+								: 'Specialized (industry × department)'}
+				/>
 			</div>
 			<div class="field">
 				<label for="ent-object">Platform object</label>
-				<select id="ent-object" class="input mono" bind:value={draft.object_key}>
-					<option value="">Not linked</option>
-					{#each OBJECT_KEYS as k (k)}<option value={k}>{k}</option>{/each}
-				</select>
+				<!-- Blank = not linked (the old empty "Not linked" option). -->
+				<Select id="ent-object" class="input mono" bind:value={draft.object_key} options={[...OBJECT_KEYS]} />
 			</div>
 			{#if draft.scope !== 'generic'}
 				<div class="field">
@@ -187,9 +193,12 @@
 							<tr>
 								<td><input class="input mono" aria-label="Attribute {i + 1} name" bind:value={a.name} /></td>
 								<td>
-									<select class="input mono" aria-label="Attribute {i + 1} type" bind:value={a.data_type}>
-										{#each TYPES as t (t)}<option value={t}>{t}</option>{/each}
-									</select>
+									<Select
+										class="input mono"
+										ariaLabel={`Attribute ${i + 1} type`}
+										bind:value={a.data_type}
+										options={TYPES}
+									/>
 								</td>
 								<td class="c">
 									<input
