@@ -904,7 +904,8 @@
 
   function applySignIn() {
     var href = state.needSignIn ? signInHref(state.signIn) : null;
-    signBox.hidden = !state.needSignIn;
+    /* A signed-in customer is never asked to sign in: a stored or raced needSignIn must not outlive identification. */
+    signBox.hidden = !state.needSignIn || state.identified;
     signText.textContent = state.needSignIn ? SIGN_IN_TEXT : "";
     signLink.hidden = !href;
     if (href) signLink.setAttribute("href", href);
@@ -1161,6 +1162,8 @@
       receive(d.text, d.kind === "csat_request", d.name, files);
     });
     events.addEventListener("sign_in", function (e) {
+      /* a signed-in customer is never prompted, and never told to sign in */
+      if (state.identified) return;
       var d = null;
       try {
         d = JSON.parse(e.data);
