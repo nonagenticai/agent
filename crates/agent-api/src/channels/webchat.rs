@@ -938,12 +938,16 @@ struct SessionBody {
     /// B7: the tenant's signed customer assertion (a JWT), verified by core only. Never logged, never stored here.
     #[serde(default)]
     customer_assertion: Option<String>,
+    /// A `demo` identity binding's persona key: core resolves it against the binding's allow-list. Never
+    /// an email or any other customer value the browser could choose.
+    #[serde(default)]
+    demo_persona: Option<String>,
 }
 
 /// The longest `customer_assertion` relayed (core's `webchat_identity::MAX_ASSERTION_BYTES`).
 const MAX_ASSERTION_BYTES: usize = 2048;
 
-/// `POST /api/webchat/sessions {widget_key, turnstile_token?, customer_assertion?}` → 201 `{session_token, expires_at, display,
+/// `POST /api/webchat/sessions {widget_key, turnstile_token?, customer_assertion?, demo_persona?}` → 201 `{session_token, expires_at, display,
 /// csat_enabled, identified, greeting_name?, sign_in_url?}`; 428 `turnstile_required {site_key}` / 403
 /// `turnstile_failed` on a binding with Turnstile on; 401 `assertion_invalid` | `assertion_replayed` from core.
 async fn sessions(
@@ -987,6 +991,15 @@ async fn handle_session(
     if assertion.is_some_and(|a| a.is_empty() || a.len() > MAX_ASSERTION_BYTES) {
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     }
+    let demo_persona = b.demo_persona.as_deref().map(str::trim);
+    if demo_persona.is_some_and(|p| {
+        !(1..=32).contains(&p.len())
+            || !p
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    }) {
+        return error(StatusCode::BAD_REQUEST, "invalid_body");
+    }
     let origin_str = headers
         .get(ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -999,8 +1012,9 @@ async fn handle_session(
             *origin = None;
             return error(StatusCode::FORBIDDEN, "origin_not_allowed");
         }
-        // an env binding has no core to verify with: an assertion is never honoured, so it is refused like a bad one
-        if assertion.is_some() {
+        // an env binding has no core to verify with: an assertion or demo persona is never honoured, so it
+        // is refused like a bad assertion
+        if assertion.is_some() || demo_persona.is_some() {
             return error(StatusCode::UNAUTHORIZED, "assertion_invalid");
         }
         if let Err(wait) = wc.admit_session(&ip) {
@@ -1057,6 +1071,7 @@ async fn handle_session(
         // siteverify's `remoteip` only; agent-api keeps the hash
         client_ip: (ip != "unknown").then(|| ip.clone()),
         customer_assertion: assertion.map(str::to_string),
+        demo_persona: demo_persona.map(str::to_string),
     };
     match core.webchat_session(&req).await {
         Ok(s) if session_id_of(&s.session_token) == Some(s.session_id.as_str()) => {
