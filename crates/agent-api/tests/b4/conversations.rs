@@ -48,6 +48,9 @@ struct FakeLlm {
     ids: Arc<Mutex<Vec<[Option<String>; 3]>>>,
     /// Each call's `Authorization` header (`None` when absent): which licence the caller presented.
     auths: Arc<Mutex<Vec<Option<String>>>>,
+    /// When set, every completion waits for a permit before it answers: the test decides when the model
+    /// replies, so "a turn is still running" is a fact and not a race against a sleep.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// What the platform presents to the router for itself (`INTERNAL_LLM_KEY`); a tenant must never present it.
@@ -68,15 +71,42 @@ impl FakeLlm {
     fn calls(&self) -> usize {
         self.bodies.lock().unwrap().len()
     }
+
+    /// Let every held completion answer from now on (see [`fake_llm_gated`]).
+    fn release(&self) {
+        if let Some(g) = &self.gate {
+            g.add_permits(64);
+        }
+    }
 }
 
 async fn fake_llm(content: &'static str, delay: Duration) -> FakeLlm {
+    fake_llm_maybe_gated(content, delay, None).await
+}
+
+/// A fake model that answers nothing until [`FakeLlm::release`]: a turn whose completion has not been
+/// answered is running by construction, so a test can assert the busy path without guessing a duration.
+async fn fake_llm_gated(content: &'static str) -> FakeLlm {
+    fake_llm_maybe_gated(
+        content,
+        Duration::ZERO,
+        Some(Arc::new(tokio::sync::Semaphore::new(0))),
+    )
+    .await
+}
+
+async fn fake_llm_maybe_gated(
+    content: &'static str,
+    delay: Duration,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+) -> FakeLlm {
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let ids: Arc<Mutex<Vec<[Option<String>; 3]>>> = Arc::default();
     let auths: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
     let seen = bodies.clone();
     let identified = ids.clone();
     let authed = auths.clone();
+    let wait = gate.clone();
     let app = axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(
@@ -84,6 +114,7 @@ async fn fake_llm(content: &'static str, delay: Duration) -> FakeLlm {
                 let seen = seen.clone();
                 let identified = identified.clone();
                 let authed = authed.clone();
+                let wait = wait.clone();
                 async move {
                     let get = |k: &str| h.get(k).and_then(|x| x.to_str().ok()).map(String::from);
                     authed.lock().unwrap().push(get("authorization"));
@@ -93,6 +124,18 @@ async fn fake_llm(content: &'static str, delay: Duration) -> FakeLlm {
                         get("x-actor-id"),
                     ]);
                     seen.lock().unwrap().push(v);
+                    // A gated model holds the completion until the test releases it; the timeout is a
+                    // backstop so a broken test fails instead of hanging the suite.
+                    let _permit = match &wait {
+                        Some(g) => tokio::time::timeout(
+                            Duration::from_secs(120),
+                            g.clone().acquire_owned(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok()),
+                        None => None,
+                    };
                     tokio::time::sleep(delay).await;
                     axum::Json(json!({
                         "choices": [{"message": {"role": "assistant", "content": content}}],
@@ -112,6 +155,7 @@ async fn fake_llm(content: &'static str, delay: Duration) -> FakeLlm {
         bodies,
         ids,
         auths,
+        gate,
     }
 }
 
@@ -141,7 +185,16 @@ async fn setup_answering(
     extra: &[(&str, String)],
     answer: &'static str,
 ) -> Fx {
-    let llm = fake_llm(answer, delay).await;
+    setup_llm(fake_llm(answer, delay).await, name, extra).await
+}
+
+/// [`setup`] whose fake model answers nothing until `fx.llm.release()`: while the test needs a turn to be
+/// running, it is — the completion is held, not merely slow.
+async fn setup_held(name: &str) -> Fx {
+    setup_llm(fake_llm_gated(RETURN_ANSWER).await, name, &[]).await
+}
+
+async fn setup_llm(llm: FakeLlm, name: &str, extra: &[(&str, String)]) -> Fx {
     let vars = r::api_vars(name).await;
     let redis = (vars[0].1.clone(), vars[1].1.clone());
     let url = llm.url.clone();
@@ -566,7 +619,9 @@ async fn post_is_202_before_the_turn_runs() {
 
 #[tokio::test]
 async fn busy_conversation_is_409_and_stores_nothing() {
-    let fx = setup("t9-busy", Duration::from_secs(3)).await;
+    // The model is held, so the first turn is still running when the second message arrives: the 202
+    // already proved the lock is held (accept_message takes it before it answers), and no sleep is raced.
+    let fx = setup_held("t9-busy").await;
     let conv = start(&fx, "test", "C-1").await;
     let (s, b) = say(&fx, &conv, "I want to return the rug").await;
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
@@ -579,7 +634,8 @@ async fn busy_conversation_is_409_and_stores_nothing() {
         .await
         .unwrap();
     assert_eq!(n, 1, "the refused message is not stored");
-    // once the turn is done the lock is free again
+    // let the held completion answer: now the turn finishes and the lock frees
+    fx.llm.release();
     wait_count(&fx, CASES, &conv, 1).await;
     let until = Instant::now() + Duration::from_secs(10);
     loop {

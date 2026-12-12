@@ -65,6 +65,8 @@ pub struct Mock {
     pub mint_down: bool,
     /// Every mint waits this long before answering (to make two runners race).
     pub mint_delay_ms: u64,
+    /// When set, every mint waits on this barrier before answering: a deterministic two-runner race.
+    pub mint_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// Every `POST /license/revoke` waits this long before answering (a hung licences service, B1b T8).
     pub revoke_delay_ms: u64,
     /// The `region_id` of every accepted licence create (`None` when the body had none), in order (B1b T10).
@@ -386,7 +388,13 @@ async fn create_licence(
 }
 
 async fn mint(State(m): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    let delay = lock(&m).mint_delay_ms;
+    let (delay, barrier) = {
+        let g = lock(&m);
+        (g.mint_delay_ms, g.mint_barrier.clone())
+    };
+    if let Some(barrier) = barrier {
+        barrier.wait().await;
+    }
     if delay > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
     }
