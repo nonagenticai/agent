@@ -367,7 +367,10 @@ impl InteractionBackend for Playground {
         self.calls.fetch_add(1, Ordering::SeqCst);
         stream::iter(vec![
             Ok(BackendEvent::Delta(PLAYGROUND.into())),
-            Ok(BackendEvent::Done { usage: None }),
+            Ok(BackendEvent::Done {
+                usage: None,
+                citations: Vec::new(),
+            }),
         ])
         .boxed()
     }

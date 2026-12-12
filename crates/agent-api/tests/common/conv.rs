@@ -164,7 +164,10 @@ impl InteractionBackend for Fixed {
         *self.last.lock().unwrap() = Some(req);
         stream::iter(vec![
             Ok(BackendEvent::Delta(self.text.clone())),
-            Ok(BackendEvent::Done { usage: None }),
+            Ok(BackendEvent::Done {
+                usage: None,
+                citations: Vec::new(),
+            }),
         ])
         .boxed()
     }
