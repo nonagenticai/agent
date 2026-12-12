@@ -533,13 +533,33 @@ async fn create_web_chat_session(
     // a known customer: verify the host's assertion (nothing consumed yet); mode off ignores it
     let identity = identity_of(&settings);
     let mut verified = None;
-    if let Some(tok) = b
+    let assertion = b
         .customer_assertion
         .as_deref()
         .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .filter(|_| identity.mode != IdentityMode::Off)
-    {
+        .filter(|a| !a.is_empty());
+    let persona = b
+        .demo_persona
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    if identity.mode == IdentityMode::Demo {
+        // a demo binding states the customer itself, from its own allow-list: a browser-supplied assertion
+        // proves nothing here, so it is refused like any other bad one
+        if assertion.is_some() {
+            tracing::info!(binding = %b.binding_id, reason = "assertion_on_demo", "webchat_assertion_refused");
+            return Err(refuse_assertion(&st, &ip_hex).await);
+        }
+        if let Some(key) = persona {
+            match identity.demo_assertion(key, chrono::Utc::now().timestamp()) {
+                Some(a) => verified = Some(a),
+                None => {
+                    tracing::info!(binding = %b.binding_id, reason = "demo_persona_unknown", "webchat_assertion_refused");
+                    return Err(refuse_assertion(&st, &ip_hex).await);
+                }
+            }
+        }
+    } else if let Some(tok) = assertion.filter(|_| identity.mode != IdentityMode::Off) {
         let keys = identity_keys(&st, &identity, tenant, b.binding_id, sealed.clone()).await?;
         match webchat_identity::verify(
             &identity,
