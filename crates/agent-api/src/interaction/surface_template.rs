@@ -566,12 +566,12 @@ fn collect_refs(
         if property == "component" {
             continue;
         }
-        if URL_PROPS.contains(&property.as_str()) {
-            if let Some(path) = binding_path(value) {
-                return Err(format!(
-                    "component {id}: {property} is a literal; a slot cannot put a URL in front of the visitor ({path})"
-                ));
-            }
+        if URL_PROPS.contains(&property.as_str())
+            && let Some(path) = binding_path(value)
+        {
+            return Err(format!(
+                "component {id}: {property} is a literal; a slot cannot put a URL in front of the visitor ({path})"
+            ));
         }
         check_bindings(value, property, id, template)?;
         if REF_PROPS.contains(&property.as_str()) {
