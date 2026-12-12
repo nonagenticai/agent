@@ -28,7 +28,11 @@ test('platform authoring: create an object and operation, tag their layer, and p
 			),
 			'create base layer',
 		);
-	} else await drawer.getByLabel('Template layer').selectOption('base');
+	} else {
+		const layer = drawer.getByLabel('Template layer');
+		await layer.fill('base');
+		await layer.press('Enter');
+	}
 	await drawer.getByLabel('Object key').fill(key);
 	await drawer.getByLabel('Label', { exact: true }).fill('Console authored order');
 	expect(
@@ -43,7 +47,8 @@ test('platform authoring: create an object and operation, tag their layer, and p
 	await page.getByRole('button', { name: 'Add field', exact: true }).click();
 	const field = page.getByRole('dialog', { name: `Add a field to ${key}`, exact: true });
 	await field.getByLabel('Field', { exact: true }).fill('status');
-	await field.getByLabel('Type', { exact: true }).selectOption('string');
+	await field.getByLabel('Type', { exact: true }).fill('string');
+	await field.getByLabel('Type', { exact: true }).press('Enter');
 	ok(
 		await viaUi(page, 'PUT', /\/fields\/status$/, () =>
 			field.getByRole('button', { name: 'Save field' }).click(),
@@ -55,11 +60,14 @@ test('platform authoring: create an object and operation, tag their layer, and p
 	await page.goto('/platform/operations');
 	await page.getByRole('button', { name: 'Create operation', exact: true }).click();
 	drawer = page.getByRole('dialog', { name: 'Create operation', exact: true });
-	await drawer.getByLabel('Template layer').selectOption('base');
-	await drawer.getByLabel('Object', { exact: true }).selectOption(key);
+	await drawer.getByLabel('Template layer').fill('base');
+	await drawer.getByLabel('Template layer').press('Enter');
+	await drawer.getByLabel('Object', { exact: true }).fill(key);
+	await drawer.getByLabel('Object', { exact: true }).press('Enter');
 	await drawer.getByLabel('Verb', { exact: true }).fill('read');
 	await expect(drawer.getByRole('button', { name: 'Create operation draft' })).toBeDisabled();
-	await drawer.getByLabel('Minimum identity level').selectOption('2');
+	await drawer.getByLabel('Minimum identity level').fill('2');
+	await drawer.getByLabel('Minimum identity level').press('Enter');
 	if (key !== 'order') await drawer.getByLabel('Output fields (comma separated)').fill('status');
 	const operation = ok(
 		await viaUi(page, 'POST', /^\/api\/platform\/operations$/, () =>

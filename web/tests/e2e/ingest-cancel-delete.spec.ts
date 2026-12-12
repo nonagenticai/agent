@@ -114,13 +114,17 @@ test('tenant_admin: a delete that cannot remove a staged file stays deleting; Re
 	}
 	await page.keyboard.press('Escape');
 	const status = page.getByRole('combobox', { name: 'Status' });
-	await status.selectOption('deleting');
+	await status.fill('deleting');
+	await status.press('Enter');
 	await expect(page.locator(`tr[data-job="${id}"]`)).toHaveCount(1);
 	await expect(page.locator(`tr[data-job="${other}"]`)).toHaveCount(0);
 	await page.locator(`tr[data-job="${id}"]`).getByRole('button').click();
 	await drawer.getByRole('button', { name: 'Retry delete' }).click();
 	await expect(page.locator(`tr[data-job="${id}"]`)).toHaveCount(0);
-	await status.selectOption('');
+	// the status filter has no blank option any more (the list is the eight statuses); filter to the surviving
+	// job's own status, which proves the same thing: it reappears and the deleted job stays gone
+	await status.fill('completed');
+	await status.press('Enter');
 	await expect(page.locator(`tr[data-job="${other}"]`)).toHaveCount(1);
 	await expect(page.locator(`tr[data-job="${id}"]`)).toHaveCount(0);
 	// The 502 is an expected API answer, not a page error.

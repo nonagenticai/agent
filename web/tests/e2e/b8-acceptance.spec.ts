@@ -364,7 +364,9 @@ test('A2 /platform/journeys/retail (SA): stage edit, add + move an activity, bin
 	// move it to another stage, then bind and unbind an object
 	await page.locator(`button[title="${S.addedKey}"]`).click();
 	c = await viaUi(page, 'POST', /\/activities\/[^/]+\/move$/, async () => {
-		await page.getByLabel('Target stage').selectOption(other);
+		const targetStage = page.getByLabel('Target stage');
+		await targetStage.fill(other);
+		await targetStage.press('Enter');
 		await page.getByRole('button', { name: 'Move', exact: true }).click();
 	});
 	ok(c, 'POST move');
@@ -373,7 +375,11 @@ test('A2 /platform/journeys/retail (SA): stage edit, add + move an activity, bin
 	await page.getByRole('button', { name: 'Close details' }).click();
 	await page.locator(`button[title="${S.addedKey}"]`).click();
 	c = await viaUi(page, 'PUT', /\/activities\/[^/]+\/objects\/[^/]+$/, async () => {
-		await page.locator('#b-obj').selectOption({ index: 0 });
+		const bindObj = page.locator('#b-obj');
+		await bindObj.click();
+		await expect(page.getByRole('option').first()).toBeVisible();
+		await bindObj.press('ArrowDown');
+		await bindObj.press('Enter');
 		// the API refuses a binding with no field (422 fields_required)
 		await page
 			.getByRole('group', { name: 'Bind an object' })
@@ -741,7 +747,8 @@ test('A7 /admin/jobs/[job]/discovery (TA): 200-row CSV classifies; accept one cl
 	}
 
 	// shadow mode on test
-	await page.getByLabel('Environment').selectOption('test');
+	await page.getByLabel('Environment').fill('test');
+	await page.getByLabel('Environment').press('Enter');
 	const on = ok(
 		await viaUi(page, 'POST', /\/discovery\/shadow$/, () =>
 			page.getByRole('button', { name: 'Start shadow mode' }).click(),
@@ -853,25 +860,27 @@ test('A9 /platform/journeys/retail (SA): stage rename + reorder, theme with weig
 	});
 	// a stage knowledge kind
 	await step('stage knowledge kind', 'PUT', /\/knowledge-kinds\//, async () => {
-		await page.locator('#te-k-stage').selectOption(stages[0].key);
+		await page.locator('#te-k-stage').fill(stages[0].key);
+		await page.locator('#te-k-stage').press('Enter');
 		await page.locator('#te-k-kind').fill('policy.b8_returns');
 		await page.locator('#te-k-store').fill('returns_policy');
 		await page.getByRole('button', { name: 'Save knowledge kind' }).click();
 	});
 	// chat messages (what customers say; never an id)
 	await step('stage messages', 'PUT', /\/messages\//, async () => {
-		await page.locator('#te-m-stage').selectOption(stages[0].key);
-		await page.locator('#te-m-ch').selectOption('chat');
+		await page.locator('#te-m-stage').fill(stages[0].key);
+		await page.locator('#te-m-stage').press('Enter');
+		await page.locator('#te-m-ch').fill('chat');
+		await page.locator('#te-m-ch').press('Enter');
 		await page.locator('#te-m-text').fill('Where is my parcel?\nCan I send this back?');
 		await page.getByRole('button', { name: 'Save messages' }).click();
 	});
 	// a channel to "later"
-	await step('channel later', 'PUT', /\/channels\/[^/]+$/, () =>
-		page
-			.getByLabel(/^Status of /)
-			.first()
-			.selectOption('later'),
-	);
+	await step('channel later', 'PUT', /\/channels\/[^/]+$/, async () => {
+		const channelStatus = page.getByLabel(/^Status of /).first();
+		await channelStatus.fill('later');
+		await channelStatus.press('Enter');
+	});
 	// activity editors on the activity A2 added
 	await page.locator(`button[title="${S.addedKey}"]`).click();
 	// operations are chosen among the bound objects' operations: bind `order` first (A2 left this activity unbound)
@@ -879,7 +888,8 @@ test('A9 /platform/journeys/retail (SA): stage rename + reorder, theme with weig
 		const fields = page.waitForResponse(
 			(r) => new URL(r.url()).pathname === '/api/platform/objects/order' && r.request().method() === 'GET',
 		);
-		await page.locator('#b-obj').selectOption('order');
+		await page.locator('#b-obj').fill('order');
+		await page.locator('#b-obj').press('Enter');
 		await fields;
 		const group = page.getByRole('group', { name: 'Bind an object' });
 		await expect(group.getByRole('checkbox').first()).toBeVisible();
@@ -887,8 +897,13 @@ test('A9 /platform/journeys/retail (SA): stage rename + reorder, theme with weig
 		await page.getByRole('button', { name: /^Bind / }).click();
 	});
 	await step('expect operation R', 'PUT', /\/operations\/[^/]+$/, async () => {
-		await page.locator('#ae-op').selectOption({ index: 0 });
-		await page.locator('#ae-exp').selectOption('R');
+		const op = page.locator('#ae-op');
+		await op.click();
+		await expect(page.getByRole('option').first()).toBeVisible();
+		await op.press('ArrowDown');
+		await op.press('Enter');
+		await page.locator('#ae-exp').fill('R');
+		await page.locator('#ae-exp').press('Enter');
 		await page.getByRole('button', { name: 'Expect operation' }).click();
 	});
 	await step('edit the activity card', 'PUT', /\/card$/, async () => {

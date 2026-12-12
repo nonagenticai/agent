@@ -16,9 +16,20 @@ test('tenant authors, tries, edits and removes a business rule', async ({ page }
 	await drawer.getByRole('button', { name: 'Add fact', exact: true }).click();
 	await drawer.getByLabel('Fact 1 key').fill('order.total');
 	await drawer.getByLabel('Fact 1 label').fill('Order total');
-	await drawer.getByLabel('Fact 1 type').selectOption('number');
-	await drawer.getByLabel('Condition fact', { exact: true }).selectOption('order.total');
-	await drawer.getByLabel('Condition comparison').selectOption('lte');
+	await drawer.getByLabel('Fact 1 type').fill('number');
+	await drawer.getByLabel('Fact 1 type').press('Enter');
+	await drawer.getByLabel('Condition fact', { exact: true }).fill('order.total');
+	await drawer.getByLabel('Condition fact', { exact: true }).press('Enter');
+	const comparison = drawer.getByLabel('Condition comparison');
+	await comparison.fill('lte');
+	// the filterable select narrows to exactly the one operator while "lte" is typed
+	await expect(drawer.getByRole('option')).toHaveCount(1);
+	await comparison.press('Enter');
+	// a term that matches nothing is refused on blur: the hint reports no match and the input reverts to "lte"
+	await comparison.fill('zzz');
+	await comparison.press('Tab');
+	await expect(drawer.getByRole('status')).toContainText(/No matching option/i);
+	await expect(comparison).toHaveValue('lte');
 	await drawer.getByLabel('Condition value', { exact: true }).fill('100');
 	await drawer.getByLabel('Eligible reason', { exact: true }).fill('Within the service credit policy.');
 	await drawer.getByLabel('Ineligible reason').fill('Above the service credit limit.');
