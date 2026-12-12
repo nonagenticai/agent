@@ -170,7 +170,7 @@ impl Encoder for ChatEncoder {
                     self.chunk(json!({"content": d}), None).to_string(),
                 )]
             }
-            Ok(BackendEvent::Done { usage }) => {
+            Ok(BackendEvent::Done { usage, .. }) => {
                 let mut last = self.chunk(json!({}), Some("stop"));
                 if let Some(u) = usage {
                     last["usage"] = usage_json(u);

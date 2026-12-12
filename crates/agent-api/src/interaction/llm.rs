@@ -313,8 +313,10 @@ impl Reader {
     fn finish(&mut self) {
         if !self.ended {
             self.ended = true;
-            self.queue
-                .push_back(Ok(BackendEvent::Done { usage: self.usage }));
+            self.queue.push_back(Ok(BackendEvent::Done {
+                usage: self.usage,
+                citations: Vec::new(),
+            }));
         }
     }
 
@@ -511,7 +513,8 @@ mod tests {
                     usage: Some(Usage {
                         input_tokens: 3,
                         output_tokens: 2
-                    })
+                    }),
+                    citations: Vec::new(),
                 }),
             ]
         );
