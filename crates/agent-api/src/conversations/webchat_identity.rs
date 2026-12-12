@@ -31,33 +31,6 @@ pub enum IdentityMode {
     Off,
     Hs256,
     Es256,
-    /// A public demo binding: the visitor picks one of the binding's own [`DemoPersona`] rows and the
-    /// platform, not the browser, states who they are. No token is signed or verified.
-    Demo,
-}
-
-/// One customer a `demo` identity binding may open a session as. The list is the whole allow-list: a
-/// visitor can choose a row, never name an email. `sub` is the connector's customer id and defaults to
-/// the email (the Frappe Helpdesk party key).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DemoPersona {
-    pub key: String,
-    pub email: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sub: Option<String>,
-}
-
-impl DemoPersona {
-    /// The connector's customer id: `sub` when set, else the email.
-    pub fn sub(&self) -> &str {
-        self.sub
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.email.trim())
-    }
 }
 
 /// `settings.identity` of a web chat binding. Public data only: the HS256 secret lives in the sealed credential map.
@@ -72,8 +45,6 @@ pub struct IdentitySettings {
     /// ES256 only: up to 2 public P-256 JWKs, each with a `kid`.
     pub jwks: Vec<serde_json::Value>,
     pub prev_valid_until: Option<chrono::DateTime<chrono::Utc>>,
-    /// `demo` only: 1..=20 personas a visitor may open a session as.
-    pub personas: Vec<DemoPersona>,
 }
 
 impl IdentitySettings {
@@ -84,29 +55,6 @@ impl IdentitySettings {
         } else {
             self.session_hours.min(24)
         }
-    }
-
-    /// The allow-listed demo persona `key`, matched after trimming; `None` in any other mode.
-    pub fn demo_persona(&self, key: &str) -> Option<&DemoPersona> {
-        if self.mode != IdentityMode::Demo {
-            return None;
-        }
-        let key = key.trim();
-        self.personas.iter().find(|p| p.key.trim() == key)
-    }
-
-    /// The verified identity the platform states for a demo persona: the connector's `sub`, the
-    /// allow-listed email and name, a fresh single-use `jti` and the assertion lifetime. `None` in any
-    /// other mode or for a key that is not allow-listed.
-    pub fn demo_assertion(&self, key: &str, now: i64) -> Option<Assertion> {
-        let p = self.demo_persona(key)?;
-        Some(Assertion {
-            sub: p.sub().to_owned(),
-            email: Some(p.email.trim().to_owned()),
-            name: Some(p.name.trim().to_owned()).filter(|n| !n.is_empty()),
-            jti: uuid::Uuid::new_v4().simple().to_string(),
-            exp: now + MAX_LIFETIME_S,
-        })
     }
 }
 
@@ -161,8 +109,7 @@ fn invalid<T>(reason: &'static str) -> Result<T, Refusal> {
 
 fn pinned_alg(mode: IdentityMode) -> Option<Algorithm> {
     match mode {
-        // `demo` states the customer itself (see [`IdentitySettings::demo_assertion`]); it never verifies a token
-        IdentityMode::Off | IdentityMode::Demo => None,
+        IdentityMode::Off => None,
         IdentityMode::Hs256 => Some(Algorithm::HS256),
         IdentityMode::Es256 => Some(Algorithm::ES256),
     }
@@ -184,9 +131,6 @@ pub fn verify(
     token: &str,
     now: i64,
 ) -> Result<Assertion, Refusal> {
-    if s.mode == IdentityMode::Demo {
-        return invalid("identity_demo");
-    }
     let Some(alg) = pinned_alg(s.mode) else {
         return invalid("identity_off");
     };
@@ -297,26 +241,13 @@ pub fn validate_settings(s: &IdentitySettings, allowed_origins: &[String]) -> Re
         validate_sign_in_url(url, allowed_origins)?;
     }
     if s.mode == IdentityMode::Off {
-        if !s.personas.is_empty() {
-            return Err("identity.personas is for demo mode only".into());
-        }
         return Ok(());
-    }
-    if s.session_hours > 24 {
-        return Err("identity.session_hours must be 1..24".into());
-    }
-    if s.mode == IdentityMode::Demo {
-        // a demo binding states the customer itself: no issuer and no key, only the allow-listed rows
-        if !s.jwks.is_empty() {
-            return Err("identity.jwks is for es256 only".into());
-        }
-        return validate_personas(&s.personas);
-    }
-    if !s.personas.is_empty() {
-        return Err("identity.personas is for demo mode only".into());
     }
     if s.issuer.trim().is_empty() {
         return Err("identity.issuer is required".into());
+    }
+    if s.session_hours > 24 {
+        return Err("identity.session_hours must be 1..24".into());
     }
     match s.mode {
         IdentityMode::Hs256 => {
@@ -325,57 +256,6 @@ pub fn validate_settings(s: &IdentitySettings, allowed_origins: &[String]) -> Re
             }
         }
         _ => validate_jwks(&s.jwks)?,
-    }
-    Ok(())
-}
-
-/// `settings.identity.personas` on a settings PUT: 1..=20 rows, each a unique slug key, an email, a name
-/// and a customer reference that passes [`sub_ok`]. The message is the 422 text.
-fn validate_personas(personas: &[DemoPersona]) -> Result<(), String> {
-    if personas.is_empty() || personas.len() > 20 {
-        return Err("identity.personas must hold 1 to 20 personas for demo mode".into());
-    }
-    let slug = |k: &str| {
-        let b = k.as_bytes();
-        !b.is_empty()
-            && b.len() <= 32
-            && b.iter()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-            && b[0] != b'-'
-            && b[b.len() - 1] != b'-'
-    };
-    let mut keys: Vec<&str> = Vec::new();
-    for p in personas {
-        let key = p.key.trim();
-        if !slug(key) {
-            return Err(
-                "identity.personas: a key is 1 to 32 lower-case letters, digits or '-'".into(),
-            );
-        }
-        if keys.contains(&key) {
-            return Err("identity.personas keys must be unique".into());
-        }
-        keys.push(key);
-        let email = p.email.trim();
-        if email.is_empty()
-            || email.chars().count() > 320
-            || !email.contains('@')
-            || email.chars().any(char::is_whitespace)
-        {
-            return Err(
-                "identity.personas: an email is required (at most 320 characters, no spaces)"
-                    .into(),
-            );
-        }
-        if p.name.trim().is_empty() || p.name.chars().count() > 200 {
-            return Err("identity.personas: a name is required (at most 200 characters)".into());
-        }
-        if !sub_ok(p.sub()) {
-            return Err(
-                "identity.personas: a customer reference is 1 to 200 letters, digits or . _ : @ -"
-                    .into(),
-            );
-        }
     }
     Ok(())
 }
@@ -1106,136 +986,5 @@ mod tests {
                 .jwks
                 .is_empty()
         );
-    }
-
-    fn persona(key: &str, email: &str, name: &str) -> DemoPersona {
-        DemoPersona {
-            key: key.into(),
-            email: email.into(),
-            name: name.into(),
-            sub: None,
-        }
-    }
-
-    fn demo_settings() -> IdentitySettings {
-        IdentitySettings {
-            mode: IdentityMode::Demo,
-            personas: vec![
-                persona("alex-morgan", "alex.morgan@example.com", "Alex Morgan"),
-                DemoPersona {
-                    sub: Some("jordan-lee".into()),
-                    ..persona("jordan-lee", "jordan.lee@example.com", "Jordan Lee")
-                },
-            ],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn demo_mode_states_only_its_allow_listed_personas() {
-        let origins: Vec<String> = Vec::new();
-        assert!(validate_settings(&demo_settings(), &origins).is_ok());
-        let a = demo_settings()
-            .demo_assertion("alex-morgan", NOW)
-            .expect("allow-listed");
-        assert_eq!(
-            a.sub, "alex.morgan@example.com",
-            "sub defaults to the email"
-        );
-        assert_eq!(a.email.as_deref(), Some("alex.morgan@example.com"));
-        assert_eq!(a.name.as_deref(), Some("Alex Morgan"));
-        assert_eq!(a.exp, NOW + MAX_LIFETIME_S);
-        assert!((16..=64).contains(&a.jti.len()));
-        assert_eq!(
-            demo_settings()
-                .demo_assertion("jordan-lee", NOW)
-                .unwrap()
-                .sub,
-            "jordan-lee",
-            "an explicit sub is the connector's id"
-        );
-        assert!(
-            demo_settings().demo_assertion("sam-rivera", NOW).is_none(),
-            "a key that is not allow-listed states nobody"
-        );
-        // no token is ever accepted in demo mode: the platform states the customer itself
-        assert_refused(
-            verify(
-                &demo_settings(),
-                binding(),
-                &[],
-                &ok_hs_token(&hs_key()),
-                NOW,
-            ),
-            "demo verifies no token",
-        );
-
-        for (why, bad) in [
-            (
-                "an empty allow-list",
-                IdentitySettings {
-                    personas: Vec::new(),
-                    ..demo_settings()
-                },
-            ),
-            (
-                "a key that is not a slug",
-                IdentitySettings {
-                    personas: vec![persona("Alex Morgan", "a@b.example", "A")],
-                    ..demo_settings()
-                },
-            ),
-            (
-                "duplicate keys",
-                IdentitySettings {
-                    personas: vec![
-                        persona("alex-morgan", "a@b.example", "A"),
-                        persona("alex-morgan", "c@b.example", "C"),
-                    ],
-                    ..demo_settings()
-                },
-            ),
-            (
-                "an email with no @",
-                IdentitySettings {
-                    personas: vec![persona("alex-morgan", "alex.example", "A")],
-                    ..demo_settings()
-                },
-            ),
-            (
-                "a name longer than 200",
-                IdentitySettings {
-                    personas: vec![persona("alex-morgan", "a@b.example", &"N".repeat(201))],
-                    ..demo_settings()
-                },
-            ),
-            (
-                "personas outside demo mode",
-                IdentitySettings {
-                    personas: demo_settings().personas,
-                    ..hs_settings()
-                },
-            ),
-            (
-                "es256 keys in demo mode",
-                IdentitySettings {
-                    jwks: vec![json!({"kid": "k1"})],
-                    ..demo_settings()
-                },
-            ),
-        ] {
-            assert!(
-                validate_settings(&bad, &origins).is_err(),
-                "{why} must be refused"
-            );
-        }
-        // serde accepts the mode and the rows
-        let parsed: IdentitySettings = serde_json::from_value(json!({
-            "mode": "demo",
-            "personas": [{"key": "alex-morgan", "email": "alex.morgan@example.com", "name": "Alex Morgan"}]
-        }))
-        .unwrap();
-        assert_eq!(parsed.mode, IdentityMode::Demo);
-        assert_eq!(parsed.personas.len(), 1);
     }
 }
