@@ -953,7 +953,8 @@ pub fn compose(r: &Resolution) -> String {
             }
             // live CS-53: "done" and "a confirmation will follow" only after a write step of the case answered ok
             _ if !r.wrote => CHECKED.into(),
-            "" => "Your request is done. A confirmation will follow here.".into(),
+            // a bare "request" type (a space key ending `:request`) is not named twice
+            "" | "request" => "Your request is done. A confirmation will follow here.".into(),
             other => format!(
                 "Your {} request is done. A confirmation will follow here.",
                 other.replace('_', " ")
@@ -1524,6 +1525,14 @@ mod tests {
             json!({"case_id": "CS-1", "request_type": "gift_card", "outcome": "resolved", "wrote": true}),
         );
         assert!(compose(&r).starts_with("Your gift card request is done."));
+        // a space key ending `:request` makes the request type "request": the generic sentence must not name it twice
+        let r = res(
+            json!({"case_id": "CS-1", "request_type": "request", "outcome": "resolved", "wrote": true}),
+        );
+        assert_eq!(
+            compose(&r),
+            "Your request is done. A confirmation will follow here."
+        );
     }
 
     /// Live CS-53: a read-only case (refund_status@1 ran only `payment.list`) was told "Your … request is done. A

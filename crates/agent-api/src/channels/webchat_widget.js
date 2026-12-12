@@ -500,9 +500,12 @@
     head.textContent = "Sources";
     box.appendChild(head);
     for (var i = 0; i < citations.length; i++) {
-      var a = el("a", "source", { href: citations[i].url, target: "_blank", rel: "noopener noreferrer" });
-      a.textContent = citations[i].title;
-      box.appendChild(a);
+      var c = citations[i];
+      var item = c.url
+        ? el("a", "source", { href: c.url, target: "_blank", rel: "noopener noreferrer" })
+        : el("span", "source");
+      item.textContent = c.title;
+      box.appendChild(item);
     }
     return box;
   }
@@ -904,7 +907,8 @@
 
   function applySignIn() {
     var href = state.needSignIn ? signInHref(state.signIn) : null;
-    signBox.hidden = !state.needSignIn;
+    /* A signed-in customer is never asked to sign in: a stored or raced needSignIn must not outlive identification. */
+    signBox.hidden = !state.needSignIn || state.identified;
     signText.textContent = state.needSignIn ? SIGN_IN_TEXT : "";
     signLink.hidden = !href;
     if (href) signLink.setAttribute("href", href);
@@ -959,16 +963,20 @@
     scrollDown();
   }
 
-  /* The answer's citations: only an http(s) title+URL pair is kept (never a script URL, never more than 20). */
+  /* The sources a reply cites: a title (<= 300) plus, only when it is an http(s) one, its URL. A tenant document
+     with no published page keeps its title and is shown unlinked. */
   function cleanCitations(list) {
     if (!Array.isArray(list)) return [];
     var out = [];
     for (var i = 0; i < list.length && out.length < 20; i++) {
       var c = list[i];
-      var url = c && c.provenance && typeof c.provenance.source_url === "string" ? c.provenance.source_url : "";
-      if (!/^https?:\/\//i.test(url)) continue;
-      var title = typeof c.title === "string" && c.title ? c.title.slice(0, 300) : url;
-      out.push({ title: title, url: url });
+      if (!c || typeof c !== "object") continue;
+      var url = c.provenance && typeof c.provenance.source_url === "string" ? c.provenance.source_url : "";
+      var ok = /^https?:\/\//i.test(url);
+      var title = typeof c.title === "string" && c.title ? c.title.slice(0, 300) : "";
+      if (!title && ok) title = url;
+      if (!title) continue;
+      out.push({ title: title, url: ok ? url : "" });
     }
     return out;
   }
@@ -1161,6 +1169,8 @@
       receive(d.text, d.kind === "csat_request", d.name, files);
     });
     events.addEventListener("sign_in", function (e) {
+      /* a signed-in customer is never prompted, and never told to sign in */
+      if (state.identified) return;
       var d = null;
       try {
         d = JSON.parse(e.data);
