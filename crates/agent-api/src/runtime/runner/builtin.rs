@@ -473,6 +473,7 @@ fn read_reply(reply: &str, count: usize) -> Reply {
 /// One synthesis call and its usage (`None`: no model was called, or the call ran out of time).
 /// `remind` appends the citation reminder: the second attempt after an answer that named no passage
 /// (spec 12 A9 keeps that first answer unusable, it never becomes a citation on its own).
+#[allow(clippy::too_many_arguments)]
 async fn synthesize(
     st: &AppState,
     tenant: Uuid,
