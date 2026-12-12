@@ -105,6 +105,25 @@ jobs:
       - name: start Postgres 19 (scratch server) and its roles
         run: |
           set -euo pipefail
+          # Pull with bounded retry: the Docker Hub registry gateway intermittently returns
+          # 504, and a transient pull failure must not redden a required check.
+          pull_with_retry() {
+            local image="$1" attempt delay
+            for attempt in 1 2 3; do
+              echo "docker pull $image (attempt $attempt/3)"
+              if docker pull "$image"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                if [ "$attempt" -eq 1 ]; then delay=15; else delay=30; fi
+                echo "docker pull $image failed (attempt $attempt/3); retrying in ${delay}s" >&2
+                sleep "$delay"
+              fi
+            done
+            echo "docker pull $image failed after 3 attempts" >&2
+            return 1
+          }
+          pull_with_retry postgres:19
           docker run -d --rm --name ci-pg \
             -e POSTGRES_PASSWORD=postgres \
             --shm-size=1g \
@@ -192,6 +211,26 @@ jobs:
       - name: start Postgres 19 and Redis
         run: |
           set -euo pipefail
+          # Pull with bounded retry: the Docker Hub registry gateway intermittently returns
+          # 504, and a transient pull failure must not redden a required check.
+          pull_with_retry() {
+            local image="$1" attempt delay
+            for attempt in 1 2 3; do
+              echo "docker pull $image (attempt $attempt/3)"
+              if docker pull "$image"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                if [ "$attempt" -eq 1 ]; then delay=15; else delay=30; fi
+                echo "docker pull $image failed (attempt $attempt/3); retrying in ${delay}s" >&2
+                sleep "$delay"
+              fi
+            done
+            echo "docker pull $image failed after 3 attempts" >&2
+            return 1
+          }
+          pull_with_retry "$PG_IMAGE"
+          pull_with_retry "$REDIS_IMAGE"
           docker run -d --rm --name ci-pg \
             -e POSTGRES_PASSWORD=postgres \
             --shm-size=1g \

@@ -248,27 +248,32 @@ async fn finished_test_database_is_removed_after_last_environment() {
         .await
         .expect("a reboot sharing the database keeps it alive");
     drop(other);
-    // The last environment queues this database's DROP onto the process-wide, single-threaded cleanup worker.
-    // A full-suite run can leave a deep backlog of drops, so wait on the worker's own completion signal (not
-    // wall-clock polling): the idle timeout only trips when the worker makes no progress at all, and the
-    // failure names the backlog instead of a bare elapsed deadline.
-    let removed = common::wait_for_database_removal(&name, std::time::Duration::from_secs(180))
-        .unwrap_or_else(|backlog| {
-            panic!(
-                "cleanup worker made no progress for 180 s with {backlog} queued DROP DATABASE \
-                 statement(s); {name} was never removed"
-            )
-        });
-    assert!(
-        removed,
-        "the cleanup worker's DROP DATABASE for {name} failed"
-    );
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname=$1)")
-            .bind(&name)
-            .fetch_one(&control)
-            .await
-            .unwrap();
-    assert!(!exists, "completed test database {name} removed");
+    // Removal is queued onto the process-wide cleanup workers (TestDatabase::drop). Bound the wait, but
+    // assert on the worker's own recorded outcome so a failure names the cause instead of a bare timeout:
+    // `Failed` is a per-drop error (already retried), `None` means the entry is still queued behind a burst.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname=$1)")
+                .bind(&name)
+                .fetch_one(&control)
+                .await
+                .unwrap();
+        if !exists {
+            break;
+        }
+        if let Some(common::DatabaseCleanupResult::Failed(err)) =
+            common::database_cleanup_result(&name)
+        {
+            panic!("cleanup worker failed to drop completed test database {name}: {err}");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "completed test database {name} still present 60s after the last environment dropped; \
+             cleanup worker outcome: {:?}",
+            common::database_cleanup_result(&name)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     control.close().await;
 }
