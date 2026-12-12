@@ -49,6 +49,7 @@ pub mod mcp;
 pub mod model;
 pub mod routes;
 pub mod shapes;
+pub mod surface_template;
 pub mod webhook;
 
 pub use a2ui::{
@@ -60,6 +61,7 @@ pub use model::{
     BackendError, BackendEvent, ConversationRef, InteractionRequest, InteractionResult, Message,
     Part, Party, PartyRole, Role, Scope, Usage,
 };
+pub use surface_template::SurfaceTemplate;
 
 use crate::config::{Config, InternalProvidersConfig};
 use crate::crypto::keyring::Keyring;

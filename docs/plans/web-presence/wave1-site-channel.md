@@ -87,6 +87,64 @@ Scenario: a run for another thread is refused
   Then the request is refused with 400 thread_mismatch
 ```
 
+### A5 — the producer: `surface.show` and the per-job template registry
+
+```gherkin
+@verify=surface-template-refused-catalog
+Scenario: a component outside the Basic Catalog is refused at authoring
+  Given a createSurface template whose component is "Chart"
+  When a job designer saves it to /api/jobs/{job}/surface-templates/{key}
+  Then the write is refused 422 invalid_surface_template and no row is written
+
+@verify=surface-template-refused-graph
+Scenario: a dangling child reference is refused
+  Given a template whose Column names child "cta" that no component declares
+  When the designer saves it
+  Then the write is refused, naming the dangling reference
+
+@verify=surface-show-offered
+Scenario: the assistant is offered the job's templates
+  Given a job design with template "licence_estimate" (slots seats integer required, plan enum)
+  When the assistant's tools are offered for its activity
+  Then surface.show is offered and its template input names licence_estimate and its slots
+
+@verify=surface-show-emitted
+Scenario: the model shows a declared template and the visitor's stream carries it
+  Given a web-chat conversation of that job
+  When the assistant calls surface.show {template: "licence_estimate", params: {seats: 40}}
+  Then one kind:"surface" frame is published on the conversation stream
+  And it carries one createSurface envelope whose catalogId is the Basic Catalog and whose dataModel is {seats: 40}
+
+@verify=surface-show-persisted
+Scenario: a shown surface survives a reconnect
+  Given the surface above was shown
+  Then conversation_surface holds its base envelope (stored before the frame was published)
+
+@verify=surface-show-unknown-template
+Scenario: an undeclared template key is refused, never rendered
+  Given no template "pricing_grid" exists for the job
+  When the model calls surface.show for it
+  Then the outcome is unknown_template and no frame and no row exist
+
+@verify=surface-show-invalid-params
+Scenario: a slot value outside its declared type or set is refused
+  Given licence_estimate declares seats: integer 1..2000 and plan: enum[basic, pro]
+  When the call passes "many", 5000, an undeclared key, or misses seats
+  Then the outcome is invalid_input and no frame is published
+
+@verify=surface-show-unsupported-channel
+Scenario: a conversation that is not a web chat is refused
+  Given a conversation whose customer channel is telegram
+  When surface.show is called on it
+  Then the outcome is unsupported_channel and nothing is published
+```
+
+Storage is the `rule_slot` precedent, not a new table: `job_overlay_row` object `surface_template` (migration
+0269), so Draft/Live and tenant isolation come from the existing design ledger. The Basic Catalog is vendored at
+upstream `a2ui` `f30d0c1b` (`crates/agent-api/assets/a2ui/PROVENANCE.md`). Entitlement is unchanged: `surface.show`
+is a `W` built-in and `DesignToolsets` must grant it — the deployed website job needs that grant in its platform
+template layer, which is a data step, not this repo's code.
+
 ### A4 — streaming voice with barge-in (separate lane; not this commit)
 
 ```gherkin
@@ -109,16 +167,34 @@ Scenario: speaking over playback cancels it
 
 ## Definition of done
 
-| Scenario | Evidence at completion | Verify: |
+Evidence as of 2026-12-12. A row is done only with the command and its result; the DB rows run under the test
+harness's throwaway PostgreSQL 19 (`~/.claude/scripts/cargo-guard.py cargo test -p agent-api --test all <module>`,
+interactive on m4 — the lane's gate is the PR's CI, never this loop).
+
+| Scenario | Evidence | Verify |
 |---|---|---|
-| `@verify=site-stream-replay` | to fill | `crates/agent-api/tests/site_channel.rs::stream_replays_from_cursor` |
-| `@verify=site-surface-frame` | to fill | `crates/agent-api/tests/site_channel.rs::surface_frame` |
-| `@verify=site-action-accepted` | to fill | `crates/agent-api/tests/site_action.rs::declared_action_turn` |
-| `@verify=site-action-refused` | to fill | `crates/agent-api/tests/site_action.rs::undeclared_action_refused` |
-| `@verify=site-action-malformed` | to fill | `crates/agent-api/tests/site_action.rs::malformed_action_refused` |
-| `@verify=site-action-foreign-surface` | to fill | `crates/agent-api/tests/site_action.rs::foreign_surface_refused` |
-| `@verify=site-agui-run` | to fill | `crates/agent-api/tests/site_agui.rs::run_lifecycle` |
-| `@verify=site-agui-thread-mismatch` | to fill | `crates/agent-api/tests/site_agui.rs::thread_mismatch` |
+| `@verify=site-stream-replay` | **open** — the edge replays stored surfaces before live frames; the cursor (`Last-Event-ID`) replay of `message` frames is not yet tested | — |
+| `@verify=site-surface-frame` | frame shape unit-tested (`webchat_stream::surface_frame`); no DB test of the webchat stream | `b4::events` (frame plumbing only) |
+| `@verify=site-action-accepted` | **open** — the route validates and carries the action; no DB test | — |
+| `@verify=site-action-refused` | pure (`interaction::a2ui::tests::validate_requires_a_declared_event_and_component`); route unproven | — |
+| `@verify=site-action-malformed` | pure (`interaction::a2ui::tests::action_parse_bounds`); route unproven | — |
+| `@verify=site-action-foreign-surface` | **open** — `surface::load_one` scopes by conversation; not tested | — |
+| `@verify=site-agui-run` | not started (A3) | — |
+| `@verify=site-agui-thread-mismatch` | not started (A3) | — |
+| `@verify=surface-template-refused-catalog` | `interaction::surface_template::tests::a_component_outside_the_catalog_is_refused` | unit, green |
+| `@verify=surface-template-refused-graph` | `interaction::surface_template::tests::a_dangling_child_is_refused` (+ cycle/orphan/root) | unit, green |
+| `@verify=surface-show-offered` | `b4::surface_show::the_tool_offer_names_the_jobs_templates` | unit, green |
+| `@verify=surface-show-emitted` | `b4::surface_show::a_shown_surface_is_stored_and_published` | DB, green 2026-12-12 |
+| `@verify=surface-show-persisted` | same test (the row is asserted before the frame) | DB, green 2026-12-12 |
+| `@verify=surface-show-unknown-template` | `b4::surface_show::an_undeclared_template_is_refused_and_publishes_nothing` | DB, green 2026-12-12 |
+| `@verify=surface-show-invalid-params` | `b4::surface_show::params_outside_the_schema_are_refused` | DB, green 2026-12-12 |
+| `@verify=surface-show-unsupported-channel` | `b4::surface_show::a_conversation_that_is_not_a_web_chat_is_refused` | DB, green 2026-12-12 |
+
+Run of 2026-12-12 (m4): `cargo test -p agent-api --lib surface_template` → 18 passed; `cargo test -p agent-api
+--test all b4::surface_show` → 4 passed, 1 failed on the first parallel run with `PoolTimedOut` in the harness's
+shared test-Postgres bootstrap (`tests/common/mod.rs:422`, before the test body); that test passed alone on rerun.
+On this host the harness's own Redis container bootstrap fails, so the run needs `REDIS_URL` pointing at a redis
+container (CI exports one). The lane's real gate is the PR's CI; this loop is a development aid.
 
 ## Out of scope
 
