@@ -963,7 +963,6 @@
     scrollDown();
   }
 
-  /* The answer's citations: only an http(s) title+URL pair is kept (never a script URL, never more than 20). */
   /* The sources a reply cites: a title (<= 300) plus, only when it is an http(s) one, its URL. A tenant document
      with no published page keeps its title and is shown unlinked. */
   function cleanCitations(list) {
