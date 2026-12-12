@@ -2053,9 +2053,10 @@ fn stream_answer(
                     return Some((error_event(code), None));
                 }
                 Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
-                    // Filter before deciding emptiness: a real answer can cite only platform-only sources
-                    // (`provenance: null`), which `public_citations` drops. The non-stream path filters first too,
-                    // so both must agree that "nothing survives" is the empty frame `{}`.
+                    // Filter through `public_citations` before deciding emptiness: a source with a title but no
+                    // followable URL still names a document, so only a source with neither a title nor an
+                    // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
+                    // "nothing survives" is the empty frame `{}`.
                     let public = public_citations(&citations);
                     let data = if public.is_empty() {
                         "{}".to_string()
@@ -2490,12 +2491,11 @@ mod tests {
         assert!(!s.contains("citations"), "{s}");
     }
 
-    /// The empty case when sources are present but none survives `public_citations` (platform-only hits carry
-    /// `provenance: null`, and a non-http(s) URL is unfollowable): the done frame is `{}`, never `{"citations":[]}`.
-    /// This is the exact disagreement the stream and non-stream paths had — the stream checked emptiness before
-    /// filtering.
+    /// A source whose URL cannot be followed is still a source: `public_citations` keeps the document's title
+    /// and drops only the unfollowable URL (a non-http(s) scheme or `provenance: null`). The done frame names
+    /// those documents rather than falling back to `{}`, so the visitor can see what the answer cited.
     #[tokio::test]
-    async fn an_answer_whose_sources_are_all_unfollowable_ends_with_an_empty_done() {
+    async fn an_answer_whose_sources_are_all_unfollowable_keeps_their_titles() {
         use futures_util::StreamExt;
         use http_body_util::BodyExt;
 
@@ -2517,9 +2517,15 @@ mod tests {
             .to_bytes();
         let s = String::from_utf8_lossy(&body);
         assert!(s.contains("event: done"), "{s}");
-        assert!(s.contains("{}"), "sources present but none followable: {s}");
+        assert!(s.contains(r#""title":"Fork bomb""#), "{s}");
+        assert!(s.contains(r#""title":"Platform hit""#), "{s}");
+        assert!(s.contains(r#""title":"No url at all""#), "{s}");
         assert!(
-            !s.contains("citations"),
+            !s.contains("javascript:"),
+            "an unfollowable URL is not on the wire: {s}"
+        );
+        assert!(
+            !s.contains(r#""citations":[]"#),
             "no empty citations array on the wire: {s}"
         );
     }
