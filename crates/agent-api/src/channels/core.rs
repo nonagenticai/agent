@@ -747,6 +747,9 @@ pub struct WebChatSessionReq {
     /// The host's signed known-customer assertion (B7): verified by agent-api, never stored or logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_assertion: Option<String>,
+    /// A `demo` identity binding's persona key: the platform states the customer from its own allow-list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demo_persona: Option<String>,
 }
 
 impl fmt::Debug for WebChatSessionReq {
@@ -756,6 +759,7 @@ impl fmt::Debug for WebChatSessionReq {
             .field("origin", &self.origin)
             .field("turnstile_token", &self.turnstile_token.is_some())
             .field("customer_assertion", &self.customer_assertion.is_some())
+            .field("demo_persona", &self.demo_persona)
             .finish_non_exhaustive()
     }
 }

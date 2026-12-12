@@ -17,6 +17,9 @@
  * a "Sign in" button (the binding's sign_in_url). `window.nonagenticChat.reset({identify})` drops the session and the
  * conversation and opens a fresh anonymous one (`identify: true` asks the host again); a `sign_in` event from the
  * agent shows the same button.
+ * A demo binding (`identity.mode` `demo`): the page sets `window.nonagenticChat.persona` to one of the binding's
+ * allow-listed persona keys (a slug, never an email); it is sent once per session open and a stored conversation
+ * opened under a different persona is dropped. A binding that is not in demo mode ignores it.
  * Message text is only ever set with textContent: answers render a small markdown subset (paragraphs, lists, **bold**,
  * *italic*, `code`, https links) built from DOM nodes, never parsed as HTML.
  * SW-9 attachments: as soon as a session exists a paperclip attaches up to 3 photos or PDFs. Before the conversation
@@ -129,6 +132,7 @@
             pending: pending,
             identified: s.identified === true,
             name: null,
+            persona: typeof s.persona === "string" && /^[a-z0-9-]{1,32}$/.test(s.persona) ? s.persona : null,
             signIn: typeof s.signIn === "string" && s.signIn.length <= 2048 ? s.signIn : null,
             needSignIn: s.needSignIn === true
           };
@@ -150,9 +154,19 @@
       pending: null,
       identified: false,
       name: null,
+      persona: null,
       signIn: null,
       needSignIn: false
     };
+  }
+
+  /* The host's demo persona for this page run: `window.nonagenticChat.persona`, a slug key on a binding
+   * whose identity mode allows it. It names a row in the binding's allow-list, never a customer value;
+   * a binding that is not in demo mode ignores it. */
+  function configuredPersona() {
+    var cfg = window.nonagenticChat;
+    var p = cfg && cfg.persona;
+    return typeof p === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(p) ? p : null;
   }
 
   /* The customer's first name for the greeting: text only, <= 40 chars. */
@@ -1410,6 +1424,33 @@
 
   async function openSession(token, ctx) {
     ctx = ctx || {};
+    var persona = configuredPersona();
+    if (state.persona !== persona) {
+      /* the page's demo persona changed since the stored conversation: that session was opened as another
+       * customer, so the conversation is dropped; the visitor id (and an unsent draft) stays */
+      epoch += 1;
+      closeEvents();
+      seen = {};
+      state.conv = null;
+      state.token = null;
+      state.session = null;
+      state.messages = [];
+      state.pending = null;
+      state.identified = false;
+      state.name = null;
+      state.signIn = null;
+      state.needSignIn = false;
+      state.persona = persona;
+      chips.forEach(function (c) {
+        c.cancelled = true;
+        if (c.xhr) c.xhr.abort();
+      });
+      chips = [];
+      dropBlobs();
+      renderChips();
+      save();
+      render();
+    }
     var ep = epoch;
     var res;
     try {
@@ -1421,7 +1462,8 @@
         body: JSON.stringify({
           widget_key: key,
           turnstile_token: token || undefined,
-          customer_assertion: ctx.assertion || undefined
+          customer_assertion: ctx.assertion || undefined,
+          demo_persona: persona || undefined
         })
       });
     } catch (e) {
