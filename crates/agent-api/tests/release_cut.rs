@@ -1189,3 +1189,119 @@ async fn late_registered_kind_is_not_a_change() {
         "no 0-draft cut"
     );
 }
+
+/// The lane fix: `release_hash` hashes the pins the cut compiled from. A newer tag with the SAME compiled
+/// content — the case a procedure body produces, since `procedure_version` holds tenant rows only and a base
+/// procedure lives just in its tag, outside the bundle and the design snapshot — is still a new release. Before the
+/// fix the cut answered `409 nothing_to_publish` for it, forever.
+///
+/// The first release is made live first (`nothing_to_publish_409`'s setup): the 409 branch only reads a `current`
+/// release, so without it a second cut would publish regardless of the fix.
+#[tokio::test]
+async fn adopt_newer_tag_republishes_unchanged_compiled_content() {
+    let (e, f, tok) = setup().await;
+    let head = "job/customer_care_agent";
+    let id = cut(&e, &f, &tok).await;
+    // make the cut live without T12's apply: current, released, and its ledger rows published
+    sqlx::query(
+        "UPDATE job_release SET state = 'current', released_by = $3, released_at = now() \
+          WHERE job_id = $1 AND release_id = $2",
+    )
+    .bind(f.job.job_id)
+    .bind(&id)
+    .bind(ADMIN)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE jobs SET current_release_id = $2 WHERE id = $1")
+        .bind(f.job.job_id)
+        .bind(&id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM draft_ledger WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+
+    // a newer tag of the same family with the same members (members join only in the tagging transaction)
+    let mut tx = e.owner.begin().await.unwrap();
+    let tag: (i32, String) = sqlx::query_as(
+        "SELECT version, content_hash FROM layer_tag WHERE family = $1 ORDER BY version DESC LIMIT 1",
+    )
+    .bind(head)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let newer = tag.0 + 1;
+    sqlx::query(
+        "INSERT INTO layer_tag (family, version, content_hash, note, provisional, stack, tagged_by) \
+         SELECT family, $2, content_hash, '', false, stack, 'test' FROM layer_tag \
+          WHERE family = $1 AND version = $3",
+    )
+    .bind(head)
+    .bind(newer)
+    .bind(tag.0)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO layer_tag_row (family, version, row_id) \
+         SELECT family, $2, row_id FROM layer_tag_row WHERE family = $1 AND version = $3",
+    )
+    .bind(head)
+    .bind(newer)
+    .bind(tag.0)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // the adopting cut is not refused: it mints a new release pinned to the newer tag
+    let at = selection_updated_at(&e, &f).await;
+    let (s, b) = approve(
+        &e,
+        &f,
+        &tok,
+        json!({"apply": false, "selection_seen_at": at, "adopt_pins": [head]}),
+    )
+    .await;
+    assert_ne!(
+        s,
+        StatusCode::CONFLICT,
+        "the adopting cut must not be refused: {b}"
+    );
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["created"], true, "{b}");
+    let adopted = b["release"]["id"].as_str().expect("release id").to_string();
+    assert_ne!(adopted, id, "{b}");
+    let pins: Value =
+        sqlx::query_scalar("SELECT pins FROM job_release WHERE job_id = $1 AND release_id = $2")
+            .bind(f.job.job_id)
+            .bind(&adopted)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(
+        pins.as_array().is_some_and(|ps| ps
+            .iter()
+            .any(|p| p["layer"] == head && p["version"] == newer)),
+        "the new release pins {head}@v{newer}: {pins}"
+    );
+
+    // the same pins, no adopt: the template change is invisible and the live release is still current
+    let (s, b) = approve(
+        &e,
+        &f,
+        &tok,
+        json!({"apply": false, "selection_seen_at": at}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(code(&b), "nothing_to_publish", "{b}");
+    assert_eq!(
+        count(&e, "SELECT count(*) FROM job_release WHERE job_id = $1", &f).await,
+        2
+    );
+}

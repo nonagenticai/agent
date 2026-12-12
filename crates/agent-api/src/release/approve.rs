@@ -24,8 +24,8 @@
 //! 13. with `apply`: apply the release (new or reused) in this same transaction (`release::apply::apply`).
 //!
 //! Step 7 compares like with like: a stored release's identity is recomputed NOW from what it stores
-//! (`release_hash(bundle_hash, take_snapshot(Release(id)))`), never read from `job_release.hash`, which covers only
-//! the kinds registered at that cut (a kind registered later would make every job look changed). The
+//! (`release_hash(bundle_hash, pins, take_snapshot(Release(id)))`), never read from `job_release.hash`, which covers
+//! only the kinds registered at that cut (a kind registered later would make every job look changed). The
 //! `ReleaseApproved` hooks run after the caller commits ([`crate::release::hooks`]).
 use std::collections::BTreeMap;
 
@@ -93,18 +93,37 @@ pub fn same_instant(expected: Option<&str>, at: Option<DateTime<Utc>>) -> bool {
     }
 }
 
-/// The release identity (§5): `bundle_hash(canonical {"bundle_hash", "design": [[key, snap] sorted by key]})`, each
-/// snap in its stored form (`{"v": v}` or null, so "nothing" and a JSON null differ). A design value may carry a
-/// decimal (a gate's `threshold_value`, e.g. `0.7`) while `bundle_hash` is integers-only: a non-integer number is
-/// hashed as its JSON text ([`decimals_as_text`]), as `job_design::base::gate_rule_hash` does.
-pub fn release_hash(bundle_hash_value: &str, design: &[DesignRow]) -> ApiResult<String> {
+/// The release identity (§5): `bundle_hash(canonical {"bundle_hash", "pins", "design": [[key, snap] sorted by
+/// key]})`, each snap in its stored form (`{"v": v}` or null, so "nothing" and a JSON null differ). A design value
+/// may carry a decimal (a gate's `threshold_value`, e.g. `0.7`) while `bundle_hash` is integers-only: a non-integer
+/// number is hashed as its JSON text ([`decimals_as_text`]), as `job_design::base::gate_rule_hash` does.
+///
+/// `pins` are the template tags the cut compiled FROM, `[layer, version]` sorted by layer. The bundle hashes the
+/// sections, the overlay objects, the settings, the rules and the requirements — not everything the compiler
+/// produces: a procedure's body lives only in its template tag (`procedure_version` holds tenant-authored rows
+/// only, `job_design/targets/procedures.rs:1-3`). Without the pins an adopted tag that changes only such a body
+/// compiles to the same bundle and the same design snapshot, so the cut answered `nothing_to_publish` forever and
+/// the job could never take the template change (measured on `industry_dept/it_services/msp_demo` v7 → v8,
+/// 2026-12-12). The pins are also what a release stores and what `apply` copies back into `jobs.pins`, so two cuts
+/// from different pins are two releases by definition.
+pub fn release_hash(
+    bundle_hash_value: &str,
+    pins: &[TemplatePin],
+    design: &[DesignRow],
+) -> ApiResult<String> {
     let mut rows: Vec<&DesignRow> = design.iter().collect();
     rows.sort_by(|a, b| a.key.cmp(&b.key));
     let places: Vec<Value> = rows
         .iter()
         .map(|r| json!([r.key, snap_to_json(&r.snap).map(decimals_as_text)]))
         .collect();
-    bundle_hash(&json!({"bundle_hash": bundle_hash_value, "design": places}))
+    let mut pin_list: Vec<&TemplatePin> = pins.iter().collect();
+    pin_list.sort_by(|a, b| a.layer.cmp(&b.layer));
+    let pin_list: Vec<Value> = pin_list
+        .iter()
+        .map(|p| json!([p.layer, p.version]))
+        .collect();
+    bundle_hash(&json!({"bundle_hash": bundle_hash_value, "pins": pin_list, "design": places}))
         .map_err(|e| internal(format!("the release design cannot be hashed: {e}")))
 }
 
@@ -118,6 +137,7 @@ struct TargetRow {
 struct HeadRow {
     release_id: String,
     bundle_hash: String,
+    pins: Value,
 }
 
 /// The identity of stored release `id` as of now (module docs, step 7), or `None` when the release does not store a
@@ -148,7 +168,9 @@ async fn stored_identity(
     }
     let of = DesignOf::Release(head.release_id.clone());
     let rows = design::take_snapshot(&mut *c, reg, jr, &of).await?;
-    release_hash(&head.bundle_hash, &rows).map(Some)
+    let pins: Vec<TemplatePin> = serde_json::from_value(head.pins.clone())
+        .map_err(|e| internal(format!("the release pins are unreadable: {e}")))?;
+    release_hash(&head.bundle_hash, &pins, &rows).map(Some)
 }
 
 /// 409 `tenant_suspended` when the tenant is suspended. The status is read from the row `FOR SHARE` (T11 M1 / T12
@@ -311,7 +333,7 @@ pub async fn approve(
             .bind(jr.id)
             .fetch_one(&mut *c)
             .await?;
-    let hash = release_hash(&compiled.bundle_hash, &snapshot)?;
+    let hash = release_hash(&compiled.bundle_hash, &pins, &snapshot)?;
     // the place kinds the draft ledger holds edits for (step 7: an edit of a kind a release does not store)
     let mut edited: Vec<String> = Vec::new();
     for d in design::ledger::of_job(&mut *c, &jr).await? {
@@ -322,7 +344,7 @@ pub async fn approve(
     }
     // 7
     let current = sqlx::query_as::<_, HeadRow>(
-        "SELECT release_id, bundle_hash FROM job_release WHERE job_id = $1 AND state = 'current'",
+        "SELECT release_id, bundle_hash, pins FROM job_release WHERE job_id = $1 AND state = 'current'",
     )
     .bind(jr.id)
     .fetch_optional(&mut *c)
@@ -353,7 +375,7 @@ pub async fn approve(
         ));
     }
     let newest = sqlx::query_as::<_, HeadRow>(
-        "SELECT release_id, bundle_hash FROM job_release WHERE job_id = $1 \
+        "SELECT release_id, bundle_hash, pins FROM job_release WHERE job_id = $1 \
           ORDER BY approved_at DESC, release_id DESC LIMIT 1",
     )
     .bind(jr.id)
@@ -512,34 +534,52 @@ mod tests {
         }
     }
 
+    fn pin(layer: &str, version: i32) -> TemplatePin {
+        TemplatePin {
+            layer: layer.to_string(),
+            version,
+        }
+    }
+
     #[test]
     fn release_hash_is_order_free_and_tells_nothing_from_null() {
         let b = "sha256:".to_string() + &"0".repeat(64);
+        let p = [pin("base", 1), pin("job/cc", 2)];
         let a = [row("a", Some(json!(["en"]))), row("b", None)];
         let swapped = [row("b", None), row("a", Some(json!(["en"])))];
-        let h = release_hash(&b, &a).unwrap();
+        let h = release_hash(&b, &p, &a).unwrap();
         assert!(h.starts_with("sha256:") && h.len() == 71, "{h}");
-        assert_eq!(h, release_hash(&b, &swapped).unwrap());
+        assert_eq!(h, release_hash(&b, &p, &swapped).unwrap());
         let null = [row("a", Some(json!(["en"]))), row("b", Some(Value::Null))];
-        assert_ne!(h, release_hash(&b, &null).unwrap());
+        assert_ne!(h, release_hash(&b, &p, &null).unwrap());
         let other = "sha256:".to_string() + &"1".repeat(64);
-        assert_ne!(h, release_hash(&other, &a).unwrap());
+        assert_ne!(h, release_hash(&other, &p, &a).unwrap());
+        // the pins are part of the identity: an adopted tag is a new release even when the bundle and the design
+        // snapshot are unchanged (a procedure body lives only in its tag)
+        assert_eq!(
+            h,
+            release_hash(&b, &[pin("job/cc", 2), pin("base", 1)], &a).unwrap()
+        );
+        assert_ne!(
+            h,
+            release_hash(&b, &[pin("base", 1), pin("job/cc", 3)], &a).unwrap()
+        );
         // a decimal in a design value (a gate question's threshold) hashes; equal decimals hash equally
         let dec = [row(
             "q",
             Some(json!({"threshold_value": 0.7, "n": [1, 0.25]})),
         )];
-        let d = release_hash(&b, &dec).unwrap();
+        let d = release_hash(&b, &p, &dec).unwrap();
         let same = [row(
             "q",
             Some(json!({"n": [1, 0.25], "threshold_value": 0.7})),
         )];
-        assert_eq!(d, release_hash(&b, &same).unwrap());
+        assert_eq!(d, release_hash(&b, &p, &same).unwrap());
         let other_dec = [row(
             "q",
             Some(json!({"threshold_value": 0.8, "n": [1, 0.25]})),
         )];
-        assert_ne!(d, release_hash(&b, &other_dec).unwrap());
+        assert_ne!(d, release_hash(&b, &p, &other_dec).unwrap());
     }
 
     #[test]
