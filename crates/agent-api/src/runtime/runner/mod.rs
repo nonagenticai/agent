@@ -1061,8 +1061,9 @@ impl Runner {
 
     /// `knowledge.*` (KH T7): the conversation's channel and, when the step names no question, the customer's words
     /// (the inbound message the request was qualified from, the step's `message_id`), read in one short
-    /// transaction; then [`builtin::knowledge`]. Its synthesis call is metered (`usage_event`, label
-    /// [`builtin::USAGE_LABEL`]) in its own transaction.
+    /// transaction; then [`builtin::knowledge`]. Every synthesis call is metered (`usage_event`, label
+    /// [`builtin::USAGE_LABEL`], one row per call including an uncited answer's cited-one retry) in its own
+    /// transaction.
     async fn knowledge(
         &self,
         req: &OpRequest,
@@ -1118,32 +1119,35 @@ impl Runner {
             &req.inputs,
         )
         .await;
-        if let Some(usage) = &run.usage {
+        if !run.usage.is_empty() {
             let (source, actor) = crate::runtime::assistant::usage_party(conv.as_ref());
-            let emitted = async {
-                let (mut tx, _) = self.begin().await?;
-                crate::usage::emit(
-                    &mut tx,
-                    &self.st.cfg.metering,
-                    &crate::usage::UsageEvent {
-                        job_id: Some(job.id),
-                        source,
-                        use_: builtin::USAGE_LABEL,
-                        activity: call.activity.as_deref(),
-                        conversation_id: Some(&call.conversation_id),
-                        case_id: Some(&call.case_id),
-                        actor: &actor,
-                        usage,
-                    },
-                )
-                .await?;
-                tx.commit().await?;
-                anyhow::Ok(())
-            }
-            .await;
-            if let Err(e) = emitted {
-                // the answer stands; the ledger row is the money path's to replay
-                tracing::error!(case_id = %call.case_id, error = %e, "knowledge_answer_usage_failed");
+            // one ledger row per call: an uncited first answer and its cited retry are two model calls
+            for usage in &run.usage {
+                let emitted = async {
+                    let (mut tx, _) = self.begin().await?;
+                    crate::usage::emit(
+                        &mut tx,
+                        &self.st.cfg.metering,
+                        &crate::usage::UsageEvent {
+                            job_id: Some(job.id),
+                            source,
+                            use_: builtin::USAGE_LABEL,
+                            activity: call.activity.as_deref(),
+                            conversation_id: Some(&call.conversation_id),
+                            case_id: Some(&call.case_id),
+                            actor: &actor,
+                            usage,
+                        },
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Err(e) = emitted {
+                    // the answer stands; the ledger row is the money path's to replay
+                    tracing::error!(case_id = %call.case_id, error = %e, "knowledge_answer_usage_failed");
+                }
             }
         }
         run.outcome

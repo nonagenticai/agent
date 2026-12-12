@@ -77,18 +77,19 @@ pub struct Asked<'a> {
     pub question: Option<&'a str>,
 }
 
-/// A knowledge step's outcome and the usage of its synthesis call (`None`: no model was called).
+/// A knowledge step's outcome and the usage of its synthesis calls (empty: no model was called; a
+/// cited-one retry is a second call, so every call is metered on its own).
 #[derive(Debug)]
 pub struct KnowledgeRun {
     pub outcome: OpOutcome,
-    pub usage: Option<LlmUsage>,
+    pub usage: Vec<LlmUsage>,
 }
 
 impl From<OpOutcome> for KnowledgeRun {
     fn from(outcome: OpOutcome) -> Self {
         KnowledgeRun {
             outcome,
-            usage: None,
+            usage: Vec::new(),
         }
     }
 }
@@ -270,25 +271,61 @@ pub async fn knowledge(
     if !unsearched.is_empty() {
         out.insert("unsearched_packs".into(), json!(unsearched));
     }
-    let mut usage = None;
+    let mut usage: Vec<LlmUsage> = Vec::new();
     if asked.operation == ANSWER_OP {
         let (answer, cited, how) = if hits.is_empty() {
             (String::new(), Vec::new(), "none")
         } else {
             let passages = citations::passages(&hits);
-            let (synthesis, u) =
-                synthesize(st, tenant, job, design, asked.channel, &query, &passages).await;
-            usage = u;
+            let (synthesis, u) = synthesize(
+                st,
+                tenant,
+                job,
+                design,
+                asked.channel,
+                &query,
+                &passages,
+                false,
+            )
+            .await;
+            usage.extend(u);
             match synthesis {
-                Synthesis::Answered(c) => {
-                    let text = citations::without_markers(&c, hits.len());
-                    // the model's refusal is no answer, even when it dressed it with a marker (`NO_ANSWER [1]`)
-                    if citations::is_no_answer(&text) {
-                        (String::new(), Vec::new(), "model")
-                    } else {
-                        (text, citations::cited(&c, hits.len()), "model")
+                Synthesis::Answered(c) => match read_reply(&c, hits.len()) {
+                    Reply::Refused => (String::new(), Vec::new(), "model"),
+                    Reply::Cited { text, cites } => (text, cites, "model"),
+                    // spec 12 A9: an answer that names no passage is not grounded. The model did answer
+                    // from these passages, so it is asked once more, with the citation spelled out; if
+                    // that reply names none either, the turn stays ungrounded and a person takes it.
+                    Reply::Uncited { text } => {
+                        let (again, u2) = synthesize(
+                            st,
+                            tenant,
+                            job,
+                            design,
+                            asked.channel,
+                            &query,
+                            &passages,
+                            true,
+                        )
+                        .await;
+                        usage.extend(u2);
+                        match again {
+                            Synthesis::Answered(c2) => match read_reply(&c2, hits.len()) {
+                                Reply::Cited { text, cites } => (text, cites, "model"),
+                                other => {
+                                    tracing::warn!(job = %job.key, chars = text.chars().count(),
+                                        second = ?other.label(), "knowledge_answer_uncited");
+                                    (String::new(), Vec::new(), "model")
+                                }
+                            },
+                            other => {
+                                tracing::warn!(job = %job.key, chars = text.chars().count(),
+                                    second = other.label(), "knowledge_answer_uncited");
+                                (String::new(), Vec::new(), "model")
+                            }
+                        }
                     }
-                }
+                },
                 // D109: only a job with NO chat model answers with the template over the top passage
                 Synthesis::NoModel => (citations::template_answer(&hits[0]), vec![1], "template"),
                 // a bound model that fails, refuses or runs out of time escalates (not grounded → handover)
@@ -386,7 +423,57 @@ pub enum Synthesis {
     Failed,
 }
 
+impl Synthesis {
+    /// A short label for a log line (never the text).
+    fn label(&self) -> &'static str {
+        match self {
+            Synthesis::NoModel => "no_model",
+            Synthesis::Answered(_) => "answered",
+            Synthesis::Failed => "failed",
+        }
+    }
+}
+
+/// One synthesis reply, read against the passages it was given.
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    /// The model said the passages do not answer (`NO_ANSWER`).
+    Refused,
+    /// Its answer and the passage numbers it names.
+    Cited { text: String, cites: Vec<usize> },
+    /// Real prose that names no passage: spec 12 A9 keeps it ungrounded.
+    Uncited { text: String },
+}
+
+impl Reply {
+    fn label(&self) -> &'static str {
+        match self {
+            Reply::Refused => "refused",
+            Reply::Cited { .. } => "cited",
+            Reply::Uncited { .. } => "uncited",
+        }
+    }
+}
+
+/// Read one synthesis reply: the markers removed from the text the customer reads, the passage numbers it cites,
+/// and the refusal (the model's `NO_ANSWER` is no answer even when it dressed it with a marker).
+fn read_reply(reply: &str, count: usize) -> Reply {
+    let text = citations::without_markers(reply, count);
+    if citations::is_no_answer(&text) {
+        return Reply::Refused;
+    }
+    let cites = citations::cited(reply, count);
+    if cites.is_empty() {
+        Reply::Uncited { text }
+    } else {
+        Reply::Cited { text, cites }
+    }
+}
+
 /// One synthesis call and its usage (`None`: no model was called, or the call ran out of time).
+/// `remind` appends the citation reminder: the second attempt after an answer that named no passage
+/// (spec 12 A9 keeps that first answer unusable, it never becomes a citation on its own).
+#[allow(clippy::too_many_arguments)]
 async fn synthesize(
     st: &AppState,
     tenant: Uuid,
@@ -395,6 +482,7 @@ async fn synthesize(
     channel: Option<&str>,
     question: &str,
     passages: &[Passage],
+    remind: bool,
 ) -> (Synthesis, Option<LlmUsage>) {
     let r = match resolve_chat(st, tenant, job, design).await {
         Ok(Some(r)) => r,
@@ -415,7 +503,15 @@ async fn synthesize(
             return (Synthesis::Failed, None);
         }
     };
-    let mut body = answer_body(&model.model, design, channel, question, passages);
+    let question = if remind {
+        format!(
+            "{question}\n\nYour previous reply did not cite the passages. Answer again, naming the \
+             passage each statement comes from in square brackets, for example [1]."
+        )
+    } else {
+        question.to_owned()
+    };
+    let mut body = answer_body(&model.model, design, channel, &question, passages);
     if model.internal() {
         // thinking off: its reasoning tokens would spend the budget (crate::turn::qualify::for_internal)
         body = crate::turn::qualify::for_internal(body);
@@ -574,5 +670,26 @@ mod tests {
         assert_eq!(f["offering.category"], "rugs");
         assert_eq!(f["order_id"], "RET-01");
         assert!(!f.contains_key("lines"));
+    }
+
+    #[test]
+    fn a_reply_is_read_as_cited_uncited_or_refused() {
+        // the model's own refusal is no answer, with or without a marker
+        assert_eq!(read_reply("NO_ANSWER", 1), Reply::Refused);
+        assert_eq!(read_reply("no_answer [1]", 1), Reply::Refused);
+        assert_eq!(
+            read_reply("Returns are accepted within 30 days [1].", 2),
+            Reply::Cited {
+                text: "Returns are accepted within 30 days.".into(),
+                cites: vec![1]
+            }
+        );
+        // a number outside the passages names none: A9 leaves the prose ungrounded
+        assert_eq!(
+            read_reply("Returns are accepted [3].", 2),
+            Reply::Uncited {
+                text: "Returns are accepted [3].".into()
+            }
+        );
     }
 }

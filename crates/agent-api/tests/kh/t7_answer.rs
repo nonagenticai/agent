@@ -454,7 +454,7 @@ async fn a_knowledge_reply_answers_with_a_citation_naming_layer_and_pack() {
     let run = w.answer(&d).await;
     let out = &run.outcome.output;
     assert_eq!(run.outcome.outcome_code, None, "{:?}", run.outcome.detail);
-    assert!(run.usage.is_some(), "the router call is metered");
+    assert!(!run.usage.is_empty(), "the router call is metered");
     assert_eq!(llm.bodies.lock().unwrap().len(), 1, "one model call");
 
     // the reply is the answer, not the fallback (before T7: `answer` was missing → FAQ_FALLBACK)
@@ -601,7 +601,7 @@ async fn the_chat_model_synthesises_from_one_system_message_and_its_citation_map
     let run = w.answer(&d).await;
     let out = &run.outcome.output;
     assert_eq!(run.outcome.outcome_code, None, "{:?}", run.outcome.detail);
-    let usage = run.usage.as_ref().expect("the synthesis call is metered");
+    let usage = run.usage.first().expect("the synthesis call is metered");
     assert_eq!((usage.tokens_in, usage.tokens_out), (9, 5));
     assert_eq!(out["synthesis"], "model");
     assert_eq!(out["answer"], GIFT, "the marker leaves the customer's text");
@@ -647,7 +647,8 @@ async fn the_chat_model_synthesises_from_one_system_message_and_its_citation_map
 
 /// spec 12 A9: an answer that cites no passage is not grounded — no answer, no citation — and the case escalates
 /// (the knowledge plan's success criterion fails, so the orchestrator hands over `success_criteria_unmet`); the reply
-/// never passes it off as an answer.
+/// never passes it off as an answer. The model is asked once more with the citation spelled out; a second uncited
+/// reply leaves the step exactly where A9 puts it.
 #[tokio::test]
 async fn an_uncited_answer_is_ungrounded_and_hands_over() {
     let llm = fake_llm("Probably 14 days, but I am not sure.").await;
@@ -659,6 +660,12 @@ async fn an_uncited_answer_is_ungrounded_and_hands_over() {
     assert_eq!(out["grounded"], false);
     assert_eq!(out["answer"], "");
     assert_eq!(out["citations"], json!([]));
+    assert_eq!(
+        llm.bodies.lock().unwrap().len(),
+        2,
+        "asked once more, with the citation spelled out"
+    );
+    assert_eq!(run.usage.len(), 2, "each model call is metered");
     assert_eq!(
         conditions::failed(&knowledge_checks().success_criteria, &facts(out)),
         vec![ANSWER_GROUNDED.to_owned()],
@@ -676,6 +683,43 @@ async fn an_uncited_answer_is_ungrounded_and_hands_over() {
         llm.bodies.lock().unwrap().len(),
         before,
         "nothing to answer from"
+    );
+}
+
+/// The first reply names no passage; the second, asked with the citation spelled out, does. The cited reply is
+/// the answer, and each model call is metered on its own.
+#[tokio::test]
+async fn an_uncited_answer_is_asked_once_more_and_a_cited_reply_grounds() {
+    let llm = fake_model(|body| {
+        let user = body["messages"][1]["content"].as_str().unwrap_or_default();
+        if user.contains("Your previous reply did not cite the passages") {
+            let content = format!("{RETURNS} [1]");
+            (200, content)
+        } else {
+            (200, "Returns are accepted within thirty days.".to_owned())
+        }
+    })
+    .await;
+    let w = world(Some(&llm)).await;
+    let d = w.design().await;
+    let run = w.answer(&d).await;
+    let out = &run.outcome.output;
+    assert_eq!(out["grounded"], true, "{out:?}");
+    assert_eq!(out["synthesis"], "model");
+    assert_eq!(
+        out["answer"], RETURNS,
+        "the marker leaves the customer's text"
+    );
+    assert_eq!(out["citations"][0]["cite"], 1);
+    assert_eq!(
+        llm.bodies.lock().unwrap().len(),
+        2,
+        "the reminder is a call"
+    );
+    assert_eq!(run.usage.len(), 2, "each model call is metered");
+    assert!(
+        conditions::failed(&knowledge_checks().success_criteria, &facts(out)).is_empty(),
+        "a grounded answer passes the plan's criterion"
     );
 }
 
@@ -995,7 +1039,7 @@ async fn an_unlicensed_tenant_fails_closed_instead_of_the_template() {
     let run = w.answer(&d).await;
     let out = &run.outcome.output;
     assert_eq!(run.outcome.outcome_code, None, "{:?}", run.outcome.detail);
-    assert!(run.usage.is_none(), "no model call");
+    assert!(run.usage.is_empty(), "no model call");
     assert_eq!(out["synthesis"], "failed");
     assert_eq!(out["grounded"], false);
     assert_eq!(out["answer"], "");
@@ -1758,7 +1802,7 @@ async fn a_failing_strata_fails_the_step_and_never_invents_an_answer() {
             vec![ANSWER_GROUNDED.to_owned()],
             "{status}: hands over"
         );
-        assert!(run.usage.is_none(), "{status}: no model call");
+        assert!(run.usage.is_empty(), "{status}: no model call");
         lock(&w.fake.rag).scripted.clear();
     }
     assert!(llm.bodies.lock().unwrap().is_empty(), "the model never ran");

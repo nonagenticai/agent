@@ -765,12 +765,10 @@ impl Exec<'_> {
                         &req.inputs,
                     )
                     .await;
-                    if let Some(u) = run.usage {
-                        self.answers
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(u);
-                    }
+                    self.answers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(run.usage);
                     run.outcome
                 }
                 Some("rule") => builtin::rule(self.design, variant_of(&req.operation), &req.inputs),
