@@ -248,25 +248,32 @@ async fn finished_test_database_is_removed_after_last_environment() {
         .await
         .expect("a reboot sharing the database keeps it alive");
     drop(other);
-    // Removal is queued onto the process-wide, single-threaded cleanup worker (TestDatabase::drop) which
-    // DROPs databases serially with a 15 s per-drop bound. Under a full-suite run a burst of finishes can
-    // leave a deep backlog, so the deadline here bounds the wait, not the property: the database must still
-    // be gone once the last environment drops.
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname=$1)")
-                    .bind(&name)
-                    .fetch_one(&control)
-                    .await
-                    .unwrap();
-            if !exists {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Removal is queued onto the process-wide cleanup workers (TestDatabase::drop). Bound the wait, but
+    // assert on the worker's own recorded outcome so a failure names the cause instead of a bare timeout:
+    // `Failed` is a per-drop error (already retried), `None` means the entry is still queued behind a burst.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname=$1)")
+                .bind(&name)
+                .fetch_one(&control)
+                .await
+                .unwrap();
+        if !exists {
+            break;
         }
-    })
-    .await
-    .expect("completed test database removed");
+        if let Some(common::DatabaseCleanupResult::Failed(err)) =
+            common::database_cleanup_result(&name)
+        {
+            panic!("cleanup worker failed to drop completed test database {name}: {err}");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "completed test database {name} still present 60s after the last environment dropped; \
+             cleanup worker outcome: {:?}",
+            common::database_cleanup_result(&name)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     control.close().await;
 }

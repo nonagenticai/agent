@@ -51,42 +51,121 @@ static DATABASE_GUARDS: std::sync::LazyLock<DatabaseGuards> =
     std::sync::LazyLock::new(Default::default);
 
 type CleanupRequest = (sqlx::postgres::PgConnectOptions, String);
+
+/// The cleanup worker's last recorded outcome for one database, keyed by name.
+///
+/// No entry means the request is still queued and has not been attempted yet.
+#[derive(Clone, Debug)]
+pub enum DatabaseCleanupResult {
+    Dropped,
+    Failed(String),
+}
+
+static CLEANUP_RESULTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, DatabaseCleanupResult>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The cleanup worker's last recorded outcome for `name`, or `None` while it is still queued.
+pub fn database_cleanup_result(name: &str) -> Option<DatabaseCleanupResult> {
+    CLEANUP_RESULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(name)
+        .cloned()
+}
+
+/// How many databases the process-wide cleanup drains at once.
+///
+/// A single serial worker falls behind under a full-suite run: every test finishes with a database to
+/// drop and each `DROP … WITH (FORCE)` waits on the (saturated) test server, so a burst of finishes
+/// leaves a deep backlog and a test that only waits 60 s never sees its own database dropped. A few
+/// concurrent drains keep the queue short without swamping the server.
+const CLEANUP_CONCURRENCY: usize = 4;
+/// A transient connect/drop failure (a saturated server, a lock held for a moment) is retried rather
+/// than leaking the database forever.
+const CLEANUP_ATTEMPTS: u32 = 3;
+const CLEANUP_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 struct DatabaseCleanup {
     sender: std::sync::Mutex<Option<std::sync::mpsc::Sender<CleanupRequest>>>,
-    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+async fn drop_database(admin: &sqlx::postgres::PgConnectOptions, name: &str) -> Result<(), String> {
+    use sqlx::Connection;
+    let attempt = async {
+        let mut conn = sqlx::PgConnection::connect_with(admin)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    };
+    tokio::time::timeout(CLEANUP_DROP_TIMEOUT, attempt)
+        .await
+        .map_err(|_| format!("DROP exceeded {}s", CLEANUP_DROP_TIMEOUT.as_secs()))?
 }
 
 static DATABASE_CLEANUP: std::sync::LazyLock<DatabaseCleanup> = std::sync::LazyLock::new(|| {
     let (sender, receiver) = std::sync::mpsc::channel::<CleanupRequest>();
-    let worker = std::thread::spawn(move || {
-        use sqlx::Connection;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("cleanup runtime");
-        for (admin, name) in receiver {
-            let result = rt.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(15), async move {
-                    let mut conn = sqlx::PgConnection::connect_with(&admin).await?;
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-                    )))
-                    .execute(&mut conn)
-                    .await?;
-                    Ok::<(), sqlx::Error>(())
-                })
-                .await
-            });
-            if !matches!(result, Ok(Ok(()))) {
-                eprintln!("test database cleanup failed (no connection details printed)");
+    let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+    let mut workers = Vec::with_capacity(CLEANUP_CONCURRENCY);
+    for _ in 0..CLEANUP_CONCURRENCY {
+        let receiver = std::sync::Arc::clone(&receiver);
+        workers.push(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("cleanup runtime");
+            loop {
+                // Hold the queue lock only for the receive, then release it while the DROP runs so the
+                // other workers pick up the next database concurrently.
+                let next = receiver
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                let Ok((admin, name)) = next else { break };
+                let mut last_error = String::new();
+                let mut dropped = false;
+                for attempt in 1..=CLEANUP_ATTEMPTS {
+                    match rt.block_on(drop_database(&admin, &name)) {
+                        Ok(()) => {
+                            dropped = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_error = e;
+                            if attempt < CLEANUP_ATTEMPTS {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    250 * u64::from(attempt),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let result = if dropped {
+                    DatabaseCleanupResult::Dropped
+                } else {
+                    // Safe to name the database: it is `agent_t_<pid>_…`, never a credential.
+                    eprintln!("test database cleanup failed for {name}: {last_error}");
+                    DatabaseCleanupResult::Failed(last_error)
+                };
+                CLEANUP_RESULTS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(name, result);
             }
-        }
-    });
+        }));
+    }
     // SAFETY: this callback uses only this process's cleanup queue, and cannot unwind across the C boundary.
     unsafe { libc::atexit(finish_database_cleanup) };
     DatabaseCleanup {
         sender: std::sync::Mutex::new(Some(sender)),
-        worker: std::sync::Mutex::new(Some(worker)),
+        workers: std::sync::Mutex::new(workers),
     }
 });
 
@@ -97,12 +176,13 @@ extern "C" fn finish_database_cleanup() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some(worker) = queue
-        .worker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    {
+    let workers = std::mem::take(
+        &mut *queue
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for worker in workers {
         let _ = worker.join();
     }
 }
