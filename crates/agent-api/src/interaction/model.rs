@@ -346,7 +346,12 @@ pub struct Usage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendEvent {
     Delta(String),
-    Done { usage: Option<Usage> },
+    /// The answer ended. `citations` are the `AnswerSource` JSON objects the answer cited (usually empty): a
+    /// customer channel that exposes sources (the public web chat) relays their title and `provenance.source_url`.
+    Done {
+        usage: Option<Usage>,
+        citations: Vec<serde_json::Value>,
+    },
 }
 
 /// Why a backend could not answer. The text is operator-facing (a status, a transport error), never customer text.

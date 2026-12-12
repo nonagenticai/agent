@@ -232,6 +232,10 @@
     ".md code{font-family:ui-monospace,monospace;font-size:.92em;padding:0 3px;border-radius:4px;background:rgba(127,127,127,.18)}.md a{color:inherit}" +
     ".user{align-self:flex-end;background:var(--me);color:var(--me-fg);border-bottom-right-radius:4px}" +
     ".assistant{align-self:flex-start;background:var(--them);color:var(--fg);border-bottom-left-radius:4px}" +
+    ".sources{align-self:flex-start;display:flex;flex-direction:column;gap:2px;max-width:85%;padding:6px 10px;font-size:12.5px;border-left:2px solid var(--line)}" +
+    ".sources-h{color:var(--muted);font-weight:600}" +
+    ".sources a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}" +
+    ".sources a:hover{text-decoration:underline}" +
     ".who{align-self:flex-start;margin:4px 0 -4px 4px;color:var(--muted);font-size:12px}" +
     ".empty{color:var(--muted);font-size:13px;text-align:center;margin:auto 0}" +
     ".suggests{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0}" +
@@ -486,6 +490,21 @@
     if (role === "user") b.textContent = text;
     else markdown(b, text);
     return b;
+  }
+
+  /* The answer's sources: a labelled list of links after the answer. Built with textContent and a fixed
+     target/rel; nothing here is inserted as HTML. */
+  function sourcesBox(citations) {
+    var box = el("div", "sources", { "aria-label": "Sources" });
+    var head = el("div", "sources-h");
+    head.textContent = "Sources";
+    box.appendChild(head);
+    for (var i = 0; i < citations.length; i++) {
+      var a = el("a", "source", { href: citations[i].url, target: "_blank", rel: "noopener noreferrer" });
+      a.textContent = citations[i].title;
+      box.appendChild(a);
+    }
+    return box;
   }
 
   /* The CSAT answer: five buttons that send the digit as a message. */
@@ -930,6 +949,7 @@
       var b = m.text || !refs.length ? bubble(m.role, m.text) : el("div", "msg " + (m.role === "user" ? "user" : "assistant"));
       list.appendChild(b);
       if (refs.length) b.appendChild(filesBox(refs, m.role));
+      if (m.role === "assistant" && m.citations && m.citations.length) list.appendChild(sourcesBox(m.citations));
     }
     var last = state.messages[state.messages.length - 1];
     if (last && last.csat && state.csat) list.appendChild(csatButtons());
@@ -939,8 +959,24 @@
     scrollDown();
   }
 
-  /* A new message from the other side: stored, rendered, announced once. */
-  function receive(text, csat, name, files) {
+  /* The answer's citations: only an http(s) title+URL pair is kept (never a script URL, never more than 20). */
+  function cleanCitations(list) {
+    if (!Array.isArray(list)) return [];
+    var out = [];
+    for (var i = 0; i < list.length && out.length < 20; i++) {
+      var c = list[i];
+      var url = c && c.provenance && typeof c.provenance.source_url === "string" ? c.provenance.source_url : "";
+      if (!/^https?:\/\//i.test(url)) continue;
+      var title = typeof c.title === "string" && c.title ? c.title.slice(0, 300) : url;
+      out.push({ title: title, url: url });
+    }
+    return out;
+  }
+
+  /* A new message from the other side: stored, rendered, announced once. `citations` (the answer's sources) is
+     kept on the message so its "Sources" list survives a re-render; it is only ever set with textContent. */
+  function receive(text, csat, name, files, citations) {
+    var cleaned = cleanCitations(citations);
     /* The same message can arrive twice (the POST answer and its SSE echo, or a replayed event): show it once. */
     var prev = state.messages[state.messages.length - 1];
     if (prev && prev.role === "assistant" && prev.text === text && !(files && files.length)) {
@@ -948,11 +984,16 @@
         prev.csat = true;
         save();
         render();
+      } else if (cleaned.length && !(prev.citations && prev.citations.length)) {
+        prev.citations = cleaned;
+        save();
+        render();
       }
       return;
     }
     var m = { role: "assistant", text: text };
     if (csat) m.csat = true;
+    if (cleaned.length) m.citations = cleaned;
     if (typeof name === "string" && name) m.name = name.slice(0, 80);
     if (files && files.length) m.attachments = files;
     state.messages.push(m);
@@ -1035,7 +1076,8 @@
         onDelta(frame.data.text);
         return null;
       }
-      if (frame.event === "done") return { done: true };
+      if (frame.event === "done")
+        return { done: true, citations: frame.data && Array.isArray(frame.data.citations) ? frame.data.citations : [] };
       if (frame.event === "error") return { error: (frame.data && frame.data.code) || "error" };
       return null;
     };
@@ -1517,6 +1559,7 @@
 
     var answer = null;
     var answerText = "";
+    var citations = [];
     var csat = false;
     var failure = null;
     var handled = false;
@@ -1540,6 +1583,7 @@
           state.token = r.token;
         }
         if (r && typeof r.text === "string" && r.text) answerText = r.text;
+        if (r && Array.isArray(r.citations)) citations = r.citations;
         csat = !!(r && r.kind === "csat_request");
         duplicate = !!(r && r.status === "duplicate");
         handled = true;
@@ -1554,6 +1598,7 @@
           scrollDown();
         });
         if (outcome.error) failure = { code: outcome.error, status: 200 };
+        else if (Array.isArray(outcome.citations)) citations = outcome.citations;
       }
     } catch (e) {
       failure = { code: "network", status: 0 };
@@ -1577,7 +1622,7 @@
       setStatus(messageFor(failure.code, failure.status));
     }
     save();
-    if (answerText) receive(answerText, csat);
+    if (answerText) receive(answerText, csat, undefined, undefined, citations);
     else render();
     input.focus();
     /* A resend whose first answer was lost comes back `duplicate`: the stored history holds that answer. */

@@ -34,11 +34,18 @@ pub async fn collect(
     while let Some(ev) = s.next().await {
         match ev? {
             BackendEvent::Delta(d) => text.push_str(&d),
-            BackendEvent::Done { usage } => {
+            BackendEvent::Done { usage, citations } => {
+                // A backend that reports the answer's sources (the runtime) has them ride the event; they are the
+                // reply grounding's sources. A backend that does not (an LLM passthrough) reports none.
+                let grounding =
+                    (!citations.is_empty()).then(|| crate::knowledge::analytics::ReplyGrounding {
+                        sources: citations,
+                        ..Default::default()
+                    });
                 return Ok(InteractionResult {
                     text,
                     usage,
-                    grounding: None,
+                    grounding,
                 });
             }
         }
@@ -91,7 +98,10 @@ mod tests {
         let s = stream::iter(vec![
             Ok(BackendEvent::Delta("Hel".into())),
             Ok(BackendEvent::Delta("lo".into())),
-            Ok(BackendEvent::Done { usage }),
+            Ok(BackendEvent::Done {
+                usage,
+                citations: Vec::new(),
+            }),
         ])
         .boxed();
         assert_eq!(
