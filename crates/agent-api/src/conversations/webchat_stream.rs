@@ -63,10 +63,48 @@ const FULL_RETRY_S: u64 = 5;
 pub static STREAM_SLOTS: Semaphore = Semaphore::const_new(MAX_STREAMS);
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/internal/channel/webchat/conversations/{conversation_id}/events",
-        get(events),
+    Router::new()
+        .route(
+            "/api/internal/channel/webchat/conversations/{conversation_id}/events",
+            get(events),
+        )
+        .route(
+            "/api/internal/channel/webchat/conversations/{conversation_id}/surfaces",
+            get(surfaces),
+        )
+}
+
+/// `GET …/surfaces` (edge → core): the conversation's stored A2UI surfaces, oldest first, so the customer stream can
+/// replay them before any text and an inbound action can be validated against them. Same edge key and binding check
+/// as the stream.
+async fn surfaces(
+    _k: EdgeKey,
+    State(st): State<AppState>,
+    ApiPath(conversation_id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<StreamQuery>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    internal::checked_binding(
+        &st,
+        q.binding_id,
+        CHANNEL,
+        "customer",
+        q.tenant,
+        q.job_id,
+        None,
     )
+    .await?;
+    if !on_binding(&st, &q, &conversation_id).await? {
+        return Err(ApiError::Missing(
+            "conversation_not_found",
+            "No such conversation on this binding.".into(),
+        ));
+    }
+    let rows = super::surface::load(&st, q.tenant, q.job_id, &conversation_id).await?;
+    let surfaces: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| json!({"surfaceId": row.surface_id, "operations": row.operations}))
+        .collect();
+    Ok(axum::Json(json!({"surfaces": surfaces})))
 }
 
 /// The customer-facing kind of a delivery, as the widget reads it.
@@ -166,11 +204,26 @@ pub async fn published_surface(
     s: &Scope,
     conversation_id: &str,
     cref: &ConversationRef,
+    surface_id: &str,
     payload: &serde_json::Value,
     external_id: &str,
 ) {
-    if cref.channel != CHANNEL || !payload.is_array() {
+    if cref.channel != CHANNEL || !payload.is_array() || surface_id.is_empty() {
         return;
+    }
+    // Persist first: a reconnect replays from this row, and an inbound action is validated against it. A storage
+    // failure is logged and never blocks the live frame — the visitor still sees the card, it just cannot be
+    // replayed or acted on.
+    let deleted = payload
+        .as_array()
+        .is_some_and(|ops| ops.iter().any(|op| op.get("deleteSurface").is_some()));
+    let stored = if deleted {
+        super::surface::remove(st, s.tenant, s.job_id, conversation_id, surface_id).await
+    } else {
+        super::surface::upsert(st, s.tenant, s.job_id, conversation_id, surface_id, payload).await
+    };
+    if let Err(e) = stored {
+        tracing::warn!(error = %e, "webchat_surface_store_failed");
     }
     let scope = match BusScope::new(s.tenant, s.job_key.clone(), Env::Prod) {
         Ok(scope) => scope,

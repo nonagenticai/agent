@@ -99,6 +99,7 @@ use super::core::{
 use super::edge::{EdgeState, not_available_code};
 use crate::attachments::AttachmentRef;
 use crate::error::ApiError;
+use crate::interaction::a2ui;
 use crate::interaction::collect;
 use crate::interaction::model::{
     BackendError, BackendEvent, InteractionRequest, Message, Party, Role, Scope,
@@ -1145,6 +1146,10 @@ struct WireBody {
     /// SW-9: ids of the customer's uploaded files this message carries (at most [`MAX_MESSAGE_ATTACHMENTS`]).
     #[serde(default)]
     attachments: Vec<Uuid>,
+    /// Web presence: an A2UI card action (`{surfaceId, name, sourceComponentId?, context?}`). Absent on a plain
+    /// text turn; present but malformed is a refusal, never a text turn that looks like a click happened.
+    #[serde(default)]
+    action: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1423,11 +1428,50 @@ async fn core_message(
     else {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_message_id");
     };
-    let text = b
+    let mut text = b
         .messages
         .last()
         .map(|m| m.text.clone())
         .unwrap_or_default();
+    // Web presence: a rendered card's action is validated against the surface THIS conversation stored, then carried
+    // into the turn as data (never model-authored markup). A present-but-wrong action is refused; it never degrades
+    // into a text turn that looks like a click happened.
+    if let Some(raw) = b.action.as_ref() {
+        let parsed = match a2ui::parse_action(Some(raw)) {
+            Ok(Some(action)) => action,
+            Ok(None) => return error(StatusCode::BAD_REQUEST, "a2ui_action_malformed"),
+            Err(e) => return error(StatusCode::BAD_REQUEST, e.code()),
+        };
+        let stored = match core
+            .webchat_surfaces(
+                &conversation_id,
+                HistoryScope {
+                    tenant: scope.tenant,
+                    job_id: scope.job_id,
+                    binding_id,
+                },
+            )
+            .await
+        {
+            Ok(r) => r,
+            // A conversation core does not hold cannot own the card either: the same refusal as an unknown surface.
+            Err(CoreError::Code(c)) if c == "conversation_not_found" => {
+                return error(StatusCode::BAD_REQUEST, "unknown_surface_action");
+            }
+            Err(_) => return error(StatusCode::BAD_GATEWAY, "upstream_error"),
+        };
+        let Some(surface) = stored
+            .surfaces
+            .iter()
+            .find(|s| s.surface_id == parsed.surface_id)
+        else {
+            return error(StatusCode::BAD_REQUEST, "unknown_surface_action");
+        };
+        if let Err(e) = a2ui::validate_action(&parsed, &surface.operations) {
+            return error(StatusCode::BAD_REQUEST, e.code());
+        }
+        text = a2ui::action_prompt(&parsed);
+    }
     let req = InboundReq {
         binding_id,
         kind: CHANNEL.into(),
@@ -1912,6 +1956,24 @@ async fn events(
     let open = stream::once(std::future::ready(
         Event::default().comment(SSE_OPEN_COMMENT),
     ));
+    // Web presence: replay the conversation's stored surfaces before the live frames. The live fan-out is lossy, so a
+    // card the visitor already saw comes back on reconnect, ahead of any new text. A refused read is not a failed
+    // stream: live frames still arrive.
+    let replay: Vec<Event> = match core.webchat_surfaces(&core_id, scope).await {
+        Ok(r) => r
+            .surfaces
+            .into_iter()
+            .filter(|s| !s.operations.is_empty())
+            .map(|s| {
+                Event::default().event("message").data(
+                    json!({"id": "", "kind": "surface", "text": "", "surface": s.operations})
+                        .to_string(),
+                )
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let replay = stream::iter(replay);
     let frames = match core.webchat_events(&core_id, scope).await {
         Ok(resp) => stream::unfold(Some((resp, Vec::new())), |state| async move {
             let (mut resp, mut buf) = state?;
@@ -1960,7 +2022,7 @@ async fn events(
         }
     };
     // the slot is the stream's: freed when it ends or the customer goes away
-    let frames = open.chain(frames).map(move |e| {
+    let frames = open.chain(replay).chain(frames).map(move |e| {
         let _slot = &slot;
         Ok::<_, Infallible>(e)
     });

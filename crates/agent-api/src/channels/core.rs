@@ -350,6 +350,21 @@ pub struct HistoryResp {
     pub messages: Vec<HistoryMessage>,
 }
 
+/// One stored A2UI surface (web presence): its id and its cumulative envelope list, base first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredSurface {
+    #[serde(rename = "surfaceId")]
+    pub surface_id: String,
+    pub operations: Vec<serde_json::Value>,
+}
+
+/// `GET /api/internal/channel/webchat/conversations/{id}/surfaces`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfacesResp {
+    #[serde(default)]
+    pub surfaces: Vec<StoredSurface>,
+}
+
 /// The scope of a history read (the web chat binding the conversation runs on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryScope {
@@ -690,9 +705,22 @@ impl CoreLink {
             .await
     }
 
-    /// The web chat customer stream of `conversation_id` (crate::conversations::webchat_stream): the open SSE
-    /// response, its body still to be read. No total timeout (the stream stays open); [`CALL_TIMEOUT`] bounds the
-    /// wait for its headers. A refusal is [`CoreError::Code`] (`binding_not_found`, `conversation_not_found`).
+    /// The conversation's stored A2UI surfaces (crate::conversations::webchat_stream): what the customer stream
+    /// replays on connect and what an inbound card action is validated against. A refusal is [`CoreError::Code`]
+    /// (`binding_not_found`, `conversation_not_found`).
+    pub async fn webchat_surfaces(
+        &self,
+        conversation_id: &str,
+        scope: HistoryScope,
+    ) -> Result<SurfacesResp, CoreError> {
+        let id = utf8_percent(conversation_id);
+        let path = format!(
+            "/api/internal/channel/webchat/conversations/{id}/surfaces?tenant={}&job_id={}&binding_id={}",
+            scope.tenant, scope.job_id, scope.binding_id
+        );
+        self.call(self.http.get(self.url(&path)), CALL_TIMEOUT)
+            .await
+    }
     pub async fn webchat_events(
         &self,
         conversation_id: &str,
