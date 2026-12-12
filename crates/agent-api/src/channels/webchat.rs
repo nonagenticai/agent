@@ -365,7 +365,7 @@ pub fn verify_token(key: &InternalKey, conversation_id: &str, token: &str) -> Op
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HubEvent {
     pub id: String,
-    /// `text` | `handover_notice` | `csat_request`.
+    /// `text` | `handover_notice` | `csat_request` | `surface`.
     pub kind: &'static str,
     pub text: String,
     /// The staff member's display name on a staff reply (never an email or a sub); absent otherwise.
@@ -374,6 +374,9 @@ pub struct HubEvent {
     /// SW-9: the files of a staff reply (refs only; the widget fetches the bytes through the edge).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
+    /// A2UI 1.0: the surface's cumulative envelopes on a `surface` frame. Absent on every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<serde_json::Value>,
 }
 
 /// The id of a message the edge accepted for a web chat (`/internal/deliver`): `m_` + a uuid v7.
@@ -397,6 +400,12 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
         "text" => "text",
         "handover_notice" => "handover_notice",
         "csat_request" => "csat_request",
+        // A2UI 1.0: the surface's cumulative envelopes. A frame above the cap is dropped, never forwarded as a
+        // truncated card (a widget cannot apply half a surface).
+        "surface" => match v.get("surface") {
+            Some(s) if s.is_array() && s.to_string().len() <= MAX_SURFACE_BYTES => "surface",
+            _ => return None,
+        },
         _ => return None,
     };
     // a staff reply of only files has no text
@@ -410,9 +419,12 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
                 .collect()
         })
         .unwrap_or_default();
+    let surface = (kind == "surface")
+        .then(|| v["surface"].clone())
+        .filter(serde_json::Value::is_array);
     let text = match v["text"].as_str().filter(|t| !t.is_empty()) {
         Some(t) => t,
-        None if !attachments.is_empty() => "",
+        None if !attachments.is_empty() || surface.is_some() => "",
         None => return None,
     };
     Some(HubEvent {
@@ -430,8 +442,12 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
             .filter(|n| !n.is_empty())
             .map(|n| n.chars().take(MAX_NAME_CHARS).collect()),
         attachments,
+        surface,
     })
 }
+
+/// The largest A2UI envelope list relayed on a surface frame (a card's cumulative operations, not its media).
+const MAX_SURFACE_BYTES: usize = 64 * 1024;
 
 /// The media types an attachment may have on the wire (core's re-encoded images and safe PDFs).
 const ALLOWED_MEDIA: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
@@ -2215,6 +2231,34 @@ async fn demo(State(st): State<EdgeState>, RawQuery(query): RawQuery) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_frames_pass_through_and_oversized_ones_are_dropped() {
+        let block = |surface: &str| {
+            format!(
+                "event: message\ndata: {{\"id\":\"m_1\",\"kind\":\"surface\",\"text\":\"\",\"surface\":{surface}}}"
+            )
+        };
+        let ev = upstream_event(&block(r#"[{"createSurface":{"surfaceId":"card"}}]"#)).unwrap();
+        assert_eq!(ev.kind, "surface");
+        assert_eq!(ev.text, "");
+        assert!(ev.surface.as_ref().is_some_and(|s| s.is_array()));
+        // a non-array payload is not a surface
+        assert!(upstream_event(&block("\"x\"")).is_none());
+        // an oversized envelope list is dropped, never truncated
+        let big = format!(
+            "[{{\"createSurface\":{{\"surfaceId\":\"{}\"}}}}]",
+            "x".repeat(MAX_SURFACE_BYTES)
+        );
+        assert!(upstream_event(&block(&big)).is_none());
+        // text frames still pass with no surface field
+        let text = upstream_event(
+            "event: message\ndata: {\"id\":\"m_2\",\"kind\":\"text\",\"text\":\"hello\"}",
+        )
+        .unwrap();
+        assert_eq!(text.kind, "text");
+        assert!(text.surface.is_none());
+    }
 
     #[test]
     fn sign_in_blocks_pass_through_with_a_plain_url_only() {

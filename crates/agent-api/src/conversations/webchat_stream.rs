@@ -158,6 +158,41 @@ pub async fn published_with_attachments(
     sse_hub::publish(st, &scope, s.job_id, conversation_id, EVENT, data).await;
 }
 
+/// Publish one A2UI 1.0 surface on a web chat conversation's customer stream: `{id, kind:"surface", text:"",
+/// surface:[…]}`. `payload` is the surface's cumulative envelope list (base first), which the client renders or
+/// replaces. The text is empty by design: the surface is data, never model-authored HTML.
+pub async fn published_surface(
+    st: &AppState,
+    s: &Scope,
+    conversation_id: &str,
+    cref: &ConversationRef,
+    payload: &serde_json::Value,
+    external_id: &str,
+) {
+    if cref.channel != CHANNEL || !payload.is_array() {
+        return;
+    }
+    let scope = match BusScope::new(s.tenant, s.job_key.clone(), Env::Prod) {
+        Ok(scope) => scope,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "webchat_surface_scope_invalid");
+            return;
+        }
+    };
+    let data = surface_frame(external_id, payload);
+    sse_hub::publish(st, &scope, s.job_id, conversation_id, EVENT, data).await;
+}
+
+/// The stream frame of one surface. Pure, so the wire shape is tested without a hub.
+pub fn surface_frame(external_id: &str, payload: &serde_json::Value) -> serde_json::Value {
+    let id = if external_id.is_empty() {
+        format!("m_{}", Uuid::now_v7().simple())
+    } else {
+        external_id.to_string()
+    };
+    json!({"id": id, "kind": "surface", "text": "", "surface": payload})
+}
+
 /// The binding's `settings.identity.sign_in_url` when it is a plain http(s) URL, else `None`.
 pub fn clean_sign_in_url(settings: &serde_json::Value) -> Option<String> {
     let u = settings.pointer("/identity/sign_in_url")?.as_str()?.trim();
@@ -271,6 +306,23 @@ mod tests {
         assert_eq!(wire_kind(DeliverKind::CsatRequest), "csat_request");
         assert!(sse_hub::CHAT_EVENTS.contains(&EVENT));
         assert!(sse_hub::CHAT_EVENTS.contains(&SIGN_IN_EVENT));
+    }
+
+    #[test]
+    fn a_surface_frame_is_data_with_empty_text() {
+        let payload = json!([{"createSurface": {"surfaceId": "card", "components": []}}]);
+        let frame = surface_frame("m_7", &payload);
+        assert_eq!(frame["id"], "m_7");
+        assert_eq!(frame["kind"], "surface");
+        assert_eq!(frame["text"], "");
+        assert_eq!(frame["surface"], payload);
+        // an absent id is minted, never empty (axum refuses an empty SSE id it cannot address)
+        let minted = surface_frame("", &payload);
+        assert!(
+            minted["id"]
+                .as_str()
+                .is_some_and(|i| i.starts_with("m_") && i.len() > 4)
+        );
     }
 
     #[test]

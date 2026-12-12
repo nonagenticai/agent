@@ -41,6 +41,7 @@ use futures_util::stream::{self, BoxStream};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub mod a2ui;
 pub mod apikeys;
 pub mod backend;
 pub mod llm;
@@ -50,6 +51,9 @@ pub mod routes;
 pub mod shapes;
 pub mod webhook;
 
+pub use a2ui::{
+    ActionError, SurfaceAccumulator, SurfaceAction, SurfaceSnapshot, parse_action, validate_action,
+};
 pub use backend::{InteractionBackend, Unconfigured, collect};
 pub use llm::LlmPassthrough;
 pub use model::{
