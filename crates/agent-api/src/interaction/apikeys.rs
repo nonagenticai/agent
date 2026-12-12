@@ -230,7 +230,11 @@ async fn by_key(parts: &mut Parts, st: &AppState, secret: &str) -> ApiResult<Job
         .fetch_optional(&mut *tx)
         .await?;
     let job_key: Option<String> = job.as_ref().map(|r| r.get("key"));
-    // the job's opt-in `caller_instructions` setting (jobs.settings JSON, boolean, absent = today's behaviour)
+    // The runtime contract for the job's `caller_instructions` opt-in, read live from the job row (NOT a design
+    // draft): `jobs.settings->'caller_instructions'` is a JSON boolean, and only `true` opts the job in. An absent
+    // key, `false`, or any non-boolean value means opted out (`unwrap_or(false)`). `PUT /api/jobs/{job}/settings`
+    // writes this key in force (crate::routes::release::settings), so an opted-in API key caller's own
+    // system/developer messages reach the model on the next request; otherwise they are dropped.
     let caller_instructions = job
         .as_ref()
         .and_then(|r| {
