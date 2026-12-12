@@ -35,7 +35,10 @@ impl InteractionBackend for Hello {
         stream::iter(vec![
             Ok(BackendEvent::Delta("Hel".into())),
             Ok(BackendEvent::Delta("lo".into())),
-            Ok(BackendEvent::Done { usage: None }),
+            Ok(BackendEvent::Done {
+                usage: None,
+                citations: Vec::new(),
+            }),
         ])
         .boxed()
     }

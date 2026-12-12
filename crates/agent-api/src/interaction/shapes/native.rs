@@ -196,7 +196,7 @@ impl Encoder for NativeEncoder {
                 self.text.push_str(&d);
                 vec![Frame::named("output_text.delta", &json!({"delta": d}))]
             }
-            Ok(BackendEvent::Done { usage }) => vec![Frame::named(
+            Ok(BackendEvent::Done { usage, .. }) => vec![Frame::named(
                 "interaction.completed",
                 &self.object("completed", Some(&self.text), usage),
             )],

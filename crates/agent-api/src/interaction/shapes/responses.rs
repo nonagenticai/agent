@@ -273,7 +273,7 @@ impl Encoder for ResponsesEncoder {
                     json!({"item_id": item_id, "output_index": 0, "content_index": 0, "delta": d, "logprobs": []}),
                 )]
             }
-            Ok(BackendEvent::Done { usage }) => {
+            Ok(BackendEvent::Done { usage, .. }) => {
                 let text = self.text.clone();
                 let item = self.item("completed", Some(&text));
                 let r = self.response("completed", Some(&text), usage);
