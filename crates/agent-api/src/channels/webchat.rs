@@ -1998,22 +1998,29 @@ fn public_code(e: &BackendError) -> &'static str {
 /// A citation as the public web chat relays it: the source's title and its `provenance.source_url` only. The
 /// `excerpt` (and the chunk/store identifiers) never leave the platform. A source whose URL is not `http(s)` is
 /// dropped: a visitor cannot follow it, and it is never rendered as a link.
+/// What the visitor may see of one cited source: its title (≤ 300 chars), plus the source URL when it is an
+/// http(s) one. Never the excerpt (customer data), the chunk id or the store path. A tenant's uploaded document
+/// has no published URL, so its title alone is the source the visitor is shown, unlinked.
 fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
     sources
         .iter()
         .filter_map(|s| {
-            let url = s
-                .get("provenance")
-                .and_then(|p| p.get("source_url"))
-                .and_then(serde_json::Value::as_str)?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return None;
-            }
             let title = s
                 .get("title")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or(url);
-            Some(json!({ "title": title, "provenance": { "source_url": url } }))
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let url = s
+                .get("provenance")
+                .and_then(|p| p.get("source_url"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+            let title: String = title.or(url)?.chars().take(300).collect();
+            let mut out = json!({ "title": title });
+            if let Some(url) = url {
+                out["provenance"] = json!({ "source_url": url });
+            }
+            Some(out)
         })
         .collect()
 }
@@ -2401,8 +2408,9 @@ mod tests {
 
     #[test]
     fn a_public_citation_is_its_title_and_url_only() {
-        // what the done frame may reveal: the title and the source URL. Never the excerpt (customer data), the
-        // chunk id or the store path, and never a non-http(s) link the visitor could not safely follow.
+        // what the done frame may reveal: the title and, when it is an http(s) source, the source URL. Never the
+        // excerpt (customer data), the chunk id or the store path, and never a non-http(s) link the visitor could
+        // not safely follow — such a source keeps its title, unlinked (a tenant upload has no published URL).
         let out = public_citations(&[
             json!({
                 "chunk_id": "c1",
@@ -2412,12 +2420,17 @@ mod tests {
                 "provenance": {"source_url": "https://shop.example/returns", "page": 2},
             }),
             json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
-            json!({"title": "No URL"}),
+            json!({"title": "Remote access troubleshooting"}),
+            json!({"provenance": {"source_url": "https://shop.example/no-title"}}),
+            json!({"excerpt": "no title and no url"}),
         ]);
         assert_eq!(
             out,
             vec![
-                json!({"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}})
+                json!({"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}}),
+                json!({"title": "Fork bomb"}),
+                json!({"title": "Remote access troubleshooting"}),
+                json!({"title": "https://shop.example/no-title", "provenance": {"source_url": "https://shop.example/no-title"}}),
             ]
         );
     }
