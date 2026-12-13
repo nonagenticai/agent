@@ -1423,12 +1423,13 @@ async fn core_message(
     };
     metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
     let mut kind: Option<&'static str> = None;
-    let (status, text, core_id) = match core.webchat_inbound(&req).await {
+    let (status, text, core_id, citations) = match core.webchat_inbound(&req).await {
         Ok(InboundResp::Answered {
             conversation_id,
             text,
+            citations,
             ..
-        }) => ("answered", Some(text), Some(conversation_id)),
+        }) => ("answered", Some(text), Some(conversation_id), citations),
         Ok(InboundResp::Queued {
             conversation_id,
             notice,
@@ -1439,26 +1440,29 @@ async fn core_message(
                 .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes: None }))
                 .flatten(),
             Some(conversation_id),
+            Vec::new(),
         ),
         // B13: these carry the conversation too, so the widget gets its token on every answer (a first message
         // resent after a lost answer comes back `duplicate`: with the token it opens its stream and reloads history)
         Ok(InboundResp::CsatRecorded {
             text,
             conversation_id,
-        }) => ("csat_recorded", Some(text), conversation_id),
+        }) => ("csat_recorded", Some(text), conversation_id, Vec::new()),
         // SW-6: the rating prompt; `kind` tells the widget to show its rating buttons
         Ok(InboundResp::CsatRequest {
             text,
             conversation_id,
         }) => {
             kind = Some("csat_request");
-            ("csat_request", Some(text), conversation_id)
+            ("csat_request", Some(text), conversation_id, Vec::new())
         }
-        Ok(InboundResp::Duplicate { conversation_id }) => ("duplicate", None, conversation_id),
+        Ok(InboundResp::Duplicate { conversation_id }) => {
+            ("duplicate", None, conversation_id, Vec::new())
+        }
         // only an `accept_only` call (R6) is answered `accepted`; web chat never sends one
         Ok(InboundResp::Accepted {
             conversation_id, ..
-        }) => ("accepted", None, Some(conversation_id)),
+        }) => ("accepted", None, Some(conversation_id), Vec::new()),
         Err(SeamError::Refused { code, .. }) if not_available_code(&code) => {
             return error(StatusCode::SERVICE_UNAVAILABLE, "not_available");
         }
@@ -1492,10 +1496,33 @@ async fn core_message(
         None => presented.map(|p| p.2),
     };
     let conversation_id = token.as_ref().map(|_| conversation_id);
-    Json(
-        json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token}),
-    )
+    Json(answer_body(
+        status,
+        text,
+        kind,
+        conversation_id,
+        token,
+        citations,
+    ))
     .into_response()
+}
+
+/// The edge's JSON answer on a core-linked web chat: status, text, kind and conversation token, plus the
+/// answer's citations in the visitor's shape (title and `provenance.source_url` only) when it named a document.
+fn answer_body(
+    status: &str,
+    text: Option<String>,
+    kind: Option<&str>,
+    conversation_id: Option<String>,
+    token: Option<String>,
+    citations: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token});
+    let citations = public_citations(&citations);
+    if !citations.is_empty() {
+        body["citations"] = json!(citations);
+    }
+    body
 }
 
 /// One raw (unencoded) query parameter: tokens are base64url + `.` + an id, `after_ms` digits.
@@ -2434,6 +2461,40 @@ mod tests {
                 json!({"title": "https://shop.example/no-title", "provenance": {"source_url": "https://shop.example/no-title"}}),
             ]
         );
+    }
+
+    /// The core-linked edge answers the widget with JSON; the answer's citations must survive that last hop in
+    /// the visitor's shape (title + `provenance.source_url`, nothing else), and an answer that cited no
+    /// document must not grow an empty `citations` key.
+    #[test]
+    fn a_core_answered_body_carries_the_public_citations() {
+        let body = answer_body(
+            "answered",
+            Some("Here are the steps".into()),
+            None,
+            Some("c-1".into()),
+            Some("t".into()),
+            vec![
+                json!({"title": "Remote access troubleshooting", "excerpt": "customer data"}),
+                json!({"title": "Runsheet", "provenance": {"source_url": "https://shop.example/runsheet"}}),
+                json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
+                json!({}),
+            ],
+        );
+        assert_eq!(body["status"], "answered");
+        assert_eq!(body["text"], "Here are the steps");
+        assert_eq!(body["conversation_id"], "c-1");
+        assert_eq!(
+            body["citations"],
+            json!([
+                {"title": "Remote access troubleshooting"},
+                {"title": "Runsheet", "provenance": {"source_url": "https://shop.example/runsheet"}},
+                {"title": "Fork bomb"},
+            ])
+        );
+        assert!(!body.to_string().contains("excerpt"), "{body}");
+        let none = answer_body("queued", None, None, None, None, Vec::new());
+        assert!(none.get("citations").is_none(), "{none}");
     }
 
     #[tokio::test]

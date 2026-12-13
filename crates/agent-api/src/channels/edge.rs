@@ -1278,6 +1278,7 @@ mod tests {
             conversation_id: "c-1".into(),
             case_id: "CASE-1".into(),
             text: "hi".into(),
+            citations: Vec::new(),
         });
         assert_eq!(
             outbound_of(k, answered),
