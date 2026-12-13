@@ -13,7 +13,8 @@
 //!                                 or metered again (R-03)
 //!                                 (`Authorization: Bearer <session_token>`; required on a core binding, B13)
 //! OPTIONS /api/webchat/messages   CORS preflight (exact allow-listed origins, no cookies)
-//! GET     /webchat/widget.js      the embeddable widget
+//! GET     /webchat/widget.js      the embeddable widget's stable URL: 302 to the versioned file
+//! GET     /webchat/widget/<version>.js  the widget bytes, `immutable` (the version is their sha256)
 //! GET     /webchat/demo?key=wk_…  a page embedding the widget for one configured key (the owner's live test);
 //!                                 `#assertion=<jwt>` in its fragment (an admin test as a known customer, minted by
 //!                                 core's `…/channel-bindings/{id}/test-session`) is handed to the widget by demo.js
@@ -75,7 +76,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CACHE_CONTROL,
-    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN,
+    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, ORIGIN,
     REFERRER_POLICY, RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -489,6 +490,9 @@ pub struct WebChat {
     /// The allow-list plus the edge's own origin.
     origins: BTreeSet<String>,
     widget_js: Bytes,
+    /// The short hash of the SERVED bytes (`widget_js` after the public URL is substituted): the
+    /// version in `/webchat/widget/<version>.js`. Per instance, because the bytes carry the URL.
+    widget_version: String,
     /// Per-process salt for the IP keys (a bare sha256 of an IPv4 address is trivially reversed).
     salt: [u8; 16],
     /// `WEBCHAT_IP_HASH_SALT` (stable across restarts, so agent-api's durable per-IP limits hold).
@@ -537,10 +541,12 @@ impl WebChat {
         let mut origins = cfg.allowed_origins.clone();
         origins.insert(cfg.public_url.clone());
         let widget_js = Bytes::from(WIDGET_JS.replace(PUBLIC_URL_PLACEHOLDER, &cfg.public_url));
+        let widget_version = widget_version_of(&widget_js);
         Self {
             cfg,
             origins,
             widget_js,
+            widget_version,
             salt: uuid::Uuid::new_v4().into_bytes(),
             ip_hash_salt: std::env::var("WEBCHAT_IP_HASH_SALT")
                 .ok()
@@ -796,6 +802,7 @@ pub fn routes() -> Router<EdgeState> {
         .route("/api/webchat/conversations/{id}/events", get(events))
         .route("/api/webchat/conversations/{id}/messages", get(history))
         .route("/webchat/widget.js", get(widget_js))
+        .route("/webchat/widget/{file}", get(widget_js_versioned))
         .route("/webchat/demo", get(demo))
         .route("/webchat/demo.js", get(demo_js))
 }
@@ -2155,18 +2162,58 @@ fn stream_answer(
         .into_response()
 }
 
+/// The version in the widget's immutable URL: the first 8 hex of the served bytes' sha256. A fix
+/// changes the bytes, so the version changes and every embedder fetches the new file on its next
+/// load — the redirect is what makes a long cache safe.
+fn widget_version_of(js: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(js))[..8].to_string()
+}
+
+impl WebChat {
+    /// The versioned URL's stem (`/webchat/widget/<version>.js`).
+    fn widget_path(&self) -> String {
+        format!("/webchat/widget/{}.js", self.widget_version)
+    }
+}
+
+/// `/webchat/widget.js`: the stable install URL every embedder keeps in its markup. It is a 302 to
+/// the versioned file rather than the bytes: measured 2026-12-13, Cloudflare served this URL with
+/// `max-age=14400` over an origin `no-cache`, so a returning visitor kept the old widget for hours
+/// and an origin header cannot override Cloudflare's edge/browser TTL rules. The redirect is
+/// `no-cache`, and the versioned target it names is immutable — a fix reaches every visitor on the
+/// next page load, while an unchanged build is served from cache.
 async fn widget_js(State(st): State<EdgeState>) -> Response {
     let Some(wc) = st.webchat.as_deref() else {
         return not_configured();
     };
+    match HeaderValue::from_str(&wc.widget_path()) {
+        Ok(location) => (
+            StatusCode::FOUND,
+            [
+                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (LOCATION, location),
+            ],
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
+/// `/webchat/widget/<version>.js`: the bytes, cacheable for a year because the URL names them.
+/// Any other version (a stale embedder after a roll, a typo) is 404, never the current bytes under
+/// a stale name.
+async fn widget_js_versioned(State(st): State<EdgeState>, Path(file): Path<String>) -> Response {
+    let Some(wc) = st.webchat.as_deref() else {
+        return not_configured();
+    };
+    if file != format!("{}.js", wc.widget_version) {
+        return error(StatusCode::NOT_FOUND, "not_found");
+    }
     (
         [
             (CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            // `no-cache`, not a TTL: a widget fix must reach a returning visitor on their next load. Measured
-            // 2026-12-13: Cloudflare served this URL with `max-age=14400` over an origin `max-age=300`, so a
-            // visitor kept the old widget for hours. `no-cache` makes every use revalidate (a 304 when the bytes
-            // are unchanged).
-            (CACHE_CONTROL, "no-cache"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
             (X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         wc.widget_js.clone(),
@@ -2287,6 +2334,16 @@ async fn demo(State(st): State<EdgeState>, RawQuery(query): RawQuery) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_widget_version_is_eight_hex_and_moves_with_the_bytes() {
+        let v = widget_version_of(b"console.log(1)");
+        assert_eq!(v.len(), 8);
+        assert!(v.chars().all(|c| c.is_ascii_hexdigit()));
+        // same bytes, same version; one byte more, another version
+        assert_eq!(v, widget_version_of(b"console.log(1)"));
+        assert_ne!(v, widget_version_of(b"console.log(2)"));
+    }
 
     #[test]
     fn sign_in_blocks_pass_through_with_a_plain_url_only() {
