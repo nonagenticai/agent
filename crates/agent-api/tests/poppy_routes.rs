@@ -662,6 +662,156 @@ async fn tasks_name_the_feedback_endpoint_and_a_report_is_filed() {
 }
 
 #[tokio::test]
+async fn a_handoff_queues_exactly_one_item_and_its_request_replays() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let conv = start_conversation(
+        &e,
+        &root,
+        &delegated,
+        "req-handoff-0000000001",
+        "I need a person",
+    )
+    .await;
+
+    let path = format!("/poppy/conversations/{conv}/handoff");
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &path);
+    let (s, body) = call(
+        &e.app,
+        "POST",
+        &path,
+        &jwt,
+        Some(json!({"id": "handoff-req-0000000001"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["conversation_id"], conv, "{body}");
+
+    let (case_id, state): (String, String) = sqlx::query_as(
+        "SELECT case_id, state FROM agent_handover_items WHERE conversation_id = $1",
+    )
+    .bind(&conv)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert!(!case_id.is_empty());
+    assert_eq!(state, "queued");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM agent_handover_items WHERE conversation_id = $1")
+            .bind(&conv)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    let handoff: Option<String> = sqlx::query_scalar(
+        "SELECT body->>'handoff' FROM poppy_event \
+          WHERE conversation_id = $1 AND kind = 'state' ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&conv)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(handoff.as_deref(), Some("pending"));
+
+    // the same request id and body replays the original answer and queues nothing again
+    let (s, replayed) = call(
+        &e.app,
+        "POST",
+        &path,
+        &jwt,
+        Some(json!({"id": "handoff-req-0000000001"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{replayed}");
+    assert_eq!(replayed, body);
+    // a second handoff with a new id while one is open is accepted and still queues one item
+    let (s, again) = call(
+        &e.app,
+        "POST",
+        &path,
+        &jwt,
+        Some(json!({"id": "handoff-req-0000000002"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{again}");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM agent_handover_items WHERE conversation_id = $1")
+            .bind(&conv)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn a_handoff_cancel_before_a_person_joins_returns_it_to_the_agent() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let conv = start_conversation(
+        &e,
+        &root,
+        &delegated,
+        "req-cancel-0000000001",
+        "I need a person",
+    )
+    .await;
+
+    let handoff = format!("/poppy/conversations/{conv}/handoff");
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &handoff);
+    let (s, body) = call(
+        &e.app,
+        "POST",
+        &handoff,
+        &jwt,
+        Some(json!({"id": "cancel-handoff-0000000001"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+
+    let cancel = format!("/poppy/conversations/{conv}/handoff/cancel");
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &cancel);
+    let (s, body) = call(
+        &e.app,
+        "POST",
+        &cancel,
+        &jwt,
+        Some(json!({"id": "cancel-req-0000000001"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["conversation_id"], conv, "{body}");
+
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM agent_handover_items WHERE conversation_id = $1 ORDER BY queued_at DESC LIMIT 1",
+    )
+    .bind(&conv)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "returned_to_agent");
+    let mode: Option<String> =
+        sqlx::query_scalar("SELECT mode FROM conversation_control WHERE conversation_id = $1")
+            .bind(&conv)
+            .fetch_optional(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(mode.as_deref(), Some("agent"));
+    let handoff: Option<String> = sqlx::query_scalar(
+        "SELECT body->>'handoff' FROM poppy_event \
+          WHERE conversation_id = $1 AND kind = 'state' ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&conv)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(handoff.as_deref(), Some("none"));
+}
+
+#[tokio::test]
 async fn the_sweep_drops_expired_replay_rows_and_old_request_records() {
     let e = common::env().await;
     let (tenant, job) = {

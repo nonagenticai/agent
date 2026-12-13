@@ -15,8 +15,6 @@ use super::conversations::{caller_for, limited, network, no_store, read_body};
 use super::error::{PoppyError, PoppyResult};
 use crate::state::AppState;
 
-const RATE_WINDOW_S: i32 = 600;
-
 /// `GET /poppy/tasks` (§9.1): the feedback endpoint and nothing else. Session-authenticated.
 pub async fn tasks(
     State(st): State<AppState>,

@@ -63,6 +63,14 @@ pub fn routes() -> Router<AppState> {
             get(conversations::events),
         )
         .route(
+            "/poppy/conversations/{id}/handoff",
+            post(conversations::handoff),
+        )
+        .route(
+            "/poppy/conversations/{id}/handoff/cancel",
+            post(conversations::handoff_cancel),
+        )
+        .route(
             "/poppy/conversations/{id}/close",
             post(conversations::close),
         )

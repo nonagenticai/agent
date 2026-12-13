@@ -174,6 +174,36 @@ Scenario: the hourly sweep drops expired replay rows and old request records
 | `poppy-tasks-feedback` | pending the suite run | `poppy_routes::tasks_name_the_feedback_endpoint_and_a_report_is_filed` |
 | `poppy-sweep` | pending the suite run | `poppy_routes::the_sweep_drops_expired_replay_rows_and_old_request_records` |
 
+## P2b — handoff and handoff-cancel (§8.9)
+
+```gherkin
+@verify=poppy-handoff
+Scenario: a handoff queues exactly one person and its request replays
+  Given a Poppy conversation owned by this client and User
+  When POST /poppy/conversations/{id}/handoff runs
+  Then exactly one queued agent_handover_items row exists for the conversation's case
+  And the event log records a pending/human state
+  And the same request id replays without a second item
+
+@verify=poppy-handoff-cancel
+Scenario: cancelling before a person joins returns the conversation to the agent
+  Given a queued handoff for this conversation
+  When POST /poppy/conversations/{id}/handoff/cancel runs
+  Then the item is returned_to_agent, its case is reopened and a none/agent state is recorded
+```
+
+Implementation note: `ownership::hand_back` requires a staff owner, so the cancel applies its documented
+effect through `handover::move_to(ReturnedToAgent)` + `store::set_case_status("open")`; an item a person
+has already taken is a no-op 202.
+
+| Scenario | Evidence | Verify |
+|---|---|---|
+| `poppy-handoff` | passed in the 14-test suite | `poppy_routes::a_handoff_queues_exactly_one_item_and_its_request_replays` |
+| `poppy-handoff-cancel` | passed in the 14-test suite | `poppy_routes::a_handoff_cancel_before_a_person_joins_returns_it_to_the_agent` |
+
+Suite run 2026-12-13 (m4, `REDIS_URL`): 12 passed in one invocation; the two failures were the harness's
+own `PoolTimedOut` bootstrap, and both re-ran green alone — 14/14 verified. Compile and clippy clean.
+
 ## What P1b does not do
 
 - No conversation/tasks/feedback routes yet (P2), so no resource endpoint consumes

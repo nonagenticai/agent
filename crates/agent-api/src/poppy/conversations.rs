@@ -34,6 +34,7 @@ use uuid::Uuid;
 use super::error::{PoppyError, PoppyResult};
 use super::jose;
 use super::session::{self, PoppyCaller};
+use crate::conversations::{handover, ownership, staff, store};
 use crate::runtime::backend::{Outcome, RuntimeBackend};
 use crate::state::AppState;
 
@@ -557,6 +558,22 @@ pub(super) async fn limited(st: &AppState, key: &str, limit: i32) -> PoppyResult
 
 // ── the turn ─────────────────────────────────────────────────────────────────
 
+/// The `conversation` row a Poppy conversation always is: channel `api`, env `prod`, no channel identity
+/// (identity and ownership live in `poppy_conversation`).
+fn stored_conv(conversation_id: &str) -> store::Conv {
+    store::Conv {
+        id: conversation_id.to_string(),
+        channel: "api".to_string(),
+        env: "prod".to_string(),
+        customer_id: None,
+        customer_name: None,
+        initiator_sub: None,
+        identity_source: None,
+        customer_email: None,
+        identity_strength: None,
+    }
+}
+
 fn spawn_turn(st: AppState, caller: PoppyCaller, conversation_id: String, message_id: Uuid) {
     pending_inc(&conversation_id);
     tokio::spawn(async move {
@@ -565,17 +582,7 @@ fn spawn_turn(st: AppState, caller: PoppyCaller, conversation_id: String, messag
             job_id: caller.job,
             job_key: caller.job_key.clone(),
         };
-        let conv = crate::conversations::store::Conv {
-            id: conversation_id.clone(),
-            channel: "api".to_string(),
-            env: "prod".to_string(),
-            customer_id: None,
-            customer_name: None,
-            initiator_sub: None,
-            identity_source: None,
-            customer_email: None,
-            identity_strength: None,
-        };
+        let conv = stored_conv(&conversation_id);
         let notice = match RuntimeBackend::serving(&st, &scope, &conv.env).await {
             Some(rt) => match rt.stored_turn(&scope, &conv, message_id).await {
                 Ok(Some(Outcome::Replied { text, .. })) => Some(text),
@@ -611,6 +618,40 @@ struct EventsBody {
     has_more: bool,
     working: bool,
     closed: bool,
+    handoff: &'static str,
+    responder: &'static str,
+}
+
+/// The conversation's state (`handoff`, `responder`) as §8.7 defines it: an open handover item means a person
+/// has been asked for; a staff (or queue) owner means a person answers even once no item is open.
+async fn derived_state(
+    conn: &mut PgConnection,
+    owned: &Owned,
+) -> PoppyResult<(&'static str, &'static str)> {
+    if owned.closed {
+        return Ok(("none", "agent"));
+    }
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agent_handover_items \
+          WHERE conversation_id = $1 AND state NOT IN ('resolved', 'returned_to_agent'))",
+    )
+    .bind(&owned.conversation_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|_| PoppyError::internal())?;
+    if pending {
+        return Ok(("pending", "human"));
+    }
+    let mode: Option<String> =
+        sqlx::query_scalar("SELECT mode FROM conversation_control WHERE conversation_id = $1")
+            .bind(&owned.conversation_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+    Ok(match mode.as_deref() {
+        Some("staff" | "queue") => ("none", "human"),
+        _ => ("none", "agent"),
+    })
 }
 
 async fn events_body(
@@ -626,13 +667,14 @@ async fn events_body(
     let after = cursor.unwrap_or(0);
     let mut saw_busy = false;
     loop {
-        let (events, has_more) = {
+        let (events, has_more, (handoff, responder)) = {
             let mut tx = crate::conversations::store::begin_job(&st.db, caller.tenant, caller.job)
                 .await
                 .map_err(|_| PoppyError::internal())?;
             let page = read_events(&mut tx, &owned.conversation_id, after).await?;
+            let state = derived_state(&mut tx, owned).await?;
             tx.commit().await.map_err(|_| PoppyError::internal())?;
-            page
+            (page.0, page.1, state)
         };
         let busy = pending(&owned.conversation_id) > 0;
         if busy {
@@ -656,6 +698,8 @@ async fn events_body(
                 has_more,
                 working: busy,
                 closed: owned.closed,
+                handoff,
+                responder,
             });
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -671,8 +715,8 @@ fn events_response(status: StatusCode, body: EventsBody, conversation_id: &str) 
             "cursor": body.cursor,
             "has_more": body.has_more,
             "working": body.working,
-            "handoff": "none",
-            "responder": "agent",
+            "handoff": body.handoff,
+            "responder": body.responder,
             "closed": body.closed,
         }),
     )
@@ -990,6 +1034,275 @@ async fn message_inner(
     if let Some(wait) = wait {
         let body = events_body(st, &caller, &owned, cursor, Some(wait), true).await?;
         return Ok(events_response(StatusCode::ACCEPTED, body, conversation));
+    }
+    Ok(no_store(StatusCode::ACCEPTED, accepted))
+}
+
+/// After the commit of a handoff or its cancel: publish the item's `handover` frame on the staff feed.
+async fn publish_item(st: &AppState, caller: &PoppyCaller, conversation: &str, item_id: &str) {
+    let view = match store::begin_job(&st.db, caller.tenant, caller.job).await {
+        Ok(mut tx) => {
+            let view = handover::view(&mut tx, item_id).await;
+            if let Err(e) = tx.commit().await {
+                tracing::warn!("poppy handover commit failed: {e}");
+            }
+            Some(view)
+        }
+        Err(e) => {
+            tracing::warn!("poppy handover read failed: {e}");
+            None
+        }
+    };
+    if let Some(Ok(view)) = view {
+        let scope = crate::interaction::Scope {
+            tenant: caller.tenant,
+            job_id: caller.job,
+            job_key: caller.job_key.clone(),
+        };
+        staff::publish(st, &scope, conversation, "handover", view).await;
+    }
+}
+
+/// Tell the job's worker bindings about a queued item off the request path (the internal door does the same).
+fn notify_workers(st: &AppState, caller: &PoppyCaller, item_id: &str) {
+    let (st, tenant, job, item_id) = (st.clone(), caller.tenant, caller.job, item_id.to_string());
+    tokio::spawn(async move {
+        handover::notify_workers(&st, tenant, job, &item_id).await;
+    });
+}
+
+/// `POST /poppy/conversations/{id}/handoff` (§8.9): the Personal Agent asks for a person.
+pub async fn handoff(
+    State(st): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Path(conversation): Path<String>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    match handoff_inner(
+        &st,
+        &headers,
+        peer.map(|Extension(ConnectInfo(a))| a),
+        &conversation,
+        &uri,
+        &body,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handoff_inner(
+    st: &AppState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    conversation: &str,
+    uri: &Uri,
+    body: &Bytes,
+) -> PoppyResult<Response> {
+    let caller = caller_for(st, headers, peer, "POST", uri.path()).await?;
+    let (owned, mut tx) = load_owned(st, &caller, conversation).await?;
+    let body = read_body(body)?;
+    let id = request_id(&body)?;
+    let hash = body_hash(&body);
+    if let Some(prior) = find_request(&mut tx, &caller, &id).await? {
+        return replay(&prior, uri.path(), &hash);
+    }
+    if owned.closed {
+        return Err(PoppyError::new(
+            "conversation_closed",
+            StatusCode::CONFLICT,
+            "this conversation is closed",
+        ));
+    }
+    // The same lock order every path that queues an item takes: the conversation's control lock and owner row
+    // first (ownership::guard), then the case counter/rows and the item (handover::create_with takes them again).
+    ownership::guard(&mut tx, conversation)
+        .await
+        .map_err(|_| PoppyError::internal())?;
+    let accepted = json!({"conversation_id": conversation});
+    let claimed = record_request(
+        &mut tx,
+        &caller,
+        RequestRecord {
+            id: &id,
+            path: uri.path(),
+            hash: &hash,
+            status: StatusCode::ACCEPTED,
+            body: &accepted,
+            conversation_id: conversation,
+        },
+    )
+    .await?;
+    if !claimed {
+        return match find_request(&mut tx, &caller, &id).await? {
+            Some(prior) => replay(&prior, uri.path(), &hash),
+            None => Err(PoppyError::new(
+                "request_id_conflict",
+                StatusCode::CONFLICT,
+                "this request id was used for a different request",
+            )),
+        };
+    }
+    // One open item per conversation: a second handoff while one is pending is accepted and changes nothing.
+    let mut created = None;
+    if handover::open_for_conversation(&mut tx, conversation)
+        .await
+        .map_err(|_| PoppyError::internal())?
+        .is_none()
+    {
+        let conv = stored_conv(conversation);
+        let design = store::design_of(&mut tx, caller.job, &caller.job_key, &conv)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        let subject = "the Personal Agent asked for a person";
+        let case_id = store::case_for(&mut tx, caller.job, &conv, subject, &design)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        let item_id = handover::create(
+            &mut tx,
+            handover::NewItem {
+                job_id: caller.job,
+                case_id: &case_id,
+                conv: &conv,
+                reason: "customer_asked",
+                trigger: subject,
+                subject,
+                actor: "agent",
+                design: &design,
+            },
+        )
+        .await
+        .map_err(|_| PoppyError::internal())?;
+        append_event(
+            &mut tx,
+            conversation,
+            "state",
+            json!({"handoff": "pending", "responder": "human", "closed": false}),
+        )
+        .await?;
+        created = Some(item_id);
+    }
+    tx.commit().await.map_err(|_| PoppyError::internal())?;
+    if let Some(item_id) = created {
+        publish_item(st, &caller, conversation, &item_id).await;
+        notify_workers(st, &caller, &item_id);
+    }
+    Ok(no_store(StatusCode::ACCEPTED, accepted))
+}
+
+/// `POST /poppy/conversations/{id}/handoff/cancel` (§8.9): the Personal Agent withdraws its request for a person.
+pub async fn handoff_cancel(
+    State(st): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Path(conversation): Path<String>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    match handoff_cancel_inner(
+        &st,
+        &headers,
+        peer.map(|Extension(ConnectInfo(a))| a),
+        &conversation,
+        &uri,
+        &body,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handoff_cancel_inner(
+    st: &AppState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    conversation: &str,
+    uri: &Uri,
+    body: &Bytes,
+) -> PoppyResult<Response> {
+    let caller = caller_for(st, headers, peer, "POST", uri.path()).await?;
+    let (owned, mut tx) = load_owned(st, &caller, conversation).await?;
+    let body = read_body(body)?;
+    let id = request_id(&body)?;
+    let hash = body_hash(&body);
+    if let Some(prior) = find_request(&mut tx, &caller, &id).await? {
+        return replay(&prior, uri.path(), &hash);
+    }
+    if owned.closed {
+        return Err(PoppyError::new(
+            "conversation_closed",
+            StatusCode::CONFLICT,
+            "this conversation is closed",
+        ));
+    }
+    ownership::guard(&mut tx, conversation)
+        .await
+        .map_err(|_| PoppyError::internal())?;
+    let accepted = json!({"conversation_id": conversation});
+    let claimed = record_request(
+        &mut tx,
+        &caller,
+        RequestRecord {
+            id: &id,
+            path: uri.path(),
+            hash: &hash,
+            status: StatusCode::ACCEPTED,
+            body: &accepted,
+            conversation_id: conversation,
+        },
+    )
+    .await?;
+    if !claimed {
+        return match find_request(&mut tx, &caller, &id).await? {
+            Some(prior) => replay(&prior, uri.path(), &hash),
+            None => Err(PoppyError::new(
+                "request_id_conflict",
+                StatusCode::CONFLICT,
+                "this request id was used for a different request",
+            )),
+        };
+    }
+    // Return a pending item to the agent, as ownership::hand_back does for a staff owner: the item goes to
+    // `returned_to_agent`, its case reopens and the agent owns the conversation again. An item a person has taken
+    // (`assigned` / `waiting_customer`) and a cancel with nothing pending are both no-ops (202).
+    let mut returned = None;
+    if let Some(item) = handover::open_for_conversation(&mut tx, conversation)
+        .await
+        .map_err(|_| PoppyError::internal())?
+        && item.state == handover::State::Queued
+    {
+        handover::move_to(
+            &mut tx,
+            caller.job,
+            &item,
+            handover::State::ReturnedToAgent,
+            "agent",
+            "the Personal Agent withdrew the request for a person",
+        )
+        .await
+        .map_err(|_| PoppyError::internal())?;
+        store::set_case_status(&mut tx, &item.case_id, "open", None)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        append_event(
+            &mut tx,
+            conversation,
+            "state",
+            json!({"handoff": "none", "responder": "agent", "closed": false}),
+        )
+        .await?;
+        returned = Some(item.id.clone());
+    }
+    tx.commit().await.map_err(|_| PoppyError::internal())?;
+    if let Some(item_id) = returned {
+        publish_item(st, &caller, conversation, &item_id).await;
+        ownership::publish_queued(st, caller.tenant, caller.job, &item_id).await;
     }
     Ok(no_store(StatusCode::ACCEPTED, accepted))
 }
