@@ -1303,10 +1303,14 @@ async fn handle_message(
     {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_attachments");
     }
+    // A card click is a turn of its own: the visitor posts the surface action with no typed text, and the
+    // action's typed context becomes the turn's text below. Any other empty turn is still refused.
+    let has_action = b.action.as_ref().is_some_and(|v| !v.is_null());
     let last_ok = b
         .messages
         .last()
-        .is_some_and(|m| m.role == "user" && !m.text.trim().is_empty());
+        .is_some_and(|m| m.role == "user" && !m.text.trim().is_empty())
+        || has_action;
     if !last_ok {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_messages");
     }
@@ -1436,6 +1440,12 @@ async fn core_message(
     // Web presence: a rendered card's action is validated against the surface THIS conversation stored, then carried
     // into the turn as data (never model-authored markup). A present-but-wrong action is refused; it never degrades
     // into a text turn that looks like a click happened.
+    // The store is keyed by agent-api's conversation id; the widget's own id is the `<core id>~<binding>` half of the
+    // presented token. Without a token no surface can exist yet.
+    let action_conversation: &str = presented
+        .as_ref()
+        .and_then(|p| p.1.rsplit_once('~').map(|(core, _)| core))
+        .unwrap_or(conversation_id.as_str());
     if let Some(raw) = b.action.as_ref() {
         let parsed = match a2ui::parse_action(Some(raw)) {
             Ok(Some(action)) => action,
@@ -1444,7 +1454,7 @@ async fn core_message(
         };
         let stored = match core
             .webchat_surfaces(
-                &conversation_id,
+                action_conversation,
                 HistoryScope {
                     tenant: scope.tenant,
                     job_id: scope.job_id,
@@ -1974,7 +1984,13 @@ async fn events(
         Err(_) => Vec::new(),
     };
     let replay = stream::iter(replay);
-    let frames = match core.webchat_events(&core_id, scope).await {
+    // The browser's EventSource sends the last frame id it saw: core replays the deliveries stored after it.
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let frames = match core.webchat_events(&core_id, scope, last_event_id).await {
         Ok(resp) => stream::unfold(Some((resp, Vec::new())), |state| async move {
             let (mut resp, mut buf) = state?;
             loop {

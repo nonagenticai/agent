@@ -725,18 +725,23 @@ impl CoreLink {
         &self,
         conversation_id: &str,
         scope: HistoryScope,
+        last_event_id: Option<&str>,
     ) -> Result<reqwest::Response, CoreError> {
         let id = utf8_percent(conversation_id);
         let path = format!(
             "/api/internal/channel/webchat/conversations/{id}/events?tenant={}&job_id={}&binding_id={}",
             scope.tenant, scope.job_id, scope.binding_id
         );
-        let send = self
+        let mut req = self
             .http
             .get(self.url(&path))
             .bearer_auth(self.key.as_str())
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .send();
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        // A browser reconnect carries the last frame it saw; core replays the deliveries stored after it.
+        if let Some(last) = last_event_id {
+            req = req.header("last-event-id", last);
+        }
+        let send = req.send();
         let resp = match tokio::time::timeout(CALL_TIMEOUT, send).await {
             Err(_) => return Err(CoreError::Unavailable("timeout".into())),
             Ok(Err(_)) => return Err(CoreError::Unavailable("connect".into())),

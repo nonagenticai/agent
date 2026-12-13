@@ -173,12 +173,12 @@ interactive on m4 — the lane's gate is the PR's CI, never this loop).
 
 | Scenario | Evidence | Verify |
 |---|---|---|
-| `@verify=site-stream-replay` | **open** — the edge replays stored surfaces before live frames; the cursor (`Last-Event-ID`) replay of `message` frames is not yet tested | — |
-| `@verify=site-surface-frame` | frame shape unit-tested (`webchat_stream::surface_frame`); no DB test of the webchat stream | `b4::events` (frame plumbing only) |
-| `@verify=site-action-accepted` | **open** — the route validates and carries the action; no DB test | — |
-| `@verify=site-action-refused` | pure (`interaction::a2ui::tests::validate_requires_a_declared_event_and_component`); route unproven | — |
-| `@verify=site-action-malformed` | pure (`interaction::a2ui::tests::action_parse_bounds`); route unproven | — |
-| `@verify=site-action-foreign-surface` | **open** — `surface::load_one` scopes by conversation; not tested | — |
+| `@verify=site-stream-replay` | the edge forwards `Last-Event-ID`; core replays the stored staff deliveries after a `msg/<id>` cursor (or the newest deliveries when the last frame was a surface, which the page dedupes) | `channel_internal::the_customer_stream_replays_the_deliveries_after_the_cursor` |
+| `@verify=site-surface-frame` | frame shape unit-tested (`webchat_stream::surface_frame`); the edge replays stored surfaces on connect | `b4::events` (frame plumbing), edge replay covered by the stream test |
+| `@verify=site-action-accepted` | route test: an action-only click opens the turn and the stored customer text is `A2UI user action:\n{…"seats":40}` | `channel_internal::a_card_action_carries_its_context_into_the_turn` |
+| `@verify=site-action-refused` | route test: an undeclared event is 400 `unknown_surface_action` | `channel_internal::an_undeclared_action_is_refused` |
+| `@verify=site-action-malformed` | route test: a context over 4096 bytes is 400 `a2ui_action_malformed` | `channel_internal::an_oversized_action_context_is_refused` |
+| `@verify=site-action-foreign-surface` | route test: another conversation's surface is 400 `unknown_surface_action` | `channel_internal::another_conversations_surface_cannot_be_acted_on` |
 | `@verify=site-agui-run` | not started (A3) | — |
 | `@verify=site-agui-thread-mismatch` | not started (A3) | — |
 | `@verify=surface-template-refused-catalog` | `interaction::surface_template::tests::a_component_outside_the_catalog_is_refused` | unit, green |
@@ -195,6 +195,15 @@ Run of 2026-12-12 (m4): `cargo test -p agent-api --lib surface_template` → 18 
 shared test-Postgres bootstrap (`tests/common/mod.rs:422`, before the test body); that test passed alone on rerun.
 On this host the harness's own Redis container bootstrap fails, so the run needs `REDIS_URL` pointing at a redis
 container (CI exports one). The lane's real gate is the PR's CI; this loop is a development aid.
+
+Run of 2026-12-13 (m4, `REDIS_URL` at a fresh local container): the route tests live in the edge module of the
+consolidated `--test all` binary (`channel_internal.rs` owns the real-core `CoreLink` harness; `tests/b4` has no
+edge). `channel_internal::the_customer_stream_replays_the_deliveries_after_the_cursor` → 1 passed;
+`a_card_action_carries_its_context_into_the_turn`, `an_undeclared_action_is_refused`,
+`an_oversized_action_context_is_refused`, `another_conversations_surface_cannot_be_acted_on` → each 1 passed.
+Writing these found two defects, both fixed: the action was looked up under the widget's conversation id instead of
+agent-api's (every action would have refused `unknown_surface_action`), and an action-only click was refused as
+`invalid_messages` before the action was read.
 
 ## Out of scope
 

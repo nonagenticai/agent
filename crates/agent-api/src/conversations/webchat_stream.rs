@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::HeaderValue;
 use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -57,6 +57,8 @@ pub const SIGN_IN_EVENT: &str = "webchat_sign_in";
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// Open web chat streams per agent-api process.
 pub const MAX_STREAMS: usize = 1000;
+/// The most stored deliveries one stream open replays after its `Last-Event-ID`.
+const REPLAY_LIMIT: i64 = 200;
 /// The `Retry-After` of a full process.
 const FULL_RETRY_S: u64 = 5;
 /// One permit per open stream, held by the stream until it ends.
@@ -282,6 +284,7 @@ async fn on_binding(st: &AppState, q: &StreamQuery, conversation_id: &str) -> Ap
 async fn events(
     _k: EdgeKey,
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiPath(conversation_id): ApiPath<String>,
     ApiQuery(q): ApiQuery<StreamQuery>,
 ) -> ApiResult<Response> {
@@ -309,8 +312,43 @@ async fn events(
             "No such conversation on this binding.".into(),
         ));
     }
-    // the hub first, then the bridge: nothing published meanwhile is missed
+    // the hub first, then the replay and the bridge: nothing published meanwhile is missed
     let rx = st.events.subscribe();
+    // A reconnect carries the last frame it saw (`msg/<message_id>`): replay the deliveries stored after it before
+    // the live fan-out, which is lossy. The connection is taken for the replay only, never held by the stream.
+    let last = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let replayed = match last {
+        None => Vec::new(),
+        Some(last) => {
+            let mut tx = store::begin_job(&st.db, q.tenant, q.job_id).await?;
+            let rows = match last
+                .strip_prefix("msg/")
+                .and_then(|id| Uuid::parse_str(id).ok())
+            {
+                Some(after) => {
+                    store::delivered_after(&mut tx, &conversation_id, after, REPLAY_LIMIT).await?
+                }
+                // The last frame was a surface: its id is not a message cursor. Replay the newest deliveries;
+                // the page dedupes what it already rendered by the frame id it saw.
+                None => store::recent_delivered(&mut tx, &conversation_id, REPLAY_LIMIT).await?,
+            };
+            tx.commit().await?;
+            rows.into_iter()
+                .map(|m| {
+                    let id = format!("msg/{}", m.message_id);
+                    Event::default()
+                        .event("message")
+                        .id(id.clone())
+                        .data(json!({"id": id, "kind": "text", "text": m.text}).to_string())
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let replayed = stream::iter(replayed);
     let up = sse_hub::upstream_for(&st, q.tenant, q.job_id, &job_key).await;
     let frames = sse_hub::frames(
         rx,
@@ -323,7 +361,7 @@ async fn events(
     .filter(|f| std::future::ready(f.event == EVENT || f.event == SIGN_IN_EVENT));
     let open = stream::once(std::future::ready(Event::default().comment("open")));
     // the slot is the stream's: it is freed when the stream ends or the edge goes away
-    let events = open.chain(frames.map(move |f| {
+    let events = open.chain(replayed).chain(frames.map(move |f| {
         let _slot = &slot;
         if f.event == SIGN_IN_EVENT {
             return Event::default()
