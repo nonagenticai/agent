@@ -1126,3 +1126,37 @@ async fn closing_a_parent_closes_its_direct_conversation_on_both_streams() {
     .unwrap();
     assert_eq!(on_child["conversation_id"], direct_id, "{on_child}");
 }
+
+#[tokio::test]
+async fn a_staff_reply_is_mirrored_into_the_poppy_event_log() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    let (tenant, job) = provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let conv = start_conversation(&e, &root, &delegated, "req-0000000000000030", "Hello").await;
+
+    sqlx::query(
+        "INSERT INTO conversation_message \
+            (tenant_id, job_id, conversation_id, role, author, text, at_ms) \
+         VALUES ($1, $2, $3, 'staff', 'george', 'Hello from a person', 1)",
+    )
+    .bind(tenant)
+    .bind(job)
+    .bind(&conv)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    let mirrored: Option<Value> = sqlx::query_scalar(
+        "SELECT body FROM poppy_event \
+          WHERE conversation_id = $1 AND kind = 'message' \
+            AND body -> 'message' ->> 'text' = 'Hello from a person'",
+    )
+    .bind(&conv)
+    .fetch_optional(&e.owner)
+    .await
+    .unwrap();
+    let body = mirrored.expect("the staff reply is mirrored into the Poppy log");
+    assert_eq!(body["message"]["role"], "company", "{body}");
+    assert_eq!(body["message"]["author"]["type"], "human", "{body}");
+}
