@@ -740,7 +740,7 @@ pub async fn replace_ops_raw(
         .bind(json_or("status_map", json!([])))
         .bind(json_or("idempotency", json!({"kind": "none"})))
         .bind(json_or("input_types", json!({})))
-        .bind(json_or("verify_echo", json![]))
+        .bind(json_or("verify_echo", json!([])))
         .bind(o.get("def").filter(|x| !x.is_null()).cloned())
         .execute(&mut *c)
         .await?;
