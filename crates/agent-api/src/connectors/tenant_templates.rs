@@ -280,7 +280,8 @@ macro_rules! template_select {
                     coalesce((SELECT jsonb_agg(jsonb_build_object( \
                                   'object', o.object, 'verb', o.verb, 'variant', o.variant, 'method', o.method, \
                                   'path', o.path, 'request', o.request, 'field_map', o.field_map, \
-                                  'status_map', o.status_map, 'idempotency', o.idempotency) \
+                                  'status_map', o.status_map, 'idempotency', o.idempotency, \
+                                  'verify_echo', o.verify_echo) \
                                   || CASE WHEN o.input_types = '{}'::jsonb THEN '{}'::jsonb \
                                           ELSE jsonb_build_object('input_types', o.input_types) END \
                                   || CASE WHEN o.def IS NULL THEN '{}'::jsonb \
@@ -654,6 +655,7 @@ pub fn connector_op(o: &TenantTemplateOp, defs: &[OpDef]) -> ConnectorTemplateOp
         pagination: None,
         idempotency: o.idempotency.clone(),
         verify_read: None,
+        verify_echo: o.verify_echo.clone(),
         timeout_ms: TIMEOUT_MS,
         fixtures: Vec::new(),
         input_types: o.input_types.clone(),
@@ -826,6 +828,7 @@ mod tests {
             }],
             status_map: vec![],
             idempotency: Idempotency::Nat,
+            verify_echo: Vec::new(),
             def: None,
         }
     }
@@ -928,6 +931,7 @@ mod tests {
             status_map: Vec::new(),
             idempotency: Idempotency::Nat,
             input_types: BTreeMap::new(),
+            verify_echo: Vec::new(),
             def,
         }
     }

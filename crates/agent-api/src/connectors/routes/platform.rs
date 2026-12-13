@@ -348,17 +348,19 @@ fn check_op(path_op: &str, op: &ConnectorTemplateOp) -> ApiResult<()> {
 
 const UPSERT_OP: &str = "\
 INSERT INTO connector_template_op (key, version, object, verb, variant, side_effect, op_kind, method, path, request,
-        field_map, status_map, fault_map, pagination, idempotency, verify_read, timeout_ms, fixtures, input_types)
+        field_map, status_map, fault_map, pagination, idempotency, verify_read, verify_echo, timeout_ms, fixtures,
+        input_types)
 SELECT $1, $2, o ->> 'object', o ->> 'verb', o ->> 'variant', o ->> 'side_effect', o ->> 'op_kind', o ->> 'method',
        o ->> 'path', o ->> 'request', o -> 'field_map', o -> 'status_map', o -> 'fault_map', o ->> 'pagination',
-       o -> 'idempotency', o ->> 'verify_read', (o ->> 'timeout_ms')::integer, o -> 'fixtures',
-       coalesce(o -> 'input_types', '{}'::jsonb)
+       o -> 'idempotency', o ->> 'verify_read', coalesce(o -> 'verify_echo', '[]'::jsonb), (o ->> 'timeout_ms')::integer,
+       o -> 'fixtures', coalesce(o -> 'input_types', '{}'::jsonb)
   FROM (SELECT $3::jsonb AS o) AS s
     ON CONFLICT (key, version, object, verb, variant) DO UPDATE
    SET side_effect = EXCLUDED.side_effect, op_kind = EXCLUDED.op_kind, method = EXCLUDED.method,
        path = EXCLUDED.path, request = EXCLUDED.request, field_map = EXCLUDED.field_map,
        status_map = EXCLUDED.status_map, fault_map = EXCLUDED.fault_map, pagination = EXCLUDED.pagination,
-       idempotency = EXCLUDED.idempotency, verify_read = EXCLUDED.verify_read, timeout_ms = EXCLUDED.timeout_ms,
+       idempotency = EXCLUDED.idempotency, verify_read = EXCLUDED.verify_read,
+       verify_echo = EXCLUDED.verify_echo, timeout_ms = EXCLUDED.timeout_ms,
        fixtures = EXCLUDED.fixtures, input_types = EXCLUDED.input_types";
 
 async fn save_connector_template_op(
@@ -646,10 +648,10 @@ async fn draft_connector_template_version(
     .await?;
     sqlx::query(
         "INSERT INTO connector_template_op (key, version, object, verb, variant, side_effect, op_kind, method, path, \
-                request, field_map, status_map, fault_map, pagination, idempotency, verify_read, timeout_ms, fixtures, \
-                input_types) \
+                request, field_map, status_map, fault_map, pagination, idempotency, verify_read, verify_echo, \
+                timeout_ms, fixtures, input_types) \
          SELECT key, $3, object, verb, variant, side_effect, op_kind, method, path, request, field_map, status_map, \
-                fault_map, pagination, idempotency, verify_read, timeout_ms, fixtures, input_types \
+                fault_map, pagination, idempotency, verify_read, verify_echo, timeout_ms, fixtures, input_types \
            FROM connector_template_op WHERE key = $1 AND version = $2",
     )
     .bind(&p.key)

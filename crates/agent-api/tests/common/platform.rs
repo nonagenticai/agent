@@ -363,6 +363,7 @@ pub struct Op {
     path: Option<String>,
     request: Option<String>,
     verify_read: Option<String>,
+    verify_echo: Vec<String>,
     field_map: Option<Vec<(String, String)>>,
 }
 
@@ -377,6 +378,7 @@ impl Op {
             path: None,
             request: None,
             verify_read: None,
+            verify_echo: Vec::new(),
             field_map: None,
         }
     }
@@ -415,6 +417,12 @@ impl Op {
     /// The read op (`object.verb`) an X/W op confirms its effect with.
     pub fn verify_read(mut self, op: &str) -> Op {
         self.verify_read = Some(op.to_owned());
+        self
+    }
+
+    /// Sent inputs the verify read must return unchanged (write verification).
+    pub fn verify_echo(mut self, fields: &[&str]) -> Op {
+        self.verify_echo = fields.iter().map(|f| (*f).to_owned()).collect();
         self
     }
 
@@ -533,7 +541,7 @@ impl Op {
         } else {
             json!({"kind": "dup_search", "on": "case ref"})
         };
-        json!({
+        let mut value = json!({
             "object": self.object, "verb": self.verb, "variant": self.variant, "side_effect": side,
             "op_kind": "standard", "method": method, "path": path, "request": request,
             "field_map": field_map, "status_map": [],
@@ -545,7 +553,11 @@ impl Op {
             ],
             "pagination": null, "idempotency": idempotency, "verify_read": self.verify_read,
             "timeout_ms": 3000, "fixtures": fixtures
-        })
+        });
+        if !self.verify_echo.is_empty() {
+            value["verify_echo"] = json!(self.verify_echo);
+        }
+        value
     }
 }
 

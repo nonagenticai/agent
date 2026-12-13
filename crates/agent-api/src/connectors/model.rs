@@ -181,6 +181,10 @@ pub struct ConnectorTemplateOp {
     pub idempotency: Idempotency,
     #[serde(default)]
     pub verify_read: Option<String>,
+    /// The sent inputs a write's `verify_read` must return unchanged (write verification). Empty = today's
+    /// behaviour: the read-back confirms reachability only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_echo: Vec<String>,
     #[serde(default)]
     pub timeout_ms: u64,
     #[serde(default)]
@@ -276,6 +280,10 @@ pub struct TenantTemplateOp {
     /// assistant's tool spec carries them to the model. An input without an entry is offered by name only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub input_types: BTreeMap<String, InputType>,
+    /// The sent inputs a write's `verify_read` must return unchanged (write verification). Tenant templates
+    /// default empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_echo: Vec<String>,
     /// The tenant's own definition of an op no platform catalogue knows (0246): authored in the template editor, or
     /// filled by mcp-import from the MCP tool. `None` = the platform catalogue defines it (a platform op is never
     /// shadowed).

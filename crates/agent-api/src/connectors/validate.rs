@@ -203,6 +203,9 @@ struct OpView<'a> {
     request: &'a str,
     field_map: &'a [FieldMapEntry],
     idempotency: &'a Idempotency,
+    side_effect: SideEffect,
+    verify_read: Option<&'a str>,
+    verify_echo: &'a [String],
 }
 
 /// Platform op extras for the server-only checks.
@@ -263,6 +266,61 @@ fn validate_ops(
         );
         if let Some(extras) = platform.and_then(|p| p.get(i)) {
             server_checks(op, extras, &at, &mut errors);
+        }
+    }
+    // Write verification: a write's `verify_echo` names sent inputs its `verify_read` must return unchanged.
+    for (i, op) in ops.iter().enumerate() {
+        if op.verify_echo.is_empty() {
+            continue;
+        }
+        let at = format!("ops[{i}] {}", op_key(&op.op));
+        let input_fields = find_def(defs, &op.op)
+            .map(|d| d.input_fields.as_slice())
+            .unwrap_or(&[]);
+        if op.side_effect == SideEffect::R {
+            errors.push(Issue::new(
+                at.as_str(),
+                "verify_echo_on_read",
+                "verify_echo is for a write; a read has nothing to confirm.",
+            ));
+        }
+        let verify_read = op.verify_read.filter(|k| !k.is_empty());
+        let read = verify_read.and_then(|k| ops.iter().find(|o| op_key(&o.op) == k));
+        match (verify_read, read) {
+            (None, _) => errors.push(Issue::new(
+                at.as_str(),
+                "verify_read_missing",
+                "A write that declares verify_echo must also declare a verify_read.",
+            )),
+            (Some(_), None) => errors.push(Issue::new(
+                format!("{at}.verify_read"),
+                "verify_read_missing",
+                "verify_read names no operation of this template.",
+            )),
+            (Some(k), Some(r)) if r.side_effect != SideEffect::R => errors.push(Issue::new(
+                format!("{at}.verify_read"),
+                "verify_read_not_read",
+                format!("{k} is not a read operation."),
+            )),
+            _ => {}
+        }
+        for field in op.verify_echo {
+            if !input_fields.iter().any(|f| f == field) {
+                errors.push(Issue::new(
+                    format!("{at}.verify_echo"),
+                    "verify_echo_unknown_input",
+                    format!("{field} is not an input of {}.", op_key(&op.op)),
+                ));
+            }
+            if let Some(r) = read {
+                if !r.field_map.iter().any(|m| &m.field == field) {
+                    errors.push(Issue::new(
+                        format!("{at}.verify_echo"),
+                        "verify_echo_unmapped",
+                        format!("The read {} does not return {field}.", op_key(&r.op)),
+                    ));
+                }
+            }
         }
     }
     validate_auth(auth, schema, &mut errors);
@@ -569,6 +627,9 @@ pub fn validate_template(t: &ConnectorTemplate, defs: &[OpDef]) -> Vec<Issue> {
             request: &o.request,
             field_map: &o.field_map,
             idempotency: &o.idempotency,
+            side_effect: o.side_effect,
+            verify_read: o.verify_read.as_deref(),
+            verify_echo: o.verify_echo.as_slice(),
         })
         .collect();
     let extras: Vec<PlatformExtras> = t
@@ -597,6 +658,9 @@ pub fn validate_tenant_template(t: &TenantConnectorTemplate, defs: &[OpDef]) -> 
             request: &o.request,
             field_map: &o.field_map,
             idempotency: &o.idempotency,
+            side_effect: find_def(defs, &o.op_ref()).map_or(SideEffect::R, |d| d.side_effect),
+            verify_read: None,
+            verify_echo: o.verify_echo.as_slice(),
         })
         .collect();
     let auth = Auth {
@@ -616,6 +680,9 @@ pub fn validate_tenant_template_server(t: &TenantConnectorTemplate, defs: &[OpDe
             request: &o.request,
             field_map: &o.field_map,
             idempotency: &o.idempotency,
+            side_effect: find_def(defs, &o.op_ref()).map_or(SideEffect::R, |d| d.side_effect),
+            verify_read: None,
+            verify_echo: o.verify_echo.as_slice(),
         };
         let at = format!("ops[{i}] {}", op_key(&view.op));
         let side_effect = find_def(defs, &view.op).map_or(SideEffect::R, |d| d.side_effect);
@@ -656,6 +723,7 @@ mod tests {
     ) -> ConnectorTemplateOp {
         ConnectorTemplateOp {
             input_types: Default::default(),
+            verify_echo: Default::default(),
             object: object.into(),
             verb: verb.into(),
             variant: "*".into(),
