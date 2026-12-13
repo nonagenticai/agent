@@ -32,6 +32,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use super::schema::validate_arguments;
 use super::{McpClient, ToolError};
 
 /// Error code of a tool error caused by the MCP server refusing freshly fetched credentials.
@@ -550,6 +551,10 @@ pub struct HttpMcp {
     pub list_timeout: Duration,
     /// First delay before the SSE stream (`GET /mcp`) reconnects; doubles per attempt.
     pub sse_retry_base: Duration,
+    /// Per-tenant tool schemas from `tools/list`, keyed by the session `generation` so a rotated
+    /// session misses rather than validates against a stale schema. Read before a `tools/call` so
+    /// bad arguments are refused with no call sent.
+    tool_schemas: std::sync::Mutex<HashMap<Uuid, (u64, Arc<HashMap<String, Value>>)>>,
 }
 
 impl HttpMcp {
@@ -563,6 +568,7 @@ impl HttpMcp {
             connect_timeout: Duration::from_secs(10),
             list_timeout: Duration::from_secs(10),
             sse_retry_base: Duration::from_secs(1),
+            tool_schemas: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -757,6 +763,14 @@ impl HttpMcp {
     ) -> Result<Value, ToolError> {
         // Holding the Arc keeps this call's session open even if a licence rotation replaces it meanwhile.
         let (generation, svc, auth) = self.session(tenant).await?;
+        // Refuse arguments that do not match the tool's `tools/list` schema *before* any call: no
+        // `tools/call` is sent upstream on a refusal, so the model gets the offending field, not a
+        // JSON-RPC error. When the schema cannot be fetched, validation is skipped (fail open).
+        if let Some(schemas) = self.tool_schemas_for(tenant, generation).await
+            && let Some(schema) = schemas.get(name)
+        {
+            validate_arguments(name, schema, &arguments)?;
+        }
         let mut params = CallToolRequestParams::new(name.to_string());
         if let Value::Object(m) = arguments {
             params = params.with_arguments(m);
@@ -767,6 +781,38 @@ impl HttpMcp {
                 .fail(tenant, generation, &auth, &e, &format!("call {name}"))
                 .await),
         }
+    }
+
+    /// The tenant's tool schemas from `tools/list`, cached per session generation. `None` when the
+    /// list cannot be fetched: validation is skipped rather than blocking a call on a listing fault.
+    async fn tool_schemas_for(
+        &self,
+        tenant: Uuid,
+        generation: u64,
+    ) -> Option<Arc<HashMap<String, Value>>> {
+        let cached = self
+            .tool_schemas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&tenant)
+            .cloned();
+        if let Some((cached_generation, schemas)) = cached
+            && cached_generation == generation
+        {
+            return Some(schemas);
+        }
+        let tools = self.list_tools(tenant).await.ok()?;
+        let schemas: Arc<HashMap<String, Value>> = Arc::new(
+            tools
+                .into_iter()
+                .map(|t| (t.name, t.input_schema))
+                .collect(),
+        );
+        self.tool_schemas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(tenant, (generation, schemas.clone()));
+        Some(schemas)
     }
 
     /// A failed request on session `generation` as a tool error (`mcp <what>: …`); drops the session when the failure
