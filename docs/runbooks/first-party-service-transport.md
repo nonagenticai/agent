@@ -13,6 +13,11 @@ free-form chat answer. The member path is the transport for a composer.
 
 ## 1. Service account → member (the durable first-party path)
 
+`scripts/agent-service-account.sh --client <id> --job <job> --tenant <uuid>` performs steps
+1–3 idempotently and prints the caller's env block without the secret; add `--check` to
+prove one non-empty `chat/completions` with the caller's own token. It reads admin and
+tenant-admin credentials from the environment (see its header), never from arguments.
+
 1. In Keycloak, create **one confidential client per consumer** in the realm the
    person tokens use (today `agent`):
    - `publicClient=false`, `serviceAccountsEnabled=true`,
