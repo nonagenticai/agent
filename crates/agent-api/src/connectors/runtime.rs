@@ -1216,10 +1216,8 @@ impl ConnectorExecutor {
                     );
                 }
             };
-            if l.top.side_effect == SideEffect::W && !l.top.verify_echo.is_empty() {
-                if let Err(o) = confirm_write(&l.top, &req.inputs, &readback) {
-                    return o;
-                }
+            if let Err(o) = confirm_write(&l.top, &req.inputs, &readback) {
+                return o;
             }
             verified = Some(true);
         }

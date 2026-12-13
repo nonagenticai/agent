@@ -312,14 +312,12 @@ fn validate_ops(
                     format!("{field} is not an input of {}.", op_key(&op.op)),
                 ));
             }
-            if let Some(r) = read {
-                if !r.field_map.iter().any(|m| &m.field == field) {
-                    errors.push(Issue::new(
-                        format!("{at}.verify_echo"),
-                        "verify_echo_unmapped",
-                        format!("The read {} does not return {field}.", op_key(&r.op)),
-                    ));
-                }
+            if let Some(r) = read.filter(|r| !r.field_map.iter().any(|m| &m.field == field)) {
+                errors.push(Issue::new(
+                    format!("{at}.verify_echo"),
+                    "verify_echo_unmapped",
+                    format!("The read {} does not return {field}.", op_key(&r.op)),
+                ));
             }
         }
     }
