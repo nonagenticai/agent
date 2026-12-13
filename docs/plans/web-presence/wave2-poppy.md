@@ -204,6 +204,46 @@ has already taken is a no-op 202.
 Suite run 2026-12-13 (m4, `REDIS_URL`): 12 passed in one invocation; the two failures were the harness's
 own `PoolTimedOut` bootstrap, and both re-ran green alone — 14/14 verified. Compile and clippy clean.
 
+## P2c — Direct Conversations (§8.10)
+
+`POST /poppy/conversations` with `parent_conversation_id` starts a second, *direct* conversation linked
+to the main one. The parent must be owned by the same `(client_id, User ID)` and must not itself be
+direct; a closed parent is 409 `conversation_closed`; `user_requested_event_id` must name an event in
+the parent; a retry with the same parent + event returns the same direct conversation even after it
+closed; only one direct conversation may be open per parent (409 `direct_conversation_open` names
+it); creating one appends `direct_opened` to the parent, and closing either side appends
+`direct_closed` to both.
+
+```gherkin
+@verify=poppy-direct-open
+Scenario: a direct conversation opens linked to its parent
+  Given a conversation owned by this client and User
+  When POST /poppy/conversations carries its parent_conversation_id
+  Then a cnv_ child exists under the same tenant and an extra member names the open one on retry
+
+@verify=poppy-direct-requested-event
+Scenario: a retry of the same requested event returns the same direct conversation
+  Given a direct conversation opened for a parent event
+  When the same parent + user_requested_event_id are posted again
+  Then the same conversation id is returned
+
+@verify=poppy-direct-close
+Scenario: closing a parent closes its direct conversation on both streams
+  Given a parent with an open direct conversation
+  When the parent is closed
+  Then the child is closed and direct_closed is recorded on both event streams
+```
+
+| Scenario | Evidence | Verify |
+|---|---|---|
+| `poppy-direct-open` | agent run: 18/18 `poppy_routes` passed | `poppy_routes::a_direct_conversation_opens_linked_to_its_parent` |
+| `poppy-direct-requested-event` | agent run: 18/18 | `poppy_routes::the_same_requested_event_returns_the_same_direct_conversation` |
+| `poppy-direct-close` | agent run: 18/18 | `poppy_routes::closing_a_parent_closes_its_direct_conversation_on_both_streams` |
+
+The independent parent-side re-run was refused by `cargo-guard` (disk at 16.7 GiB, below its 30 GiB
+floor), so the suite evidence above is the implementing agent's run; the preflight's test step is the
+independent verdict for this commit.
+
 ## What P1b does not do
 
 - No conversation/tasks/feedback routes yet (P2), so no resource endpoint consumes

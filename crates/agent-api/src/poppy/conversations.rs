@@ -785,6 +785,10 @@ async fn start_inner(
         }
         tx.commit().await.map_err(|_| PoppyError::internal())?;
     }
+    // §8.10: a body carrying `parent_conversation_id` starts a Direct Conversation instead.
+    if body.get("parent_conversation_id").is_some() {
+        return start_direct(st, &caller, &ip_hash, &body, &id, &hash, uri, cursor, wait).await;
+    }
     let msg = parse_message(
         body.get("message")
             .ok_or_else(|| invalid("message is required"))?,
@@ -898,6 +902,341 @@ async fn start_inner(
     if let Some(wait) = wait {
         let body = events_body(st, &caller, &owned, cursor, Some(wait), true).await?;
         return Ok(events_response(StatusCode::CREATED, body, &conversation_id));
+    }
+    Ok(no_store(StatusCode::CREATED, accepted))
+}
+
+/// `POST /poppy/conversations` with `parent_conversation_id` (§8.10): a second, *direct* conversation
+/// linked to a parent the caller already owns, so a Personal Agent may ask a side question without
+/// leaving the main one.
+///
+/// The parent must be owned by the same `(client_id, User ID)` and must not itself be direct; a
+/// closed parent is `conversation_closed`. `user_requested_event_id`, when given, must name an event
+/// in the parent, and a retry of the same parent + event returns the SAME direct conversation even
+/// after it closed. Only one direct conversation may be open per parent (`direct_conversation_open`
+/// names it). Creating one appends `direct_opened` to the parent.
+#[allow(clippy::too_many_arguments)]
+async fn start_direct(
+    st: &AppState,
+    caller: &PoppyCaller,
+    ip_hash: &str,
+    body: &Value,
+    id: &str,
+    hash: &str,
+    uri: &Uri,
+    cursor: Option<i64>,
+    wait: Option<i64>,
+) -> PoppyResult<Response> {
+    let parent_ref = body
+        .get("parent_conversation_id")
+        .and_then(Value::as_str)
+        .filter(|v| id_ok(v))
+        .ok_or_else(|| invalid("parent_conversation_id is invalid"))?
+        .to_string();
+
+    // The parent must belong to this caller and must not itself be a direct conversation.
+    let (parent_closed, parent_is_direct) = {
+        let mut tx = crate::conversations::store::begin_job(&st.db, caller.tenant, caller.job)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        let row = sqlx::query(
+            "SELECT closed_at, parent_conversation_id FROM poppy_conversation \
+              WHERE conversation_id = $1 AND client_id = $2 AND user_id = $3",
+        )
+        .bind(&parent_ref)
+        .bind(&caller.client_id)
+        .bind(&caller.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PoppyError::internal())?;
+        let Some(row) = row else {
+            return Err(PoppyError::new(
+                "conversation_not_found",
+                StatusCode::NOT_FOUND,
+                "no such conversation for this User",
+            ));
+        };
+        let closed: Option<chrono::DateTime<chrono::Utc>> = row
+            .try_get("closed_at")
+            .map_err(|_| PoppyError::internal())?;
+        let parent_of: Option<String> = row
+            .try_get("parent_conversation_id")
+            .map_err(|_| PoppyError::internal())?;
+        tx.commit().await.map_err(|_| PoppyError::internal())?;
+        (closed.is_some(), parent_of.is_some())
+    };
+    if parent_is_direct {
+        return Err(invalid("a Direct Conversation cannot itself have a parent"));
+    }
+    if parent_closed {
+        return Err(PoppyError::new(
+            "conversation_closed",
+            StatusCode::CONFLICT,
+            "this conversation is closed",
+        ));
+    }
+
+    // The requested event, when given, must be an `evt_<seq>` naming an event in the parent.
+    let requested = match body.get("user_requested_event_id") {
+        None => None,
+        Some(Value::String(raw)) if id_ok(raw) => {
+            let seq = parse_cursor(raw).ok_or_else(|| {
+                invalid("user_requested_event_id names no event in that conversation")
+            })?;
+            Some((raw.clone(), seq))
+        }
+        Some(_) => {
+            return Err(invalid(
+                "user_requested_event_id names no event in that conversation",
+            ));
+        }
+    };
+
+    // The first message is optional for a direct conversation (§8.10), but then one of the two ids
+    // must be present: a message-less start with no requested event names nothing to retry on.
+    let msg = match body.get("message") {
+        None => None,
+        Some(raw) => Some(parse_message(raw)?),
+    };
+    if msg.is_none() && requested.is_none() {
+        return Err(invalid(
+            "only a Direct Conversation may start without a message, and it needs both IDs",
+        ));
+    }
+
+    // Validate the requested event, then honour a retry of the same parent + event: the SAME direct
+    // conversation, even after it closed (201).
+    {
+        let mut tx = crate::conversations::store::begin_job(&st.db, caller.tenant, caller.job)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        if let Some((event_id, seq)) = &requested {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM poppy_event \
+                  WHERE conversation_id = $1 AND seq = $2)",
+            )
+            .bind(&parent_ref)
+            .bind(*seq)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+            if !exists {
+                return Err(invalid(
+                    "user_requested_event_id names no event in that conversation",
+                ));
+            }
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT conversation_id FROM poppy_conversation \
+                  WHERE parent_conversation_id = $1 AND requested_event_id = $2 \
+                    AND client_id = $3 AND user_id = $4 \
+                  ORDER BY created_at LIMIT 1",
+            )
+            .bind(&parent_ref)
+            .bind(event_id)
+            .bind(&caller.client_id)
+            .bind(&caller.user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+            if let Some(existing) = existing {
+                let resp = json!({"conversation_id": existing});
+                // Best-effort: an exact retry is answered by the replay at the top of `start_inner`.
+                let _ = record_request(
+                    &mut tx,
+                    caller,
+                    RequestRecord {
+                        id,
+                        path: uri.path(),
+                        hash,
+                        status: StatusCode::CREATED,
+                        body: &resp,
+                        conversation_id: &existing,
+                    },
+                )
+                .await;
+                let _ = tx.commit().await;
+                return Ok(no_store(StatusCode::CREATED, resp));
+            }
+        }
+        tx.commit().await.map_err(|_| PoppyError::internal())?;
+    }
+
+    // At most one open Direct Conversation per parent.
+    let open = {
+        let mut tx = crate::conversations::store::begin_job(&st.db, caller.tenant, caller.job)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT conversation_id FROM poppy_conversation \
+              WHERE parent_conversation_id = $1 AND closed_at IS NULL LIMIT 1",
+        )
+        .bind(&parent_ref)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PoppyError::internal())?;
+        tx.commit().await.map_err(|_| PoppyError::internal())?;
+        open
+    };
+    if let Some(open) = open {
+        return Err(PoppyError::new(
+            "direct_conversation_open",
+            StatusCode::CONFLICT,
+            "this conversation already has an open Direct Conversation",
+        )
+        .with_extra("conversation_id", Value::String(open)));
+    }
+
+    limited(
+        st,
+        &format!("poppy-ip-conv:{ip_hash}"),
+        NEW_CONVERSATIONS_PER_IP,
+    )
+    .await?;
+    limited(
+        st,
+        &format!("poppy-msg:{} {}", caller.client_id, caller.user_id),
+        st.cfg.poppy.messages_per_user,
+    )
+    .await?;
+
+    let direct_id = conversation_id();
+    let accepted = json!({"conversation_id": direct_id});
+    let turn_input = msg.as_ref().and_then(turn_text).unwrap_or_default();
+    let mut tx = crate::conversations::store::begin_job(&st.db, caller.tenant, caller.job)
+        .await
+        .map_err(|_| PoppyError::internal())?;
+    // The open check above is sequential; this lock + re-check closes the race between two
+    // concurrent direct starts on one parent.
+    crate::conversations::store::lock(&mut tx, &format!("poppy-direct:{parent_ref}"))
+        .await
+        .map_err(|_| PoppyError::internal())?;
+    let open_now: Option<String> = sqlx::query_scalar(
+        "SELECT conversation_id FROM poppy_conversation \
+          WHERE parent_conversation_id = $1 AND closed_at IS NULL LIMIT 1",
+    )
+    .bind(&parent_ref)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| PoppyError::internal())?;
+    if let Some(open_now) = open_now {
+        tx.rollback().await.ok();
+        return Err(PoppyError::new(
+            "direct_conversation_open",
+            StatusCode::CONFLICT,
+            "this conversation already has an open Direct Conversation",
+        )
+        .with_extra("conversation_id", Value::String(open_now)));
+    }
+    sqlx::query(
+        "INSERT INTO conversation (tenant_id, job_id, conversation_id, env, channel) \
+         VALUES ($1, $2, $3, 'prod', 'api')",
+    )
+    .bind(caller.tenant)
+    .bind(caller.job)
+    .bind(&direct_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| PoppyError::internal())?;
+    sqlx::query(
+        "INSERT INTO poppy_conversation \
+            (tenant_id, job_id, conversation_id, client_id, user_id, \
+             parent_conversation_id, requested_event_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(caller.tenant)
+    .bind(caller.job)
+    .bind(&direct_id)
+    .bind(&caller.client_id)
+    .bind(&caller.user_id)
+    .bind(&parent_ref)
+    .bind(requested.as_ref().map(|(raw, _)| raw.clone()))
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| PoppyError::internal())?;
+    let claimed = record_request(
+        &mut tx,
+        caller,
+        RequestRecord {
+            id,
+            path: uri.path(),
+            hash,
+            status: StatusCode::CREATED,
+            body: &accepted,
+            conversation_id: &direct_id,
+        },
+    )
+    .await?;
+    if !claimed {
+        tx.rollback().await.ok();
+        let mut tx = crate::conversations::store::begin_job(&st.db, caller.tenant, caller.job)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        let won = find_request(&mut tx, caller, id).await?;
+        return match won {
+            Some(prior) => replay(&prior, uri.path(), hash),
+            None => Err(PoppyError::new(
+                "request_id_conflict",
+                StatusCode::CONFLICT,
+                "this request id was used for a different request",
+            )),
+        };
+    }
+    let mut stored = None;
+    if let Some(msg) = &msg {
+        append_event(
+            &mut tx,
+            &direct_id,
+            "message",
+            json!({"message": recorded_message(msg, id)}),
+        )
+        .await?;
+        stored = crate::conversations::store::append(
+            &mut tx,
+            crate::conversations::store::NewMessage {
+                job_id: caller.job,
+                conversation_id: &direct_id,
+                role: "customer",
+                author: "poppy",
+                text: &turn_input,
+                case_id: None,
+                external_id: Some(id),
+            },
+        )
+        .await
+        .map_err(|_| PoppyError::internal())?;
+    }
+    append_event(
+        &mut tx,
+        &parent_ref,
+        "direct_opened",
+        json!({"conversation_id": direct_id}),
+    )
+    .await?;
+    tx.commit().await.map_err(|_| PoppyError::internal())?;
+
+    if let Some(stored) = stored
+        && !turn_input.is_empty()
+    {
+        spawn_turn(
+            st.clone(),
+            caller.clone(),
+            direct_id.clone(),
+            stored.message_id,
+        );
+    }
+    if msg.is_none() {
+        let notice = "You're talking with the Non-Agentic assistant directly now. Ask away.";
+        if let Err(e) = company_event(st, caller, &direct_id, notice.to_string()).await {
+            tracing::warn!("poppy direct company event failed: {e:?}");
+        }
+    }
+    if let Some(wait) = wait {
+        let owned = Owned {
+            conversation_id: direct_id.clone(),
+            closed: false,
+        };
+        let body = events_body(st, caller, &owned, cursor, Some(wait), true).await?;
+        return Ok(events_response(StatusCode::CREATED, body, &direct_id));
     }
     Ok(no_store(StatusCode::CREATED, accepted))
 }
@@ -1418,12 +1757,12 @@ async fn close_inner(
             )),
         };
     }
-    sqlx::query(
+    let closed_now: Option<String> = sqlx::query_scalar(
         "UPDATE poppy_conversation SET closed_at = now() \
-          WHERE conversation_id = $1 AND closed_at IS NULL",
+          WHERE conversation_id = $1 AND closed_at IS NULL RETURNING conversation_id",
     )
     .bind(conversation)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|_| PoppyError::internal())?;
     append_event(
@@ -1433,6 +1772,52 @@ async fn close_inner(
         json!({"handoff": "none", "responder": "agent", "closed": true}),
     )
     .await?;
+    // §8.10: closing a conversation also closes its open Direct Conversations, recording
+    // `direct_closed` on both streams; a Direct Conversation that closes itself tells its parent.
+    if closed_now.is_some() {
+        let children: Vec<String> = sqlx::query_scalar(
+            "UPDATE poppy_conversation SET closed_at = now() \
+              WHERE parent_conversation_id = $1 AND closed_at IS NULL \
+              RETURNING conversation_id",
+        )
+        .bind(conversation)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| PoppyError::internal())?;
+        for child in &children {
+            append_event(
+                &mut tx,
+                conversation,
+                "direct_closed",
+                json!({"conversation_id": child}),
+            )
+            .await?;
+            append_event(
+                &mut tx,
+                child,
+                "direct_closed",
+                json!({"conversation_id": child}),
+            )
+            .await?;
+        }
+        let parent: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT parent_conversation_id FROM poppy_conversation WHERE conversation_id = $1",
+        )
+        .bind(conversation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PoppyError::internal())?
+        .flatten();
+        if let Some(parent) = parent {
+            append_event(
+                &mut tx,
+                &parent,
+                "direct_closed",
+                json!({"conversation_id": conversation}),
+            )
+            .await?;
+        }
+    }
     tx.commit().await.map_err(|_| PoppyError::internal())?;
     let owned = Owned {
         conversation_id: conversation.to_string(),

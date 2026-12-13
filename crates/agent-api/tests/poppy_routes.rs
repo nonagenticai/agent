@@ -849,3 +849,280 @@ async fn the_sweep_drops_expired_replay_rows_and_old_request_records() {
             .unwrap();
     assert_eq!((jti, request), (0, 0));
 }
+
+// ── Direct Conversations (§8.10) ─────────────────────────────────────────────
+
+/// The first event in a conversation, `evt_<seq>`: a real event to name as
+/// `user_requested_event_id`.
+async fn first_event_id(e: &common::TestEnv, conversation: &str) -> String {
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT seq FROM poppy_event WHERE conversation_id = $1 ORDER BY seq LIMIT 1",
+    )
+    .bind(conversation)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    format!("evt_{seq}")
+}
+
+#[tokio::test]
+async fn a_direct_conversation_opens_linked_to_its_parent() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let parent = start_conversation(&e, &root, &delegated, "req-direct-parent-01", "Main").await;
+    let event_id = first_event_id(&e, &parent).await;
+
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, direct) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({
+            "id": "req-direct-open-0001",
+            "parent_conversation_id": parent.clone(),
+            "user_requested_event_id": event_id.clone(),
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{direct}");
+    let direct_id = direct["conversation_id"].as_str().unwrap().to_string();
+    assert_ne!(
+        direct_id, parent,
+        "a direct conversation is its own conversation"
+    );
+
+    // exactly one direct_opened on the parent, naming the child
+    let opened: Vec<Value> = sqlx::query_scalar(
+        "SELECT body FROM poppy_event WHERE conversation_id = $1 AND kind = 'direct_opened'",
+    )
+    .bind(&parent)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["conversation_id"], direct_id, "{opened:?}");
+
+    // the child records its link and the requested event
+    let (row_parent, row_event): (String, String) = sqlx::query_as(
+        "SELECT parent_conversation_id, requested_event_id FROM poppy_conversation \
+          WHERE conversation_id = $1",
+    )
+    .bind(&direct_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(row_parent, parent);
+    assert_eq!(row_event, event_id);
+}
+
+#[tokio::test]
+async fn a_second_open_is_refused_naming_the_first() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let parent = start_conversation(&e, &root, &delegated, "req-direct-parent-02", "Main").await;
+
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, first) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({
+            "id": "req-direct-open-0002",
+            "parent_conversation_id": parent.clone(),
+            "message": {"author": {"type": "agent"}, "text": "A side question"},
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let first_id = first["conversation_id"].as_str().unwrap().to_string();
+
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, second) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({
+            "id": "req-direct-open-0003",
+            "parent_conversation_id": parent,
+            "message": {"author": {"type": "agent"}, "text": "Another"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        (s, second["error"].as_str()),
+        (StatusCode::CONFLICT, Some("direct_conversation_open")),
+        "{second}"
+    );
+    assert_eq!(
+        second["conversation_id"], first_id,
+        "the refusal names the open conversation: {second}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_requested_event_returns_the_same_direct_conversation() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let parent = start_conversation(&e, &root, &delegated, "req-direct-parent-03", "Main").await;
+    let event_id = first_event_id(&e, &parent).await;
+
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, first) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({
+            "id": "req-direct-retry-0001",
+            "parent_conversation_id": parent.clone(),
+            "user_requested_event_id": event_id.clone(),
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let first_id = first["conversation_id"].as_str().unwrap().to_string();
+
+    // a NEW request id, the SAME parent + requested event: the same conversation, never a second
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, again) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({
+            "id": "req-direct-retry-0002",
+            "parent_conversation_id": parent.clone(),
+            "user_requested_event_id": event_id,
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{again}");
+    assert_eq!(again["conversation_id"], first_id, "{again}");
+
+    let opened: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM poppy_event WHERE conversation_id = $1 AND kind = 'direct_opened'",
+    )
+    .bind(&parent)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(opened, 1, "a retry must not append a second direct_opened");
+}
+
+#[tokio::test]
+async fn closing_a_parent_closes_its_direct_conversation_on_both_streams() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let parent = start_conversation(&e, &root, &delegated, "req-direct-parent-04", "Main").await;
+
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, direct) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({
+            "id": "req-direct-open-0004",
+            "parent_conversation_id": parent.clone(),
+            "message": {"author": {"type": "agent"}, "text": "Side question"},
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{direct}");
+    let direct_id = direct["conversation_id"].as_str().unwrap().to_string();
+
+    let close_path = format!("/poppy/conversations/{parent}/close");
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &close_path);
+    let (s, closed) = call(
+        &e.app,
+        "POST",
+        &close_path,
+        &jwt,
+        Some(json!({"id": "req-direct-close-0001"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{closed}");
+
+    // the child is closed too
+    let child_closed: bool = sqlx::query_scalar(
+        "SELECT closed_at IS NOT NULL FROM poppy_conversation WHERE conversation_id = $1",
+    )
+    .bind(&direct_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert!(child_closed, "closing the parent must close the child");
+
+    // direct_closed on the parent naming the child …
+    let on_parent: Value = sqlx::query_scalar(
+        "SELECT body FROM poppy_event WHERE conversation_id = $1 AND kind = 'direct_closed'",
+    )
+    .bind(&parent)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(on_parent["conversation_id"], direct_id, "{on_parent}");
+
+    // … and on the child's own stream
+    let on_child: Value = sqlx::query_scalar(
+        "SELECT body FROM poppy_event WHERE conversation_id = $1 AND kind = 'direct_closed'",
+    )
+    .bind(&direct_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(on_child["conversation_id"], direct_id, "{on_child}");
+}

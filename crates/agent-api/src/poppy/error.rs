@@ -20,6 +20,10 @@ pub struct PoppyError {
     pub description: Option<String>,
     /// `Retry-After`, in seconds; set only for `rate_limited`.
     pub retry_after: Option<u64>,
+    /// Extra top-level members merged into the JSON body after `error` and `error_description`
+    /// (e.g. `direct_conversation_open`'s `conversation_id`, §8.10). Values are ours, never an
+    /// echo of attacker input; a conversation id names a conversation the caller already owns.
+    pub extra: Vec<(&'static str, Value)>,
 }
 
 pub type PoppyResult<T> = Result<T, PoppyError>;
@@ -31,7 +35,14 @@ impl PoppyError {
             status,
             description: Some(description.into()),
             retry_after: None,
+            extra: Vec::new(),
         }
+    }
+
+    /// Add a top-level member to the error body (`{error, …extra}`), keeping the builder chainable.
+    pub fn with_extra(mut self, key: &'static str, value: Value) -> Self {
+        self.extra.push((key, value));
+        self
     }
 
     /// 400 `invalid_request`: the request itself is malformed (a form problem, not a credential).
@@ -56,6 +67,7 @@ impl PoppyError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             description: None,
             retry_after: None,
+            extra: Vec::new(),
         }
     }
 
@@ -66,6 +78,7 @@ impl PoppyError {
             status: StatusCode::TOO_MANY_REQUESTS,
             description: None,
             retry_after: Some(retry_after_s.max(1)),
+            extra: Vec::new(),
         }
     }
 }
@@ -75,6 +88,13 @@ impl IntoResponse for PoppyError {
         let mut body = json!({ "error": self.code });
         if let Some(d) = self.description {
             body["error_description"] = Value::String(d);
+        }
+        if !self.extra.is_empty()
+            && let Some(map) = body.as_object_mut()
+        {
+            for (k, v) in self.extra {
+                map.insert(k.to_string(), v);
+            }
         }
         let mut resp = (self.status, Json(body)).into_response();
         let h = resp.headers_mut();
