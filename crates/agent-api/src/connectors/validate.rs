@@ -676,6 +676,7 @@ mod tests {
                 }
             },
             verify_read: None,
+            scope_echo: Vec::new(),
             timeout_ms: 5000,
             fixtures: vec![],
         }

@@ -657,6 +657,8 @@ pub fn connector_op(o: &TenantTemplateOp, defs: &[OpDef]) -> ConnectorTemplateOp
         timeout_ms: TIMEOUT_MS,
         fixtures: Vec::new(),
         input_types: o.input_types.clone(),
+        // Tenant templates carry no scope-echo declaration yet; platform templates declare it in their op metadata.
+        scope_echo: Vec::new(),
     }
 }
 

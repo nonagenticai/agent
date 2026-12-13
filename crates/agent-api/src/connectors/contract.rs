@@ -742,6 +742,7 @@ mod tests {
             pagination: None,
             idempotency: Idempotency::Nat,
             verify_read: None,
+            scope_echo: vec![],
             timeout_ms: 1000,
             fixtures: vec![],
         }
