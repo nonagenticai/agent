@@ -1,0 +1,93 @@
+# Wave 2 — Poppy 1.0 identity in `agent` (P1b)
+
+**Story.** As a Personal Agent speaking Poppy 1.0 to nonagentic.ai, I want my `Poppy-Session`
+verified against my published delegation key and my conversations to land in the tenant this
+company gave me, so that I can start a signed-out conversation with the website assistant without
+this company holding any account for me — and without my traffic touching another client's tenant.
+
+This unit is the identity half of the port (chat-bridge `src/poppy/{session,jose,clients,store}.ts`
++ `token-endpoint.ts`). Conversations, tasks and feedback (P2/P3) build on `authenticate_session`.
+
+## Acceptance criteria
+
+```gherkin
+@verify=poppy-identity-discovery
+Scenario: the discovery documents are served and agree on one issuer and domain
+  Given the agent service is running for the nonagentic.ai domain
+  When a Personal Agent fetches /.well-known/poppy.json, /oauth-protected-resource and /oauth-authorization-server/poppy
+  Then every document names the same issuer (<base>/poppy) and the same domain
+  And auth.disabled is true and every endpoint is absolute under <base>/poppy/
+
+@verify=poppy-client-assertion-once
+Scenario: a valid private_key_jwt client assertion is accepted once and its replay is refused
+  Given a Poppy client whose cached document names its ES256 key
+  When it POSTs the token endpoint with a valid client assertion (grant_type=refresh_token)
+  Then the answer is 400 invalid_grant (this company issues no refresh token)
+  When the same assertion (same jti) is posted again
+  Then the answer is 401 invalid_client — the jti is consumed on first use
+
+@verify=poppy-client-per-tenant
+Scenario: each Poppy client's Session resolves to its own tenant and job
+  Given two Poppy clients mapped to two different tenants, each with its own job
+  When each presents a valid Poppy-Session (delegation → delegated ES256 key)
+  Then the authenticated caller carries that client's own tenant_id and job_id
+  And the poppy_sessions row carries the same tenant_id and job_id
+
+@verify=poppy-session-bound-request
+Scenario: a Session JWT is refused when its htm or htu does not match the request
+  Given a valid Poppy-Session issued for POST /poppy/conversations
+  When it is presented on GET, or on another path
+  Then the request is refused 400 invalid_session and no Session row is created
+
+@verify=poppy-session-root-key-refused
+Scenario: a Session JWT signed directly by a root key is refused
+  Given a client whose jwks_uri holds its root key, and a delegation to a delegated key
+  When a Session JWT carries the delegated key's thumbprint as kid but is signed by the root key
+  Then the request is refused 400 invalid_session
+
+@verify=poppy-client-unmapped-refused
+Scenario: a client with no tenant mapping is refused, and a foreign Poppy-Version is refused
+  Given a Poppy client document that resolves, but no poppy_client_tenants row
+  When it presents a valid session
+  Then the request is refused 400 invalid_session
+  And a request with Poppy-Version 0.2 is refused 400 version_unsupported
+```
+
+## Definition of Ready (INVEST)
+
+| Criterion | Evidence |
+|---|---|
+| Independent | New files under `crates/agent-api/src/poppy/`, one migration `0270`, and the existing `tests/poppy_routes.rs`; no other unit's files. |
+| Negotiable | Outcomes fixed above; config names, module split and error descriptions settled at delivery. |
+| Valuable | Removes the named gap: agent served discovery only (P1a); no Session could be verified, so no Poppy conversation could reach any tenant. |
+| Estimable | Baseline measured (chat-bridge `src/poppy` = 2,353 LOC in 11 files; this unit ports 4 of them + the token endpoint); acceptance command named below. |
+| Small | One commit on `lane/web-presence`; no PR of its own (whole-spec gate). |
+| Testable | Every scenario carries `@verify`; each maps to a named test below. |
+
+## Definition of Done
+
+| Scenario | Evidence | Verify |
+|---|---|---|
+| `poppy-identity-discovery` | passes | `poppy_routes::the_discovery_documents_are_served_and_agree_on_one_issuer` |
+| `poppy-client-assertion-once` | passes | `poppy_routes::a_client_assertion_is_accepted_once_and_its_replay_is_refused` |
+| `poppy-client-per-tenant` | passes | `poppy_routes::a_session_resolves_its_own_client_tenant_and_job` |
+| `poppy-session-bound-request` | passes | `poppy_routes::a_session_bound_to_another_request_is_refused` |
+| `poppy-session-root-key-refused` | passes | `poppy_routes::a_root_key_signed_session_is_refused` |
+| `poppy-client-unmapped-refused` | passes | `poppy_routes::an_unmapped_client_is_refused_and_a_foreign_version_is_refused` |
+
+Unit tests: `poppy::jose::tests::{thumbprints_are_the_rfc_7638_form, a_malformed_jws_is_none_not_an_error, a_private_member_is_seen}`,
+`poppy::discovery::tests::{the_documents_name_one_issuer_and_one_domain, a_trailing_slash_in_the_base_never_doubles}`
+— 5 passed.
+
+Run of 2026-12-13 (m4, `REDIS_URL` exported): lib 5 passed; `--test all poppy_routes` → **7 passed**
+in one invocation. (One earlier invocation hit the harness's own `PoolTimedOut` at bootstrap,
+before any test body — the same flake the Wave-1 runs recorded; the rerun was clean.) The lane's
+real gate is the PR's CI.
+
+## What P1b does not do
+
+- No conversation/tasks/feedback routes yet (P2), so no resource endpoint consumes
+  `authenticate_session` in production code — it is exercised by these tests and is the seam P2
+  wires.
+- The conformance kit (P1c) and the live connector milestone (P4) follow.
+- `poppy_client_tenants` rows are operational data: a client without one is refused, by design.

@@ -355,7 +355,7 @@ fn turnstile_on(settings: &Value) -> bool {
 }
 
 /// One hit on `key`'s fixed window of `window_s` seconds: `Some(retry_after_s)` when it is now over `limit`.
-pub(super) async fn hit(
+pub(crate) async fn hit(
     db: &PgPool,
     key: &str,
     window_s: i32,

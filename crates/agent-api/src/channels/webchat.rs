@@ -1179,7 +1179,7 @@ fn trusted_proxy(ip: IpAddr) -> bool {
 /// trusted proxy, else the socket peer itself. The header is parsed as an IP and never trusted from a
 /// public peer: otherwise one client can pose as many and slip the per-IP limits. `X-Forwarded-For` is
 /// ignored for the same reason.
-fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     // `to_canonical`: a peer seen as ::ffff:10.0.0.1 is the IPv4 address for trust and for the key.
     let Some(peer) = peer.map(|a| a.ip().to_canonical()) else {
         return "unknown".to_string();
