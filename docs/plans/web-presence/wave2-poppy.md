@@ -142,6 +142,38 @@ Known gaps in P2a, each its own follow-up: handoff / handoff-cancel / direct con
 §8.10), staff (George) replies mirrored into the Poppy event log, and the `wait` long-poll's
 `until_settled` path proven against a live runtime.
 
+## P3 — tasks, feedback and retention
+
+`GET /poppy/tasks` names the feedback endpoint; `POST /poppy/feedback` validates a bounded report,
+files it as tenant data (`poppy_feedback`, migration 0272) and answers 202. Retention (migration
+0273, `agent_poppy_sweep`) runs hourly: expired `poppy_jti`, request records older than 7 days,
+feedback older than a year, Session rows a day past their lifetime, and client cache rows stale for
+a day.
+
+```gherkin
+@verify=poppy-tasks-feedback
+Scenario: tasks name the feedback endpoint and a report is filed
+  Given a valid Poppy-Session
+  When GET /poppy/tasks
+  Then the answer names <base>/poppy/feedback
+  When POST /poppy/feedback with a task and a description
+  Then the answer is 202 and the report is stored under the client's tenant
+  And a blank description is refused 400 invalid_request
+
+@verify=poppy-sweep
+Scenario: the hourly sweep drops expired replay rows and old request records
+  Given an expired poppy_jti row and a 30-day-old poppy_request row
+  When agent_poppy_sweep runs
+  Then both rows are gone
+```
+
+## Definition of Done (P3)
+
+| Scenario | Evidence | Verify |
+|---|---|---|
+| `poppy-tasks-feedback` | pending the suite run | `poppy_routes::tasks_name_the_feedback_endpoint_and_a_report_is_filed` |
+| `poppy-sweep` | pending the suite run | `poppy_routes::the_sweep_drops_expired_replay_rows_and_old_request_records` |
+
 ## What P1b does not do
 
 - No conversation/tasks/feedback routes yet (P2), so no resource endpoint consumes

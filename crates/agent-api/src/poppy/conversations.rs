@@ -256,7 +256,7 @@ fn pending(conversation_id: &str) -> usize {
 
 // ── storage ──────────────────────────────────────────────────────────────────
 
-fn no_store(status: StatusCode, body: Value) -> Response {
+pub(super) fn no_store(status: StatusCode, body: Value) -> Response {
     let mut resp = (status, axum::Json(body)).into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -447,7 +447,7 @@ fn read_params(
     Ok((cursor, wait))
 }
 
-fn read_body(body: &Bytes) -> PoppyResult<Value> {
+pub(super) fn read_body(body: &Bytes) -> PoppyResult<Value> {
     if body.len() > MAX_BODY_BYTES {
         return Err(invalid("body too large"));
     }
@@ -545,7 +545,7 @@ async fn record_request(
 
 // ── limits ───────────────────────────────────────────────────────────────────
 
-async fn limited(st: &AppState, key: &str, limit: i32) -> PoppyResult<()> {
+pub(super) async fn limited(st: &AppState, key: &str, limit: i32) -> PoppyResult<()> {
     match crate::conversations::webchat_sessions::hit(&st.db, key, RATE_WINDOW_S, limit)
         .await
         .map_err(|_| PoppyError::internal())?
@@ -680,12 +680,12 @@ fn events_response(status: StatusCode, body: EventsBody, conversation_id: &str) 
 
 // ── handlers ─────────────────────────────────────────────────────────────────
 
-fn network(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+pub(super) fn network(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     let ip = crate::channels::webchat::client_ip(headers, peer);
     jose::sha256_hex(&ip)
 }
 
-async fn caller_for(
+pub(super) async fn caller_for(
     st: &AppState,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,

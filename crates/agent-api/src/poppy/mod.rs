@@ -32,6 +32,8 @@ pub mod discovery;
 pub mod error;
 pub mod jose;
 pub mod session;
+pub mod sweep;
+pub mod tasks;
 
 const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const MAX_FORM_BYTES: usize = 16 * 1024;
@@ -64,6 +66,8 @@ pub fn routes() -> Router<AppState> {
             "/poppy/conversations/{id}/close",
             post(conversations::close),
         )
+        .route("/poppy/tasks", get(tasks::tasks))
+        .route("/poppy/feedback", post(tasks::feedback))
 }
 
 async fn poppy_json(State(st): State<AppState>) -> Response {

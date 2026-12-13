@@ -606,3 +606,96 @@ async fn another_clients_conversation_is_not_found() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn tasks_name_the_feedback_endpoint_and_a_report_is_filed() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    let (tenant, _job) = provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "GET", "/poppy/tasks");
+    let (s, tasks) = call(&e.app, "GET", "/poppy/tasks", &jwt, None).await;
+    assert_eq!(s, StatusCode::OK, "{tasks}");
+    assert_eq!(
+        tasks["feedback"]["endpoint"], "https://nonagentic.ai/poppy/feedback",
+        "{tasks}"
+    );
+
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/feedback",
+    );
+    let (s, filed) = call(
+        &e.app,
+        "POST",
+        "/poppy/feedback",
+        &jwt,
+        Some(json!({"task": "refund", "description": "The agent could not start a refund."})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{filed}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM poppy_feedback WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    let (s, refused) = call(
+        &e.app,
+        "POST",
+        "/poppy/feedback",
+        &jwt,
+        Some(json!({"task": "refund", "description": "   "})),
+    )
+    .await;
+    assert_eq!(
+        (s, refused["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_request")),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn the_sweep_drops_expired_replay_rows_and_old_request_records() {
+    let e = common::env().await;
+    let (tenant, job) = {
+        let root = key();
+        provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await
+    };
+    sqlx::query(
+        "INSERT INTO poppy_jti (kind, scope_key, jti, expires_at) \
+         VALUES ('client_assertion', 'sweep', 'sweep-test', now() - interval '1 hour')",
+    )
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO poppy_request \
+            (tenant_id, job_id, client_id, user_id, request_id, path, content_hash, status, body, conversation_id, created_at) \
+         VALUES ($1, $2, 'c', 'u', 'old-request', '/poppy/conversations', 'h', 201, '{}', 'cnv_x', now() - interval '30 days')",
+    )
+    .bind(tenant)
+    .bind(job)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    agent_api::poppy::sweep::sweep(&e.state.db).await.unwrap();
+
+    let jti: i64 = sqlx::query_scalar("SELECT count(*) FROM poppy_jti WHERE jti = 'sweep-test'")
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    let request: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM poppy_request WHERE request_id = 'old-request'")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!((jti, request), (0, 0));
+}
