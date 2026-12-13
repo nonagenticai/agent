@@ -1021,11 +1021,17 @@ async fn notice_delivered(
 /// notice once); staff in control (nothing to send).
 fn runtime_resp(conversation_id: &str, o: Outcome) -> InboundResp {
     match o {
-        Outcome::Replied { case_id, text, .. } => InboundResp::Answered {
+        Outcome::Replied {
+            case_id,
+            text,
+            citations,
+            ..
+        } => InboundResp::Answered {
             conversation_id: conversation_id.to_string(),
             case_id: case_id.unwrap_or_default(),
             // never "": a widget whose release carries no answer still says so (PUB-2)
             text: crate::runtime::reply::with_floor(&text),
+            citations,
         },
         Outcome::Queued { case_id, item_id } => InboundResp::Queued {
             conversation_id: conversation_id.to_string(),
@@ -1650,4 +1656,52 @@ async fn bind_known_customer(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The core→edge seam must not lose the runtime's citations: this reply is what `webchat_inbound` sends, and
+    /// the edge relays its citations to the widget.
+    #[test]
+    fn an_answered_reply_carries_the_runtime_citations() {
+        let out = runtime_resp(
+            "conv-1",
+            Outcome::Replied {
+                message_id: Uuid::nil(),
+                case_id: Some("CS-1".into()),
+                text: "Here are the steps".into(),
+                citations: vec![json!({"title": "Remote access troubleshooting"})],
+            },
+        );
+        let InboundResp::Answered {
+            conversation_id,
+            case_id,
+            text,
+            citations,
+        } = out
+        else {
+            panic!("not an answered reply")
+        };
+        assert_eq!(conversation_id, "conv-1");
+        assert_eq!(case_id, "CS-1");
+        assert_eq!(text, "Here are the steps");
+        assert_eq!(
+            citations,
+            vec![json!({"title": "Remote access troubleshooting"})]
+        );
+        // an answer that cited nothing keeps the seam payload unchanged
+        let empty = runtime_resp(
+            "conv-1",
+            Outcome::Replied {
+                message_id: Uuid::nil(),
+                case_id: None,
+                text: "hi".into(),
+                citations: Vec::new(),
+            },
+        );
+        let v = serde_json::to_value(empty).unwrap();
+        assert!(v.get("citations").is_none(), "{v}");
+    }
 }

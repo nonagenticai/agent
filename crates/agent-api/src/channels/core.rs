@@ -198,6 +198,11 @@ pub enum InboundResp {
         conversation_id: String,
         case_id: String,
         text: String,
+        /// The answer's `AnswerSource` objects (title + `provenance.source_url`), so a core-linked web chat edge
+        /// can relay them to the visitor after `public_citations`. Absent from an older core, and when the answer
+        /// cited nothing.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        citations: Vec<serde_json::Value>,
     },
     /// The conversation is with a person. `notice` = newly queued: the edge sends the handover notice once.
     Queued {
@@ -1262,6 +1267,40 @@ mod tests {
         let c: InboundResp =
             serde_json::from_value(json!({"status": "csat_recorded", "text": "thanks"})).unwrap();
         assert!(matches!(c, InboundResp::CsatRecorded { .. }));
+    }
+
+    #[test]
+    fn an_answered_reply_carries_its_citations_and_an_older_core_omits_them() {
+        let a: InboundResp = serde_json::from_value(json!({
+            "status": "answered", "conversation_id": "c", "case_id": "CS-1", "text": "hi",
+            "citations": [{"title": "Remote access troubleshooting"}]
+        }))
+        .unwrap();
+        let InboundResp::Answered { citations, .. } = a else {
+            panic!("not an answered reply")
+        };
+        assert_eq!(
+            citations,
+            vec![json!({"title": "Remote access troubleshooting"})]
+        );
+        // a core that predates the field answers as before: no citations, not a parse failure
+        let old: InboundResp = serde_json::from_value(
+            json!({"status": "answered", "conversation_id": "c", "case_id": "CS-1", "text": "hi"}),
+        )
+        .unwrap();
+        let InboundResp::Answered { citations, .. } = old else {
+            panic!("not an answered reply")
+        };
+        assert!(citations.is_empty());
+        // an uncited answer does not grow the key on the wire
+        let v = serde_json::to_value(InboundResp::Answered {
+            conversation_id: "c".into(),
+            case_id: String::new(),
+            text: "hi".into(),
+            citations: Vec::new(),
+        })
+        .unwrap();
+        assert!(v.get("citations").is_none(), "{v}");
     }
 
     #[test]
