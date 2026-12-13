@@ -42,6 +42,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub mod a2ui;
+pub mod agui;
 pub mod apikeys;
 pub mod backend;
 pub mod llm;

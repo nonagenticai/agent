@@ -810,6 +810,7 @@ pub fn routes() -> Router<EdgeState> {
             get(fetch_attachment).options(preflight),
         )
         .route("/api/webchat/conversations/{id}/events", get(events))
+        .route("/api/webchat/conversations/{id}/agui", post(agui))
         .route("/api/webchat/conversations/{id}/messages", get(history))
         .route("/webchat/widget.js", get(widget_js))
         .route("/webchat/demo", get(demo))
@@ -1391,6 +1392,157 @@ struct WireSession {
     ip_hash: String,
 }
 
+/// Validate a card action against the surfaces THIS conversation stored. `Err` is the refusal to send: a
+/// present-but-wrong action never degrades into a text turn that looks like a click happened.
+async fn checked_action(
+    core: &CoreLink,
+    raw: &serde_json::Value,
+    conversation_id: &str,
+    scope: HistoryScope,
+) -> Result<a2ui::SurfaceAction, Response> {
+    let parsed = match a2ui::parse_action(Some(raw)) {
+        Ok(Some(action)) => action,
+        Ok(None) => return Err(error(StatusCode::BAD_REQUEST, "a2ui_action_malformed")),
+        Err(e) => return Err(error(StatusCode::BAD_REQUEST, e.code())),
+    };
+    let stored = match core.webchat_surfaces(conversation_id, scope).await {
+        Ok(r) => r,
+        // A conversation core does not hold cannot own the card either: the same refusal as an unknown surface.
+        Err(CoreError::Code(c)) if c == "conversation_not_found" => {
+            return Err(error(StatusCode::BAD_REQUEST, "unknown_surface_action"));
+        }
+        Err(_) => return Err(error(StatusCode::BAD_GATEWAY, "upstream_error")),
+    };
+    let Some(surface) = stored
+        .surfaces
+        .iter()
+        .find(|s| s.surface_id == parsed.surface_id)
+    else {
+        return Err(error(StatusCode::BAD_REQUEST, "unknown_surface_action"));
+    };
+    if let Err(e) = a2ui::validate_action(&parsed, &surface.operations) {
+        return Err(error(StatusCode::BAD_REQUEST, e.code()));
+    }
+    Ok(parsed)
+}
+
+/// One core web chat turn (B12 `/inbound`), shared by the JSON message route and the AG-UI run.
+struct TurnReq<'a> {
+    binding_id: Uuid,
+    external_id: &'a str,
+    scope: &'a Scope,
+    conversation_id: &'a str,
+    message_id: String,
+    text: String,
+    wire: WireSession,
+    attachments: Vec<Uuid>,
+}
+
+/// What core said about a turn: `status` for the JSON route, the customer-facing `text`, the widget's special
+/// `kind`, and core's own conversation id (the anchor of the conversation token).
+struct TurnDone {
+    status: &'static str,
+    text: Option<String>,
+    kind: Option<&'static str>,
+    conversation_id: Option<String>,
+}
+
+/// Run one turn through core; `Err` is the edge's response for a refusal or failure.
+async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response> {
+    let req = InboundReq {
+        binding_id: t.binding_id,
+        kind: CHANNEL.into(),
+        external_id: t.external_id.to_string(),
+        tenant: t.scope.tenant,
+        job_id: t.scope.job_id,
+        job_key: t.scope.job_key.clone(),
+        conversation: ConversationRef {
+            channel: CHANNEL.into(),
+            id: t.conversation_id.to_string(),
+            route: BTreeMap::from([("widget_key".to_string(), t.external_id.to_string())]),
+        },
+        message_id: t.message_id,
+        party: WireParty {
+            id: t.wire.party_id,
+            name: None,
+            verified: false,
+        },
+        text: t.text,
+        session_token: t.wire.token,
+        ip_hash: Some(t.wire.ip_hash),
+        accept_only: false,
+        attachments: t.attachments,
+    };
+    metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
+    let mut kind: Option<&'static str> = None;
+    let (status, text, conversation_id) = match core.webchat_inbound(&req).await {
+        Ok(InboundResp::Answered {
+            conversation_id,
+            text,
+            ..
+        }) => ("answered", Some(text), Some(conversation_id)),
+        Ok(InboundResp::Queued {
+            conversation_id,
+            notice,
+            ..
+        }) => (
+            "queued",
+            notice
+                .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes: None }))
+                .flatten(),
+            Some(conversation_id),
+        ),
+        // B13: these carry the conversation too, so the widget gets its token on every answer (a first message
+        // resent after a lost answer comes back `duplicate`: with the token it opens its stream and reloads history)
+        Ok(InboundResp::CsatRecorded {
+            text,
+            conversation_id,
+        }) => ("csat_recorded", Some(text), conversation_id),
+        // SW-6: the rating prompt; `kind` tells the widget to show its rating buttons
+        Ok(InboundResp::CsatRequest {
+            text,
+            conversation_id,
+        }) => {
+            kind = Some("csat_request");
+            ("csat_request", Some(text), conversation_id)
+        }
+        Ok(InboundResp::Duplicate { conversation_id }) => ("duplicate", None, conversation_id),
+        // only an `accept_only` call (R6) is answered `accepted`; web chat never sends one
+        Ok(InboundResp::Accepted {
+            conversation_id, ..
+        }) => ("accepted", None, Some(conversation_id)),
+        Err(SeamError::Refused { code, .. }) if not_available_code(&code) => {
+            return Err(error(StatusCode::SERVICE_UNAVAILABLE, "not_available"));
+        }
+        Err(SeamError::Refused {
+            status,
+            code,
+            retry_after_s,
+            ..
+        }) => {
+            if let Some(r) = seam_refusal(status, &code, retry_after_s) {
+                return Err(r);
+            }
+            tracing::warn!(channel = CHANNEL, status, code = %code, "channel_core_failed");
+            return Err(error(StatusCode::BAD_GATEWAY, "upstream_error"));
+        }
+        Err(SeamError::Unavailable(r)) if r == "timeout" => {
+            tracing::warn!(channel = CHANNEL, "channel_answer_timeout");
+            return Err(error(StatusCode::GATEWAY_TIMEOUT, "timeout"));
+        }
+        Err(e) => {
+            tracing::warn!(channel = CHANNEL, error = %e, "channel_core_failed");
+            return Err(error(StatusCode::BAD_GATEWAY, "upstream_error"));
+        }
+    };
+    Ok(TurnDone {
+        status,
+        text,
+        kind,
+        conversation_id,
+    })
+}
+
 /// B12: the last message through agent-api's `inbound`; JSON `{status, text, conversation_id, token}`.
 async fn core_message(
     core: &CoreLink,
@@ -1447,128 +1599,42 @@ async fn core_message(
         .and_then(|p| p.1.rsplit_once('~').map(|(core, _)| core))
         .unwrap_or(conversation_id.as_str());
     if let Some(raw) = b.action.as_ref() {
-        let parsed = match a2ui::parse_action(Some(raw)) {
-            Ok(Some(action)) => action,
-            Ok(None) => return error(StatusCode::BAD_REQUEST, "a2ui_action_malformed"),
-            Err(e) => return error(StatusCode::BAD_REQUEST, e.code()),
-        };
-        let stored = match core
-            .webchat_surfaces(
-                action_conversation,
-                HistoryScope {
-                    tenant: scope.tenant,
-                    job_id: scope.job_id,
-                    binding_id,
-                },
-            )
-            .await
+        let action = match checked_action(
+            core,
+            raw,
+            action_conversation,
+            HistoryScope {
+                tenant: scope.tenant,
+                job_id: scope.job_id,
+                binding_id,
+            },
+        )
+        .await
         {
-            Ok(r) => r,
-            // A conversation core does not hold cannot own the card either: the same refusal as an unknown surface.
-            Err(CoreError::Code(c)) if c == "conversation_not_found" => {
-                return error(StatusCode::BAD_REQUEST, "unknown_surface_action");
-            }
-            Err(_) => return error(StatusCode::BAD_GATEWAY, "upstream_error"),
+            Ok(action) => action,
+            Err(r) => return r,
         };
-        let Some(surface) = stored
-            .surfaces
-            .iter()
-            .find(|s| s.surface_id == parsed.surface_id)
-        else {
-            return error(StatusCode::BAD_REQUEST, "unknown_surface_action");
-        };
-        if let Err(e) = a2ui::validate_action(&parsed, &surface.operations) {
-            return error(StatusCode::BAD_REQUEST, e.code());
-        }
-        text = a2ui::action_prompt(&parsed);
+        text = a2ui::action_prompt(&action);
     }
-    let req = InboundReq {
-        binding_id,
-        kind: CHANNEL.into(),
-        external_id: b.widget_key.clone(),
-        tenant: scope.tenant,
-        job_id: scope.job_id,
-        job_key: scope.job_key.clone(),
-        conversation: ConversationRef {
-            channel: CHANNEL.into(),
-            id: conversation_id.clone(),
-            route: BTreeMap::from([("widget_key".to_string(), b.widget_key.clone())]),
+    let done = match core_turn(
+        core,
+        TurnReq {
+            binding_id,
+            external_id: &b.widget_key,
+            scope,
+            conversation_id: &conversation_id,
+            message_id,
+            text,
+            wire,
+            attachments: b.attachments.clone(),
         },
-        message_id,
-        party: WireParty {
-            id: wire.party_id,
-            name: None,
-            verified: false,
-        },
-        text,
-        session_token: wire.token,
-        ip_hash: Some(wire.ip_hash),
-        accept_only: false,
-        attachments: b.attachments.clone(),
+    )
+    .await
+    {
+        Ok(done) => done,
+        Err(r) => return r,
     };
-    metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
-    let mut kind: Option<&'static str> = None;
-    let (status, text, core_id) = match core.webchat_inbound(&req).await {
-        Ok(InboundResp::Answered {
-            conversation_id,
-            text,
-            ..
-        }) => ("answered", Some(text), Some(conversation_id)),
-        Ok(InboundResp::Queued {
-            conversation_id,
-            notice,
-            ..
-        }) => (
-            "queued",
-            notice
-                .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes: None }))
-                .flatten(),
-            Some(conversation_id),
-        ),
-        // B13: these carry the conversation too, so the widget gets its token on every answer (a first message
-        // resent after a lost answer comes back `duplicate`: with the token it opens its stream and reloads history)
-        Ok(InboundResp::CsatRecorded {
-            text,
-            conversation_id,
-        }) => ("csat_recorded", Some(text), conversation_id),
-        // SW-6: the rating prompt; `kind` tells the widget to show its rating buttons
-        Ok(InboundResp::CsatRequest {
-            text,
-            conversation_id,
-        }) => {
-            kind = Some("csat_request");
-            ("csat_request", Some(text), conversation_id)
-        }
-        Ok(InboundResp::Duplicate { conversation_id }) => ("duplicate", None, conversation_id),
-        // only an `accept_only` call (R6) is answered `accepted`; web chat never sends one
-        Ok(InboundResp::Accepted {
-            conversation_id, ..
-        }) => ("accepted", None, Some(conversation_id)),
-        Err(SeamError::Refused { code, .. }) if not_available_code(&code) => {
-            return error(StatusCode::SERVICE_UNAVAILABLE, "not_available");
-        }
-        Err(SeamError::Refused {
-            status,
-            code,
-            retry_after_s,
-            ..
-        }) => {
-            if let Some(r) = seam_refusal(status, &code, retry_after_s) {
-                return r;
-            }
-            tracing::warn!(channel = CHANNEL, status, code = %code, "channel_core_failed");
-            return error(StatusCode::BAD_GATEWAY, "upstream_error");
-        }
-        Err(SeamError::Unavailable(r)) if r == "timeout" => {
-            tracing::warn!(channel = CHANNEL, "channel_answer_timeout");
-            return error(StatusCode::GATEWAY_TIMEOUT, "timeout");
-        }
-        Err(e) => {
-            tracing::warn!(channel = CHANNEL, error = %e, "channel_core_failed");
-            return error(StatusCode::BAD_GATEWAY, "upstream_error");
-        }
-    };
-    let token = match core_id {
+    let token = match done.conversation_id {
         Some(id) => Some(issue_token(
             &core.key,
             &conversation_id,
@@ -1577,10 +1643,156 @@ async fn core_message(
         None => presented.map(|p| p.2),
     };
     let conversation_id = token.as_ref().map(|_| conversation_id);
-    Json(
-        json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token}),
-    )
+    Json(json!({
+        "status": done.status, "text": done.text, "kind": done.kind,
+        "conversation_id": conversation_id, "token": token,
+    }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct AguiMessage {
+    role: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct AguiBody {
+    #[serde(rename = "threadId")]
+    thread_id: String,
+    #[serde(rename = "runId", default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    messages: Vec<AguiMessage>,
+    /// The card's click, validated against this conversation's stored surfaces before the turn opens.
+    #[serde(rename = "a2uiAction", default)]
+    action: Option<serde_json::Value>,
+}
+
+/// The longest AG-UI run body relayed (a run carries the thread's recent messages).
+const MAX_AGUI_BYTES: usize = 64 * 1024;
+
+/// `POST /api/webchat/conversations/{id}/agui`: one AG-UI 1.0 run over the same turn pipeline. The response is an
+/// SSE stream whose `data:` frames are AG-UI events (the event type lives in the JSON, as the protocol says). The
+/// thread is this conversation; a run for another thread is refused before any turn opens.
+async fn agui(
+    State(st): State<EdgeState>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (core_id, origin) = match conversation_access(&st, &headers, &id, query.as_deref()) {
+        Ok(a) => a,
+        Err((status, code)) => return error(status, code),
+    };
+    let Some(core) = st.core.as_deref() else {
+        return not_configured();
+    };
+    let Some((core_conv, scope)) = core_scope(&st, &core_id) else {
+        return cors_opt(error(StatusCode::NOT_FOUND, "widget_not_found"), origin);
+    };
+    if let Err(r) = session_proof(core, &headers, query.as_deref(), &scope, &core_conv).await {
+        return cors_opt(r, origin);
+    }
+    let Ok(raw) = axum::body::to_bytes(body, MAX_AGUI_BYTES).await else {
+        return cors_opt(
+            error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+            origin,
+        );
+    };
+    let Ok(b) = serde_json::from_slice::<AguiBody>(&raw) else {
+        return cors_opt(error(StatusCode::BAD_REQUEST, "invalid_json"), origin);
+    };
+    // The conversation token already names this conversation. A threadId that disagrees would run a turn against a
+    // conversation the caller does not hold the token for.
+    if b.thread_id.is_empty() || b.thread_id != id {
+        return cors_opt(error(StatusCode::BAD_REQUEST, "thread_mismatch"), origin);
+    }
+    let session = bearer(&headers)
+        .or_else(|| raw_param(query.as_deref(), "session"))
+        .unwrap_or_default();
+    let Some(sid) = session_id_of(&session) else {
+        return cors_opt(error(StatusCode::UNAUTHORIZED, "session_invalid"), origin);
+    };
+    let mut text = b
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.text.trim().to_string())
+        .unwrap_or_default();
+    if let Some(raw) = b.action.as_ref() {
+        let action = match checked_action(core, raw, &core_conv, scope).await {
+            Ok(a) => a,
+            Err(r) => return cors_opt(r, origin),
+        };
+        text = a2ui::action_prompt(&action);
+    }
+    if text.is_empty() {
+        return cors_opt(error(StatusCode::BAD_REQUEST, "empty_message"), origin);
+    }
+    // Stored surfaces replay before any text, so a reload paints the cards without waiting for a turn.
+    let surfaces = match core.webchat_surfaces(&core_conv, scope).await {
+        Ok(r) => r
+            .surfaces
+            .iter()
+            .map(|s| json!({"surfaceId": s.surface_id, "operations": s.operations}))
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    let Some(binding) = token_binding(&st, &core_id) else {
+        return cors_opt(error(StatusCode::NOT_FOUND, "widget_not_found"), origin);
+    };
+    let ip = client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    let wire = WireSession {
+        session_id: Some(sid.to_string()),
+        party_id: format!("wc:{sid}"),
+        token: Some(session),
+        ip_hash: st
+            .webchat
+            .as_ref()
+            .map(|wc| wc.ip_hash(Some(core), &ip))
+            .unwrap_or_default(),
+    };
+    let run = b
+        .run_id
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(crate::interaction::agui::new_run_id);
+    let done = match core_turn(
+        core,
+        TurnReq {
+            binding_id: scope.binding_id,
+            external_id: &binding.external_id,
+            scope: &binding.scope,
+            conversation_id: &core_conv,
+            message_id: format!("agui-{}", Uuid::new_v4().simple()),
+            text,
+            wire,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    {
+        Ok(done) => done,
+        Err(r) => return cors_opt(r, origin),
+    };
+    let events =
+        crate::interaction::agui::run_events(&id, &run, &surfaces, done.text.as_deref(), None);
+    let frames = stream::iter(
+        events
+            .into_iter()
+            .map(|e| Ok::<_, Infallible>(Event::default().data(e.to_string()))),
+    );
+    let mut r = Sse::new(frames)
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+        .into_response();
+    let h = r.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    cors_opt(r, origin)
 }
 
 /// One raw (unencoded) query parameter: tokens are base64url + `.` + an id, `after_ms` digits.

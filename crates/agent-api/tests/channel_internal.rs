@@ -1506,7 +1506,7 @@ async fn put_surface(c: &Ctx, conversation: &str) {
 
 /// The customer stream replays the deliveries stored after the `Last-Event-ID` and nothing earlier.
 #[tokio::test]
-async fn the_customer_stream_replays_the_deliveries_after_the_cursor() {
+async fn web_presence_stream_replays_after_the_cursor() {
     let c = conv::setup().await;
     let (conv, case) = c.customer_case("wc-1", "m1", "Hello").await;
     let mut ids = Vec::new();
@@ -1551,7 +1551,7 @@ async fn the_customer_stream_replays_the_deliveries_after_the_cursor() {
 
 /// A card action with no typed text opens a turn whose text is the action's typed context.
 #[tokio::test]
-async fn a_card_action_carries_its_context_into_the_turn() {
+async fn web_presence_action_carries_its_context() {
     let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action").await).await;
     let edge = edge_and_core(&c).await;
     let (session, wire, token, core) = conversation(&edge, "v-action-1").await;
@@ -1587,7 +1587,7 @@ async fn a_card_action_carries_its_context_into_the_turn() {
 
 /// An event the surface does not declare is refused, never turned into prose.
 #[tokio::test]
-async fn an_undeclared_action_is_refused() {
+async fn web_presence_action_undeclared_is_refused() {
     let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action-no").await).await;
     let edge = edge_and_core(&c).await;
     let (session, wire, token, core) = conversation(&edge, "v-action-2").await;
@@ -1615,7 +1615,7 @@ async fn an_undeclared_action_is_refused() {
 
 /// A context over the bound is malformed, not a big text turn.
 #[tokio::test]
-async fn an_oversized_action_context_is_refused() {
+async fn web_presence_action_oversized_is_refused() {
     let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action-big").await).await;
     let edge = edge_and_core(&c).await;
     let (session, wire, token, _core) = conversation(&edge, "v-action-3").await;
@@ -1643,7 +1643,7 @@ async fn an_oversized_action_context_is_refused() {
 
 /// A conversation cannot act on another conversation's surface.
 #[tokio::test]
-async fn another_conversations_surface_cannot_be_acted_on() {
+async fn web_presence_action_foreign_surface() {
     let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action-foreign").await).await;
     let edge = edge_and_core(&c).await;
     let (_s_a, _wire_a, _token_a, core_a) = conversation(&edge, "v-action-4").await;
@@ -1666,6 +1666,72 @@ async fn another_conversations_surface_cannot_be_acted_on() {
     assert_eq!(
         (s, code(&b)),
         (StatusCode::BAD_REQUEST, "unknown_surface_action"),
+        "{b}"
+    );
+}
+
+/// One AG-UI run over the same turn: the lifecycle, the stored surface replayed, the answer as one text message,
+/// and exactly one terminal event, last.
+#[tokio::test]
+async fn web_presence_agui_run_lifecycle() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-agui-1").await;
+    put_surface(&c, &core).await;
+    let url = format!("/api/webchat/conversations/{wire}/agui?token={token}");
+    let r = edge
+        .clone()
+        .oneshot({
+            let mut b = edge_post(
+                &url,
+                json!({
+                    "threadId": wire, "runId": "run-1",
+                    "messages": [{"role": "user", "text": "hello"}],
+                }),
+                Some(&session),
+            );
+            b.headers_mut()
+                .insert("accept", "text/event-stream".parse().unwrap());
+            b
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let seen = read_until_matching(&mut body, |seen| seen.contains("RUN_FINISHED")).await;
+    assert!(seen.contains("\"type\":\"RUN_STARTED\""), "{seen}");
+    assert!(seen.contains("\"type\":\"ACTIVITY_SNAPSHOT\""), "{seen}");
+    assert!(
+        seen.contains(&format!("\"messageId\":\"a2ui-surface-{wire}-card\"")),
+        "{seen}"
+    );
+    assert!(seen.contains("\"type\":\"TEXT_MESSAGE_CONTENT\""), "{seen}");
+    assert!(seen.contains("\"type\":\"TEXT_MESSAGE_END\""), "{seen}");
+    let last = seen.rsplit("data: ").next().unwrap_or_default();
+    assert!(last.contains("RUN_FINISHED"), "not terminal-last: {seen}");
+}
+
+/// A run naming another thread is refused before any turn opens.
+#[tokio::test]
+async fn web_presence_agui_thread_mismatch() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui-thread").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, _core) = conversation(&edge, "v-agui-2").await;
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            &format!("/api/webchat/conversations/{wire}/agui?token={token}"),
+            json!({
+                "threadId": "another-thread", "runId": "run-2",
+                "messages": [{"role": "user", "text": "hello"}],
+            }),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "thread_mismatch"),
         "{b}"
     );
 }
