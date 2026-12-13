@@ -56,6 +56,7 @@ use crate::audit::{self, Actor, Event};
 use crate::auth::TenantStatus;
 use crate::channels::core::{
     InboundReq, WebChatSessionCheckReq, WebChatSessionReq, WebChatSessionResp,
+    WebChatSessionStateReq,
 };
 use crate::error::{ApiError, ApiJson, ApiResult};
 use crate::state::AppState;
@@ -129,6 +130,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/internal/channel/webchat/session-check",
             post(check_web_chat_session),
+        )
+        .route(
+            "/api/internal/channel/webchat/session-state",
+            post(web_chat_session_state),
         )
 }
 
@@ -690,6 +695,84 @@ async fn check_web_chat_session(
     verify_session(&mut tx, b.binding_id, &b.conversation_id, &b.session_token).await?;
     tx.commit().await.map_err(down)?;
     Ok(Json(json!({"ok": true})))
+}
+
+/// `POST /api/internal/channel/webchat/session-state` (EdgeKey): the state of a session the widget kept across a
+/// reload. The widget deliberately never stores the customer's name, so without this an identified visitor reloaded
+/// into the anonymous greeting. Same admission rules as [`verify_session`] minus the conversation (a session has none
+/// before its first message), nothing consumed and nothing slid: 200 with the creation response's shape (the token
+/// echoed, never reissued); 401 `session_invalid`; 403 `session_blocked`.
+async fn web_chat_session_state(
+    _k: EdgeKey,
+    State(st): State<AppState>,
+    ApiJson(b): ApiJson<WebChatSessionStateReq>,
+) -> ApiResult<Json<WebChatSessionResp>> {
+    store::require_clean([b.session_token.as_str()])?;
+    let token = b.session_token.trim();
+    if token.is_empty() || token.len() > 200 {
+        return Err(session_invalid());
+    }
+    let mut tx = store::begin_job(&st.db, b.tenant, b.job_id)
+        .await
+        .map_err(closed)?;
+    let row = sqlx::query(
+        "SELECT id, binding_id, expires_at, expires_at > now() AS live, identified_at, customer_name, \
+                (blocked_at IS NOT NULL \
+                 AND (blocked_reason IN ('rotated', 'identity_rotated') OR blocked_at > now() - interval '1 hour')) AS blocked \
+           FROM web_chat_session WHERE token_hash = $1",
+    )
+    .bind(token_hash(token))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(down)?
+    .ok_or_else(session_invalid)?;
+    if row.get::<Uuid, _>("binding_id") != b.binding_id || !row.get::<bool, _>("live") {
+        return Err(session_invalid());
+    }
+    if row.get::<bool, _>("blocked") {
+        return Err(session_blocked());
+    }
+    let settings: Value =
+        sqlx::query_scalar("SELECT settings FROM connector_bindings WHERE id = $1")
+            .bind(b.binding_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(down)?
+            .unwrap_or_else(|| json!({}));
+    let identity = identity_of(&settings);
+    let identified_at: Option<chrono::DateTime<chrono::Utc>> = row.get("identified_at");
+    if let Some(at) = identified_at {
+        // the same rule as the session check: an identified session ends `session_hours` after the assertion
+        if at + chrono::Duration::hours(i64::from(identity.session_hours())) <= chrono::Utc::now() {
+            return Err(session_invalid());
+        }
+    }
+    tx.commit().await.map_err(down)?;
+    let expires: chrono::DateTime<chrono::Utc> = row.get("expires_at");
+    Ok(Json(WebChatSessionResp {
+        session_id: row.get::<Uuid, _>("id").to_string(),
+        session_token: token.to_string(),
+        expires_at: Value::String(iso(expires)),
+        display: settings
+            .get("display")
+            .filter(|d| d.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        csat_enabled: settings
+            .get("csat_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        attachments_enabled: super::attachment_settings::Switches::of("web_chat", &settings)
+            .customer,
+        identified: identified_at.is_some(),
+        // the name the assertion carried, read from the session row: never from this request
+        greeting_name: if identified_at.is_some() {
+            row.get::<Option<String>, _>("customer_name")
+        } else {
+            None
+        },
+        sign_in_url: webchat_identity::checked_sign_in_url(&identity, &settings_origins(&settings)),
+    }))
 }
 
 /// The session behind `session_token` is admitted for `conversation_id` on binding `binding_id`: known, of that
