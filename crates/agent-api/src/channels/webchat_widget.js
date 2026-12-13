@@ -1268,6 +1268,50 @@
     return opening;
   }
 
+  /* A reload keeps the session token but never the customer's name (it is not stored). Ask the edge for the
+   * session's own state so an identified visitor keeps the name greeting: no assertion is re-minted and nothing
+   * new is stored. A session the platform no longer admits is dropped, so the visitor starts clean. */
+  var restoring = false;
+  async function restoreSession() {
+    if (restoring || !state.session) return;
+    restoring = true;
+    try {
+      var res = await fetch(SESSIONS, {
+        method: "POST",
+        mode: "cors",
+        credentials: "omit",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ widget_key: key, session: state.session })
+      });
+      if (res.status === 401 || res.status === 403) {
+        reset();
+        return;
+      }
+      if (!res.ok) return;
+      var j = null;
+      try {
+        j = await res.json();
+      } catch (e) {
+        j = null;
+      }
+      /* a session opened while this was in flight is newer than the answer */
+      if (!j || typeof j.session_token !== "string" || j.session_token !== state.session) return;
+      state.display = cleanDisplay(j.display);
+      state.csat = j.csat_enabled !== false;
+      state.attach = j.attachments !== false;
+      state.identified = j.identified === true;
+      state.name = state.identified ? cleanName(j.greeting_name) : null;
+      state.signIn = typeof j.sign_in_url === "string" && signInHref(j.sign_in_url) ? j.sign_in_url : null;
+      save();
+      applyDisplay();
+      render();
+    } catch (e) {
+      /* offline: the conversation is still restored; the name returns on the next load */
+    } finally {
+      restoring = false;
+    }
+  }
+
   /* B7: the host's assertion for the signed-in customer, or null. Asked per session open, held in a local only. */
   async function getAssertion() {
     var a = null;
@@ -1687,6 +1731,7 @@
     applyDisplay();
     if (state.open) setOpen(true, true);
     else render();
+    restoreSession();
     resume();
   }
   if (document.body) mount();

@@ -829,6 +829,27 @@ impl fmt::Debug for WebChatSessionCheckReq {
     }
 }
 
+/// `POST /api/internal/channel/webchat/session-state` (B7): the state of a session the widget kept across a reload.
+/// The widget never stores the customer's name, so after a reload it asks for the session's own state instead of
+/// re-minting an assertion. The token is the credential; nothing is consumed. 200 with the creation response shape
+/// (the token echoed, never reissued); 401 `session_invalid`; 403 `session_blocked`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebChatSessionStateReq {
+    pub tenant: Uuid,
+    pub job_id: Uuid,
+    pub binding_id: Uuid,
+    pub session_token: String,
+}
+
+impl fmt::Debug for WebChatSessionStateReq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebChatSessionStateReq")
+            .field("binding_id", &self.binding_id)
+            .field("session_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 /// A failed seam call that keeps agent-api's status and `retry_after_s`, for routes whose refusals the edge maps
 /// 1:1 to the public answer (web chat sessions and messages) or that decide the provider's ack (R6).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -921,6 +942,20 @@ impl CoreLink {
         self.call_seam(
             self.http
                 .post(self.url("/api/internal/channel/webchat/sessions"))
+                .json(req),
+            CALL_TIMEOUT,
+        )
+        .await
+    }
+
+    /// The state of a session the widget kept across a reload ([`WebChatSessionStateReq`]).
+    pub async fn webchat_session_state(
+        &self,
+        req: &WebChatSessionStateReq,
+    ) -> Result<WebChatSessionResp, SeamError> {
+        self.call_seam(
+            self.http
+                .post(self.url("/api/internal/channel/webchat/session-state"))
                 .json(req),
             CALL_TIMEOUT,
         )

@@ -738,6 +738,8 @@ const INTERNAL: &[(&str, &str)] = &[
     ("POST", "/api/internal/channel/webchat/attachments"),
     ("POST", "/api/internal/channel/webchat/sessions"),
     ("POST", "/api/internal/channel/webchat/session-check"),
+    // the widget's reload path: the edge reads a kept session's state (identified/name) before it opens
+    ("POST", "/api/internal/channel/webchat/session-state"),
     ("POST", "/api/internal/channel/webhook-status"),
 ];
 

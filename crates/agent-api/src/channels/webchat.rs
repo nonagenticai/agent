@@ -94,7 +94,8 @@ use super::bindings;
 use super::connector::{ChannelKind, ConversationRef, Outbound, Side, outbound_text};
 use super::core::{
     AttachmentUploadError, CoreError, CoreLink, HistoryScope, InboundReq, InboundResp, InternalKey,
-    SeamError, WebChatSessionCheckReq, WebChatSessionReq, WireParty,
+    SeamError, WebChatSessionCheckReq, WebChatSessionReq, WebChatSessionResp,
+    WebChatSessionStateReq, WireParty,
 };
 use super::edge::{EdgeState, not_available_code};
 use crate::attachments::AttachmentRef;
@@ -935,6 +936,10 @@ struct SessionBody {
     /// B14 §2: the token of a solved Turnstile challenge, after a 428 `turnstile_required`.
     #[serde(default)]
     turnstile_token: Option<String>,
+    /// B7: the token of a session the widget kept across a reload. The widget never stores the customer's name,
+    /// so a resume asks for the session's own state instead of re-minting an assertion. Nothing is consumed.
+    #[serde(default)]
+    session: Option<String>,
     /// B7: the tenant's signed customer assertion (a JWT), verified by core only. Never logged, never stored here.
     #[serde(default)]
     customer_assertion: Option<String>,
@@ -963,6 +968,15 @@ async fn sessions(
     // the body names the binding; `handle_session` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_session(&st, &wc, peer, &headers, body, &mut origin).await;
     cors_opt(r, origin)
+}
+
+/// The widget's view of a session: the creation response and the resume response share it byte for byte, so a
+/// reloaded widget sees exactly what it saw when the session opened (never the token's secret again: the widget
+/// already holds it).
+fn session_json(s: &WebChatSessionResp) -> serde_json::Value {
+    json!({"session_token": s.session_token, "expires_at": s.expires_at,
+           "display": s.display, "csat_enabled": s.csat_enabled, "attachments": s.attachments_enabled,
+           "identified": s.identified, "greeting_name": s.greeting_name, "sign_in_url": s.sign_in_url})
 }
 
 async fn handle_session(
@@ -1043,6 +1057,49 @@ async fn handle_session(
             return error(StatusCode::FORBIDDEN, "origin_not_allowed");
         }
     }
+    // A resume: the widget kept its token across a reload and asks for the session's own state, so an identified
+    // visitor keeps the name greeting without the browser storing the name. The token is the credential: no
+    // assertion, no Turnstile, and no new session (nothing is taken from the creation budget; the flood check
+    // still applies).
+    if let Some(token) = b
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if session_id_of(token).is_none() {
+            return error(StatusCode::BAD_REQUEST, "invalid_body");
+        }
+        if let Err(wait) = wc.check_session(&ip) {
+            return rate_limited(wait);
+        }
+        let req = WebChatSessionStateReq {
+            tenant: bd.scope.tenant,
+            job_id: bd.scope.job_id,
+            binding_id,
+            session_token: token.to_string(),
+        };
+        return match core.webchat_session_state(&req).await {
+            Ok(s) => {
+                metrics::counter!("agent_edge_webchat_sessions_total", "source" => "resume")
+                    .increment(1);
+                (StatusCode::OK, Json(session_json(&s))).into_response()
+            }
+            Err(SeamError::Refused {
+                status,
+                code,
+                retry_after_s,
+                ..
+            }) => seam_refusal(status, &code, retry_after_s).unwrap_or_else(|| {
+                tracing::warn!(channel = CHANNEL, status, code = %code, "webchat_session_state_failed");
+                error(StatusCode::BAD_GATEWAY, "upstream_error")
+            }),
+            Err(SeamError::Unavailable(r)) => {
+                tracing::warn!(channel = CHANNEL, reason = %r, "webchat_session_state_failed");
+                error(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+            }
+        };
+    }
     // A pure check here (flood pre-filter); the token is taken only once core issued the session, so a 428
     // `turnstile_required` round-trip and its retry cost one session, not two.
     if let Err(wait) = wc.check_session(&ip) {
@@ -1062,16 +1119,7 @@ async fn handle_session(
         Ok(s) if session_id_of(&s.session_token) == Some(s.session_id.as_str()) => {
             wc.take_session(&ip);
             metrics::counter!("agent_edge_webchat_sessions_total", "source" => "core").increment(1);
-            (
-                StatusCode::CREATED,
-                Json(
-                    json!({"session_token": s.session_token, "expires_at": s.expires_at,
-                    "display": s.display, "csat_enabled": s.csat_enabled, "attachments": s.attachments_enabled,
-                    "identified": s.identified,
-                    "greeting_name": s.greeting_name, "sign_in_url": s.sign_in_url}),
-                ),
-            )
-                .into_response()
+            (StatusCode::CREATED, Json(session_json(&s))).into_response()
         }
         Ok(_) => {
             tracing::warn!(channel = CHANNEL, "webchat_session_token_shape");
@@ -2114,7 +2162,11 @@ async fn widget_js(State(st): State<EdgeState>) -> Response {
     (
         [
             (CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=300"),
+            // `no-cache`, not a TTL: a widget fix must reach a returning visitor on their next load. Measured
+            // 2026-12-13: Cloudflare served this URL with `max-age=14400` over an origin `max-age=300`, so a
+            // visitor kept the old widget for hours. `no-cache` makes every use revalidate (a 304 when the bytes
+            // are unchanged).
+            (CACHE_CONTROL, "no-cache"),
             (X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         wc.widget_js.clone(),

@@ -1511,3 +1511,101 @@ async fn customer_job_assertion_still_binds_the_customer_id() {
     .await;
     assert_eq!(got, "cust-1001|assertion");
 }
+
+const STATE: &str = "/api/internal/channel/webchat/session-state";
+
+/// The widget's resume: a session it kept across a reload, asked for its own state.
+async fn state(c: &Ctx, token: &str) -> (StatusCode, Value) {
+    c.internal(
+        STATE,
+        json!({"tenant": c.t, "job_id": c.job, "binding_id": c.wc, "session_token": token}),
+    )
+    .await
+}
+
+/// A reloaded widget keeps its token and nothing else: the session's own state must carry the customer's name
+/// back (read from the row, never from the request), and a session the platform no longer admits must be refused
+/// exactly as the session check refuses it.
+#[tokio::test]
+async fn session_state_restores_the_name_and_refuses_a_dead_session() {
+    let c = setup().await;
+    let key = identity_on(&c, json!({})).await;
+    let a = assertion(&c, &key, "cust-1", "jti-state-0123456789a");
+    let (s, b) = open_known(&c, &ip(1), Some(&a)).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["session_id"].as_str().unwrap().to_string();
+    let token = b["session_token"].as_str().unwrap().to_string();
+
+    let (seen_before,): (chrono::DateTime<chrono::Utc>,) =
+        sqlx::query_as("SELECT last_seen_at FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    let (s, r) = state(&c, &token).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        r["session_token"], b["session_token"],
+        "the token is echoed as given"
+    );
+    assert_eq!(r["identified"], json!(true));
+    assert_eq!(r["greeting_name"], json!("Ada"));
+    // nothing consumed and nothing slid: the resume is a read
+    let (seen_after,): (chrono::DateTime<chrono::Utc>,) =
+        sqlx::query_as("SELECT last_seen_at FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(seen_before, seen_after);
+
+    // an anonymous session: its state, and no name
+    let (s, ab) = open(&c, &ip(2)).await;
+    assert_eq!(s, StatusCode::CREATED, "{ab}");
+    let anon = ab["session_token"].as_str().unwrap();
+    let (s, r) = state(&c, anon).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        (r["identified"].clone(), r["greeting_name"].clone()),
+        (json!(false), Value::Null)
+    );
+
+    // a token that is not this binding's, and a malformed one
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO connector_bindings (tenant_id, job_id, kind, side, external_id, label, created_by, verified_at) \
+         VALUES ($1, $2, 'web_chat', 'customer', 'wk_state_two', 'Two', 'test', now()) RETURNING id",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    let (s, ob) = open_with(&c, other, "wk_state_two", PUBLIC, &ip(3)).await;
+    assert_eq!(s, StatusCode::CREATED, "{ob}");
+    let (s, r) = state(&c, ob["session_token"].as_str().unwrap()).await;
+    assert_eq!((s, code(&r)), (StatusCode::UNAUTHORIZED, "session_invalid"));
+    let (s, r) = state(&c, "not-a-token").await;
+    assert_eq!((s, code(&r)), (StatusCode::UNAUTHORIZED, "session_invalid"));
+
+    // blocked: 403, the same code the session check answers
+    sqlx::query(
+        "UPDATE web_chat_session SET blocked_at = now(), blocked_reason = 'rate_limited' WHERE id = $1::uuid",
+    )
+    .bind(&id)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let (s, r) = state(&c, &token).await;
+    assert_eq!((s, code(&r)), (StatusCode::FORBIDDEN, "session_blocked"));
+
+    // expired: 401
+    sqlx::query(
+        "UPDATE web_chat_session SET expires_at = now() - interval '1 minute' WHERE id = $1::uuid",
+    )
+    .bind(ab["session_id"].as_str().unwrap())
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let (s, r) = state(&c, anon).await;
+    assert_eq!((s, code(&r)), (StatusCode::UNAUTHORIZED, "session_invalid"));
+}
