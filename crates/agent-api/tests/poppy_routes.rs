@@ -401,3 +401,208 @@ async fn an_unmapped_client_is_refused_and_a_foreign_version_is_refused() {
         .expect_err("version");
     assert_eq!(err.code, "version_unsupported");
 }
+
+// ── conversations (P2) ───────────────────────────────────────────────────────
+
+fn session_for(
+    client_id: &str,
+    root: &Key,
+    delegated: &Key,
+    sub: &str,
+    htm: &str,
+    path: &str,
+) -> String {
+    let t = now();
+    let dlg = delegation(root, delegated, client_id, t);
+    session(
+        delegated,
+        delegated,
+        &dlg,
+        client_id,
+        "sid-1",
+        sub,
+        t,
+        htm,
+        &format!("https://nonagentic.ai{path}"),
+    )
+}
+
+async fn call(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    jwt: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (content_type, payload) = match body {
+        Some(b) => (Some("application/json"), Some(b.to_string())),
+        None => (None, None),
+    };
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .body(match payload {
+            Some(p) => Body::from(p),
+            None => Body::empty(),
+        })
+        .unwrap();
+    req.headers_mut().extend(headers(jwt));
+    if let Some(ct) = content_type {
+        req.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static(ct),
+        );
+    }
+    common::send(app, req).await
+}
+
+async fn start_conversation(
+    e: &common::TestEnv,
+    root: &Key,
+    delegated: &Key,
+    request: &str,
+    text: &str,
+) -> String {
+    let jwt = session_for(
+        CLIENT_A,
+        root,
+        delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, body) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({"id": request, "message": {"author": {"type": "agent"}, "text": text}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    body["conversation_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_conversation_starts_reads_its_events_and_closes() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    let conv = start_conversation(&e, &root, &delegated, "req-0000000000000001", "Hello").await;
+
+    // the same request replayed returns the original answer, never a second conversation
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, replayed) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({"id": "req-0000000000000001", "message": {"author": {"type": "agent"}, "text": "Hello"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{replayed}");
+    assert_eq!(replayed["conversation_id"], conv, "{replayed}");
+
+    let events_path = format!("/poppy/conversations/{conv}/events");
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "GET", &events_path);
+    let (s, ev) = call(&e.app, "GET", &events_path, &jwt, None).await;
+    assert_eq!(s, StatusCode::OK, "{ev}");
+    let first = &ev["events"][0];
+    assert_eq!(first["type"], "message", "{ev}");
+    assert_eq!(first["message"]["text"], "Hello", "{ev}");
+    assert!(first["id"].as_str().unwrap().starts_with("evt_"), "{first}");
+
+    let close_path = format!("/poppy/conversations/{conv}/close");
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &close_path);
+    let (s, closed) = call(
+        &e.app,
+        "POST",
+        &close_path,
+        &jwt,
+        Some(json!({"id": "req-0000000000000002"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{closed}");
+
+    let msg_path = format!("/poppy/conversations/{conv}/messages");
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &msg_path);
+    let (s, refused) = call(
+        &e.app,
+        "POST",
+        &msg_path,
+        &jwt,
+        Some(json!({"id": "req-0000000000000003", "message": {"author": {"type": "agent"}, "text": "Are you there?"}})),
+    )
+    .await;
+    assert_eq!(
+        (s, refused["error"].as_str()),
+        (StatusCode::CONFLICT, Some("conversation_closed")),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_id_reused_with_another_body_conflicts() {
+    let e = common::env().await;
+    let root = key();
+    let delegated = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root.jwk)).await;
+    start_conversation(&e, &root, &delegated, "req-0000000000000010", "First").await;
+    let jwt = session_for(
+        CLIENT_A,
+        &root,
+        &delegated,
+        "user-a",
+        "POST",
+        "/poppy/conversations",
+    );
+    let (s, body) = call(
+        &e.app,
+        "POST",
+        "/poppy/conversations",
+        &jwt,
+        Some(json!({"id": "req-0000000000000010", "message": {"author": {"type": "agent"}, "text": "Different"}})),
+    )
+    .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("request_id_conflict")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn another_clients_conversation_is_not_found() {
+    let e = common::env().await;
+    let root_a = key();
+    let delegated_a = key();
+    provision(&e.owner, CLIENT_A, std::slice::from_ref(&root_a.jwk)).await;
+    let conv = start_conversation(&e, &root_a, &delegated_a, "req-0000000000000020", "Mine").await;
+
+    let root_b = key();
+    let delegated_b = key();
+    provision(&e.owner, CLIENT_B, std::slice::from_ref(&root_b.jwk)).await;
+    let events_path = format!("/poppy/conversations/{conv}/events");
+    let jwt = session_for(
+        CLIENT_B,
+        &root_b,
+        &delegated_b,
+        "user-b",
+        "GET",
+        &events_path,
+    );
+    let (s, body) = call(&e.app, "GET", &events_path, &jwt, None).await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("conversation_not_found")),
+        "{body}"
+    );
+}

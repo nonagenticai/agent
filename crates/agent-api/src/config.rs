@@ -479,6 +479,14 @@ pub struct PoppyConfig {
     /// `POPPY_RATE_NEW_CLIENTS_PER_IP` per 10 minutes (default 10): an uncached `client_id` costs
     /// two outbound fetches and a stored document.
     pub new_clients_per_ip: i32,
+    /// `POPPY_MAX_WAIT_SECONDS`: a `wait` query is held only this long (default 30).
+    pub max_wait_seconds: i64,
+    /// `POPPY_RATE_MESSAGES_PER_USER` per 10 minutes (default 40).
+    pub messages_per_user: i32,
+    /// `POPPY_RATE_HANDOFFS_PER_IP` per 10 minutes (default 3): each opens a handover.
+    pub handoffs_per_ip: i32,
+    /// `POPPY_RATE_FEEDBACK_PER_IP` per 10 minutes (default 5).
+    pub feedback_per_ip: i32,
 }
 
 impl PoppyConfig {
@@ -511,6 +519,10 @@ impl PoppyConfig {
             client_ca_file: trimmed("POPPY_CLIENT_CA_FILE"),
             token_requests_per_ip: number(trimmed, "POPPY_RATE_TOKEN_PER_IP", 120)?,
             new_clients_per_ip: number(trimmed, "POPPY_RATE_NEW_CLIENTS_PER_IP", 10)?,
+            max_wait_seconds: number(trimmed, "POPPY_MAX_WAIT_SECONDS", 30)?,
+            messages_per_user: number(trimmed, "POPPY_RATE_MESSAGES_PER_USER", 40)?,
+            handoffs_per_ip: number(trimmed, "POPPY_RATE_HANDOFFS_PER_IP", 3)?,
+            feedback_per_ip: number(trimmed, "POPPY_RATE_FEEDBACK_PER_IP", 5)?,
         };
         if cfg.session_ttl_seconds < 60 {
             anyhow::bail!("POPPY_SESSION_TTL_SECONDS must be at least 60");
@@ -537,8 +549,16 @@ impl PoppyConfig {
         if !(1024..=1_048_576).contains(&cfg.fetch_max_bytes) {
             anyhow::bail!("POPPY_FETCH_MAX_BYTES must be between 1024 and 1048576");
         }
-        if cfg.token_requests_per_ip < 1 || cfg.new_clients_per_ip < 1 {
+        if cfg.token_requests_per_ip < 1
+            || cfg.new_clients_per_ip < 1
+            || cfg.messages_per_user < 1
+            || cfg.handoffs_per_ip < 1
+            || cfg.feedback_per_ip < 1
+        {
             anyhow::bail!("POPPY_RATE_* limits must be at least 1");
+        }
+        if !(0..=60).contains(&cfg.max_wait_seconds) {
+            anyhow::bail!("POPPY_MAX_WAIT_SECONDS must be between 0 and 60");
         }
         Ok(cfg)
     }

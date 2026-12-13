@@ -84,6 +84,64 @@ in one invocation. (One earlier invocation hit the harness's own `PoolTimedOut` 
 before any test body — the same flake the Wave-1 runs recorded; the rerun was clean.) The lane's
 real gate is the PR's CI.
 
+## P2 — conversations, events, turns (this unit)
+
+A Poppy conversation IS a `conversation` row (channel `api`, `prod` env); its turns are the
+platform's turns, answered by the runtime (`RuntimeBackend::stored_turn`). Migration 0271 adds
+`poppy_conversation` (ownership + closed), `poppy_event` (one identity `seq`, so `evt_<seq>` is a
+cursor) and `poppy_request` (per-User idempotency). Routes: `POST /poppy/conversations`,
+`POST /poppy/conversations/{id}/messages`, `GET /poppy/conversations/{id}/events`,
+`POST /poppy/conversations/{id}/close`.
+
+```gherkin
+@verify=poppy-conversation-start
+Scenario: a conversation starts with its first message and a replay returns the original answer
+  Given a Poppy client mapped to its tenant and job
+  When it POSTs /poppy/conversations with an id and a first agent message
+  Then the answer is 201 with a cnv_ conversation id, and the message is in the event log
+  When the same id and body are posted again
+  Then the same conversation id is returned and no second conversation exists
+
+@verify=poppy-conversation-events
+Scenario: the event log is read from a cursor and every event has an evt_ id
+  Given a conversation whose first message was accepted
+  When it GETs /poppy/conversations/{id}/events
+  Then the first event is the recorded agent message, carries id evt_<seq>, and the response
+       carries the conversation's cursor, working and closed state
+
+@verify=poppy-request-id-conflict
+Scenario: a reused request id with another body is refused
+  Given a request id already used for one body
+  When the same id is posted with a different body
+  Then the answer is 409 request_id_conflict
+
+@verify=poppy-conversation-foreign
+Scenario: another client cannot read a conversation
+  Given a conversation started by client A
+  When client B (its own tenant) reads its events
+  Then the answer is 404 conversation_not_found
+
+@verify=poppy-conversation-closed
+Scenario: a closed conversation takes no more messages
+  Given a conversation closed through POST /close
+  When a message is posted
+  Then the answer is 409 conversation_closed
+```
+
+## Definition of Done (P2)
+
+| Scenario | Evidence | Verify |
+|---|---|---|
+| `poppy-conversation-start` | pending the suite run | `poppy_routes::a_conversation_starts_reads_its_events_and_closes` |
+| `poppy-conversation-events` | pending the suite run | same test (the events read) |
+| `poppy-request-id-conflict` | pending the suite run | `poppy_routes::a_request_id_reused_with_another_body_conflicts` |
+| `poppy-conversation-foreign` | pending the suite run | `poppy_routes::another_clients_conversation_is_not_found` |
+| `poppy-conversation-closed` | pending the suite run | `a_conversation_starts_reads_its_events_and_closes` (close then message) |
+
+Known gaps in P2a, each its own follow-up: handoff / handoff-cancel / direct conversations (§8.9,
+§8.10), staff (George) replies mirrored into the Poppy event log, and the `wait` long-poll's
+`until_settled` path proven against a live runtime.
+
 ## What P1b does not do
 
 - No conversation/tasks/feedback routes yet (P2), so no resource endpoint consumes

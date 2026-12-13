@@ -39,6 +39,8 @@ pub struct PoppyCaller {
     /// The agent tenant + job the client is mapped to (`poppy_client_tenants`).
     pub tenant: Uuid,
     pub job: Uuid,
+    /// The job's key (the runtime scope needs it alongside the id).
+    pub job_key: String,
     /// `poppy_sessions.id` — evidence for logs, never a credential.
     pub session_id: String,
 }
@@ -258,6 +260,18 @@ pub async fn authenticate_session(
 
     // ── the tenant mapping and the Session record ────────────────────────────
     let (tenant, job) = client_scope(st, &client.client_id).await?;
+    let job_key: String = {
+        let mut tx = crate::conversations::store::begin_job(&st.db, tenant, job)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        let key: Option<String> = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
+            .bind(job)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| PoppyError::internal())?;
+        tx.commit().await.map_err(|_| PoppyError::internal())?;
+        key.ok_or_else(PoppyError::internal)?
+    };
     let touch = start_or_continue_session(
         st,
         tenant,
@@ -288,6 +302,7 @@ pub async fn authenticate_session(
         agent_id: agent_id.or(touch.agent_id),
         tenant,
         job,
+        job_key,
         session_id: touch.id,
     })
 }

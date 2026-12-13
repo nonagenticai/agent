@@ -27,6 +27,7 @@ use self::clients::{now_unix, resolve_client, verify_client_assertion};
 use self::error::{PoppyError, PoppyResult, revoked};
 
 pub mod clients;
+pub mod conversations;
 pub mod discovery;
 pub mod error;
 pub mod jose;
@@ -50,6 +51,19 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/poppy/token", post(token))
         .route("/poppy/revoke", post(revoke))
+        .route("/poppy/conversations", post(conversations::start))
+        .route(
+            "/poppy/conversations/{id}/messages",
+            post(conversations::message),
+        )
+        .route(
+            "/poppy/conversations/{id}/events",
+            get(conversations::events),
+        )
+        .route(
+            "/poppy/conversations/{id}/close",
+            post(conversations::close),
+        )
 }
 
 async fn poppy_json(State(st): State<AppState>) -> Response {
