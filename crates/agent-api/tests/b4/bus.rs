@@ -379,7 +379,9 @@ async fn the_console_sees_op_payloads_as_ids_and_codes_only() {
         .unwrap()
         .unwrap();
     let text = m.get_payload::<String>().unwrap();
-    assert!(!text.contains("4111"), "{text}");
+    // The card number alone is a flake: the frame carries a random UUID, and `4111` is a valid hex run inside
+    // one. The phrase can never appear in a UUID, so this still fails for a leaked payload and only for that.
+    assert!(!text.contains("card is 4111"), "{text}");
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         v["envelope"]["payload"],
@@ -395,7 +397,7 @@ async fn the_console_sees_op_payloads_as_ids_and_codes_only() {
         .await
         .unwrap();
     assert_eq!(recent.len(), 1);
-    assert!(!recent[0].contains("4111"));
+    assert!(!recent[0].contains("card is 4111"));
     let on_stream = r::entries(&bus, &bus.streams.op()).await;
     assert_eq!(on_stream[0].payload["text"], secret);
 }
