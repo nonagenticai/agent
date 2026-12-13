@@ -444,8 +444,9 @@ struct Trusted {
 
 pub struct Verifier {
     audience: String,
-    /// The `azp` a person token must carry (`KEYCLOAK_CLIENT_ID`).
-    client_id: String,
+    /// The `azp` values a person token may carry: `KEYCLOAK_CLIENT_ID` first, then any
+    /// `KEYCLOAK_SERVICE_CLIENT_IDS` (first-party machine clients acting as tenant members).
+    client_ids: Vec<String>,
     /// `KEYCLOAK_TRUSTED_ISSUERS`, each with its own JWKS cache. Only listed issuers ever get a cache, so a caller
     /// cannot make this service fetch from an `iss` of its choosing.
     issuers: Vec<Trusted>,
@@ -555,9 +556,20 @@ impl Verifier {
             .collect();
         Self {
             audience: audience.into(),
-            client_id: client_id.into(),
+            client_ids: vec![client_id.into()],
             issuers,
         }
+    }
+
+    /// Accept extra `azp` values (confidential clients whose service account is a tenant member).
+    pub fn with_service_clients(mut self, extra: Vec<String>) -> Self {
+        for id in extra {
+            let id = id.trim().to_string();
+            if !id.is_empty() && !self.client_ids.iter().any(|c| c == &id) {
+                self.client_ids.push(id);
+            }
+        }
+        self
     }
 
     /// The token's claims, validated against EXACTLY the trusted issuer its `iss` names, and that issuer. A
@@ -608,12 +620,17 @@ impl Verifier {
         Ok((raw, t.issuer.as_str()))
     }
 
-    /// A person's token: `aud` must contain our audience and `azp` must be our client. A token issued to
-    /// another portal-realm client (or with no `azp`) is 401, however it is scoped, and so is a token from a
-    /// `KEYCLOAK_SERVICE_ONLY_REALMS` realm (secure-apps holds human accounts too).
+    /// A person's token: `aud` must contain our audience and `azp` must be our client (or one of the
+    /// configured first-party machine clients). A token issued to another portal-realm client (or with no
+    /// `azp`) is 401, however it is scoped, and so is a token from a `KEYCLOAK_SERVICE_ONLY_REALMS` realm
+    /// (secure-apps holds human accounts too).
     pub async fn verify(&self, token: &str) -> Result<Claims, ApiError> {
         let (mut raw, _) = self.decode_raw(token, true, false).await?;
-        if raw.azp.as_deref() != Some(self.client_id.as_str()) {
+        if !raw
+            .azp
+            .as_deref()
+            .is_some_and(|azp| self.client_ids.iter().any(|c| c == azp))
+        {
             return Err(rejected(
                 "azp_mismatch",
                 raw.azp.as_deref().unwrap_or("none"),
@@ -1165,6 +1182,40 @@ mod tests {
             "client roles never grant"
         );
         assert!(s2.has_anywhere("super_admin") && s2.has_anywhere("release-writer"));
+    }
+
+    /// A first-party machine client listed on `KEYCLOAK_SERVICE_CLIENT_IDS`: its service-account token is
+    /// accepted on the person path as a tenant member (membership still comes from the `users` row by `sub`);
+    /// any client not listed stays refused.
+    #[tokio::test]
+    async fn a_configured_service_client_is_accepted_as_a_member() {
+        let s = stub_jwks(jwks_a()).await;
+        let v = Verifier::jwks(
+            &s.issuer,
+            "agent",
+            "agent",
+            &certs(&s.issuer),
+            reqwest::Client::new(),
+        )
+        .with_service_clients(vec!["chat-bridge-agent".into(), "   ".into()]);
+        let c = v
+            .verify(&rs256_azp(
+                &KEY_A_GEN.pem,
+                "k1",
+                &s.issuer,
+                "agent",
+                Some("chat-bridge-agent"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(c.sub, "u-9");
+        for azp in [Some("care-bus"), Some(""), None] {
+            let t = rs256_azp(&KEY_A_GEN.pem, "k1", &s.issuer, "agent", azp);
+            assert!(
+                matches!(v.verify(&t).await, Err(ApiError::Unauthenticated)),
+                "azp {azp:?} must stay refused"
+            );
+        }
     }
 
     /// Cross-app replay: portal clients have fullScopeAllowed, so a person token issued to another app
