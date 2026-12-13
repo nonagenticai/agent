@@ -427,15 +427,19 @@ fn op_error(e: &OpError, secrets: &[String]) -> OpOutcome {
 /// expiry is refreshed before the call rather than risk the call racing the expiry.
 const REFRESH_MARGIN_SECS: i64 = 60;
 
-/// Epoch seconds of a stored `token_expires_at` (a JSON number or a decimal string).
 /// E1 scope-echo: a scoped read declares the request fields the destination must echo back unchanged. Each named
 /// field must appear in the extracted response with the same value that was sent; a missing echo, or one carrying a
-/// different value, is `scope_not_confirmed` and names the field. An empty declaration checks nothing.
+/// different value, is `scope_not_confirmed` and names the field. An empty declaration checks nothing, and an op
+/// that is not a read is never checked.
+#[allow(clippy::result_large_err)]
 fn confirm_scope(
     top: &ConnectorTemplateOp,
     sent: &Map<String, Value>,
     written: &Map<String, Value>,
 ) -> Result<(), OpOutcome> {
+    if top.side_effect != SideEffect::R {
+        return Ok(());
+    }
     for field in &top.scope_echo {
         let matches = sent
             .get(field)
@@ -453,6 +457,7 @@ fn confirm_scope(
     Ok(())
 }
 
+/// Epoch seconds of a stored `token_expires_at` (a JSON number or a decimal string).
 fn epoch_secs(v: &Value) -> Option<i64> {
     match v {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
@@ -1165,11 +1170,9 @@ impl ConnectorExecutor {
             Ok(o) => o,
             Err(o) => return o,
         };
-        // E1 scope-echo: a scoped read confirms the destination honoured its filter before the result is used.
-        if l.top.side_effect == SideEffect::R {
-            if let Err(o) = confirm_scope(&l.top, &req.inputs, &written) {
-                return o;
-            }
+        // E1 scope-echo: confirm the destination honoured a scoped read's filter before using its result.
+        if let Err(o) = confirm_scope(&l.top, &req.inputs, &written) {
+            return o;
         }
         let mut verified = None;
         // B4 step 10: an X or P call runs its verify read.
