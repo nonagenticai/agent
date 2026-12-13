@@ -1393,6 +1393,7 @@ struct WireSession {
 }
 
 /// Validate a card action against the surfaces THIS conversation stored. `Err` is the refusal to send: a
+#[allow(clippy::result_large_err)] // the refusal is an axum Response; boxing it buys nothing at this call depth
 /// present-but-wrong action never degrades into a text turn that looks like a click happened.
 async fn checked_action(
     core: &CoreLink,
@@ -1448,6 +1449,7 @@ struct TurnDone {
 }
 
 /// Run one turn through core; `Err` is the edge's response for a refusal or failure.
+#[allow(clippy::result_large_err)] // as checked_action: the error is the response to send
 async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response> {
     let req = InboundReq {
         binding_id: t.binding_id,
