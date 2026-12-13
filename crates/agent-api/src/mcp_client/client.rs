@@ -537,6 +537,9 @@ pub(crate) type OpenSession = (
 /// One tenant's session slot. Its own lock: opening (or dropping) one tenant's session never waits on another's.
 type SessionSlot = Arc<Mutex<Option<Session>>>;
 
+/// Per-tenant tool schemas from `tools/list`, keyed by the session `generation` that fetched them.
+type ToolSchemaCache = std::sync::Mutex<HashMap<Uuid, (u64, Arc<HashMap<String, Value>>)>>;
+
 pub struct HttpMcp {
     url: String,
     http: reqwest::Client,
@@ -554,7 +557,7 @@ pub struct HttpMcp {
     /// Per-tenant tool schemas from `tools/list`, keyed by the session `generation` so a rotated
     /// session misses rather than validates against a stale schema. Read before a `tools/call` so
     /// bad arguments are refused with no call sent.
-    tool_schemas: std::sync::Mutex<HashMap<Uuid, (u64, Arc<HashMap<String, Value>>)>>,
+    tool_schemas: ToolSchemaCache,
 }
 
 impl HttpMcp {
