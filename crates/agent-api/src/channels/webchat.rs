@@ -1423,12 +1423,13 @@ async fn core_message(
     };
     metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
     let mut kind: Option<&'static str> = None;
-    let (status, text, core_id) = match core.webchat_inbound(&req).await {
+    let (status, text, core_id, citations) = match core.webchat_inbound(&req).await {
         Ok(InboundResp::Answered {
             conversation_id,
             text,
+            citations,
             ..
-        }) => ("answered", Some(text), Some(conversation_id)),
+        }) => ("answered", Some(text), Some(conversation_id), citations),
         Ok(InboundResp::Queued {
             conversation_id,
             notice,
@@ -1439,26 +1440,29 @@ async fn core_message(
                 .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes: None }))
                 .flatten(),
             Some(conversation_id),
+            Vec::new(),
         ),
         // B13: these carry the conversation too, so the widget gets its token on every answer (a first message
         // resent after a lost answer comes back `duplicate`: with the token it opens its stream and reloads history)
         Ok(InboundResp::CsatRecorded {
             text,
             conversation_id,
-        }) => ("csat_recorded", Some(text), conversation_id),
+        }) => ("csat_recorded", Some(text), conversation_id, Vec::new()),
         // SW-6: the rating prompt; `kind` tells the widget to show its rating buttons
         Ok(InboundResp::CsatRequest {
             text,
             conversation_id,
         }) => {
             kind = Some("csat_request");
-            ("csat_request", Some(text), conversation_id)
+            ("csat_request", Some(text), conversation_id, Vec::new())
         }
-        Ok(InboundResp::Duplicate { conversation_id }) => ("duplicate", None, conversation_id),
+        Ok(InboundResp::Duplicate { conversation_id }) => {
+            ("duplicate", None, conversation_id, Vec::new())
+        }
         // only an `accept_only` call (R6) is answered `accepted`; web chat never sends one
         Ok(InboundResp::Accepted {
             conversation_id, ..
-        }) => ("accepted", None, Some(conversation_id)),
+        }) => ("accepted", None, Some(conversation_id), Vec::new()),
         Err(SeamError::Refused { code, .. }) if not_available_code(&code) => {
             return error(StatusCode::SERVICE_UNAVAILABLE, "not_available");
         }
@@ -1492,10 +1496,33 @@ async fn core_message(
         None => presented.map(|p| p.2),
     };
     let conversation_id = token.as_ref().map(|_| conversation_id);
-    Json(
-        json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token}),
-    )
+    Json(answer_body(
+        status,
+        text,
+        kind,
+        conversation_id,
+        token,
+        citations,
+    ))
     .into_response()
+}
+
+/// The edge's JSON answer on a core-linked web chat: status, text, kind and conversation token, plus the
+/// answer's citations in the visitor's shape (title and `provenance.source_url` only) when it named a document.
+fn answer_body(
+    status: &str,
+    text: Option<String>,
+    kind: Option<&str>,
+    conversation_id: Option<String>,
+    token: Option<String>,
+    citations: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token});
+    let citations = public_citations(&citations);
+    if !citations.is_empty() {
+        body["citations"] = json!(citations);
+    }
+    body
 }
 
 /// One raw (unencoded) query parameter: tokens are base64url + `.` + an id, `after_ms` digits.
@@ -1998,22 +2025,29 @@ fn public_code(e: &BackendError) -> &'static str {
 /// A citation as the public web chat relays it: the source's title and its `provenance.source_url` only. The
 /// `excerpt` (and the chunk/store identifiers) never leave the platform. A source whose URL is not `http(s)` is
 /// dropped: a visitor cannot follow it, and it is never rendered as a link.
+/// What the visitor may see of one cited source: its title (≤ 300 chars), plus the source URL when it is an
+/// http(s) one. Never the excerpt (customer data), the chunk id or the store path. A tenant's uploaded document
+/// has no published URL, so its title alone is the source the visitor is shown, unlinked.
 fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
     sources
         .iter()
         .filter_map(|s| {
-            let url = s
-                .get("provenance")
-                .and_then(|p| p.get("source_url"))
-                .and_then(serde_json::Value::as_str)?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return None;
-            }
             let title = s
                 .get("title")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or(url);
-            Some(json!({ "title": title, "provenance": { "source_url": url } }))
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let url = s
+                .get("provenance")
+                .and_then(|p| p.get("source_url"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+            let title: String = title.or(url)?.chars().take(300).collect();
+            let mut out = json!({ "title": title });
+            if let Some(url) = url {
+                out["provenance"] = json!({ "source_url": url });
+            }
+            Some(out)
         })
         .collect()
 }
@@ -2046,9 +2080,10 @@ fn stream_answer(
                     return Some((error_event(code), None));
                 }
                 Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
-                    // Filter before deciding emptiness: a real answer can cite only platform-only sources
-                    // (`provenance: null`), which `public_citations` drops. The non-stream path filters first too,
-                    // so both must agree that "nothing survives" is the empty frame `{}`.
+                    // Filter through `public_citations` before deciding emptiness: a source with a title but no
+                    // followable URL still names a document, so only a source with neither a title nor an
+                    // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
+                    // "nothing survives" is the empty frame `{}`.
                     let public = public_citations(&citations);
                     let data = if public.is_empty() {
                         "{}".to_string()
@@ -2401,8 +2436,9 @@ mod tests {
 
     #[test]
     fn a_public_citation_is_its_title_and_url_only() {
-        // what the done frame may reveal: the title and the source URL. Never the excerpt (customer data), the
-        // chunk id or the store path, and never a non-http(s) link the visitor could not safely follow.
+        // what the done frame may reveal: the title and, when it is an http(s) source, the source URL. Never the
+        // excerpt (customer data), the chunk id or the store path, and never a non-http(s) link the visitor could
+        // not safely follow — such a source keeps its title, unlinked (a tenant upload has no published URL).
         let out = public_citations(&[
             json!({
                 "chunk_id": "c1",
@@ -2412,14 +2448,53 @@ mod tests {
                 "provenance": {"source_url": "https://shop.example/returns", "page": 2},
             }),
             json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
-            json!({"title": "No URL"}),
+            json!({"title": "Remote access troubleshooting"}),
+            json!({"provenance": {"source_url": "https://shop.example/no-title"}}),
+            json!({"excerpt": "no title and no url"}),
         ]);
         assert_eq!(
             out,
             vec![
-                json!({"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}})
+                json!({"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}}),
+                json!({"title": "Fork bomb"}),
+                json!({"title": "Remote access troubleshooting"}),
+                json!({"title": "https://shop.example/no-title", "provenance": {"source_url": "https://shop.example/no-title"}}),
             ]
         );
+    }
+
+    /// The core-linked edge answers the widget with JSON; the answer's citations must survive that last hop in
+    /// the visitor's shape (title + `provenance.source_url`, nothing else), and an answer that cited no
+    /// document must not grow an empty `citations` key.
+    #[test]
+    fn a_core_answered_body_carries_the_public_citations() {
+        let body = answer_body(
+            "answered",
+            Some("Here are the steps".into()),
+            None,
+            Some("c-1".into()),
+            Some("t".into()),
+            vec![
+                json!({"title": "Remote access troubleshooting", "excerpt": "customer data"}),
+                json!({"title": "Runsheet", "provenance": {"source_url": "https://shop.example/runsheet"}}),
+                json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
+                json!({}),
+            ],
+        );
+        assert_eq!(body["status"], "answered");
+        assert_eq!(body["text"], "Here are the steps");
+        assert_eq!(body["conversation_id"], "c-1");
+        assert_eq!(
+            body["citations"],
+            json!([
+                {"title": "Remote access troubleshooting"},
+                {"title": "Runsheet", "provenance": {"source_url": "https://shop.example/runsheet"}},
+                {"title": "Fork bomb"},
+            ])
+        );
+        assert!(!body.to_string().contains("excerpt"), "{body}");
+        let none = answer_body("queued", None, None, None, None, Vec::new());
+        assert!(none.get("citations").is_none(), "{none}");
     }
 
     #[tokio::test]
@@ -2477,12 +2552,11 @@ mod tests {
         assert!(!s.contains("citations"), "{s}");
     }
 
-    /// The empty case when sources are present but none survives `public_citations` (platform-only hits carry
-    /// `provenance: null`, and a non-http(s) URL is unfollowable): the done frame is `{}`, never `{"citations":[]}`.
-    /// This is the exact disagreement the stream and non-stream paths had — the stream checked emptiness before
-    /// filtering.
+    /// A source whose URL cannot be followed is still a source: `public_citations` keeps the document's title
+    /// and drops only the unfollowable URL (a non-http(s) scheme or `provenance: null`). The done frame names
+    /// those documents rather than falling back to `{}`, so the visitor can see what the answer cited.
     #[tokio::test]
-    async fn an_answer_whose_sources_are_all_unfollowable_ends_with_an_empty_done() {
+    async fn an_answer_whose_sources_are_all_unfollowable_keeps_their_titles() {
         use futures_util::StreamExt;
         use http_body_util::BodyExt;
 
@@ -2504,9 +2578,15 @@ mod tests {
             .to_bytes();
         let s = String::from_utf8_lossy(&body);
         assert!(s.contains("event: done"), "{s}");
-        assert!(s.contains("{}"), "sources present but none followable: {s}");
+        assert!(s.contains(r#""title":"Fork bomb""#), "{s}");
+        assert!(s.contains(r#""title":"Platform hit""#), "{s}");
+        assert!(s.contains(r#""title":"No url at all""#), "{s}");
         assert!(
-            !s.contains("citations"),
+            !s.contains("javascript:"),
+            "an unfollowable URL is not on the wire: {s}"
+        );
+        assert!(
+            !s.contains(r#""citations":[]"#),
             "no empty citations array on the wire: {s}"
         );
     }

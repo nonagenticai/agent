@@ -427,6 +427,29 @@ async fn turn(
 /// The identity level a conversation whose customer is known starts at ([`KNOWN_CUSTOMER_IDENTITY`]).
 pub use crate::conversations::store::KNOWN_CUSTOMER_IDENTITY;
 
+/// The qualified request's slots with a known customer's identity written over any slot of the same key.
+/// These are the platform's reserved keys (`subject`/`email`/`name`), read by a procedure step as
+/// `$email`/`$name`/`$subject`; the value comes from the session, so a slot the qualifier guessed with the
+/// same key loses. An anonymous conversation is unchanged.
+fn identity_slots(
+    identity_level: u8,
+    conv: &store::Conv,
+    mut slots: crate::runtime::domain::Slots,
+) -> crate::runtime::domain::Slots {
+    if identity_level >= KNOWN_CUSTOMER_IDENTITY {
+        for (key, value) in [
+            (state::SUBJECT, conv.customer_id.as_deref()),
+            (state::EMAIL, conv.customer_email.as_deref()),
+            (state::NAME, conv.customer_name.as_deref()),
+        ] {
+            if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                slots.insert(key.to_owned(), v.to_owned());
+            }
+        }
+    }
+    slots
+}
+
 /// The identity level a request of `conv` is qualified at: 2 when the conversation's customer is known (persisted
 /// `subject` state + `identity_source` in `assertion` / `staff_pick` / `staff_test`, one rule for every channel),
 /// else 0. Only the conversation's state counts: a channel's own verified claim (`WireParty.verified`) gives nothing.
@@ -660,6 +683,7 @@ async fn qualified(
     let (release_id, draft_rev) = store::stamp(&design.case);
     let request_type = space.space().to_owned();
     let identity_level = identity_of(conv);
+    let slots = identity_slots(identity_level, conv, d.slots);
     let mut tx = store::begin_job(&st.db, ctx.tenant, ctx.job_id).await?;
     // A4 `case_per_thread`: a later message of a thread whose latest case the assistant resolved continues that case
     let continued = if design.job_design.roles.case_per_thread() {
@@ -727,7 +751,7 @@ async fn qualified(
         &case_id,
         "qualified",
         json!({
-            "activity": "", "object": "", "modality": "request", "slots": d.slots,
+            "activity": "", "object": "", "modality": "request", "slots": slots.clone(),
             "context_space": space.key, "request_type": request_type,
             "release_id": release_id, "draft_rev": draft_rev, "route_hint": hint,
             "layers": prompt.layers(), "prompt_warning": prompt.warning,
@@ -746,7 +770,7 @@ async fn qualified(
         activity: Some(space.activity.clone()).filter(|a| !a.is_empty()),
         object: None,
         modality: None,
-        slots: d.slots,
+        slots,
         customer_id: conv.customer_id.clone(),
         identity_level,
         message_id: d.message_id,
@@ -1347,4 +1371,68 @@ async fn save_draft(bus: &Bus, conversation_id: &str, draft: Option<&Draft>) -> 
     pipe.query_async::<()>(&mut bus.conn())
         .await
         .map_err(super::redis_failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::domain::Slots;
+
+    fn conv(
+        identity_source: Option<&str>,
+        customer_id: Option<&str>,
+        email: Option<&str>,
+        name: Option<&str>,
+    ) -> store::Conv {
+        store::Conv {
+            id: "conv-1".into(),
+            channel: "web_chat".into(),
+            env: "prod".into(),
+            customer_id: customer_id.map(str::to_owned),
+            customer_name: name.map(str::to_owned),
+            initiator_sub: None,
+            identity_source: identity_source.map(str::to_owned),
+            customer_email: email.map(str::to_owned),
+            identity_strength: None,
+        }
+    }
+
+    #[test]
+    fn a_known_customers_identity_is_a_slot_and_beats_the_qualifier() {
+        let c = conv(
+            Some(state::SOURCE_ASSERTION),
+            Some("alex.morgan@example.com"),
+            Some("alex.morgan@example.com"),
+            Some("Alex Morgan"),
+        );
+        let guessed = Slots::from([
+            ("email".to_owned(), "someone@else.example".to_owned()),
+            ("issue".to_owned(), "laptop".to_owned()),
+        ]);
+        let slots = identity_slots(identity_of(&c), &c, guessed);
+        assert_eq!(slots["email"], "alex.morgan@example.com");
+        assert_eq!(slots["name"], "Alex Morgan");
+        assert_eq!(slots["subject"], "alex.morgan@example.com");
+        assert_eq!(slots["issue"], "laptop", "other slots are untouched");
+    }
+
+    #[test]
+    fn a_staff_test_customer_is_level_two_as_well() {
+        let c = conv(
+            Some(state::SOURCE_STAFF_TEST),
+            Some("test@example.com"),
+            Some("test@example.com"),
+            None,
+        );
+        let slots = identity_slots(identity_of(&c), &c, Slots::new());
+        assert_eq!(slots["email"], "test@example.com");
+        assert!(!slots.contains_key("name"), "an absent name writes nothing");
+    }
+
+    #[test]
+    fn an_anonymous_conversation_gets_no_identity_slot() {
+        let c = conv(None, Some("wc:0123456789abcdef"), None, None);
+        let slots = identity_slots(identity_of(&c), &c, Slots::new());
+        assert!(slots.is_empty(), "{slots:?}");
+    }
 }
