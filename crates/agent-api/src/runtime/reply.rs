@@ -1482,10 +1482,11 @@ mod tests {
         let text = compose(&r);
         assert_eq!(text, "Your request is open.");
         assert!(!contains_id_pattern(&text), "{text}");
-        // a status spelled with underscores reads as words
+        // a status spelled with underscores reads as words (`order_status` is a typed variant with its
+        // own wording — "Your order is on hold." — so this covers a type the composer does not know)
         let r = res(
-            json!({"case_id": "CS-7", "request_type": "order_status", "outcome": "resolved",
-                           "facts": {"order": {"status": "on_hold"}}}),
+            json!({"case_id": "CS-7", "request_type": "case_status", "outcome": "resolved",
+                           "facts": {"ticket": {"status": "on_hold"}}}),
         );
         assert_eq!(compose(&r), "Your request is on hold.");
         // no status read: the honest generic line, never a guessed state
