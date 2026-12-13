@@ -50,6 +50,14 @@ pub const SET_BY: &str = "design";
 /// is no longer one — it is the job layer's `identity` instruction, which tenants never refine.
 pub const SETTING_KEYS: [&str; 2] = ["actor", "stance"];
 
+/// The job-row setting keys (`jobs.settings`) the settings endpoint also accepts, beyond [`SETTING_KEYS`]. These are
+/// operational switches on the LIVE job, not design-draft overrides: `PUT /api/jobs/{job}/settings` writes
+/// `jobs.settings` directly, so the runtime sees the change at once and there is no draft-ledger row to publish.
+/// `caller_instructions` (D108) opts a job's API-key callers in to passing their own instructions to the model; the
+/// runtime key guard reads `jobs.settings->>'caller_instructions'` on every request
+/// (`crate::interaction::apikeys::by_key`).
+pub const JOB_ROW_SETTING_KEYS: [&str; 1] = ["caller_instructions"];
+
 /// The setting bases a release carries and the runtime reads (`bundle.settings`, `RuntimeDesign::settings`):
 /// [`SETTING_KEYS`] plus `preamble`, the folded `identity` instruction (D108).
 pub const BASE_SETTING_KEYS: [&str; 3] = ["preamble", "actor", "stance"];

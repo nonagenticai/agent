@@ -578,6 +578,156 @@ async fn setting_revert_decides_open_conflicts() {
     assert_eq!(code(&b), "unknown_setting");
 }
 
+/// The `jobs.settings` JSONB the runtime key guard reads (`interaction::apikeys::by_key`).
+async fn job_settings(e: &TestEnv, f: &ContractJob) -> Value {
+    sqlx::query_scalar("SELECT settings FROM jobs WHERE id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap()
+}
+
+/// @verify=LAYAJOBSET-1: `PUT /api/jobs/{job}/settings {"caller_instructions": true}` is accepted and the job's
+/// `jobs.settings` carries the opt-in (the exact column the runtime key guard reads), while the draft settings view
+/// and the other keys are untouched (a job-row switch is not a draft override).
+#[tokio::test]
+async fn layajobset_1_true_persists_on_the_job_settings() {
+    let (e, f, tok) = setup().await;
+    sqlx::query("UPDATE jobs SET settings = '{\"kept\": 1}' WHERE id = $1")
+        .bind(f.job.job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+
+    let (s, b) = send(
+        &e.app,
+        req(
+            "PUT",
+            &uri(&f, "settings"),
+            Some(&tok),
+            json!({"caller_instructions": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // it is a job-row switch, not a draft override
+    assert_eq!(b["override"], json!({}), "{b}");
+
+    let stored = job_settings(&e, &f).await;
+    assert_eq!(stored["caller_instructions"], json!(true), "{stored}");
+    assert_eq!(stored["kept"], json!(1), "other settings keys are kept");
+
+    // the job read (`GET /api/jobs/{job}`) shows it under `settings`
+    let (s, b) = send(
+        &e.app,
+        get(&format!("/api/jobs/{}", f.job.job_key), Some(&tok)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["settings"]["caller_instructions"], json!(true), "{b}");
+}
+
+/// @verify=LAYAJOBSET-2: `{"caller_instructions": false}` disables it (the key is cleared back to the default/absent
+/// state), the strings `"true"`/`"false"` are accepted per the endpoint's convention, and any other value is the
+/// endpoint's named `invalid_body` 422 that writes nothing.
+#[tokio::test]
+async fn layajobset_2_false_disables_and_a_non_boolean_is_refused() {
+    let (e, f, tok) = setup().await;
+    let put = |v: Value| {
+        req(
+            "PUT",
+            &uri(&f, "settings"),
+            Some(&tok),
+            json!({"caller_instructions": v}),
+        )
+    };
+
+    let (s, b) = send(&e.app, put(json!(true))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        job_settings(&e, &f).await["caller_instructions"],
+        json!(true)
+    );
+
+    let (s, b) = send(&e.app, put(json!(false))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        job_settings(&e, &f).await.get("caller_instructions"),
+        None,
+        "false clears the key: the runtime reads absent and false alike"
+    );
+
+    // the text forms are accepted, trimmed
+    let (s, b) = send(&e.app, put(json!(" true "))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        job_settings(&e, &f).await["caller_instructions"],
+        json!(true)
+    );
+    let (s, b) = send(&e.app, put(json!("false"))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(job_settings(&e, &f).await.get("caller_instructions"), None);
+
+    for bad in [json!("yes"), json!(1), json!([]), Value::Null] {
+        let (s, b) = send(&e.app, put(bad.clone())).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {b}");
+        assert_eq!(code(&b), "invalid_body", "{bad}: {b}");
+        assert_eq!(
+            message(&b),
+            "caller_instructions is true or false.",
+            "{bad}: {b}"
+        );
+    }
+    assert_eq!(
+        job_settings(&e, &f).await.get("caller_instructions"),
+        None,
+        "a refused value writes nothing"
+    );
+}
+
+/// @verify=LAYAJOBSET-3: the existing settings behaviour is unchanged: actor/stance still land in
+/// `job_setting_override` (never `jobs.settings`), and an unknown or retired key is still refused `unknown_setting`.
+#[tokio::test]
+async fn layajobset_3_existing_settings_behaviour_is_unchanged() {
+    let (e, f, tok) = setup().await;
+    let before = job_settings(&e, &f).await;
+
+    let (s, b) = send(
+        &e.app,
+        req(
+            "PUT",
+            &uri(&f, "settings"),
+            Some(&tok),
+            json!({"actor": "  Lumen care  ", "stance": null}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["override"],
+        json!({"actor": "Lumen care", "stance": null}),
+        "{b}"
+    );
+    assert_eq!(
+        job_settings(&e, &f).await,
+        before,
+        "a design setting never writes jobs.settings"
+    );
+
+    for (patch, want) in [
+        (json!({"tone": "x"}), "unknown_setting"),
+        (json!({"preamble": "x"}), "unknown_setting"),
+    ] {
+        let (s, b) = send(
+            &e.app,
+            req("PUT", &uri(&f, "settings"), Some(&tok), patch.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{patch}: {b}");
+        assert_eq!(code(&b), want, "{patch}: {b}");
+    }
+}
+
 #[tokio::test]
 async fn languages_validation_422s() {
     let (e, f, tok) = setup().await;
