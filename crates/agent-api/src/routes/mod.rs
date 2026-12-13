@@ -107,6 +107,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(crate::interaction::routes::routes())
         .merge(crate::interaction::mcp::routes())
         .merge(crate::interaction::apikeys::routes())
+        .merge(crate::poppy::routes())
         .merge(crate::voice::routes::routes())
         .merge(crate::conversations::routes::routes())
         .merge(crate::support::routes::routes())

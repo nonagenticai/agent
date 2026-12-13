@@ -78,6 +78,7 @@ mod platform_store;
 mod platform_template_retire;
 mod platform_templates;
 mod pool_transaction_safe;
+mod poppy_routes;
 mod provision;
 mod provision_reconcile;
 mod readiness_contract_tests;
