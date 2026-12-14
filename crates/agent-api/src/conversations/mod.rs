@@ -37,6 +37,7 @@ pub mod routes;
 pub mod staff;
 pub mod state;
 pub mod store;
+pub mod surface;
 pub mod webchat_attachments;
 pub mod webchat_identity;
 pub mod webchat_sessions;

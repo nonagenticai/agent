@@ -1,0 +1,310 @@
+//! Web presence: `surface.show` — the A2UI producer. A job authors a surface template (an overlay row), the
+//! assistant calls `surface.show {template, params}`, and the conversation's own customer stream carries one
+//! `kind:"surface"` frame that is stored before it is published (so a reconnect replays it and an inbound action
+//! is validated against it). Undeclared templates, values the schema refuses, and a conversation that is not a web
+//! chat publish nothing.
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_api::runtime::Env;
+use agent_api::runtime::design::DesignCache;
+use agent_api::runtime::domain::{OpCall, OpState};
+use agent_api::runtime::runner::Runner;
+use serde_json::{Value, json};
+
+use crate::b4::design::put_target;
+use crate::b4::flow::{self, Fx};
+use crate::redis_env as r;
+
+/// `(surfaceId, envelopes, dataModel)` of a stored surface, read as the owner (RLS bypassed).
+async fn stored(fx: &Fx, conversation: &str, surface_id: &str) -> Option<Value> {
+    sqlx::query_scalar(
+        "SELECT operations FROM conversation_surface \
+          WHERE tenant_id = $1 AND job_id = $2 AND conversation_id = $3 AND surface_id = $4",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(conversation)
+    .bind(surface_id)
+    .fetch_optional(&fx.d.e.owner)
+    .await
+    .unwrap()
+}
+
+/// The template the fixture job authors: two slots, one bound into a `Text`.
+fn template() -> Value {
+    json!({
+        "key": "licence_estimate",
+        "description": "An estimated licence price",
+        "slots": {
+            "seats": {"type": "integer", "required": true, "min": 1.0, "max": 2000.0},
+            "plan": {"type": "enum", "values": ["basic", "pro"]}
+        },
+        "components": [
+            {"id": "root", "component": "Column", "children": ["title", "seats"]},
+            {"id": "title", "component": "Text", "text": "Licence estimate"},
+            {"id": "seats", "component": "Text", "text": {"@path": "/seats"}}
+        ]
+    })
+}
+
+/// The fixture, its target selection, the authored template, a web-chat conversation with its customer ref and the
+/// customer message a write is confirmed by.
+async fn world(test: &str) -> (Fx, String, String) {
+    let fx = flow::setup_latest(test, Env::Test).await;
+    put_target(&fx.d).await;
+    let (t, j) = (fx.d.f.tenant, fx.d.f.job.job_id);
+    sqlx::query(
+        "INSERT INTO job_overlay_row (tenant_id, job_id, object, key, kind, item, updated_by) \
+         VALUES ($1, $2, 'surface_template', 'licence_estimate', 'extension', $3, 'test')",
+    )
+    .bind(t)
+    .bind(j)
+    .bind(template())
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    let case = "CS-1";
+    let conv = format!("conv-{case}");
+    sqlx::query(
+        "INSERT INTO conversation (tenant_id, job_id, conversation_id, env, channel, customer_id) \
+         VALUES ($1, $2, $3, 'test', 'staff', 'C-1')",
+    )
+    .bind(t)
+    .bind(j)
+    .bind(&conv)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_conversation_refs \
+            (tenant_id, job_id, conversation_id, side, item_id, channel, external_id, route, updated_at) \
+         VALUES ($1, $2, $3, 'customer', NULL, 'web_chat', 'wc-1', '{}'::jsonb, now())",
+    )
+    .bind(t)
+    .bind(j)
+    .bind(&conv)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    let msg: String = sqlx::query_scalar(
+        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, role, text, case_id, at_ms) \
+         VALUES ($1, $2, $3, 'customer', 'forty seats', $4, 1) RETURNING message_id::text",
+    )
+    .bind(t)
+    .bind(j)
+    .bind(&conv)
+    .bind(case)
+    .fetch_one(&fx.d.e.owner)
+    .await
+    .unwrap();
+    flow::insert_case_in(&fx, case, &conv, &flow::current_design(&fx).await).await;
+    (fx, conv, msg)
+}
+
+/// The runner on a state whose Redis is off, so `published_surface` lands in the local hub the test subscribes to
+/// (a test runs no Redis→hub bridge).
+fn runner(
+    fx: &Fx,
+) -> (
+    Runner,
+    tokio::sync::broadcast::Receiver<agent_api::conversations::hub::Frame>,
+) {
+    let mut st = fx.d.e.state.clone();
+    st.db = fx.rt.clone();
+    st.redis = None;
+    let rx = st.events.subscribe();
+    let rn = Runner::new(fx.bus.clone(), st, Arc::new(DesignCache::default()))
+        .unwrap()
+        .with_consumer("surface-test")
+        .with_consume(r::fast());
+    (rn, rx)
+}
+
+fn call(fx: &Fx, conv: &str, msg: &str, input: Value) -> OpCall {
+    serde_json::from_value(json!({
+        "call_id": agent_api::runtime::domain::call_id("CS-1", 0, "surface", 1),
+        "case_id": "CS-1", "conversation_id": conv, "phase": 0, "step": "surface", "attempt": 1,
+        "agent_role": "assistant", "operation": "surface.show", "variant": null,
+        "input": input, "idempotency_key": "CS-1:0:surface", "env": fx.scope.env,
+        "release_id": null, "draft_rev": null, "confirm_ref": msg, "initiator": "assistant@test",
+        "identity_level": 0, "deadline_ms": 0
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_shown_surface_is_stored_and_published() {
+    let (fx, conv, msg) = world("surface-show-emit").await;
+    let (rn, mut rx) = runner(&fx);
+    let res = rn
+        .handle(&call(
+            &fx,
+            &conv,
+            &msg,
+            json!({"template": "licence_estimate", "params": {"seats": 40}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Ok, "{res:?}");
+    assert_eq!(
+        res.output
+            .as_ref()
+            .and_then(|o| o.get("surface_id"))
+            .cloned(),
+        Some(json!("licence_estimate"))
+    );
+    // persist before publish: the row holds the base envelope the client renders
+    let ops = stored(&fx, &conv, "licence_estimate")
+        .await
+        .expect("the surface is stored");
+    let ops = ops.as_array().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["version"], "1.0");
+    assert_eq!(
+        ops[0]["createSurface"]["catalogId"],
+        agent_api::interaction::a2ui::CATALOG
+    );
+    assert_eq!(ops[0]["createSurface"]["dataModel"], json!({"seats": 40}));
+    // ... and the visitor's stream carries it as its own frame kind
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a frame is published")
+        .expect("the hub is live");
+    assert_eq!(frame.conversation_id.as_deref(), Some(conv.as_str()));
+    assert_eq!(frame.data["kind"], "surface");
+    assert_eq!(
+        frame.data["surface"][0]["createSurface"]["surfaceId"],
+        "licence_estimate"
+    );
+}
+
+#[tokio::test]
+async fn an_undeclared_template_is_refused_and_publishes_nothing() {
+    let (fx, conv, msg) = world("surface-show-unknown").await;
+    let (rn, mut rx) = runner(&fx);
+    let res = rn
+        .handle(&call(
+            &fx,
+            &conv,
+            &msg,
+            json!({"template": "pricing_grid", "params": {}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.outcome_code.as_deref(), Some("unknown_template"));
+    assert!(stored(&fx, &conv, "pricing_grid").await.is_none());
+    assert!(rx.try_recv().is_err(), "nothing was published");
+}
+
+#[tokio::test]
+async fn params_outside_the_schema_are_refused() {
+    let (fx, conv, msg) = world("surface-show-params").await;
+    let (rn, mut rx) = runner(&fx);
+    for params in [
+        json!({"seats": "many"}),
+        json!({"seats": 5000}),
+        json!({"seats": 40, "plan": "gold"}),
+        json!({"seats": 40, "unknown": 1}),
+        json!({}),
+    ] {
+        let res = rn
+            .handle(&call(
+                &fx,
+                &conv,
+                &msg,
+                json!({"template": "licence_estimate", "params": params}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.outcome_code.as_deref(),
+            Some("invalid_input"),
+            "{params}"
+        );
+    }
+    assert!(stored(&fx, &conv, "licence_estimate").await.is_none());
+    assert!(rx.try_recv().is_err(), "nothing was published");
+}
+
+#[tokio::test]
+async fn a_conversation_that_is_not_a_web_chat_is_refused() {
+    let (fx, conv, msg) = world("surface-show-channel").await;
+    // the same conversation, reached over a channel that is not the customer stream
+    sqlx::query(
+        "UPDATE channel_conversation_refs SET channel = 'telegram' \
+          WHERE tenant_id = $1 AND job_id = $2 AND conversation_id = $3 AND side = 'customer'",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(&conv)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    let (rn, mut rx) = runner(&fx);
+    let res = rn
+        .handle(&call(
+            &fx,
+            &conv,
+            &msg,
+            json!({"template": "licence_estimate", "params": {"seats": 40}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.outcome_code.as_deref(), Some("unsupported_channel"));
+    assert!(stored(&fx, &conv, "licence_estimate").await.is_none());
+    assert!(rx.try_recv().is_err(), "nothing was published");
+}
+
+/// The assistant's tool offer carries the job's templates, so the model can choose one and fill its slots.
+#[test]
+fn the_tool_offer_names_the_jobs_templates() {
+    use agent_api::design::{DesignOf, JobRef};
+    use agent_api::job_design::toolset::ROLE_ASSISTANT;
+    use agent_api::runtime::assistant::tools::{self, ToolsetIndex};
+    use agent_api::runtime::design::RuntimeDesign;
+
+    struct All;
+    impl ToolsetIndex for All {
+        fn allows(
+            &self,
+            _d: &RuntimeDesign,
+            _role: &str,
+            _activity: Option<&str>,
+            _op: &str,
+        ) -> bool {
+            true
+        }
+    }
+    let design = RuntimeDesign::blank(
+        JobRef {
+            id: uuid::Uuid::nil(),
+            key: "care".into(),
+        },
+        DesignOf::Draft,
+    );
+    let offered = tools::offered(&design.catalog, &design, &All, ROLE_ASSISTANT, None);
+    let tool = offered
+        .iter()
+        .find(|t| t.op_key == "surface.show")
+        .expect("surface.show is offered");
+    assert_eq!(tool.inputs, ["template", "params"]);
+    assert!(tool.input_types.is_empty(), "no templates, no list");
+
+    let mut design = design;
+    design.surfaces = vec![
+        agent_api::interaction::surface_template::parse(&template())
+            .expect("the template validates"),
+    ];
+    let offered = tools::offered(&design.catalog, &design, &All, ROLE_ASSISTANT, None);
+    let tool = offered
+        .iter()
+        .find(|t| t.op_key == "surface.show")
+        .expect("surface.show is offered");
+    let description = &tool.input_types["template"].description;
+    assert!(description.contains("licence_estimate"), "{description}");
+    assert!(
+        description.contains("seats integer required"),
+        "{description}"
+    );
+}

@@ -92,14 +92,15 @@ pub const TENANT: &[&str] = &[
     "ingest.deleted",        // B3 T6
     "ingest.retried",        // B3 T6
     "ingest.upload",         // B3 T6 (knowledge_upload)
-    "job.change_reapplied",  // B2 T12 (apply: re-apply)
+    "job.archive", // owner 2026-12-14 (a job is soft-retired; the row and its history stay)
+    "job.change_reapplied", // B2 T12 (apply: re-apply)
     "job.change_restored_to_draft", // B2 T14 (restoreRolledBack)
     "job.change_rolled_back", // B2 T12 (apply: rollback)
-    "job.create",            // B1
-    "job.draft_change",      // B2 T4 (D54: design::track)
-    "job.draft_discarded",   // B2 T14 (discardDraft)
-    "job.draft_published",   // B2 T12 (apply publishes a cut's drafts)
-    "job.pins_update",       // owner 2026-11-01 (a hierarchy move reconciles jobs.pins)
+    "job.create",  // B1
+    "job.draft_change", // B2 T4 (D54: design::track)
+    "job.draft_discarded", // B2 T14 (discardDraft)
+    "job.draft_published", // B2 T12 (apply publishes a cut's drafts)
+    "job.pins_update", // owner 2026-11-01 (a hierarchy move reconciles jobs.pins)
     "job.repoint", // owner 2026-12-14 (a never-released job moves to another tagged template)
     "job.selection_update", // B2 T7
     "job.staff_update", // TJ D125 (members, routing)

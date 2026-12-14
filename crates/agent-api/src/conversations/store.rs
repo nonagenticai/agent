@@ -790,6 +790,55 @@ pub async fn history(
     Ok(rows.iter().map(msg).collect())
 }
 
+/// The customer-facing deliveries after message `after`, oldest first, at most `limit`: the staff replies that
+/// reached the conversation's channel (`delivered_at`), which are exactly the frames its stream carried with a
+/// `msg/<message_id>` cursor. What a web chat reconnect replays after its `Last-Event-ID`.
+pub async fn delivered_after(
+    conn: &mut PgConnection,
+    conversation_id: &str,
+    after: Uuid,
+    limit: i64,
+) -> ApiResult<Vec<Msg>> {
+    let rows = sqlx::query(
+        "SELECT m.message_id, m.role, m.author, m.text, m.case_id, m.at_ms \
+           FROM conversation_message m \
+           JOIN conversation_message l \
+             ON l.tenant_id = m.tenant_id AND l.job_id = m.job_id \
+            AND l.conversation_id = m.conversation_id AND l.message_id = $2 \
+          WHERE m.conversation_id = $1 AND m.role = 'staff' AND m.delivered_at IS NOT NULL \
+            AND (m.at_ms, m.message_id) > (l.at_ms, l.message_id) \
+          ORDER BY m.at_ms, m.message_id LIMIT $3",
+    )
+    .bind(conversation_id)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.iter().map(msg).collect())
+}
+
+/// The newest `limit` customer-facing deliveries (staff replies that reached the channel), oldest first. A
+/// reconnect whose cursor is not a `msg/<id>` (it last saw a surface) replays these: the widget already holds
+/// the ones it saw and dedupes them by id.
+pub async fn recent_delivered(
+    conn: &mut PgConnection,
+    conversation_id: &str,
+    limit: i64,
+) -> ApiResult<Vec<Msg>> {
+    let rows = sqlx::query(
+        "SELECT * FROM (SELECT message_id, role, author, text, case_id, at_ms \
+                          FROM conversation_message \
+                         WHERE conversation_id = $1 AND role = 'staff' AND delivered_at IS NOT NULL \
+                         ORDER BY at_ms DESC, message_id DESC LIMIT $2) t \
+          ORDER BY at_ms, message_id",
+    )
+    .bind(conversation_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.iter().map(msg).collect())
+}
+
 /// The customer-facing messages (`customer`, `agent`, `staff`; never `system` lines or staff notes) after
 /// `after_ms`, oldest first, at most `limit`.
 pub async fn messages_after(

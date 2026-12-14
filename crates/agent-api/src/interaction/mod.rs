@@ -41,6 +41,8 @@ use futures_util::stream::{self, BoxStream};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub mod a2ui;
+pub mod agui;
 pub mod apikeys;
 pub mod backend;
 pub mod llm;
@@ -48,14 +50,19 @@ pub mod mcp;
 pub mod model;
 pub mod routes;
 pub mod shapes;
+pub mod surface_template;
 pub mod webhook;
 
+pub use a2ui::{
+    ActionError, SurfaceAccumulator, SurfaceAction, SurfaceSnapshot, parse_action, validate_action,
+};
 pub use backend::{InteractionBackend, Unconfigured, collect};
 pub use llm::LlmPassthrough;
 pub use model::{
     BackendError, BackendEvent, ConversationRef, InteractionRequest, InteractionResult, Message,
     Part, Party, PartyRole, Role, Scope, Usage,
 };
+pub use surface_template::SurfaceTemplate;
 
 use crate::config::{Config, InternalProvidersConfig};
 use crate::crypto::keyring::Keyring;

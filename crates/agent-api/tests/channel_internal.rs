@@ -1415,3 +1415,394 @@ async fn a_console_frame_reaches_a_feed_on_another_replica_once() {
         }
     }
 }
+
+// ---- web presence: the stream cursor and a card action ---------------------------------------------------------
+
+/// A request to the edge with the widget's Origin, the session as Bearer and a JSON body.
+fn edge_post(path: &str, body: Value, bearer: Option<&str>) -> Request<Body> {
+    let mut b = Request::post(path)
+        .header("content-type", "application/json")
+        .header("origin", "https://chat.nonagentic.ai");
+    if let Some(t) = bearer {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+/// A real core on a port and one agent-edge replica in front of it.
+async fn edge_and_core(c: &Ctx) -> axum::Router {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let app = c.e.app.clone();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let key = InternalKey::new(EDGE_KEY).unwrap();
+    let core = Arc::new(CoreLink::new(format!("http://{addr}"), key).unwrap());
+    router(edge_replica(c, &core))
+}
+
+/// A session and its first answered message: `(session token, widget conversation id, conversation token,
+/// agent-api conversation id)`. The last is the surface store's key, read off the presented token.
+async fn conversation(edge: &axum::Router, visitor: &str) -> (String, String, String, String) {
+    let (s, b) = send(
+        edge,
+        edge_post(
+            "/api/webchat/sessions",
+            json!({"widget_key": "wk_test"}),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let session = b["session_token"].as_str().unwrap().to_string();
+    let (s, b) = send(
+        edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": visitor,
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "messages": [{"role": "user", "text": "hello"}],
+            }),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let wire = b["conversation_id"].as_str().unwrap().to_string();
+    let token = b["token"].as_str().unwrap().to_string();
+    let core = token
+        .rsplit_once('.')
+        .unwrap()
+        .0
+        .rsplit_once('~')
+        .unwrap()
+        .0
+        .to_string();
+    (session, wire, token, core)
+}
+
+/// A stored surface whose button declares `book_call`.
+async fn put_surface(c: &Ctx, conversation: &str) {
+    let ops = json!([{"createSurface": {
+        "surfaceId": "card", "catalogId": "basic", "data": {},
+        "components": [
+            {"id": "root", "component": "Column", "children": ["btn"]},
+            {"id": "btn", "component": "Button", "action": {"event": {"name": "book_call"}}}
+        ]
+    }}]);
+    sqlx::query(
+        "INSERT INTO conversation_surface (tenant_id, job_id, conversation_id, surface_id, operations) \
+         VALUES ($1, $2, $3, 'card', $4) \
+         ON CONFLICT (tenant_id, job_id, conversation_id, surface_id) DO UPDATE SET operations = EXCLUDED.operations",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(conversation)
+    .bind(ops)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+}
+
+/// The customer stream replays the deliveries stored after the `Last-Event-ID` and nothing earlier.
+#[tokio::test]
+async fn web_presence_stream_replays_after_the_cursor() {
+    let c = conv::setup().await;
+    let (conv, case) = c.customer_case("wc-1", "m1", "Hello").await;
+    let mut ids = Vec::new();
+    for (n, ms) in ["reply one", "reply two", "reply three"]
+        .iter()
+        .zip(1..=3i64)
+    {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO conversation_message \
+                (tenant_id, job_id, conversation_id, role, author, text, case_id, at_ms, delivered_at) \
+             VALUES ($1, $2, $3, 'staff', 'Ana', $4, $5, $6, now()) RETURNING message_id",
+        )
+        .bind(c.t)
+        .bind(c.job)
+        .bind(&conv)
+        .bind(n)
+        .bind(&case)
+        .bind(ms)
+        .fetch_one(&c.e.owner)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let mut req = get_with(
+        &stream_url(&c, &conv, c.wc),
+        Some(&format!("Bearer {EDGE_KEY}")),
+    );
+    req.headers_mut()
+        .insert("last-event-id", format!("msg/{}", ids[0]).parse().unwrap());
+    let r = c.e.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let seen = read_until_matching(&mut body, |seen| seen.contains("reply three")).await;
+    assert!(seen.contains("reply two"), "{seen}");
+    assert!(seen.contains("reply three"), "{seen}");
+    assert!(
+        !seen.contains("reply one"),
+        "replayed before the cursor: {seen}"
+    );
+    assert!(seen.contains(&format!("id: msg/{}", ids[1])), "{seen}");
+}
+
+/// A card action with no typed text opens a turn whose text is the action's typed context.
+#[tokio::test]
+async fn web_presence_action_carries_its_context() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-action-1").await;
+    put_surface(&c, &core).await;
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-action-1",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire, "token": token, "messages": [],
+                "action": {"surfaceId": "card", "name": "book_call",
+                           "sourceComponentId": "btn", "context": {"seats": 40}},
+            }),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "answered", "{b}");
+    let text: String = sqlx::query_scalar(
+        "SELECT text FROM conversation_message WHERE conversation_id = $1 AND role = 'customer' \
+          ORDER BY at_ms DESC, message_id DESC LIMIT 1",
+    )
+    .bind(&core)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert!(text.starts_with("A2UI user action:\n"), "{text}");
+    assert!(text.contains("\"seats\":40"), "{text}");
+}
+
+/// An event the surface does not declare is refused, never turned into prose.
+#[tokio::test]
+async fn web_presence_action_undeclared_is_refused() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action-no").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-action-2").await;
+    put_surface(&c, &core).await;
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-action-2",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire, "token": token, "messages": [],
+                "action": {"surfaceId": "card", "name": "pay"},
+            }),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "unknown_surface_action"),
+        "{b}"
+    );
+}
+
+/// A context over the bound is malformed, not a big text turn.
+#[tokio::test]
+async fn web_presence_action_oversized_is_refused() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action-big").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, _core) = conversation(&edge, "v-action-3").await;
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-action-3",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire, "token": token, "messages": [],
+                "action": {"surfaceId": "card", "name": "book_call",
+                           "context": {"blob": "x".repeat(5000)}},
+            }),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "a2ui_action_malformed"),
+        "{b}"
+    );
+}
+
+/// A conversation cannot act on another conversation's surface.
+#[tokio::test]
+async fn web_presence_action_foreign_surface() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-action-foreign").await).await;
+    let edge = edge_and_core(&c).await;
+    let (_s_a, _wire_a, _token_a, core_a) = conversation(&edge, "v-action-4").await;
+    put_surface(&c, &core_a).await;
+    let (session_b, wire_b, token_b, _core_b) = conversation(&edge, "v-action-5").await;
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-action-5",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire_b, "token": token_b, "messages": [],
+                "action": {"surfaceId": "card", "name": "book_call"},
+            }),
+            Some(&session_b),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "unknown_surface_action"),
+        "{b}"
+    );
+}
+
+/// One AG-UI run over the same turn: the lifecycle, the stored surface replayed, the answer as one text message,
+/// and exactly one terminal event, last.
+#[tokio::test]
+async fn web_presence_agui_run_lifecycle() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-agui-1").await;
+    put_surface(&c, &core).await;
+    let url = format!("/api/webchat/conversations/{wire}/agui?token={token}");
+    let r = edge
+        .clone()
+        .oneshot({
+            let mut b = edge_post(
+                &url,
+                json!({
+                    "threadId": wire, "runId": "run-1",
+                    "messages": [{"role": "user", "text": "hello"}],
+                }),
+                Some(&session),
+            );
+            b.headers_mut()
+                .insert("accept", "text/event-stream".parse().unwrap());
+            b
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let seen = read_until_matching(&mut body, |seen| seen.contains("RUN_FINISHED")).await;
+    assert!(seen.contains("\"type\":\"RUN_STARTED\""), "{seen}");
+    assert!(seen.contains("\"type\":\"ACTIVITY_SNAPSHOT\""), "{seen}");
+    assert!(
+        seen.contains(&format!("\"messageId\":\"a2ui-surface-{wire}-card\"")),
+        "{seen}"
+    );
+    assert!(seen.contains("\"type\":\"TEXT_MESSAGE_CONTENT\""), "{seen}");
+    assert!(seen.contains("\"type\":\"TEXT_MESSAGE_END\""), "{seen}");
+    let last = seen.rsplit("data: ").next().unwrap_or_default();
+    assert!(last.contains("RUN_FINISHED"), "not terminal-last: {seen}");
+}
+
+/// A run naming another thread is refused before any turn opens.
+#[tokio::test]
+async fn web_presence_agui_thread_mismatch() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui-thread").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, _core) = conversation(&edge, "v-agui-2").await;
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            &format!("/api/webchat/conversations/{wire}/agui?token={token}"),
+            json!({
+                "threadId": "another-thread", "runId": "run-2",
+                "messages": [{"role": "user", "text": "hello"}],
+            }),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "thread_mismatch"),
+        "{b}"
+    );
+}
+
+/// A browser client may preflight the AG-UI route (a JSON POST with a bearer is not a CORS-simple request), and a
+/// query re-encoded by the browser (`~` as `%7E`) still names the same conversation token.
+#[tokio::test]
+async fn web_presence_agui_cors_preflight_and_encoded_token() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui-cors").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-agui-3").await;
+    put_surface(&c, &core).await;
+    let r = edge
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri(format!(
+                    "/api/webchat/conversations/{wire}/agui?token={token}"
+                ))
+                .header("origin", "https://chat.nonagentic.ai")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization, content-type",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        r.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://chat.nonagentic.ai")
+    );
+    let allow_headers = r
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        allow_headers.contains("authorization") && allow_headers.contains("content-type"),
+        "{allow_headers}"
+    );
+    let encoded = token.replace('~', "%7E");
+    assert_ne!(
+        encoded, token,
+        "the conversation token carries the binding id after ~"
+    );
+    let r = edge
+        .clone()
+        .oneshot({
+            let mut b = edge_post(
+                &format!("/api/webchat/conversations/{wire}/agui?token={encoded}"),
+                json!({
+                    "threadId": wire, "runId": "run-3",
+                    "messages": [{"role": "user", "text": "hello"}],
+                }),
+                Some(&session),
+            );
+            b.headers_mut()
+                .insert("accept", "text/event-stream".parse().unwrap());
+            b
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let seen = read_until_matching(&mut body, |seen| seen.contains("RUN_FINISHED")).await;
+    assert!(seen.contains("\"type\":\"RUN_FINISHED\""), "{seen}");
+}
