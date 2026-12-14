@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS poppy_clients (
 );
 GRANT SELECT, INSERT, UPDATE, DELETE ON poppy_clients TO agent_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON poppy_clients TO agent_runtime;
+GRANT SELECT ON poppy_clients TO agent_platform;
 
 -- The per-client tenant + job (owner decision 2026-12-13: one Poppy client, one tenant + job).
 -- Platform data: read with no tenant context, written by an operator, never by a request.
@@ -29,8 +30,9 @@ CREATE TABLE IF NOT EXISTS poppy_client_tenants (
     created_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT poppy_client_tenants_job FOREIGN KEY (tenant_id, job_id) REFERENCES jobs (tenant_id, id)
 );
-GRANT SELECT, INSERT, UPDATE, DELETE ON poppy_client_tenants TO agent_app;
+GRANT SELECT ON poppy_client_tenants TO agent_app;
 GRANT SELECT ON poppy_client_tenants TO agent_runtime;
+GRANT SELECT ON poppy_client_tenants TO agent_platform;
 
 -- Client-assertion replay refusal (RFC 7523 jti): one row per consumed jti, purged once expired.
 -- A Session's own jti is required by the spec but is not consumed (chat-bridge parity, 2026-12-13).
@@ -41,8 +43,9 @@ CREATE TABLE IF NOT EXISTS poppy_jti (
     expires_at timestamptz NOT NULL,
     PRIMARY KEY (kind, scope_key, jti)
 );
-GRANT SELECT, INSERT, DELETE ON poppy_jti TO agent_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON poppy_jti TO agent_app;
 GRANT SELECT, INSERT, DELETE ON poppy_jti TO agent_runtime;
+GRANT SELECT ON poppy_jti TO agent_platform;
 
 CREATE TABLE IF NOT EXISTS poppy_sessions (
     id         text PRIMARY KEY CHECK (btrim(id) <> '' AND char_length(id) <= 100),
