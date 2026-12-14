@@ -427,6 +427,70 @@ fn op_error(e: &OpError, secrets: &[String]) -> OpOutcome {
 /// expiry is refreshed before the call rather than risk the call racing the expiry.
 const REFRESH_MARGIN_SECS: i64 = 60;
 
+/// E1 scope-echo: a scoped read declares the request fields the destination must echo back unchanged. Each named
+/// field must appear in the extracted response with the same value that was sent; a missing echo, or one carrying a
+/// different value, is `scope_not_confirmed` and names the field. An empty declaration checks nothing, and an op
+/// that is not a read is never checked.
+#[allow(clippy::result_large_err)]
+fn confirm_scope(
+    top: &ConnectorTemplateOp,
+    sent: &Map<String, Value>,
+    written: &Map<String, Value>,
+) -> Result<(), OpOutcome> {
+    if top.side_effect != SideEffect::R {
+        return Ok(());
+    }
+    for field in &top.scope_echo {
+        let matches = sent
+            .get(field)
+            .zip(written.get(field))
+            .is_some_and(|(a, b)| a == b);
+        if !matches {
+            return Err(OpOutcome::error(
+                "scope_not_confirmed",
+                format!(
+                    "The destination did not echo the sent {field} unchanged; its result was discarded."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Write verification: a W op declares the sent inputs its `verify_read` must return unchanged. A field missing
+/// from the read-back, or returned with a different value, is `write_not_confirmed`. The write was sent, so it may
+/// have succeeded; the outcome is unknown and it is never retried.
+#[allow(clippy::result_large_err)]
+fn confirm_write(
+    top: &ConnectorTemplateOp,
+    sent: &Map<String, Value>,
+    readback: &Map<String, Value>,
+) -> Result<(), OpOutcome> {
+    if top.side_effect != SideEffect::W || top.verify_echo.is_empty() {
+        return Ok(());
+    }
+    let key = op_key(&top.op_ref());
+    let verify_read = top.verify_read.as_deref().unwrap_or_default();
+    for field in &top.verify_echo {
+        let matches = sent
+            .get(field)
+            .zip(readback.get(field))
+            .is_some_and(|(a, b)| a == b);
+        if !matches {
+            let mut out = OpOutcome::bare(
+                OpState::UnknownOutcome,
+                Some("write_not_confirmed"),
+                Some(format!(
+                    "The write {key} was sent, so it may have succeeded; its read-back {verify_read} did not return {field} as sent. Its effect is unconfirmed."
+                )),
+            );
+            out.verified = Some(false);
+            return Err(out);
+        }
+    }
+    Ok(())
+}
+
 /// Epoch seconds of a stored `token_expires_at` (a JSON number or a decimal string).
 fn epoch_secs(v: &Value) -> Option<i64> {
     match v {
@@ -1140,9 +1204,16 @@ impl ConnectorExecutor {
             Ok(o) => o,
             Err(o) => return o,
         };
+        // E1 scope-echo: confirm the destination honoured a scoped read's filter before using its result.
+        if let Err(o) = confirm_scope(&l.top, &req.inputs, &written) {
+            return o;
+        }
         let mut verified = None;
-        // B4 step 10: an X or P call runs its verify read.
-        if matches!(l.top.side_effect, SideEffect::X | SideEffect::P) {
+        // B4 step 10: an X or P call runs its verify read. A W write that declares `verify_echo` reads back too, so
+        // every echoed input must return as sent (write verification).
+        let reads_back = matches!(l.top.side_effect, SideEffect::X | SideEffect::P)
+            || (l.top.side_effect == SideEffect::W && !l.top.verify_echo.is_empty());
+        if reads_back {
             let vop = l
                 .top
                 .verify_read
@@ -1162,19 +1233,25 @@ impl ConnectorExecutor {
             for (k, v) in &written {
                 canonical.insert(k.clone(), v.clone());
             }
-            if let Err(o) = self
+            let readback = match self
                 .call_one(l, vop, &canonical, "", &secrets, req.env)
                 .await
             {
-                let detail = format!(
-                    "The write was sent but its verify read failed ({}).",
-                    o.outcome_code.as_deref().unwrap_or("error")
-                );
-                return OpOutcome::bare(
-                    OpState::UnknownOutcome,
-                    Some("unknown_outcome"),
-                    Some(detail),
-                );
+                Ok(m) => m,
+                Err(o) => {
+                    let detail = format!(
+                        "The write was sent but its verify read failed ({}).",
+                        o.outcome_code.as_deref().unwrap_or("error")
+                    );
+                    return OpOutcome::bare(
+                        OpState::UnknownOutcome,
+                        Some("unknown_outcome"),
+                        Some(detail),
+                    );
+                }
+            };
+            if let Err(o) = confirm_write(&l.top, &req.inputs, &readback) {
+                return o;
             }
             verified = Some(true);
         }
@@ -1230,6 +1307,8 @@ mod tests {
     fn op(fields: &[(&str, &str)]) -> ConnectorTemplateOp {
         ConnectorTemplateOp {
             input_types: Default::default(),
+            scope_echo: vec![],
+            verify_echo: Default::default(),
             object: "order".into(),
             verb: "read".into(),
             variant: "*".into(),
@@ -1262,6 +1341,56 @@ mod tests {
             field: field.into(),
             path: path.into(),
         }
+    }
+
+    #[test]
+    fn scope_echo_matching_echo_passes() {
+        let mut top = op(&[("order_id", "$.order_id"), ("status", "$.status")]);
+        top.scope_echo = vec!["order_id".into()];
+        let sent: Map<String, Value> = serde_json::from_value(json!({"order_id": "o-1"})).unwrap();
+        let written: Map<String, Value> =
+            serde_json::from_value(json!({"order_id": "o-1", "status": "open"})).unwrap();
+        assert!(confirm_scope(&top, &sent, &written).is_ok());
+    }
+
+    #[test]
+    fn scope_echo_missing_echo_is_refused_naming_the_field() {
+        let mut top = op(&[("tenant_id", "$.tenant_id")]);
+        top.scope_echo = vec!["tenant_id".into()];
+        let sent: Map<String, Value> = serde_json::from_value(json!({"tenant_id": "t-9"})).unwrap();
+
+        // The destination answered, but dropped the tenant_id echo entirely.
+        let missing: Map<String, Value> =
+            serde_json::from_value(json!({"status": "open"})).unwrap();
+        let err = confirm_scope(&top, &sent, &missing).expect_err("missing echo must fail");
+        assert_eq!(err.outcome_code.as_deref(), Some("scope_not_confirmed"));
+        assert!(
+            err.detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("tenant_id")
+        );
+
+        // A different value is refused the same way, still naming the field.
+        let different: Map<String, Value> =
+            serde_json::from_value(json!({"tenant_id": "t-other"})).unwrap();
+        let err = confirm_scope(&top, &sent, &different).expect_err("different echo must fail");
+        assert!(
+            err.detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("tenant_id")
+        );
+    }
+
+    #[test]
+    fn scope_echo_undeclared_op_is_unchecked() {
+        let top = op(&[("status", "$.status")]);
+        assert!(top.scope_echo.is_empty());
+        let sent: Map<String, Value> = serde_json::from_value(json!({})).unwrap();
+        let written: Map<String, Value> =
+            serde_json::from_value(json!({"status": "open"})).unwrap();
+        assert!(confirm_scope(&top, &sent, &written).is_ok());
     }
 
     #[test]
