@@ -146,6 +146,10 @@ pub struct RuntimeDesign {
     /// Every step op key of an attached procedure that establishes the subject: the chain that makes the person. A
     /// `resolve` sub-call on one of these is not asked for the `subject` it is in the middle of establishing.
     pub identity_steps: std::collections::BTreeSet<String>,
+    /// Web presence: the job's authored surface templates (`job_overlay_row` object `surface_template`) of this
+    /// design — what `surface.show` may render and the assistant's tool offer lists. A template that does not
+    /// validate is left out (logged by key), never breaks a turn.
+    pub surfaces: Vec<crate::interaction::SurfaceTemplate>,
 }
 
 /// The procedure that establishes a conversation's identity through one of its steps.
@@ -347,6 +351,8 @@ impl RuntimeDesign {
         };
         let (policies, producers, outputs, identity, identity_steps) =
             declared_of(&mut *c, reg, job, of).await?;
+        // web presence: the job's surface templates of THIS design (draft rows or the release snapshot)
+        let surfaces = crate::interaction::surface_template::list(&mut *c, reg, job, of).await?;
         Ok(RuntimeDesign {
             job: job.clone(),
             of: of.clone(),
@@ -372,6 +378,7 @@ impl RuntimeDesign {
             outputs,
             identity,
             identity_steps,
+            surfaces,
         })
     }
 
@@ -406,6 +413,7 @@ impl RuntimeDesign {
             outputs: BTreeMap::new(),
             identity: BTreeMap::new(),
             identity_steps: std::collections::BTreeSet::new(),
+            surfaces: Vec::new(),
         }
     }
 }
