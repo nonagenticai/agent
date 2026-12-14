@@ -95,6 +95,16 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/channel-bindings/{id}/unpublish",
         "release_manager",
     ),
+    (
+        "PUT",
+        "/api/jobs/{job}/surface-templates/{key}",
+        "job_designer",
+    ),
+    (
+        "DELETE",
+        "/api/jobs/{job}/surface-templates/{key}",
+        "job_designer",
+    ),
     ("PUT", "/api/jobs/{job}/settings", "job_designer"),
     ("DELETE", "/api/jobs/{job}/settings/{key}", "job_designer"),
     ("PUT", "/api/jobs/{job}/languages", "job_designer"),

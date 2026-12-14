@@ -142,6 +142,16 @@ pub const CLASSES: &[(&str, Class)] = &[
     // 0278 (web presence): conversation export target mapping and outbox
     ("conversation_export_target", Class::Platform),
     ("conversation_export_outbox", Class::Tenant),
+    // 0270-0275 (web presence): A2UI surfaces and Poppy 1.0 state
+    ("conversation_surface", Class::Tenant),
+    ("poppy_client_tenants", Class::Platform),
+    ("poppy_clients", Class::AppCache),
+    ("poppy_conversation", Class::Tenant),
+    ("poppy_event", Class::Tenant),
+    ("poppy_feedback", Class::Tenant),
+    ("poppy_jti", Class::AppCache),
+    ("poppy_request", Class::Tenant),
+    ("poppy_sessions", Class::Tenant),
     ("conversation_message", Class::Tenant),
     ("conversation_control", Class::Tenant),
     ("test_case", Class::Tenant),
