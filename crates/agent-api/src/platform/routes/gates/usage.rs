@@ -59,7 +59,7 @@ async fn asked(conn: &mut PgConnection) -> ApiResult<Vec<Asked>> {
                                                        ELSE '[]'::jsonb END) p \
            JOIN layer_tag_row m ON m.family = p->>'layer' AND m.version = (p->>'version')::int \
            JOIN layer_row t ON t.id = m.row_id \
-          WHERE t.kind = 'gate_question' AND t.op <> 'tombstone' \
+          WHERE j.status = 'active' AND t.kind = 'gate_question' AND t.op <> 'tombstone' \
           ORDER BY j.key, t.key",
     )
     .fetch_all(conn)

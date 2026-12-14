@@ -213,10 +213,12 @@ async fn save_profile(
     };
 
     if industry != old.industry {
-        // every job pins exactly one `industry/<i>` layer (D106); one of another industry blocks the change
+        // every non-archived job pins exactly one `industry/<i>` layer (D106); one of another industry blocks the
+        // change. An archived job pins its dead stack and must not hold the company's industry hostage.
         let in_use: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM jobs j, jsonb_array_elements(j.pins) p \
-              WHERE left(p->>'layer', 9) = 'industry/' AND p->>'layer' <> 'industry/' || $1)",
+              WHERE j.status <> 'archived' \
+                AND left(p->>'layer', 9) = 'industry/' AND p->>'layer' <> 'industry/' || $1)",
         )
         .bind(&industry)
         .fetch_one(&mut *tx)

@@ -1320,7 +1320,8 @@ async fn backfill_tenant(db: &sqlx::PgPool, tenant: Uuid) -> ApiResult<(usize, u
     let jobs: Vec<BareJob> = sqlx::query_as(
         "SELECT j.id, j.key, j.pins, j.template_layer, j.template_version, t.selection \
            FROM jobs j LEFT JOIN job_target t ON t.job_id = j.id \
-          WHERE NOT EXISTS (SELECT 1 FROM job_knowledge_kind k WHERE k.job_id = j.id) \
+          WHERE j.status = 'active' \
+            AND NOT EXISTS (SELECT 1 FROM job_knowledge_kind k WHERE k.job_id = j.id) \
           ORDER BY j.id FOR UPDATE OF j",
     )
     .fetch_all(&mut *tx)

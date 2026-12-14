@@ -225,7 +225,7 @@ async fn by_key(parts: &mut Parts, st: &AppState, secret: &str) -> ApiResult<Job
             ApiError::Internal(anyhow::anyhow!("job guard on a route without {{job}}"))
         })?;
     let mut tx = begin_scoped(&st.db, tenant).await?;
-    let job = sqlx::query("SELECT key, settings FROM jobs WHERE id = $1")
+    let job = sqlx::query("SELECT key, settings, status FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -249,10 +249,15 @@ async fn by_key(parts: &mut Parts, st: &AppState, secret: &str) -> ApiResult<Job
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;
-    // a key of another job (or tenant) is told nothing more than a member asking for a job it cannot see
+    // a key of another job (or tenant) is told nothing more than a member asking for a job it cannot see; an
+    // archived job's key is answered the same way — the job is gone as far as callers are concerned
     let job_key = job_key
         .filter(|k| *k == path_key)
         .ok_or_else(|| job_not_found(&path_key))?;
+    let job_status: Option<String> = job.as_ref().and_then(|r| r.get("status"));
+    if job_status.as_deref() == Some("archived") {
+        return Err(job_not_found(&path_key));
+    }
     match status.as_deref().and_then(TenantStatus::parse) {
         Some(TenantStatus::Active) => {}
         Some(TenantStatus::Suspended) => {

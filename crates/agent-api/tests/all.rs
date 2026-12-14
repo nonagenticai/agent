@@ -48,6 +48,7 @@ mod iam;
 mod identity;
 mod interaction;
 mod invites;
+mod job_archive;
 mod job_ops;
 mod job_staff;
 mod jobs;

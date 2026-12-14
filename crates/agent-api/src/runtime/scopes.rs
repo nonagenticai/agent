@@ -171,11 +171,13 @@ pub async fn tenant_from_db(db: &PgPool, tenant: Uuid) -> Result<Vec<Scope>> {
         .await
         .context("read the tenant's status")?;
     let keys: Vec<String> = if status.as_deref() == Some("active") {
-        sqlx::query_scalar("SELECT key FROM jobs WHERE tenant_id = $1 ORDER BY key")
-            .bind(tenant)
-            .fetch_all(&mut *tx)
-            .await
-            .context("read the tenant's jobs")?
+        sqlx::query_scalar(
+            "SELECT key FROM jobs WHERE tenant_id = $1 AND status = 'active' ORDER BY key",
+        )
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await
+        .context("read the tenant's jobs")?
     } else {
         Vec::new()
     };

@@ -254,10 +254,11 @@ async fn backfill_tenant(
     let mut out = Backfilled::default();
     let jobs: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT j.id, j.key FROM jobs j \
-          WHERE (j.baseline_kinds IS NOT NULL AND NOT j.baseline_kinds @> $1::text[]) \
+          WHERE j.status = 'active' AND ( \
+                (j.baseline_kinds IS NOT NULL AND NOT j.baseline_kinds @> $1::text[]) \
              OR EXISTS (SELECT 1 FROM job_release r \
                          WHERE r.job_id = j.id AND cardinality(r.snapshot_kinds) > 0 \
-                           AND NOT r.snapshot_kinds @> $1::text[]) \
+                           AND NOT r.snapshot_kinds @> $1::text[])) \
           ORDER BY j.id",
     )
     .bind(names(kinds))
