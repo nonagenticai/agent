@@ -42,19 +42,19 @@ pub struct JobRow {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Every job of the scoped tenant, by key.
+/// Every non-archived job of the scoped tenant, by key.
 pub async fn list(conn: &mut PgConnection) -> ApiResult<Vec<JobRow>> {
     Ok(sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {JOB_COLUMNS} FROM jobs ORDER BY key"
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE status <> 'archived' ORDER BY key"
     )))
     .fetch_all(conn)
     .await?)
 }
 
-/// The job `key` of the scoped tenant.
+/// The non-archived job `key` of the scoped tenant.
 pub async fn by_key(conn: &mut PgConnection, key: &str) -> ApiResult<Option<JobRow>> {
     Ok(sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {JOB_COLUMNS} FROM jobs WHERE key = $1"
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE key = $1 AND status <> 'archived'"
     )))
     .bind(key)
     .fetch_optional(conn)

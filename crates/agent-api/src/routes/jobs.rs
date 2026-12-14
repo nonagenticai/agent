@@ -17,6 +17,9 @@
 //!   released onto another tagged template (pins, template pointer and the target's selection from the tag, baseline
 //!   retaken; audit `job.repoint`). A template of another industry moves the company's industry only for the
 //!   tenant's only job, with `confirm_industry` (422 `confirm_industry_mismatch`, 409 `industry_locked`).
+//! - `POST /api/jobs/{job}/archive` `{confirm_key}` — a tenant_admin: soft-retires a job (422 `confirm_key_mismatch`;
+//!   audit `job.archive`). The row and its history stay; listings, routes (404 `job_not_found`), scopes, bindings,
+//!   API keys and cuts stop seeing it, and an in-flight cut is failed. Terminal.
 //! - `POST /api/tenants/{id}/jobs` `{template: "layer@vN", key, label}` — super_admin (platform): 201 `JobSummary`.
 //! - `POST /api/jobs/{job}/upgrade-request` — tenant admin: the `JobBoardRow` with the open request.
 //!
@@ -54,6 +57,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/job-templates", get(catalog))
         .route("/api/jobs/{job}", get(one).patch(update))
         .route("/api/jobs/{job}/repoint", post(repoint))
+        .route("/api/jobs/{job}/archive", post(archive))
         .route("/api/jobs/{job}/upgrade-request", post(upgrade_request))
 }
 
@@ -1060,6 +1064,87 @@ async fn repoint(
         .ok_or_else(|| job_not_found(&j.job_key))?;
     let v = jobs::summary(&mut tx, &row, on_bus).await?;
     tx.commit().await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Archive {
+    confirm_key: String,
+}
+
+/// `POST /api/jobs/{job}/archive` (owner 2026-12-14): soft-retire a job. The row, its releases, cases, conversations
+/// and audit history stay (a hard delete is impossible: the foreign keys and the missing DELETE grant); what stops is
+/// that anything sees it — listings, every `/api/jobs/{job}` route (404 `job_not_found`), the runtime scopes, its
+/// connector bindings, its API keys and new cuts (an in-flight one is failed). Terminal: the trigger refuses any
+/// later change of `status`/`archived_at`.
+async fn archive(
+    JobRequires(j, _): JobRequires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    ApiJson(b): ApiJson<Archive>,
+) -> ApiResult<Json<Value>> {
+    if b.confirm_key != j.job_key {
+        return Err(ApiError::Unprocessable(
+            "confirm_key_mismatch",
+            format!("send confirm_key={} to archive this job", j.job_key),
+        ));
+    }
+    let tenant = j.t.tenant;
+    let actor = j.t.actor();
+    let on_bus = bus_up(&st).await;
+    let mut tx = j.begin(&st.db).await?;
+    let row: Option<JobRow> = sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE id = $1 AND status <> 'archived' FOR UPDATE"
+    )))
+    .bind(j.job_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or_else(|| job_not_found(&j.job_key))?;
+    sqlx::query(
+        "UPDATE jobs SET status = 'archived', archived_at = now(), updated_at = now() WHERE id = $1",
+    )
+    .bind(j.job_id)
+    .execute(&mut *tx)
+    .await?;
+    let cuts_failed = sqlx::query(
+        "UPDATE release_cut SET state = 'failed', updated_at = now(), lease_owner = NULL, \
+                leased_until = NULL, \
+                error = jsonb_build_object('code', 'job_archived', \
+                                           'message', 'The job was archived; this cut cannot finish.') \
+          WHERE job_id = $1 AND state IN ('queued', 'running')",
+    )
+    .bind(j.job_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let releases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM job_release WHERE tenant_id = $1 AND job_id = $2")
+            .bind(tenant)
+            .bind(j.job_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM connector_bindings \
+          WHERE tenant_id = $1 AND job_id = $2 AND enabled",
+    )
+    .bind(tenant)
+    .bind(j.job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        &actor,
+        Event::new("job.archive", "job", row.key.clone())
+            .job(&row.key)
+            .detail("releases", releases)
+            .detail("bindings_enabled", bindings)
+            .detail("cuts_failed", cuts_failed),
+    )
+    .await?;
+    let v = jobs::summary(&mut tx, &row, on_bus).await?;
+    tx.commit().await?;
+    // the job leaves the runtime registry now; the periodic reconcile would otherwise take up to 5 minutes
+    crate::runtime::scopes::changed(&st, tenant).await;
     Ok(Json(v))
 }
 

@@ -388,10 +388,11 @@ async fn job_ctx(parts: &mut Parts, st: &AppState, t: TenantCtx) -> ApiResult<Jo
             ApiError::Internal(anyhow::anyhow!("job guard on a route without {{job}}"))
         })?;
     let mut tx = t.begin(&st.db).await?;
-    let job_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1")
-        .bind(&key)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let job_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1 AND status <> 'archived'")
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await?;
     tx.commit().await?;
     let job_id =
         job_id.ok_or_else(|| ApiError::Missing("job_not_found", format!("no job {key:?}")))?;
