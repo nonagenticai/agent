@@ -94,6 +94,7 @@ mod rule_authoring;
 mod rule_slot_kind;
 mod schema;
 mod signups;
+mod site_channel;
 mod support_csat;
 mod support_events;
 mod support_inbox;

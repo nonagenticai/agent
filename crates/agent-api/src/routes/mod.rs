@@ -128,6 +128,8 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(tenant_channels::routes())
         .merge(test_cases::routes())
         .merge(discovery::routes())
+        .merge(crate::tap::routes())
+        .merge(crate::ucp::routes())
         .merge(generator::routes())
         .merge(generator_drive::routes())
         .merge(validation::routes());

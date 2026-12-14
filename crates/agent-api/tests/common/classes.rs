@@ -7,6 +7,9 @@
 //! - **Platform**: no tenant column; `agent_app` may not write it (B1 X4: written only as `agent_platform`).
 //! - **AppCache**: a platform-wide cache the app itself reads and writes (no tenant column, no RLS; e.g. the
 //!   durable compile cache shared by every tenant), and `agent_platform` may read.
+//! - **Protocol**: anonymous public protocol state with no tenant context (e.g. signed-agent nonces and UCP
+//!   checkouts, which can carry a buyer's email). No tenant column, no RLS; `agent_app` reads and writes it,
+//!   `agent_platform` has no access, and rows are retention-bounded.
 //! - **Definer**: reached only through SECURITY DEFINER functions: RLS on, no table grant to `agent_app` or
 //!   `agent_platform`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +17,7 @@ pub enum Class {
     Tenant,
     Platform,
     AppCache,
+    Protocol,
     Definer,
 }
 
@@ -252,6 +256,13 @@ pub const CLASSES: &[(&str, Class)] = &[
     // platform-wide because a compile for the same selection is the same bytes for every tenant)
     ("release_cut", Class::Tenant),
     ("release_compile_cache", Class::AppCache),
+    // 0275 (site channel): TAP nonce replay cache and UCP checkout/order/idempotency state.
+    // Anonymous public protocol state (no tenant context): app-only, never platform-readable, and
+    // retention-bounded (site_channel::purge_expired).
+    ("tap_nonces", Class::Protocol),
+    ("ucp_checkouts", Class::Protocol),
+    ("ucp_orders", Class::Protocol),
+    ("ucp_idempotency", Class::Protocol),
 ];
 
 /// The class of `table`, if listed.
