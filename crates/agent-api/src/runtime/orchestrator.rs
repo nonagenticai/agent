@@ -2228,7 +2228,18 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 Some(tool) => {
                     let (operation, variant) = assistant::tools::split_op_key(&tool.op_key);
                     let step = Step::op(&p.step, &operation, variant.as_deref(), Value::Null);
-                    let input = assistant::tools::input_of(tool, &tc.arguments);
+                    let mut input = assistant::tools::input_of(tool, &tc.arguments);
+                    // the thread id is the runtime's, never the model's: MCP capture tools key their idempotency on it
+                    if design.catalog.get(&tool.op_key).is_some_and(|d| {
+                        d.inputs
+                            .iter()
+                            .any(|i| i == assistant::tools::CONVERSATION_ID)
+                    }) {
+                        input.insert(
+                            assistant::tools::CONVERSATION_ID.to_owned(),
+                            Value::String(req.conversation_id.clone()),
+                        );
+                    }
                     self.dispatch(req, plan, round, &step, input, 1).await?;
                 }
                 // not offered: refused without a call
