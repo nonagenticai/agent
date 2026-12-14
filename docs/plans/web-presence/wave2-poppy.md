@@ -57,7 +57,7 @@ Scenario: a client with no tenant mapping is refused, and a foreign Poppy-Versio
 
 | Criterion | Evidence |
 |---|---|
-| Independent | New files under `crates/agent-api/src/poppy/`, one migration `0270`, and the existing `tests/poppy_routes.rs`; no other unit's files. |
+| Independent | New files under `crates/agent-api/src/poppy/`, one migration `0271`, and the existing `tests/poppy_routes.rs`; no other unit's files. |
 | Negotiable | Outcomes fixed above; config names, module split and error descriptions settled at delivery. |
 | Valuable | Removes the named gap: agent served discovery only (P1a); no Session could be verified, so no Poppy conversation could reach any tenant. |
 | Estimable | Baseline measured (chat-bridge `src/poppy` = 2,353 LOC in 11 files; this unit ports 4 of them + the token endpoint); acceptance command named below. |
@@ -87,7 +87,7 @@ real gate is the PR's CI.
 ## P2 — conversations, events, turns (this unit)
 
 A Poppy conversation IS a `conversation` row (channel `api`, `prod` env); its turns are the
-platform's turns, answered by the runtime (`RuntimeBackend::stored_turn`). Migration 0271 adds
+platform's turns, answered by the runtime (`RuntimeBackend::stored_turn`). Migration 0272 adds
 `poppy_conversation` (ownership + closed), `poppy_event` (one identity `seq`, so `evt_<seq>` is a
 cursor) and `poppy_request` (per-User idempotency). Routes: `POST /poppy/conversations`,
 `POST /poppy/conversations/{id}/messages`, `GET /poppy/conversations/{id}/events`,
@@ -145,8 +145,8 @@ Known gaps in P2a, each its own follow-up: handoff / handoff-cancel / direct con
 ## P3 — tasks, feedback and retention
 
 `GET /poppy/tasks` names the feedback endpoint; `POST /poppy/feedback` validates a bounded report,
-files it as tenant data (`poppy_feedback`, migration 0272) and answers 202. Retention (migration
-0273, `agent_poppy_sweep`) runs hourly: expired `poppy_jti`, request records older than 7 days,
+files it as tenant data (`poppy_feedback`, migration 0273) and answers 202. Retention (migration
+0274, `agent_poppy_sweep`) runs hourly: expired `poppy_jti`, request records older than 7 days,
 feedback older than a year, Session rows a day past their lifetime, and client cache rows stale for
 a day.
 

@@ -1,7 +1,7 @@
 //! Poppy retention (spec §5.3/§9; chat-bridge `purgeExpired`): one hourly sweep, no scheduler.
 //!
 //! RLS confines a plain DELETE to one tenant, so the sweep is the SECURITY DEFINER function
-//! `agent_poppy_sweep` (migration 0273), the same shape as `agent_member_session_sweep`.
+//! `agent_poppy_sweep` (migration 0274), the same shape as `agent_member_session_sweep`.
 use std::time::Duration;
 
 use sqlx::PgPool;

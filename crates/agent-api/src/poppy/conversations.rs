@@ -4,7 +4,7 @@
 //! A Poppy conversation IS a `conversation` row (channel `api`, `prod` env): an agent's message is
 //! stored as the customer message of that conversation and answered by the runtime
 //! ([`RuntimeBackend::stored_turn`]), exactly as a web-chat turn is. What Poppy adds lives in
-//! migration 0271:
+//! migration 0272:
 //!
 //! - ownership: the conversation belongs to the `(client_id, User ID)` that started it; anyone else
 //!   gets `conversation_not_found` (§8.2, §8.13);
