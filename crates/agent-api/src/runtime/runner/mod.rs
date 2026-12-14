@@ -42,6 +42,7 @@ pub mod declared;
 pub mod licence;
 pub mod ops;
 pub mod route_health;
+mod surface;
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -1027,6 +1028,7 @@ impl Runner {
                     Some("credential") => self.credential_verify(call, design).await,
                     Some("interaction_send") => self.interaction_send(job, call, &req.inputs).await,
                     Some("drawing") => self.drawing_vectorise(call).await,
+                    Some("surface") => self.surface_show(job, design, call, &req.inputs).await,
                     _ => failed(
                         "not_offered",
                         format!("{} is not a built-in operation.", req.operation),

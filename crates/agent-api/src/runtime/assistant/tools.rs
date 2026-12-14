@@ -40,6 +40,9 @@ impl ToolsetIndex for NoToolset {
 /// (crate::runtime::runner::ops::with_customer_email).
 pub const RUNTIME_INPUTS: [&str; 1] = [crate::runtime::runner::ops::CUSTOMER_EMAIL];
 
+/// How many characters of the job's surface-template list the `surface.show` tool description carries.
+pub const SURFACE_TEMPLATES_CHARS: usize = 1500;
+
 /// One offered tool: the function name the model calls and the operation it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {
@@ -141,10 +144,43 @@ pub fn offered(
                 .collect(),
             side_effect: format!("{:?}", def.side_effect),
             // the catalogue (runtime::catalog::OpDef) declares names only; a job design that knows more fills this
-            input_types: BTreeMap::new(),
+            input_types: surface_input_types(key, d),
         });
     }
     tools
+}
+
+/// The input types of a built-in the design itself knows more about than the catalogue. `surface.show` lists the
+/// job's authored templates — key, description and slots — so the model can choose one and fill it; a job with no
+/// templates offers the tool with its inputs by name only (the call then answers `unknown_template`). The list is
+/// capped so one job cannot inflate every tool spec.
+fn surface_input_types(key: &str, d: &RuntimeDesign) -> BTreeMap<String, InputType> {
+    let mut types = BTreeMap::new();
+    if key != "surface.show" || d.surfaces.is_empty() {
+        return types;
+    }
+    let joined = d
+        .surfaces
+        .iter()
+        .map(crate::interaction::SurfaceTemplate::summary)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let description: String = joined.chars().take(SURFACE_TEMPLATES_CHARS).collect();
+    types.insert(
+        "template".to_owned(),
+        InputType {
+            kind: "string".to_owned(),
+            description: format!("One of: {description}"),
+        },
+    );
+    types.insert(
+        "params".to_owned(),
+        InputType {
+            kind: "object".to_owned(),
+            description: "The chosen template's slots, as an object.".to_owned(),
+        },
+    );
+    types
 }
 
 /// The chat-completions `tools` array of `tools`.

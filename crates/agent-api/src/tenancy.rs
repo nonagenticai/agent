@@ -55,6 +55,15 @@ pub async fn set_tenant(conn: &mut sqlx::PgConnection, tenant: Uuid) -> ApiResul
     Ok(())
 }
 
+/// Scope an open transaction to `job` (for the rest of the transaction).
+pub async fn set_job(conn: &mut sqlx::PgConnection, job: Uuid) -> ApiResult<()> {
+    sqlx::query("SELECT set_config('app.current_job', $1, true)")
+        .bind(job.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// The one lock order (B2 T0d) for a transaction that writes member rows (`users`, `member_entitlement`,
 /// `member_invites`) and anything else of the tenant: the `tenants` row FIRST, then the member rows. An offboard
 /// takes the row `FOR UPDATE` and then updates every member; a path that locked a member row first and reached the

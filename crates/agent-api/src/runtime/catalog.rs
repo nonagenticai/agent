@@ -309,12 +309,13 @@ pub fn level_wire(l: IdentityLevel) -> &'static str {
 }
 
 /// The keys of the static built-in table.
-pub const BUILTIN_KEYS: [&str; 5] = [
+pub const BUILTIN_KEYS: [&str; 6] = [
     "knowledge.search",
     "knowledge.answer",
     "rule.evaluate",
     "case.create{handover}",
     "case.create{complaint}",
+    "surface.show",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -420,6 +421,19 @@ pub fn builtin_defs() -> Vec<OpDef> {
                 "conflict",
                 "duplicate",
             ],
+        ),
+        // web presence: render one of the job's authored surface templates with typed values. `Public` because the
+        // public site's visitor is anonymous; `W` because showing a card stores the surface and writes a frame, so
+        // it is never implicit for a role.
+        builtin(
+            "surface.show",
+            W,
+            Public,
+            Natural,
+            true,
+            &["template", "params"],
+            &["surface_id"],
+            &["unknown_template", "invalid_input", "unsupported_channel"],
         ),
     ]
 }

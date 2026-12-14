@@ -535,7 +535,10 @@ async fn deliver(
         )
         .await
     {
-        Ok(external_id) => {
+        Ok(_edge_id) => {
+            // The frame id is the stored message's own cursor (`msg/<message_id>`), so a browser reconnect can ask
+            // for everything stored after it. The edge's delivery id is not a row and cannot anchor a replay.
+            let cursor = format!("msg/{}", view.message_id);
             webchat_stream::published_with_attachments(
                 st,
                 s,
@@ -544,7 +547,7 @@ async fn deliver(
                 DeliverKind::Text,
                 text,
                 name,
-                &external_id,
+                &cursor,
                 &view.attachments,
             )
             .await;
