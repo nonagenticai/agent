@@ -31,7 +31,7 @@ set -euo pipefail
 
 KEYCLOAK_URL="${KEYCLOAK_URL:-https://auth.nonagentic.ai}"
 KC_REALM="${KC_REALM:-agent}"
-AGENT_API_URL="${AGENT_API_URL:-http://agent-api.agent.svc.cluster.local:8098}"
+AGENT_API_URL="${AGENT_API_URL:-http://agent-api.agent:8098}"
 AGENT_AUDIENCE="${KEYCLOAK_AUDIENCE:-agent}"
 
 CLIENT_ID=""
