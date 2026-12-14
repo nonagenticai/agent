@@ -168,6 +168,27 @@ async fn idempotency_none_on_write_is_422() {
 }
 
 #[tokio::test]
+async fn saved_scope_echo_reads_back() {
+    let e = common::env().await;
+    desk(&e).await;
+    let mut op = op_of(&e, "test_desk", "0", ("case", "read", "*")).await;
+    op["scope_echo"] = json!(["order_id"]);
+    let (s, b) = sa_send(&e, "PUT", &format!("{BASE}/test_desk/0/ops/case.read"), op).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let saved = b["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["verb"] == "read")
+        .cloned()
+        .unwrap();
+    assert_eq!(saved["scope_echo"], json!(["order_id"]));
+    // the declaration survives a fresh read, not just the save response
+    let again = op_of(&e, "test_desk", "0", ("case", "read", "*")).await;
+    assert_eq!(again["scope_echo"], json!(["order_id"]));
+}
+
+#[tokio::test]
 async fn draft_exists_is_409() {
     let e = common::env().await;
     desk(&e).await;

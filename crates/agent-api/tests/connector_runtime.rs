@@ -90,6 +90,11 @@ async fn order(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("bad token {auth}\nPASSWORD:{TOKEN}")})),
         ),
+        // the read-back returns different lines than were written
+        "O-DIFF" => (
+            StatusCode::OK,
+            Json(json!({"status": "shipped", "lines": [{"sku": "OTHER"}], "total": "1"})),
+        ),
         _ => (
             StatusCode::NOT_FOUND,
             Json(json!({"errors": [{"message": "Not Found"}]})),
@@ -102,11 +107,17 @@ async fn cancel(State(m): State<Mock>, Path(id): Path<String>) -> Json<Value> {
     Json(json!({"status": "cancelled", "refund_expected": true}))
 }
 
+async fn modify(State(m): State<Mock>, Path(id): Path<String>) -> Json<Value> {
+    record(&m, format!("POST /orders/{id}/modify"));
+    Json(json!({"status": "modified", "lines": [{"sku": "S-1"}], "total": "19.90"}))
+}
+
 async fn mock() -> (String, Mock) {
     let m = Mock::default();
     let app = Router::new()
         .route("/orders/{id}", route_get(order))
         .route("/orders/{id}/cancel", route_post(cancel))
+        .route("/orders/{id}/modify", route_post(modify))
         .with_state(m.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -231,6 +242,26 @@ fn shop_ops(verify: bool) -> Vec<Op> {
             cancel.verify_read("order.read")
         } else {
             cancel
+        },
+    ]
+}
+
+/// `order.read` plus `order.modify` (W) whose verify read is `order.read`; `echo` adds `verify_echo ["lines"]`,
+/// a field the write sends and the read returns.
+fn write_verify_ops(echo: bool) -> Vec<Op> {
+    let read = Op::star("order", "read")
+        .path("/orders/{{canonical.order_id}}")
+        .returns(json!({"status": "ok", "lines": [{"sku": "S-1"}]}));
+    let modify = Op::star("order", "modify")
+        .path("/orders/{{canonical.order_id}}/modify")
+        .request("{}")
+        .verify_read("order.read");
+    vec![
+        read,
+        if echo {
+            modify.verify_echo(&["lines"])
+        } else {
+            modify
         },
     ]
 }
@@ -493,6 +524,85 @@ async fn x_op_runs_verify_read() {
     assert_eq!(o.state, OpState::UnknownOutcome, "{o:?}");
     assert_eq!(o.outcome_code.as_deref(), Some("unknown_outcome"));
     assert!(o.output.is_empty());
+}
+
+#[tokio::test]
+async fn declared_verify_echo_survives_save_and_proves_the_write() {
+    let w = world().await;
+    publish_template(&w.e, "test_shop_wv", "1", &write_verify_ops(true))
+        .await
+        .unwrap();
+    let (base, m) = mock().await;
+    w.system("shop-wv", ("test_shop_wv", "1"), "test", &base, Value::Null)
+        .await;
+    let r = w.req(
+        "order.modify",
+        Env::Test,
+        json!({"order_id": "O-1", "lines": [{"sku": "S-1"}]}),
+        &["status"],
+    );
+    let o = w.run(&r, "shop-wv").await;
+    assert_eq!(o.state, OpState::Ok, "{o:?}");
+    assert_eq!(o.verified, Some(true));
+    // the write and its read-back, and nothing else
+    assert_eq!(
+        *m.seen.lock().unwrap(),
+        vec![
+            "POST /orders/O-1/modify".to_string(),
+            "GET /orders/O-1".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn write_verify_mismatch_names_the_field() {
+    let w = world().await;
+    publish_template(&w.e, "test_shop_wv", "1", &write_verify_ops(true))
+        .await
+        .unwrap();
+    let (base, _m) = mock().await;
+    w.system("shop-wv", ("test_shop_wv", "1"), "test", &base, Value::Null)
+        .await;
+    let r = w.req(
+        "order.modify",
+        Env::Test,
+        json!({"order_id": "O-DIFF", "lines": [{"sku": "S-1"}]}),
+        &["status"],
+    );
+    let o = w.run(&r, "shop-wv").await;
+    assert_eq!(o.state, OpState::UnknownOutcome, "{o:?}");
+    assert_eq!(o.outcome_code.as_deref(), Some("write_not_confirmed"));
+    assert!(
+        o.detail.as_deref().unwrap_or_default().contains("lines"),
+        "{o:?}"
+    );
+    assert_eq!(o.verified, Some(false));
+    assert!(o.output.is_empty());
+}
+
+#[tokio::test]
+async fn write_verify_undeclared_is_todays_single_call() {
+    let w = world().await;
+    publish_template(&w.e, "test_shop_wv", "1", &write_verify_ops(false))
+        .await
+        .unwrap();
+    let (base, m) = mock().await;
+    w.system("shop-wv", ("test_shop_wv", "1"), "test", &base, Value::Null)
+        .await;
+    let r = w.req(
+        "order.modify",
+        Env::Test,
+        json!({"order_id": "O-1", "lines": [{"sku": "S-1"}]}),
+        &["status"],
+    );
+    let o = w.run(&r, "shop-wv").await;
+    assert_eq!(o.state, OpState::Ok, "{o:?}");
+    assert_eq!(o.verified, None);
+    // no verify_echo means no read-back: exactly one call, today's behaviour
+    assert_eq!(
+        *m.seen.lock().unwrap(),
+        vec!["POST /orders/O-1/modify".to_string()]
+    );
 }
 
 #[tokio::test]
