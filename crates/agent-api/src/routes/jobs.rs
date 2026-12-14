@@ -1032,7 +1032,7 @@ async fn repoint(
         id: j.job_id,
         key: j.job_key.clone(),
     };
-    crate::knowledge::kinds::materialise_from_template(&mut *tx, &jr, &pins, Some(&sel)).await?;
+    crate::knowledge::kinds::materialise_from_template(&mut tx, &jr, &pins, Some(&sel)).await?;
     sqlx::query("SELECT agent_job_baseline_reset($1, $2)")
         .bind(tenant)
         .bind(j.job_id)
