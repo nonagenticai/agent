@@ -340,6 +340,12 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     // 0246: the job's own operations (design kind `job_operation`, the Test design reads the working rows)
     ("table", "job_operation", "", "SELECT"),
     ("table", "job_tool_policy", "", "SELECT"),
+    // 0281 (web presence): conversation export target and outbox
+    ("table", "conversation_export_target", "", "SELECT"),
+    ("table", "conversation_export_seq", "", "USAGE"),
+    ("table", "conversation_export_outbox", "", "SELECT"),
+    ("table", "conversation_export_outbox", "", "INSERT"),
+    ("table", "conversation_export_outbox", "", "UPDATE"),
     // 0270-0275 (web presence): A2UI surfaces and Poppy 1.0 tenant state
     ("table", "conversation_surface", "", "DELETE"),
     ("table", "conversation_surface", "", "INSERT"),

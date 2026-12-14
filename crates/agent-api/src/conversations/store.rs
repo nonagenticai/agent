@@ -570,15 +570,57 @@ pub async fn append_client(
     .bind(id)
     .bind(m.role)
     .bind(m.author)
-    .bind(text)
+    .bind(&text)
     .bind(m.case_id)
     .bind(at_ms)
     .bind(m.external_id)
     .bind(client_msg_id)
     .bind(author_sub)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(|message_id| Stored { message_id, at_ms }))
+    let stored = row.map(|message_id| Stored { message_id, at_ms });
+    // Web presence: queue the message for the conveyor transcript store when this job is mapped
+    // (migration 0281). Same transaction as the message, so a committed turn is never missing from
+    // the queue; an export failure later never touches this turn.
+    if let Some(s) = &stored
+        && m.role != "note"
+    {
+        // A savepoint keeps an export-queue fault from aborting the message transaction: the
+        // customer turn is stored even when the transcript export queue is unavailable.
+        let _ = sqlx::query("SAVEPOINT conversation_export_queue")
+            .execute(&mut *conn)
+            .await;
+        let queued = sqlx::query(
+            "INSERT INTO conversation_export_outbox \
+                (job_id, conversation_id, message_id, seq, role, body, at_ms) \
+             SELECT $1, $2, $3, nextval('conversation_export_seq'), $4, $5, $6 \
+              WHERE EXISTS (SELECT 1 FROM conversation_export_target \
+                             WHERE tenant_id = app_current_tenant() AND job_id = $1) \
+             ON CONFLICT (tenant_id, job_id, conversation_id, message_id) DO NOTHING",
+        )
+        .bind(m.job_id)
+        .bind(m.conversation_id)
+        .bind(s.message_id)
+        .bind(m.role)
+        .bind(&text)
+        .bind(s.at_ms)
+        .execute(&mut *conn)
+        .await;
+        match queued {
+            Ok(_) => {
+                let _ = sqlx::query("RELEASE SAVEPOINT conversation_export_queue")
+                    .execute(&mut *conn)
+                    .await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "conversation_export_queue_failed");
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT conversation_export_queue")
+                    .execute(&mut *conn)
+                    .await;
+            }
+        }
+    }
+    Ok(stored)
 }
 
 /// `MessageView` (SW T3): one message as the staff workspace reads it. `kind` is the role (`customer`, `agent`,
