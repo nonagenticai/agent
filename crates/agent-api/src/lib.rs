@@ -12,6 +12,7 @@ pub mod cases;
 pub mod channels;
 pub mod config;
 pub mod connectors;
+pub mod conversation_export;
 pub mod conversations;
 pub mod conveyor;
 pub mod crypto;

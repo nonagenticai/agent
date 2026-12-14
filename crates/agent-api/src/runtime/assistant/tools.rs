@@ -36,9 +36,14 @@ impl ToolsetIndex for NoToolset {
     }
 }
 
+/// The canonical input naming the conversation the call belongs to; the runtime fills it, never the model (the MCP
+/// capture tools key their idempotency on it, and a model-chosen value would collide across conversations).
+pub const CONVERSATION_ID: &str = "conversation_id";
+
 /// Declared inputs the runtime fills, never the model: `customer_email` of `case.create` is the case party's email
-/// (crate::runtime::runner::ops::with_customer_email).
-pub const RUNTIME_INPUTS: [&str; 1] = [crate::runtime::runner::ops::CUSTOMER_EMAIL];
+/// (crate::runtime::runner::ops::with_customer_email), and `conversation_id` is the thread the turn runs in.
+pub const RUNTIME_INPUTS: [&str; 2] =
+    [crate::runtime::runner::ops::CUSTOMER_EMAIL, CONVERSATION_ID];
 
 /// How many characters of the job's surface-template list the `surface.show` tool description carries.
 pub const SURFACE_TEMPLATES_CHARS: usize = 1500;
@@ -354,7 +359,11 @@ mod tests {
             .into_iter()
             .find(|d| d.key == "case.create{complaint}")
             .expect("a built-in case.create");
-        def.inputs = vec!["subject".into(), "customer_email".into()];
+        def.inputs = vec![
+            "subject".into(),
+            "customer_email".into(),
+            "conversation_id".into(),
+        ];
         let catalog = One(def);
         let d = RuntimeDesign::blank(
             crate::design::JobRef {
@@ -371,7 +380,7 @@ mod tests {
             spec["function"]["parameters"]["properties"],
             json!({"subject": {"description": "subject"}})
         );
-        let args = json!({"subject": "Broken", "customer_email": "attacker@evil.test"})
+        let args = json!({"subject": "Broken", "customer_email": "attacker@evil.test", "conversation_id": "made-up"})
             .as_object()
             .cloned()
             .unwrap();
@@ -382,6 +391,7 @@ mod tests {
         // even a tool built with it listed never passes it on
         let mut leaky = tools[0].clone();
         leaky.inputs.push("customer_email".into());
+        leaky.inputs.push("conversation_id".into());
         assert_eq!(
             Value::Object(input_of(&leaky, &args)),
             json!({"subject": "Broken"})

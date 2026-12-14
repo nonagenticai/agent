@@ -308,9 +308,16 @@ fn assemble(cfg: Config, db: PgPool, redis: Option<Bus>) -> Result<AppState> {
                 m.url.clone(),
                 crate::mcp_client::client::TenantCredentials::new(source),
             ));
+            let builtin_source =
+                crate::mcp_client::creds::AgentBuiltinSource::new(bundle_minter.clone());
+            let builtin = Arc::new(crate::mcp_client::client::HttpMcp::new(
+                m.url.clone(),
+                crate::mcp_client::client::TenantCredentials::new(builtin_source),
+            ));
             connectors::transport::Transport::with_mcp(
                 cfg.connector_policy.clone(),
-                connectors::transport::mcp::McpTransport::new(client, m.task_tools.clone()),
+                connectors::transport::mcp::McpTransport::new(client, m.task_tools.clone())
+                    .with_builtin(builtin),
             )
         }
     };
