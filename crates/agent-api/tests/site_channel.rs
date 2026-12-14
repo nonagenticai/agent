@@ -417,7 +417,7 @@ async fn tap_valid_signed_request_is_accepted() {
         &Method::POST,
         &Uri::from_static("/ucp/catalog/search"),
         &with_body.headers,
-        SignedBody::Bytes(&wrong[..]),
+        SignedBody::Bytes(wrong),
         VerifyOptions {
             cache_only: false,
             public_url: Some(body_target.to_string()),
