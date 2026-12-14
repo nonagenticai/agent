@@ -373,7 +373,22 @@ pub async fn get_directory(
             return d;
         }
         let mut done = tx.subscribe();
-        let _ = tokio::time::timeout(wait, done.wait_for(|finished| *finished)).await;
+        if tokio::time::timeout(wait, done.wait_for(|finished| *finished))
+            .await
+            .is_err()
+        {
+            // The owner was cancelled or wedged. Drop the claim so a later loop (or another
+            // request) can fetch instead of waiting forever.
+            let removed = st
+                .tap
+                .dir_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(url);
+            if removed.is_some() {
+                let _ = tx.send_replace(true);
+            }
+        }
     }
     Directory::miss(url, "directory fetch did not complete")
 }

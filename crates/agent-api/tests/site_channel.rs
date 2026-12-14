@@ -6,7 +6,7 @@ use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_api::tap::directory::get_directory;
 use agent_api::tap::verify::{SignedBody, TapOutcome, VerifyOptions, verify_agent_signature};
@@ -1167,4 +1167,129 @@ async fn ucp_idempotent_replay_writes_no_new_rows() {
             .await
             .unwrap();
     assert_eq!(checkouts, 1);
+}
+
+#[tokio::test]
+async fn protocol_rows_past_retention_are_swept() {
+    let e = common::env().await;
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let agent = format!("https://purge-{tag}.example");
+    let nonce = format!("n-{tag}");
+    let scope = format!("scope-{tag}");
+    let checkout = format!("chk_{tag}");
+    let linked = format!("ord_{tag}l");
+    let old = format!("ord_{tag}o");
+
+    sqlx::query(
+        "INSERT INTO tap_nonces (agent, nonce, expires_at) \
+         VALUES ($1, $2, now() - interval '1 minute')",
+    )
+    .bind(&agent)
+    .bind(&nonce)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ucp_idempotency (scope, key, fingerprint, expires_at) \
+         VALUES ($1, 'k', 'fp', now() - interval '1 minute')",
+    )
+    .bind(&scope)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ucp_checkouts \
+            (id, ip_hash, agent_profile, client_label, line_items, status, expires_at) \
+         VALUES ($1, 'ip', 'https://purge.example/p.json', 'purge', '[]'::jsonb, 'canceled', \
+                 now() + interval '1 hour')",
+    )
+    .bind(&checkout)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    // A live order linked to the checkout: the checkout sweep must detach, not delete, it.
+    sqlx::query(
+        "INSERT INTO ucp_orders (order_id, checkout_id, email, language, label) \
+         VALUES ($1, $2, 'purge@example.org', 'en', 'purge')",
+    )
+    .bind(&linked)
+    .bind(&checkout)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    // An order past its own 365-day retention, already detached from any checkout.
+    sqlx::query(
+        "INSERT INTO ucp_orders (order_id, checkout_id, email, language, label) \
+         VALUES ($1, NULL, 'old@example.org', 'en', 'old')",
+    )
+    .bind(&old)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    // Only now make them expired, so a concurrent sweep from another test cannot delete the
+    // checkout between these inserts and break the order's foreign key.
+    sqlx::query("UPDATE ucp_checkouts SET expires_at = now() - interval '8 days' WHERE id = $1")
+        .bind(&checkout)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ucp_orders SET created_at = now() - interval '400 days' WHERE order_id = $1",
+    )
+    .bind(&old)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    agent_api::site_channel::maybe_purge(
+        &e.state.db,
+        &agent_api::site_channel::PurgeGate::default(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let nonces: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM tap_nonces WHERE agent = $1")
+                .bind(&agent)
+                .fetch_one(&e.owner)
+                .await
+                .unwrap();
+        let idem: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM ucp_idempotency WHERE scope = $1")
+                .bind(&scope)
+                .fetch_one(&e.owner)
+                .await
+                .unwrap();
+        let checkouts: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM ucp_checkouts WHERE id = $1")
+                .bind(&checkout)
+                .fetch_one(&e.owner)
+                .await
+                .unwrap();
+        let orders: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM ucp_orders WHERE order_id = $1")
+                .bind(&old)
+                .fetch_one(&e.owner)
+                .await
+                .unwrap();
+        if nonces == 0 && idem == 0 && checkouts == 0 && orders == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "purge did not complete: nonces={nonces} idem={idem} checkouts={checkouts} old_order={orders}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let linked_checkout: Option<String> =
+        sqlx::query_scalar("SELECT checkout_id FROM ucp_orders WHERE order_id = $1")
+            .bind(&linked)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(
+        linked_checkout.is_none(),
+        "the surviving order must be detached, not deleted"
+    );
 }
