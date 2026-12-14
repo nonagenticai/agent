@@ -515,6 +515,37 @@ impl CredentialSource for AgentMcpSource {
     }
 }
 
+/// Credentials for the MCP server's builtin surface: the tenant's `agent` app licence and no binding.
+/// The server accepts this app key only for the website action tools (nonagenticai_mcp_server
+/// `builtin::scope`), and the licence is minted on demand and cached like the mcp binding credentials.
+pub struct AgentBuiltinSource {
+    minter: Arc<BundleMinter>,
+}
+
+impl AgentBuiltinSource {
+    pub fn new(minter: Arc<BundleMinter>) -> Self {
+        Self { minter }
+    }
+}
+
+impl CredentialSource for AgentBuiltinSource {
+    fn fetch(&self, tenant: Uuid, fresh: bool) -> BoxFuture<'_, Result<McpCredentials>> {
+        Box::pin(async move {
+            if fresh {
+                self.minter.invalidate(tenant, App::Agent);
+            }
+            let minted = self
+                .minter
+                .mint(tenant, App::Agent)
+                .await
+                .map_err(|e| anyhow!("mint agent licence: {e:?}"))?;
+            let token = minted.token.expose();
+            let life = jwt_life(token).unwrap_or(FALLBACK_LIFE);
+            McpCredentials::new_builtin(token, Instant::now() + life)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
