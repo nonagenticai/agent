@@ -105,6 +105,7 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION agent_claim_conversation_export(integer, integer) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION agent_claim_conversation_export(integer, integer) TO agent_app;
 
 
