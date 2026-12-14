@@ -324,13 +324,24 @@ async fn import(
     tx.commit().await?;
 
     let timeout = std::time::Duration::from_secs(15);
-    let tools = if model.auth_kind == AuthKind::None {
+    // A licence-bearer system whose base_url is the platform MCP server itself reads the builtin
+    // surface with the tenant's agent licence (the same rule contract::call_op applies).
+    let platform_builtin = model.auth_kind == AuthKind::LicenceBearer
+        && st
+            .connectors
+            .mcp()
+            .is_some_and(|m| m.is_platform_url(&inst.base_url));
+    let tools = if model.auth_kind == AuthKind::None || platform_builtin {
         let mcp = st.connectors.mcp().ok_or_else(|| {
             invalid("MCP_URL is not set: the platform MCP server cannot be read.")
         })?;
-        mcp.tools(t.tenant)
-            .await
-            .map_err(op_failed)?
+        let listed = if platform_builtin {
+            mcp.builtin_tools(t.tenant).await
+        } else {
+            mcp.tools(t.tenant).await
+        }
+        .map_err(op_failed)?;
+        listed
             .into_iter()
             .map(|x| ExtTool {
                 name: x.name,

@@ -370,6 +370,21 @@ async fn call_rendered(
         secret,
     };
     let timeout = Duration::from_millis(op.timeout_ms.clamp(100, 30_000));
+    if kind == TransportKind::Mcp
+        && tpl.auth_kind == AuthKind::LicenceBearer
+        && connectors
+            .mcp()
+            .is_some_and(|m| m.is_platform_url(&target.base_url))
+    {
+        // The platform MCP server's builtin surface: the tenant's `agent` licence, no binding
+        // (nonagenticai_mcp_server `builtin::scope` grants it the website action tools only).
+        let mcp = connectors.mcp().ok_or_else(|| {
+            transport::misconfigured("MCP_URL is not set: MCP systems cannot be called")
+        })?;
+        return mcp
+            .call_builtin(target.tenant, &op_key(&op.op_ref()), &req, timeout)
+            .await;
+    }
     if kind == TransportKind::Mcp && tpl.auth_kind != AuthKind::None {
         // An external MCP server at the instance's base_url, authenticated like REST (crate::mcp_client::external).
         return connectors
