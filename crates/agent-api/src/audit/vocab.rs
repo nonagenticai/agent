@@ -100,12 +100,13 @@ pub const TENANT: &[&str] = &[
     "job.draft_discarded",   // B2 T14 (discardDraft)
     "job.draft_published",   // B2 T12 (apply publishes a cut's drafts)
     "job.pins_update",       // owner 2026-11-01 (a hierarchy move reconciles jobs.pins)
-    "job.selection_update",  // B2 T7
-    "job.staff_update",      // TJ D125 (members, routing)
-    "job.update",            // TJ D123 (label)
-    "job.upgrade_request",   // B1
-    "job_api_key.create",    // B13 (prefix, expires_at; never the secret)
-    "job_api_key.revoke",    // B13
+    "job.repoint", // owner 2026-12-14 (a never-released job moves to another tagged template)
+    "job.selection_update", // B2 T7
+    "job.staff_update", // TJ D125 (members, routing)
+    "job.update",  // TJ D123 (label)
+    "job.upgrade_request", // B1
+    "job_api_key.create", // B13 (prefix, expires_at; never the secret)
+    "job_api_key.revoke", // B13
     "job_operation.update", // 0246 (a job's own op from a tenant template: op, set|cleared, template)
     "knowledge.platform_exclusion.remove", // PK T7 (details: key_prefix only)
     "knowledge.platform_exclusion.set", // PK T7 (details: key_prefix only; the reason stays out)

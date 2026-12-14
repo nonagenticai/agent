@@ -198,6 +198,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          before the baseline is taken — the job's first live value, not a draft change",
     ),
     (
+        "src/routes/jobs.rs",
+        "job_target",
+        "repoint (owner 2026-12-14): a never-released job rebased onto another tagged template — the tag's \
+         default selection replaces the working selection as the job's new live value and the stored baseline is \
+         retaken in the same transaction, so there is no draft change to record",
+    ),
+    (
         "src/connectors/tenant_templates.rs",
         "tenant_connector_template",
         "set_results (B7 T11): the result columns `validation` / `contract` of a validate or contract-test run — \
