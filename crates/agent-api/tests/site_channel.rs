@@ -116,8 +116,8 @@ fn b64_no_leading_zeros(raw: &[u8]) -> String {
 
 fn rsa_key() -> RsaKey {
     let key = rsa::PrivateKey::new(&mut rand::rng(), 2048).unwrap();
-    let n = b64_no_leading_zeros(&key.n().to_bytes_be());
-    let e = b64_no_leading_zeros(&key.e().to_bytes_be());
+    let n = b64_no_leading_zeros(&key.n().as_ref().to_be_bytes());
+    let e = b64_no_leading_zeros(&key.e().to_be_bytes());
     // The directory parser reads `alg` to choose PS384/PS512; RFC 7638's RSA thumbprint ignores it.
     let jwk = json!({"kty": "RSA", "n": n, "e": e, "alg": "PS384"});
     let keyid = agent_api::tap::keys::jwk_thumbprint(&jwk).unwrap();
