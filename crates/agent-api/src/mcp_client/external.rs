@@ -40,6 +40,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::client::{service_error_to_tool_error, tool_result_to_value};
+use super::schema::validate_arguments;
 use super::tasks::{TaskError, TaskHandle, TaskSnapshot};
 use crate::connectors::transport::auth::{self, AuthSpec};
 use crate::connectors::transport::mcp::{answer, arguments};
@@ -110,6 +111,45 @@ impl ExtTool {
             operations,
         })
     }
+}
+
+/// Resolve the tool a call names and validate its arguments against the tool's `inputSchema`
+/// (from `tools/list`) before any `tools/call` goes out. A wrong type, an unknown field or an enum
+/// typo is refused here as `invalid_input`, naming the tool and the field, and no request is sent.
+/// Fixed `_meta.operations` arguments are applied first, so they are validated too. A tool the
+/// server did not list (or whose schema it omitted) is not checked: the server stays the authority,
+/// exactly as on the platform path (`client.rs`).
+fn resolve_and_validate(
+    listed: &[ExtTool],
+    op_key: &str,
+    named: &str,
+    mut args: Value,
+) -> Result<(String, Value), OpError> {
+    let named = named.trim().trim_start_matches('/');
+    let tool = if named.is_empty() {
+        let found = listed
+            .iter()
+            .find(|x| x.serves(op_key))
+            .ok_or_else(|| misconfigured(format!("the MCP server offers no tool for {op_key}")))?;
+        if let (Some(fixed), Value::Object(m)) = (found.operations.get(op_key), &mut args) {
+            for (k, v) in fixed {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        validate(&found.name, &found.input_schema, &args)?;
+        found.name.clone()
+    } else {
+        if let Some(found) = listed.iter().find(|x| x.name == named) {
+            validate(named, &found.input_schema, &args)?;
+        }
+        named.to_owned()
+    };
+    Ok((tool, args))
+}
+
+/// [`validate_arguments`]'s fatal refusal as the connector error an external call returns.
+fn validate(tool: &str, schema: &Value, args: &Value) -> Result<(), OpError> {
+    validate_arguments(tool, schema, args).map_err(|e| OpError::new("invalid_input", e.message))
 }
 
 /// The status of a 401 or 403 in any of the shapes rmcp's reqwest client reports it.
@@ -438,6 +478,26 @@ impl ExternalMcp {
         Ok(tools)
     }
 
+    /// The listed tools a call is validated against. Required when the op must be resolved to a
+    /// tool; best-effort when the call names its tool, so a `tools/list` fault does not block a call
+    /// the server can still serve (the platform path fails open on the same fault).
+    async fn listed_for(
+        &self,
+        t: &Transport,
+        target: &CallTarget,
+        spec: &AuthSpec,
+        secrets: &CallSecrets,
+        timeout: Duration,
+        required: bool,
+    ) -> Result<Vec<ExtTool>, OpError> {
+        let listed = self.list_inner(t, target, spec, secrets, timeout).await;
+        if required {
+            listed
+        } else {
+            Ok(listed.unwrap_or_default())
+        }
+    }
+
     /// One plain `tools/call` of op `op_key` on the instance. The tool is `req.path` when the template names one, else
     /// the listed tool that serves `op_key`; a tool found through `_meta.operations` gets that entry's fixed arguments
     /// (they win over the rendered ones).
@@ -474,22 +534,12 @@ impl ExternalMcp {
         req: &RenderedRequest,
         timeout: Duration,
     ) -> Result<RawResponse, OpError> {
-        let mut args = arguments(req.body.as_ref())?;
+        let args = arguments(req.body.as_ref())?;
         let named = req.path.trim().trim_start_matches('/');
-        let tool = if named.is_empty() {
-            let listed = self.list_inner(t, target, spec, secrets, timeout).await?;
-            let found = listed.iter().find(|x| x.serves(op_key)).ok_or_else(|| {
-                misconfigured(format!("the MCP server offers no tool for {op_key}"))
-            })?;
-            if let (Some(fixed), Value::Object(m)) = (found.operations.get(op_key), &mut args) {
-                for (k, v) in fixed {
-                    m.insert(k.clone(), v.clone());
-                }
-            }
-            found.name.clone()
-        } else {
-            named.to_owned()
-        };
+        let listed = self
+            .listed_for(t, target, spec, secrets, timeout, named.is_empty())
+            .await?;
+        let (tool, args) = resolve_and_validate(&listed, op_key, named, args)?;
         let s = self.session(t, target, spec, secrets, timeout).await?;
         let mut params = CallToolRequestParams::new(tool.clone());
         if let Value::Object(m) = args {
@@ -531,22 +581,12 @@ impl ExternalMcp {
         timeout: Duration,
         meta: Option<RequestMetaObject>,
     ) -> Result<ExtTaskStart, OpError> {
-        let mut args = arguments(req.body.as_ref())?;
+        let args = arguments(req.body.as_ref())?;
         let named = req.path.trim().trim_start_matches('/');
-        let tool = if named.is_empty() {
-            let listed = self.list_inner(t, target, spec, secrets, timeout).await?;
-            let found = listed.iter().find(|x| x.serves(op_key)).ok_or_else(|| {
-                misconfigured(format!("the MCP server offers no tool for {op_key}"))
-            })?;
-            if let (Some(fixed), Value::Object(m)) = (found.operations.get(op_key), &mut args) {
-                for (k, v) in fixed {
-                    m.insert(k.clone(), v.clone());
-                }
-            }
-            found.name.clone()
-        } else {
-            named.to_owned()
-        };
+        let listed = self
+            .listed_for(t, target, spec, secrets, timeout, named.is_empty())
+            .await?;
+        let (tool, args) = resolve_and_validate(&listed, op_key, named, args)?;
         let s = self.session(t, target, spec, secrets, timeout).await?;
         let mut params = CallToolRequestParams::new(tool.clone());
         if let Value::Object(m) = args {
@@ -782,5 +822,34 @@ mod tests {
         assert_eq!(tools[0].operations["card.move"]["action"], json!("move"));
         assert!(tools[1].serves("board.list") && tools[1].read_only);
         assert!(tools[1].output_schema.is_some());
+    }
+
+    #[test]
+    fn a_malformed_external_call_is_refused_before_any_request() {
+        let listed = vec![ExtTool {
+            name: "do_thing".into(),
+            description: None,
+            input_schema: json!({
+                "type": "object",
+                "properties": { "count": { "type": "integer" } },
+                "required": ["count"],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            read_only: false,
+            operation: Some("do.thing".into()),
+            operations: Default::default(),
+        }];
+
+        let err =
+            resolve_and_validate(&listed, "do.thing", "", json!({ "count": "three" })).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.detail.contains("do_thing"), "{}", err.detail);
+        assert!(err.detail.contains("`count`"), "{}", err.detail);
+
+        let (tool, args) =
+            resolve_and_validate(&listed, "do.thing", "", json!({ "count": 3 })).unwrap();
+        assert_eq!(tool, "do_thing");
+        assert_eq!(args, json!({ "count": 3 }));
     }
 }

@@ -723,8 +723,8 @@ pub async fn replace_ops_raw(
         sqlx::query(
             "INSERT INTO tenant_connector_template_op \
                     (tenant_id, key, version, object, verb, variant, ord, method, path, request, field_map, \
-                     status_map, idempotency, input_types, def) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                     status_map, idempotency, input_types, verify_echo, def) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(tenant)
         .bind(key)
@@ -740,6 +740,7 @@ pub async fn replace_ops_raw(
         .bind(json_or("status_map", json!([])))
         .bind(json_or("idempotency", json!({"kind": "none"})))
         .bind(json_or("input_types", json!({})))
+        .bind(json_or("verify_echo", json!([])))
         .bind(o.get("def").filter(|x| !x.is_null()).cloned())
         .execute(&mut *c)
         .await?;

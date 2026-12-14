@@ -283,6 +283,8 @@ macro_rules! template_select {
                                   'status_map', o.status_map, 'idempotency', o.idempotency) \
                                   || CASE WHEN o.input_types = '{}'::jsonb THEN '{}'::jsonb \
                                           ELSE jsonb_build_object('input_types', o.input_types) END \
+                                  || CASE WHEN o.verify_echo = '[]'::jsonb THEN '{}'::jsonb \
+                                          ELSE jsonb_build_object('verify_echo', o.verify_echo) END \
                                   || CASE WHEN o.def IS NULL THEN '{}'::jsonb \
                                           ELSE jsonb_build_object('def', o.def) END \
                                   ORDER BY o.ord) \
@@ -654,9 +656,12 @@ pub fn connector_op(o: &TenantTemplateOp, defs: &[OpDef]) -> ConnectorTemplateOp
         pagination: None,
         idempotency: o.idempotency.clone(),
         verify_read: None,
+        verify_echo: o.verify_echo.clone(),
         timeout_ms: TIMEOUT_MS,
         fixtures: Vec::new(),
         input_types: o.input_types.clone(),
+        // Tenant templates carry no scope-echo declaration yet; platform templates declare it in their op metadata.
+        scope_echo: Vec::new(),
     }
 }
 
@@ -826,6 +831,7 @@ mod tests {
             }],
             status_map: vec![],
             idempotency: Idempotency::Nat,
+            verify_echo: Vec::new(),
             def: None,
         }
     }
@@ -928,6 +934,7 @@ mod tests {
             status_map: Vec::new(),
             idempotency: Idempotency::Nat,
             input_types: BTreeMap::new(),
+            verify_echo: Vec::new(),
             def,
         }
     }
