@@ -232,6 +232,13 @@ pub struct Config {
     /// `GENERATOR_PROVIDER_ID` + `GENERATOR_MODEL` + `GENERATOR_DRAFT_TIMEOUT_SECS` (B8, crate::generator): the
     /// platform journey generator's provider. Unset provider: platform drafting answers 503 `unavailable`.
     pub generator: crate::generator::GeneratorConfig,
+    /// `SITE_PUBLIC_URL` (default `https://nonagentic.ai`), no trailing slash: the public site origin the
+    /// TAP gateway paths and the UCP business profile / legal URLs are built from, never the request's Host.
+    pub site_public_url: String,
+    /// Signed-agent requests (TAP / Web Bot Auth), crate::tap.
+    pub tap: crate::tap::TapConfig,
+    /// Universal Commerce Protocol (UCP) zero-price checkout, crate::ucp.
+    pub ucp: crate::ucp::UcpConfig,
 }
 
 /// The runtime bus (B4). `Debug` never prints the URL (it may carry a password).
@@ -957,6 +964,15 @@ impl Config {
             Mode::Api => identity_from(&trimmed)?,
             Mode::Runner => inert_identity(),
         };
+        let site_public_url = trimmed("SITE_PUBLIC_URL")
+            .unwrap_or_else(|| "https://nonagentic.ai".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        if !(site_public_url.starts_with("https://") || site_public_url.starts_with("http://")) {
+            anyhow::bail!("SITE_PUBLIC_URL must be an https URL");
+        }
+        let tap = crate::tap::TapConfig::from_lookup(&trimmed)?;
+        let ucp = crate::ucp::UcpConfig::from_lookup(&trimmed, &site_public_url)?;
         let bind = match trimmed("AGENT_API_BIND") {
             Some(b) => b,
             None => format!("0.0.0.0:{}", number(&trimmed, "PORT", DEFAULT_PORT)?),
@@ -1200,6 +1216,9 @@ impl Config {
             redis,
             metering: crate::usage::MeteringConfig::from_lookup(&trimmed)?,
             generator: crate::generator::GeneratorConfig::from_lookup(&trimmed)?,
+            site_public_url,
+            tap,
+            ucp,
         })
     }
 }
