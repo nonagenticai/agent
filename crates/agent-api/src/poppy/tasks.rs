@@ -51,7 +51,15 @@ pub async fn feedback(
     )
     .await
     {
-        Ok(()) => no_store(StatusCode::ACCEPTED, serde_json::Value::Null),
+        // §9.3: 202 with no body (a `null` JSON body is still a body).
+        Ok(()) => {
+            let mut resp = StatusCode::ACCEPTED.into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            resp
+        }
         Err(e) => e.into_response(),
     }
 }

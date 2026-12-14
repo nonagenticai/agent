@@ -122,7 +122,10 @@ async fn fetch_json(st: &AppState, raw: &str) -> PoppyResult<(Value, Option<i64>
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|_| PoppyError::invalid_client("client document could not be fetched"))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "poppy client document fetch failed");
+            PoppyError::invalid_client("client document could not be fetched")
+        })?;
     if !resp.status().is_success() {
         return Err(PoppyError::invalid_client(
             "client document could not be fetched",

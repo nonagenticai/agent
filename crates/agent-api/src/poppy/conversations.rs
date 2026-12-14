@@ -1765,13 +1765,16 @@ async fn close_inner(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| PoppyError::internal())?;
-    append_event(
-        &mut tx,
-        conversation,
-        "state",
-        json!({"handoff": "none", "responder": "agent", "closed": true}),
-    )
-    .await?;
+    // §8.12: a close of an already-closed conversation is 202 and changes nothing — no new event.
+    if closed_now.is_some() {
+        append_event(
+            &mut tx,
+            conversation,
+            "state",
+            json!({"handoff": "none", "responder": "agent", "closed": true}),
+        )
+        .await?;
+    }
     // §8.10: closing a conversation also closes its open Direct Conversations, recording
     // `direct_closed` on both streams; a Direct Conversation that closes itself tells its parent.
     if closed_now.is_some() {

@@ -5,7 +5,7 @@
 use crate::common;
 
 use agent_api::poppy::session::{VERSION_HEADER, authenticate_session};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,6 +13,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const CLIENT_A: &str = "https://agent-a.example/agent.json";
@@ -456,6 +457,44 @@ async fn call(
     common::send(app, req).await
 }
 
+/// [`call`] without body parsing: the Poppy spec distinguishes an empty body from a `null` one.
+async fn call_raw(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    jwt: &str,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let (content_type, payload) = match body {
+        Some(b) => (Some("application/json"), Some(b.to_string())),
+        None => (None, None),
+    };
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .body(match payload {
+            Some(p) => Body::from(p),
+            None => Body::empty(),
+        })
+        .unwrap();
+    req.headers_mut().extend(headers(jwt));
+    if let Some(ct) = content_type {
+        req.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static(ct),
+        );
+    }
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("router is infallible");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, headers, bytes)
+}
+
 async fn start_conversation(
     e: &common::TestEnv,
     root: &Key,
@@ -531,6 +570,31 @@ async fn a_conversation_starts_reads_its_events_and_closes() {
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{closed}");
+
+    // §8.12: closing again is 202 and adds no event (the kit's conversations.close-again).
+    let events_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM poppy_event WHERE conversation_id = $1")
+            .bind(&conv)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &close_path);
+    let (s, again) = call(
+        &e.app,
+        "POST",
+        &close_path,
+        &jwt,
+        Some(json!({"id": "req-0000000000000004"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{again}");
+    let events_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM poppy_event WHERE conversation_id = $1")
+            .bind(&conv)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(events_after, events_before, "a second close added an event");
 
     let msg_path = format!("/poppy/conversations/{conv}/messages");
     let jwt = session_for(CLIENT_A, &root, &delegated, "user-a", "POST", &msg_path);
@@ -630,7 +694,7 @@ async fn tasks_name_the_feedback_endpoint_and_a_report_is_filed() {
         "POST",
         "/poppy/feedback",
     );
-    let (s, filed) = call(
+    let (s, headers, filed) = call_raw(
         &e.app,
         "POST",
         "/poppy/feedback",
@@ -638,7 +702,17 @@ async fn tasks_name_the_feedback_endpoint_and_a_report_is_filed() {
         Some(json!({"task": "refund", "description": "The agent could not start a refund."})),
     )
     .await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{filed}");
+    assert_eq!(s, StatusCode::ACCEPTED, "{filed:?}");
+    // §9.3: 202 with no body — a `null` JSON document is a body (the kit's feedback.accepted).
+    assert!(
+        filed.is_empty(),
+        "202 must carry no body, got {:?}",
+        String::from_utf8_lossy(&filed)
+    );
+    assert!(
+        headers.get(axum::http::header::CONTENT_TYPE).is_none(),
+        "202 must not declare a JSON body"
+    );
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM poppy_feedback WHERE tenant_id = $1")
         .bind(tenant)
         .fetch_one(&e.owner)

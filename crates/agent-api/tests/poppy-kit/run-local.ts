@@ -43,7 +43,10 @@ if (!existsSync(cert)) {
     [
       'openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
       '-nodes', '-keyout', key, '-out', cert, '-days', '2', '-subj', `/CN=${HOST}`,
+      // serverAuth is required: the Apple platform verifier behind reqwest's rustls refuses a leaf
+      // without it (EkuError), even when the certificate is supplied as its own root.
       '-addext', `subjectAltName=DNS:${HOST}`, '-addext', 'basicConstraints=critical,CA:TRUE',
+      '-addext', 'extendedKeyUsage=serverAuth',
     ],
     { stdout: 'ignore', stderr: 'pipe' },
   );
@@ -94,7 +97,7 @@ try {
   let up = false;
   for (let i = 0; i < 100; i++) {
     try {
-      if ((await fetch(`http://127.0.0.1:${PORT}/healthz`)).ok) {
+      if ((await fetch(`http://127.0.0.1:${PORT}/ready`)).ok) {
         up = true;
         break;
       }
