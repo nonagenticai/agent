@@ -183,7 +183,8 @@ AS $$
     'validation_question', 'connector_bindings', 'conversation', 'agent_case', 'knowledge_store',
     'job_release', 'party', 'jobs',
     'conversation_surface', 'poppy_client_tenants', 'poppy_conversation', 'poppy_event', 'poppy_feedback',
-    'poppy_request', 'poppy_sessions'
+    'poppy_request', 'poppy_sessions',
+    'conversation_export_target', 'conversation_export_outbox'
     ]
 $$;
 REVOKE ALL ON FUNCTION agent_tenant_tables() FROM PUBLIC;
