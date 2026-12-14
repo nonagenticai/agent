@@ -1305,3 +1305,72 @@ async fn adopt_newer_tag_republishes_unchanged_compiled_content() {
         2
     );
 }
+
+/// Owner 2026-12-14: a job repointed before its first release cuts that release on the NEW template, and once it has
+/// released a repoint is refused. Starts on `job/customer_care_agent@v3`, repoints to `@v4`.
+#[tokio::test]
+async fn a_repointed_job_cuts_its_first_release_on_the_new_template() {
+    let e = common::env().await;
+    let late = Uuid::new_v4();
+    let f =
+        design_contract::new_job_for_on(&e, late, ("job/customer_care_agent".to_string(), 3)).await;
+    insert_user(&e.owner, ADMIN, f.tenant, "tenant_admin").await;
+    let tok = person(ADMIN, &[]);
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &uri(&f, "repoint"),
+            Some(&tok),
+            json!({"template": "job/customer_care_agent@v4"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["template"], "job/customer_care_agent@v4");
+    // the new stack's operations and kinds are what the release needs
+    design_contract::publishable(&e, &f).await;
+    // the repoint rewrote the target row, so the cut starts from its current token (not a first-time null)
+    let seen = selection_updated_at(&e, &f).await;
+    let at = put_target(&e, &f, &tok, sel(&["chat"]), seen).await;
+    let (s, b) = approve(
+        &e,
+        &f,
+        &tok,
+        json!({"apply": false, "selection_seen_at": at}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["release"]["id"].as_str().expect("release id").to_string();
+    let pins: Value = sqlx::query_scalar(
+        "SELECT pins FROM job_release WHERE tenant_id = $1 AND job_id = $2 AND release_id = $3",
+    )
+    .bind(f.tenant)
+    .bind(f.job.job_id)
+    .bind(&id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let pins_text = pins.to_string();
+    assert!(
+        pins_text.contains("{\"layer\":\"job/customer_care_agent\",\"version\":4}"),
+        "the first release pins the repointed template: {pins_text}"
+    );
+    assert!(
+        !pins_text.contains("{\"layer\":\"job/customer_care_agent\",\"version\":3}"),
+        "the old job layer is gone: {pins_text}"
+    );
+    // released: a repoint is refused now
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &uri(&f, "repoint"),
+            Some(&tok),
+            json!({"template": "job/customer_care_agent@v3"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(code(&b), "releases_exist");
+}

@@ -20,6 +20,7 @@ use uuid::Uuid;
 /// §R.1 for the B1 methods: (verb, path, role). Every other non-GET route is super_admin-only or listed below.
 const R1_B1: &[(&str, &str, &str)] = &[
     ("POST", "/api/jobs/{job}/upgrade-request", "tenant_admin"),
+    ("POST", "/api/jobs/{job}/repoint", "tenant_admin"),
     // D123/D124: the tenant_admin designs the tenant's jobs and company profile (tenant job design ruling)
     ("POST", "/api/jobs", "tenant_admin"),
     ("PATCH", "/api/jobs/{job}", "tenant_admin"),

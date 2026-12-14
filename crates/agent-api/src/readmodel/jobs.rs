@@ -78,6 +78,11 @@ pub async fn summary(conn: &mut PgConnection, j: &JobRow, on_bus: bool) -> ApiRe
             .fetch_optional(&mut *conn)
             .await?
             .flatten();
+    // the tag the job was created from (its template origin; `None` for a blank job)
+    let template = match (&j.template_layer, j.template_version) {
+        (Some(layer), Some(version)) => Some(format!("{layer}@v{version}")),
+        _ => None,
+    };
     Ok(json!({
         "key": j.key,
         "tenant_id": j.tenant_id,
@@ -86,6 +91,7 @@ pub async fn summary(conn: &mut PgConnection, j: &JobRow, on_bus: bool) -> ApiRe
         "settings": j.settings,
         "north_star": j.north_star,
         "pins": j.pins,
+        "template": template,
         "current_release": current,
         "draft_rev": j.draft_rev,
         "languages": j.languages,
