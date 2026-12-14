@@ -750,7 +750,7 @@ impl HttpMcp {
         {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
-                let (te, reset) = classify(&e, &auth);
+                let (te, reset) = classify(&e, auth);
                 if reset {
                     self.drop_session(tenant, generation).await;
                 }
