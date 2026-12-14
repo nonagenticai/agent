@@ -1,5 +1,6 @@
 //! B1 schema (migrations 0032, 0033, 0037): constraints, triggers, definer functions, upgrades from 0030 and the
-//! anti-drift class registry. Real Postgres 18 (one container for this binary).
+//! anti-drift class registry. Licences exist per tenant only (0270 removed `member_entitlement`). Real Postgres 19
+//! (one container for this binary).
 use crate::common;
 
 use agent_api::error::ApiError;
@@ -18,19 +19,6 @@ async fn at_0030() -> (String, PgPool) {
         .await
         .expect("migrate to 0030");
     (url, owner)
-}
-
-async fn insert_entitlement(db: &PgPool, tenant: Uuid, sub: &str, status: &str, lic: Option<&str>) {
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, status, license_id) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(tenant)
-    .bind(sub)
-    .bind(status)
-    .bind(lic)
-    .execute(db)
-    .await
-    .unwrap();
 }
 
 #[tokio::test]
@@ -181,93 +169,125 @@ async fn upgrade_copies_tenant_license_rows_as_active_entitlements() {
         "the tenant licence is minted by the tick, not the migration"
     );
     assert!(revoke_pending.is_empty());
+    // 0270 (licences exist per tenant only) drops the per-member storage the intermediate upgrade created
+    let gone: bool = sqlx::query_scalar("SELECT to_regclass('public.member_entitlement') IS NULL")
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert!(gone, "member_entitlement is dropped by the upgrade");
 }
 
 #[tokio::test]
-async fn entitlement_unique_per_tenant_and_sub() {
+async fn member_licences_are_gone_from_the_schema() {
     let e = common::env().await;
-    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-    insert_tenant(&e.owner, a, "Alpha").await;
-    insert_tenant(&e.owner, b, "Beta").await;
-    insert_entitlement(&e.owner, a, "u-1", "pending", None).await;
-    let err =
-        sqlx::query("INSERT INTO member_entitlement (tenant_id, user_sub) VALUES ($1, 'u-1')")
-            .bind(a)
-            .execute(&e.owner)
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.member_entitlement')::text")
+            .fetch_one(&e.owner)
             .await
-            .unwrap_err();
-    assert_eq!(sqlstate(&err).as_deref(), Some("23505"), "{err}");
-    // the same subject in another tenant is another row
-    insert_entitlement(&e.owner, b, "u-1", "pending", None).await;
+            .unwrap();
+    assert!(table.is_none(), "member_entitlement is dropped: {table:?}");
+    // the reconciler's work list carries no per-member work any more
+    let work: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_licence_work(100) WHERE kind IN ('mint', 'revoke')",
+    )
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(work, 0, "no member mint/revoke work: {work}");
+    // the erase list no longer names the table (agent_tenant_purge would fail on a missing relation)
+    let listed: bool =
+        sqlx::query_scalar("SELECT 'member_entitlement' = ANY (agent_tenant_tables())")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(!listed, "agent_tenant_tables omits member_entitlement");
 }
 
 #[tokio::test]
-async fn active_entitlement_requires_license_id() {
+async fn attribution_is_always_the_tenant_licence() {
     let e = common::env().await;
     let a = Uuid::new_v4();
     insert_tenant(&e.owner, a, "Alpha").await;
-    let err = sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, status) VALUES ($1, 'u-1', 'active')",
-    )
-    .bind(a)
-    .execute(&e.owner)
-    .await
-    .unwrap_err();
-    assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
-    insert_entitlement(&e.owner, a, "u-1", "active", Some("lic-1")).await;
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-1' WHERE id = $1")
+        .bind(a)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    insert_user(&e.owner, "u-1", a, "tenant_user").await;
+    let mut tx = begin_scoped(&e.state.db, a).await.unwrap();
+    let (lic, subject): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT license_id, subject_id FROM agent_licence_attribution('u-1')")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!((lic.as_deref(), subject), (Some("lic-1"), None));
+    // the actor argument is ignored: every actor on this tenant answers the tenant licence
+    let (lic2, subj2): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT license_id, subject_id FROM agent_licence_attribution(NULL)")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!((lic2.as_deref(), subj2), (Some("lic-1"), None));
+    tx.commit().await.unwrap();
 }
 
 #[tokio::test]
-async fn tenant_a_cannot_read_tenant_b_entitlements() {
+async fn tenant_a_cannot_read_tenant_b_licence_rows() {
     let e = common::env().await;
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     insert_tenant(&e.owner, a, "Alpha").await;
     insert_tenant(&e.owner, b, "Beta").await;
-    insert_entitlement(&e.owner, a, "u-a", "active", Some("lic-a")).await;
-    insert_entitlement(&e.owner, b, "u-b", "active", Some("lic-b")).await;
+    for (t, id) in [(a, "lic-a"), (b, "lic-b")] {
+        sqlx::query(
+            "INSERT INTO licence_revocation (tenant_id, license_id, actor, via) VALUES ($1, $2, 'test', 'tenant')",
+        )
+        .bind(t)
+        .bind(id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
     let mut tx = begin_scoped(&e.state.db, a).await.unwrap();
-    let all: i64 = sqlx::query_scalar("SELECT count(*) FROM member_entitlement")
+    let all: i64 = sqlx::query_scalar("SELECT count(*) FROM licence_revocation")
         .fetch_one(&mut *tx)
         .await
         .unwrap();
     let theirs: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM member_entitlement WHERE tenant_id = $1")
+        sqlx::query_scalar("SELECT count(*) FROM licence_revocation WHERE tenant_id = $1")
             .bind(b)
             .fetch_one(&mut *tx)
             .await
             .unwrap();
     assert_eq!((all, theirs), (1, 0));
     // and cannot write a row into B either
-    let err =
-        sqlx::query("INSERT INTO member_entitlement (tenant_id, user_sub) VALUES ($1, 'u-x')")
-            .bind(b)
-            .execute(&mut *tx)
-            .await
-            .unwrap_err();
+    let err = sqlx::query(
+        "INSERT INTO licence_revocation (tenant_id, license_id, actor, via) VALUES ($1, 'lic-x', 'test', 'tenant')",
+    )
+    .bind(b)
+    .execute(&mut *tx)
+    .await
+    .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
 }
 
 #[tokio::test]
-async fn app_role_cannot_delete_entitlements() {
+async fn app_role_cannot_delete_licence_tombstones() {
     let e = common::env().await;
     let a = Uuid::new_v4();
     insert_tenant(&e.owner, a, "Alpha").await;
-    insert_entitlement(&e.owner, a, "u-a", "pending", None).await;
+    sqlx::query(
+        "INSERT INTO licence_revocation (tenant_id, license_id, actor, via) VALUES ($1, 'lic-a', 'test', 'tenant')",
+    )
+    .bind(a)
+    .execute(&e.owner)
+    .await
+    .unwrap();
     let mut tx = begin_scoped(&e.state.db, a).await.unwrap();
-    let err = sqlx::query("DELETE FROM member_entitlement")
+    let err = sqlx::query("DELETE FROM licence_revocation")
         .execute(&mut *tx)
         .await
         .unwrap_err();
     assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
-    drop(tx);
-    // control: the app role may update it (pending -> revoking)
-    let mut tx = begin_scoped(&e.state.db, a).await.unwrap();
-    let n = sqlx::query("UPDATE member_entitlement SET status = 'revoking' WHERE user_sub = 'u-a'")
-        .execute(&mut *tx)
-        .await
-        .unwrap()
-        .rows_affected();
-    assert_eq!(n, 1);
 }
 
 #[tokio::test]

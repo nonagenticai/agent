@@ -423,28 +423,24 @@ pub async fn refresh_pending_gauge(db: &PgPool) -> ApiResult<()> {
 struct OpenRequest {
     tenant: Uuid,
     label: String,
-    holder: String,
-    sub: Option<String>,
     old: String,
 }
 
-/// R3 (see the module doc). Returns how many holders were repaired.
+/// R3 (see the module doc). Returns how many tenants were repaired.
 pub async fn reconcile(st: &AppState, intro: &Introspector) -> ApiResult<u32> {
     let mut tx = begin_platform(&st.db).await?;
     let open: Vec<OpenRequest> = sqlx::query_as(
-        "SELECT r.subject_tenant AS tenant, r.subject_label AS label, r.details ->> 'holder' AS holder, \
-                r.details ->> 'sub' AS sub, r.details ->> 'old_licence_id' AS old \
+        "SELECT r.subject_tenant AS tenant, r.subject_label AS label, r.details ->> 'old_licence_id' AS old \
            FROM platform_audit r \
           WHERE r.action = 'license.reissue_request' AND r.status = 'ok' AND r.subject_tenant IS NOT NULL \
             AND r.details ->> 'old_licence_id' IS NOT NULL \
-            AND r.details ->> 'holder' IN ('tenant', 'member') \
+            AND r.details ->> 'holder' = 'tenant' \
             AND r.at < now() - make_interval(secs => $1) AND r.at > now() - interval '7 days' \
             AND NOT EXISTS ( \
                 SELECT 1 FROM platform_audit d \
                  WHERE d.action = 'license.reissue' AND d.id > r.id AND d.subject_tenant = r.subject_tenant \
-                   AND d.details ->> 'holder' = r.details ->> 'holder' \
-                   AND d.details ->> 'old_licence_id' = r.details ->> 'old_licence_id' \
-                   AND (d.details ->> 'sub') IS NOT DISTINCT FROM (r.details ->> 'sub')) \
+                   AND d.details ->> 'holder' = 'tenant' \
+                   AND d.details ->> 'old_licence_id' = r.details ->> 'old_licence_id') \
           ORDER BY r.id LIMIT $2",
     )
     .bind(RECONCILE_GRACE.as_secs_f64())
@@ -454,15 +450,11 @@ pub async fn reconcile(st: &AppState, intro: &Introspector) -> ApiResult<u32> {
     tx.commit().await?;
     let mut repaired = 0;
     for req in open {
-        let member = (req.holder == "member").then(|| req.sub.clone()).flatten();
-        if req.holder == "member" && member.is_none() {
-            continue;
-        }
-        match reconcile_one(st, intro, &req, member.as_deref()).await {
+        match reconcile_one(st, intro, &req).await {
             Ok(Some(true)) => repaired += 1,
             Ok(_) => {}
             Err(e) => {
-                tracing::warn!(tenant = %req.tenant, holder = %req.holder, error = %e, "licence_reconcile_failed")
+                tracing::warn!(tenant = %req.tenant, error = %e, "licence_reconcile_failed")
             }
         }
     }
@@ -475,41 +467,26 @@ async fn reconcile_one(
     st: &AppState,
     intro: &Introspector,
     req: &OpenRequest,
-    member: Option<&str>,
 ) -> ApiResult<Option<bool>> {
     let tenant = req.tenant;
     let old = req.old.as_str();
-    // What the holder stores now (still the old id → its sealed token).
+    // What the tenant stores now (still the old id → its sealed token).
     let mut tx = begin_scoped(&st.db, tenant).await?;
-    let sealed: Option<Option<String>> = match member {
-        None => {
-            sqlx::query_scalar(
-                "SELECT licence_token_encrypted FROM tenants WHERE id = $1 AND licence_id = $2",
-            )
-            .bind(tenant)
-            .bind(old)
-            .fetch_optional(&mut *tx)
-            .await?
-        }
-        Some(sub) => {
-            sqlx::query_scalar(
-                "SELECT token_encrypted FROM member_entitlement \
-              WHERE user_sub = $1 AND license_id = $2 AND status = 'active'",
-            )
-            .bind(sub)
-            .bind(old)
-            .fetch_optional(&mut *tx)
-            .await?
-        }
-    };
+    let sealed: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT licence_token_encrypted FROM tenants WHERE id = $1 AND licence_id = $2",
+    )
+    .bind(tenant)
+    .bind(old)
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
     let Some(sealed) = sealed else {
-        // The holder moved on (the re-issue committed, or another flow cleared it): nothing drifted.
+        // The tenant moved on (the re-issue committed, or another flow cleared it): nothing drifted.
         close(st, req, false).await?;
         return Ok(Some(false));
     };
     let Some(token) = sealed.as_deref().and_then(|s| open_token(st, tenant, s)) else {
-        tracing::warn!(%tenant, holder = %req.holder, "licence_reconcile_unreadable_token");
+        tracing::warn!(%tenant, "licence_reconcile_unreadable_token");
         return Ok(None);
     };
     let revoked = match intro.check(&token).await {
@@ -520,7 +497,7 @@ async fn reconcile_one(
         }
     };
     if !revoked {
-        // Licences never revoked it: the re-issue died before its revoke; the holder's licence is intact.
+        // Licences never revoked it: the re-issue died before its revoke; the tenant's licence is intact.
         close(st, req, false).await?;
         return Ok(Some(false));
     }
@@ -529,36 +506,16 @@ async fn reconcile_one(
     let mut tx = begin_scoped(&st.db, tenant).await?;
     lock_licence(&mut tx, tenant, old).await?;
     lock_tenant_row(&mut tx, tenant).await?;
-    let (n, resource, resource_id) = match member {
-        None => {
-            let n = sqlx::query(
-                "UPDATE tenants SET licence_id = NULL, licence_token_encrypted = NULL, updated_at = now() \
-                  WHERE id = $1 AND licence_id = $2",
-            )
-            .bind(tenant)
-            .bind(old)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            members::unpark(&mut tx, tenant, old).await?;
-            (n, "tenant", tenant.to_string())
-        }
-        Some(sub) => {
-            members::unpark(&mut tx, tenant, old).await?;
-            let n = sqlx::query(
-                "UPDATE member_entitlement \
-                    SET status = 'pending', license_id = NULL, license_subject_id = NULL, token_encrypted = NULL, \
-                        error_code = NULL, updated_at = now() \
-                  WHERE user_sub = $1 AND license_id = $2 AND status = 'active'",
-            )
-            .bind(sub)
-            .bind(old)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            (n, "member_entitlement", sub.to_string())
-        }
-    };
+    let n = sqlx::query(
+        "UPDATE tenants SET licence_id = NULL, licence_token_encrypted = NULL, updated_at = now() \
+          WHERE id = $1 AND licence_id = $2",
+    )
+    .bind(tenant)
+    .bind(old)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    members::unpark(&mut tx, tenant, old).await?;
     if n == 0 {
         // Moved on between the read and the lock: nothing to repair.
         tx.rollback().await?;
@@ -568,19 +525,16 @@ async fn reconcile_one(
     audit::record(
         &mut tx,
         &actor,
-        Event::new("license.revoke", resource, resource_id)
+        Event::new("license.revoke", "tenant", tenant.to_string())
             .detail("license_id", old.to_string())
             .detail("via", "reconcile"),
     )
     .await?;
     tx.commit().await?;
-    let holder: &'static str = if member.is_some() { "member" } else { "tenant" };
-    metrics::counter!("agent_licence_reconcile_repaired_total", "holder" => holder).increment(1);
-    tracing::warn!(%tenant, holder = %req.holder, "licence_reissue_crash_repaired");
+    metrics::counter!("agent_licence_reconcile_repaired_total", "holder" => "tenant").increment(1);
+    tracing::warn!(%tenant, "licence_reissue_crash_repaired");
     close(st, req, true).await?;
-    if member.is_none()
-        && let Err(e) = write_with(st, intro, tenant).await
-    {
+    if let Err(e) = write_with(st, intro, tenant).await {
         tracing::warn!(%tenant, error = %e, "licence_verdict_write_failed");
     }
     Ok(Some(true))
@@ -589,19 +543,16 @@ async fn reconcile_one(
 /// Close an open re-issue request with a platform `license.reissue` row (failed, `crash_repaired` /
 /// `crash_no_drift`), so the sweep never picks it again.
 async fn close(st: &AppState, req: &OpenRequest, repaired: bool) -> ApiResult<()> {
-    let mut e = PlatformEvent::new("license.reissue", req.label.clone())
+    let e = PlatformEvent::new("license.reissue", req.label.clone())
         .tenant(req.tenant)
         .failed(if repaired {
             "crash_repaired"
         } else {
             "crash_no_drift"
         })
-        .detail("holder", req.holder.clone())
+        .detail("holder", "tenant")
         .detail("old_licence_id", req.old.clone())
         .detail("via", "reconcile");
-    if let Some(s) = &req.sub {
-        e = e.detail("sub", s.clone());
-    }
     audit::record_platform_alone(&st.db, &Actor::system(ACTOR), e).await?;
     Ok(())
 }

@@ -203,8 +203,7 @@ async fn get_tenant(
     let tenant = tenant_id(&p.tenant_id)?;
     gated_read_access(&st, &caller, tenant).await?;
     let (mut tx, row) = scoped(&st, tenant).await?;
-    let sub = (!caller.super_admin).then_some(caller.sub.as_str());
-    let (summary, _, _) = readmodel::tenant::licence(&mut tx, &row, plan(&st), sub).await?;
+    let (summary, _, _) = readmodel::tenant::licence(&mut tx, &row, plan(&st)).await?;
     tx.commit().await?;
     let mut v = tenant_with_flag(&row, &st);
     v["licence"] = summary;

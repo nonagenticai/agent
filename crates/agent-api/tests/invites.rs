@@ -406,7 +406,7 @@ async fn resend_keycloak_down_502_keeps_cooldown_unconsumed() {
 
 #[tokio::test]
 async fn revoke_disables_never_signed_in_member() {
-    let (e, _up, t) = setup().await;
+    let (e, up, t) = setup().await;
     let (id, sub) = invite(&e, "ann@example.test").await;
     let (s, b) = revoke(&e, id).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -421,15 +421,18 @@ async fn revoke_disables_never_signed_in_member() {
     .await
     .unwrap();
     assert!(disabled, "the seat goes with the invite");
-    let ent: String = sqlx::query_scalar(
-        "SELECT status FROM member_entitlement WHERE tenant_id = $1 AND user_sub = $2",
-    )
-    .bind(t)
-    .bind(&sub)
-    .fetch_one(&e.owner)
-    .await
-    .unwrap();
-    assert_eq!(ent, "revoked", "no licence was minted: revoked at once");
+    // licences exist per tenant only: the member holds none, and the revoke makes no licences call
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('member_entitlement')::text")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(table.is_none(), "member_entitlement is gone: {table:?}");
+    {
+        let g = lock(&up.mock);
+        assert!(g.issued.is_empty(), "no licence minted: {:?}", g.issued);
+        assert!(g.revoked.is_empty(), "no licence revoked: {:?}", g.revoked);
+    }
     let rows = audit_rows(&e, "user.invite_revoke").await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].2["member_disabled"], true);

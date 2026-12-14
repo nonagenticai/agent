@@ -21,12 +21,10 @@
 //!    `member_invites` row is recorded instead and the step is `skipped` ([`EXISTING_INVITED`]).
 //!
 //! Then, attempted inline before the decision and finished by the tick after it (CP: the licence and email steps
-//! never block the approval):
+//! never block the approval). Licences exist per tenant only (owner 2026-12-14): the requester gets no licence of
+//! their own.
 //! 4. `licences_tenant` — the tenant registered in licences, its own licence minted and stored (D77 L4).
-//! 5. `member_licence` — the requester's licence (D77): `member_entitlement` written `pending`, the licence created
-//!    and minted after that commits, stored sealed by a conditional UPDATE (`pending` → `active`). Skipped for an
-//!    existing identity (not seated).
-//! 6. `invite_email` — ONE email, after every earlier step is ok or skipped: `locale` + `signup_app` on the minted
+//! 5. `invite_email` — ONE email, after every earlier step is ok or skipped: `locale` + `signup_app` on the minted
 //!    identity, then the set-password execute-actions-email (UPDATE_PASSWORD, VERIFY_EMAIL; client `agent`, redirect
 //!    the app root). Skipped for an existing identity: nothing lets it in until it accepts its invite.
 //!
@@ -47,10 +45,10 @@ use uuid::Uuid;
 use crate::audit::{self, Actor, Event, PlatformEvent};
 use crate::auth::RoleSet;
 use crate::error::{ApiError, ApiResult};
-use crate::identity::{Access, AccessError, IssuedLicence, Stored, store_member_entitlement};
+use crate::identity::{Access, AccessError};
 pub use crate::identity::{EXISTING_ACCESS, EXISTING_SET_PASSWORD};
-use crate::members::{self, MintOutcome, RevokeResult};
-use crate::platform_db::{begin_platform, enter};
+use crate::members::{MintOutcome, RevokeResult};
+use crate::platform_db::begin_platform;
 use crate::service_token::UpstreamError;
 use crate::signup::store::{self, Approval, StepRow};
 use crate::signup::{DEFAULT_LOCALE, Signup, default_tenant_name};
@@ -62,14 +60,13 @@ use crate::tenants::lifecycle;
 /// The steps, in run order (`ord` = index + 1). The first [`GATING`] decide whether the signup is approved.
 ///
 /// `app_licences` (the tenant's own inference-router / strata-rag / strata-ingest licences, crate::tenants::app_licence)
-/// runs LAST on purpose: a slow or unready licences bundle must not hold back the member licence and the one invite email
-/// (a step that does not land stops the chain), and the tick finishes it on its own.
-pub const STEPS: [&str; 7] = [
+/// runs LAST on purpose: a slow or unready licences bundle must not hold back the tenant licence and the one invite
+/// email (a step that does not land stops the chain), and the tick finishes it on its own.
+pub const STEPS: [&str; 6] = [
     "keycloak_user",
     "tenant",
     "membership",
     "licences_tenant",
-    "member_licence",
     "invite_email",
     "app_licences",
 ];
@@ -100,8 +97,8 @@ const RECONCILE_BACKOFF_BASE_SECS: f64 = 30.0;
 const RECONCILE_BACKOFF_CAP_SECS: f64 = 3600.0;
 /// Legacy `invite_email` code (rows journaled before the access email existed): nothing was sent.
 pub const EXISTING_SKIPPED: &str = "existing_identity";
-/// `membership`, `member_licence` and `invite_email` code for a requester whose portal identity existed before the
-/// approval: not seated, no licence, no email; a pending `member_invites` row holds their tenant_admin seat.
+/// `membership` and `invite_email` code for a requester whose portal identity existed before the approval: not
+/// seated, no email; a pending `member_invites` row holds their tenant_admin seat.
 pub const EXISTING_INVITED: &str = "existing_identity_invite_pending";
 /// 409: the address (or its identity) already has a member row in another workspace.
 pub const BELONGS_ELSEWHERE: &str = "user_belongs_to_another_workspace";
@@ -131,17 +128,11 @@ enum Outcome {
     Retry(&'static str, String),
     /// Will fail identically next time: stops the chain.
     Fail(&'static str, String),
-    /// `ok`, already recorded by the step itself in the transaction that stored its result (the member licence,
-    /// D77 L11).
-    Recorded,
 }
 
 impl Outcome {
     fn landed(&self) -> bool {
-        matches!(
-            self,
-            Outcome::Ok(_) | Outcome::Done(..) | Outcome::Skip(..) | Outcome::Recorded
-        )
+        matches!(self, Outcome::Ok(_) | Outcome::Done(..) | Outcome::Skip(..))
     }
 }
 
@@ -669,7 +660,6 @@ async fn record_in(
         Option<f64>,
     ) = match out {
         Outcome::Ok(d) => ("ok", None, None, d.clone(), None),
-        Outcome::Recorded => return Ok(()),
         Outcome::Done(c, m, d) => ("ok", Some(*c), Some(m.clone()), d.clone(), None),
         Outcome::Skip(c, m) => ("skipped", Some(*c), Some(m.clone()), json!({}), None),
         Outcome::Retry(c, m) if attempts < MAX_ATTEMPTS => (
@@ -820,7 +810,7 @@ async fn run_chain(
                 format!("the {step} step is waiting or being run by another runner"),
             )));
         };
-        let out = match run_step(st, sg, a, step, attempts, &data, &rows, ctx).await {
+        let out = match run_step(st, sg, a, step, &data, &rows, ctx).await {
             Ok(o) => o,
             Err(e) => Outcome::Retry("internal", e.to_string().chars().take(400).collect()),
         };
@@ -1084,7 +1074,6 @@ async fn run_step(
     sg: &Signup,
     a: &Approval,
     step: &str,
-    attempts: i32,
     data: &Value,
     rows: &[StepRow],
     ctx: &Ctx<'_>,
@@ -1200,29 +1189,6 @@ async fn run_step(
                 membership(st, a, tenant, &sub).await?
             }
         }
-        "member_licence" => {
-            let (Some(tenant), Some((sub, existing))) = (tenant, identity(rows)) else {
-                return Ok(if tenant.is_none() {
-                    tenant_missing()
-                } else {
-                    identity_missing()
-                });
-            };
-            // A pre-existing identity is licensed once it is seated: when it accepts its invite
-            // (crate::members::accept marks `membership` ok and re-runs this step).
-            let seated = rows
-                .iter()
-                .any(|r| r.step == "membership" && r.status == "ok");
-            if existing && !seated {
-                Outcome::Skip(
-                    EXISTING_INVITED,
-                    "not seated at approval: the licence is minted when the invite is accepted"
-                        .into(),
-                )
-            } else {
-                member_licence(st, a, tenant, &sub, attempts, data).await?
-            }
-        }
         "invite_email" => {
             let Some((sub, existing)) = identity(rows) else {
                 return Ok(identity_missing());
@@ -1321,143 +1287,6 @@ async fn membership(st: &AppState, a: &Approval, tenant: Uuid, sub: &str) -> Api
         "user_in_other_tenant",
         "the requester belongs to another workspace (a disabled member there)".into(),
     ))
-}
-
-/// The member licence, in the D77 L10/L11 order: the requester's `member_entitlement` row is written `pending` and
-/// committed first; the licence is created once (its id remembered before the mint), minted and sealed; then ONE
-/// transaction stores it with the conditional UPDATE (L4, `pending` → `active`), audits `license.issue` AND marks this
-/// step `ok`, so the step is `ok` exactly when the entitlement is `active`. A mint failure leaves both `pending`.
-/// Losing the store race to another runner revokes the token this run minted, unless both runs hold the same licence
-/// (licences' create is idempotent per tenant, app and subject).
-async fn member_licence(
-    st: &AppState,
-    a: &Approval,
-    tenant: Uuid,
-    sub: &str,
-    attempts: i32,
-    data: &Value,
-) -> ApiResult<Outcome> {
-    let mut tx = begin_scoped(&st.db, tenant).await?;
-    members::entitle_pending(&mut tx, tenant, sub).await?;
-    let (status, stored): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, license_id FROM member_entitlement WHERE tenant_id = $1 AND user_sub = $2",
-    )
-    .bind(tenant)
-    .bind(sub)
-    .fetch_one(&mut *tx)
-    .await?;
-    // B1b T10: the licence is issued in the region of the tenant's residency.
-    let residency: String = sqlx::query_scalar("SELECT residency FROM tenants WHERE id = $1")
-        .bind(tenant)
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    if status == "active"
-        && let Some(license_id) = stored
-    {
-        return Ok(Outcome::Ok(json!({"license_id": license_id})));
-    }
-    if status != "pending" {
-        return Ok(Outcome::Fail(
-            "entitlement_not_pending",
-            format!("the requester's entitlement is {status}"),
-        ));
-    }
-    let remembered = data
-        .get("license_id")
-        .and_then(Value::as_str)
-        .zip(data.get("subject_id").and_then(Value::as_str))
-        .map(|(l, s)| (l.to_string(), s.to_string()));
-    let (license_id, subject_id) = match remembered {
-        Some(ids) => ids,
-        None => match st.identity.create_licence(tenant, sub, &residency).await {
-            Err(e) => return Ok(upstream("licence_create_failed", &e)),
-            Ok(c) => {
-                remember(
-                    st,
-                    a.id,
-                    "member_licence",
-                    &json!({"license_id": c.license_id, "subject_id": c.subject_id}),
-                )
-                .await?;
-                (c.license_id, c.subject_id)
-            }
-        },
-    };
-    let token_sealed = match st.identity.mint_sealed(tenant, &license_id).await {
-        Ok(t) => t,
-        Err(e) => return Ok(upstream("licence_mint_failed", &e)),
-    };
-    let issued = IssuedLicence {
-        license_id,
-        subject_id,
-        token_sealed,
-    };
-    let mut tx = begin_scoped(&st.db, tenant).await?;
-    let stored = store_member_entitlement(&mut tx, tenant, sub, &issued).await?;
-    if stored == Stored::Stale {
-        // Review #8: the remembered licence was revoked since; forget it so the retry creates a fresh one.
-        tx.commit().await?;
-        remember(
-            st,
-            a.id,
-            "member_licence",
-            &json!({"license_id": null, "subject_id": null}),
-        )
-        .await?;
-        return Ok(Outcome::Retry(
-            "licence_stale",
-            "the licence was revoked while it was minted; a fresh one is created on retry".into(),
-        ));
-    }
-    let winner: Option<String> = if stored == Stored::LostRace {
-        sqlx::query_scalar(
-            "SELECT license_id FROM member_entitlement \
-              WHERE tenant_id = $1 AND user_sub = $2 AND status = 'active'",
-        )
-        .bind(tenant)
-        .bind(sub)
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten()
-    } else {
-        audit::record(
-            &mut tx,
-            &tick_actor(),
-            Event::new("license.issue", "member_entitlement", sub.to_string())
-                .detail("license_id", issued.license_id.clone())
-                .detail("signup", a.id.to_string()),
-        )
-        .await?;
-        Some(issued.license_id.clone())
-    };
-    let Some(winner) = winner else {
-        // Nothing active and our store refused: the row moved on (revoking, …). Not ok; give the licence back.
-        tx.commit().await?;
-        let r = st.identity.revoke_licence(tenant, &issued.license_id).await;
-        tracing::warn!(signup = %a.id, outcome = ?r, "signup_member_licence_row_moved");
-        members::orphan_if_unrevoked(st, tenant, &issued.license_id, &r).await;
-        return Ok(Outcome::Fail(
-            "entitlement_not_pending",
-            "the requester's entitlement changed while the licence was minted".into(),
-        ));
-    };
-    enter(&mut tx).await?;
-    record_in(
-        &mut tx,
-        a.id,
-        "member_licence",
-        attempts,
-        &Outcome::Ok(json!({"license_id": winner})),
-    )
-    .await?;
-    tx.commit().await?;
-    if winner != issued.license_id {
-        let r = st.identity.revoke_licence(tenant, &issued.license_id).await;
-        tracing::warn!(signup = %a.id, outcome = ?r, "signup_member_licence_lost_race");
-        members::orphan_if_unrevoked(st, tenant, &issued.license_id, &r).await;
-    }
-    Ok(Outcome::Recorded)
 }
 
 /// The one email (contract C5, crate::identity::Identity::send_access). An identity this approval created gets
@@ -1676,11 +1505,11 @@ pub struct Reconciled {
     pub failed: usize,
 }
 
-/// The licence reconciler (D77 L7), the backstop of every inline mint and revoke: (a) `pending` member entitlements
-/// of active tenants are minted, (b) `revoking` ones revoked, (c) parked ids (`tenants.licence_revoke_pending`)
-/// revoked and dropped only when licences really revoked them, (d) every `active` tenant without a tenant licence
-/// gets one (heals tenants created before D77). Work is listed as `agent_platform` (`agent_licence_work`, one
-/// cross-tenant read, at most [`RECONCILE_BATCH`] per kind); each item is written under its own tenant scope.
+/// The licence reconciler (D77 L7), the backstop of every inline mint and revoke (licences exist per tenant only):
+/// (a) parked ids (`tenants.licence_revoke_pending`) revoked and dropped only when licences really revoked them,
+/// (b) every `active` tenant without a tenant licence gets one (heals tenants created before D77). Work is listed as
+/// `agent_platform` (`agent_licence_work`, one cross-tenant read, at most [`RECONCILE_BATCH`] per kind); each item is
+/// written under its own tenant scope.
 /// Concurrent passes are safe: every store is the conditional UPDATE (L4) and a lost race revokes its own token.
 ///
 /// Review #2: a failed item gets a `licence_work_backoff` row (attempts, next attempt [`reconcile_backoff_secs`]
@@ -1706,32 +1535,6 @@ pub async fn reconcile(st: &AppState) -> ApiResult<Reconciled> {
         let reference = reference.unwrap_or_default();
         // Some((code, licence id)) when the item failed.
         let failure: Option<(&'static str, Option<String>)> = match kind.as_str() {
-            "mint" => match members::ensure_member_licence(st, tenant, &reference, &actor).await {
-                Ok(MintOutcome::Stored(_)) => {
-                    r.minted += 1;
-                    None
-                }
-                Ok(MintOutcome::Failed(code)) => Some((code, None)),
-                Ok(_) => None,
-                Err(e) => {
-                    tracing::warn!(%tenant, error = %e, "reconcile_mint_failed");
-                    Some(("internal_error", None))
-                }
-            },
-            "revoke" => {
-                match members::revoke_member_licence(st, tenant, &reference, &actor, false).await {
-                    Ok(RevokeResult::Revoked(_)) => {
-                        r.revoked += 1;
-                        None
-                    }
-                    Ok(RevokeResult::NothingToRevoke) => None,
-                    Ok(RevokeResult::Failed(code, id)) => Some((code, Some(id))),
-                    Err(e) => {
-                        tracing::warn!(%tenant, error = %e, "reconcile_revoke_failed");
-                        Some(("internal_error", None))
-                    }
-                }
-            }
             "parked" => {
                 match lifecycle::drain_parked(st, &actor, tenant, &reference, false).await {
                     Ok(RevokeResult::Failed(code, id)) => Some((code, Some(id))),
@@ -1771,7 +1574,6 @@ pub async fn reconcile(st: &AppState) -> ApiResult<Reconciled> {
                 let f = Failure {
                     kind: &kind,
                     tenant,
-                    item: &reference,
                     code,
                     licence,
                     attempts,
@@ -1836,7 +1638,6 @@ async fn backfill_app_licences(st: &AppState, actor: &Actor, r: &mut Reconciled)
                 let f = Failure {
                     kind: "app_licence",
                     tenant,
-                    item: "",
                     code,
                     licence: None,
                     attempts,
@@ -1930,7 +1731,6 @@ async fn backoff_fail(
 struct Failure<'a> {
     kind: &'a str,
     tenant: Uuid,
-    item: &'a str,
     code: &'static str,
     licence: Option<String>,
     attempts: i32,
@@ -1941,13 +1741,8 @@ struct Failure<'a> {
 /// mint in the platform log (`license.issue_failed`, labelled with the tenant's name as the create path does).
 async fn audit_failure(st: &AppState, actor: &Actor, f: Failure<'_>) -> ApiResult<()> {
     match f.kind {
-        "revoke" | "parked" => {
-            let (target, id) = if f.kind == "revoke" {
-                ("member_entitlement", f.item.to_string())
-            } else {
-                ("tenant", f.tenant.to_string())
-            };
-            let mut e = Event::new("license.revoke_failed", target, id)
+        "parked" => {
+            let mut e = Event::new("license.revoke_failed", "tenant", f.tenant.to_string())
                 .failed(f.code)
                 .detail("attempts", f.attempts)
                 .detail("retry_status", f.status);
@@ -1963,14 +1758,13 @@ async fn audit_failure(st: &AppState, actor: &Actor, f: Failure<'_>) -> ApiResul
                 .fetch_optional(&mut *tx)
                 .await?;
             tx.commit().await?;
-            let holder = if f.kind == "mint" { "member" } else { "tenant" };
             let e = PlatformEvent::new(
                 "license.issue_failed",
                 name.unwrap_or_else(|| f.tenant.to_string()),
             )
             .tenant(f.tenant)
             .failed(f.code)
-            .detail("holder", holder)
+            .detail("holder", "tenant")
             .detail("attempts", f.attempts)
             .detail("retry_status", f.status);
             audit::record_platform_alone(&st.db, actor, e).await?;

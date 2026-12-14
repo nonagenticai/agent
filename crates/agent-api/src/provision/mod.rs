@@ -2,7 +2,7 @@
 //! (licences, strata_rag, strata_ingest) for a tenant, queued in `provision_outbox` in the same transaction as the
 //! change that needs it, and delivered by a fenced drainer ([`outbox`]) through the [`Sender`] registered for the
 //! row's op. B1 registers no sender: `store_ensure` / `connections_put` are B3's, `licence_ensure` /
-//! `licence_revoke` B7's. The tenant and member licences of D77 are NOT outbox work: they are minted inline after
+//! `licence_revoke` B7's. The tenant licences of D77 are NOT outbox work: they are minted inline after
 //! COMMIT (crate::identity) with the signup tick as the backstop.
 pub mod outbox;
 pub mod reconcile;

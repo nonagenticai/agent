@@ -1,6 +1,7 @@
 //! F-31 licence re-issue (B7 T3a, built early; crate::licensing::reissue): a super_admin replaces the tenant licence
-//! and/or one member's licence in the tenant's residency region, keeping the licences subject and disabling nobody.
-//! Real Postgres 18 (one container for this binary); Keycloak and licences are the in-process fake.
+//! in the tenant's residency region, keeping the licences subject and disabling nobody. Licences exist per tenant
+//! only (owner 2026-12-14) and every re-issue carries the expected old licence id (409 `licence_changed` when
+//! stale). Real Postgres 19 (one container for this binary); Keycloak and licences are the in-process fake.
 use crate::common;
 
 use std::sync::Arc;
@@ -21,7 +22,7 @@ async fn setup() -> (TestEnv, Upstream) {
 
 const OLD_TOKEN: &str = "v2:gone:old-sealed";
 
-/// A tenant (residency eu) holding its own licence `lic-tenant` and a member `u-m` (enabled) holding `lic-u-m`.
+/// A tenant (residency eu) holding its own licence `lic-tenant` and a member `u-m` (enabled, no licence of their own).
 async fn licensed(e: &TestEnv, name: &str) -> Uuid {
     licensed_in(e, name, "eu").await
 }
@@ -40,22 +41,8 @@ async fn licensed_in(e: &TestEnv, name: &str, residency: &str) -> Uuid {
     .execute(&e.owner)
     .await
     .unwrap();
-    member(e, t, "u-m").await;
+    insert_user(&e.owner, "u-m", t, "tenant_admin").await;
     t
-}
-
-async fn member(e: &TestEnv, t: Uuid, sub: &str) {
-    insert_user(&e.owner, sub, t, "tenant_admin").await;
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, license_id, license_subject_id, token_encrypted, status) \
-         VALUES ($1, $2, 'lic-' || $2, 'subject-old', $3, 'active')",
-    )
-    .bind(t)
-    .bind(sub)
-    .bind(OLD_TOKEN)
-    .execute(&e.owner)
-    .await
-    .unwrap();
 }
 
 async fn reissue(e: &TestEnv, t: Uuid, body: Value) -> (StatusCode, Value) {
@@ -71,22 +58,16 @@ async fn reissue(e: &TestEnv, t: Uuid, body: Value) -> (StatusCode, Value) {
     .await
 }
 
+/// The usual re-issue: the caller read `lic-tenant`.
+fn expected() -> Value {
+    json!({"expected_licence_id": "lic-tenant"})
+}
+
 async fn tenant_licence(e: &TestEnv, t: Uuid) -> (Option<String>, Option<String>, Vec<String>) {
     sqlx::query_as(
         "SELECT licence_id, licence_token_encrypted, licence_revoke_pending FROM tenants WHERE id = $1",
     )
     .bind(t)
-    .fetch_one(&e.owner)
-    .await
-    .unwrap()
-}
-
-async fn entitlement(e: &TestEnv, t: Uuid, sub: &str) -> (String, Option<String>, Option<String>) {
-    sqlx::query_as(
-        "SELECT status, license_id, token_encrypted FROM member_entitlement WHERE tenant_id = $1 AND user_sub = $2",
-    )
-    .bind(t)
-    .bind(sub)
     .fetch_one(&e.owner)
     .await
     .unwrap()
@@ -118,13 +99,13 @@ async fn tenant_rows(e: &TestEnv, t: Uuid, action: &str) -> Vec<(String, Value)>
 async fn reissue_tenant_swaps_id_and_token_and_revokes_the_old_one() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Demo").await;
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true})).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["tenant_id"], t.to_string());
     assert_eq!(b["residency"], "eu");
-    assert_eq!(b["members_unchanged"], true);
+    assert!(b.get("members_unchanged").is_none());
     let r = &b["results"][0];
-    assert_eq!(r["holder"], "tenant");
+    assert!(r.get("holder").is_none() && r.get("sub").is_none());
     assert_eq!(r["old_licence_id"], "lic-tenant");
     assert_eq!(r["status"], "reissued");
     assert_eq!(r["old_revoke"], "revoked");
@@ -156,13 +137,13 @@ async fn reissue_tenant_swaps_id_and_token_and_revokes_the_old_one() {
             .position(|c| *c == format!("mint:{new}"))
             .unwrap();
         assert!(rev < mint, "{:?}", g.calls);
+        // no member licence exists: nothing is issued for the member's sub
+        assert!(
+            !g.issued.iter().any(|(_, subject)| subject == "u-m"),
+            "no member licence is issued: {:?}",
+            g.issued
+        );
     }
-    // the member is untouched
-    let (status, lic, _) = entitlement(&e, t, "u-m").await;
-    assert_eq!(
-        (status.as_str(), lic.as_deref()),
-        ("active", Some("lic-u-m"))
-    );
     // audit: request + success (platform), revoke tombstone + issue (tenant)
     assert_eq!(
         platform_rows(&e, t, "license.reissue_request").await.len(),
@@ -180,86 +161,64 @@ async fn reissue_tenant_swaps_id_and_token_and_revokes_the_old_one() {
 }
 
 #[tokio::test]
-async fn reissue_member_keeps_the_subject_and_the_member_enabled() {
+async fn reissue_body_is_the_tenant_licence_only() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Memberco").await;
-    let (s, b) = reissue(&e, t, json!({"member_sub": "u-m"})).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["members_unchanged"], false);
-    let r = &b["results"][0];
-    assert_eq!(
-        (r["holder"].as_str(), r["sub"].as_str()),
-        (Some("member"), Some("u-m"))
-    );
-    assert_eq!(r["status"], "reissued");
-    let new = r["new_licence_id"].as_str().unwrap();
-    let (status, lic, token) = entitlement(&e, t, "u-m").await;
-    assert_eq!(status, "active");
-    assert_eq!(lic.as_deref(), Some(new));
-    assert!(token.unwrap() != OLD_TOKEN);
-    let disabled: Option<chrono::DateTime<chrono::Utc>> =
-        sqlx::query_scalar("SELECT disabled_at FROM users WHERE sub = 'u-m'")
+    // the retired per-member body is unknown input now
+    for body in [
+        json!({"member_sub": "u-m"}),
+        json!({"tenant_licence": true}),
+        json!({"expected_licence_id": "lic-tenant", "member_sub": "u-m"}),
+        json!({"expected_licence_id": "lic-tenant", "tenant_licence": true}),
+    ] {
+        let (s, b) = reissue(&e, t, body.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body} -> {b}");
+        assert_eq!(b["error"]["code"], "invalid_body", "{b}");
+    }
+    assert!(lock(&up.mock).revoked.is_empty() && lock(&up.mock).issued.is_empty());
+    assert_eq!(tenant_licence(&e, t).await.0.as_deref(), Some("lic-tenant"));
+    // the member carries no licence storage at all
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('member_entitlement')::text")
             .fetch_one(&e.owner)
             .await
             .unwrap();
-    assert!(disabled.is_none(), "nobody is disabled");
-    {
-        let g = lock(&up.mock);
-        assert_eq!(g.revoked, ["lic-u-m"]);
-        assert_eq!(
-            g.issued.last().unwrap().1,
-            "u-m",
-            "the member's own subject"
-        );
-    }
-    // the tenant licence is untouched
-    assert_eq!(tenant_licence(&e, t).await.0.as_deref(), Some("lic-tenant"));
+    assert!(table.is_none(), "member_entitlement is gone: {table:?}");
 }
 
 #[tokio::test]
-async fn reissue_both_in_one_call_and_the_region_is_the_residency() {
+async fn reissue_uses_the_tenants_residency_region() {
     let (e, up) = setup().await;
     let t = licensed_in(&e, "Usco", "us").await;
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true, "member_sub": "u-m"})).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["residency"], "us");
-    assert_eq!(b["results"][0]["holder"], "tenant");
-    assert_eq!(b["results"][1]["holder"], "member");
+    assert_eq!(b["results"].as_array().unwrap().len(), 1);
     let g = lock(&up.mock);
     assert_eq!(
         g.issued_regions,
-        [Some(REGION_US.to_string()), Some(REGION_US.to_string())],
-        "both new licences carry the residency's licences region"
+        [Some(REGION_US.to_string())],
+        "the new licence carries the residency's licences region"
     );
     assert_ne!(REGION_US, REGION_EU);
 }
 
-/// The holder's stored licence id now (`tenants.licence_id`, or the member's ACTIVE entitlement).
-async fn stored(e: &TestEnv, t: Uuid, member: bool) -> Option<String> {
-    if member {
-        let (status, lic, _) = entitlement(e, t, "u-m").await;
-        lic.filter(|_| status == "active")
-    } else {
-        tenant_licence(e, t).await.0
-    }
+/// The tenant's stored licence id now (`tenants.licence_id`).
+async fn stored(e: &TestEnv, t: Uuid) -> Option<String> {
+    tenant_licence(e, t).await.0
 }
 
-/// Licences down for the revoke: the old id is parked and the holder cleared (`pending`). While licences still holds
-/// the old licence ACTIVE (it answers it again for the same subject, `active_by_holder`), a mint before the drain must
-/// not adopt it (review of #14: it would silently undo the re-issue); after the drain the holder gets a NEW licence.
-async fn parked_then_tick(member: bool) {
+/// Licences down for the revoke: the old id is parked and the tenant cleared. While licences still holds the old
+/// licence ACTIVE (it answers it again for the same subject, `active_by_holder`), a mint before the drain must not
+/// adopt it (review of #14: it would silently undo the re-issue); after the drain the tenant gets a NEW licence.
+#[tokio::test]
+async fn licences_down_on_revoke_parks_the_tenant_licence_and_the_tick_finishes() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Parkco").await;
-    let (holder, old, body) = if member {
-        ("u-m".to_string(), "lic-u-m", json!({"member_sub": "u-m"}))
-    } else {
-        (
-            format!("agent-tenant:{t}:a"),
-            "lic-tenant",
-            json!({"tenant_licence": true}),
-        )
-    };
-    lock(&up.mock).active_by_holder.insert(holder, old.into());
+    let old = "lic-tenant";
+    lock(&up.mock)
+        .active_by_holder
+        .insert(format!("agent-tenant:{t}:a"), old.into());
     // licences answers the region lookup (cached), then is down for the revoke
     assert_eq!(
         e.state
@@ -272,7 +231,7 @@ async fn parked_then_tick(member: bool) {
         Some(REGION_EU)
     );
     lock(&up.mock).licences_down = true;
-    let (s, b) = reissue(&e, t, body).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let r = &b["results"][0];
     assert_eq!(
@@ -285,7 +244,7 @@ async fn parked_then_tick(member: bool) {
     );
     assert!(r["new_licence_id"].is_null());
     // no token licences may have killed is held, and the old id is recorded for the tick
-    assert!(stored(&e, t, member).await.is_none());
+    assert!(stored(&e, t).await.is_none());
     assert_eq!(tenant_licence(&e, t).await.2, [old]);
     let failed = tenant_rows(&e, t, "license.revoke_failed").await;
     assert_eq!(failed.len(), 1);
@@ -294,17 +253,11 @@ async fn parked_then_tick(member: bool) {
     // store (nor unpark) it
     lock(&up.mock).licences_down = false;
     let actor = agent_api::audit::Actor::system("service:test");
-    if member {
-        agent_api::members::ensure_member_licence(&e.state, t, "u-m", &actor)
-            .await
-            .unwrap();
-    } else {
-        agent_api::tenants::lifecycle::ensure_tenant_licence(&e.state, t, &actor)
-            .await
-            .unwrap();
-    }
+    agent_api::tenants::lifecycle::ensure_tenant_licence(&e.state, t, &actor)
+        .await
+        .unwrap();
     assert!(
-        stored(&e, t, member).await.is_none(),
+        stored(&e, t).await.is_none(),
         "the old licence was not adopted"
     );
     assert_eq!(
@@ -325,9 +278,7 @@ async fn parked_then_tick(member: bool) {
         .unwrap();
     }
     assert!(tenant_licence(&e, t).await.2.is_empty(), "drained");
-    let now = stored(&e, t, member)
-        .await
-        .expect("the tick stored a new licence");
+    let now = stored(&e, t).await.expect("the tick stored a new licence");
     assert_ne!(now, old);
     let g = lock(&up.mock);
     assert!(g.revoked.contains(&old.to_string()), "{:?}", g.revoked);
@@ -335,29 +286,44 @@ async fn parked_then_tick(member: bool) {
 }
 
 #[tokio::test]
-async fn licences_down_on_revoke_parks_the_tenant_licence_and_the_tick_finishes() {
-    parked_then_tick(false).await;
-}
-
-#[tokio::test]
-async fn licences_down_on_revoke_parks_the_member_licence_and_the_tick_finishes() {
-    parked_then_tick(true).await;
+async fn a_stale_expected_licence_id_is_409_licence_changed_and_nothing_changes() {
+    let (e, up) = setup().await;
+    let t = licensed(&e, "Staleco").await;
+    let (s, b) = reissue(&e, t, json!({"expected_licence_id": "lic-someone-else"})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "licence_changed", "{b}");
+    let (id, token, pending) = tenant_licence(&e, t).await;
+    assert_eq!(
+        (id.as_deref(), token.as_deref()),
+        (Some("lic-tenant"), Some(OLD_TOKEN))
+    );
+    assert!(pending.is_empty());
+    {
+        let g = lock(&up.mock);
+        assert!(g.revoked.is_empty() && g.issued.is_empty());
+    }
+    let done = platform_rows(&e, t, "license.reissue").await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        (done[0].0.as_str(), done[0].1["code"].as_str()),
+        ("failed", Some("licence_changed"))
+    );
+    assert_eq!(
+        platform_rows(&e, t, "license.reissue_request").await.len(),
+        0,
+        "nothing was requested"
+    );
 }
 
 /// The revoke-before-mint window: the old licence is revoked (tombstoned), then the mint fails (licences 503 on the
-/// token mint). The holder is left WITHOUT a licence (`pending`, never the dead token), the answer says so, and the
-/// reconciler deterministically mints the replacement (its `tenant` / `mint` work lists every active tenant without a
-/// licence and every pending entitlement).
-async fn revoked_then_mint_fails_then_tick(member: bool) {
+/// token mint). The tenant is left WITHOUT a licence (pending, never the dead token), the answer says so, and the
+/// reconciler deterministically mints the replacement (its `tenant` work lists every active tenant without one).
+#[tokio::test]
+async fn tenant_revoked_then_mint_fails_is_pending_and_the_tick_mints_it() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Mintdown").await;
-    let (old, body) = if member {
-        ("lic-u-m", json!({"member_sub": "u-m"}))
-    } else {
-        ("lic-tenant", json!({"tenant_licence": true}))
-    };
     lock(&up.mock).mint_down = true;
-    let (s, b) = reissue(&e, t, body).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let r = &b["results"][0];
     assert_eq!(
@@ -373,43 +339,25 @@ async fn revoked_then_mint_fails_then_tick(member: bool) {
         )
     );
     assert!(r["new_licence_id"].is_null());
-    assert!(
-        stored(&e, t, member).await.is_none(),
-        "no dead token is held"
-    );
+    assert!(stored(&e, t).await.is_none(), "no dead token is held");
     assert!(
         tenant_licence(&e, t).await.2.is_empty(),
         "the old id is revoked, not parked"
     );
-    if member {
-        let (status, lic, token) = entitlement(&e, t, "u-m").await;
-        assert_eq!((status.as_str(), lic, token), ("pending", None, None));
-    } else {
-        let (id, token, _) = tenant_licence(&e, t).await;
-        assert!(id.is_none() && token.is_none());
-    }
-    assert_eq!(lock(&up.mock).revoked, [old]);
+    let (id, token, _) = tenant_licence(&e, t).await;
+    assert!(id.is_none() && token.is_none());
+    assert_eq!(lock(&up.mock).revoked, ["lic-tenant"]);
     // licences mints again: the tick stores the replacement
     lock(&up.mock).mint_down = false;
     agent_api::signup::provisioning::reconcile(&e.state)
         .await
         .unwrap();
-    let now = stored(&e, t, member)
+    let now = stored(&e, t)
         .await
         .expect("the tick minted the replacement");
-    assert_ne!(now, old);
+    assert_ne!(now, "lic-tenant");
     let g = lock(&up.mock);
     assert_eq!(g.issued_regions.last().unwrap().as_deref(), Some(REGION_EU));
-}
-
-#[tokio::test]
-async fn tenant_revoked_then_mint_fails_is_pending_and_the_tick_mints_it() {
-    revoked_then_mint_fails_then_tick(false).await;
-}
-
-#[tokio::test]
-async fn member_revoked_then_mint_fails_is_pending_and_the_tick_mints_it() {
-    revoked_then_mint_fails_then_tick(true).await;
 }
 
 #[tokio::test]
@@ -417,7 +365,7 @@ async fn a_refused_revoke_changes_nothing() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Refuseco").await;
     lock(&up.mock).revoke_noop_ids = vec!["lic-tenant".into()];
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true})).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert_eq!(b["error"]["code"], "licence_revoke_refused");
     let (id, token, pending) = tenant_licence(&e, t).await;
@@ -440,7 +388,7 @@ async fn licences_down_before_any_change_is_502_and_nothing_changes() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Downco").await;
     lock(&up.mock).licences_down = true;
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true})).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
     assert_eq!(b["error"]["code"], "licences_unavailable");
     let (id, token, _) = tenant_licence(&e, t).await;
@@ -456,7 +404,7 @@ async fn no_region_for_the_residency_is_409_and_nothing_changes() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Noregion").await;
     lock(&up.mock).no_regions = true;
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true})).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert_eq!(b["error"]["code"], "region_unmapped");
     assert!(lock(&up.mock).revoked.is_empty());
@@ -474,7 +422,7 @@ async fn reissue_needs_super_admin() {
             "POST",
             &format!("/api/tenants/{t}/licence/reissue"),
             Some(&person("u-m", &[])),
-            json!({"tenant_licence": true}),
+            expected(),
         ),
     )
     .await;
@@ -485,56 +433,70 @@ async fn reissue_needs_super_admin() {
 }
 
 #[tokio::test]
-async fn cross_tenant_member_and_unknown_tenant_are_404() {
+async fn unknown_tenant_is_404_and_member_bodies_are_refused() {
     let (e, up) = setup().await;
     let a = licensed(&e, "Alpha").await;
     let other = Uuid::new_v4();
     insert_tenant(&e.owner, other, "Beta").await;
-    member(&e, other, "u-beta").await;
-    // a member of Beta addressed under Alpha
-    let (s, b) = reissue(&e, a, json!({"member_sub": "u-beta"})).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-    assert_eq!(b["error"]["code"], "user_not_found");
-    let (s, b) = reissue(&e, Uuid::new_v4(), json!({"tenant_licence": true})).await;
+    // a member body is no longer a re-issue shape at all
+    let (s, b) = reissue(&e, a, json!({"member_sub": "u-m"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error"]["code"], "invalid_body");
+    let (s, b) = reissue(&e, Uuid::new_v4(), expected()).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     assert_eq!(b["error"]["code"], "tenant_not_found");
     assert!(lock(&up.mock).revoked.is_empty());
-    assert_eq!(
-        entitlement(&e, other, "u-beta").await.1.as_deref(),
-        Some("lic-u-beta")
-    );
+    assert_eq!(tenant_licence(&e, a).await.0.as_deref(), Some("lic-tenant"));
 }
 
 #[tokio::test]
-async fn archived_suspended_and_unlicensed_are_409_and_empty_body_is_422() {
+async fn archived_suspended_and_unlicensed_are_409_and_bad_bodies_are_refused() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Stateco").await;
     let (s, b) = reissue(&e, t, json!({})).await;
     assert_eq!(
         (s, b["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_body")),
+        "expected_licence_id is required: {b}"
+    );
+    let (s, b) = reissue(&e, t, json!({"expected_licence_id": " "})).await;
+    assert_eq!(
+        (s, b["error"]["code"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_input"))
     );
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true, "extra": 1})).await;
+    let (s, b) = reissue(
+        &e,
+        t,
+        json!({"expected_licence_id": "lic-tenant", "extra": 1}),
+    )
+    .await;
     assert_eq!(
         (s, b["error"]["code"].as_str()),
         (StatusCode::BAD_REQUEST, Some("invalid_body")),
         "unknown fields are refused: {b}"
     );
-    sqlx::query("UPDATE member_entitlement SET status = 'pending', license_id = NULL, token_encrypted = NULL")
-        .execute(&e.owner)
-        .await
-        .unwrap();
-    let (s, b) = reissue(&e, t, json!({"member_sub": "u-m"})).await;
+    sqlx::query(
+        "UPDATE tenants SET licence_id = NULL, licence_token_encrypted = NULL WHERE id = $1",
+    )
+    .bind(t)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(
         (s, b["error"]["code"].as_str()),
         (StatusCode::CONFLICT, Some("no_licence"))
     );
-    sqlx::query("UPDATE tenants SET status = 'suspended', suspended_at = now() WHERE id = $1")
-        .bind(t)
-        .execute(&e.owner)
-        .await
-        .unwrap();
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true})).await;
+    sqlx::query(
+        "UPDATE tenants SET licence_id = 'lic-tenant', licence_token_encrypted = $2, \
+                status = 'suspended', suspended_at = now() WHERE id = $1",
+    )
+    .bind(t)
+    .bind(OLD_TOKEN)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(
         (s, b["error"]["code"].as_str()),
         (StatusCode::CONFLICT, Some("tenant_suspended"))
@@ -544,7 +506,7 @@ async fn archived_suspended_and_unlicensed_are_409_and_empty_body_is_422() {
         .execute(&e.owner)
         .await
         .unwrap();
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true})).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(
         (s, b["error"]["code"].as_str()),
         (StatusCode::CONFLICT, Some("tenant_archived"))
@@ -570,30 +532,18 @@ async fn lock_waiters(e: &TestEnv) -> i64 {
 
 /// Two re-issues racing on the SAME old licence make exactly one new licence. Deterministic, not a wall-clock race:
 /// the first request is parked inside the fake revoke while it holds the per-licence advisory lock, and the second is
-/// shown to be waiting on that lock before the first is released. (Two SEQUENTIAL re-issues are two deliberate
-/// requests and mint two licences; the API carries no expected-old-id precondition to make that one.)
+/// shown to be waiting on that lock before the first is released. Both carry the same expected old id; the loser is
+/// refused under the lock with `concurrent_reissue`.
 #[tokio::test]
 async fn two_racing_reissues_on_one_licence_make_exactly_one_new_licence() {
     let (e, up) = setup_slow_revoke().await;
     let t = licensed(&e, "Raceco").await;
     let uri = format!("/api/tenants/{t}/licence/reissue");
     let (reached, release) = gate(&up, "lic-tenant");
-    let first = spawn_send(
-        &e,
-        "POST",
-        &uri,
-        &super_admin(),
-        json!({"tenant_licence": true}),
-    );
+    let first = spawn_send(&e, "POST", &uri, &super_admin(), expected());
     // the winner holds the licence lock and is inside the revoke
     within(reached.notified()).await;
-    let second = spawn_send(
-        &e,
-        "POST",
-        &uri,
-        &super_admin(),
-        json!({"tenant_licence": true}),
-    );
+    let second = spawn_send(&e, "POST", &uri, &super_admin(), expected());
     // the second has passed its unlocked pre-check and is waiting for the lock the winner holds
     within(async {
         while lock_waiters(&e).await == 0 {
@@ -640,11 +590,39 @@ async fn two_racing_reissues_on_one_licence_make_exactly_one_new_licence() {
     );
 }
 
+/// Two SEQUENTIAL re-issues sending the same old id: the second is 409 `licence_changed` and only one licence is
+/// ever minted (owner 2026-12-14: the expected-old-id precondition is mandatory).
+#[tokio::test]
+async fn a_second_reissue_with_the_old_expected_id_is_refused() {
+    let (e, up) = setup().await;
+    let t = licensed(&e, "Seqco").await;
+    let (s, b) = reissue(&e, t, expected()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let new = b["results"][0]["new_licence_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, b) = reissue(&e, t, expected()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "licence_changed", "{b}");
+    assert_eq!(tenant_licence(&e, t).await.0.as_deref(), Some(new.as_str()));
+    assert_eq!(
+        lock(&up.mock).issued.len(),
+        1,
+        "exactly one new licence: {:?}",
+        lock(&up.mock).issued
+    );
+    // the current id is the new precondition, and it works
+    let (s, b) = reissue(&e, t, json!({"expected_licence_id": new})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(lock(&up.mock).issued.len(), 2);
+}
+
 #[tokio::test]
 async fn reissue_audit_has_no_token() {
     let (e, _up) = setup().await;
     let t = licensed(&e, "Quietco").await;
-    let (s, b) = reissue(&e, t, json!({"tenant_licence": true, "member_sub": "u-m"})).await;
+    let (s, b) = reissue(&e, t, expected()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(
         !b.to_string().contains("tok-") && !b.to_string().contains("old-sealed"),
@@ -704,36 +682,25 @@ fn spawn_send(
     tokio::spawn(async move { send(&app, req).await })
 }
 
-/// Wait until `sub`'s entitlement is COMMITTED as `status` (read on the owner pool).
-async fn committed(e: &TestEnv, t: Uuid, sub: &str, status: &str) {
-    within(async {
-        while entitlement(e, t, sub).await.0 != status {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-}
-
 fn count_calls(up: &Upstream, call: &str) -> usize {
     lock(&up.mock).calls.iter().filter(|c| *c == call).count()
 }
 
-/// The audited race: the re-issue holds the licence lock and its pre-check passed; a tenant-admin disable (no licence
-/// lock) commits `revoking` on the same licence while licences revokes it; the disable's own revoke waits on the lock.
-/// Before the fix the re-issue's `clear` matched nothing, it answered `pending`, and the disable's revoke got the
-/// already-revoked id — the entitlement stayed `revoking` until backoff marked it `error`.
+/// A member disable during a tenant re-issue: the disable makes no licences call (members hold no licence), the
+/// re-issue holds the licence lock across its revoke, and both finish: the member is disabled, the tenant has its new
+/// licence, and only the tenant's old licence was revoked.
 #[tokio::test]
-async fn a_reissue_racing_a_disable_leaves_the_member_disabled_and_revoked_once() {
+async fn a_disable_during_a_reissue_leaves_the_member_disabled_and_the_reissue_stands() {
     let (e, up) = setup_slow_revoke().await;
     let t = licensed(&e, "Raceable").await;
     insert_user(&e.owner, "u-admin", t, "tenant_admin").await;
-    let (reached, release) = gate(&up, "lic-u-m");
+    let (reached, release) = gate(&up, "lic-tenant");
     let ri = spawn_send(
         &e,
         "POST",
         &format!("/api/tenants/{t}/licence/reissue"),
         &super_admin(),
-        json!({"member_sub": "u-m"}),
+        expected(),
     );
     within(reached.notified()).await;
     // the disable runs while the re-issue holds the lock inside the licences call
@@ -744,101 +711,83 @@ async fn a_reissue_racing_a_disable_leaves_the_member_disabled_and_revoked_once(
         &person("u-admin", &[]),
         json!({}),
     );
-    committed(&e, t, "u-m", "revoking").await;
-    release.notify_one();
-    let (s, b) = within(ri).await.unwrap();
-    assert_eq!(s, StatusCode::CONFLICT, "{b}");
-    assert_eq!(b["error"]["code"], "concurrent_change");
     let (s, b) = within(dis).await.unwrap();
     assert_eq!(s, StatusCode::OK, "the disable stands: {b}");
     assert!(b["disabled_at"].is_string(), "{b}");
-    let (status, lic, _) = entitlement(&e, t, "u-m").await;
-    assert_eq!(
-        (status.as_str(), lic.as_deref()),
-        ("revoked", Some("lic-u-m")),
-        "terminal, not stuck revoking"
-    );
+    release.notify_one();
+    let (s, b) = within(ri).await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let new = b["results"][0]["new_licence_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(tenant_licence(&e, t).await.0.as_deref(), Some(new.as_str()));
     assert!(tenant_licence(&e, t).await.2.is_empty(), "nothing parked");
     {
         let g = lock(&up.mock);
-        assert_eq!(g.revoked, ["lic-u-m"]);
-        assert!(g.issued.is_empty(), "no new licence: {:?}", g.issued);
+        assert_eq!(g.revoked, ["lic-tenant"]);
+        assert_eq!(g.issued.len(), 1, "one new licence: {:?}", g.issued);
+        assert_eq!(g.issued[0].1, format!("agent-tenant:{t}:a"));
     }
-    assert_eq!(count_calls(&up, "revoke:lic-u-m"), 1);
-    assert_eq!(
-        count_calls(&up, "rerevoke:lic-u-m"),
-        0,
-        "the re-issue finished the revoking row, so the disable's revoke had nothing to call"
-    );
-    let done = platform_rows(&e, t, "license.reissue").await;
-    assert_eq!(
-        (done.len(), done[0].0.as_str(), done[0].1["code"].as_str()),
-        (1, "failed", Some("concurrent_change"))
-    );
-    assert!(tenant_rows(&e, t, "license.revoke_failed").await.is_empty());
-    // the tick finds nothing to do and mints nothing for the disabled member
+    assert_eq!(count_calls(&up, "revoke:lic-u-m"), 0);
+    assert_eq!(count_calls(&up, "mint:lic-u-m"), 0);
+    // the tick finds nothing to do
     agent_api::signup::provisioning::reconcile(&e.state)
         .await
         .unwrap();
-    assert_eq!(entitlement(&e, t, "u-m").await.0, "revoked");
-    assert!(lock(&up.mock).issued.is_empty());
+    assert_eq!(lock(&up.mock).issued.len(), 1);
 }
 
-/// The same race while licences is down for the re-issue's revoke: the re-issue keeps nothing (no park, no
-/// `revoke_failed`), the disable owns the id, and the tick revokes it once licences is back.
+/// The same race while licences is down for the re-issue's revoke: the old tenant licence is cleared and parked, the
+/// re-issue answers `concurrent_change` (the tenant was suspended meanwhile), and the tick drains and re-mints once
+/// the tenant is active again.
 #[tokio::test]
-async fn a_reissue_racing_a_disable_with_licences_down_hands_the_id_to_the_disable() {
+async fn a_reissue_racing_a_suspend_with_licences_down_parks_the_old_id() {
     let (e, up) = setup_slow_revoke().await;
     let t = licensed(&e, "Raceable2").await;
-    insert_user(&e.owner, "u-admin", t, "tenant_admin").await;
-    let (reached, release) = gate(&up, "lic-u-m");
+    let (reached, release) = gate(&up, "lic-tenant");
     let ri = spawn_send(
         &e,
         "POST",
         &format!("/api/tenants/{t}/licence/reissue"),
         &super_admin(),
-        json!({"member_sub": "u-m"}),
+        expected(),
     );
     within(reached.notified()).await;
-    let dis = spawn_send(
-        &e,
-        "POST",
-        "/api/tenant/users/u-m/disable",
-        &person("u-admin", &[]),
-        json!({}),
-    );
-    committed(&e, t, "u-m", "revoking").await;
+    let actor = agent_api::audit::Actor::system("service:test");
+    agent_api::tenants::lifecycle::set_status(&e.state, &actor, t, "suspended")
+        .await
+        .unwrap();
     lock(&up.mock).licences_down = true;
     release.notify_one();
     let (s, b) = within(ri).await.unwrap();
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert_eq!(b["error"]["code"], "concurrent_change");
-    let (s, b) = within(dis).await.unwrap();
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(entitlement(&e, t, "u-m").await.0, "revoking");
-    assert!(
-        tenant_licence(&e, t).await.2.is_empty(),
-        "the re-issue parked nothing"
-    );
-    assert!(
-        tenant_rows(&e, t, "license.revoke_failed")
-            .await
-            .iter()
-            .all(|(_, d)| d["via"] != "reissue"),
-        "no re-issue revoke_failed row (it would block a store of the id)"
-    );
+    let (id, token, pending) = tenant_licence(&e, t).await;
+    assert!(id.is_none() && token.is_none(), "no dead token is held");
+    assert_eq!(pending, ["lic-tenant"], "the old id is parked for the tick");
     lock(&up.mock).licences_down = false;
-    sqlx::query("UPDATE licence_work_backoff SET next_attempt_at = now() - interval '1 second'")
+    agent_api::tenants::lifecycle::set_status(&e.state, &actor, t, "active")
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        agent_api::signup::provisioning::reconcile(&e.state)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE licence_work_backoff SET next_attempt_at = now() - interval '1 second'",
+        )
         .execute(&e.owner)
         .await
         .unwrap();
-    agent_api::signup::provisioning::reconcile(&e.state)
+    }
+    assert!(tenant_licence(&e, t).await.2.is_empty(), "drained");
+    let now = tenant_licence(&e, t)
         .await
-        .unwrap();
-    assert_eq!(entitlement(&e, t, "u-m").await.0, "revoked");
-    let g = lock(&up.mock);
-    assert_eq!(g.revoked, ["lic-u-m"]);
-    assert!(g.issued.is_empty());
+        .0
+        .expect("the tick minted the replacement");
+    assert_ne!(now, "lic-tenant");
+    assert_eq!(lock(&up.mock).revoked, ["lic-tenant"]);
 }
 
 /// The tenant path: a suspend commits while the re-issue revokes the tenant licence. The old licence is revoked and
@@ -854,7 +803,7 @@ async fn a_tenant_reissue_racing_a_suspend_mints_nothing_until_resume() {
         "POST",
         &format!("/api/tenants/{t}/licence/reissue"),
         &super_admin(),
-        json!({"tenant_licence": true}),
+        expected(),
     );
     within(reached.notified()).await;
     let actor = agent_api::audit::Actor::system("service:test");

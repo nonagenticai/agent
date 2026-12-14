@@ -14,7 +14,7 @@
 //! [`Purpose::ProviderSecret`] (`PROVIDER_SECRET_KEYS`, `PROVIDER_SECRET_KEY_CURRENT`, B3) is optional the same way:
 //! absent, every provider/source secret read or write answers 503 `provider_secret_key_unconfigured`.
 //! [`Purpose::LicenceToken`] (`LICENSE_TOKEN_ENC_KEYS`, `LICENSE_TOKEN_ENC_KEY_CURRENT`, B7 T1, R12: the third purpose)
-//! seals the tenant and member licence tokens; it is REQUIRED, with a transitional fallback to the legacy single key
+//! seals the tenant licence tokens; it is REQUIRED, with a transitional fallback to the legacy single key
 //! `LICENSE_TOKEN_ENC_KEY` (see crate::crypto::licence).
 use std::collections::BTreeMap;
 
@@ -37,7 +37,7 @@ pub enum Purpose {
     TenantData,
     /// Provider and source secrets (B3, crate::providers::secret): LLM provider keys, slot keys, source credentials.
     ProviderSecret,
-    /// Tenant and member licence tokens (B7 T1, crate::crypto::licence; AAD = the tenant id).
+    /// Tenant licence tokens (B7 T1, crate::crypto::licence; AAD = the tenant id).
     LicenceToken,
 }
 

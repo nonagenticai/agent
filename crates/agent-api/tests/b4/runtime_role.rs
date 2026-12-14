@@ -477,7 +477,7 @@ async fn runtime_role_cannot_read_signup_or_licence_tables() {
     for sql in [
         "SELECT count(*) FROM signup_approvals",
         "SELECT count(*) FROM signup_provisioning_steps",
-        "SELECT count(*) FROM member_entitlement",
+        "SELECT count(*) FROM licence_reissue",
         "SELECT licence_token_encrypted FROM tenants",
         "SELECT licence_id FROM tenants",
         "SELECT * FROM tenants",
@@ -716,17 +716,6 @@ async fn attribution_never_returns_token() {
         .execute(&e.owner)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, license_id, license_subject_id, token_encrypted, status) \
-         VALUES ($1, 'rt-staff', 'lic-member', 'subj-member', 'v2:gone:MEMBERTOKEN', 'active'), \
-                ($1, 'rt-pending', NULL, NULL, NULL, 'pending'), \
-                ($2, 'rt-staff', 'lic-other', 'subj-other', 'v2:gone:OTHERTOKEN', 'active')",
-    )
-    .bind(t)
-    .bind(other)
-    .execute(&e.owner)
-    .await
-    .unwrap();
     // the function's result shape is ids only
     let cols: Vec<String> = sqlx::query_scalar(
         "SELECT unnest(proargnames[2:]) FROM pg_proc WHERE oid = 'agent_licence_attribution(text)'::regprocedure",
@@ -751,14 +740,11 @@ async fn attribution_never_returns_token() {
     assert_eq!(
         seen,
         vec![
-            (
-                Some("lic-member".to_owned()),
-                Some("subj-member".to_owned())
-            ),
+            (Some("lic-tenant-a".to_owned()), None::<String>),
             (Some("lic-tenant-a".to_owned()), None::<String>),
             (Some("lic-tenant-a".to_owned()), None::<String>),
         ],
-        "member licence for an active member, else the tenant licence; never another tenant's"
+        "always the tenant licence (licences exist per tenant only); never another tenant's"
     );
     for (l, s) in &seen {
         for v in [l, s].into_iter().flatten() {

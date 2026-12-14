@@ -86,19 +86,18 @@ async fn tokens_sealed_under_the_legacy_key_open_under_licence_token_enc_keys() 
 }
 
 #[tokio::test]
-async fn the_tables_refuse_a_v1_or_unversioned_token() {
+async fn the_tenant_table_refuses_a_v1_or_unversioned_token() {
     let url = common::fresh_database().await;
     let e = boot(&url, |_| {}).await;
     let t = Uuid::new_v4();
     insert_tenant(&e.owner, t, "Eps").await;
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, license_id, license_subject_id, token_encrypted, status) \
-         VALUES ($1, 'u-1', 'lic-u-1', 'subject-1', 'v2:k1:AAAA', 'active')",
-    )
-    .bind(t)
-    .execute(&e.owner)
-    .await
-    .unwrap();
+    // licences exist per tenant only: no per-member token table remains to hold a token
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('member_entitlement')::text")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(table.is_none(), "member_entitlement is gone: {table:?}");
     for bad in [
         "v1:AAAA",
         "v1:c2VhbGVk",
@@ -117,19 +116,6 @@ async fn the_tables_refuse_a_v1_or_unversioned_token() {
             common::sqlstate(&err).as_deref(),
             Some("23514"),
             "tenant {bad}"
-        );
-        let err = sqlx::query(
-            "UPDATE member_entitlement SET token_encrypted = $2 WHERE tenant_id = $1 AND user_sub = 'u-1'",
-        )
-        .bind(t)
-        .bind(bad)
-        .execute(&e.owner)
-        .await
-        .unwrap_err();
-        assert_eq!(
-            common::sqlstate(&err).as_deref(),
-            Some("23514"),
-            "member {bad}"
         );
     }
     for ok in [Some("v2:k1:AAAA"), None] {

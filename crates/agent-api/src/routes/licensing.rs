@@ -14,18 +14,18 @@
 //!   overview (with `refreshed` counts).
 //! - `POST /api/tenants/{id}/licence/reseal` (`resealTenantLicence`) — one tenant; 404 `tenant_not_found`, 409
 //!   `tenant_archived` / `no_licence`.
-//! - `POST /api/tenants/{id}/licence/reissue` `{"tenant_licence"?: bool, "member_sub"?: string}` (F-31) — re-issues
-//!   the tenant's own licence and/or one member's licence in the tenant's residency region, keeping each holder's
-//!   licences subject and disabling nobody (crate::licensing::reissue). At least one of the two, else 422
-//!   `invalid_input`. 200 `{tenant_id, kind, residency, members_unchanged, results: [{holder, sub, old_licence_id,
-//!   new_licence_id, old_revoke, status, code}]}`; 404 `tenant_not_found` / `user_not_found`; 409 `tenant_archived`,
-//!   `tenant_suspended`, `no_licence`, `concurrent_reissue`, `concurrent_change`, `licence_revoke_refused`, `region_unmapped`; 502
-//!   `licences_unavailable` (nothing changed).
-//! - `POST /api/tenants/{id}/licence/remint` `{"confirm_name": string, "reason"?: string}` (F-32, R1) — the leaked
-//!   token path: the tenant licence is replaced and the old one revoked at once; the same answer and refusals as a
-//!   re-issue plus 422 `confirm_name_mismatch` (nothing changed) and 422 `invalid_input` (a `reason` over 200
-//!   characters or shaped like a secret / an email address). `old_revoke: pending` = licences did not confirm the
-//!   revoke; the tenant gets a `licence` attention item until the tick drains it.
+//! - `POST /api/tenants/{id}/licence/reissue` `{"expected_licence_id": string}` (F-31) — re-issues the tenant's own
+//!   licence in the tenant's residency region, keeping its subject and disabling nobody (crate::licensing::reissue).
+//!   Licences exist per tenant only: `expected_licence_id` is the tenant's stored licence id the operator read; a
+//!   blank value is 422 `invalid_input`, a stale one 409 `licence_changed` (nothing changed). 200 `{tenant_id, kind,
+//!   residency, old_licence_id, new_licence_id, old_revoke, status, code}`; 404 `tenant_not_found`; 409
+//!   `tenant_archived`, `tenant_suspended`, `no_licence`, `licence_changed`, `concurrent_reissue`, `concurrent_change`,
+//!   `licence_revoke_refused`, `region_unmapped`; 502 `licences_unavailable` (nothing changed).
+//! - `POST /api/tenants/{id}/licence/remint` `{"confirm_name": string, "expected_licence_id": string, "reason"?: string}`
+//!   (F-32, R1) — the leaked token path: the tenant licence is replaced and the old one revoked at once; the same
+//!   answer and refusals as a re-issue plus 422 `confirm_name_mismatch` (nothing changed) and 422 `invalid_input` (a
+//!   `reason` over 200 characters or shaped like a secret / an email address). `old_revoke: pending` = licences did
+//!   not confirm the revoke; the tenant gets a `licence` attention item until the tick drains it.
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
@@ -36,7 +36,7 @@ use serde_json::Value;
 use crate::audit::{Actor, scrub};
 use crate::auth::Caller;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
-use crate::licensing::reissue::{self, Holder};
+use crate::licensing::reissue;
 use crate::licensing::{gate, overview, reseal, verdict};
 use crate::state::AppState;
 use crate::tenancy::{SuperAdmin, active_tenant_from, tenant_id};
@@ -124,38 +124,21 @@ struct TenantPath {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReissueBody {
-    /// Re-issue the tenant's own licence.
-    tenant_licence: Option<bool>,
-    /// Re-issue this member's licence (a Keycloak `sub` of a member of THIS tenant).
-    member_sub: Option<String>,
+    /// The tenant's stored licence id the operator read: the re-issue is refused when it changed.
+    expected_licence_id: String,
 }
 
-/// The holders `b` names (tenant first), else 422 `invalid_input`.
-fn holders(b: ReissueBody) -> ApiResult<Vec<Holder>> {
-    let mut out = Vec::new();
-    if b.tenant_licence == Some(true) {
-        out.push(Holder::Tenant);
-    }
-    if let Some(raw) = b.member_sub {
-        let sub = raw.trim();
-        if sub.is_empty()
-            || sub.len() > 255
-            || sub.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(ApiError::Unprocessable(
-                "invalid_input",
-                "member_sub must be one Keycloak subject".into(),
-            ));
-        }
-        out.push(Holder::Member(sub.to_string()));
-    }
-    if out.is_empty() {
+/// The stored licence id the caller expects to replace, trimmed; else 422 `invalid_input`. Licences exist per tenant
+/// only (no member holder).
+fn expected_id(raw: &str) -> ApiResult<String> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 255 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(ApiError::Unprocessable(
             "invalid_input",
-            "name what to re-issue: tenant_licence: true and/or member_sub".into(),
+            "expected_licence_id must be the tenant's stored licence id".into(),
         ));
     }
-    Ok(out)
+    Ok(id.to_string())
 }
 
 async fn reissue_licence(
@@ -165,8 +148,8 @@ async fn reissue_licence(
     ApiJson(b): ApiJson<ReissueBody>,
 ) -> ApiResult<Json<Value>> {
     let tenant = tenant_id(&p.tenant_id)?;
-    let holders = holders(b)?;
-    let answer = reissue::reissue(&st, &Actor::person(&c), tenant, holders).await?;
+    let expected = expected_id(&b.expected_licence_id)?;
+    let answer = reissue::reissue(&st, &Actor::person(&c), tenant, &expected).await?;
     Ok(Json(answer.to_json()))
 }
 
@@ -175,6 +158,8 @@ async fn reissue_licence(
 struct RemintBody {
     /// The tenant's exact name (the type-to-confirm of the re-mint dialog).
     confirm_name: String,
+    /// The tenant's stored licence id the operator read: the re-mint is refused when it changed.
+    expected_licence_id: String,
     /// Why (free text for the platform audit; optional).
     reason: Option<String>,
 }
@@ -207,12 +192,14 @@ async fn remint_licence(
     ApiJson(b): ApiJson<RemintBody>,
 ) -> ApiResult<Json<Value>> {
     let tenant = tenant_id(&p.tenant_id)?;
+    let expected = expected_id(&b.expected_licence_id)?;
     let note = remint_note(b.reason.as_deref())?;
     let answer = reissue::remint(
         &st,
         &Actor::person(&c),
         tenant,
         &b.confirm_name,
+        &expected,
         note.as_deref(),
     )
     .await?;
@@ -224,24 +211,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn holders_need_at_least_one_and_keep_tenant_first() {
-        let b = |t: Option<bool>, m: Option<&str>| ReissueBody {
-            tenant_licence: t,
-            member_sub: m.map(str::to_string),
-        };
-        assert_eq!(holders(b(None, None)).unwrap_err().code(), "invalid_input");
+    fn expected_id_is_required_and_one_token() {
+        assert_eq!(expected_id("  ").unwrap_err().code(), "invalid_input");
+        assert_eq!(expected_id("").unwrap_err().code(), "invalid_input");
+        assert_eq!(expected_id("lic 1").unwrap_err().code(), "invalid_input");
         assert_eq!(
-            holders(b(Some(false), None)).unwrap_err().code(),
+            expected_id(&"x".repeat(256)).unwrap_err().code(),
             "invalid_input"
         );
-        assert_eq!(
-            holders(b(None, Some(" "))).unwrap_err().code(),
-            "invalid_input"
-        );
-        assert_eq!(
-            holders(b(Some(true), Some(" u-1 "))).unwrap(),
-            vec![Holder::Tenant, Holder::Member("u-1".into())]
-        );
+        assert_eq!(expected_id(" lic-1 ").unwrap(), "lic-1");
     }
 
     #[test]

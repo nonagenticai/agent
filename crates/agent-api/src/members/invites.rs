@@ -14,8 +14,8 @@
 //!   transaction changed (the cooldown is not consumed), audits `user.invite_email` failed and answers 502
 //!   `keycloak_error`.
 //! - Revoke: `revoked` (idempotent; an accepted invite is 409 `invite_not_pending`). An invitee member row that
-//!   never signed in (`users.invited_at` set) is soft-disabled with it (entitlement `revoking`, the licence revoked
-//!   after COMMIT, D77 L5/L10), so the seat goes with the invite. Audited `user.invite_revoke`.
+//!   never signed in (`users.invited_at` set) is soft-disabled with it, so the seat goes with the invite (licences
+//!   exist per tenant only: no licence call). Audited `user.invite_revoke`.
 //! - The super_admin variants run the same code in the path tenant and also write the platform row (subject = the
 //!   tenant), as B1's super_admin writes do.
 //!
@@ -28,7 +28,6 @@ use uuid::Uuid;
 use crate::audit::{self, Actor, Event, PlatformEvent};
 use crate::error::{ApiError, ApiResult};
 use crate::identity::{PersonNames, keycloak_error};
-use crate::members::{entitle_revoking, revoke_member_licence};
 use crate::platform_db::{begin_platform, enter};
 use crate::state::AppState;
 use crate::tenancy::{begin_scoped, lock_tenant_row};
@@ -502,7 +501,6 @@ pub async fn revoke(st: &AppState, tenant: Uuid, id: Uuid, by: By<'_>) -> ApiRes
         .await?
         .rows_affected();
         if n == 1 {
-            entitle_revoking(&mut tx, sub).await?;
             disabled = Some(sub.to_string());
         }
     }
@@ -529,13 +527,7 @@ pub async fn revoke(st: &AppState, tenant: Uuid, id: Uuid, by: By<'_>) -> ApiRes
         .await?;
     }
     tx.commit().await?;
-    // After COMMIT (D77 L5/L10): a failure stays `revoking` (audited) for the provisioning tick.
-    if let Some(sub) = disabled {
-        match revoke_member_licence(st, tenant, &sub, by.actor, true).await {
-            Ok(o) => tracing::debug!(outcome = ?o, "invite_revoke_licence"),
-            Err(e) => tracing::warn!(error = %e, "invite_revoke_licence_failed"),
-        }
-    }
+    let _ = disabled;
     answer(&st.db, tenant, id).await
 }
 

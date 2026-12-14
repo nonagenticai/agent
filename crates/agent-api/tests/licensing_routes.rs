@@ -43,7 +43,7 @@ async fn boot(url: &str, current: &str) -> TestEnv {
 }
 
 /// A tenant holding licence `lic-<name>` with its token sealed by `e` (or `raw` stored as is), plus a member `u-<name>`
-/// whose token is sealed too.
+/// (licences exist per tenant only: the member holds none).
 async fn sealed_tenant(e: &TestEnv, name: &str, raw: Option<&str>) -> Uuid {
     let t = Uuid::new_v4();
     let own = match raw {
@@ -66,41 +66,16 @@ async fn sealed_tenant(e: &TestEnv, name: &str, raw: Option<&str>) -> Uuid {
     .execute(&e.owner)
     .await
     .unwrap();
-    let sub = format!("u-{name}");
-    insert_user(&e.owner, &sub, t, "tenant_admin").await;
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, license_id, license_subject_id, token_encrypted, status) \
-         VALUES ($1, $2, 'lic-' || $2, 'subject-1', $3, 'active')",
-    )
-    .bind(t)
-    .bind(&sub)
-    .bind(
-        e.state
-            .identity
-            .cipher
-            .seal(t, &format!("tok-m-{name}"))
-            .unwrap(),
-    )
-    .execute(&e.owner)
-    .await
-    .unwrap();
+    insert_user(&e.owner, &format!("u-{name}"), t, "tenant_admin").await;
     t
 }
 
-async fn tokens(owner: &PgPool, t: Uuid) -> (Option<String>, Option<String>) {
-    let own: Option<String> =
-        sqlx::query_scalar("SELECT licence_token_encrypted FROM tenants WHERE id = $1")
-            .bind(t)
-            .fetch_one(owner)
-            .await
-            .unwrap();
-    let member: Option<String> =
-        sqlx::query_scalar("SELECT token_encrypted FROM member_entitlement WHERE tenant_id = $1")
-            .bind(t)
-            .fetch_one(owner)
-            .await
-            .unwrap();
-    (own, member)
+async fn tokens(owner: &PgPool, t: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT licence_token_encrypted FROM tenants WHERE id = $1")
+        .bind(t)
+        .fetch_one(owner)
+        .await
+        .unwrap()
 }
 
 async fn post(e: &TestEnv, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
@@ -160,7 +135,7 @@ async fn routes_need_super_admin() {
         &e,
         &format!("/api/tenants/{t}/licence/remint"),
         &ta,
-        json!({"confirm_name": "Guardco"}),
+        json!({"confirm_name": "Guardco", "expected_licence_id": "lic-tenant"}),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
@@ -183,7 +158,7 @@ async fn reseal_moves_every_token_to_the_current_kid_counts_unreadable_and_is_id
         Some("v2:k1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
     )
     .await;
-    let (own, _) = tokens(&old.owner, a).await;
+    let own = tokens(&old.owner, a).await;
     assert!(own.unwrap().starts_with("v2:k1:"));
 
     let e = boot(&url, "k2").await;
@@ -191,8 +166,8 @@ async fn reseal_moves_every_token_to_the_current_kid_counts_unreadable_and_is_id
     let (s, r) = post(&e, "/api/platform/licence-tokens/reseal", &sa, json!({})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(r["kid"], "k2");
-    // alpha own + member, beta own + member, gamma's member
-    assert_eq!(r["resealed"], 5, "{r}");
+    // alpha + beta own tokens; gamma's token does not open
+    assert_eq!(r["resealed"], 2, "{r}");
     assert_eq!(r["remaining"], 1, "{r}");
     let moved: Vec<&str> = r["tenants"]
         .as_array()
@@ -200,23 +175,19 @@ async fn reseal_moves_every_token_to_the_current_kid_counts_unreadable_and_is_id
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    for t in [a, b, bad] {
+    for t in [a, b] {
         assert!(moved.contains(&t.to_string().as_str()), "{r}");
     }
+    assert!(!moved.contains(&bad.to_string().as_str()), "{r}");
     for (t, name) in [(a, "alpha"), (b, "beta")] {
-        let (own, member) = tokens(&e.owner, t).await;
-        let (own, member) = (own.unwrap(), member.unwrap());
-        assert!(own.starts_with("v2:k2:") && member.starts_with("v2:k2:"));
+        let own = tokens(&e.owner, t).await.unwrap();
+        assert!(own.starts_with("v2:k2:"));
         assert_eq!(
             e.state.identity.cipher.open(t, &own).unwrap(),
             format!("tok-{name}")
         );
-        assert_eq!(
-            e.state.identity.cipher.open(t, &member).unwrap(),
-            format!("tok-m-{name}")
-        );
     }
-    let (own, _) = tokens(&e.owner, bad).await;
+    let own = tokens(&e.owner, bad).await;
     assert!(
         own.unwrap().starts_with("v2:k1:"),
         "an unreadable token is left as it is"
@@ -229,14 +200,14 @@ async fn reseal_moves_every_token_to_the_current_kid_counts_unreadable_and_is_id
     .fetch_one(&e.owner)
     .await
     .unwrap();
-    assert_eq!((run.0.as_str(), run.1, run.2, run.3), ("k2", 5, 1, 1));
-    assert_eq!(run.4.len(), 3);
+    assert_eq!((run.0.as_str(), run.1, run.2, run.3), ("k2", 2, 1, 1));
+    assert_eq!(run.4.len(), 2);
     let audit = platform_rows(&e.owner, "license.reseal").await;
     assert_eq!(audit.len(), 1);
     let (subject, status, details) = &audit[0];
     assert!(subject.is_none());
     assert_eq!(status, "ok");
-    assert_eq!(details["resealed"], 5);
+    assert_eq!(details["resealed"], 2);
     let text = details.to_string();
     for t in [a, b, bad] {
         assert!(!text.contains(&t.to_string()), "no tenant id: {text}");
@@ -257,7 +228,7 @@ async fn reseal_moves_every_token_to_the_current_kid_counts_unreadable_and_is_id
     assert_eq!(s, StatusCode::OK, "{o}");
     assert_eq!(o["current_kid"], "k2");
     assert_eq!(kid(&o, "k2")["current"], true);
-    assert_eq!(kid(&o, "k2")["sealed"], 5);
+    assert_eq!(kid(&o, "k2")["sealed"], 2);
     assert_eq!(kid(&o, "k1")["sealed"], 1, "only the unreadable token");
     assert_eq!(kid(&o, "k1")["current"], false);
     assert_eq!(o["last_reseal"]["resealed"], 0);
@@ -294,9 +265,9 @@ async fn reseal_one_tenant_and_its_refusals() {
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(
         r,
-        json!({"kid": "k2", "resealed": 2, "remaining": 0, "tenants": [a]})
+        json!({"kid": "k2", "resealed": 1, "remaining": 0, "tenants": [a]})
     );
-    let (own, _) = tokens(&e.owner, other).await;
+    let own = tokens(&e.owner, other).await;
     assert!(own.unwrap().starts_with("v2:k1:"), "only that tenant moved");
     let audit = platform_rows(&e.owner, "license.reseal").await;
     assert_eq!(audit.len(), 1);
@@ -363,7 +334,7 @@ async fn setup() -> (TestEnv, Upstream) {
 }
 
 /// A tenant (residency eu) holding its own licence `lic-tenant` (token unreadable to this keyring: irrelevant to a
-/// re-mint) and a member `u-m` holding `lic-u-m`.
+/// re-mint) and a member `u-m` (no licence of their own).
 async fn licensed(e: &TestEnv, name: &str) -> Uuid {
     let t = Uuid::new_v4();
     sqlx::query(
@@ -376,14 +347,6 @@ async fn licensed(e: &TestEnv, name: &str) -> Uuid {
     .await
     .unwrap();
     insert_user(&e.owner, "u-m", t, "tenant_admin").await;
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, license_id, license_subject_id, token_encrypted, status) \
-         VALUES ($1, 'u-m', 'lic-u-m', 'subject-old', 'v2:gone:old-sealed', 'active')",
-    )
-    .bind(t)
-    .execute(&e.owner)
-    .await
-    .unwrap();
     t
 }
 
@@ -429,14 +392,14 @@ async fn remint_issues_new_and_revokes_old_at_once() {
     let (s, b) = remint(
         &e,
         t,
-        json!({"confirm_name": " Leakco ", "reason": "pasted in a public channel"}),
+        json!({"confirm_name": " Leakco ", "expected_licence_id": "lic-tenant", "reason": "pasted in a public channel"}),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["kind"], "remint");
-    assert_eq!(b["members_unchanged"], true);
+    assert!(b.get("members_unchanged").is_none());
     let r = &b["results"][0];
-    assert_eq!(r["holder"], "tenant");
+    assert!(r.get("holder").is_none());
     assert_eq!(r["old_licence_id"], "lic-tenant");
     assert_eq!(r["old_revoke"], "revoked");
     assert_eq!(r["status"], "reissued");
@@ -493,15 +456,7 @@ async fn remint_issues_new_and_revokes_old_at_once() {
     for (_, _, d) in req.iter().chain(done.iter()) {
         assert!(!d.to_string().contains("v2:"), "{d}");
     }
-    // the member is untouched; no attention item (the old licence is revoked)
-    let lic: Option<String> = sqlx::query_scalar(
-        "SELECT license_id FROM member_entitlement WHERE tenant_id = $1 AND user_sub = 'u-m'",
-    )
-    .bind(t)
-    .fetch_one(&e.owner)
-    .await
-    .unwrap();
-    assert_eq!(lic.as_deref(), Some("lic-u-m"));
+    // no attention item (the old licence is revoked)
     assert!(!attention(&e, t).await.iter().any(|i| {
         i["id"]
             .as_str()
@@ -520,19 +475,63 @@ async fn remint_issues_new_and_revokes_old_at_once() {
 async fn remint_wrong_name_is_422_and_changes_nothing() {
     let (e, up) = setup().await;
     let t = licensed(&e, "Namecheck").await;
-    let (s, b) = remint(&e, t, json!({"confirm_name": "namecheck"})).await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    assert_eq!(b["error"]["code"], "confirm_name_mismatch");
-    let (s, b) = remint(&e, t, json!({})).await;
-    assert!(s.is_client_error(), "confirm_name is required: {s} {b}");
     let (s, b) = remint(
         &e,
         t,
-        json!({"confirm_name": "Namecheck", "reason": "mail ops@example.com"}),
+        json!({"confirm_name": "namecheck", "expected_licence_id": "lic-tenant"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "confirm_name_mismatch");
+    let (s, b) = remint(&e, t, json!({})).await;
+    assert!(
+        s.is_client_error(),
+        "confirm_name and expected_licence_id are required: {s} {b}"
+    );
+    let (s, b) = remint(&e, t, json!({"confirm_name": "Namecheck"})).await;
+    assert_eq!(
+        (s, b["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_body")),
+        "expected_licence_id is required: {b}"
+    );
+    let (s, b) = remint(
+        &e,
+        t,
+        json!({"confirm_name": "Namecheck", "expected_licence_id": "lic-tenant", "reason": "mail ops@example.com"}),
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error"]["code"], "invalid_input");
+    {
+        let g = lock(&up.mock);
+        assert!(g.revoked.is_empty() && g.issued.is_empty());
+    }
+    assert!(reissue_rows(&e.owner, t).await.is_empty());
+    assert!(
+        platform_rows(&e.owner, "license.reissue_request")
+            .await
+            .is_empty()
+    );
+    let stored: Option<String> = sqlx::query_scalar("SELECT licence_id FROM tenants WHERE id = $1")
+        .bind(t)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some("lic-tenant"));
+}
+
+#[tokio::test]
+async fn remint_with_a_stale_expected_licence_id_is_409_licence_changed() {
+    let (e, up) = setup().await;
+    let t = licensed(&e, "Staleco").await;
+    let (s, b) = remint(
+        &e,
+        t,
+        json!({"confirm_name": "Staleco", "expected_licence_id": "lic-older"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "licence_changed", "{b}");
     {
         let g = lock(&up.mock);
         assert!(g.revoked.is_empty() && g.issued.is_empty());
@@ -567,7 +566,12 @@ async fn remint_revoke_failure_answers_pending_and_raises_attention() {
         Some(REGION_EU)
     );
     lock(&up.mock).licences_down = true;
-    let (s, b) = remint(&e, t, json!({"confirm_name": "Stuckco"})).await;
+    let (s, b) = remint(
+        &e,
+        t,
+        json!({"confirm_name": "Stuckco", "expected_licence_id": "lic-tenant"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let r = &b["results"][0];
     assert_eq!(
