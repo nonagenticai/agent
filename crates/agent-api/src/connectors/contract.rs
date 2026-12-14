@@ -743,6 +743,7 @@ mod tests {
     fn op(side: SideEffect, path: &str, request: &str) -> ConnectorTemplateOp {
         ConnectorTemplateOp {
             input_types: Default::default(),
+            verify_echo: Default::default(),
             object: "case".into(),
             verb: "create".into(),
             variant: "*".into(),
@@ -757,6 +758,7 @@ mod tests {
             pagination: None,
             idempotency: Idempotency::Nat,
             verify_read: None,
+            scope_echo: vec![],
             timeout_ms: 1000,
             fixtures: vec![],
         }

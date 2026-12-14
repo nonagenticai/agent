@@ -10,6 +10,7 @@
 pub mod client;
 pub mod creds;
 pub mod external;
+pub mod schema;
 pub mod store;
 pub mod tasks;
 
