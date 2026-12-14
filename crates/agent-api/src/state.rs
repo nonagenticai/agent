@@ -265,15 +265,18 @@ fn assemble(cfg: Config, db: PgPool, redis: Option<Bus>) -> Result<AppState> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
-    let auth = Arc::new(Verifier::jwks_many(
-        &cfg.keycloak_trusted_issuers,
-        &cfg.keycloak_service_only_realms,
-        &cfg.keycloak_issuer,
-        &cfg.keycloak_jwks_url,
-        &cfg.keycloak_audience,
-        &cfg.keycloak_client_id,
-        http.clone(),
-    ));
+    let auth = Arc::new(
+        Verifier::jwks_many(
+            &cfg.keycloak_trusted_issuers,
+            &cfg.keycloak_service_only_realms,
+            &cfg.keycloak_issuer,
+            &cfg.keycloak_jwks_url,
+            &cfg.keycloak_audience,
+            &cfg.keycloak_client_id,
+            http.clone(),
+        )
+        .with_service_clients(cfg.keycloak_service_client_ids.clone()),
+    );
     let identity = Arc::new(Identity::new(cfg.identity.clone(), http.clone()));
     let bundle_minter = Arc::new(crate::tenants::app_licence::BundleMinter::new(
         cfg.bundle_minter.clone(),

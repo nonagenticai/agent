@@ -13,7 +13,8 @@
 //!                                 or metered again (R-03)
 //!                                 (`Authorization: Bearer <session_token>`; required on a core binding, B13)
 //! OPTIONS /api/webchat/messages   CORS preflight (exact allow-listed origins, no cookies)
-//! GET     /webchat/widget.js      the embeddable widget
+//! GET     /webchat/widget.js      the embeddable widget's stable URL: 302 to the versioned file
+//! GET     /webchat/widget/<version>.js  the widget bytes, `immutable` (the version is their sha256)
 //! GET     /webchat/demo?key=wk_…  a page embedding the widget for one configured key (the owner's live test);
 //!                                 `#assertion=<jwt>` in its fragment (an admin test as a known customer, minted by
 //!                                 core's `…/channel-bindings/{id}/test-session`) is handed to the widget by demo.js
@@ -75,7 +76,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CACHE_CONTROL,
-    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN,
+    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, ORIGIN,
     REFERRER_POLICY, RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -94,7 +95,8 @@ use super::bindings;
 use super::connector::{ChannelKind, ConversationRef, Outbound, Side, outbound_text};
 use super::core::{
     AttachmentUploadError, CoreError, CoreLink, HistoryScope, InboundReq, InboundResp, InternalKey,
-    SeamError, WebChatSessionCheckReq, WebChatSessionReq, WireParty,
+    SeamError, WebChatSessionCheckReq, WebChatSessionReq, WebChatSessionResp,
+    WebChatSessionStateReq, WireParty,
 };
 use super::edge::{EdgeState, not_available_code};
 use crate::attachments::AttachmentRef;
@@ -505,6 +507,9 @@ pub struct WebChat {
     /// The allow-list plus the edge's own origin.
     origins: BTreeSet<String>,
     widget_js: Bytes,
+    /// The short hash of the SERVED bytes (`widget_js` after the public URL is substituted): the
+    /// version in `/webchat/widget/<version>.js`. Per instance, because the bytes carry the URL.
+    widget_version: String,
     /// Per-process salt for the IP keys (a bare sha256 of an IPv4 address is trivially reversed).
     salt: [u8; 16],
     /// `WEBCHAT_IP_HASH_SALT` (stable across restarts, so agent-api's durable per-IP limits hold).
@@ -553,10 +558,12 @@ impl WebChat {
         let mut origins = cfg.allowed_origins.clone();
         origins.insert(cfg.public_url.clone());
         let widget_js = Bytes::from(WIDGET_JS.replace(PUBLIC_URL_PLACEHOLDER, &cfg.public_url));
+        let widget_version = widget_version_of(&widget_js);
         Self {
             cfg,
             origins,
             widget_js,
+            widget_version,
             salt: uuid::Uuid::new_v4().into_bytes(),
             ip_hash_salt: std::env::var("WEBCHAT_IP_HASH_SALT")
                 .ok()
@@ -813,6 +820,7 @@ pub fn routes() -> Router<EdgeState> {
         .route("/api/webchat/conversations/{id}/agui", post(agui))
         .route("/api/webchat/conversations/{id}/messages", get(history))
         .route("/webchat/widget.js", get(widget_js))
+        .route("/webchat/widget/{file}", get(widget_js_versioned))
         .route("/webchat/demo", get(demo))
         .route("/webchat/demo.js", get(demo_js))
 }
@@ -953,19 +961,19 @@ struct SessionBody {
     /// B14 §2: the token of a solved Turnstile challenge, after a 428 `turnstile_required`.
     #[serde(default)]
     turnstile_token: Option<String>,
+    /// B7: the token of a session the widget kept across a reload. The widget never stores the customer's name,
+    /// so a resume asks for the session's own state instead of re-minting an assertion. Nothing is consumed.
+    #[serde(default)]
+    session: Option<String>,
     /// B7: the tenant's signed customer assertion (a JWT), verified by core only. Never logged, never stored here.
     #[serde(default)]
     customer_assertion: Option<String>,
-    /// A `demo` identity binding's persona key: core resolves it against the binding's allow-list. Never
-    /// an email or any other customer value the browser could choose.
-    #[serde(default)]
-    demo_persona: Option<String>,
 }
 
 /// The longest `customer_assertion` relayed (core's `webchat_identity::MAX_ASSERTION_BYTES`).
 const MAX_ASSERTION_BYTES: usize = 2048;
 
-/// `POST /api/webchat/sessions {widget_key, turnstile_token?, customer_assertion?, demo_persona?}` → 201 `{session_token, expires_at, display,
+/// `POST /api/webchat/sessions {widget_key, turnstile_token?, customer_assertion?}` → 201 `{session_token, expires_at, display,
 /// csat_enabled, identified, greeting_name?, sign_in_url?}`; 428 `turnstile_required {site_key}` / 403
 /// `turnstile_failed` on a binding with Turnstile on; 401 `assertion_invalid` | `assertion_replayed` from core.
 async fn sessions(
@@ -985,6 +993,15 @@ async fn sessions(
     // the body names the binding; `handle_session` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_session(&st, &wc, peer, &headers, body, &mut origin).await;
     cors_opt(r, origin)
+}
+
+/// The widget's view of a session: the creation response and the resume response share it byte for byte, so a
+/// reloaded widget sees exactly what it saw when the session opened (never the token's secret again: the widget
+/// already holds it).
+fn session_json(s: &WebChatSessionResp) -> serde_json::Value {
+    json!({"session_token": s.session_token, "expires_at": s.expires_at,
+           "display": s.display, "csat_enabled": s.csat_enabled, "attachments": s.attachments_enabled,
+           "identified": s.identified, "greeting_name": s.greeting_name, "sign_in_url": s.sign_in_url})
 }
 
 async fn handle_session(
@@ -1009,15 +1026,6 @@ async fn handle_session(
     if assertion.is_some_and(|a| a.is_empty() || a.len() > MAX_ASSERTION_BYTES) {
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     }
-    let demo_persona = b.demo_persona.as_deref().map(str::trim);
-    if demo_persona.is_some_and(|p| {
-        !(1..=32).contains(&p.len())
-            || !p
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    }) {
-        return error(StatusCode::BAD_REQUEST, "invalid_body");
-    }
     let origin_str = headers
         .get(ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -1030,9 +1038,8 @@ async fn handle_session(
             *origin = None;
             return error(StatusCode::FORBIDDEN, "origin_not_allowed");
         }
-        // an env binding has no core to verify with: an assertion or demo persona is never honoured, so it
-        // is refused like a bad assertion
-        if assertion.is_some() || demo_persona.is_some() {
+        // an env binding has no core to verify with: an assertion is never honoured, so it is refused like a bad one
+        if assertion.is_some() {
             return error(StatusCode::UNAUTHORIZED, "assertion_invalid");
         }
         if let Err(wait) = wc.admit_session(&ip) {
@@ -1075,6 +1082,49 @@ async fn handle_session(
             return error(StatusCode::FORBIDDEN, "origin_not_allowed");
         }
     }
+    // A resume: the widget kept its token across a reload and asks for the session's own state, so an identified
+    // visitor keeps the name greeting without the browser storing the name. The token is the credential: no
+    // assertion, no Turnstile, and no new session (nothing is taken from the creation budget; the flood check
+    // still applies).
+    if let Some(token) = b
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if session_id_of(token).is_none() {
+            return error(StatusCode::BAD_REQUEST, "invalid_body");
+        }
+        if let Err(wait) = wc.check_session(&ip) {
+            return rate_limited(wait);
+        }
+        let req = WebChatSessionStateReq {
+            tenant: bd.scope.tenant,
+            job_id: bd.scope.job_id,
+            binding_id,
+            session_token: token.to_string(),
+        };
+        return match core.webchat_session_state(&req).await {
+            Ok(s) => {
+                metrics::counter!("agent_edge_webchat_sessions_total", "source" => "resume")
+                    .increment(1);
+                (StatusCode::OK, Json(session_json(&s))).into_response()
+            }
+            Err(SeamError::Refused {
+                status,
+                code,
+                retry_after_s,
+                ..
+            }) => seam_refusal(status, &code, retry_after_s).unwrap_or_else(|| {
+                tracing::warn!(channel = CHANNEL, status, code = %code, "webchat_session_state_failed");
+                error(StatusCode::BAD_GATEWAY, "upstream_error")
+            }),
+            Err(SeamError::Unavailable(r)) => {
+                tracing::warn!(channel = CHANNEL, reason = %r, "webchat_session_state_failed");
+                error(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+            }
+        };
+    }
     // A pure check here (flood pre-filter); the token is taken only once core issued the session, so a 428
     // `turnstile_required` round-trip and its retry cost one session, not two.
     if let Err(wait) = wc.check_session(&ip) {
@@ -1089,22 +1139,12 @@ async fn handle_session(
         // siteverify's `remoteip` only; agent-api keeps the hash
         client_ip: (ip != "unknown").then(|| ip.clone()),
         customer_assertion: assertion.map(str::to_string),
-        demo_persona: demo_persona.map(str::to_string),
     };
     match core.webchat_session(&req).await {
         Ok(s) if session_id_of(&s.session_token) == Some(s.session_id.as_str()) => {
             wc.take_session(&ip);
             metrics::counter!("agent_edge_webchat_sessions_total", "source" => "core").increment(1);
-            (
-                StatusCode::CREATED,
-                Json(
-                    json!({"session_token": s.session_token, "expires_at": s.expires_at,
-                    "display": s.display, "csat_enabled": s.csat_enabled, "attachments": s.attachments_enabled,
-                    "identified": s.identified,
-                    "greeting_name": s.greeting_name, "sign_in_url": s.sign_in_url}),
-                ),
-            )
-                .into_response()
+            (StatusCode::CREATED, Json(session_json(&s))).into_response()
         }
         Ok(_) => {
             tracing::warn!(channel = CHANNEL, "webchat_session_token_shape");
@@ -1446,6 +1486,8 @@ struct TurnDone {
     text: Option<String>,
     kind: Option<&'static str>,
     conversation_id: Option<String>,
+    /// Core's citations for the answer, in core's shape (filtered by `public_citations` at the edge).
+    citations: Vec<serde_json::Value>,
 }
 
 /// Run one turn through core; `Err` is the edge's response for a refusal or failure.
@@ -1477,12 +1519,13 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
     };
     metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
     let mut kind: Option<&'static str> = None;
-    let (status, text, conversation_id) = match core.webchat_inbound(&req).await {
+    let (status, text, conversation_id, citations) = match core.webchat_inbound(&req).await {
         Ok(InboundResp::Answered {
             conversation_id,
             text,
+            citations,
             ..
-        }) => ("answered", Some(text), Some(conversation_id)),
+        }) => ("answered", Some(text), Some(conversation_id), citations),
         Ok(InboundResp::Queued {
             conversation_id,
             notice,
@@ -1493,26 +1536,29 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
                 .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes: None }))
                 .flatten(),
             Some(conversation_id),
+            Vec::new(),
         ),
         // B13: these carry the conversation too, so the widget gets its token on every answer (a first message
         // resent after a lost answer comes back `duplicate`: with the token it opens its stream and reloads history)
         Ok(InboundResp::CsatRecorded {
             text,
             conversation_id,
-        }) => ("csat_recorded", Some(text), conversation_id),
+        }) => ("csat_recorded", Some(text), conversation_id, Vec::new()),
         // SW-6: the rating prompt; `kind` tells the widget to show its rating buttons
         Ok(InboundResp::CsatRequest {
             text,
             conversation_id,
         }) => {
             kind = Some("csat_request");
-            ("csat_request", Some(text), conversation_id)
+            ("csat_request", Some(text), conversation_id, Vec::new())
         }
-        Ok(InboundResp::Duplicate { conversation_id }) => ("duplicate", None, conversation_id),
+        Ok(InboundResp::Duplicate { conversation_id }) => {
+            ("duplicate", None, conversation_id, Vec::new())
+        }
         // only an `accept_only` call (R6) is answered `accepted`; web chat never sends one
         Ok(InboundResp::Accepted {
             conversation_id, ..
-        }) => ("accepted", None, Some(conversation_id)),
+        }) => ("accepted", None, Some(conversation_id), Vec::new()),
         Err(SeamError::Refused { code, .. }) if not_available_code(&code) => {
             return Err(error(StatusCode::SERVICE_UNAVAILABLE, "not_available"));
         }
@@ -1542,6 +1588,7 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
         text,
         kind,
         conversation_id,
+        citations,
     })
 }
 
@@ -1645,10 +1692,14 @@ async fn core_message(
         None => presented.map(|p| p.2),
     };
     let conversation_id = token.as_ref().map(|_| conversation_id);
-    Json(json!({
-        "status": done.status, "text": done.text, "kind": done.kind,
-        "conversation_id": conversation_id, "token": token,
-    }))
+    Json(answer_body(
+        done.status,
+        done.text,
+        done.kind,
+        conversation_id,
+        token,
+        done.citations,
+    ))
     .into_response()
 }
 
@@ -1795,6 +1846,24 @@ async fn agui(
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     cors_opt(r, origin)
+}
+
+/// The edge's JSON answer on a core-linked web chat: status, text, kind and conversation token, plus the
+/// answer's citations in the visitor's shape (title and `provenance.source_url` only) when it named a document.
+fn answer_body(
+    status: &str,
+    text: Option<String>,
+    kind: Option<&str>,
+    conversation_id: Option<String>,
+    token: Option<String>,
+    citations: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token});
+    let citations = public_citations(&citations);
+    if !citations.is_empty() {
+        body["citations"] = json!(citations);
+    }
+    body
 }
 
 /// One raw (unencoded) query parameter: tokens are base64url + `.` + an id, `after_ms` digits.
@@ -2321,22 +2390,29 @@ fn public_code(e: &BackendError) -> &'static str {
 /// A citation as the public web chat relays it: the source's title and its `provenance.source_url` only. The
 /// `excerpt` (and the chunk/store identifiers) never leave the platform. A source whose URL is not `http(s)` is
 /// dropped: a visitor cannot follow it, and it is never rendered as a link.
+/// What the visitor may see of one cited source: its title (≤ 300 chars), plus the source URL when it is an
+/// http(s) one. Never the excerpt (customer data), the chunk id or the store path. A tenant's uploaded document
+/// has no published URL, so its title alone is the source the visitor is shown, unlinked.
 fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
     sources
         .iter()
         .filter_map(|s| {
-            let url = s
-                .get("provenance")
-                .and_then(|p| p.get("source_url"))
-                .and_then(serde_json::Value::as_str)?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return None;
-            }
             let title = s
                 .get("title")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or(url);
-            Some(json!({ "title": title, "provenance": { "source_url": url } }))
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let url = s
+                .get("provenance")
+                .and_then(|p| p.get("source_url"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+            let title: String = title.or(url)?.chars().take(300).collect();
+            let mut out = json!({ "title": title });
+            if let Some(url) = url {
+                out["provenance"] = json!({ "source_url": url });
+            }
+            Some(out)
         })
         .collect()
 }
@@ -2369,9 +2445,10 @@ fn stream_answer(
                     return Some((error_event(code), None));
                 }
                 Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
-                    // Filter before deciding emptiness: a real answer can cite only platform-only sources
-                    // (`provenance: null`), which `public_citations` drops. The non-stream path filters first too,
-                    // so both must agree that "nothing survives" is the empty frame `{}`.
+                    // Filter through `public_citations` before deciding emptiness: a source with a title but no
+                    // followable URL still names a document, so only a source with neither a title nor an
+                    // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
+                    // "nothing survives" is the empty frame `{}`.
                     let public = public_citations(&citations);
                     let data = if public.is_empty() {
                         "{}".to_string()
@@ -2395,14 +2472,58 @@ fn stream_answer(
         .into_response()
 }
 
+/// The version in the widget's immutable URL: the first 8 hex of the served bytes' sha256. A fix
+/// changes the bytes, so the version changes and every embedder fetches the new file on its next
+/// load — the redirect is what makes a long cache safe.
+fn widget_version_of(js: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(js))[..8].to_string()
+}
+
+impl WebChat {
+    /// The versioned URL's stem (`/webchat/widget/<version>.js`).
+    fn widget_path(&self) -> String {
+        format!("/webchat/widget/{}.js", self.widget_version)
+    }
+}
+
+/// `/webchat/widget.js`: the stable install URL every embedder keeps in its markup. It is a 302 to
+/// the versioned file rather than the bytes: measured 2026-12-13, Cloudflare served this URL with
+/// `max-age=14400` over an origin `no-cache`, so a returning visitor kept the old widget for hours
+/// and an origin header cannot override Cloudflare's edge/browser TTL rules. The redirect is
+/// `no-cache`, and the versioned target it names is immutable — a fix reaches every visitor on the
+/// next page load, while an unchanged build is served from cache.
 async fn widget_js(State(st): State<EdgeState>) -> Response {
     let Some(wc) = st.webchat.as_deref() else {
         return not_configured();
     };
+    match HeaderValue::from_str(&wc.widget_path()) {
+        Ok(location) => (
+            StatusCode::FOUND,
+            [
+                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (LOCATION, location),
+            ],
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
+/// `/webchat/widget/<version>.js`: the bytes, cacheable for a year because the URL names them.
+/// Any other version (a stale embedder after a roll, a typo) is 404, never the current bytes under
+/// a stale name.
+async fn widget_js_versioned(State(st): State<EdgeState>, Path(file): Path<String>) -> Response {
+    let Some(wc) = st.webchat.as_deref() else {
+        return not_configured();
+    };
+    if file != format!("{}.js", wc.widget_version) {
+        return error(StatusCode::NOT_FOUND, "not_found");
+    }
     (
         [
             (CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=300"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
             (X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         wc.widget_js.clone(),
@@ -2550,6 +2671,16 @@ mod tests {
         .unwrap();
         assert_eq!(text.kind, "text");
         assert!(text.surface.is_none());
+    }
+
+    #[test]
+    fn a_widget_version_is_eight_hex_and_moves_with_the_bytes() {
+        let v = widget_version_of(b"console.log(1)");
+        assert_eq!(v.len(), 8);
+        assert!(v.chars().all(|c| c.is_ascii_hexdigit()));
+        // same bytes, same version; one byte more, another version
+        assert_eq!(v, widget_version_of(b"console.log(1)"));
+        assert_ne!(v, widget_version_of(b"console.log(2)"));
     }
 
     #[test]
@@ -2752,8 +2883,9 @@ mod tests {
 
     #[test]
     fn a_public_citation_is_its_title_and_url_only() {
-        // what the done frame may reveal: the title and the source URL. Never the excerpt (customer data), the
-        // chunk id or the store path, and never a non-http(s) link the visitor could not safely follow.
+        // what the done frame may reveal: the title and, when it is an http(s) source, the source URL. Never the
+        // excerpt (customer data), the chunk id or the store path, and never a non-http(s) link the visitor could
+        // not safely follow — such a source keeps its title, unlinked (a tenant upload has no published URL).
         let out = public_citations(&[
             json!({
                 "chunk_id": "c1",
@@ -2763,14 +2895,53 @@ mod tests {
                 "provenance": {"source_url": "https://shop.example/returns", "page": 2},
             }),
             json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
-            json!({"title": "No URL"}),
+            json!({"title": "Remote access troubleshooting"}),
+            json!({"provenance": {"source_url": "https://shop.example/no-title"}}),
+            json!({"excerpt": "no title and no url"}),
         ]);
         assert_eq!(
             out,
             vec![
-                json!({"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}})
+                json!({"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}}),
+                json!({"title": "Fork bomb"}),
+                json!({"title": "Remote access troubleshooting"}),
+                json!({"title": "https://shop.example/no-title", "provenance": {"source_url": "https://shop.example/no-title"}}),
             ]
         );
+    }
+
+    /// The core-linked edge answers the widget with JSON; the answer's citations must survive that last hop in
+    /// the visitor's shape (title + `provenance.source_url`, nothing else), and an answer that cited no
+    /// document must not grow an empty `citations` key.
+    #[test]
+    fn a_core_answered_body_carries_the_public_citations() {
+        let body = answer_body(
+            "answered",
+            Some("Here are the steps".into()),
+            None,
+            Some("c-1".into()),
+            Some("t".into()),
+            vec![
+                json!({"title": "Remote access troubleshooting", "excerpt": "customer data"}),
+                json!({"title": "Runsheet", "provenance": {"source_url": "https://shop.example/runsheet"}}),
+                json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
+                json!({}),
+            ],
+        );
+        assert_eq!(body["status"], "answered");
+        assert_eq!(body["text"], "Here are the steps");
+        assert_eq!(body["conversation_id"], "c-1");
+        assert_eq!(
+            body["citations"],
+            json!([
+                {"title": "Remote access troubleshooting"},
+                {"title": "Runsheet", "provenance": {"source_url": "https://shop.example/runsheet"}},
+                {"title": "Fork bomb"},
+            ])
+        );
+        assert!(!body.to_string().contains("excerpt"), "{body}");
+        let none = answer_body("queued", None, None, None, None, Vec::new());
+        assert!(none.get("citations").is_none(), "{none}");
     }
 
     #[tokio::test]
@@ -2828,12 +2999,11 @@ mod tests {
         assert!(!s.contains("citations"), "{s}");
     }
 
-    /// The empty case when sources are present but none survives `public_citations` (platform-only hits carry
-    /// `provenance: null`, and a non-http(s) URL is unfollowable): the done frame is `{}`, never `{"citations":[]}`.
-    /// This is the exact disagreement the stream and non-stream paths had — the stream checked emptiness before
-    /// filtering.
+    /// A source whose URL cannot be followed is still a source: `public_citations` keeps the document's title
+    /// and drops only the unfollowable URL (a non-http(s) scheme or `provenance: null`). The done frame names
+    /// those documents rather than falling back to `{}`, so the visitor can see what the answer cited.
     #[tokio::test]
-    async fn an_answer_whose_sources_are_all_unfollowable_ends_with_an_empty_done() {
+    async fn an_answer_whose_sources_are_all_unfollowable_keeps_their_titles() {
         use futures_util::StreamExt;
         use http_body_util::BodyExt;
 
@@ -2855,9 +3025,15 @@ mod tests {
             .to_bytes();
         let s = String::from_utf8_lossy(&body);
         assert!(s.contains("event: done"), "{s}");
-        assert!(s.contains("{}"), "sources present but none followable: {s}");
+        assert!(s.contains(r#""title":"Fork bomb""#), "{s}");
+        assert!(s.contains(r#""title":"Platform hit""#), "{s}");
+        assert!(s.contains(r#""title":"No url at all""#), "{s}");
         assert!(
-            !s.contains("citations"),
+            !s.contains("javascript:"),
+            "an unfollowable URL is not on the wire: {s}"
+        );
+        assert!(
+            !s.contains(r#""citations":[]"#),
             "no empty citations array on the wire: {s}"
         );
     }

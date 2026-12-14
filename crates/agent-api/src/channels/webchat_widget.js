@@ -17,9 +17,6 @@
  * a "Sign in" button (the binding's sign_in_url). `window.nonagenticChat.reset({identify})` drops the session and the
  * conversation and opens a fresh anonymous one (`identify: true` asks the host again); a `sign_in` event from the
  * agent shows the same button.
- * A demo binding (`identity.mode` `demo`): the page sets `window.nonagenticChat.persona` to one of the binding's
- * allow-listed persona keys (a slug, never an email); it is sent once per session open and a stored conversation
- * opened under a different persona is dropped. A binding that is not in demo mode ignores it.
  * Message text is only ever set with textContent: answers render a small markdown subset (paragraphs, lists, **bold**,
  * *italic*, `code`, https links) built from DOM nodes, never parsed as HTML.
  * SW-9 attachments: as soon as a session exists a paperclip attaches up to 3 photos or PDFs. Before the conversation
@@ -132,7 +129,6 @@
             pending: pending,
             identified: s.identified === true,
             name: null,
-            persona: typeof s.persona === "string" && /^[a-z0-9-]{1,32}$/.test(s.persona) ? s.persona : null,
             signIn: typeof s.signIn === "string" && s.signIn.length <= 2048 ? s.signIn : null,
             needSignIn: s.needSignIn === true
           };
@@ -154,19 +150,9 @@
       pending: null,
       identified: false,
       name: null,
-      persona: null,
       signIn: null,
       needSignIn: false
     };
-  }
-
-  /* The host's demo persona for this page run: `window.nonagenticChat.persona`, a slug key on a binding
-   * whose identity mode allows it. It names a row in the binding's allow-list, never a customer value;
-   * a binding that is not in demo mode ignores it. */
-  function configuredPersona() {
-    var cfg = window.nonagenticChat;
-    var p = cfg && cfg.persona;
-    return typeof p === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(p) ? p : null;
   }
 
   /* The customer's first name for the greeting: text only, <= 40 chars. */
@@ -514,9 +500,12 @@
     head.textContent = "Sources";
     box.appendChild(head);
     for (var i = 0; i < citations.length; i++) {
-      var a = el("a", "source", { href: citations[i].url, target: "_blank", rel: "noopener noreferrer" });
-      a.textContent = citations[i].title;
-      box.appendChild(a);
+      var c = citations[i];
+      var item = c.url
+        ? el("a", "source", { href: c.url, target: "_blank", rel: "noopener noreferrer" })
+        : el("span", "source");
+      item.textContent = c.title;
+      box.appendChild(item);
     }
     return box;
   }
@@ -918,7 +907,8 @@
 
   function applySignIn() {
     var href = state.needSignIn ? signInHref(state.signIn) : null;
-    signBox.hidden = !state.needSignIn;
+    /* A signed-in customer is never asked to sign in: a stored or raced needSignIn must not outlive identification. */
+    signBox.hidden = !state.needSignIn || state.identified;
     signText.textContent = state.needSignIn ? SIGN_IN_TEXT : "";
     signLink.hidden = !href;
     if (href) signLink.setAttribute("href", href);
@@ -973,16 +963,20 @@
     scrollDown();
   }
 
-  /* The answer's citations: only an http(s) title+URL pair is kept (never a script URL, never more than 20). */
+  /* The sources a reply cites: a title (<= 300) plus, only when it is an http(s) one, its URL. A tenant document
+     with no published page keeps its title and is shown unlinked. */
   function cleanCitations(list) {
     if (!Array.isArray(list)) return [];
     var out = [];
     for (var i = 0; i < list.length && out.length < 20; i++) {
       var c = list[i];
-      var url = c && c.provenance && typeof c.provenance.source_url === "string" ? c.provenance.source_url : "";
-      if (!/^https?:\/\//i.test(url)) continue;
-      var title = typeof c.title === "string" && c.title ? c.title.slice(0, 300) : url;
-      out.push({ title: title, url: url });
+      if (!c || typeof c !== "object") continue;
+      var url = c.provenance && typeof c.provenance.source_url === "string" ? c.provenance.source_url : "";
+      var ok = /^https?:\/\//i.test(url);
+      var title = typeof c.title === "string" && c.title ? c.title.slice(0, 300) : "";
+      if (!title && ok) title = url;
+      if (!title) continue;
+      out.push({ title: title, url: ok ? url : "" });
     }
     return out;
   }
@@ -1175,6 +1169,8 @@
       receive(d.text, d.kind === "csat_request", d.name, files);
     });
     events.addEventListener("sign_in", function (e) {
+      /* a signed-in customer is never prompted, and never told to sign in */
+      if (state.identified) return;
       var d = null;
       try {
         d = JSON.parse(e.data);
@@ -1270,6 +1266,50 @@
       opening = p;
     }
     return opening;
+  }
+
+  /* A reload keeps the session token but never the customer's name (it is not stored). Ask the edge for the
+   * session's own state so an identified visitor keeps the name greeting: no assertion is re-minted and nothing
+   * new is stored. A session the platform no longer admits is dropped, so the visitor starts clean. */
+  var restoring = false;
+  async function restoreSession() {
+    if (restoring || !state.session) return;
+    restoring = true;
+    try {
+      var res = await fetch(SESSIONS, {
+        method: "POST",
+        mode: "cors",
+        credentials: "omit",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ widget_key: key, session: state.session })
+      });
+      if (res.status === 401 || res.status === 403) {
+        reset();
+        return;
+      }
+      if (!res.ok) return;
+      var j = null;
+      try {
+        j = await res.json();
+      } catch (e) {
+        j = null;
+      }
+      /* a session opened while this was in flight is newer than the answer */
+      if (!j || typeof j.session_token !== "string" || j.session_token !== state.session) return;
+      state.display = cleanDisplay(j.display);
+      state.csat = j.csat_enabled !== false;
+      state.attach = j.attachments !== false;
+      state.identified = j.identified === true;
+      state.name = state.identified ? cleanName(j.greeting_name) : null;
+      state.signIn = typeof j.sign_in_url === "string" && signInHref(j.sign_in_url) ? j.sign_in_url : null;
+      save();
+      applyDisplay();
+      render();
+    } catch (e) {
+      /* offline: the conversation is still restored; the name returns on the next load */
+    } finally {
+      restoring = false;
+    }
   }
 
   /* B7: the host's assertion for the signed-in customer, or null. Asked per session open, held in a local only. */
@@ -1424,33 +1464,6 @@
 
   async function openSession(token, ctx) {
     ctx = ctx || {};
-    var persona = configuredPersona();
-    if (state.persona !== persona) {
-      /* the page's demo persona changed since the stored conversation: that session was opened as another
-       * customer, so the conversation is dropped; the visitor id (and an unsent draft) stays */
-      epoch += 1;
-      closeEvents();
-      seen = {};
-      state.conv = null;
-      state.token = null;
-      state.session = null;
-      state.messages = [];
-      state.pending = null;
-      state.identified = false;
-      state.name = null;
-      state.signIn = null;
-      state.needSignIn = false;
-      state.persona = persona;
-      chips.forEach(function (c) {
-        c.cancelled = true;
-        if (c.xhr) c.xhr.abort();
-      });
-      chips = [];
-      dropBlobs();
-      renderChips();
-      save();
-      render();
-    }
     var ep = epoch;
     var res;
     try {
@@ -1462,8 +1475,7 @@
         body: JSON.stringify({
           widget_key: key,
           turnstile_token: token || undefined,
-          customer_assertion: ctx.assertion || undefined,
-          demo_persona: persona || undefined
+          customer_assertion: ctx.assertion || undefined
         })
       });
     } catch (e) {
@@ -1719,6 +1731,7 @@
     applyDisplay();
     if (state.open) setOpen(true, true);
     else render();
+    restoreSession();
     resume();
   }
   if (document.body) mount();

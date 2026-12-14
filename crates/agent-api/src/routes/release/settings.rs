@@ -4,8 +4,11 @@
 //! - `GET /api/jobs/{job}/settings` — any member: `JobSettingsView {base, override, effective, draft_rev}`. `base` =
 //!   the settings of the bundle the job's DRAFT selection compiles to (null while there is no selection or it does
 //!   not compile); `override` = the job's `job_setting_override` rows (null = hidden).
-//! - `PUT /api/jobs/{job}/settings` `{<key>: string | null}` — `job_designer`: one draft write per key (kind
-//!   `setting`, page J13); 422 `unknown_setting`, `invalid_body`. The value is stored trimmed; null hides the base.
+//! - `PUT /api/jobs/{job}/settings` `{<key>: string | boolean | null}` — `job_designer`. A [`SETTING_KEYS`] value is
+//!   one draft write (kind `setting`, page J13): stored trimmed; null hides the base. A
+//!   [`JOB_ROW_SETTING_KEYS`] value (`caller_instructions`) is an operational switch written to `jobs.settings`
+//!   live, never the draft: it takes `true`/`false` (JSON or the strings `"true"`/`"false"`). 422 `unknown_setting`,
+//!   `invalid_body`.
 //! - `DELETE /api/jobs/{job}/settings/{key}` — `job_designer`: back to the release value through
 //!   `release::overlay::refine(Op::Revert, job_setting)` (open conflicts of the setting are decided `reverted` and
 //!   linked to the ledger row); 409 `nothing_to_revert`, 422 `unknown_setting`.
@@ -34,7 +37,7 @@ use crate::platform::templates::TemplatePin;
 use crate::release::compile::{CompileError, TemplateCompiler};
 use crate::release::hash::bundle_hash;
 use crate::release::overlay::{self, Op};
-use crate::release::targets::SETTING_KEYS;
+use crate::release::targets::{JOB_ROW_SETTING_KEYS, SETTING_KEYS};
 use crate::state::AppState;
 use crate::tenancy::{JobCtx, JobMember, JobRequires, role};
 
@@ -201,16 +204,49 @@ async fn job_settings_view(
     Ok(Json(v))
 }
 
+/// A [`SETTING_KEYS`] value: the string it carries, or `None` for the JSON null that hides the base. Any other JSON
+/// type is the endpoint's `invalid_body` (the value is a string or null). The text is not trimmed here; the caller
+/// stores it trimmed.
+fn setting_text<'a>(key: &str, v: &'a Value) -> ApiResult<Option<&'a str>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        _ => Err(ApiError::Unprocessable(
+            "invalid_body",
+            format!("{key} is a string or null."),
+        )),
+    }
+}
+
+/// A [`JOB_ROW_SETTING_KEYS`] value: strictly `true`/`false`, as a JSON boolean or the strings `"true"`/`"false"`
+/// (trimmed, the endpoint's convention for a value that arrives as text). Anything else — including null — is
+/// `invalid_body`; the runtime reader treats an absent key and `false` alike (`crate::interaction::apikeys::by_key`).
+fn job_row_setting_bool(key: &str, v: &Value) -> ApiResult<bool> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::String(s) if s.trim() == "true" => Ok(true),
+        Value::String(s) if s.trim() == "false" => Ok(false),
+        _ => Err(ApiError::Unprocessable(
+            "invalid_body",
+            format!("{key} is true or false."),
+        )),
+    }
+}
+
 /// Refuse the whole patch before any write (fixture: every key is checked first).
-fn check_patch(patch: &BTreeMap<String, Option<String>>) -> ApiResult<()> {
+fn check_patch(patch: &BTreeMap<String, Value>) -> ApiResult<()> {
     for (k, v) in patch {
+        if JOB_ROW_SETTING_KEYS.contains(&k.as_str()) {
+            job_row_setting_bool(k, v)?;
+            continue;
+        }
         if !SETTING_KEYS.contains(&k.as_str()) {
             return Err(ApiError::Unprocessable(
                 "unknown_setting",
                 format!("No setting “{k}”."),
             ));
         }
-        if let Some(v) = v {
+        if let Some(v) = setting_text(k, v)? {
             if v.trim().is_empty() {
                 return Err(ApiError::Unprocessable(
                     "invalid_body",
@@ -231,7 +267,7 @@ fn check_patch(patch: &BTreeMap<String, Option<String>>) -> ApiResult<()> {
 async fn save_job_setting_override(
     JobRequires(j, _): JobRequires<role::JobDesigner>,
     State(st): State<AppState>,
-    ApiJson(patch): ApiJson<BTreeMap<String, Option<String>>>,
+    ApiJson(patch): ApiJson<BTreeMap<String, Value>>,
 ) -> ApiResult<Json<Value>> {
     check_patch(&patch)?;
     let jr = job_ref(&j);
@@ -240,19 +276,36 @@ async fn save_job_setting_override(
     lock_job(&mut tx, jr.id).await?;
     // an override never changes the draft bundle, so these bases also serve the view below
     let bases = draft_bases(&mut tx, st.compiler.as_ref(), &jr).await?;
-    for (k, v) in patch {
+    for (k, raw) in &patch {
+        // A job-row switch (`caller_instructions`): live on `jobs.settings`, never a draft write. `true` opts in;
+        // `false` clears the key so the row is back to its default/absent state. Other settings keys are untouched.
+        if JOB_ROW_SETTING_KEYS.contains(&k.as_str()) {
+            let on = job_row_setting_bool(k, raw)?;
+            let (job_id, key) = (jr.id, k.clone());
+            sqlx::query(
+                "UPDATE jobs SET settings = CASE WHEN $2 THEN settings || jsonb_build_object($3, true) \
+                    ELSE settings - $3 END, updated_at = clock_timestamp() WHERE id = $1",
+            )
+            .bind(job_id)
+            .bind(on)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+            continue;
+        }
+        let v = setting_text(k, raw)?;
         let label = match v {
             None => format!("Setting {k} hidden"),
             Some(_) => format!("Setting {k} changed"),
         };
-        let base_hash = base_of(&bases, &k).map(setting_hash).transpose()?;
+        let base_hash = base_of(&bases, k).map(setting_hash).transpose()?;
         let value = v.map(|s| s.trim().to_string());
         let (job_id, key, by) = (jr.id, k.clone(), j.t.caller.sub.clone());
         let w = DraftWrite {
             area: "settings",
             page: "J13",
             kind: "setting",
-            r#ref: key_ref(k),
+            r#ref: key_ref(k.clone()),
             label: Label::Now(label),
         };
         design::track::<(), _>(&mut tx, &st.design, &j, w, move |c| {
@@ -494,24 +547,38 @@ mod tests {
 
     #[test]
     fn a_patch_is_checked_before_any_write() {
-        let patch = |k: &str, v: Option<&str>| {
+        let patch = |k: &str, v: Value| {
             let mut p = BTreeMap::new();
-            p.insert(k.to_string(), v.map(str::to_string));
+            p.insert(k.to_string(), v);
             p
         };
-        assert!(check_patch(&patch("actor", Some("care"))).is_ok());
-        assert!(check_patch(&patch("actor", None)).is_ok());
+        assert!(check_patch(&patch("actor", json!("care"))).is_ok());
+        assert!(check_patch(&patch("actor", Value::Null)).is_ok());
+        assert!(check_patch(&patch("caller_instructions", json!(true))).is_ok());
+        assert!(check_patch(&patch("caller_instructions", json!("false"))).is_ok());
         assert!(matches!(
-            check_patch(&patch("tone", None)),
+            check_patch(&patch("tone", Value::Null)),
             Err(ApiError::Unprocessable("unknown_setting", _))
         ));
         assert!(matches!(
-            check_patch(&patch("actor", Some("  "))),
+            check_patch(&patch("actor", json!("  "))),
+            Err(ApiError::Unprocessable("invalid_body", _))
+        ));
+        assert!(matches!(
+            check_patch(&patch("actor", json!(7))),
+            Err(ApiError::Unprocessable("invalid_body", _))
+        ));
+        assert!(matches!(
+            check_patch(&patch("caller_instructions", json!("maybe"))),
+            Err(ApiError::Unprocessable("invalid_body", _))
+        ));
+        assert!(matches!(
+            check_patch(&patch("caller_instructions", Value::Null)),
             Err(ApiError::Unprocessable("invalid_body", _))
         ));
         let long = "x".repeat(MAX_SETTING_LEN + 1);
         assert!(matches!(
-            check_patch(&patch("actor", Some(long.as_str()))),
+            check_patch(&patch("actor", json!(long.as_str()))),
             Err(ApiError::Unprocessable("invalid_body", _))
         ));
     }

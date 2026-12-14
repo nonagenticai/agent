@@ -132,6 +132,11 @@ pub struct Config {
     /// `KEYCLOAK_CLIENT_ID`: the web client a PERSON token must have been issued to (`azp`). Default
     /// `KEYCLOAK_AUDIENCE`. Without it, another portal app's token (fullScopeAllowed) would be accepted.
     pub keycloak_client_id: String,
+    /// `KEYCLOAK_SERVICE_CLIENT_IDS` (default empty): extra confidential clients whose service-account tokens
+    /// act as a tenant MEMBER on the person path (first-party machine callers). The tenant membership still comes
+    /// from the `users` row keyed by the token's `sub`, and the token must still carry `aud` = audience. Empty
+    /// keeps the person path pinned to `keycloak_client_id`.
+    pub keycloak_service_client_ids: Vec<String>,
     pub keycloak_jwks_url: String,
     /// `KEYCLOAK_TRUSTED_ISSUERS`: every issuer whose tokens verify (exact strings, no trailing `/`). Default
     /// `[KEYCLOAK_ISSUER]`; always contains `keycloak_issuer`. `keycloak_jwks_url` is the JWKS of `keycloak_issuer`;
@@ -988,6 +993,12 @@ impl Config {
             Mode::Api => trimmed("KEYCLOAK_CLIENT_ID").unwrap_or_else(|| keycloak_audience.clone()),
             Mode::Runner => keycloak_audience.clone(),
         };
+        let keycloak_service_client_ids = match mode {
+            Mode::Api => trimmed("KEYCLOAK_SERVICE_CLIENT_IDS")
+                .map(|v| split_list(&v))
+                .unwrap_or_default(),
+            Mode::Runner => Vec::new(),
+        };
         let issuers = match mode {
             Mode::Api => issuers_from(&trimmed, &keycloak_issuer)?,
             Mode::Runner => Issuers {
@@ -1140,6 +1151,7 @@ impl Config {
             keycloak_issuer,
             keycloak_audience,
             keycloak_client_id,
+            keycloak_service_client_ids,
             keycloak_trusted_issuers: issuers.trusted,
             keycloak_service_only_realms: issuers.service_only_realms,
             internal_bind,

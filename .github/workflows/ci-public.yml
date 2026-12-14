@@ -105,8 +105,9 @@ jobs:
       - name: start Postgres 19 (scratch server) and its roles
         run: |
           set -euo pipefail
-          # Pull with bounded retry: the Docker Hub registry gateway intermittently returns
-          # 504, and a transient pull failure must not redden a required check.
+          # Pull through mirror.gcr.io: Docker Hub's anonymous pull limit is shared across a
+          # GitHub-hosted runner pool's egress IP and has reddened this job (`toomanyrequests`).
+          # The mirror serves the same images without that quota; the retry stays for its 504s.
           pull_with_retry() {
             local image="$1" attempt delay
             for attempt in 1 2 3; do
@@ -123,12 +124,12 @@ jobs:
             echo "docker pull $image failed after 3 attempts" >&2
             return 1
           }
-          pull_with_retry postgres:19
+          pull_with_retry mirror.gcr.io/library/postgres:19
           docker run -d --rm --name ci-pg \
             -e POSTGRES_PASSWORD=postgres \
             --shm-size=1g \
             -p 127.0.0.1:5432:5432 \
-            postgres:19 -c fsync=off
+            mirror.gcr.io/library/postgres:19 -c fsync=off
           for _ in $(seq 1 60); do
             docker exec ci-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
             sleep 1
@@ -173,8 +174,8 @@ jobs:
       # registry, which does not exist here.
       TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
       REDIS_URL: redis://127.0.0.1:6379/
-      PG_IMAGE: postgres:19
-      REDIS_IMAGE: library/redis:8.10.1-alpine
+      PG_IMAGE: mirror.gcr.io/library/postgres:19
+      REDIS_IMAGE: mirror.gcr.io/library/redis:8.10.1-alpine
     steps:
       - uses: actions/checkout@v7
 
@@ -211,8 +212,9 @@ jobs:
       - name: start Postgres 19 and Redis
         run: |
           set -euo pipefail
-          # Pull with bounded retry: the Docker Hub registry gateway intermittently returns
-          # 504, and a transient pull failure must not redden a required check.
+          # Pull through mirror.gcr.io: Docker Hub's anonymous pull limit is shared across a
+          # GitHub-hosted runner pool's egress IP and has reddened this job (`toomanyrequests`).
+          # The mirror serves the same images without that quota; the retry stays for its 504s.
           pull_with_retry() {
             local image="$1" attempt delay
             for attempt in 1 2 3; do

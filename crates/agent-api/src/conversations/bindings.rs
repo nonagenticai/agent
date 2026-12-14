@@ -1261,8 +1261,7 @@ async fn create_test_session(
     };
     match identity.mode {
         IdentityMode::Off => return Err(not_configured()),
-        // a demo binding states its own allow-listed personas, and core holds no private key for ES256
-        IdentityMode::Es256 | IdentityMode::Demo => {
+        IdentityMode::Es256 => {
             return Err(ApiError::Conflict(
                 "identity_mode_not_hs256",
                 "Testing as a customer needs the HS256 identity mode.".into(),
