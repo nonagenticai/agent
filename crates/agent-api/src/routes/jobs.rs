@@ -977,16 +977,13 @@ async fn repoint(
         (Some(l), Some(v)) => Some(format!("{l}@v{v}")),
         _ => None,
     };
-    sqlx::query(
-        "UPDATE jobs SET pins = $2, template_layer = $3, template_version = $4, \
-                         draft_rev = draft_rev + 1, updated_at = now() WHERE id = $1",
-    )
-    .bind(j.job_id)
-    .bind(&tag.pins)
-    .bind(&tag.layer)
-    .bind(tag.version)
-    .execute(&mut *tx)
-    .await?;
+    // D54: the selection is the `selection` design kind — written through design::track so the ledger row is
+    // recorded (the antidrift gate). The pins and the template pointer move in the same closure: one stack move,
+    // one ledger row.
+    let jr = crate::design::JobRef {
+        id: j.job_id,
+        key: j.job_key.clone(),
+    };
     let old_selection: Option<Value> =
         sqlx::query_scalar("SELECT selection FROM job_target WHERE tenant_id = $1 AND job_id = $2")
             .bind(tenant)
@@ -995,52 +992,113 @@ async fn repoint(
             .await?
             .flatten();
     let new_selection = serde_json::to_value(&sel).map_err(|e| ApiError::Internal(e.into()))?;
-    sqlx::query(
-        "INSERT INTO job_target (tenant_id, job_id, selection, updated_by, updated_at) \
-         VALUES ($1, $2, $3, $4, now()) \
-         ON CONFLICT (tenant_id, job_id) DO UPDATE \
-            SET selection = EXCLUDED.selection, updated_by = EXCLUDED.updated_by, \
-                updated_at = EXCLUDED.updated_at",
-    )
-    .bind(tenant)
-    .bind(j.job_id)
-    .bind(&new_selection)
-    .bind(&actor.id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO job_target_history (tenant_id, job_id, actor, change, old, new) \
-         VALUES ($1, $2, $3, 'repoint', $4, $5)",
-    )
-    .bind(tenant)
-    .bind(j.job_id)
-    .bind(&actor.id)
-    .bind(&old_selection)
-    .bind(&new_selection)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE template_upgrade_request SET status = 'withdrawn' \
-          WHERE tenant_id = $1 AND job_id = $2 AND status = 'open'",
-    )
-    .bind(tenant)
-    .bind(j.job_id)
-    .execute(&mut *tx)
-    .await?;
-
-    let jr = crate::design::JobRef {
-        id: j.job_id,
-        key: j.job_key.clone(),
+    let template_to = format!("{}@v{}", tag.layer, tag.version);
+    let w = crate::design::DraftWrite {
+        area: "selection",
+        page: "J14",
+        kind: "selection",
+        r#ref: crate::design::DraftRef::new(),
+        label: crate::design::Label::Now(format!("Template repointed to {template_to}")),
     };
-    crate::knowledge::kinds::materialise_from_template(&mut tx, &jr, &pins, Some(&sel)).await?;
+    let (
+        tenant_id,
+        job_id,
+        pins_json,
+        layer,
+        version,
+        new_sel,
+        old_sel,
+        by,
+        kind_jr,
+        kind_pins,
+        kind_sel,
+    ) = (
+        tenant,
+        j.job_id,
+        tag.pins.clone(),
+        tag.layer.clone(),
+        tag.version,
+        new_selection.clone(),
+        old_selection.clone(),
+        actor.id.clone(),
+        jr.clone(),
+        pins.clone(),
+        sel.clone(),
+    );
+    let tracked = crate::design::track::<(), _>(&mut tx, &st.design, &j, w, move |c| {
+        Box::pin(async move {
+            sqlx::query(
+                "UPDATE jobs SET pins = $2, template_layer = $3, template_version = $4, \
+                                 updated_at = now() WHERE id = $1",
+            )
+            .bind(job_id)
+            .bind(&pins_json)
+            .bind(&layer)
+            .bind(version)
+            .execute(&mut *c)
+            .await?;
+            sqlx::query(
+                "INSERT INTO job_target (tenant_id, job_id, selection, updated_by, updated_at) \
+                 VALUES ($1, $2, $3, $4, now()) \
+                 ON CONFLICT (tenant_id, job_id) DO UPDATE \
+                    SET selection = EXCLUDED.selection, updated_by = EXCLUDED.updated_by, \
+                        updated_at = EXCLUDED.updated_at",
+            )
+            .bind(tenant_id)
+            .bind(job_id)
+            .bind(&new_sel)
+            .bind(&by)
+            .execute(&mut *c)
+            .await?;
+            sqlx::query(
+                "INSERT INTO job_target_history (tenant_id, job_id, actor, change, old, new) \
+                 VALUES ($1, $2, $3, 'repoint', $4, $5)",
+            )
+            .bind(tenant_id)
+            .bind(job_id)
+            .bind(&by)
+            .bind(&old_sel)
+            .bind(&new_sel)
+            .execute(&mut *c)
+            .await?;
+            sqlx::query(
+                "UPDATE template_upgrade_request SET status = 'withdrawn' \
+                  WHERE tenant_id = $1 AND job_id = $2 AND status = 'open'",
+            )
+            .bind(tenant_id)
+            .bind(job_id)
+            .execute(&mut *c)
+            .await?;
+            crate::knowledge::kinds::materialise_from_template(
+                &mut *c,
+                &kind_jr,
+                &kind_pins,
+                Some(&kind_sel),
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await?;
+    // the selection may be identical across templates: the revision still moves so old saved tests go stale
+    if tracked.change.is_none() {
+        sqlx::query("UPDATE jobs SET draft_rev = draft_rev + 1 WHERE id = $1")
+            .bind(j.job_id)
+            .execute(&mut *tx)
+            .await?;
+        crate::runtime::design::nudge_on_commit(
+            &mut tx,
+            &[j.job_id],
+            crate::runtime::scope::Env::Test,
+        )
+        .await?;
+    }
     sqlx::query("SELECT agent_job_baseline_reset($1, $2)")
         .bind(tenant)
         .bind(j.job_id)
         .execute(&mut *tx)
         .await?;
     crate::design::ensure_baseline(&mut tx, &st.design, &jr).await?;
-    crate::runtime::design::nudge_on_commit(&mut tx, &[j.job_id], crate::runtime::scope::Env::Test)
-        .await?;
     audit::record(
         &mut tx,
         &actor,
