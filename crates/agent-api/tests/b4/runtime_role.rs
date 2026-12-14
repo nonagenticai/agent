@@ -342,6 +342,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "job_tool_policy", "", "SELECT"),
     // 0278 (web presence): conversation export target and outbox
     ("table", "conversation_export_target", "", "SELECT"),
+    ("table", "conversation_export_seq", "", "USAGE"),
     ("table", "conversation_export_outbox", "", "SELECT"),
     ("table", "conversation_export_outbox", "", "INSERT"),
     ("table", "conversation_export_outbox", "", "UPDATE"),

@@ -106,7 +106,6 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION agent_claim_conversation_export(integer, integer) TO agent_app;
-GRANT EXECUTE ON FUNCTION agent_claim_conversation_export(integer, integer) TO agent_runtime;
 
 
 CREATE OR REPLACE FUNCTION agent_tenant_tables() RETURNS text[]
