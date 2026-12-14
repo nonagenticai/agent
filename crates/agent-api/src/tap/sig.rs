@@ -247,6 +247,7 @@ fn raw_path_query(target_uri: &str) -> (String, String) {
     let query_pos = target_uri[after..].find('?').map(|i| i + after);
     let path = match (path_pos, query_pos) {
         (Some(p), Some(q)) if p < q => target_uri[p..q].to_string(),
+        (Some(p), None) => target_uri[p..].to_string(),
         _ => "/".to_string(),
     };
     let query = match query_pos {
