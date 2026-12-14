@@ -286,8 +286,25 @@
 
   var host = el("div", null, { "data-nonagentic-webchat": key });
   var shadow = host.attachShadow ? host.attachShadow({ mode: "open" }) : host;
-  var style = document.createElement("style");
-  style.textContent = CSS;
+  /* CSP-safe styling: a constructable stylesheet lives in CSSOM (not gated by style-src), so a strict
+     host page (style-src 'self') still renders the widget. Fall back to a <style> element only where
+     adoptedStyleSheets is unavailable (or replaceSync throws). */
+  var style = null;
+  var adopted = false;
+  try {
+    if (typeof CSSStyleSheet === "function" && shadow && "adoptedStyleSheets" in shadow) {
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS);
+      shadow.adoptedStyleSheets = [sheet];
+      adopted = true;
+    }
+  } catch (e) {
+    adopted = false;
+  }
+  if (!adopted) {
+    style = document.createElement("style");
+    style.textContent = CSS;
+  }
   var root = el("div", "root");
 
   var panelId = "nwc-panel";
@@ -380,7 +397,7 @@
   panel.appendChild(live);
   root.appendChild(launcher);
   root.appendChild(panel);
-  shadow.appendChild(style);
+  if (style) shadow.appendChild(style);
   shadow.appendChild(root);
 
   // ---- rendering ------------------------------------------------------------------------------------------------

@@ -64,9 +64,9 @@ fn header_safe(t: &str) -> bool {
 #[derive(Clone)]
 pub struct McpCredentials {
     licence_token: String,
-    binding_token: String,
+    binding_token: Option<String>,
     licence: HeaderValue,
-    binding: HeaderValue,
+    binding: Option<HeaderValue>,
     /// When the earlier of the two tokens expires.
     pub expires: Instant,
 }
@@ -90,9 +90,27 @@ impl McpCredentials {
         binding.set_sensitive(true);
         Ok(Self {
             licence_token: licence_token.to_string(),
-            binding_token: binding_token.to_string(),
+            binding_token: Some(binding_token.to_string()),
             licence,
-            binding,
+            binding: Some(binding),
+            expires,
+        })
+    }
+
+    /// A builtin-surface credential: `X-Tenant-Id: Bearer <agent licence>` and NO binding header.
+    pub fn new_builtin(licence_token: &str, expires: Instant) -> Result<Self> {
+        anyhow::ensure!(
+            header_safe(licence_token),
+            "the mcp licence token is empty or not header-safe"
+        );
+        let mut licence = HeaderValue::from_str(&format!("Bearer {licence_token}"))
+            .context("the mcp licence token is not header-safe")?;
+        licence.set_sensitive(true);
+        Ok(Self {
+            licence_token: licence_token.to_string(),
+            binding_token: None,
+            licence,
+            binding: None,
             expires,
         })
     }
@@ -101,20 +119,18 @@ impl McpCredentials {
         &self.licence_token
     }
 
-    /// The tenant's MCP binding token. Never log it.
+    /// The tenant's MCP binding token (`""` on a builtin credential, which carries none). Never log it.
     pub fn binding_token(&self) -> &str {
-        &self.binding_token
+        self.binding_token.as_deref().unwrap_or("")
     }
 
-    /// `X-Tenant-Id: Bearer <licence>` and `X-MCP-Binding: <token>`, ready to send.
-    pub fn headers(&self) -> [(HeaderName, HeaderValue); 2] {
-        [
-            (HeaderName::from_static(TENANT_HEADER), self.licence.clone()),
-            (
-                HeaderName::from_static(BINDING_HEADER),
-                self.binding.clone(),
-            ),
-        ]
+    /// `X-Tenant-Id: Bearer <licence>`, plus `X-MCP-Binding: <token>` when the credential has a binding.
+    pub fn headers(&self) -> Vec<(HeaderName, HeaderValue)> {
+        let mut out = vec![(HeaderName::from_static(TENANT_HEADER), self.licence.clone())];
+        if let Some(binding) = &self.binding {
+            out.push((HeaderName::from_static(BINDING_HEADER), binding.clone()));
+        }
+        out
     }
 
     /// `headers` with this tenant's two headers set, and no `Authorization`: these calls carry no shared identity.

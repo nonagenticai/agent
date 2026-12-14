@@ -35,6 +35,9 @@ use crate::upstream::Auth;
 /// (1_200_000 ms): a render is ~85 s, and the host serves one at a time for the
 /// whole estate, so the budget must cover the queue ahead of this call as well.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1200;
+/// A generic conveyor action call timeout (the transcript export actions answer quickly).
+const CONVEYOR_ACTION_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// The `documents.create` timeout: an upload, comfortably shorter than a render (but not tiny for a 10 MiB body).
 pub const DOCUMENTS_TIMEOUT: Duration = Duration::from_secs(120);
 /// The largest image the conveyor accepts (decoded bytes), matching the action's own cap.
@@ -271,6 +274,56 @@ impl ConveyorClient {
                     "the conveyor answered no readable document id".into(),
                 )
             })
+    }
+
+    /// Invoke one registered conveyor action with this tenant's licence bearer. The answer is the
+    /// action's JSON body (`{"output": ...}`); an `Idempotency-Key` is sent when given.
+    pub async fn invoke_action(
+        &self,
+        action: &str,
+        input: Value,
+        idempotency_key: Option<&str>,
+    ) -> ApiResult<Value> {
+        let mut req = self
+            .auth()
+            .apply(
+                self.http
+                    .post(self.url(&format!("/api/actions/{action}/invocations"))),
+            )
+            .timeout(CONVEYOR_ACTION_TIMEOUT)
+            .json(&json!({ "input": input }));
+        if let Some(key) = idempotency_key {
+            req = req.header("idempotency-key", key);
+        }
+        let resp = crate::observability::upstream_http(NAME, "action".into(), req.send())
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    upstream = NAME,
+                    action,
+                    timeout = e.is_timeout(),
+                    connect = e.is_connect(),
+                    "conveyor action call failed"
+                );
+                ApiError::BadGateway(
+                    "conveyor_unavailable",
+                    "The conveyor could not be reached.".into(),
+                )
+            })?;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            let code = body
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or("conveyor_action_refused");
+            let detail = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("the conveyor refused the action");
+            return Err(ApiError::BadGateway(code.to_owned(), detail.to_owned()));
+        }
+        Ok(body)
     }
 
     /// Render document `document` to SVG.
