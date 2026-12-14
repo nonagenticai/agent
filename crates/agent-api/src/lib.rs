@@ -40,6 +40,7 @@ pub mod page;
 pub mod party;
 pub mod platform;
 pub mod platform_db;
+pub mod poppy;
 pub mod providers;
 pub mod provision;
 pub mod readiness;
