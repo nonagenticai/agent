@@ -582,6 +582,11 @@ impl HttpMcp {
         }
     }
 
+    /// The configured platform MCP endpoint (`MCP_URL`).
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     /// `GET {server}/api/health` (the public path of the server's caller contract: `MCP_URL` without its trailing
     /// `/mcp`), 5 s at most. An error for a transport failure or a non-2xx answer.
     pub async fn health(&self) -> Result<()> {

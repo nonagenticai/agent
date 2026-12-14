@@ -69,6 +69,12 @@ impl McpTransport {
         self
     }
 
+    /// Whether `base_url` names the platform MCP server itself (as opposed to an external MCP server,
+    /// e.g. the conveyor's own `/mcp`): only then does `licence_bearer` mean the builtin surface.
+    pub fn is_platform_url(&self, base_url: &str) -> bool {
+        base_url.trim_end_matches('/') == self.client.url().trim_end_matches('/')
+    }
+
     fn builtin_client(&self) -> Result<&Arc<HttpMcp>, OpError> {
         self.builtin.as_ref().ok_or_else(|| {
             OpError::new(

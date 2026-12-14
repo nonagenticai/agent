@@ -370,7 +370,12 @@ async fn call_rendered(
         secret,
     };
     let timeout = Duration::from_millis(op.timeout_ms.clamp(100, 30_000));
-    if kind == TransportKind::Mcp && tpl.auth_kind == AuthKind::LicenceBearer {
+    if kind == TransportKind::Mcp
+        && tpl.auth_kind == AuthKind::LicenceBearer
+        && connectors
+            .mcp()
+            .is_some_and(|m| m.is_platform_url(&target.base_url))
+    {
         // The platform MCP server's builtin surface: the tenant's `agent` licence, no binding
         // (nonagenticai_mcp_server `builtin::scope` grants it the website action tools only).
         let mcp = connectors.mcp().ok_or_else(|| {
