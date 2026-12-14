@@ -266,11 +266,23 @@ pub async fn approve(
     let compiler = st.compiler.as_ref();
     // 1–2
     suspended(&mut *c, j).await?;
-    let job_pins: Value = sqlx::query_scalar("SELECT pins FROM jobs WHERE id = $1 FOR UPDATE")
-        .bind(jr.id)
-        .fetch_optional(&mut *c)
-        .await?
-        .ok_or_else(|| ApiError::Missing("job_not_found", "That job does not exist.".into()))?;
+    let job: Option<(Value, String)> =
+        sqlx::query_as("SELECT pins, status FROM jobs WHERE id = $1 FOR UPDATE")
+            .bind(jr.id)
+            .fetch_optional(&mut *c)
+            .await?;
+    let Some((job_pins, job_status)) = job else {
+        return Err(ApiError::Missing(
+            "job_not_found",
+            "That job does not exist.".into(),
+        ));
+    };
+    if job_status == "archived" {
+        return Err(ApiError::Conflict(
+            "job_archived",
+            "This job is archived: it cannot be released.".into(),
+        ));
+    }
     let job_pins: Vec<TemplatePin> = serde_json::from_value(job_pins)
         .map_err(|e| internal(format!("jobs.pins is unreadable: {e}")))?;
     // 3

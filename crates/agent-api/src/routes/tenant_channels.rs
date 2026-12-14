@@ -166,7 +166,7 @@ async fn tenant_channels(Member(t): Member, State(st): State<AppState>) -> ApiRe
         "SELECT j.id, j.key, j.label, r.release_id, r.hash FROM jobs j \
            LEFT JOIN job_release r ON r.tenant_id = j.tenant_id AND r.job_id = j.id \
                                   AND r.release_id = j.current_release_id \
-          WHERE j.tenant_id = $1 ORDER BY j.key",
+          WHERE j.tenant_id = $1 AND j.status = 'active' ORDER BY j.key",
     )
     .bind(t.tenant)
     .fetch_all(&mut *tx)

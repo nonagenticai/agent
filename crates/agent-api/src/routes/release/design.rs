@@ -223,7 +223,7 @@ async fn tenant_diff(
 ) -> ApiResult<Value> {
     let want = wanted(reg, asked)?;
     let jobs = sqlx::query_as::<_, TenantJob>(
-        "SELECT id, key, label FROM jobs WHERE tenant_id = $1 ORDER BY key",
+        "SELECT id, key, label FROM jobs WHERE tenant_id = $1 AND status = 'active' ORDER BY key",
     )
     .bind(tenant)
     .fetch_all(&mut *c)

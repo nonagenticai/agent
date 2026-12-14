@@ -125,11 +125,13 @@ where
         key: job.job_key.clone(),
     };
     let tenant = job.t.tenant;
-    let rev: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1 FOR UPDATE")
-        .bind(jr.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(job_not_found)?;
+    let rev: i64 = sqlx::query_scalar(
+        "SELECT draft_rev FROM jobs WHERE id = $1 AND status <> 'archived' FOR UPDATE",
+    )
+    .bind(jr.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(job_not_found)?;
     ensure_job(&mut *tx, reg, &jr).await?;
     let at = Place {
         tenant,
@@ -212,7 +214,8 @@ where
         )));
     }
     let jobs = sqlx::query_as::<_, LockedJob>(
-        "SELECT id, key, draft_rev FROM jobs WHERE tenant_id = $1 ORDER BY id FOR UPDATE",
+        "SELECT id, key, draft_rev FROM jobs WHERE tenant_id = $1 AND status <> 'archived' \
+          ORDER BY id FOR UPDATE",
     )
     .bind(tenant.tenant)
     .fetch_all(&mut *tx)

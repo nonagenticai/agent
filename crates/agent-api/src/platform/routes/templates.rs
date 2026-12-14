@@ -285,10 +285,11 @@ pub async fn tenant_job_pins(conn: &mut PgConnection) -> ApiResult<Vec<JobPins>>
     let mut out = Vec::new();
     for (id, name, status) in tenants {
         set_tenant(&mut *conn, id).await?;
-        let jobs: Vec<(String, String, Value)> =
-            sqlx::query_as("SELECT key, label, pins FROM jobs ORDER BY key")
-                .fetch_all(&mut *conn)
-                .await?;
+        let jobs: Vec<(String, String, Value)> = sqlx::query_as(
+            "SELECT key, label, pins FROM jobs WHERE status = 'active' ORDER BY key",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
         for (job, job_label, pins) in jobs {
             let pins: Vec<StackEntry> = serde_json::from_value(pins).unwrap_or_else(|e| {
                 tracing::warn!(tenant = %id, %job, error = %e, "job_pins_unreadable");
