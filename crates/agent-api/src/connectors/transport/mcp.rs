@@ -85,7 +85,7 @@ impl McpTransport {
     }
 
     /// The builtin tools the server offers `tenant`, cached for [`LIST_TTL`].
-    async fn builtin_tools(&self, tenant: Uuid) -> Result<Vec<McpTool>, OpError> {
+    pub async fn builtin_tools(&self, tenant: Uuid) -> Result<Vec<McpTool>, OpError> {
         let cached = self
             .builtin_listed
             .lock()
