@@ -1,4 +1,4 @@
--- 0278 — conversation export to the conveyor transcript store (web presence).
+-- 0279 — conversation export to the conveyor transcript store (web presence).
 --
 -- `conversation_export_target` names the agent (tenant, job) pairs whose conversations are mirrored into a
 -- conveyor tenant (`conveyor_tenant_id`). Operator data: no rows by default, so nothing is exported until a

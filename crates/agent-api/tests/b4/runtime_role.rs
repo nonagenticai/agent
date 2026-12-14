@@ -340,7 +340,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     // 0246: the job's own operations (design kind `job_operation`, the Test design reads the working rows)
     ("table", "job_operation", "", "SELECT"),
     ("table", "job_tool_policy", "", "SELECT"),
-    // 0278 (web presence): conversation export target and outbox
+    // 0279 (web presence): conversation export target and outbox
     ("table", "conversation_export_target", "", "SELECT"),
     ("table", "conversation_export_seq", "", "USAGE"),
     ("table", "conversation_export_outbox", "", "SELECT"),
