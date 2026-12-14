@@ -427,6 +427,36 @@ fn op_error(e: &OpError, secrets: &[String]) -> OpOutcome {
 /// expiry is refreshed before the call rather than risk the call racing the expiry.
 const REFRESH_MARGIN_SECS: i64 = 60;
 
+/// E1 scope-echo: a scoped read declares the request fields the destination must echo back unchanged. Each named
+/// field must appear in the extracted response with the same value that was sent; a missing echo, or one carrying a
+/// different value, is `scope_not_confirmed` and names the field. An empty declaration checks nothing, and an op
+/// that is not a read is never checked.
+#[allow(clippy::result_large_err)]
+fn confirm_scope(
+    top: &ConnectorTemplateOp,
+    sent: &Map<String, Value>,
+    written: &Map<String, Value>,
+) -> Result<(), OpOutcome> {
+    if top.side_effect != SideEffect::R {
+        return Ok(());
+    }
+    for field in &top.scope_echo {
+        let matches = sent
+            .get(field)
+            .zip(written.get(field))
+            .is_some_and(|(a, b)| a == b);
+        if !matches {
+            return Err(OpOutcome::error(
+                "scope_not_confirmed",
+                format!(
+                    "The destination did not echo the sent {field} unchanged; its result was discarded."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Epoch seconds of a stored `token_expires_at` (a JSON number or a decimal string).
 fn epoch_secs(v: &Value) -> Option<i64> {
     match v {
@@ -1140,6 +1170,10 @@ impl ConnectorExecutor {
             Ok(o) => o,
             Err(o) => return o,
         };
+        // E1 scope-echo: confirm the destination honoured a scoped read's filter before using its result.
+        if let Err(o) = confirm_scope(&l.top, &req.inputs, &written) {
+            return o;
+        }
         let mut verified = None;
         // B4 step 10: an X or P call runs its verify read.
         if matches!(l.top.side_effect, SideEffect::X | SideEffect::P) {
@@ -1230,6 +1264,7 @@ mod tests {
     fn op(fields: &[(&str, &str)]) -> ConnectorTemplateOp {
         ConnectorTemplateOp {
             input_types: Default::default(),
+            scope_echo: vec![],
             object: "order".into(),
             verb: "read".into(),
             variant: "*".into(),
@@ -1262,6 +1297,56 @@ mod tests {
             field: field.into(),
             path: path.into(),
         }
+    }
+
+    #[test]
+    fn scope_echo_matching_echo_passes() {
+        let mut top = op(&[("order_id", "$.order_id"), ("status", "$.status")]);
+        top.scope_echo = vec!["order_id".into()];
+        let sent: Map<String, Value> = serde_json::from_value(json!({"order_id": "o-1"})).unwrap();
+        let written: Map<String, Value> =
+            serde_json::from_value(json!({"order_id": "o-1", "status": "open"})).unwrap();
+        assert!(confirm_scope(&top, &sent, &written).is_ok());
+    }
+
+    #[test]
+    fn scope_echo_missing_echo_is_refused_naming_the_field() {
+        let mut top = op(&[("tenant_id", "$.tenant_id")]);
+        top.scope_echo = vec!["tenant_id".into()];
+        let sent: Map<String, Value> = serde_json::from_value(json!({"tenant_id": "t-9"})).unwrap();
+
+        // The destination answered, but dropped the tenant_id echo entirely.
+        let missing: Map<String, Value> =
+            serde_json::from_value(json!({"status": "open"})).unwrap();
+        let err = confirm_scope(&top, &sent, &missing).expect_err("missing echo must fail");
+        assert_eq!(err.outcome_code.as_deref(), Some("scope_not_confirmed"));
+        assert!(
+            err.detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("tenant_id")
+        );
+
+        // A different value is refused the same way, still naming the field.
+        let different: Map<String, Value> =
+            serde_json::from_value(json!({"tenant_id": "t-other"})).unwrap();
+        let err = confirm_scope(&top, &sent, &different).expect_err("different echo must fail");
+        assert!(
+            err.detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("tenant_id")
+        );
+    }
+
+    #[test]
+    fn scope_echo_undeclared_op_is_unchecked() {
+        let top = op(&[("status", "$.status")]);
+        assert!(top.scope_echo.is_empty());
+        let sent: Map<String, Value> = serde_json::from_value(json!({})).unwrap();
+        let written: Map<String, Value> =
+            serde_json::from_value(json!({"status": "open"})).unwrap();
+        assert!(confirm_scope(&top, &sent, &written).is_ok());
     }
 
     #[test]

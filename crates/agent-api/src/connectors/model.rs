@@ -189,6 +189,10 @@ pub struct ConnectorTemplateOp {
     /// assistant's tool spec carries them to the model. An input without an entry is offered by name only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub input_types: BTreeMap<String, InputType>,
+    /// Request fields a scoped read must see echoed back unchanged by the destination (E1 scope-echo): each named
+    /// canonical input's sent value must appear in the extracted response with the same value. Empty = unchecked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_echo: Vec<String>,
 }
 
 impl ConnectorTemplateOp {

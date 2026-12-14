@@ -202,6 +202,7 @@ struct OpView<'a> {
     path: &'a str,
     request: &'a str,
     field_map: &'a [FieldMapEntry],
+    scope_echo: &'a [String],
     idempotency: &'a Idempotency,
 }
 
@@ -485,6 +486,37 @@ fn validate_op(
             ));
         }
     }
+    for (j, field) in op.scope_echo.iter().enumerate() {
+        if def.side_effect != SideEffect::R {
+            errors.push(Issue::new(
+                format!("{at}.scope_echo[{j}]"),
+                "scope_echo_requires_read",
+                format!(
+                    "{def_key} is {}: scope echo is checked on reads (R) only.",
+                    def.side_effect.as_str()
+                ),
+            ));
+            continue;
+        }
+        if !def.input_fields.iter().any(|f| f == field) {
+            errors.push(Issue::new(
+                format!("{at}.scope_echo[{j}]"),
+                "unknown_scope_echo_input",
+                format!(
+                    "{field} is not an input of {def_key} ({}).",
+                    def.input_fields.join(", ")
+                ),
+            ));
+        } else if !op.field_map.iter().any(|f| &f.field == field) {
+            errors.push(Issue::new(
+                format!("{at}.scope_echo[{j}]"),
+                "scope_echo_not_extracted",
+                format!(
+                    "The read's field_map does not extract {field}, so its echo can never be confirmed."
+                ),
+            ));
+        }
+    }
     if def.side_effect.needs_key() && *op.idempotency == Idempotency::None {
         errors.push(Issue::new(
             format!("{at}.idempotency"),
@@ -568,6 +600,7 @@ pub fn validate_template(t: &ConnectorTemplate, defs: &[OpDef]) -> Vec<Issue> {
             path: &o.path,
             request: &o.request,
             field_map: &o.field_map,
+            scope_echo: &o.scope_echo,
             idempotency: &o.idempotency,
         })
         .collect();
@@ -596,6 +629,7 @@ pub fn validate_tenant_template(t: &TenantConnectorTemplate, defs: &[OpDef]) -> 
             path: &o.path,
             request: &o.request,
             field_map: &o.field_map,
+            scope_echo: &[],
             idempotency: &o.idempotency,
         })
         .collect();
@@ -615,6 +649,7 @@ pub fn validate_tenant_template_server(t: &TenantConnectorTemplate, defs: &[OpDe
             path: &o.path,
             request: &o.request,
             field_map: &o.field_map,
+            scope_echo: &[],
             idempotency: &o.idempotency,
         };
         let at = format!("ops[{i}] {}", op_key(&view.op));
@@ -676,6 +711,7 @@ mod tests {
                 }
             },
             verify_read: None,
+            scope_echo: Vec::new(),
             timeout_ms: 5000,
             fixtures: vec![],
         }
