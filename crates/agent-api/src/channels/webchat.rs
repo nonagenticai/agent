@@ -817,7 +817,10 @@ pub fn routes() -> Router<EdgeState> {
             get(fetch_attachment).options(preflight),
         )
         .route("/api/webchat/conversations/{id}/events", get(events))
-        .route("/api/webchat/conversations/{id}/agui", post(agui))
+        .route(
+            "/api/webchat/conversations/{id}/agui",
+            post(agui).options(preflight),
+        )
         .route("/api/webchat/conversations/{id}/messages", get(history))
         .route("/webchat/widget.js", get(widget_js))
         .route("/webchat/widget/{file}", get(widget_js_versioned))
@@ -1866,12 +1869,45 @@ fn answer_body(
     body
 }
 
-/// One raw (unencoded) query parameter: tokens are base64url + `.` + an id, `after_ms` digits.
+/// One query parameter, percent-decoded: tokens are base64url + `.`/`~` + an id, `after_ms` digits. A browser
+/// that re-encodes an existing query (URLSearchParams turns `~` into `%7E`) still names the same token.
 fn raw_param(q: Option<&str>, name: &str) -> Option<String> {
     q?.split('&').find_map(|p| {
         let (k, v) = p.split_once('=')?;
-        (k == name).then(|| v.to_string())
+        (k == name).then(|| percent_decode(v))
     })
+}
+
+/// `%XX` sequences decoded as UTF-8 (lossy). `+` is left as is: no web chat token or number uses it and form
+/// encoding is not this query's grammar.
+fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(hi << 4 | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The conversation's core id when the web chat is on with a core link, the id is well formed and the token
@@ -2762,6 +2798,16 @@ mod tests {
         let empty = binding(&[]);
         assert!(allowed_origin_for(&wc, &headers("https://shop.example"), &empty).is_none());
         assert!(allowed_origin_for(&wc, &headers("https://chat.nonagentic.ai"), &empty).is_some());
+    }
+
+    #[test]
+    fn raw_param_accepts_percent_encoded_values() {
+        let q = "token=abc~2ef.zz%7E1&after_ms=12";
+        assert_eq!(raw_param(Some(q), "token").as_deref(), Some("abc~2ef.zz~1"));
+        assert_eq!(raw_param(Some(q), "after_ms").as_deref(), Some("12"));
+        assert_eq!(raw_param(Some(q), "missing"), None);
+        assert_eq!(percent_decode("a%20b%2"), "a b%2");
+        assert_eq!(percent_decode("100%"), "100%");
     }
 
     #[test]

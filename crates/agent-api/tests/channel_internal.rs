@@ -1735,3 +1735,74 @@ async fn web_presence_agui_thread_mismatch() {
         "{b}"
     );
 }
+
+/// A browser client may preflight the AG-UI route (a JSON POST with a bearer is not a CORS-simple request), and a
+/// query re-encoded by the browser (`~` as `%7E`) still names the same conversation token.
+#[tokio::test]
+async fn web_presence_agui_cors_preflight_and_encoded_token() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui-cors").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-agui-3").await;
+    put_surface(&c, &core).await;
+    let r = edge
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri(format!(
+                    "/api/webchat/conversations/{wire}/agui?token={token}"
+                ))
+                .header("origin", "https://chat.nonagentic.ai")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization, content-type",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        r.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://chat.nonagentic.ai")
+    );
+    let allow_headers = r
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        allow_headers.contains("authorization") && allow_headers.contains("content-type"),
+        "{allow_headers}"
+    );
+    let encoded = token.replace('~', "%7E");
+    assert_ne!(
+        encoded, token,
+        "the conversation token carries the binding id after ~"
+    );
+    let r = edge
+        .clone()
+        .oneshot({
+            let mut b = edge_post(
+                &format!("/api/webchat/conversations/{wire}/agui?token={encoded}"),
+                json!({
+                    "threadId": wire, "runId": "run-3",
+                    "messages": [{"role": "user", "text": "hello"}],
+                }),
+                Some(&session),
+            );
+            b.headers_mut()
+                .insert("accept", "text/event-stream".parse().unwrap());
+            b
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let seen = read_until_matching(&mut body, |seen| seen.contains("RUN_FINISHED")).await;
+    assert!(seen.contains("\"type\":\"RUN_FINISHED\""), "{seen}");
+}

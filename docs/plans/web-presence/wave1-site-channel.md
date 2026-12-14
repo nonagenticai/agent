@@ -85,6 +85,18 @@ Scenario: a run for another thread is refused
   Given a session token for thread T
   When the client posts threadId U
   Then the request is refused with 400 thread_mismatch
+
+@verify=site-agui-cors-preflight
+Scenario: a browser client may preflight the AG-UI route
+  Given an allowed Origin
+  When the browser sends OPTIONS /api/webchat/conversations/{id}/agui
+  Then it answers 204 with the Origin in Access-Control-Allow-Origin and authorization in the allowed headers
+
+@verify=site-agui-token-encoded
+Scenario: a percent-encoded conversation token names the same conversation
+  Given a conversation token whose binding id follows `~`
+  When the client sends it as `%7E`
+  Then the run proceeds and streams RUN_FINISHED
 ```
 
 ### A5 — the producer: `surface.show` and the per-job template registry
@@ -181,6 +193,8 @@ interactive on m4 — the lane's gate is the PR's CI, never this loop).
 | `@verify=site-action-foreign-surface` | route test: another conversation's surface is 400 `unknown_surface_action` | `channel_internal::web_presence_action_foreign_surface` |
 | `@verify=site-agui-run` | `POST /api/webchat/conversations/{id}/agui` runs the same turn and streams `RUN_STARTED`, `STATE_SNAPSHOT`, one `ACTIVITY_SNAPSHOT` per stored surface, the answer's `TEXT_MESSAGE_*`, `RUN_FINISHED` last | `channel_internal::web_presence_agui_run_lifecycle` |
 | `@verify=site-agui-thread-mismatch` | a `threadId` other than this conversation is 400 `thread_mismatch` before a turn opens | `channel_internal::web_presence_agui_thread_mismatch` |
+| `@verify=site-agui-cors-preflight` | OPTIONS on the AG-UI route answers 204 with ACAO + allowed headers (found by the U5 browser harness, whose `Authorization`+JSON POST failed the preflight with 405) | `channel_internal::web_presence_agui_cors_preflight_and_encoded_token` |
+| `@verify=site-agui-token-encoded` | `raw_param` percent-decodes the query value; `~` as `%7E` still verifies and runs (found by the U5 harness URL re-encode) | same test; unit `raw_param_accepts_percent_encoded_values` |
 | `@verify=surface-template-refused-catalog` | `interaction::surface_template::tests::a_component_outside_the_catalog_is_refused` | unit, green |
 | `@verify=surface-template-refused-graph` | `interaction::surface_template::tests::a_dangling_child_is_refused` (+ cycle/orphan/root) | unit, green |
 | `@verify=surface-show-offered` | `b4::surface_show::the_tool_offer_names_the_jobs_templates` | unit, green |
