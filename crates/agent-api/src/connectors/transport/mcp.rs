@@ -36,8 +36,12 @@ type Listed = HashMap<Uuid, (Instant, Vec<McpTool>)>;
 #[derive(Clone)]
 pub struct McpTransport {
     pub client: Arc<HttpMcp>,
+    /// The same server called as the tenant's `agent` licence with no binding: the builtin surface's
+    /// website action tools (`transport mcp` + `auth_kind licence_bearer`).
+    builtin: Option<Arc<HttpMcp>>,
     task_tools: Arc<Vec<String>>,
     listed: Arc<Mutex<Listed>>,
+    builtin_listed: Arc<Mutex<Listed>>,
 }
 
 impl std::fmt::Debug for McpTransport {
@@ -52,8 +56,111 @@ impl McpTransport {
     pub fn new(client: Arc<HttpMcp>, task_tools: Vec<String>) -> Self {
         Self {
             client,
+            builtin: None,
             task_tools: Arc::new(task_tools),
             listed: Arc::new(Mutex::new(HashMap::new())),
+            builtin_listed: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Attach the client that calls the server's builtin surface as the tenant's `agent` licence.
+    pub fn with_builtin(mut self, client: Arc<HttpMcp>) -> Self {
+        self.builtin = Some(client);
+        self
+    }
+
+    /// Whether `base_url` names the platform MCP server itself (as opposed to an external MCP server,
+    /// e.g. the conveyor's own `/mcp`): only then does `licence_bearer` mean the builtin surface.
+    pub fn is_platform_url(&self, base_url: &str) -> bool {
+        base_url.trim_end_matches('/') == self.client.url().trim_end_matches('/')
+    }
+
+    fn builtin_client(&self) -> Result<&Arc<HttpMcp>, OpError> {
+        self.builtin.as_ref().ok_or_else(|| {
+            OpError::new(
+                "connector_misconfigured",
+                "the builtin MCP client is not configured",
+            )
+        })
+    }
+
+    /// The builtin tools the server offers `tenant`, cached for [`LIST_TTL`].
+    pub async fn builtin_tools(&self, tenant: Uuid) -> Result<Vec<McpTool>, OpError> {
+        let cached = self
+            .builtin_listed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tenant)
+            .filter(|(at, _)| at.elapsed() < LIST_TTL)
+            .map(|(_, t)| t.clone());
+        if let Some(t) = cached {
+            return Ok(t);
+        }
+        let client = self.builtin_client()?;
+        let tools = client.list_tools(tenant).await.map_err(|e| {
+            let m = format!("{e:#}");
+            if m.contains(AUTH_REJECTED) {
+                OpError::new("connector_auth_failed", m)
+            } else {
+                OpError::new("upstream_unavailable", m)
+            }
+        })?;
+        self.builtin_listed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tenant, (Instant::now(), tools.clone()));
+        Ok(tools)
+    }
+
+    async fn builtin_tool_for(
+        &self,
+        tenant: Uuid,
+        path: &str,
+        op_key: &str,
+    ) -> Result<(String, Map<String, Value>), OpError> {
+        let named = path.trim().trim_start_matches('/');
+        if !named.is_empty() {
+            return Ok((named.to_owned(), Map::new()));
+        }
+        self.builtin_tools(tenant)
+            .await?
+            .into_iter()
+            .find(|t| t.serves(op_key))
+            .map(|t| {
+                let fixed = t.operations.get(op_key).cloned().unwrap_or_default();
+                (t.name, fixed)
+            })
+            .ok_or_else(|| {
+                OpError::new(
+                    "connector_misconfigured",
+                    format!("the MCP builtin surface offers this tenant no tool for {op_key}"),
+                )
+            })
+    }
+
+    /// One `tools/call` on the builtin surface as `tenant`, bounded by `timeout`.
+    pub async fn call_builtin(
+        &self,
+        tenant: Uuid,
+        op_key: &str,
+        req: &RenderedRequest,
+        timeout: Duration,
+    ) -> Result<RawResponse, OpError> {
+        let (tool, fixed) = self.builtin_tool_for(tenant, &req.path, op_key).await?;
+        let mut args = arguments(req.body.as_ref())?;
+        if let Value::Object(m) = &mut args {
+            m.extend(fixed);
+        }
+        let client = self.builtin_client()?;
+        match tokio::time::timeout(timeout, client.call_tool_for(tenant, &tool, args)).await {
+            Err(_) => Err(OpError::new(
+                "upstream_unavailable",
+                format!(
+                    "mcp builtin call {tool}: no answer within {} ms",
+                    timeout.as_millis()
+                ),
+            )),
+            Ok(r) => answer(r),
         }
     }
 

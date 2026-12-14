@@ -158,7 +158,10 @@ fn credentials_must_be_header_safe_and_never_print() {
     let c = McpCredentials::new("secret-licence", "secret-binding", at).unwrap();
     let shown = format!("{c:?}");
     assert!(!shown.contains("secret"), "{shown}");
-    let [(n1, v1), (n2, v2)] = c.headers();
+    let headers = c.headers();
+    assert_eq!(headers.len(), 2);
+    let (n1, v1) = &headers[0];
+    let (n2, v2) = &headers[1];
     assert_eq!(n1.as_str(), TENANT_HEADER);
     assert_eq!(n1.as_str(), "x-tenant-id");
     assert_eq!(v1.to_str().unwrap(), "Bearer secret-licence");
@@ -168,6 +171,18 @@ fn credentials_must_be_header_safe_and_never_print() {
     assert!(v1.is_sensitive() && v2.is_sensitive());
     assert_eq!(c.licence_token(), "secret-licence");
     assert_eq!(c.binding_token(), "secret-binding");
+
+    // The builtin credential carries only the tenant licence (no binding header).
+    let builtin = McpCredentials::new_builtin("secret-agent-licence", at).unwrap();
+    let headers = builtin.headers();
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].0.as_str(), TENANT_HEADER);
+    assert_eq!(
+        headers[0].1.to_str().unwrap(),
+        "Bearer secret-agent-licence"
+    );
+    assert_eq!(builtin.binding_token(), "");
+    assert!(!format!("{builtin:?}").contains("secret"));
 }
 
 #[test]

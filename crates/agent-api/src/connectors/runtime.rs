@@ -809,7 +809,16 @@ impl ConnectorExecutor {
                 // across it.
                 // Only a credential-bearing load mints: `served()` reads the same instance with
                 // `with_secret = false` for route planning, and a planning struct must not carry a token.
-                if with_secret && l.tpl.auth_kind == AuthKind::LicenceBearer {
+                let platform_builtin_mcp = l.tpl.transport == Wire::Mcp
+                    && self
+                        .st
+                        .connectors
+                        .mcp()
+                        .is_some_and(|m| m.is_platform_url(&l.inst.base_url));
+                if with_secret
+                    && l.tpl.auth_kind == AuthKind::LicenceBearer
+                    && !platform_builtin_mcp
+                {
                     let token = self.licence_token(req.tenant_id).await?;
                     l.secret
                         .get_or_insert_with(Map::new)
