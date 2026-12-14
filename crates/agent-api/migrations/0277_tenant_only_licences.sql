@@ -166,8 +166,7 @@ AS $$
     'job_gate_rule_refinement', 'job_iam_attachment', 'job_knowledge_kind', 'job_operation',
     'job_overlay_row', 'job_routing', 'job_setting_override', 'job_staff', 'job_target',
     'job_target_history', 'job_tool_policy', 'knowledge_upload', 'licence_reissue', 'licence_revocation',
-    'licence_work_backoff', 'llm_provider', 'llm_use_binding', 'mcp_task_answers',
-    'member_invites', 'member_session', 'member_view_as', 'metering_outbox', 'model_change_job',
+    'licence_work_backoff', 'llm_provider', 'llm_use_binding', 'mcp_task_answers',    'member_invites', 'member_session', 'member_view_as', 'metering_outbox', 'model_change_job',
     'onboarding_questionnaire', 'ontology_entity', 'ontology_entity_refinement', 'ontology_relation',
     'operation_call_check', 'operation_route', 'party_identity', 'platform_pack', 'platform_pack_leaf',
     'procedure_history', 'procedure_version', 'provider_slot', 'provider_slot_remote', 'provision_outbox',
@@ -182,7 +181,9 @@ AS $$
     'gate_evaluation', 'generator_run', 'iam_procedure', 'mcp_tasks', 'users', 'usage_event', 'model_change',
     'operation_call', 'connector_instance', 'provider_slot_secret', 'source', 'tenant_connector_template',
     'validation_question', 'connector_bindings', 'conversation', 'agent_case', 'knowledge_store',
-    'job_release', 'party', 'jobs'
+    'job_release', 'party', 'jobs',
+    'conversation_surface', 'poppy_client_tenants', 'poppy_conversation', 'poppy_event', 'poppy_feedback',
+    'poppy_request', 'poppy_sessions'
     ]
 $$;
 REVOKE ALL ON FUNCTION agent_tenant_tables() FROM PUBLIC;
