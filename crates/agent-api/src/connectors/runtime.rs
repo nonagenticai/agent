@@ -457,6 +457,40 @@ fn confirm_scope(
     Ok(())
 }
 
+/// Write verification: a W op declares the sent inputs its `verify_read` must return unchanged. A field missing
+/// from the read-back, or returned with a different value, is `write_not_confirmed`. The write was sent, so it may
+/// have succeeded; the outcome is unknown and it is never retried.
+#[allow(clippy::result_large_err)]
+fn confirm_write(
+    top: &ConnectorTemplateOp,
+    sent: &Map<String, Value>,
+    readback: &Map<String, Value>,
+) -> Result<(), OpOutcome> {
+    if top.side_effect != SideEffect::W || top.verify_echo.is_empty() {
+        return Ok(());
+    }
+    let key = op_key(&top.op_ref());
+    let verify_read = top.verify_read.as_deref().unwrap_or_default();
+    for field in &top.verify_echo {
+        let matches = sent
+            .get(field)
+            .zip(readback.get(field))
+            .is_some_and(|(a, b)| a == b);
+        if !matches {
+            let mut out = OpOutcome::bare(
+                OpState::UnknownOutcome,
+                Some("write_not_confirmed"),
+                Some(format!(
+                    "The write {key} was sent, so it may have succeeded; its read-back {verify_read} did not return {field} as sent. Its effect is unconfirmed."
+                )),
+            );
+            out.verified = Some(false);
+            return Err(out);
+        }
+    }
+    Ok(())
+}
+
 /// Epoch seconds of a stored `token_expires_at` (a JSON number or a decimal string).
 fn epoch_secs(v: &Value) -> Option<i64> {
     match v {
@@ -1175,8 +1209,11 @@ impl ConnectorExecutor {
             return o;
         }
         let mut verified = None;
-        // B4 step 10: an X or P call runs its verify read.
-        if matches!(l.top.side_effect, SideEffect::X | SideEffect::P) {
+        // B4 step 10: an X or P call runs its verify read. A W write that declares `verify_echo` reads back too, so
+        // every echoed input must return as sent (write verification).
+        let reads_back = matches!(l.top.side_effect, SideEffect::X | SideEffect::P)
+            || (l.top.side_effect == SideEffect::W && !l.top.verify_echo.is_empty());
+        if reads_back {
             let vop = l
                 .top
                 .verify_read
@@ -1196,19 +1233,25 @@ impl ConnectorExecutor {
             for (k, v) in &written {
                 canonical.insert(k.clone(), v.clone());
             }
-            if let Err(o) = self
+            let readback = match self
                 .call_one(l, vop, &canonical, "", &secrets, req.env)
                 .await
             {
-                let detail = format!(
-                    "The write was sent but its verify read failed ({}).",
-                    o.outcome_code.as_deref().unwrap_or("error")
-                );
-                return OpOutcome::bare(
-                    OpState::UnknownOutcome,
-                    Some("unknown_outcome"),
-                    Some(detail),
-                );
+                Ok(m) => m,
+                Err(o) => {
+                    let detail = format!(
+                        "The write was sent but its verify read failed ({}).",
+                        o.outcome_code.as_deref().unwrap_or("error")
+                    );
+                    return OpOutcome::bare(
+                        OpState::UnknownOutcome,
+                        Some("unknown_outcome"),
+                        Some(detail),
+                    );
+                }
+            };
+            if let Err(o) = confirm_write(&l.top, &req.inputs, &readback) {
+                return o;
             }
             verified = Some(true);
         }
@@ -1265,6 +1308,7 @@ mod tests {
         ConnectorTemplateOp {
             input_types: Default::default(),
             scope_echo: vec![],
+            verify_echo: Default::default(),
             object: "order".into(),
             verb: "read".into(),
             variant: "*".into(),

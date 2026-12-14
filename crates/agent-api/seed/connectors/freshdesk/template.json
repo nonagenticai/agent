@@ -96,7 +96,7 @@
       "method": "POST",
       "object": "case",
       "op_kind": "standard",
-      "request": "{\"subject\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"requester_id\":\"{{env.requester_id}}\",\"priority\":2,\"status\":2,\"source\":2,\"tags\":[\"{{step.idempotency_key}}\"]}",
+      "request": "{\"subject\":\"{{canonical.subject}}\",\"description\":\"{{canonical.description}}\",\"requester_id\":\"{{env.requester_id}}\",\"type\":\"{{canonical.case_type}}\",\"priority\":2,\"status\":2,\"source\":2,\"tags\":[\"{{step.idempotency_key}}\"]}",
       "variant": "*",
       "fixtures": [
         {
@@ -210,7 +210,10 @@
       },
       "input_types": {},
       "side_effect": "W",
-      "verify_read": "case.read"
+      "verify_read": "case.read",
+      "verify_echo": [
+        "case_type"
+      ]
     },
     {
       "path": "/api/v2/tickets/{{canonical.case_id}}",
@@ -232,7 +235,8 @@
             "priority": 2,
             "updated_at": "2026-10-19T14:02:11Z",
             "requester_id": 80012345678,
-            "responder_id": 80000000017
+            "responder_id": 80000000017,
+            "type": "Question"
           },
           "name": "case.read ok",
           "status": 200,
@@ -300,6 +304,10 @@
           "path": "$.status",
           "field": "status",
           "transform": "enum_map"
+        },
+        {
+          "path": "$.type",
+          "field": "case_type"
         }
       ],
       "pagination": null,

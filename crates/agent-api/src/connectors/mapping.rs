@@ -741,6 +741,7 @@ mod tests {
     fn op(path: &str, request: &str) -> ConnectorTemplateOp {
         ConnectorTemplateOp {
             input_types: Default::default(),
+            verify_echo: Default::default(),
             object: "case".into(),
             verb: "read".into(),
             variant: "*".into(),

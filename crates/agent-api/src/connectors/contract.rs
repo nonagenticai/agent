@@ -728,6 +728,7 @@ mod tests {
     fn op(side: SideEffect, path: &str, request: &str) -> ConnectorTemplateOp {
         ConnectorTemplateOp {
             input_types: Default::default(),
+            verify_echo: Default::default(),
             object: "case".into(),
             verb: "create".into(),
             variant: "*".into(),
