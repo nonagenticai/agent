@@ -1,4 +1,4 @@
-//! Persistence for A2UI surfaces (web presence, migration 0269): one row per conversation surface holding its
+//! Persistence for A2UI surfaces (web presence, migration 0270): one row per conversation surface holding its
 //! cumulative envelope list, base first. The client renders it; a reconnect replays it; an inbound card action is
 //! validated against it. Nothing here renders or interprets the envelopes — that is [`crate::interaction::a2ui`].
 use serde_json::Value;

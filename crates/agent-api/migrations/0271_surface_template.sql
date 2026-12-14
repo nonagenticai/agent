@@ -1,4 +1,4 @@
--- 0269 — surface templates as a tenant design object (web presence): the per-job registry the `surface.show`
+-- 0271 — surface templates as a tenant design object (web presence): the per-job registry the `surface.show`
 -- built-in renders from. Like a tenant rule definition (0229), a template is an overlay `extension` row, so
 -- Draft-in-Test / Live-in-Production comes from the release snapshot it already covers ("every tenant row") and
 -- the tenant isolation is the table's. The object list grows by name; drift-tolerant (DROP + ADD), forward-only.

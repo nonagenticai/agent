@@ -1,4 +1,4 @@
--- 0274 — Poppy sees a person's replies (spec §8.5): a staff message in a Poppy conversation is
+-- 0276 — Poppy sees a person's replies (spec §8.5): a staff message in a Poppy conversation is
 -- mirrored into `poppy_event` as a company message authored by a human, so the agent's event log is
 -- the whole conversation and keeps one identity `seq` for its cursor. Agent replies are recorded by
 -- the turn path itself; only `staff` rows need mirroring.

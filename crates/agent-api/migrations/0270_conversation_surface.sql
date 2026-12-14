@@ -1,4 +1,4 @@
--- 0268 — A2UI surfaces per conversation (web presence): the cumulative envelopes a reconnect replays and an
+-- 0270 — A2UI surfaces per conversation (web presence): the cumulative envelopes a reconnect replays and an
 -- inbound card action is validated against. Forward-only (pre-prod), drift-tolerant.
 --
 -- One row per (conversation, surface): `operations` is the surface's cumulative envelope list, base first, exactly

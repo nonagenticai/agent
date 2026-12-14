@@ -1,4 +1,4 @@
--- 0272 — Poppy task feedback (spec §9.3): the bounded report a Personal Agent files when a task
+-- 0274 — Poppy task feedback (spec §9.3): the bounded report a Personal Agent files when a task
 -- cannot be done. Kept as tenant data, never as model input: the report is somebody else's text.
 CREATE TABLE IF NOT EXISTS poppy_feedback (
     id          uuid PRIMARY KEY DEFAULT uuidv7(),

@@ -1,4 +1,4 @@
--- 0271 — Poppy 1.0 conversations (spec §8) in `agent`: the conversation's Poppy identity and
+-- 0273 — Poppy 1.0 conversations (spec §8) in `agent`: the conversation's Poppy identity and
 -- ownership, the event log every read replays, and the per-User request idempotency records.
 --
 -- A Poppy conversation IS a `conversation` row (channel `api`, `prod` env): its turns are the

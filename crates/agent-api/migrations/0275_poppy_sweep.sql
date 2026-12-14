@@ -1,4 +1,4 @@
--- 0273 — Poppy retention (spec §5.3/§9, chat-bridge `purgeExpired`): one hourly sweep across tenants.
+-- 0275 — Poppy retention (spec §5.3/§9, chat-bridge `purgeExpired`): one hourly sweep across tenants.
 -- RLS confines a plain DELETE to one tenant, so the sweep is a SECURITY DEFINER function (the same
 -- shape as agent_member_session_sweep): expired replay rows, old request records, old feedback, and
 -- Session rows a day past their lifetime (which could only answer session_ended). The client cache

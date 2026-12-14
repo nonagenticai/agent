@@ -1,4 +1,4 @@
-//! Surface templates (web presence, migration 0270): the per-job registry the `surface.show` built-in renders
+//! Surface templates (web presence, migration 0271): the per-job registry the `surface.show` built-in renders
 //! from.
 //!
 //! A template is design content, not a table of its own: an overlay `extension` row in `job_overlay_row` with
@@ -29,7 +29,7 @@ use crate::design::{self, DesignOf, DraftWrite, JobRef, Label, Registry};
 use crate::error::{ApiError, ApiResult};
 use crate::tenancy::JobCtx;
 
-/// The `job_overlay_row.object` of a surface template (migration 0270).
+/// The `job_overlay_row.object` of a surface template (migration 0271).
 pub const OBJECT: &str = "surface_template";
 /// Most templates one job may author.
 pub const MAX_TEMPLATES: usize = 32;

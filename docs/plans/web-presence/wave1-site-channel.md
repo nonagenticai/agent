@@ -152,7 +152,7 @@ Scenario: a conversation that is not a web chat is refused
 ```
 
 Storage is the `rule_slot` precedent, not a new table: `job_overlay_row` object `surface_template` (migration
-0270), so Draft/Live and tenant isolation come from the existing design ledger. The Basic Catalog is vendored at
+0271), so Draft/Live and tenant isolation come from the existing design ledger. The Basic Catalog is vendored at
 upstream `a2ui` `f30d0c1b` (`crates/agent-api/assets/a2ui/PROVENANCE.md`). Entitlement is unchanged: `surface.show`
 is a `W` built-in and `DesignToolsets` must grant it — the deployed website job needs that grant in its platform
 template layer, which is a data step, not this repo's code.
