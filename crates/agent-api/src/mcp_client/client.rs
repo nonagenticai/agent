@@ -734,6 +734,18 @@ impl HttpMcp {
             .session(tenant)
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
+        self.list_tools_on(tenant, generation, &svc, &auth).await
+    }
+
+    /// `list_tools` on an already-open session, so a schema fetch on the call path does not re-fetch
+    /// credentials or open a second session when the tenant's credentials are already expired.
+    async fn list_tools_on(
+        &self,
+        tenant: Uuid,
+        generation: u64,
+        svc: &Arc<RunningService<RoleClient, ClientConfig>>,
+        auth: &SessionAuth,
+    ) -> Result<Vec<McpTool>> {
         let tools = match tokio::time::timeout(self.list_timeout, svc.peer().list_all_tools()).await
         {
             Ok(Ok(t)) => t,
@@ -769,7 +781,7 @@ impl HttpMcp {
         // Refuse arguments that do not match the tool's `tools/list` schema *before* any call: no
         // `tools/call` is sent upstream on a refusal, so the model gets the offending field, not a
         // JSON-RPC error. When the schema cannot be fetched, validation is skipped (fail open).
-        if let Some(schemas) = self.tool_schemas_for(tenant, generation).await
+        if let Some(schemas) = self.tool_schemas_for(tenant, generation, &svc, &auth).await
             && let Some(schema) = schemas.get(name)
         {
             validate_arguments(name, schema, &arguments)?;
@@ -792,6 +804,8 @@ impl HttpMcp {
         &self,
         tenant: Uuid,
         generation: u64,
+        svc: &Arc<RunningService<RoleClient, ClientConfig>>,
+        auth: &SessionAuth,
     ) -> Option<Arc<HashMap<String, Value>>> {
         let cached = self
             .tool_schemas
@@ -804,7 +818,10 @@ impl HttpMcp {
         {
             return Some(schemas);
         }
-        let tools = self.list_tools(tenant).await.ok()?;
+        let tools = self
+            .list_tools_on(tenant, generation, svc, auth)
+            .await
+            .ok()?;
         let schemas: Arc<HashMap<String, Value>> = Arc::new(
             tools
                 .into_iter()

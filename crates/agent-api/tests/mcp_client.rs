@@ -231,6 +231,8 @@ struct McpLog {
     posts: Arc<Mutex<Vec<Post>>>,
     /// An `initialize` carrying this `X-Tenant-Id` never gets an answer (a hung server, for that tenant).
     hang_initialize_for: Arc<Mutex<Option<String>>>,
+    /// `tools/list` never answers (a hung listing, for the `list_tools` timeout test).
+    hang_tools_list: Arc<Mutex<bool>>,
 }
 
 impl McpLog {
@@ -314,7 +316,9 @@ async fn mcp_server(log: McpLog) -> String {
                         "jsonrpc": "2.0", "id": id,
                         "error": {"code": -32602, "message": "unknown tool nope"}}),
                     "tools/list" => {
-                        tokio::time::sleep(Duration::from_secs(5)).await; // a hung server
+                        if *log.hang_tools_list.lock().unwrap() {
+                            tokio::time::sleep(Duration::from_secs(5)).await; // a hung server
+                        }
                         json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}})
                     }
                     "tools/call" => json!({"jsonrpc": "2.0", "id": id, "result": {
@@ -604,10 +608,9 @@ async fn late_transport_failure_on_a_rotated_out_session_keeps_the_fresh_one() {
 
 #[tokio::test]
 async fn list_tools_is_bounded_by_a_timeout() {
-    let mut mcp = HttpMcp::new(
-        mcp_server(McpLog::default()).await,
-        Issuer::default().creds(long),
-    );
+    let log = McpLog::default();
+    *log.hang_tools_list.lock().unwrap() = true;
+    let mut mcp = HttpMcp::new(mcp_server(log).await, Issuer::default().creds(long));
     mcp.list_timeout = Duration::from_millis(200);
     let started = Instant::now();
     let err = mcp.list_tools(A).await.unwrap_err();
@@ -697,6 +700,9 @@ impl RotatingMcp {
                             "resultType": "complete", "supportedVersions": ["2026-07-28"], "ttlMs": 0, "cacheScope": "private",
                             "capabilities": {"tools": {}},
                             "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "rotating", "version": "0"}}}}),
+                        "tools/list" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "tools": [{"name": "order_get_order", "description": "Get one order.",
+                                       "inputSchema": {"type": "object"}}]}}),
                         "tools/call" => json!({"jsonrpc": "2.0", "id": id, "result": {
                             "content": [{"type": "text", "text": "{\"ok\":true}"}], "isError": false}}),
                         _ => return StatusCode::ACCEPTED.into_response(),
@@ -743,7 +749,8 @@ impl RotatingMcp {
 
 /// The platform server's wire is the stateless 2026-07-28 one (owner 2026-10-31): `server/discover` opens the
 /// session (never `initialize`), every request names the protocol version and its method (and a tool call its tool)
-/// in headers, and no GET stream is ever opened.
+/// in headers, and no GET stream is ever opened. The call path lists the tool schemas with one `tools/list` before
+/// the `tools/call` (argument validation reads each tool's `inputSchema`; cached per session generation).
 #[tokio::test]
 async fn the_platform_wire_is_2026_07_28_discover_without_initialize_or_a_get_stream() {
     let issuer = Issuer::default();
@@ -760,12 +767,16 @@ async fn the_platform_wire_is_2026_07_28_discover_without_initialize_or_a_get_st
     assert_eq!(v, json!({"ok": true}));
     let posts = log.posts();
     let methods: Vec<&str> = posts.iter().map(|p| p.method.as_str()).collect();
-    assert_eq!(methods, ["server/discover", "tools/call"], "{posts:?}");
+    assert_eq!(
+        methods,
+        ["server/discover", "tools/list", "tools/call"],
+        "{posts:?}"
+    );
     for p in &posts {
         assert_eq!(p.protocol.as_deref(), Some("2026-07-28"), "{p:?}");
         assert_eq!(p.mcp_method.as_deref(), Some(p.method.as_str()), "{p:?}");
     }
-    assert_eq!(posts[1].mcp_name.as_deref(), Some("order_get_order"));
+    assert_eq!(posts[2].mcp_name.as_deref(), Some("order_get_order"));
 }
 
 #[tokio::test]

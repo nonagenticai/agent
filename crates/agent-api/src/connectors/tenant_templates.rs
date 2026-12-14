@@ -280,10 +280,11 @@ macro_rules! template_select {
                     coalesce((SELECT jsonb_agg(jsonb_build_object( \
                                   'object', o.object, 'verb', o.verb, 'variant', o.variant, 'method', o.method, \
                                   'path', o.path, 'request', o.request, 'field_map', o.field_map, \
-                                  'status_map', o.status_map, 'idempotency', o.idempotency, \
-                                  'verify_echo', o.verify_echo) \
+                                  'status_map', o.status_map, 'idempotency', o.idempotency) \
                                   || CASE WHEN o.input_types = '{}'::jsonb THEN '{}'::jsonb \
                                           ELSE jsonb_build_object('input_types', o.input_types) END \
+                                  || CASE WHEN o.verify_echo = '[]'::jsonb THEN '{}'::jsonb \
+                                          ELSE jsonb_build_object('verify_echo', o.verify_echo) END \
                                   || CASE WHEN o.def IS NULL THEN '{}'::jsonb \
                                           ELSE jsonb_build_object('def', o.def) END \
                                   ORDER BY o.ord) \
