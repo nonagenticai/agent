@@ -61,6 +61,8 @@ async fn main() -> Result<()> {
     let _attachment_tombstones = agent_api::attachments::sweep::spawn_tombstones(st.clone());
     // B7 R6: answer and deliver accept_only messages whose edge never asked for the answer (every 30 s)
     let _stuck_accepts = agent_api::conversations::answer_sweeper::spawn(st.clone());
+    // Web presence: mirror mapped jobs' conversations into the conveyor transcript store (every 10 s)
+    let _conversation_export = agent_api::conversation_export::spawn(st.clone());
     // SW-11: post queued staff notes to their helpdesk tickets as private comments, retrying while Frappe is down
     let _note_mirrors = agent_api::conversations::note_mirror::spawn(st.clone());
     // SW routing: assign queued handovers round-robin to online staff and move a stale auto-assignment (every 30 s)
