@@ -709,10 +709,7 @@ pub async fn create_checkout(
         "incomplete"
     };
     let line_val = serde_json::to_value(&lines)?;
-    let buyer_val = buyer
-        .as_ref()
-        .map(|b| serde_json::to_value(b))
-        .transpose()?;
+    let buyer_val = buyer.as_ref().map(serde_json::to_value).transpose()?;
     let buyer_email = buyer.as_ref().and_then(Buyer::email).map(str::to_string);
     let row = sqlx::query(
         "INSERT INTO ucp_checkouts \
@@ -780,10 +777,7 @@ pub async fn update_checkout(
         "incomplete"
     };
     let line_val = serde_json::to_value(&lines)?;
-    let buyer_val = buyer
-        .as_ref()
-        .map(|b| serde_json::to_value(b))
-        .transpose()?;
+    let buyer_val = buyer.as_ref().map(serde_json::to_value).transpose()?;
     let buyer_email = buyer.as_ref().and_then(Buyer::email).map(str::to_string);
     let updated = sqlx::query(
         "UPDATE ucp_checkouts \

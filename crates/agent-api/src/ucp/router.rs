@@ -115,6 +115,7 @@ fn method_not_allowed(allow: &str) -> Response {
     )
 }
 
+#[allow(clippy::result_large_err)] // the Err is a ready-to-send Response, as in connectors::runtime
 fn match_op(cfg: &super::UcpConfig, method: &Method, path: &str) -> Result<Op, Response> {
     let m = method.as_str();
     if path == "/ucp/checkout-sessions" {
@@ -175,6 +176,7 @@ fn match_op(cfg: &super::UcpConfig, method: &Method, path: &str) -> Result<Op, R
     ))
 }
 
+#[allow(clippy::result_large_err)] // the Err is a ready-to-send Response, as in connectors::runtime
 async fn read_body(
     st: &AppState,
     method: &Method,

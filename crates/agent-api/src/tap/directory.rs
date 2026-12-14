@@ -446,16 +446,8 @@ async fn fetch_directory(st: &AppState, url: &str) -> Directory {
 fn validate_known_params(params: &[(String, Bare)]) -> bool {
     for (name, value) in params {
         match name.as_str() {
-            "created" | "expires" => {
-                if !matches!(value, Bare::Integer(_)) {
-                    return false;
-                }
-            }
-            "nonce" | "alg" | "keyid" | "tag" => {
-                if !matches!(value, Bare::String(_)) {
-                    return false;
-                }
-            }
+            "created" | "expires" if !matches!(value, Bare::Integer(_)) => return false,
+            "nonce" | "alg" | "keyid" | "tag" if !matches!(value, Bare::String(_)) => return false,
             _ => {}
         }
     }
