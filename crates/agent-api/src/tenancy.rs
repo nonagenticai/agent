@@ -55,14 +55,23 @@ pub async fn set_tenant(conn: &mut sqlx::PgConnection, tenant: Uuid) -> ApiResul
     Ok(())
 }
 
+/// Scope an open transaction to `job` (for the rest of the transaction).
+pub async fn set_job(conn: &mut sqlx::PgConnection, job: Uuid) -> ApiResult<()> {
+    sqlx::query("SELECT set_config('app.current_job', $1, true)")
+        .bind(job.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// The one lock order (B2 T0d) for a transaction that writes member rows (`users`, `member_invites`) and anything
-/// else of the tenant: the `tenants` row FIRST, then the member rows. An offboard takes the row `FOR UPDATE` and then
-/// updates every member; a path that locked a member row first and reached the tenants row only later (an
+/// else of the tenant: the `tenants` row FIRST, then the member rows. An offboard takes the row `FOR UPDATE` and
+/// then updates every member; a path that locked a member row first and reached the tenants row only later (an
 /// `audit_event` insert takes `FOR KEY SHARE` on it through its foreign key) deadlocked against it (40P01).
 /// `FOR KEY SHARE` waits only for an offboard: other member writes, a suspend's `UPDATE tenants` and a later
-/// `UPDATE tenants` (park / unpark) in the same transaction all coexist with it. The licence paths take it after the
-/// licence lock and after the licences call (advisory lock → licences call → tenants), so it is never held across an
-/// upstream call.
+/// `UPDATE tenants` (park / unpark) in the same transaction all coexist with it. The licence paths take it after
+/// the licence lock and after the licences call (advisory lock → licences call → tenants), so it is never held
+/// across an upstream call.
 pub async fn lock_tenant_row(conn: &mut sqlx::PgConnection, tenant: Uuid) -> ApiResult<()> {
     sqlx::query("SELECT 1 FROM tenants WHERE id = $1 FOR KEY SHARE")
         .bind(tenant)

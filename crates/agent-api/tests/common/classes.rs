@@ -138,6 +138,16 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("case_event", Class::Tenant),
     // 0061 (B12 / B4 T3): conversations
     ("conversation", Class::Tenant),
+    // 0270-0275 (web presence): A2UI surfaces and Poppy 1.0 state
+    ("conversation_surface", Class::Tenant),
+    ("poppy_client_tenants", Class::Platform),
+    ("poppy_clients", Class::AppCache),
+    ("poppy_conversation", Class::Tenant),
+    ("poppy_event", Class::Tenant),
+    ("poppy_feedback", Class::Tenant),
+    ("poppy_jti", Class::AppCache),
+    ("poppy_request", Class::Tenant),
+    ("poppy_sessions", Class::Tenant),
     ("conversation_message", Class::Tenant),
     ("conversation_control", Class::Tenant),
     ("test_case", Class::Tenant),
