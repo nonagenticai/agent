@@ -13,6 +13,13 @@
 //! - `GET /api/job-templates` — any member: every tagged template `{template, key, label, description, industry,
 //!   departments, recommended}`, recommended (company industry + a company department) first.
 //! - `PATCH /api/jobs/{job}` `{label}` — a tenant_admin: renames the job and/or sets who it serves (`audience`, D129; audit `job.update`).
+//! - `POST /api/jobs/{job}/repoint` `{template, confirm_industry?}` — a tenant_admin: moves a job that has NEVER
+//!   released onto another tagged template (pins, template pointer and the target's selection from the tag, baseline
+//!   retaken; audit `job.repoint`). A template of another industry moves the company's industry only for the
+//!   tenant's only job, with `confirm_industry` (422 `confirm_industry_mismatch`, 409 `industry_locked`).
+//! - `POST /api/jobs/{job}/archive` `{confirm_key}` — a tenant_admin: soft-retires a job (422 `confirm_key_mismatch`;
+//!   audit `job.archive`). The row and its history stay; listings, routes (404 `job_not_found`), scopes, bindings,
+//!   API keys and cuts stop seeing it, and an in-flight cut is failed. Terminal.
 //! - `POST /api/tenants/{id}/jobs` `{template: "layer@vN", key, label}` — super_admin (platform): 201 `JobSummary`.
 //! - `POST /api/jobs/{job}/upgrade-request` — tenant admin: the `JobBoardRow` with the open request.
 //!
@@ -49,6 +56,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/jobs", get(list).post(create_in_tenant))
         .route("/api/job-templates", get(catalog))
         .route("/api/jobs/{job}", get(one).patch(update))
+        .route("/api/jobs/{job}/repoint", post(repoint))
+        .route("/api/jobs/{job}/archive", post(archive))
         .route("/api/jobs/{job}/upgrade-request", post(upgrade_request))
 }
 
@@ -831,6 +840,311 @@ async fn update(
     .await?;
     let v = jobs::summary(&mut tx, &row, on_bus).await?;
     tx.commit().await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repoint {
+    template: String,
+    confirm_industry: Option<String>,
+}
+
+/// `POST /api/jobs/{job}/repoint` (owner 2026-12-14): move a job that has NEVER released onto another tagged
+/// template. Everything template-shaped comes from the tag — pins, the pointer (`template_layer`/`template_version`)
+/// and the target's selection (the tenant's region applied when the platform knows it) — the stored baseline is
+/// retaken, and unpublished design changes are refused rather than silently kept. The company's industry moves only
+/// when this is the tenant's only job, and only with `confirm_industry` naming the new industry.
+async fn repoint(
+    JobRequires(j, _): JobRequires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    ApiJson(b): ApiJson<Repoint>,
+) -> ApiResult<Json<Value>> {
+    let (layer, version) = parse_template(&b.template)?;
+    let on_bus = bus_up(&st).await;
+    let tenant = j.t.tenant;
+    let actor = j.t.actor();
+    let mut tx = j.begin(&st.db).await?;
+    // lock the job row: serialises with the cut, apply, discard and every design write
+    let row: Option<JobRow> = sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(j.job_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or_else(|| job_not_found(&j.job_key))?;
+    let released: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM job_release WHERE tenant_id = $1 AND job_id = $2)",
+    )
+    .bind(tenant)
+    .bind(j.job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if released {
+        return Err(ApiError::Conflict(
+            "releases_exist",
+            "this job has a release: a repoint is only for a job that has never released (move its stack through the target and a new release)".into(),
+        ));
+    }
+    let drafted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM draft_ledger WHERE tenant_id = $1 AND job_id = $2)",
+    )
+    .bind(tenant)
+    .bind(j.job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if drafted {
+        return Err(ApiError::Conflict(
+            "draft_changes_exist",
+            "this job has unpublished draft changes: discard the draft before repointing".into(),
+        ));
+    }
+    let cutting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM release_cut WHERE job_id = $1 AND state IN ('queued', 'running'))",
+    )
+    .bind(j.job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if cutting {
+        return Err(ApiError::Conflict(
+            "cut_in_progress",
+            "a release cut is queued or running for this job: wait for it, then repoint".into(),
+        ));
+    }
+
+    let tag = tagged(&mut tx, &layer, version).await?;
+    let template = templates::resolve_template(&mut tx, &tag.layer, tag.version).await?;
+    let pins: Vec<templates::TemplatePin> =
+        serde_json::from_value(tag.pins.clone()).map_err(|e| ApiError::Internal(e.into()))?;
+    let (company, company_region): (String, Option<String>) =
+        sqlx::query_as("SELECT industry, region FROM tenants WHERE id = $1")
+            .bind(tenant)
+            .fetch_one(&mut *tx)
+            .await?;
+    // the company's region applies when the platform knows it (D124.3, as a create does)
+    let mut sel = template.default_selection.clone();
+    if let Some(region) = company_region {
+        let mut with = sel.clone();
+        with.region = Some(region);
+        match templates::region_refusal(&mut tx, &with).await {
+            Ok(()) => sel = with,
+            Err(ApiError::Detailed { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    templates::template_refusal(&sel, &pins)?;
+    templates::region_refusal(&mut tx, &sel).await?;
+
+    let mut move_industry = false;
+    if let Some(industry) = tag.industry.clone() {
+        if company == "unassigned" {
+            move_industry = true;
+        } else if company != industry {
+            let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE tenant_id = $1")
+                .bind(tenant)
+                .fetch_one(&mut *tx)
+                .await?;
+            if jobs > 1 {
+                return Err(ApiError::Conflict(
+                    "industry_locked",
+                    format!(
+                        "this company is {company} and has {jobs} jobs; a job of {industry} cannot be added to it"
+                    ),
+                ));
+            }
+            if b.confirm_industry.as_deref() != Some(industry.as_str()) {
+                return Err(ApiError::Unprocessable(
+                    "confirm_industry_mismatch",
+                    format!(
+                        "this is the company's only job: repointing it to {}@v{} moves the company's industry \
+                         from {company} into {industry}. Send confirm_industry={industry}",
+                        tag.layer, tag.version
+                    ),
+                ));
+            }
+            move_industry = true;
+        }
+        if move_industry {
+            sqlx::query(
+                "UPDATE tenants SET industry = $2, departments = '{}', profile_updated_at = now(), \
+                                    profile_updated_by = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(tenant)
+            .bind(&industry)
+            .bind(&actor.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    let old_template = match (&row.template_layer, row.template_version) {
+        (Some(l), Some(v)) => Some(format!("{l}@v{v}")),
+        _ => None,
+    };
+    sqlx::query(
+        "UPDATE jobs SET pins = $2, template_layer = $3, template_version = $4, \
+                         draft_rev = draft_rev + 1, updated_at = now() WHERE id = $1",
+    )
+    .bind(j.job_id)
+    .bind(&tag.pins)
+    .bind(&tag.layer)
+    .bind(tag.version)
+    .execute(&mut *tx)
+    .await?;
+    let old_selection: Option<Value> =
+        sqlx::query_scalar("SELECT selection FROM job_target WHERE tenant_id = $1 AND job_id = $2")
+            .bind(tenant)
+            .bind(j.job_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let new_selection = serde_json::to_value(&sel).map_err(|e| ApiError::Internal(e.into()))?;
+    sqlx::query(
+        "INSERT INTO job_target (tenant_id, job_id, selection, updated_by, updated_at) \
+         VALUES ($1, $2, $3, $4, now()) \
+         ON CONFLICT (tenant_id, job_id) DO UPDATE \
+            SET selection = EXCLUDED.selection, updated_by = EXCLUDED.updated_by, \
+                updated_at = EXCLUDED.updated_at",
+    )
+    .bind(tenant)
+    .bind(j.job_id)
+    .bind(&new_selection)
+    .bind(&actor.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO job_target_history (tenant_id, job_id, actor, change, old, new) \
+         VALUES ($1, $2, $3, 'repoint', $4, $5)",
+    )
+    .bind(tenant)
+    .bind(j.job_id)
+    .bind(&actor.id)
+    .bind(&old_selection)
+    .bind(&new_selection)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE template_upgrade_request SET status = 'withdrawn' \
+          WHERE tenant_id = $1 AND job_id = $2 AND status = 'open'",
+    )
+    .bind(tenant)
+    .bind(j.job_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let jr = crate::design::JobRef {
+        id: j.job_id,
+        key: j.job_key.clone(),
+    };
+    crate::knowledge::kinds::materialise_from_template(&mut tx, &jr, &pins, Some(&sel)).await?;
+    sqlx::query("SELECT agent_job_baseline_reset($1, $2)")
+        .bind(tenant)
+        .bind(j.job_id)
+        .execute(&mut *tx)
+        .await?;
+    crate::design::ensure_baseline(&mut tx, &st.design, &jr).await?;
+    crate::runtime::design::nudge_on_commit(&mut tx, &[j.job_id], crate::runtime::scope::Env::Test)
+        .await?;
+    audit::record(
+        &mut tx,
+        &actor,
+        Event::new("job.repoint", "job", row.key.clone())
+            .job(&row.key)
+            .detail("template_from", old_template)
+            .detail("template_to", format!("{}@v{}", tag.layer, tag.version))
+            .detail("pins_from", row.pins.clone())
+            .detail("pins_to", tag.pins.clone())
+            .detail("industry_from", company)
+            .detail("industry_to", tag.industry.clone())
+            .detail("company_departments_cleared", move_industry),
+    )
+    .await?;
+    let row = jobs::by_key(&mut tx, &j.job_key)
+        .await?
+        .ok_or_else(|| job_not_found(&j.job_key))?;
+    let v = jobs::summary(&mut tx, &row, on_bus).await?;
+    tx.commit().await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Archive {
+    confirm_key: String,
+}
+
+/// `POST /api/jobs/{job}/archive` (owner 2026-12-14): soft-retire a job. The row, its releases, cases, conversations
+/// and audit history stay (a hard delete is impossible: the foreign keys and the missing DELETE grant); what stops is
+/// that anything sees it — listings, every `/api/jobs/{job}` route (404 `job_not_found`), the runtime scopes, its
+/// connector bindings, its API keys and new cuts (an in-flight one is failed). Terminal: the trigger refuses any
+/// later change of `status`/`archived_at`.
+async fn archive(
+    JobRequires(j, _): JobRequires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    ApiJson(b): ApiJson<Archive>,
+) -> ApiResult<Json<Value>> {
+    if b.confirm_key != j.job_key {
+        return Err(ApiError::Unprocessable(
+            "confirm_key_mismatch",
+            format!("send confirm_key={} to archive this job", j.job_key),
+        ));
+    }
+    let tenant = j.t.tenant;
+    let actor = j.t.actor();
+    let on_bus = bus_up(&st).await;
+    let mut tx = j.begin(&st.db).await?;
+    let row: Option<JobRow> = sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE id = $1 AND status <> 'archived' FOR UPDATE"
+    )))
+    .bind(j.job_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or_else(|| job_not_found(&j.job_key))?;
+    sqlx::query(
+        "UPDATE jobs SET status = 'archived', archived_at = now(), updated_at = now() WHERE id = $1",
+    )
+    .bind(j.job_id)
+    .execute(&mut *tx)
+    .await?;
+    let cuts_failed = sqlx::query(
+        "UPDATE release_cut SET state = 'failed', updated_at = now(), lease_owner = NULL, \
+                leased_until = NULL, \
+                error = jsonb_build_object('code', 'job_archived', \
+                                           'message', 'The job was archived; this cut cannot finish.') \
+          WHERE job_id = $1 AND state IN ('queued', 'running')",
+    )
+    .bind(j.job_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let releases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM job_release WHERE tenant_id = $1 AND job_id = $2")
+            .bind(tenant)
+            .bind(j.job_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM connector_bindings \
+          WHERE tenant_id = $1 AND job_id = $2 AND enabled",
+    )
+    .bind(tenant)
+    .bind(j.job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        &actor,
+        Event::new("job.archive", "job", row.key.clone())
+            .job(&row.key)
+            .detail("releases", releases)
+            .detail("bindings_enabled", bindings)
+            .detail("cuts_failed", cuts_failed),
+    )
+    .await?;
+    let v = jobs::summary(&mut tx, &row, on_bus).await?;
+    tx.commit().await?;
+    // the job leaves the runtime registry now; the periodic reconcile would otherwise take up to 5 minutes
+    crate::runtime::scopes::changed(&st, tenant).await;
     Ok(Json(v))
 }
 

@@ -49,10 +49,10 @@ struct TenantJob {
     key: String,
 }
 
-/// Lock every job of the tenant, `ORDER BY id` (the `track_tenant` lock order).
+/// Lock every non-archived job of the tenant, `ORDER BY id` (the `track_tenant` lock order).
 async fn lock_tenant_jobs(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<JobRef>> {
     let rows = sqlx::query_as::<_, TenantJob>(
-        "SELECT id, key FROM jobs WHERE tenant_id = $1 ORDER BY id FOR UPDATE",
+        "SELECT id, key FROM jobs WHERE tenant_id = $1 AND status <> 'archived' ORDER BY id FOR UPDATE",
     )
     .bind(tenant)
     .fetch_all(&mut *c)

@@ -42,19 +42,19 @@ pub struct JobRow {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Every job of the scoped tenant, by key.
+/// Every non-archived job of the scoped tenant, by key.
 pub async fn list(conn: &mut PgConnection) -> ApiResult<Vec<JobRow>> {
     Ok(sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {JOB_COLUMNS} FROM jobs ORDER BY key"
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE status <> 'archived' ORDER BY key"
     )))
     .fetch_all(conn)
     .await?)
 }
 
-/// The job `key` of the scoped tenant.
+/// The non-archived job `key` of the scoped tenant.
 pub async fn by_key(conn: &mut PgConnection, key: &str) -> ApiResult<Option<JobRow>> {
     Ok(sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {JOB_COLUMNS} FROM jobs WHERE key = $1"
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE key = $1 AND status <> 'archived'"
     )))
     .bind(key)
     .fetch_optional(conn)
@@ -78,6 +78,11 @@ pub async fn summary(conn: &mut PgConnection, j: &JobRow, on_bus: bool) -> ApiRe
             .fetch_optional(&mut *conn)
             .await?
             .flatten();
+    // the tag the job was created from (its template origin; `None` for a blank job)
+    let template = match (&j.template_layer, j.template_version) {
+        (Some(layer), Some(version)) => Some(format!("{layer}@v{version}")),
+        _ => None,
+    };
     Ok(json!({
         "key": j.key,
         "tenant_id": j.tenant_id,
@@ -86,6 +91,7 @@ pub async fn summary(conn: &mut PgConnection, j: &JobRow, on_bus: bool) -> ApiRe
         "settings": j.settings,
         "north_star": j.north_star,
         "pins": j.pins,
+        "template": template,
         "current_release": current,
         "draft_rev": j.draft_rev,
         "languages": j.languages,

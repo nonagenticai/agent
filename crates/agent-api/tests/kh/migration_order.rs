@@ -95,7 +95,8 @@ fn kind_and_overlay_constraint_rewrites_are_accounted_for() {
             "0047_job_design.sql",
             "0125_knowledge_pack_kind.sql",
             "0133_instruction_kind.sql",
-            "0229_tenant_rule_definitions.sql"
+            "0229_tenant_rule_definitions.sql",
+            "0271_surface_template.sql"
         ]
     );
 }

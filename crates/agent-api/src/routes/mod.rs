@@ -44,6 +44,7 @@ pub mod search;
 pub mod signups;
 pub mod sources;
 pub mod streams;
+pub mod surfaces;
 pub mod templates;
 pub mod tenant_calendar;
 pub mod tenant_channels;
@@ -85,6 +86,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(onboarding::routes())
         .merge(audit::routes())
         .merge(release::routes())
+        .merge(surfaces::routes())
         .merge(job_design::routes())
         .merge(journey::routes())
         .merge(llm_providers::routes())
@@ -105,6 +107,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(crate::interaction::routes::routes())
         .merge(crate::interaction::mcp::routes())
         .merge(crate::interaction::apikeys::routes())
+        .merge(crate::poppy::routes())
         .merge(crate::voice::routes::routes())
         .merge(crate::conversations::routes::routes())
         .merge(crate::support::routes::routes())
@@ -128,6 +131,8 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(tenant_channels::routes())
         .merge(test_cases::routes())
         .merge(discovery::routes())
+        .merge(crate::tap::routes())
+        .merge(crate::ucp::routes())
         .merge(generator::routes())
         .merge(generator_drive::routes())
         .merge(validation::routes());

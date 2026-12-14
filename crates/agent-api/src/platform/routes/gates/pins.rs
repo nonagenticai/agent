@@ -30,7 +30,7 @@ async fn tenant_jobs(
 ) -> ApiResult<Vec<(String, String)>> {
     Ok(sqlx::query_as(
         "SELECT j.key, j.label FROM jobs j \
-          WHERE EXISTS ( \
+          WHERE j.status = 'active' AND EXISTS ( \
                 SELECT 1 FROM jsonb_array_elements(j.pins) p \
                   JOIN layer_tag_row m ON m.family = p->>'layer' AND m.version = (p->>'version')::int \
                   JOIN layer_row t ON t.id = m.row_id \

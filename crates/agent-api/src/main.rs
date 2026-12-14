@@ -24,6 +24,8 @@ async fn main() -> Result<()> {
     let st = state::build(cfg).await?;
     let _refresh = observability::spawn_refresh(st.db.clone(), metrics.clone());
     let _sweep = agent_api::members::seen::spawn_sweep(st.db.clone());
+    // Poppy retention: expired replay rows, old requests/feedback, dead Session rows (migration 0275).
+    let _poppy_sweep = agent_api::poppy::sweep::spawn_sweep(st.db.clone());
     let _drainer = agent_api::provision::spawn_drainer(st.clone());
     // P4 T8: hourly drift reconcile (read-only against strata, startup jitter <= 10 min); agent-api only, never edge
     let _reconciler = agent_api::provision::spawn_reconciler(st.clone());

@@ -366,6 +366,8 @@ export interface JobSummary {
 	settings: { preamble?: string; actor?: string; stance?: string };
 	north_star: string;
 	pins: TemplatePin[];
+	/** The tag the job was created from (its template origin, `layer@vN`); null for a blank job. */
+	template: string | null;
 	current_release: ReleaseRef | null;
 	/** D54/D63: the draft revision (+1 per saved tenant change; test-chat cases record it). Live is a release (its
 	 *  stored snapshot): there is no separate live or routing revision — routes ride the release too. */

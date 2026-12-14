@@ -249,6 +249,7 @@ pub fn plan(tools: &[ExtTool]) -> (Vec<Planned>, Vec<String>) {
                         .collect(),
                     status_map: Vec::new(),
                     idempotency: Idempotency::Nat,
+                    verify_echo: Vec::new(),
                     input_types: inputs
                         .iter()
                         .map(|i| {

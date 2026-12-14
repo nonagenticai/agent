@@ -60,6 +60,8 @@ pub enum ApiError {
 /// message is the 409 code itself. Any other P0001 is a 500.
 pub const KNOWN_DB_CODES: &[&str] = &[
     "connector_template_not_found",
+    "job_archived",
+    "job_not_repointable",
     "residency_immutable",
     "same_tenant",
     "template_immutable",

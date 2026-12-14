@@ -234,6 +234,341 @@ async fn create_from_template_pins_the_tag() {
     assert_eq!(industry, "retail");
 }
 
+/// `POST /api/jobs/{job}/repoint` as `sub`.
+async fn repoint(e: &common::TestEnv, sub: &str, job: &str, body: Value) -> (StatusCode, Value) {
+    send(
+        &e.app,
+        json(
+            "POST",
+            &format!("/api/jobs/{job}/repoint"),
+            Some(&person(sub, &[])),
+            body,
+        ),
+    )
+    .await
+}
+
+async fn company_industry(e: &common::TestEnv, t: Uuid) -> String {
+    sqlx::query_scalar("SELECT industry FROM tenants WHERE id = $1")
+        .bind(t)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn repoint_moves_an_unreleased_job_to_another_template() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let (s, b) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // a pending upgrade request is withdrawn by the move, not left open against the old stack
+    let (s, b) = send(
+        &e.app,
+        json(
+            "POST",
+            "/api/jobs/customer_care_agent/upgrade-request",
+            Some(&person("u-admin", &[])),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": "job/customer_care_agent@v4"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["template"], "job/customer_care_agent@v4");
+    let tag_pins: Value = sqlx::query_scalar(
+        "SELECT pins FROM job_template_tag WHERE layer = 'job/customer_care_agent' AND version = 4",
+    )
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(b["pins"], tag_pins);
+    assert_eq!(b["draft_rev"], 1, "the move bumps the revision");
+    let (layer, version): (Option<String>, Option<i32>) = sqlx::query_as(
+        "SELECT template_layer, template_version FROM jobs WHERE tenant_id = $1 AND key = 'customer_care_agent'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(layer.as_deref(), Some("job/customer_care_agent"));
+    assert_eq!(version, Some(4));
+    // the target's selection, the history row, the withdrawn request, the retaken baseline and the audit
+    let (old, new): (Option<Value>, Option<Value>) = sqlx::query_as(
+        "SELECT old, \"new\" FROM job_target_history WHERE tenant_id = $1 AND change = 'repoint'",
+    )
+    .bind(t)
+    .fetch_optional(&e.owner)
+    .await
+    .unwrap()
+    .expect("a job_target_history row");
+    assert!(old.is_some(), "{old:?}");
+    assert_eq!(new.unwrap()["industry"], "retail");
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM template_upgrade_request WHERE tenant_id = $1")
+            .bind(t)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(status, "withdrawn");
+    let baseline: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM release_baseline WHERE tenant_id = $1")
+            .bind(t)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(baseline > 0, "the baseline is retaken for the new template");
+    let kinds: Option<Vec<String>> =
+        sqlx::query_scalar("SELECT baseline_kinds FROM jobs WHERE tenant_id = $1")
+            .bind(t)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(kinds.is_some_and(|k| !k.is_empty()));
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE tenant_id = $1 AND action = 'job.repoint' \
+           AND actor_id = 'u-admin' AND job = 'customer_care_agent'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn repoint_needs_confirm_to_move_the_company_industry() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let (s, b) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (other, other_version) = healthcare_template(&e).await;
+    let target = format!("{other}@v{other_version}");
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": target}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "confirm_industry_mismatch");
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": target, "confirm_industry": "retail"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "confirm_industry_mismatch");
+    assert_eq!(company_industry(&e, t).await, "retail", "nothing changed");
+
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": target, "confirm_industry": "healthcare"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["template"], target);
+    let (industry, departments, by): (String, Vec<String>, Option<String>) = sqlx::query_as(
+        "SELECT industry, departments, profile_updated_by FROM tenants WHERE id = $1",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(industry, "healthcare");
+    assert!(
+        departments.is_empty(),
+        "the old industry's departments are gone"
+    );
+    assert_eq!(by.as_deref(), Some("u-admin"));
+}
+
+#[tokio::test]
+async fn repoint_refuses_a_second_job_for_another_industry() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let (s, b) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["key"], "customer_care_agent_2");
+    let (other, other_version) = healthcare_template(&e).await;
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": format!("{other}@v{other_version}"), "confirm_industry": "healthcare"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "industry_locked");
+    assert_eq!(company_industry(&e, t).await, "retail");
+}
+
+#[tokio::test]
+async fn repoint_refuses_unpublished_changes() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let (s, b) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let job_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE tenant_id = $1 AND key = 'customer_care_agent'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    // a draft change: the ledger row is what the repoint looks for
+    sqlx::query(
+        "INSERT INTO draft_ledger (tenant_id, job_id, key, kind, ref, area, page, label, by_sub) \
+         VALUES ($1, $2, 'k', 'selection', '{}'::jsonb, 'selection', 'J14', 'draft', 'u-admin')",
+    )
+    .bind(t)
+    .bind(job_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": "job/customer_care_agent@v4"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "draft_changes_exist");
+    sqlx::query("DELETE FROM draft_ledger WHERE tenant_id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    // a cut in flight
+    sqlx::query(
+        "INSERT INTO release_cut (tenant_id, job_id, job_key, requested_by, input) \
+         VALUES ($1, $2, 'customer_care_agent', '{\"sub\":\"u-admin\",\"actor\":\"person\",\"platform\":false}', '{}')",
+    )
+    .bind(t)
+    .bind(job_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": "job/customer_care_agent@v4"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "cut_in_progress");
+}
+
+#[tokio::test]
+async fn repoint_refuses_draft_and_retired_tags() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let (s, b) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    insert_draft_tag(&e).await;
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": "job/triage_agent@v0"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "template_not_tagged");
+    sqlx::query(
+        "UPDATE job_template_tag SET retired_at = now(), retired_by = 'test' \
+          WHERE layer = 'job/customer_care_agent' AND version = 4",
+    )
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = repoint(
+        &e,
+        "u-admin",
+        "customer_care_agent",
+        json!({"template": "job/customer_care_agent@v4"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "template_retired");
+}
+
+#[tokio::test]
+async fn repoint_requires_tenant_admin() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let (s, b) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = repoint(
+        &e,
+        "u-user",
+        "customer_care_agent",
+        json!({"template": "job/customer_care_agent@v4"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let version: Option<i32> = sqlx::query_scalar(
+        "SELECT template_version FROM jobs WHERE tenant_id = $1 AND key = 'customer_care_agent'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(version, Some(3), "no mutation");
+}
+
 /// A draft template tag (a generator run in progress): only the projection writes these, so the owner pool does.
 async fn insert_draft_tag(e: &common::TestEnv) {
     // the draft tag is the provisional v0 of a job family the platform authored (the tag row's FK)

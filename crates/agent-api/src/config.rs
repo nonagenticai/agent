@@ -181,6 +181,8 @@ pub struct Config {
     pub interaction_webhook: Option<InteractionWebhookConfig>,
     /// The agent-edge seam (crate::conversations::internal, crate::conversations::edge_link).
     pub edge: EdgeConfig,
+    /// Poppy 1.0 (Personal Agent Protocol): discovery base, Session lifetimes and the client-document cache.
+    pub poppy: PoppyConfig,
     /// The publish-trigger seam (crate::routes::sources, `POST /api/internal/knowledge/sources/{id}/resync`).
     pub refresh: RefreshConfig,
     /// `TELEGRAM_CHANNEL_API_BASE` (B7 T15b, spec 17 F-35): the Bot API base of the tenant channel bots, the same
@@ -230,6 +232,13 @@ pub struct Config {
     /// `GENERATOR_PROVIDER_ID` + `GENERATOR_MODEL` + `GENERATOR_DRAFT_TIMEOUT_SECS` (B8, crate::generator): the
     /// platform journey generator's provider. Unset provider: platform drafting answers 503 `unavailable`.
     pub generator: crate::generator::GeneratorConfig,
+    /// `SITE_PUBLIC_URL` (default `https://nonagentic.ai`), no trailing slash: the public site origin the
+    /// TAP gateway paths and the UCP business profile / legal URLs are built from, never the request's Host.
+    pub site_public_url: String,
+    /// Signed-agent requests (TAP / Web Bot Auth), crate::tap.
+    pub tap: crate::tap::TapConfig,
+    /// Universal Commerce Protocol (UCP) zero-price checkout, crate::ucp.
+    pub ucp: crate::ucp::UcpConfig,
 }
 
 /// The runtime bus (B4). `Debug` never prints the URL (it may carry a password).
@@ -445,6 +454,143 @@ pub struct EdgeConfig {
     pub webchat_public_base: Option<String>,
     /// Web chat session Turnstile (B14 §2).
     pub webchat_turnstile: WebchatTurnstileConfig,
+}
+
+/// Poppy 1.0 (Personal Agent Protocol) settings: the public base the discovery documents are built
+/// from, Session lifetimes and the acceptance window, the client-document/JWKS cache bounds, the
+/// fetch limits, and the per-network token budget. `POPPY_ALLOW_INSECURE_CLIENT_HOSTS` and
+/// `POPPY_CLIENT_CA_FILE` exist for the local conformance-kit run ONLY and must never be set in a
+/// deployment.
+#[derive(Clone, Debug)]
+pub struct PoppyConfig {
+    /// `POPPY_PUBLIC_BASE_URL`, without a trailing slash (default `https://nonagentic.ai`).
+    pub public_base_url: String,
+    /// `POPPY_SESSION_TTL_SECONDS`: how long a Session row lives before the same `sid` answers
+    /// `session_ended` (default 30 days).
+    pub session_ttl_seconds: i64,
+    /// `POPPY_SESSION_WINDOW_SECONDS`: the Session JWT `iat` acceptance window (default 60).
+    pub session_window_seconds: i64,
+    /// `POPPY_CLOCK_SKEW_SECONDS`, applied to every Poppy JWT check (default 30).
+    pub clock_skew_seconds: i64,
+    /// `POPPY_CLIENT_CACHE_MIN_SECONDS` / `POPPY_CLIENT_CACHE_MAX_SECONDS`: the clamp on a client
+    /// document's own Cache-Control (default 60 / 3600).
+    pub client_cache_min_seconds: i64,
+    pub client_cache_max_seconds: i64,
+    /// `POPPY_JWKS_REFETCH_SECONDS`: at most one JWKS refetch per client per window (default 30).
+    pub jwks_refetch_seconds: i64,
+    /// `POPPY_FETCH_TIMEOUT_MS` (default 5000) and `POPPY_FETCH_MAX_BYTES` (default 64 KiB).
+    pub fetch_timeout_ms: u64,
+    pub fetch_max_bytes: usize,
+    /// LOCAL TESTS ONLY. Exact `host[:port]` values whose client documents may be fetched without
+    /// the public-address guard (the kit serves `poppy.localhost` from loopback). Empty by default.
+    pub allow_insecure_client_hosts: Vec<String>,
+    /// LOCAL TESTS ONLY. A PEM file added as a root for those hosts (the kit's self-signed cert).
+    pub client_ca_file: Option<String>,
+    /// `POPPY_RATE_TOKEN_PER_IP` per 10 minutes (default 120).
+    pub token_requests_per_ip: i32,
+    /// `POPPY_RATE_NEW_CLIENTS_PER_IP` per 10 minutes (default 10): an uncached `client_id` costs
+    /// two outbound fetches and a stored document.
+    pub new_clients_per_ip: i32,
+    /// `POPPY_MAX_WAIT_SECONDS`: a `wait` query is held only this long (default 30).
+    pub max_wait_seconds: i64,
+    /// `POPPY_RATE_MESSAGES_PER_USER` per 10 minutes (default 40).
+    pub messages_per_user: i32,
+    /// `POPPY_RATE_HANDOFFS_PER_IP` per 10 minutes (default 3): each opens a handover.
+    pub handoffs_per_ip: i32,
+    /// `POPPY_RATE_FEEDBACK_PER_IP` per 10 minutes (default 5).
+    pub feedback_per_ip: i32,
+}
+
+impl PoppyConfig {
+    pub fn from_lookup(trimmed: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let public_base_url = trimmed("POPPY_PUBLIC_BASE_URL")
+            .unwrap_or_else(|| "https://nonagentic.ai".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        if !public_base_url.starts_with("https://") {
+            anyhow::bail!("POPPY_PUBLIC_BASE_URL must be an https URL");
+        }
+        let cfg = Self {
+            public_base_url,
+            session_ttl_seconds: number(trimmed, "POPPY_SESSION_TTL_SECONDS", 30 * 86_400)?,
+            session_window_seconds: number(trimmed, "POPPY_SESSION_WINDOW_SECONDS", 60)?,
+            clock_skew_seconds: number(trimmed, "POPPY_CLOCK_SKEW_SECONDS", 30)?,
+            client_cache_min_seconds: number(trimmed, "POPPY_CLIENT_CACHE_MIN_SECONDS", 60)?,
+            client_cache_max_seconds: number(trimmed, "POPPY_CLIENT_CACHE_MAX_SECONDS", 3_600)?,
+            jwks_refetch_seconds: number(trimmed, "POPPY_JWKS_REFETCH_SECONDS", 30)?,
+            fetch_timeout_ms: number(trimmed, "POPPY_FETCH_TIMEOUT_MS", 5_000u64)?,
+            fetch_max_bytes: number(trimmed, "POPPY_FETCH_MAX_BYTES", 64 * 1024usize)?,
+            allow_insecure_client_hosts: trimmed("POPPY_ALLOW_INSECURE_CLIENT_HOSTS")
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            client_ca_file: trimmed("POPPY_CLIENT_CA_FILE"),
+            token_requests_per_ip: number(trimmed, "POPPY_RATE_TOKEN_PER_IP", 120)?,
+            new_clients_per_ip: number(trimmed, "POPPY_RATE_NEW_CLIENTS_PER_IP", 10)?,
+            max_wait_seconds: number(trimmed, "POPPY_MAX_WAIT_SECONDS", 30)?,
+            messages_per_user: number(trimmed, "POPPY_RATE_MESSAGES_PER_USER", 40)?,
+            handoffs_per_ip: number(trimmed, "POPPY_RATE_HANDOFFS_PER_IP", 3)?,
+            feedback_per_ip: number(trimmed, "POPPY_RATE_FEEDBACK_PER_IP", 5)?,
+        };
+        if cfg.session_ttl_seconds < 60 {
+            anyhow::bail!("POPPY_SESSION_TTL_SECONDS must be at least 60");
+        }
+        if cfg.session_window_seconds < 1 {
+            anyhow::bail!("POPPY_SESSION_WINDOW_SECONDS must be at least 1");
+        }
+        if !(0..=300).contains(&cfg.clock_skew_seconds) {
+            anyhow::bail!("POPPY_CLOCK_SKEW_SECONDS must be between 0 and 300");
+        }
+        if cfg.client_cache_min_seconds < 1
+            || cfg.client_cache_max_seconds < cfg.client_cache_min_seconds
+        {
+            anyhow::bail!(
+                "POPPY_CLIENT_CACHE_MIN_SECONDS must be at least 1 and no greater than POPPY_CLIENT_CACHE_MAX_SECONDS"
+            );
+        }
+        if cfg.jwks_refetch_seconds < 1 {
+            anyhow::bail!("POPPY_JWKS_REFETCH_SECONDS must be at least 1");
+        }
+        if !(100..=60_000).contains(&cfg.fetch_timeout_ms) {
+            anyhow::bail!("POPPY_FETCH_TIMEOUT_MS must be between 100 and 60000");
+        }
+        if !(1024..=1_048_576).contains(&cfg.fetch_max_bytes) {
+            anyhow::bail!("POPPY_FETCH_MAX_BYTES must be between 1024 and 1048576");
+        }
+        if cfg.token_requests_per_ip < 1
+            || cfg.new_clients_per_ip < 1
+            || cfg.messages_per_user < 1
+            || cfg.handoffs_per_ip < 1
+            || cfg.feedback_per_ip < 1
+        {
+            anyhow::bail!("POPPY_RATE_* limits must be at least 1");
+        }
+        if !(0..=60).contains(&cfg.max_wait_seconds) {
+            anyhow::bail!("POPPY_MAX_WAIT_SECONDS must be between 0 and 60");
+        }
+        Ok(cfg)
+    }
+
+    /// The issuer: the public base plus `/poppy` (spec §3.2); also the Session JWT audience.
+    pub fn issuer(&self) -> String {
+        format!("{}/poppy", self.public_base_url)
+    }
+
+    /// The organization's domain (the host of the public base), lowercased.
+    pub fn domain(&self) -> String {
+        self.public_base_url
+            .split("://")
+            .nth(1)
+            .unwrap_or_default()
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
 }
 
 /// Web chat session Turnstile (B14 §2): tokens are verified at `TURNSTILE_VERIFY_URL` within `TURNSTILE_TIMEOUT_MS`
@@ -818,6 +964,15 @@ impl Config {
             Mode::Api => identity_from(&trimmed)?,
             Mode::Runner => inert_identity(),
         };
+        let site_public_url = trimmed("SITE_PUBLIC_URL")
+            .unwrap_or_else(|| "https://nonagentic.ai".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        if !(site_public_url.starts_with("https://") || site_public_url.starts_with("http://")) {
+            anyhow::bail!("SITE_PUBLIC_URL must be an https URL");
+        }
+        let tap = crate::tap::TapConfig::from_lookup(&trimmed)?;
+        let ucp = crate::ucp::UcpConfig::from_lookup(&trimmed, &site_public_url)?;
         let bind = match trimmed("AGENT_API_BIND") {
             Some(b) => b,
             None => format!("0.0.0.0:{}", number(&trimmed, "PORT", DEFAULT_PORT)?),
@@ -1038,6 +1193,7 @@ impl Config {
             internal_providers,
             platform_tenant_id,
             edge,
+            poppy: PoppyConfig::from_lookup(&trimmed)?,
             refresh,
             telegram_channel,
             attachment_quota_bytes: {
@@ -1060,6 +1216,9 @@ impl Config {
             redis,
             metering: crate::usage::MeteringConfig::from_lookup(&trimmed)?,
             generator: crate::generator::GeneratorConfig::from_lookup(&trimmed)?,
+            site_public_url,
+            tap,
+            ucp,
         })
     }
 }

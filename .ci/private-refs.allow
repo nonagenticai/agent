@@ -41,3 +41,4 @@ crates/agent-api/tests/connector_instances.rs:100\.|\.internal|\.svc\.cluster\.l
 crates/agent-api/tests/pk/curation.rs:\.internal
 crates/agent-api/tests/transports.rs:100\.|\.internal|\.svc\.cluster\.local
 web/tests/unit/connectors-ops.test.ts:100\.|\.internal
+crates/agent-api/tests/poppy-kit/validate/http.ts:100\.   # vendored Poppy validator's RFC 6890 blocked-range table; the kit is upstream and never edited

@@ -266,9 +266,10 @@ pub async fn on_slot_saved(
     .execute(&mut *c)
     .await?;
     let roots = root_stores(&mut *c).await?;
-    let jobs: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, key FROM jobs ORDER BY id")
-        .fetch_all(&mut *c)
-        .await?;
+    let jobs: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, key FROM jobs WHERE status = 'active' ORDER BY id")
+            .fetch_all(&mut *c)
+            .await?;
     for (job_id, key) in jobs {
         let jr = JobRef { id: job_id, key };
         let entries = off_target(&mut *c, &jr, &roots, slot, to, &[]).await?;
@@ -341,9 +342,10 @@ pub async fn catch_up(c: &mut PgConnection, tenant: Uuid, by: &str) -> ApiResult
     }
     let (working, _) = generations::tenant_models(&mut *c, tenant).await?;
     let roots = root_stores(&mut *c).await?;
-    let jobs: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, key FROM jobs ORDER BY id")
-        .fetch_all(&mut *c)
-        .await?;
+    let jobs: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, key FROM jobs WHERE status = 'active' ORDER BY id")
+            .fetch_all(&mut *c)
+            .await?;
     let mut written = 0;
     for ch in &latest {
         let slot = ch.slot()?;

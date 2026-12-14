@@ -55,6 +55,15 @@ pub async fn set_tenant(conn: &mut sqlx::PgConnection, tenant: Uuid) -> ApiResul
     Ok(())
 }
 
+/// Scope an open transaction to `job` (for the rest of the transaction).
+pub async fn set_job(conn: &mut sqlx::PgConnection, job: Uuid) -> ApiResult<()> {
+    sqlx::query("SELECT set_config('app.current_job', $1, true)")
+        .bind(job.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// The one lock order (B2 T0d) for a transaction that writes member rows (`users`, `member_entitlement`,
 /// `member_invites`) and anything else of the tenant: the `tenants` row FIRST, then the member rows. An offboard
 /// takes the row `FOR UPDATE` and then updates every member; a path that locked a member row first and reached the
@@ -388,10 +397,11 @@ async fn job_ctx(parts: &mut Parts, st: &AppState, t: TenantCtx) -> ApiResult<Jo
             ApiError::Internal(anyhow::anyhow!("job guard on a route without {{job}}"))
         })?;
     let mut tx = t.begin(&st.db).await?;
-    let job_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1")
-        .bind(&key)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let job_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1 AND status <> 'archived'")
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await?;
     tx.commit().await?;
     let job_id =
         job_id.ok_or_else(|| ApiError::Missing("job_not_found", format!("no job {key:?}")))?;
