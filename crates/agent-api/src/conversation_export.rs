@@ -122,9 +122,15 @@ async fn export_group(
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     let (channel, customer_id) = meta.unwrap_or_else(|| ("web_chat".to_owned(), None));
-    let client = ConveyorClient::for_tenant(st, conveyor_tenant)
-        .await
-        .map_err(|e| e.to_string())?;
+    let client = match std::env::var("CONVERSATION_EXPORT_CONVEYOR_TOKEN") {
+        Ok(token) if !token.trim().is_empty() => {
+            ConveyorClient::for_tenant_with_token(st, conveyor_tenant, token.trim().to_owned())
+                .map_err(|e| e.to_string())?
+        }
+        _ => ConveyorClient::for_tenant(st, conveyor_tenant)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
     let upsert = json!({
         "external_id": conversation,
         "channel": channel,

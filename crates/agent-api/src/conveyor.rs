@@ -167,6 +167,19 @@ impl ConveyorClient {
         Ok(Self::new(st.http.clone(), cfg, tenant, bearer))
     }
 
+    /// The client of `tenant` presenting a token already minted for that tenant's conveyor licence
+    /// (the conversation export target's dedicated tenant). Unset `CONVEYOR_URL` is `conveyor_unconfigured`.
+    pub fn for_tenant_with_token(st: &AppState, tenant: Uuid, bearer: String) -> ApiResult<Self> {
+        let cfg = st.cfg.conveyor.clone().ok_or_else(|| {
+            ApiError::Unavailable(
+                "conveyor_unconfigured",
+                "the conveyor is not configured".into(),
+                None,
+            )
+        })?;
+        Ok(Self::new(st.http.clone(), cfg, tenant, bearer))
+    }
+
     fn auth(&self) -> Auth<'_> {
         Auth {
             token: Some(&self.bearer),
