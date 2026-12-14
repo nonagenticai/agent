@@ -557,30 +557,87 @@ async fn archived_suspended_and_unlicensed_are_409_and_empty_body_is_422() {
     );
 }
 
+/// The advisory lock waiters on the test database.
+async fn lock_waiters(e: &TestEnv) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+          WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = current_database()",
+    )
+    .fetch_one(&e.owner)
+    .await
+    .unwrap()
+}
+
+/// Two re-issues racing on the SAME old licence make exactly one new licence. Deterministic, not a wall-clock race:
+/// the first request is parked inside the fake revoke while it holds the per-licence advisory lock, and the second is
+/// shown to be waiting on that lock before the first is released. (Two SEQUENTIAL re-issues are two deliberate
+/// requests and mint two licences; the API carries no expected-old-id precondition to make that one.)
 #[tokio::test]
-async fn two_reissues_at_once_make_exactly_one_new_licence() {
-    let (e, up) = setup().await;
+async fn two_racing_reissues_on_one_licence_make_exactly_one_new_licence() {
+    let (e, up) = setup_slow_revoke().await;
     let t = licensed(&e, "Raceco").await;
-    // the winner holds the licence lock across a slow (but answered) revoke
-    lock(&up.mock).revoke_delay_ms = 600;
-    let (r1, r2) = tokio::join!(
-        reissue(&e, t, json!({"tenant_licence": true})),
-        reissue(&e, t, json!({"tenant_licence": true})),
+    let uri = format!("/api/tenants/{t}/licence/reissue");
+    let (reached, release) = gate(&up, "lic-tenant");
+    let first = spawn_send(
+        &e,
+        "POST",
+        &uri,
+        &super_admin(),
+        json!({"tenant_licence": true}),
     );
-    let mut all = [r1, r2];
-    all.sort_by_key(|(s, _)| *s != StatusCode::OK);
-    assert_eq!(all[0].0, StatusCode::OK, "{:?}", all);
-    assert_eq!(all[1].0, StatusCode::CONFLICT, "{:?}", all);
-    let code = all[1].1["error"]["code"].as_str().unwrap();
+    // the winner holds the licence lock and is inside the revoke
+    within(reached.notified()).await;
+    let second = spawn_send(
+        &e,
+        "POST",
+        &uri,
+        &super_admin(),
+        json!({"tenant_licence": true}),
+    );
+    // the second has passed its unlocked pre-check and is waiting for the lock the winner holds
+    within(async {
+        while lock_waiters(&e).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     assert!(
-        code == "concurrent_reissue" || code == "no_licence",
-        "the loser is refused, it mints nothing: {code}"
+        !second.is_finished(),
+        "the second waits on the licence lock"
     );
-    let new = all[0].1["results"][0]["new_licence_id"].as_str().unwrap();
-    assert_eq!(tenant_licence(&e, t).await.0.as_deref(), Some(new));
+    // while the winner is parked, nothing has been issued, revoked or parked on the tenant
+    let (lic, _, pending) = tenant_licence(&e, t).await;
+    assert_eq!(lic.as_deref(), Some("lic-tenant"));
+    assert!(pending.is_empty(), "{pending:?}");
+    {
+        let g = lock(&up.mock);
+        assert!(g.issued.is_empty(), "{:?}", g.issued);
+        assert!(g.revoked.is_empty(), "{:?}", g.revoked);
+    }
+
+    release.notify_one();
+    let (s, b) = within(first).await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let new = b["results"][0]["new_licence_id"]
+        .as_str()
+        .expect("the winner's new licence")
+        .to_string();
+    let (s, b) = within(second).await.unwrap();
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(
+        b["error"]["code"], "concurrent_reissue",
+        "the loser is refused: {b}"
+    );
+    assert_eq!(tenant_licence(&e, t).await.0.as_deref(), Some(new.as_str()));
     let g = lock(&up.mock);
     assert_eq!(g.issued.len(), 1, "exactly one new licence: {:?}", g.issued);
     assert_eq!(g.revoked, ["lic-tenant"]);
+    drop(g);
+    assert_eq!(
+        count_calls(&up, "revoke:lic-tenant"),
+        1,
+        "the old licence is revoked once"
+    );
 }
 
 #[tokio::test]
