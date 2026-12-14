@@ -463,6 +463,16 @@ async fn every_public_table_has_a_class() {
                     problems.push(format!("{t}: app cache agent_platform cannot read"));
                 }
             }
+            Class::Protocol => {
+                for p in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+                    if !priv_of("agent_app", t.clone(), p).await {
+                        problems.push(format!("{t}: protocol table without agent_app {p}"));
+                    }
+                    if priv_of("agent_platform", t.clone(), p).await {
+                        problems.push(format!("{t}: protocol table grants {p} to agent_platform"));
+                    }
+                }
+            }
             Class::Definer => {
                 if !rls {
                     problems.push(format!("{t}: definer-only table without RLS"));
