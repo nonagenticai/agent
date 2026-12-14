@@ -13,6 +13,7 @@
 //! `directory_fetches_per_minute` fetches start per minute globally.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
@@ -260,21 +261,30 @@ fn remember(st: &TapState, d: Directory, max_entries: usize) -> Directory {
 
 /// Claim the fetch of `url`. `true` means this caller owns it; `false` means another fetch is in
 /// flight and the returned watch reports when it ends (the result will be in the cache).
-fn claim_inflight(st: &TapState, url: &str) -> (bool, tokio::sync::watch::Sender<bool>) {
+fn claim_inflight(st: &TapState, url: &str) -> (bool, u64, tokio::sync::watch::Sender<bool>) {
     let mut map = st.dir_inflight.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = map.get(url) {
-        return (false, tx.clone());
+    if let Some((generation, tx)) = map.get(url) {
+        return (false, *generation, tx.clone());
     }
+    let generation = st.dir_generation.fetch_add(1, Ordering::Relaxed) + 1;
     let (tx, _rx) = tokio::sync::watch::channel(false);
-    map.insert(url.to_string(), tx.clone());
-    (true, tx)
+    map.insert(url.to_string(), (generation, tx.clone()));
+    (true, generation, tx)
 }
 
-fn release_inflight(st: &TapState, url: &str, tx: tokio::sync::watch::Sender<bool>) {
-    st.dir_inflight
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(url);
+fn release_inflight(
+    st: &TapState,
+    url: &str,
+    generation: u64,
+    tx: tokio::sync::watch::Sender<bool>,
+) {
+    {
+        let mut map = st.dir_inflight.lock().unwrap_or_else(|e| e.into_inner());
+        // A slow or cancelled owner must never release a newer owner's claim.
+        if map.get(url).map(|(g, _)| *g) == Some(generation) {
+            map.remove(url);
+        }
+    }
     // A watch receiver created after this still reads `true`, so a waiter cannot miss it.
     let _ = tx.send_replace(true);
 }
@@ -324,16 +334,16 @@ pub async fn get_directory(
     if cache_only {
         // Never wait (the in-page hints include has a one-second budget): one caller fetches into
         // the cache in the background, a concurrent caller is answered "not cached yet".
-        let (owner, tx) = claim_inflight(&st.tap, url);
+        let (owner, generation, tx) = claim_inflight(&st.tap, url);
         if !owner {
             return Directory::miss(url, "directory not cached yet");
         }
         if let Some(hit) = cached_directory(&st.tap, url, now_ms()) {
-            release_inflight(&st.tap, url, tx);
+            release_inflight(&st.tap, url, generation, tx);
             return hit;
         }
         if let Err(reason) = take_fetch_budget(st, ip_hash) {
-            release_inflight(&st.tap, url, tx);
+            release_inflight(&st.tap, url, generation, tx);
             return Directory::miss(url, reason);
         }
         let st2 = st.clone();
@@ -343,7 +353,7 @@ pub async fn get_directory(
             let max = st2.cfg.tap.directory_cache_max_entries;
             // Remember BEFORE releasing, so a waiter always finds the answer in the cache.
             remember(&st2.tap, d, max);
-            release_inflight(&st2.tap, &url2, tx);
+            release_inflight(&st2.tap, &url2, generation, tx);
         });
         return Directory::miss(url, "directory not cached yet");
     }
@@ -355,21 +365,21 @@ pub async fn get_directory(
         if let Some(hit) = cached_directory(&st.tap, url, now_ms()) {
             return hit;
         }
-        let (owner, tx) = claim_inflight(&st.tap, url);
+        let (owner, generation, tx) = claim_inflight(&st.tap, url);
         if owner {
             if let Some(hit) = cached_directory(&st.tap, url, now_ms()) {
-                release_inflight(&st.tap, url, tx);
+                release_inflight(&st.tap, url, generation, tx);
                 return hit;
             }
             if let Err(reason) = take_fetch_budget(st, ip_hash) {
-                release_inflight(&st.tap, url, tx);
+                release_inflight(&st.tap, url, generation, tx);
                 return Directory::miss(url, reason);
             }
             let d = fetch_directory(st, url).await;
             let max = st.cfg.tap.directory_cache_max_entries;
             // Remember BEFORE releasing, so a waiter always finds the answer in the cache.
             remember(&st.tap, d.clone(), max);
-            release_inflight(&st.tap, url, tx);
+            release_inflight(&st.tap, url, generation, tx);
             return d;
         }
         let mut done = tx.subscribe();
@@ -377,17 +387,9 @@ pub async fn get_directory(
             .await
             .is_err()
         {
-            // The owner was cancelled or wedged. Drop the claim so a later loop (or another
-            // request) can fetch instead of waiting forever.
-            let removed = st
-                .tap
-                .dir_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(url);
-            if removed.is_some() {
-                let _ = tx.send_replace(true);
-            }
+            // The owner was cancelled or wedged. Release our generation only (a newer owner's
+            // claim is untouched) so a later loop can fetch instead of waiting forever.
+            release_inflight(&st.tap, url, generation, tx);
         }
     }
     Directory::miss(url, "directory fetch did not complete")

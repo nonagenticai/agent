@@ -706,6 +706,10 @@ fn platform_profile_json() -> Value {
 }
 
 async fn ucp_env() -> (common::TestEnv, String) {
+    ucp_env_with_langs(None).await
+}
+
+async fn ucp_env_with_langs(langs: Option<&str>) -> (common::TestEnv, String) {
     let profile = Arc::new(platform_profile_json());
     let app = Router::new().route(
         "/p/{name}",
@@ -740,6 +744,9 @@ async fn ucp_env() -> (common::TestEnv, String) {
     let host2 = host.clone();
     let e = common::env_with(|v| {
         v.insert("UCP_ALLOW_INSECURE_PROFILE_HOSTS".into(), host2);
+        if let Some(langs) = langs {
+            v.insert("UCP_AVAILABLE_LANGS".into(), langs.to_string());
+        }
     })
     .await;
     (e, host)
@@ -890,6 +897,54 @@ async fn ucp_profile_and_catalog_reads_work() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(json_of(&bytes)["code"], "invalid_profile_url");
+}
+
+#[tokio::test]
+async fn ucp_unpublished_edition_is_refused_without_a_checkout_row() {
+    let (e, host) = ucp_env_with_langs(Some("en")).await;
+    let prof = profile_url(&host, "agent");
+    let ip = "203.0.113.15";
+    let before: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM ucp_checkouts WHERE agent_profile = $1")
+            .bind(&prof)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+
+    let (s, _, bytes) = send_raw(
+        &e.app,
+        req_with(
+            "POST",
+            "/ucp/checkout-sessions",
+            &prof,
+            ip,
+            Some(json!({
+                "line_items": [{"item": {"id": "common-practice-epub-nl"}, "quantity": 1}],
+                "buyer": {"email": "planned@example.org"}
+            })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let body = json_of(&bytes);
+    assert_eq!(body["messages"][0]["code"], "item_unavailable");
+    let content = body["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(
+        content.contains("common-practice-epub-en"),
+        "available list must name only the published edition: {content}"
+    );
+    assert!(
+        !content.contains("common-practice-epub-nl"),
+        "the refused edition must not be advertised as available: {content}"
+    );
+    let after: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM ucp_checkouts WHERE agent_profile = $1")
+            .bind(&prof)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(after, before, "a refused edition writes no checkout row");
 }
 
 #[tokio::test]

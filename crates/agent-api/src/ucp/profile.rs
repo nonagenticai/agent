@@ -543,6 +543,9 @@ mod tests {
             let e = parse_ucp_agent(h, &c).unwrap_err();
             assert_eq!((e.status, e.code), (400, "invalid_profile_url"), "{h:?}");
         }
+        let long = format!(r#"profile="https://a.example/{}""#, "x".repeat(2_100));
+        let e = parse_ucp_agent(Some(&long), &c).unwrap_err();
+        assert_eq!((e.status, e.code), (400, "invalid_profile_url"));
     }
 
     #[test]

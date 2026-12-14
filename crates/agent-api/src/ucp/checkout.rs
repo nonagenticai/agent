@@ -141,9 +141,9 @@ fn site(cfg: &UcpConfig) -> &str {
     &cfg.site_public_url
 }
 
-/// The variant ids that can be checked out right now, for messages.
-fn available_ids() -> String {
-    EBOOK_LANGS
+/// The variant ids that can be checked out right now (the operator's published list), for messages.
+fn available_ids(cfg: &UcpConfig) -> String {
+    cfg.available_langs
         .iter()
         .map(|l| variant_id(l))
         .collect::<Vec<_>>()
@@ -295,7 +295,7 @@ fn unavailable_msg(cfg: &UcpConfig, lang: &str, i: usize) -> Value {
         "content": format!(
             "The {} edition is planned and not published yet, so it cannot be checked out. Available now: {}. For another edition, use {}.",
             ebook_language_name(lang),
-            available_ids(),
+            available_ids(cfg),
             continue_url(cfg),
         ),
     })
@@ -322,7 +322,7 @@ fn evaluate(cfg: &UcpConfig, lines: &[LineIn], buyer: Option<&Buyer>) -> Vec<Val
                 "content": format!(
                     "Item not found: {}. Available now: {}.",
                     l.item_id.chars().take(80).collect::<String>(),
-                    available_ids(),
+                    available_ids(cfg),
                 ),
             })),
             Some(lang) if !is_edition_ready(cfg, lang) => errs.push(unavailable_msg(cfg, lang, i)),
@@ -659,7 +659,7 @@ pub async fn create_checkout(
                 "not_found",
                 &format!(
                     "Item not found: {first}. Available now: {}.",
-                    available_ids()
+                    available_ids(cfg)
                 ),
                 "unrecoverable",
                 true,

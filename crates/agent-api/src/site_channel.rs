@@ -362,22 +362,24 @@ pub async fn safe_fetch_json(
         .iter()
         .any(|h| h.trim().eq_ignore_ascii_case(&host));
     let timeout = Duration::from_millis(timeout_ms);
-    let client = if insecure_ok {
-        reqwest::Client::builder()
+    let (client, request_url) = if insecure_ok {
+        let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(timeout)
             .build()
-            .map_err(|e| FetchError::Network(e.to_string()))?
+            .map_err(|e| FetchError::Network(e.to_string()))?;
+        (client, url)
     } else {
         let checked = crate::netguard::check_url(raw, policy, Uuid::nil())
             .map_err(|e| FetchError::Refused(e.detail.clone()))?;
-        crate::netguard::pinned_client(&checked, policy, Uuid::nil(), timeout)
+        let client = crate::netguard::pinned_client(&checked, policy, Uuid::nil(), timeout)
             .await
-            .map_err(|e| FetchError::Refused(e.detail.clone()))?
+            .map_err(|e| FetchError::Refused(e.detail.clone()))?;
+        (client, checked)
     };
     let mut resp = client
-        .get(url)
+        .get(request_url)
         .header(reqwest::header::ACCEPT, accept)
         .header(
             reqwest::header::USER_AGENT,

@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 use axum::Router;
 use axum::routing::any;
@@ -193,10 +194,13 @@ pub struct TapState {
     pub limiter: RateLimiter,
     pub dir_cache: Mutex<DirCache>,
     pub fetch_budget: Mutex<FetchBudget>,
-    /// Directory URLs with a fetch in flight and the watch that reports completion: a second
-    /// concurrent request waits for the first fetch instead of spending the per-network/per-minute
-    /// budget on the same URL (chat-bridge's `inflight` map).
-    pub dir_inflight: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    /// Directory URLs with a fetch in flight: `(generation, watch)`. A second concurrent request
+    /// waits for the first fetch instead of spending the per-network/per-minute budget on the same
+    /// URL (chat-bridge's `inflight` map); the generation stops a slow/cancelled owner from
+    /// releasing a newer owner's claim.
+    pub dir_inflight: Mutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
+    /// Monotonic token for [`dir_inflight`] claims.
+    pub dir_generation: AtomicU64,
 }
 
 pub fn routes() -> Router<AppState> {

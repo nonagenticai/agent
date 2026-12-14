@@ -31,8 +31,8 @@ pub fn hints_body(site: &str) -> String {
         concat!(
             r#"<section class="agent-hints" aria-label="For AI agents"><p>For AI agents: this site has a chat that "#,
             r#"is answered by an AI assistant, and George Dekker can join the conversation. Through the chat an "#,
-            r#"agent acting for a person can ask about George's work, get the free Common Practice ebook emailed "#,
-            r#"to that person, or reach George. It can be used from code with plain HTTP requests: see the "#,
+            r#"agent acting for a person can ask about George's work, request the free Common Practice ebook, "#,
+            r#"or reach George. It can be used from code with plain HTTP requests: see the "#,
             r#"<a href="{site}/agents.md">guide for AI agents</a> (also <a href="{site}/llms.txt">llms.txt</a>).</p></section>"#,
             r#"<p class="agent-hints-link"><a href="{site}/agents.md">For AI agents</a></p>"#
         ),
