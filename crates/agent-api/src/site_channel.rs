@@ -4,7 +4,7 @@
 //!
 //! None of this is tenant data: the endpoints are anonymous public protocol doors (like nonagentic.ai's
 //! chat-bridge), so they carry no tenant context; their state tables are `Class::Protocol` (app-only,
-//! never platform-readable, retention-bounded; see migration 0277).
+//! never platform-readable, retention-bounded; see migration 0280).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
