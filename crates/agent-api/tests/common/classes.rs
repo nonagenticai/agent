@@ -139,6 +139,9 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("case_event", Class::Tenant),
     // 0061 (B12 / B4 T3): conversations
     ("conversation", Class::Tenant),
+    // 0278 (web presence): conversation export target mapping and outbox
+    ("conversation_export_target", Class::Platform),
+    ("conversation_export_outbox", Class::Tenant),
     ("conversation_message", Class::Tenant),
     ("conversation_control", Class::Tenant),
     ("test_case", Class::Tenant),
