@@ -484,6 +484,22 @@ fn field<'a>(f: &'a Map<String, Value>, step: &str, k: &str) -> Option<&'a str> 
         .filter(|v| !v.is_empty())
 }
 
+/// Whether `request_type` names a status procedure: `status`, or a key ending `_status` (`ticket_status`,
+/// `order_status`). Such a case resolved by reading the customer's own record answers with what it read.
+fn names_a_status(request_type: &str) -> bool {
+    request_type == "status" || request_type.ends_with("_status")
+}
+
+/// The status a status procedure read: the string `status` of a step output (e.g. `case.read`), in plain words.
+/// A fact that is not an object, or carries no status, is skipped; `None` when no step read one.
+fn read_status(f: &Map<String, Value>) -> Option<String> {
+    f.iter()
+        .filter(|(k, _)| k.as_str() != "local_days")
+        .filter_map(|(_, v)| v.get("status").and_then(Value::as_str))
+        .map(|s| s.trim().replace('_', " ").to_lowercase())
+        .find(|s| !s.is_empty())
+}
+
 /// What the customer reads for a parcel-tracking case whose shipment read found nothing (an empty answer, e.g.
 /// demo_retail@5's `items: []`): never "unavailable", never a request for a tracking number.
 pub const NO_TRACKING: &str =
@@ -951,6 +967,12 @@ pub fn compose(r: &Resolution) -> String {
             "data_rights" if r.wrote => {
                 "I've passed your request to our privacy team. They will contact you.".into()
             }
+            // A status procedure (`ticket_status`, `order_status`, …) resolved by READING the customer's own
+            // record: say what that record says. No id is printed (owner ruling 2026-10-26), and with no status
+            // read the generic CHECKED line stays the honest answer.
+            s if !r.wrote && names_a_status(s) => read_status(f)
+                .map(|status| format!("Your request is {status}."))
+                .unwrap_or_else(|| CHECKED.into()),
             // live CS-53: "done" and "a confirmation will follow" only after a write step of the case answered ok
             _ if !r.wrote => CHECKED.into(),
             // a bare "request" type (a space key ending `:request`) is not named twice
@@ -1447,6 +1469,32 @@ mod tests {
             );
             assert_eq!(compose(&r), CHECKED, "{t}");
         }
+    }
+
+    #[test]
+    fn a_status_case_says_what_the_record_says_and_never_an_id() {
+        use crate::runtime::resolve::contains_id_pattern;
+        // a status procedure that read the customer's own ticket (case.read → step output `ticket`)
+        let r = res(
+            json!({"case_id": "CS-7", "request_type": "ticket_status", "outcome": "resolved",
+                           "facts": {"ticket": {"status": "Open"}}}),
+        );
+        let text = compose(&r);
+        assert_eq!(text, "Your request is open.");
+        assert!(!contains_id_pattern(&text), "{text}");
+        // a status spelled with underscores reads as words (`order_status` is a typed variant with its
+        // own wording — "Your order is on hold." — so this covers a type the composer does not know)
+        let r = res(
+            json!({"case_id": "CS-7", "request_type": "case_status", "outcome": "resolved",
+                           "facts": {"ticket": {"status": "on_hold"}}}),
+        );
+        assert_eq!(compose(&r), "Your request is on hold.");
+        // no status read: the honest generic line, never a guessed state
+        let r = res(
+            json!({"case_id": "CS-7", "request_type": "ticket_status", "outcome": "resolved",
+                           "facts": {}}),
+        );
+        assert_eq!(compose(&r), CHECKED);
     }
 
     #[test]
