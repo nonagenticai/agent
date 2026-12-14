@@ -1,5 +1,5 @@
 //! B1 schema (migrations 0032, 0033, 0037): constraints, triggers, definer functions, upgrades from 0030 and the
-//! anti-drift class registry. Licences exist per tenant only (0281 removed `member_entitlement`). Real Postgres 19
+//! anti-drift class registry. Licences exist per tenant only (0282 removed `member_entitlement`). Real Postgres 19
 //! (one container for this binary).
 use crate::common;
 
