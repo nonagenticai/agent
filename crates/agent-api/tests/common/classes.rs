@@ -256,7 +256,7 @@ pub const CLASSES: &[(&str, Class)] = &[
     // platform-wide because a compile for the same selection is the same bytes for every tenant)
     ("release_cut", Class::Tenant),
     ("release_compile_cache", Class::AppCache),
-    // 0276 (site channel): TAP nonce replay cache and UCP checkout/order/idempotency state.
+    // 0277 (site channel): TAP nonce replay cache and UCP checkout/order/idempotency state.
     // Anonymous public protocol state (no tenant context): app-only, never platform-readable, and
     // retention-bounded (site_channel::purge_expired).
     ("tap_nonces", Class::Protocol),

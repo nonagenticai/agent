@@ -1,4 +1,4 @@
--- 0276 — the public site channel's protocol state: TAP (Web Bot Auth / Visa TAP) replay cache and
+-- 0277 — the public site channel's protocol state: TAP (Web Bot Auth / Visa TAP) replay cache and
 -- UCP (zero-price checkout) checkouts, orders and Idempotency-Key storage.
 --
 -- These endpoints are anonymous public protocol doors (the port of nonagentic.ai's chat-bridge
