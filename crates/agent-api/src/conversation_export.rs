@@ -86,7 +86,7 @@ pub async fn sweep_once(st: &AppState) -> ApiResult<usize> {
         match export_group(st, tenant, job, &conversation, conveyor_tenant, &messages).await {
             Ok(()) => mark_sent(st, tenant, job, &conversation, &messages).await,
             Err(e) => {
-                let error = format!("{e}");
+                let error = e.to_string();
                 tracing::warn!(
                     tenant = %tenant,
                     conversation = %conversation,
@@ -111,7 +111,7 @@ async fn export_group(
 ) -> Result<(), String> {
     let mut tx = crate::conversations::store::begin_job(&st.db, tenant, job)
         .await
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_string())?;
     let meta: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT channel, customer_id FROM conversation WHERE job_id = $1 AND conversation_id = $2",
     )
@@ -119,12 +119,12 @@ async fn export_group(
     .bind(conversation)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| format!("{e}"))?;
-    tx.commit().await.map_err(|e| format!("{e}"))?;
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
     let (channel, customer_id) = meta.unwrap_or_else(|| ("web_chat".to_owned(), None));
     let client = ConveyorClient::for_tenant(st, conveyor_tenant)
         .await
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| e.to_string())?;
     let upsert = json!({
         "external_id": conversation,
         "channel": channel,
