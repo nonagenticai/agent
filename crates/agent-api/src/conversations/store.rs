@@ -570,13 +570,13 @@ pub async fn append_client(
     .bind(id)
     .bind(m.role)
     .bind(m.author)
-    .bind(text)
+    .bind(&text)
     .bind(m.case_id)
     .bind(at_ms)
     .bind(m.external_id)
     .bind(client_msg_id)
     .bind(author_sub)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
     let stored = row.map(|message_id| Stored { message_id, at_ms });
     // Web presence: queue the message for the conveyor transcript store when this job is mapped

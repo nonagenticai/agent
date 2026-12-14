@@ -321,7 +321,10 @@ impl ConveyorClient {
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap_or("the conveyor refused the action");
-            return Err(ApiError::BadGateway(code.to_owned(), detail.to_owned()));
+            return Err(ApiError::BadGateway(
+                "conveyor_action_refused",
+                format!("{detail} ({code})"),
+            ));
         }
         Ok(body)
     }
