@@ -580,7 +580,7 @@ pub async fn append_client(
     .await?;
     let stored = row.map(|message_id| Stored { message_id, at_ms });
     // Web presence: queue the message for the conveyor transcript store when this job is mapped
-    // (migration 0279). Same transaction as the message, so a committed turn is never missing from
+    // (migration 0281). Same transaction as the message, so a committed turn is never missing from
     // the queue; an export failure later never touches this turn.
     if let Some(s) = &stored
         && m.role != "note"

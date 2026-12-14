@@ -2,7 +2,7 @@
 //!
 //! `conversation_export_target` names the agent (tenant, job) pairs exported to a conveyor tenant.
 //! `conversations::store::append_client` queues every customer/agent/staff message of a mapped job
-//! in the same transaction as the message (migration 0279); this module is the sweeper that
+//! in the same transaction as the message (migration 0281); this module is the sweeper that
 //! claims due rows (`agent_claim_conversation_export`, SECURITY DEFINER, the 0206 claim shape),
 //! writes them with `conversations.upsert` + `conversations.import_turns`, and marks each row sent.
 //! An export failure never touches the customer turn: the row stays pending and retries with
