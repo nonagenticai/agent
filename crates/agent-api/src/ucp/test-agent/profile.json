@@ -1,0 +1,40 @@
+{
+  "name": "Non-Agentic UCP test platform",
+  "ucp": {
+    "version": "{{VERSION}}",
+    "services": {
+      "dev.ucp.shopping": [
+        {
+          "version": "{{VERSION}}",
+          "spec": "https://ucp.dev/{{VERSION}}/specification/overview/",
+          "transport": "rest",
+          "schema": "https://ucp.dev/{{VERSION}}/services/shopping/rest.openapi.json"
+        }
+      ]
+    },
+    "capabilities": {
+      "dev.ucp.shopping.checkout": [
+        {
+          "version": "{{VERSION}}",
+          "spec": "https://ucp.dev/{{VERSION}}/specification/shopping/checkout",
+          "schema": "https://ucp.dev/{{VERSION}}/schemas/shopping/checkout.json"
+        }
+      ],
+      "dev.ucp.shopping.catalog.search": [
+        {
+          "version": "{{VERSION}}",
+          "spec": "https://ucp.dev/{{VERSION}}/specification/shopping/catalog/search",
+          "schema": "https://ucp.dev/{{VERSION}}/schemas/shopping/catalog_search.json"
+        }
+      ],
+      "dev.ucp.shopping.catalog.lookup": [
+        {
+          "version": "{{VERSION}}",
+          "spec": "https://ucp.dev/{{VERSION}}/specification/shopping/catalog/lookup",
+          "schema": "https://ucp.dev/{{VERSION}}/schemas/shopping/catalog_lookup.json"
+        }
+      ]
+    },
+    "payment_handlers": {}
+  }
+}

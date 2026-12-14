@@ -105,6 +105,12 @@ pub struct AppState {
     /// The gate hooks (B4 T9b seams, B5 T12): P1 (the drain and the probe), R1 (the interaction daemon) and the route
     /// hinter. `assemble` installs B5's in-process hooks (crate::job_design::gates::hooks); tests may replace them.
     pub gates: crate::runtime::gates::Gates,
+    /// Signed-agent requests (TAP): directory caches, fetch budget and rate limiter (crate::tap).
+    pub tap: Arc<crate::tap::TapState>,
+    /// Universal Commerce Protocol: profile cache, fetch budget and rate limiter (crate::ucp).
+    pub ucp: Arc<crate::ucp::UcpState>,
+    /// The once-a-minute opportunistic retention sweep for the site channel's protocol rows.
+    pub purge: Arc<crate::site_channel::PurgeGate>,
 }
 
 impl AppState {
@@ -372,6 +378,9 @@ fn assemble(cfg: Config, db: PgPool, redis: Option<Bus>) -> Result<AppState> {
         designs,
         sse,
         gates: crate::job_design::gates::hooks::gates(),
+        tap: Arc::new(crate::tap::TapState::default()),
+        ucp: Arc::new(crate::ucp::UcpState::default()),
+        purge: Arc::new(crate::site_channel::PurgeGate::default()),
         cfg: Arc::new(cfg),
     })
 }
