@@ -88,6 +88,18 @@ pub async fn safety_gate(x: &Fx) -> String {
     pick(x, "safety", |q| q["safety"] == json!(true)).await
 }
 
+/// A safety gate with a numeric threshold and three library options.
+pub async fn safety_choice(x: &Fx) -> String {
+    pick(x, "safety choice", |q| {
+        q["safety"] == json!(true)
+            && q["type"] == json!("choice")
+            && !q["threshold_value"].is_null()
+            && all_options(q, false)
+            && options(q).len() >= 3
+    })
+    .await
+}
+
 /// A noul question that is not a safety question.
 pub async fn plain_noul(x: &Fx) -> String {
     pick(x, "plain noul", |q| {
@@ -361,29 +373,74 @@ async fn changes_ship_live_approved_next_cut() {
 
 // ---- refineGateOption -----------------------------------------------------------------------------------------------
 
+async fn draft_change_audits(x: &Fx) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE action = 'job.draft_change' AND job = $1",
+    )
+    .bind(&x.f.job.job_key)
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap()
+}
+
+/// @verify=GATEPOLICY-5: a job designer may hide a safety gate's option through the draft (ledger + audit), the
+/// effective fold shows it hidden, and the general two-visible-options rule still applies to safety gates.
 #[tokio::test]
-async fn hide_safety_option_409_safety_gate() {
+async fn gatepolicy_5_safety_option_hide_is_saved_to_draft() {
     let x = setup().await;
-    let gate = safety_gate(&x).await;
+    let gate = safety_choice(&x).await;
+    let qs = questions(&x).await;
+    let opts = options(by_key(&qs, &gate));
+    let keys: Vec<String> = opts
+        .iter()
+        .map(|o| o["key"].as_str().unwrap().to_owned())
+        .collect();
+    let first = keys[0].clone();
+    let label = opts[0]["label"].as_str().unwrap().to_owned();
+    let before = draft_change_audits(&x).await;
+    let b = ok(call(
+        &x,
+        "PUT",
+        &format!("/gates/{gate}/options/{first}"),
+        json!({"hidden": true}),
+    )
+    .await);
+    assert_eq!(b["safety"], json!(true));
+    let o = options(&b)
+        .into_iter()
+        .find(|o| o["key"] == json!(first))
+        .unwrap();
+    assert_eq!(o["hidden"], json!(true));
+    assert_eq!(o["refined"], json!(true));
+    assert_eq!(draft_change_audits(&x).await, before + 1);
+    assert_eq!(
+        ledger(&x).await,
+        [(
+            format!("gate:{gate}:{first}"),
+            "gate".to_string(),
+            "J7".to_string(),
+            format!("{gate} · “{label}” hidden")
+        )]
+    );
+    let visible: i64 = by_key(&questions(&x).await, &gate)["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["hidden"] == json!(false))
+        .count() as i64;
+    assert_eq!(visible, 2, "two options remain visible");
+    // the general rule still holds on a safety gate: hiding another leaves one
     refused(
         call(
             &x,
             "PUT",
-            &format!("/gates/{gate}/options/true"),
+            &format!("/gates/{gate}/options/{}", keys[1]),
             json!({"hidden": true}),
         )
         .await,
         StatusCode::CONFLICT,
-        "safety_gate",
+        "too_few_options",
     );
-    // relabelling a safety option is allowed
-    ok(call(
-        &x,
-        "PUT",
-        &format!("/gates/{gate}/options/true"),
-        json!({"label": "yes"}),
-    )
-    .await);
 }
 
 #[tokio::test]
@@ -608,6 +665,7 @@ async fn threshold_on_noul_409_threshold_not_tunable() {
         StatusCode::CONFLICT,
         "threshold_not_tunable",
     );
+    // a safety noul acts on any true: nothing to tune, same as any other noul
     let safety = safety_gate(&x).await;
     refused(
         call(
@@ -620,6 +678,39 @@ async fn threshold_on_noul_409_threshold_not_tunable() {
         StatusCode::CONFLICT,
         "threshold_not_tunable",
     );
+}
+
+/// @verify=GATEPOLICY-4: a job designer may re-threshold a safety gate that has a numeric threshold; it is saved to
+/// the draft (ledger + audit) and the effective fold shows the tuned threshold.
+#[tokio::test]
+async fn gatepolicy_4_safety_threshold_override_is_saved_to_draft() {
+    let x = setup().await;
+    let safety = safety_choice(&x).await;
+    let base = by_key(&questions(&x).await, &safety)["base_threshold_value"].clone();
+    assert_eq!(base, json!(0.7));
+    let before = draft_change_audits(&x).await;
+    let b = ok(call(
+        &x,
+        "PUT",
+        &format!("/gates/{safety}/threshold"),
+        json!({"value": 0.85}),
+    )
+    .await);
+    assert_eq!(b["safety"], json!(true));
+    assert_eq!(b["fail"], json!("closed"));
+    assert_eq!(b["threshold_value"], json!(0.85));
+    assert_eq!(b["threshold_refined"], json!(true));
+    assert_eq!(b["rule"]["threshold"], json!(0.85));
+    assert_eq!(draft_change_audits(&x).await, before + 1);
+    let l = ledger(&x).await;
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert_eq!(l[0].0, format!("gate:{safety}:threshold"));
+    assert_eq!(l[0].1, "gate");
+    assert_eq!(l[0].2, "J7");
+    assert_eq!(l[0].3, format!("{safety} · threshold → 0.85"));
+    let q = by_key(&questions(&x).await, &safety).clone();
+    assert_eq!(q["threshold_refined"], json!(true));
+    assert_eq!(q["threshold_value"], json!(0.85));
 }
 
 #[tokio::test]
@@ -669,21 +760,48 @@ async fn score_threshold_out_of_range_422() {
     assert!(ledger(&x).await.is_empty());
 }
 
+/// @verify=GATEPOLICY-3: a job designer may re-rule a safety gate through the draft (saved, audited) and the
+/// effective fold the runtime reads carries the refined rule while the gate stays a fail-closed safety gate.
 #[tokio::test]
-async fn rule_on_safety_409() {
+async fn gatepolicy_3_safety_rule_override_is_saved_to_draft() {
     let x = setup().await;
-    let safety = safety_gate(&x).await;
-    refused(
-        call(
-            &x,
-            "PUT",
-            &format!("/gates/{safety}/rule"),
-            json!({"rule": {"fire_when": "gte", "threshold": 0.9, "fire_values": null, "min_confidence": null}}),
-        )
-        .await,
-        StatusCode::CONFLICT,
-        "safety_gate",
-    );
+    let safety = safety_choice(&x).await;
+    let before = draft_change_audits(&x).await;
+    let rule =
+        json!({"fire_when": "gte", "threshold": 0.9, "fire_values": null, "min_confidence": 0.8});
+    let b = ok(call(
+        &x,
+        "PUT",
+        &format!("/gates/{safety}/rule"),
+        json!({"rule": rule}),
+    )
+    .await);
+    assert_eq!(b["safety"], json!(true));
+    assert_eq!(b["fail"], json!("closed"));
+    assert_eq!(b["rule_refined"], json!(true));
+    assert_eq!(b["rule"]["threshold"], json!(0.9));
+    assert_eq!(b["rule"]["min_confidence"], json!(0.8));
+    assert_eq!(draft_change_audits(&x).await, before + 1);
+    let l = ledger(&x).await;
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert_eq!(l[0].0, format!("gate:{safety}"));
+    assert_eq!(l[0].1, "gate");
+    assert_eq!(l[0].2, "J7");
+    assert!(l[0].3.contains("rule →"), "{:?}", l[0]);
+    // the effective fold (same as the runtime's) carries the job rule
+    let q = by_key(&questions(&x).await, &safety).clone();
+    assert_eq!(q["rule_refined"], json!(true));
+    assert_eq!(q["rule"]["threshold"], json!(0.9));
+    assert_eq!(q["rule"]["min_confidence"], json!(0.8));
+    let stored: Value = sqlx::query_scalar(
+        "SELECT rule FROM job_gate_rule_refinement WHERE job_id = $1 AND gate = $2",
+    )
+    .bind(x.f.job.job_id)
+    .bind(&safety)
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(stored["threshold"], json!(0.9));
 }
 
 #[tokio::test]

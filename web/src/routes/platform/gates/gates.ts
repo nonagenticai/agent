@@ -17,7 +17,7 @@ export const GROUPS: GroupDef[] = [
 	{
 		key: 'safety',
 		label: 'Safety',
-		sub: 'base layer · fail closed to a person (D29) · tenants can never hide them',
+		sub: 'base layer · fail closed to a person by default · a job may refine or disable them',
 	},
 	{
 		key: 'post',

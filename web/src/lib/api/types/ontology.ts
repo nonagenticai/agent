@@ -529,7 +529,7 @@ export interface GateQuestion {
 	/** Numeric part a tenant may tune; null = not tunable (noul / any true). */
 	threshold_value: number | null;
 	fail: GateFail;
-	/** Safety gate: fail closed, never hideable, lock icon (D29). */
+	/** Safety gate: fail-closed template default, lock icon; a job's design may refine or disable it. */
 	safety: boolean;
 	effect: string;
 	/** The structured firing rule (gte / lt / in + minimum confidence). */
@@ -570,7 +570,7 @@ export interface EffGateQuestion extends Omit<GateQuestion, 'options'> {
 	/** The tenant changed the rule for this job (D54 draft until published). */
 	rule_refined: boolean;
 	stats: GateStats;
-	/** F-17 (B5 T8a): asked in this job (D54 draft; a safety question is always on). */
+	/** F-17 (B5 T8a): asked in this job (D54 draft; defaults on for every question, safety gates included). */
 	enabled: boolean;
 	/** F-16 (B5 T8a): what the customer reads when this question hands over or blocks: the job's setting, else
 	 *  `customer_reply_default`; null = the care-bus default. */
@@ -635,7 +635,7 @@ export interface GateQuestionEdit {
 	question?: string;
 	threshold_value?: number | null;
 	generated?: boolean;
-	/** P14: the template rule (safety gates keep theirs). */
+	/** P14: the template rule (a library safety gate keeps its template rule; a job may refine it). */
 	rule?: GateRule;
 	/** F-16: the question's own customer text; null clears it (the care-bus default). */
 	customer_reply?: string | null;

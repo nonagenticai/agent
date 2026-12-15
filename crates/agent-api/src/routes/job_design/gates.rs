@@ -18,8 +18,9 @@
 //! | gateVerdicts (T10) | `GET …/gates/verdicts?limit=` | member | — |
 //!
 //! - A GENERATED option (GT/GS/GA/GO) is refined through B2's `overlay::save_gate_option` (plan R2), never a B5 row.
-//! - `too_few_options` counts both B5 hides and B2 `gate_option` tombstones (review focus 4); safety questions keep
-//!   their rule, threshold and options (review focus 6) and are always asked.
+//! - `too_few_options` counts both B5 hides and B2 `gate_option` tombstones (review focus 4). Safety gates are
+//!   template defaults — enabled and fail closed by default — so a job's design may disable, re-rule, re-threshold
+//!   or hide options of any gate, safety gates included, through the same D54 draft flow (audited as today).
 //! - The playground runs the draft when its questions at the point differ from live (fixture `shape()`), else
 //!   live, unless `against` says; it asks Laya through `gates::engine` with the chosen design's `gates` binding and
 //!   writes no verdict. `gateVerdicts` reads the runtime's verdict log, newest first, with the draft's question
@@ -487,12 +488,6 @@ async fn refine_gate_option(
         )
     })?;
     if r.hidden == Some(true) {
-        if q.safety {
-            return Err(ApiError::Conflict(
-                "safety_gate",
-                format!("{gate} is a safety gate; its options cannot be hidden."),
-            ));
-        }
         let visible_others = q
             .options
             .iter()
@@ -634,7 +629,7 @@ async fn set_gate_threshold(
     design::ensure_job(&mut tx, &st.design, &jr).await?;
     let (bases, rows) = draft(&mut tx, &st, &jr).await?;
     let q = find(&bases, &rows, &gate)?;
-    if q.safety || q.threshold_value.is_none() {
+    if q.threshold_value.is_none() {
         return Err(ApiError::Conflict(
             "threshold_not_tunable",
             format!("{gate} acts on any true; it has no threshold to tune."),
@@ -681,12 +676,6 @@ async fn set_gate_rule(
     design::ensure_job(&mut tx, &st.design, &jr).await?;
     let (bases, rows) = draft(&mut tx, &st, &jr).await?;
     let q = find(&bases, &rows, &gate)?;
-    if q.safety {
-        return Err(ApiError::Conflict(
-            "safety_gate",
-            format!("{gate} is a safety gate; its rule is fixed by the template (D29)."),
-        ));
-    }
     let next = rule.as_ref().map(normalise_rule);
     if let Some(e) = next
         .as_ref()
@@ -973,12 +962,6 @@ async fn set_gate_enabled(
     design::ensure_job(&mut tx, &st.design, &jr).await?;
     let (bases, rows) = draft(&mut tx, &st, &jr).await?;
     let q = find(&bases, &rows, &gate)?;
-    if !enabled && q.safety {
-        return Err(ApiError::Conflict(
-            "safety_gate",
-            format!("{gate} is a safety gate; it is always asked (D29)."),
-        ));
-    }
     let cur = rows.settings.get(&gate).cloned().unwrap_or_default();
     let s = GateSetting {
         enabled: (!enabled).then_some(false),

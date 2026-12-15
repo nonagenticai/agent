@@ -1,6 +1,6 @@
 <script lang="ts">
-	// Lock glyph for safety gates (fail closed, not hideable, D29). The meaning is also in the title text.
-	let { title = 'Safety gate: fails closed, cannot be hidden' }: { title?: string } = $props();
+	// Lock glyph marking a safety gate (a fail-closed template default). The meaning is also in the title text.
+	let { title = 'Safety gate: fails closed by default' }: { title?: string } = $props();
 </script>
 
 <svg class="lock" viewBox="0 0 24 24" width="13" height="13" role="img" aria-label={title}>

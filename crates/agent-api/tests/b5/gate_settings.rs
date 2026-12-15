@@ -1,15 +1,17 @@
 //! B5 T8a — per-job gate on/off (F-17) and customer reply text (F-16): `setGateEnabled`, `setGateCustomerReply`
 //! (`routes::job_design::gates`), the `gate_setting` design target (`job_design::targets::gate_settings`, 0146) and
 //! the fold (`job_design::gates::library`): a disabled question is a draft (Test skips it, Production still asks it
-//! until a release), a safety question is always on, the customer text is setting ?? the question's own ?? the
-//! care-bus default. Real Postgres 18, through `agent_app`.
+//! until a release), safety gates are enabled and fail closed by default and the job may turn them off like any
+//! other question, the customer text is setting ?? the question's own ?? the care-bus default. Real Postgres 18,
+//! through `agent_app`.
 use agent_api::design::DesignOf;
+use agent_api::job_design::gates::evaluate::{RawAnswer, apply_rule};
 use agent_api::job_design::gates::library::{
     self, DEFAULT_BLOCK_REPLY, DEFAULT_HANDOVER_REPLY, DISABLED_REASON,
 };
 use agent_api::job_design::gates::stats::Stats;
 use agent_api::job_design::readiness::{GATES_UNREVIEWED, GatesReadiness};
-use agent_api::job_design::types::{EffGateQuestion, GateDecision};
+use agent_api::job_design::types::{EffGateQuestion, GateAction, GateDecision, GateFail, GateRule};
 use agent_api::platform::templates;
 use agent_api::readiness::{self, AreaKey, AreaStatus, ReadOf, ReadinessContributor};
 use agent_api::release::compile::job_key;
@@ -83,20 +85,119 @@ async fn disable_question_is_a_draft_and_not_asked_in_test() {
     assert_eq!(library::skip_reason(find(&live, &gate)), None);
 }
 
+/// @verify=GATEPOLICY-1: without a job override a safety gate stays enabled and fail closed, and the pure
+/// evaluator still hands an unsure fail-closed answer to a person.
 #[tokio::test]
-async fn disable_safety_question_409_safety_gate() {
+async fn gatepolicy_1_safety_gate_defaults_enabled_and_fail_closed() {
     let x = setup().await;
     let gate = safety_gate(&x).await;
-    refused(
-        call(
-            &x,
+    let q = by_key(&questions(&x).await, &gate).clone();
+    assert_eq!(q["safety"], json!(true));
+    assert_eq!(q["fail"], json!("closed"));
+    assert_eq!(q["enabled"], json!(true), "safety defaults to enabled");
+    assert_eq!(q["rule_refined"], json!(false));
+    assert_eq!(q["threshold_refined"], json!(false));
+    assert_eq!(settings_rows(&x).await, 0);
+    let draft = design(&x, DesignOf::Draft).await;
+    let dq = find(&draft, &gate);
+    assert!(dq.enabled);
+    assert_eq!(dq.fail, GateFail::Closed);
+    assert_eq!(library::skip_reason(dq), None);
+    // pure evaluator unchanged: unsure + fail closed still hands over
+    let rule: GateRule = serde_json::from_value(json!({
+        "fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": 0.7
+    }))
+    .unwrap();
+    let out = apply_rule(
+        &rule,
+        &RawAnswer {
+            value: "true".into(),
+            measure: 0.55,
+            confidence: 0.55,
+            margin: None,
+        },
+        GateFail::Closed,
+        GateAction::Handover,
+    );
+    assert_eq!(
+        (out.fired, out.unsure, out.action),
+        (false, true, Some(GateAction::Handover))
+    );
+}
+
+/// @verify=GATEPOLICY-2: a job designer can turn a safety gate off for this job (audited draft, ledger row), the
+/// runtime fold and design read skip it, live keeps the default until the release publishes the override, and the
+/// observer's attempt is refused without writing.
+#[tokio::test]
+async fn gatepolicy_2_safety_disable_is_a_draft_runtime_fold_audited_and_released() {
+    let x = setup().await;
+    let gate = safety_gate(&x).await;
+    let rest = format!("/gates/{gate}/enabled");
+    let (s, b) = send(
+        &x.e.app,
+        common::json(
             "PUT",
-            &format!("/gates/{gate}/enabled"),
+            &format!("/api/jobs/{}{rest}", x.f.job.job_key),
+            Some(&x.observer),
             json!({"enabled": false}),
-        )
-        .await,
-        StatusCode::CONFLICT,
-        "safety_gate",
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(settings_rows(&x).await, 0, "a refused write saves nothing");
+    assert!(ledger(&x).await.is_empty());
+    let before = draft_change_audits(&x).await;
+    let b = ok(call(&x, "PUT", &rest, json!({"enabled": false})).await);
+    assert_eq!(b["safety"], json!(true));
+    assert_eq!(b["enabled"], json!(false));
+    assert_eq!(draft_change_audits(&x).await, before + 1);
+    assert_eq!(
+        ledger(&x).await,
+        [(
+            format!("gate-setting:{gate}"),
+            "gate_setting".to_string(),
+            "J7".to_string(),
+            format!("{gate} · turned off")
+        )]
+    );
+    let draft = design(&x, DesignOf::Draft).await;
+    let dq = find(&draft, &gate);
+    assert!(!dq.enabled);
+    assert_eq!(dq.fail, GateFail::Closed);
+    assert_eq!(library::skip_reason(dq), Some(DISABLED_REASON));
+    // the runtime's own design read honours the job setting for a safety gate too
+    let mut tx = x.f.job.begin(&x.e.state.db).await.unwrap();
+    let runtime = RuntimeDesign::load(&mut tx, &x.e.state.design, &x.f.job_ref(), &DesignOf::Draft)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let rg = runtime
+        .job_design
+        .gates
+        .question(&gate)
+        .expect("the safety gate");
+    assert!(!rg.enabled);
+    assert!(
+        !runtime
+            .job_design
+            .gates
+            .at(rg.point, None)
+            .iter()
+            .any(|q| q.key == gate),
+        "a disabled safety gate is not asked"
+    );
+    // live keeps the template default until publish, then honours the override
+    let live = design(&x, DesignOf::Live).await;
+    assert!(
+        find(&live, &gate).enabled,
+        "live keeps the default until a release"
+    );
+    crate::b5::support::publish(&x.e, &x.f).await;
+    let live = design(&x, DesignOf::Live).await;
+    assert!(!find(&live, &gate).enabled);
+    assert_eq!(
+        library::skip_reason(find(&live, &gate)),
+        Some(DISABLED_REASON)
     );
     refused(
         call(&x, "PUT", "/gates/ZZ9/enabled", json!({"enabled": false})).await,
@@ -111,7 +212,7 @@ async fn disable_safety_question_409_safety_gate() {
         json!({"text": "A colleague will call you right away."}),
     )
     .await);
-    assert_eq!(b["enabled"], json!(true));
+    assert_eq!(b["enabled"], json!(false));
 }
 
 #[tokio::test]

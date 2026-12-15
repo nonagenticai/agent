@@ -3,8 +3,10 @@
 	// 7 days, and the tenant refinements: relabel / describe / hide an option, tune the threshold — with a preview of
 	// what the new threshold would have done to the same week. Refinements are saved to the job's draft (D54): tested in
 	// the test chat, they reach customers when a release that contains them is published (cut → approve → apply).
-	// Safety gates: lock, no hide, no threshold, fixed rule. The rule (gte / lt / in + min confidence) is a draft
-	// refinement too; a question the tenant added to this job can be deleted (draft), a template one cannot.
+	// Safety gates are fail-closed template defaults (the lock is a safety marker): their options, rule, threshold
+	// and on/off setting follow the same draft refinements as any other gate. The rule (gte / lt / in + min
+	// confidence) is a draft refinement too; a question the tenant added to this job can be deleted (draft), a
+	// template one cannot.
 	import { untrack } from 'svelte';
 	import { api, guard } from '$lib/app.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
@@ -71,7 +73,7 @@
 	});
 
 	const total = $derived(gate ? gate.options.reduce((a, o) => a + o.verdicts, 0) : 0);
-	const tunable = $derived(!!gate && !gate.safety && gate.base_threshold_value !== null);
+	const tunable = $derived(!!gate && gate.base_threshold_value !== null);
 	// `type="button"` bypasses the number input's min/max and an empty field becomes 0; both would write a
 	// draft refinement the operator did not mean. Save is offered only for a changed, in-range value.
 	const thresholdValue = $derived(Number(threshold));
@@ -164,7 +166,7 @@
 			<Chip text={gate.type} variant="tool" />
 			{#if gate.origin === 'tenant'}<Chip text="added by your team" variant="accent" />{/if}
 			<Chip text="fail {gate.fail}" variant={gate.fail === 'closed' ? 'err' : 'muted'} />
-			{#if gate.safety}<Lock /> <span class="muted">safety gate</span>{/if}
+			{#if gate.safety}<Lock /> <span class="muted">safety gate · fail-closed default</span>{/if}
 			<span class="mono muted">{gate.layer}</span>
 		{/if}
 	{/snippet}
@@ -190,7 +192,8 @@
 				{:else}
 					The <span class="mono">{gate.layer}</span> template layer. The question{gate.generated_from
 						? ' and its option list'
-						: ''} are read-only here; you refine labels, descriptions, hidden options and the threshold below.
+						: ''} are read-only here; you refine labels, descriptions, hidden options, the rule and the threshold
+					below.
 				{/if}
 			</dd>
 			{#if gate.type !== 'noul'}
@@ -200,7 +203,7 @@
 			<dt>When laya is down</dt>
 			<dd>
 				{gate.fail === 'closed'
-					? `Fails closed: the message goes to a person — also when laya is unsure (below the minimum confidence).${gate.safety ? ' This cannot be changed (D29).' : ''}`
+					? `Fails closed: the message goes to a person — also when laya is unsure (below the minimum confidence).${gate.safety ? ' This is the safety gate default.' : ''}`
 					: 'Fails open: the conversation continues without this verdict — also when laya is unsure.'}
 			</dd>
 			<dt>Last 7 days</dt>
@@ -279,10 +282,8 @@
 				type={gate.type}
 				options={gate.options.filter((o) => !o.hidden)}
 				rule={gate.rule}
-				disabled={!canWrite || gate.safety}
-				disabledReason={gate.safety
-					? 'A safety gate keeps its template rule (D29).'
-					: writeHint('job_designer')}
+				disabled={!canWrite}
+				disabledReason={writeHint('job_designer')}
 				{busy}
 				saveLabel="Save rule to draft"
 				onsave={(r) => saveRule(r)}
@@ -303,7 +304,11 @@
 					</button>
 				</p>
 			{/if}
-			<p class="note">Fired → {ACTION_TEXT[gate.action]}. Saving the rule replaces a tuned threshold.</p>
+			<p class="note">
+				Fired → {ACTION_TEXT[gate.action]}. Saving the rule replaces a tuned threshold.
+				{#if gate.safety}Safety gates are fail-closed by default; this job can still set its own rule and
+					threshold.{/if}
+			</p>
 		</section>
 
 		<section>
@@ -352,11 +357,7 @@
 				</div>
 				{#if preview}<p class="preview" role="status" data-testid="threshold-preview">{preview}</p>{/if}
 			{:else}
-				<p class="muted">
-					{gate.threshold} — {gate.safety
-						? 'a safety gate acts on any true; not tunable.'
-						: 'acts on any true; nothing to tune.'}
-				</p>
+				<p class="muted">{gate.threshold} — acts on any true; nothing to tune.</p>
 			{/if}
 		</section>
 
@@ -435,21 +436,15 @@
 										>
 											Save
 										</button>
-										{#if gate.safety}
-											<button type="button" class="btn sm" disabled title="Safety gates cannot be hidden">
-												<Lock /> Hide
-											</button>
-										{:else}
-											<button
-												type="button"
-												class="btn sm"
-												disabled={!canWrite || busy}
-												title={canWrite ? undefined : writeHint('job_designer')}
-												onclick={() => toggleHidden(o.key, !o.hidden)}
-											>
-												{o.hidden ? 'Unhide' : 'Hide'}
-											</button>
-										{/if}
+										<button
+											type="button"
+											class="btn sm"
+											disabled={!canWrite || busy}
+											title={canWrite ? undefined : writeHint('job_designer')}
+											onclick={() => toggleHidden(o.key, !o.hidden)}
+										>
+											{o.hidden ? 'Unhide' : 'Hide'}
+										</button>
 									</td>
 								</tr>
 							{/each}

@@ -532,7 +532,7 @@ pub struct EffGateQuestion {
     /// Numeric part a tenant may tune; null = not tunable.
     pub threshold_value: Option<f64>,
     pub fail: GateFail,
-    /// Safety gate: fail closed, never hideable (D29).
+    /// Safety gate: fail closed by default (a template default; a job's design may refine or disable it).
     pub safety: bool,
     pub effect: String,
     pub rule: GateRule,
@@ -547,7 +547,8 @@ pub struct EffGateQuestion {
     pub base_rule: GateRule,
     pub rule_refined: bool,
     pub stats: GateStats,
-    /// F-17 (T8a): asked in this job (a safety question is always on).
+    /// F-17 (T8a): asked in this job (defaults to on for every question, safety gates included; the job's setting
+    /// overrides it).
     #[serde(default = "yes")]
     pub enabled: bool,
     /// F-16 (T8a): the text the customer reads when this question hands over or blocks: the job's setting, else

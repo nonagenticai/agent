@@ -127,7 +127,7 @@ pub struct GateQuestionFields {
     #[serde(default)]
     pub threshold_value: Option<f64>,
     pub fail: GateFail,
-    /// Safety gate: fail closed, never hideable (D29).
+    /// Safety gate: fail closed by default (a template default; a job's design may refine or disable it).
     #[serde(default)]
     pub safety: bool,
     #[serde(default)]
@@ -296,7 +296,8 @@ pub fn check_threshold(kind: GateType, option_count: usize, value: f64) -> Resul
     }
 }
 
-/// A safety gate, or one without a numeric threshold, has nothing to tune: 409 `threshold_not_tunable`.
+/// At the platform template library a safety gate, or one without a numeric threshold, has nothing to tune: 409
+/// `threshold_not_tunable` (a job's own design may re-threshold it through the job gates routes).
 pub fn check_tunable(key: &str, q: &GateQuestionFields) -> Result<(), Refusal> {
     if q.safety || q.threshold_value.is_none() {
         return Err(Refusal::new(
@@ -308,13 +309,16 @@ pub fn check_tunable(key: &str, q: &GateQuestionFields) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// A safety gate's rule is fixed: 409 `safety_gate`.
+/// At the platform template library a safety gate's template rule stays fixed: 409 `safety_gate` (a job's own
+/// design may re-rule it through the job gates routes).
 pub fn check_rule_editable(key: &str, q: &GateQuestionFields) -> Result<(), Refusal> {
     if q.safety {
         return Err(Refusal::new(
             409,
             "safety_gate",
-            format!("{key} is a safety gate; its rule stays fail closed on any true (D29)."),
+            format!(
+                "{key} is a safety gate in the template library; its template rule stays fail closed on any true."
+            ),
         ));
     }
     Ok(())

@@ -135,7 +135,7 @@
 							value={gate.threshold}
 							disabled
 							title={gate.safety
-								? 'A safety gate keeps its threshold — it fails closed on any true (D29).'
+								? 'A library safety gate has no threshold to tune; a job may re-threshold it in its own design.'
 								: 'This question has no threshold to tune.'}
 						/>
 					{/if}
@@ -143,8 +143,8 @@
 				<div class="field">
 					<span class="label">Fail policy</span>
 					<p class="fail">
-						{#if gate.fail === 'closed'}<Lock /> Fails closed to a person. Fixed for safety gates (D29).{:else}Fails
-							open: the conversation continues without the verdict.{/if}
+						{#if gate.fail === 'closed'}<Lock /> Fails closed to a person. Safety gates default to this; a job may
+							override them.{:else}Fails open: the conversation continues without the verdict.{/if}
 					</p>
 				</div>
 			</div>
@@ -170,7 +170,7 @@
 				options={gate.options}
 				rule={gate.rule}
 				disabled={gate.safety}
-				disabledReason="A safety gate keeps its rule: fail closed on any true (D29)."
+				disabledReason="A library safety gate keeps its template rule: fail closed on any true. A job may re-rule it in its own design."
 				{busy}
 				saveLabel="Save template rule"
 				onsave={saveRule}

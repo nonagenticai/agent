@@ -146,8 +146,9 @@ pub fn replace_number(threshold: &str, v: f64) -> String {
 }
 
 /// `updateGateQuestion` on the row's fields, in the fixture's order: question text (422 `invalid_question`),
-/// tuned threshold (409 `threshold_not_tunable`, 422 `invalid_threshold`), rule (409 `safety_gate`, 422
-/// `invalid_rule`), generated options (409 `options_fixed`), customer reply (422 `invalid_customer_reply`).
+/// tuned threshold (409 `threshold_not_tunable`, 422 `invalid_threshold`), rule (409 `safety_gate` at the platform
+/// template library, 422 `invalid_rule`), generated options (409 `options_fixed`), customer reply (422
+/// `invalid_customer_reply`). A job's own design refines any gate (safety included) through its gates routes.
 pub fn apply_edit(key: &str, q: &mut GateQuestionFields, e: GateEdit) -> ApiResult<()> {
     if let Some(text) = e.question {
         q.question = gate::check_question_text(&text).map_err(refused)?;

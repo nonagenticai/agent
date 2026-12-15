@@ -2,8 +2,9 @@
 	// P14 Gate library (super_admin). Gates are the fast yes/no / pick-one / score checks laya answers around every
 	// conversation turn (spec 10 §6, 11 §4.3.4, 03 §3): P1 before the qualifier, P2 before a case opens, R1 before a
 	// reply leaves. The library holds the reusable questions per template layer (base → industry → job); jobs ask a
-	// subset, tenants refine them per job (J7). Safety gates fail closed to a person (D29); options live in the DB
-	// (D30), some generated at the release cut. The page leads with that model, then the questions grouped by layer.
+	// subset, tenants refine or disable them per job (J7). Safety gates fail closed by default and are ordinary
+	// template defaults a job may override; options live in the DB (D30), some generated at the release cut. The page
+	// leads with that model, then the questions grouped by layer.
 	import { onMount } from 'svelte';
 	import { api } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
@@ -78,16 +79,17 @@
 				<div class="gl-leg">
 					<h3>When laya cannot answer</h3>
 					<p>
-						<span class="gl-closed"><Lock /> Fails closed</span>: the turn goes to a person (safety, D29).
-						<b>Fails open</b>: the turn continues without the verdict (routing and quality).
+						<span class="gl-closed"><Lock /> Fails closed</span>: the turn goes to a person (the safety gate
+						default; a job may override it). <b>Fails open</b>: the turn continues without the verdict
+						(routing and quality).
 					</p>
 				</div>
 				<div class="gl-leg">
 					<h3>Who changes what</h3>
 					<p>
 						Here: question text, threshold, authored options. <Chip text="generated" variant="tool" /> options are
-						rebuilt from each job's grid at the release cut. Tenants relabel, hide and tune per job on the job's
-						Gates page.
+						rebuilt from each job's grid at the release cut. Tenants relabel, hide, re-rule, re-threshold or disable
+						any gate per job on the job's Gates page.
 					</p>
 				</div>
 			</div>
