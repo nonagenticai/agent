@@ -123,7 +123,11 @@ pub const WIDGET_MESSAGES: (u32, Duration) = (300, Duration::from_secs(60));
 /// (fail open: a flood of distinct keys must not lock out every new visitor; the widget bucket still bounds cost).
 pub const MAX_LIMITER_KEYS: usize = 100_000;
 
-const WIDGET_JS: &str = include_str!("webchat_widget.js");
+const WIDGET_JS: &str = concat!(
+    include_str!("webchat_markdown.js"),
+    "\n",
+    include_str!("webchat_widget.js")
+);
 /// Replaced in [`WIDGET_JS`] by the configured public URL (the widget's API base when its own `src` is unreadable).
 const PUBLIC_URL_PLACEHOLDER: &str = "__WEBCHAT_PUBLIC_URL__";
 /// The demo page's CSP; Cloudflare's challenge origin is allowed for a binding with Turnstile on (B14 §2).
