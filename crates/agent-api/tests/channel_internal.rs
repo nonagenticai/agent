@@ -1325,9 +1325,33 @@ async fn a_web_chat_delivery_reaches_the_customer_through_every_edge_replica() {
     .await;
     assert_eq!((s, code(&b)), (StatusCode::UNAUTHORIZED, "session_invalid"));
 
-    // two edge replicas, each holding a stream of the same conversation
+    // a reload, a second tab and the short overlap while a closed stream is released all fit; only past the cap is
+    // a stream refused with 429 + Retry-After, and dropping one frees the slot again
     let url =
         format!("/api/webchat/conversations/{conv_id}/events?token={token}&session={session}");
+    let edge = router(edge_replica(&c, &core));
+    let mut held = Vec::new();
+    for n in 0..webchat::MAX_STREAMS_PER_CONVERSATION {
+        let r = edge.clone().oneshot(get_with(&url, None)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "stream {n}");
+        held.push(r.into_body());
+    }
+    let r = edge.clone().oneshot(get_with(&url, None)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(code(&v), "rate_limited", "{v}");
+    drop(held.pop());
+    let r = edge.clone().oneshot(get_with(&url, None)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "a freed slot is usable again");
+    drop(held);
+    drop(r);
+
+    // two edge replicas, each holding a stream of the same conversation
     let mut bodies = Vec::new();
     for _ in 0..2 {
         let r = router(edge_replica(&c, &core))

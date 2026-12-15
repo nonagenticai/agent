@@ -37,8 +37,8 @@
 //! (staff replies, notices, CSAT) arrive on
 //!
 //! ```text
-//! GET /api/webchat/conversations/{id}/events?token=              SSE `: connected`, then `message` {id, kind, text,
-//!                                                                name?}; keep-alive 15 s
+//! GET /api/webchat/conversations/{id}/events?token=&session=                  SSE `: connected`, then `message`
+//!     [&last_event_id=]                                                       {id, kind, text, name?}; keep-alive 15 s
 //! GET /api/webchat/conversations/{id}/messages?token=&after_ms=  the stored history (reconnect), from core
 //! ```
 //!
@@ -47,13 +47,15 @@
 //! events, so any edge replica serves any customer (the edge keeps no fan-out and has no Redis). `/internal/deliver`
 //! of a web chat only accepts the message and names its id; agent-api publishes it. Core unreachable → a 200 stream
 //! that asks the browser to retry in 5 s and ends; core silent for [`UPSTREAM_IDLE`] (it sends a keep-alive every
-//! 15 s) or its stream ended → the stream ends and the browser reconnects (the history read covers any gap). An
-//! upstream chunk that would exceed the unparsed-buffer cap is a truncated answer: one `error`
+//! 15 s) or its stream ended → the stream ends and the browser reconnects (the history read covers any gap; a
+//! reconnect's `Last-Event-ID` header or `last_event_id` query parameter asks core to replay the deliveries stored
+//! after it). An upstream chunk that would exceed the unparsed-buffer cap is a truncated answer: one `error`
 //! `{code: "upstream_overflow"}` event, then the same end and reconnect. At most
-//! [`MAX_STREAMS_PER_CONVERSATION`] streams per conversation per replica (a reload plus a second tab); one more is
-//! 429 `rate_limited` with `Retry-After`, before core is asked. An env
-//! (`WEBCHAT_BINDINGS`) key has no core conversation and so no stream. Web chat bindings may also come from core
-//! (`settings.allowed_origins`).
+//! [`MAX_STREAMS_PER_CONVERSATION`] streams per conversation per replica (headroom for two tabs, a reload and the
+//! brief overlap while a closed stream is released); one more is 429 `rate_limited` with `Retry-After`, before core
+//! is asked. The widget reads `Retry-After` and backs off exponentially (webchat_stream_client.js), never
+//! tight-looping. An env (`WEBCHAT_BINDINGS`) key has no core conversation and so no stream. Web chat bindings may
+//! also come from core (`settings.allowed_origins`).
 //!
 //! B13 sessions: on a core binding the session route asks agent-api (`POST /api/internal/channel/webchat/sessions`
 //! with the origin and an `ip_hash`), which stores the session and its durable limits in Postgres; the token is
@@ -125,6 +127,8 @@ pub const MAX_LIMITER_KEYS: usize = 100_000;
 
 const WIDGET_JS: &str = concat!(
     include_str!("webchat_markdown.js"),
+    "\n",
+    include_str!("webchat_stream_client.js"),
     "\n",
     include_str!("webchat_widget.js")
 );
@@ -309,8 +313,12 @@ pub const UPSTREAM_IDLE: Duration = Duration::from_secs(45);
 pub const UPSTREAM_RETRY: Duration = Duration::from_secs(5);
 /// Unparsed bytes of agent-api's stream above this end it (one event is a few KiB).
 const UPSTREAM_MAX_BUFFER: usize = 256 * 1024;
-/// Concurrent customer streams of one conversation on one edge replica.
-pub const MAX_STREAMS_PER_CONVERSATION: usize = 2;
+/// Concurrent customer streams of one conversation on one edge replica. A reload, a second tab and the brief overlap
+/// while a closed SSE connection is being released all count at once, so 2 refused ordinary reloads; 8 keeps the
+/// per-conversation DoS guard while leaving room for normal browsing.
+pub const MAX_STREAMS_PER_CONVERSATION: usize = 8;
+/// The longest `Last-Event-ID` cursor relayed to core.
+const MAX_LAST_EVENT_ID: usize = 256;
 /// The `Retry-After` of a stream refused for that cap.
 const STREAM_RETRY_S: u64 = 5;
 /// A staff display name on an SSE event is cut to this many characters.
@@ -1882,6 +1890,22 @@ fn raw_param(q: Option<&str>, name: &str) -> Option<String> {
     })
 }
 
+/// The SSE cursor a reconnect carries: the native EventSource's `Last-Event-ID` header, or the widget's
+/// `last_event_id` query parameter (fetch cannot send the header without a CORS preflight). Only a short,
+/// control-free cursor is relayed.
+fn last_event_id(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    let clean = |v: &str| {
+        let v = v.trim();
+        (!v.is_empty() && v.len() <= MAX_LAST_EVENT_ID && !v.chars().any(char::is_control))
+            .then(|| v.to_string())
+    };
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(clean)
+        .or_else(|| raw_param(query, "last_event_id").as_deref().and_then(clean))
+}
+
 /// `%XX` sequences decoded as UTF-8 (lossy). `+` is left as is: no web chat token or number uses it and form
 /// encoding is not this query's grammar.
 fn percent_decode(s: &str) -> String {
@@ -2308,13 +2332,13 @@ async fn events(
         Err(_) => Vec::new(),
     };
     let replay = stream::iter(replay);
-    // The browser's EventSource sends the last frame id it saw: core replays the deliveries stored after it.
-    let last_event_id = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    let frames = match core.webchat_events(&core_id, scope, last_event_id).await {
+    // The browser sends the last frame id it saw (header from EventSource, query from the fetch client): core replays
+    // the deliveries stored after it.
+    let last_event_id = last_event_id(&headers, query.as_deref());
+    let frames = match core
+        .webchat_events(&core_id, scope, last_event_id.as_deref())
+        .await
+    {
         Ok(resp) => stream::unfold(Some((resp, Vec::new())), |state| async move {
             let (mut resp, mut buf) = state?;
             loop {
@@ -2813,6 +2837,57 @@ mod tests {
         assert_eq!(raw_param(Some(q), "missing"), None);
         assert_eq!(percent_decode("a%20b%2"), "a b%2");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn a_stream_cursor_rides_in_the_header_or_the_query() {
+        let mut h = HeaderMap::new();
+        h.insert("last-event-id", HeaderValue::from_static("msg/abc"));
+        assert_eq!(last_event_id(&h, None).as_deref(), Some("msg/abc"));
+        // the header wins over the query (a native EventSource reconnect carries both)
+        assert_eq!(
+            last_event_id(&h, Some("last_event_id=msg%2Fquery")).as_deref(),
+            Some("msg/abc")
+        );
+        // the fetch client sends the cursor in the query, which raw_param percent-decodes
+        let h = HeaderMap::new();
+        assert_eq!(
+            last_event_id(&h, Some("token=x&last_event_id=msg%2Fdef&session=y")).as_deref(),
+            Some("msg/def")
+        );
+        // a control character or an overlong cursor is not relayed
+        assert_eq!(last_event_id(&h, Some("last_event_id=%0A")), None);
+        let long = format!("last_event_id={}", "x".repeat(MAX_LAST_EVENT_ID + 1));
+        assert_eq!(last_event_id(&h, Some(&long)), None);
+    }
+
+    #[test]
+    fn a_conversation_leaves_room_for_reloads_and_second_tabs() {
+        let wc = Arc::new(WebChat::new(WebChatConfig {
+            bindings: BTreeMap::new(),
+            allowed_origins: BTreeSet::new(),
+            public_url: "https://chat.nonagentic.ai".to_string(),
+        }));
+        assert!(
+            MAX_STREAMS_PER_CONVERSATION >= 3,
+            "two tabs plus a reload/reconnect overlap must not be refused"
+        );
+        let mut held = Vec::new();
+        for n in 0..MAX_STREAMS_PER_CONVERSATION {
+            held.push(
+                wc.open_stream("wc_1")
+                    .unwrap_or_else(|| panic!("stream {n} refused")),
+            );
+        }
+        assert!(
+            wc.open_stream("wc_1").is_none(),
+            "the cap still bounds one conversation"
+        );
+        // another conversation is independent
+        assert!(wc.open_stream("wc_2").is_some());
+        // dropping a stream frees its slot
+        held.pop();
+        assert!(wc.open_stream("wc_1").is_some());
     }
 
     #[test]

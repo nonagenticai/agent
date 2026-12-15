@@ -8,7 +8,9 @@
  * B14: a binding with Turnstile answers the session POST with 428 {site_key}; the widget then loads Cloudflare's
  * api.js once, renders the challenge (action `webchat`) in the panel and retries with the token.
  * With a stored conversation (B12: the edge answered JSON with conversation_id + token), later messages (a person's
- * replies, notices, the CSAT question) arrive over an EventSource on /api/webchat/conversations/{id}/events.
+ * replies, notices, the CSAT question) arrive over the SSE stream /api/webchat/conversations/{id}/events. The stream
+ * is read with fetch (webchat_stream_client.js), so a 429 honors Retry-After with bounded exponential backoff and a
+ * reconnect sends its last event id back instead of tight-looping like an EventSource.
  * B7 known customer: a tenant's logged-in site hands the widget a short-lived signed assertion for the signed-in
  * customer, either from `window.nonagenticChat.identity()` (a function returning a promise of the assertion string or
  * null, set BEFORE this script) or from `data-identity-url` (GET with cookies, answers {assertion}). It is asked for
@@ -1056,8 +1058,8 @@
   // ---- later messages (B12) -------------------------------------------------------------------------------------
   var events = null;
   function convUrl(what) {
-    /* the conversation token alone is not enough: the stream and the history also prove the session (an
-       EventSource cannot set a header, so it rides in the query like the conversation token) */
+    /* the conversation token alone is not enough: the stream and the history also prove the session (it rides
+       in the query like the conversation token, because the stream is a GET read by fetch) */
     return (
       base +
       "/api/webchat/conversations/" +
@@ -1082,42 +1084,54 @@
   }
 
   var seen = {};
-  function openEvents() {
-    if (events || !state.conv || !state.token || typeof window.EventSource !== "function") return;
-    events = new window.EventSource(convUrl("events"));
-    events.addEventListener("message", function (e) {
-      var d = null;
-      try {
-        d = JSON.parse(e.data);
-      } catch (err) {
-        d = null;
-      }
-      var files = d ? cleanRefs(d.attachments) : [];
-      if (!d || typeof d.text !== "string" || (!d.text && !files.length)) return;
-      if (typeof d.id === "string") {
-        if (seen[d.id]) return;
-        seen[d.id] = true;
-      }
-      receive(d.text, d.kind === "csat_request", d.name, files);
-    });
-    events.addEventListener("sign_in", function (e) {
+  function handleStreamEvent(event, data) {
+    if (event === "sign_in") {
       /* a signed-in customer is never prompted, and never told to sign in */
       if (state.identified) return;
-      var d = null;
+      var s = null;
       try {
-        d = JSON.parse(e.data);
+        s = JSON.parse(data);
       } catch (err) {
-        d = null;
+        s = null;
       }
       state.needSignIn = true;
-      if (d && typeof d.url === "string" && signInHref(d.url)) state.signIn = d.url;
+      if (s && typeof s.url === "string" && signInHref(s.url)) state.signIn = s.url;
       save();
       applySignIn();
       live.textContent = SIGN_IN_TEXT;
-    });
-    events.addEventListener("error", function () {
-      /* A token the edge refuses (403) closes the stream for good; the browser retries anything else itself. */
-      if (events && events.readyState === 2) {
+      return;
+    }
+    if (event !== "message") return;
+    var d = null;
+    try {
+      d = JSON.parse(data);
+    } catch (err) {
+      d = null;
+    }
+    var files = d ? cleanRefs(d.attachments) : [];
+    if (!d || typeof d.text !== "string" || (!d.text && !files.length)) return;
+    if (typeof d.id === "string") {
+      if (seen[d.id]) return;
+      seen[d.id] = true;
+    }
+    receive(d.text, d.kind === "csat_request", d.name, files);
+  }
+
+  function openEvents() {
+    if (events || !state.conv || !state.token || typeof window.fetch !== "function") return;
+    var client = window.NonAgenticWebchatStream;
+    if (!client) return;
+    events = client.open({
+      url: function (lastId) {
+        var u = convUrl("events");
+        return lastId ? u + "&last_event_id=" + encodeURIComponent(lastId) : u;
+      },
+      fetch: window.fetch.bind(window),
+      onEvent: function (ev) {
+        handleStreamEvent(ev.event, ev.data);
+      },
+      onFatal: function () {
+        /* 401/403/404 is refused for good; the next send/resume opens a fresh stream */
         events = null;
       }
     });
