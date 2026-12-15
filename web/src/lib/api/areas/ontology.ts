@@ -100,7 +100,7 @@ export type OntologyApi = {
 	/** `PUT /api/jobs/{job}/gates/{gate}/threshold` — tune (refinement); null reverts to base. */
 	setGateThreshold(gate: string, value: number | null): Promise<EffGateQuestion>;
 	/** `PUT /api/jobs/{job}/gates/{gate}/rule` — gte / lt / in + min confidence (refinement, D54 draft); null reverts
-	 *  to the template rule. Safety gates keep theirs (409). */
+	 *  to the template rule. Safety gates are refined the same way. */
 	setGateRule(gate: string, rule: GateRule | null): Promise<EffGateQuestion>;
 	/** `POST /api/jobs/{job}/gates` — a tenant question for this job (D54 draft). */
 	addGateQuestion(input: GateQuestionInput): Promise<EffGateQuestion>;
@@ -111,7 +111,7 @@ export type OntologyApi = {
 	 *  404 `gate_not_found`; 422 `invalid_reply` (blank, over 500 characters). */
 	setGateCustomerReply(gate: string, text: string | null): Promise<EffGateQuestion>;
 	/** `PUT /api/jobs/{job}/gates/{gate}/enabled` — F-17 (B5 T8a): ask this question in this job or not (D54 draft,
-	 *  kind `gate_setting`). 404 `gate_not_found`; 409 `safety_gate` (a safety question is always on). */
+	 *  kind `gate_setting`). 404 `gate_not_found`. Safety gates default on and may be turned off for this job. */
 	setGateEnabled(gate: string, enabled: boolean): Promise<EffGateQuestion>;
 	/** `POST /api/jobs/{job}/gates/review` — the tenant read the gate questions and accepts them as they are (D54
 	 *  draft, kind `gate_setting`, reserved key `_reviewed`): clears the `gates_unreviewed` gap, changes no question.

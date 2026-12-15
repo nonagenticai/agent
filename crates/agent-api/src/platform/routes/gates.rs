@@ -349,7 +349,8 @@ async fn template_uses(conn: &mut PgConnection, key: &str) -> ApiResult<Vec<Valu
 }
 
 /// `POST /api/platform/gates/{key}/retire[?layer=]`: a tombstone revision. 404 `gate_not_found`; 409
-/// `safety_gate` (never retired, D29), `gate_in_use` (`jobs[]`: job template rows that still use it). Answers
+/// `safety_gate` (a library safety default is never retired; a job may still disable or refine it in its own
+/// design), `gate_in_use` (`jobs[]`: job template rows that still use it). Answers
 /// `{key, layer, rev, retired, jobs}` where `jobs` are the tenant jobs whose pinned tags hold the question (a
 /// warning: they keep it until their next release cut).
 async fn retire_gate(
@@ -364,7 +365,9 @@ async fn retire_gate(
     if gate.safety || gate.group == GateGroup::Safety {
         return Err(conflict(
             "safety_gate",
-            format!("{key} is a safety gate; it stays in the library (D29)."),
+            format!(
+                "{key} is a safety gate in the template library; it stays in the library (a job may disable it)."
+            ),
         ));
     }
     let uses = template_uses(&mut tx, &key).await?;

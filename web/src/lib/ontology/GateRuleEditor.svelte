@@ -1,8 +1,9 @@
 <script lang="ts">
 	// Gate rule editor (fire_when): gte / lt compare the answer's value with a threshold, `in` fires on
 	// chosen options; an optional minimum confidence makes a weaker answer “unsure” (its fail policy applies), and a
-	// choice / score margin makes a near-tie not fire. Used by J7 (tenant refinement → D54 draft) and P14 (template
-	// rule). The parent saves; this edits a local copy.
+	// choice / score margin makes a near-tie not fire. Used by J7 (tenant refinement → D54 draft), safety gates
+	// included (fail-closed is their default, not a lock), and P14 (template rule). The parent saves; this edits a
+	// local copy.
 	import { untrack } from 'svelte';
 	import type { GateOption, GateRule, GateType } from '$lib/api/types/ontology';
 	import Select from '$lib/ui/Select.svelte';
