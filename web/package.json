@@ -19,23 +19,23 @@
 		"test:e2e": "playwright test"
 	},
 	"dependencies": {
-		"@xyflow/svelte": "2.0.3",
+		"@xyflow/svelte": "2.1.0",
 		"keycloak-js": "26.2.5"
 	},
 	"devDependencies": {
-		"@playwright/test": "1.65.2",
+		"@playwright/test": "1.66.0",
 		"@sveltejs/adapter-node": "6.0.5",
 		"@sveltejs/kit": "3.4.0",
 		"@sveltejs/vite-plugin-svelte": "7.3.3",
 		"@testing-library/svelte": "5.4.2",
-		"@types/node": "26.6.11",
-		"jsdom": "31.0.1",
+		"@types/node": "26.6.12",
+		"jsdom": "31.2.0",
 		"prettier": "3.10.2",
 		"prettier-plugin-svelte": "4.2.0",
 		"svelte": "5.60.2",
 		"svelte-check": "4.7.9",
 		"typescript": "6.0.3",
-		"vite": "8.4.1",
+		"vite": "8.4.2",
 		"vitest": "5.1.2"
 	}
 }
