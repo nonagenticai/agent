@@ -784,7 +784,7 @@ async fn gatepolicy_3_safety_rule_override_is_saved_to_draft() {
     assert_eq!(draft_change_audits(&x).await, before + 1);
     let l = ledger(&x).await;
     assert_eq!(l.len(), 1, "{l:?}");
-    assert_eq!(l[0].0, format!("gate:{safety}"));
+    assert_eq!(l[0].0, format!("gate:{safety}:threshold"));
     assert_eq!(l[0].1, "gate");
     assert_eq!(l[0].2, "J7");
     assert!(l[0].3.contains("rule →"), "{:?}", l[0]);
