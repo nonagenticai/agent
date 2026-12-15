@@ -961,7 +961,7 @@ async fn set_gate_enabled(
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &jr).await?;
     let (bases, rows) = draft(&mut tx, &st, &jr).await?;
-    let q = find(&bases, &rows, &gate)?;
+    find(&bases, &rows, &gate)?;
     let cur = rows.settings.get(&gate).cloned().unwrap_or_default();
     let s = GateSetting {
         enabled: (!enabled).then_some(false),

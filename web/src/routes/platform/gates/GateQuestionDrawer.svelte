@@ -1,6 +1,7 @@
 <script lang="ts">
 	// P14 edit drawer (super_admin): question text, threshold, generated-at-cut switch (choice only), and authored
-	// options. Generated options are read-only; safety gates keep fail closed (lock) and have no threshold. The
+	// options. Generated options are read-only; library safety gates are fail-closed defaults (lock) with no template
+	// threshold. A job may override a safety gate in its own design. The
 	// template rule (gte / lt / in + min confidence) is edited here for every job that asks the question. Library
 	// questions are never deleted per job; only a question a tenant added to its own job can be (J7).
 	import { untrack } from 'svelte';
