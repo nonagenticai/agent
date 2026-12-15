@@ -17,8 +17,9 @@
  * a "Sign in" button (the binding's sign_in_url). `window.nonagenticChat.reset({identify})` drops the session and the
  * conversation and opens a fresh anonymous one (`identify: true` asks the host again); a `sign_in` event from the
  * agent shows the same button.
- * Message text is only ever set with textContent: answers render a small markdown subset (paragraphs, lists, **bold**,
- * *italic*, `code`, https links) built from DOM nodes, never parsed as HTML.
+ * Message text is only ever set with textContent: answers render a small markdown subset (headings, paragraphs, lists,
+ * tables, code blocks, quotes, rules, **bold**, *italic*, ~~strike~~, `code`, https links) through webchat_markdown.js,
+ * built from DOM nodes, never parsed as HTML.
  * SW-9 attachments: as soon as a session exists a paperclip attaches up to 3 photos or PDFs. Before the conversation
  * exists (the customer's first message creates it) a picked file waits as a chip; the first message goes out as typed,
  * then the waiting files upload into the new conversation and follow as a message of their own (a photo sent first
@@ -228,8 +229,14 @@
     ".close{border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:22px;line-height:1;padding:2px 6px;border-radius:6px}" +
     ".list{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px;font-size:14px;line-height:1.45}" +
     ".msg{max-width:85%;padding:8px 11px;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere}" +
-    ".md{white-space:normal}.md p,.md ul,.md ol{margin:0}.md *+p,.md *+ul,.md *+ol{margin-top:6px}.md ul,.md ol{padding-left:18px}" +
+    ".md{white-space:normal}.md p,.md ul,.md ol,.md blockquote,.md pre,.md .table-wrap{margin:0}.md *+p,.md *+ul,.md *+ol,.md *+blockquote,.md *+pre,.md *+.table-wrap{margin-top:6px}.md ul,.md ol{padding-left:18px}.md li+li{margin-top:3px}" +
     ".md code{font-family:ui-monospace,monospace;font-size:.92em;padding:0 3px;border-radius:4px;background:rgba(127,127,127,.18)}.md a{color:inherit}" +
+    ".md h1,.md h2,.md h3,.md h4{margin:10px 0 0;line-height:1.25;font-weight:650}.md h1{font-size:1.22em}.md h2{font-size:1.14em}.md h3{font-size:1.06em}.md h4{font-size:1em}" +
+    ".md *+h1,.md *+h2,.md *+h3,.md *+h4{margin-top:10px}" +
+    ".md pre{padding:8px 10px;border-radius:6px;background:rgba(127,127,127,.14);overflow-x:auto}.md pre code{padding:0;background:none;font-size:.9em;white-space:pre}" +
+    ".md blockquote{padding:2px 0 2px 10px;border-left:3px solid rgba(127,127,127,.4);color:var(--muted)}.md blockquote p+p,.md blockquote *+p{margin-top:4px}" +
+    ".md hr{border:0;border-top:1px solid var(--line);margin:10px 0}.md del{text-decoration:line-through}" +
+    ".md .table-wrap{overflow-x:auto}.md table{border-collapse:collapse;font-size:.95em}.md th,.md td{border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}.md th{background:rgba(127,127,127,.12);font-weight:600}.md th.al-center,.md td.al-center{text-align:center}.md th.al-right,.md td.al-right{text-align:right}" +
     ".user{align-self:flex-end;background:var(--me);color:var(--me-fg);border-bottom-right-radius:4px}" +
     ".assistant{align-self:flex-start;background:var(--them);color:var(--fg);border-bottom-left-radius:4px}" +
     ".sources{align-self:flex-start;display:flex;flex-direction:column;gap:2px;max-width:85%;padding:6px 10px;font-size:12.5px;border-left:2px solid var(--line)}" +
@@ -401,105 +408,13 @@
   shadow.appendChild(root);
 
   // ---- rendering ------------------------------------------------------------------------------------------------
-  /* Markdown subset → DOM. Every piece of message text goes in through createTextNode; a scheme link is https only,
-     and a bare host (github.com/...) is linked through https. An address part (ops@acme.example) is not a link. */
-  var BARE = String.raw`((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|net|org|io|ai|dev|app|co|nl|de|be|uk|eu|info|me|xyz|cloud|shop|so|gg)(?![a-z0-9-])(?:\/[^\s<>()]*[^\s<>().,;:!?'"])?)`;
-  var INLINE = new RegExp(
-    String.raw`\*\*([^\s*](?:[^*]*[^\s*])?)\*\*|\x60([^\x60\n]+)\x60|\[([^\]\n]+)\]\((https:\/\/[^\s()]+)\)|(https:\/\/[^\s<>()]*[^\s<>().,;:!?'"])|\*([^\s*](?:[^*]*[^\s*])?)\*|` +
-      BARE,
-    "gi",
-  );
-  function safeHref(raw) {
-    try {
-      var u = new URL(raw);
-      return u.protocol === "https:" ? u.href : null;
-    } catch (e) {
-      return null;
-    }
-  }
-  function link(href, label, plain) {
-    var a = el("a", null, { href: href, target: "_blank", rel: "noopener noreferrer" });
-    if (plain) a.textContent = label;
-    else inline(a, label);
-    return a;
-  }
-  function inline(parent, s) {
-    var re = new RegExp(INLINE.source, "gi");
-    var at = 0;
-    var m, n, href;
-    while ((m = re.exec(s))) {
-      if (m.index > at) parent.appendChild(document.createTextNode(s.slice(at, m.index)));
-      at = m.index + m[0].length;
-      n = null;
-      if (m[1] != null) {
-        n = el("strong");
-        inline(n, m[1]);
-      } else if (m[2] != null) {
-        n = el("code");
-        n.textContent = m[2];
-      } else if (m[3] != null) {
-        href = safeHref(m[4]);
-        if (href) n = link(href, m[3]);
-      } else if (m[5] != null) {
-        href = safeHref(m[5]);
-        if (href) n = link(href, m[5], true);
-      } else if (m[6] != null) {
-        n = el("em");
-        inline(n, m[6]);
-      } else if (m[7] != null) {
-        // A bare host becomes a link only when it is a host, not the domain part of an address or a longer token.
-        var before = m.index > 0 ? s.charAt(m.index - 1) : "";
-        if (!/[@\w.-]/.test(before)) {
-          href = safeHref("https://" + m[7]);
-          if (href) n = link(href, m[7], true);
-        }
-      }
-      parent.appendChild(n || document.createTextNode(m[0]));
-    }
-    if (at < s.length) parent.appendChild(document.createTextNode(s.slice(at)));
-  }
+  /* Markdown subset -> DOM. The parser/renderer lives in webchat_markdown.js (served concatenated before this
+     file by the edge): every piece of message text goes in through createTextNode / textContent, a scheme link is
+     https only, and a bare host is linked through https; raw HTML stays text. */
+  var MD = typeof globalThis !== "undefined" ? globalThis.NonAgenticWebchatMarkdown : null;
   function markdown(box, text) {
-    while (box.firstChild) box.removeChild(box.firstChild);
-    var lines = String(text).replace(/\r\n?/g, "\n").split("\n");
-    var cur = null;
-    var kind = "";
-    for (var i = 0; i < lines.length; i++) {
-      var line = lines[i];
-      if (!line.trim()) {
-        cur = null;
-        continue;
-      }
-      var ul = /^\s*[-*\u2022]\s+(.*)$/.exec(line);
-      var ol = ul ? null : /^\s*(\d{1,4})[.)]\s+(.*)$/.exec(line);
-      if (ul || ol) {
-        var k = ul ? "ul" : "ol";
-        if (!cur || kind !== k) {
-          cur = el(k);
-          if (ol && ol[1] !== "1") cur.setAttribute("start", String(Number(ol[1])));
-          box.appendChild(cur);
-          kind = k;
-        }
-        var li = el("li");
-        inline(li, ul ? ul[1] : ol[2]);
-        cur.appendChild(li);
-      } else {
-        if (!cur || kind !== "p") {
-          cur = el("p");
-          box.appendChild(cur);
-          kind = "p";
-        } else {
-          cur.appendChild(el("br"));
-        }
-        var h = /^\s*#{1,6}\s+(.*)$/.exec(line);
-        if (h) {
-          var st = el("strong");
-          inline(st, h[1]);
-          cur.appendChild(st);
-        } else {
-          inline(cur, line);
-        }
-      }
-    }
+    if (MD && typeof MD.renderMarkdown === "function") MD.renderMarkdown(document, box, text);
+    else box.textContent = String(text == null ? "" : text);
   }
 
   function bubble(role, text) {
