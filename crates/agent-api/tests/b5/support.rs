@@ -7,9 +7,10 @@
 //!
 //! - base: the entities `Order`, `Delivery`, `Case` with attributes and a relation (ontology tests); the operations the
 //!   tests name (`order.read`, `order.cancel`, `delivery.read{by_tracking_ref}`, ...: side effects and identity levels
-//!   come from the catalogue); the gate library (a safety noul `B1`, the language choice `B6`, a plain noul `GC`, a
-//!   library choice with a gte rule `GM`, a post choice with an `in` rule `F1`, a score `GU`, a generated choice
-//!   `GA`); the four agent roles (`procedure`, `qualifier`, `post_gate`, and the platform-disabled `assistant`);
+//!   come from the catalogue); the gate library (a safety noul `B1`, a safety choice `BS` with a threshold, the
+//!   language choice `B6`, a plain noul `GC`, a library choice with a gte rule `GM`, a post choice with an `in` rule
+//!   `F1`, a score `GU`, a generated choice `GA`); the four agent roles (`procedure`, `qualifier`, `post_gate`, and
+//!   the platform-disabled `assistant`);
 //! - the department layer: three activities with their operations, five context spaces (four mapped to an activity,
 //!   one unmapped) and two base procedures with step bodies;
 //! - the job layer: one setting, so the job family can be tagged against the new stack.
@@ -445,6 +446,24 @@ fn gates() -> Vec<(&'static str, Value)> {
                 false,
                 rule_gte(4.0, None),
                 "annotate",
+            ),
+        ),
+        (
+            "BS",
+            gate(
+                "safety",
+                "P1",
+                "choice",
+                "Does the message describe a safety risk?",
+                opts(
+                    &[("low", "Low"), ("medium", "Medium"), ("high", "High")],
+                    false,
+                ),
+                Some(0.7),
+                "closed",
+                true,
+                rule_gte(0.7, Some(0.7)),
+                "handover",
             ),
         ),
     ]

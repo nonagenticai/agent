@@ -8,9 +8,10 @@
 //!   option's (GT/GS/GA/GO, `generated: true`) is B2's `overlay` place of object `gate_option`, key
 //!   `<GATE> · <option>` (an override item or a tombstone = hidden, plan R2). A question's threshold OR rule is the
 //!   `gate` place `{gate, option: null}` (the later edit clears the other, fixture `upsertRef`).
-//! - T8a: `gate_setting` places (`{enabled, customer_reply}`): a disabled question is never asked (a safety question
-//!   is always on); the customer text is the setting, else the question's own (`customer_reply` field of the library
-//!   row / the tenant question), else the care-bus default ([`customer_text`]).
+//! - T8a: `gate_setting` places (`{enabled, customer_reply}`): a disabled question is never asked — every question,
+//!   safety gates included (safety gates are enabled and fail closed by default; the job's setting can override
+//!   them); the customer text is the setting, else the question's own (`customer_reply` field of the library row /
+//!   the tenant question), else the care-bus default ([`customer_text`]).
 //! - The rule helpers are `lib/ontology/gateRules.ts` (`ruleError`, `normaliseRule`) and the fixture's
 //!   `checkThreshold` / `tunedRule` / `ruleShort`, ported 1:1.
 use std::collections::{BTreeMap, BTreeSet};
@@ -531,7 +532,8 @@ pub fn eff_gate(q: &Question, rows: &GateRows, stats: &Stats) -> EffGateQuestion
         base_rule: q.rule.clone(),
         rule_refined: refined_rule.is_some(),
         stats: stats.of(&q.key, q.kind == GateType::Choice),
-        enabled: q.safety || setting.and_then(|s| s.enabled).unwrap_or(true),
+        // Every question defaults to asked; the job's setting overrides it, safety gates included.
+        enabled: setting.and_then(|s| s.enabled).unwrap_or(true),
         customer_reply: setting
             .and_then(|s| s.customer_reply.clone())
             .or_else(|| customer_reply_default.clone()),

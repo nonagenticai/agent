@@ -3,9 +3,10 @@
 	// R1 resolution), what each one did in the last 7 days, and what the tenant has refined. Questions and their
 	// options come from the template layers (read-only here); the tenant relabels / hides options and tunes
 	// thresholds. Every refinement is saved to the job's draft (D54): tried in the test chat, it reaches customers
-	// when a release containing it is published (cut → approve → apply). Safety gates fail closed
-	// to a person and cannot be hidden (D29). Refine in the drawer (GateDrawer). The playground runs a message through
-	// one point (draft or live, D54); the verdict log lists the newest answers per case.
+	// when a release containing it is published (cut → approve → apply). Safety gates are fail-closed template
+	// defaults, and a job designer may refine or disable them like any other gate. Refine in the drawer (GateDrawer).
+	// The playground runs a message through one point (draft or live, D54); the verdict log lists the newest answers
+	// per case.
 	import { onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
@@ -53,7 +54,8 @@
 		selKey = key;
 		open = true;
 	}
-	// F-17 (B5 T8a): a question on / off for this job, saved to draft; safety questions are always on.
+	// F-17 (B5 T8a): a question on / off for this job, saved to draft; every question, safety gates included,
+	// defaults to on and can be turned off for this job.
 	let busyKey = $state<string | null>(null);
 	async function setEnabled(key: string, enabled: boolean) {
 		busyKey = key;
@@ -86,7 +88,7 @@
 	const count = (d: JobGates, s: GateChange['ships']) =>
 		(d.changes ?? []).filter((c) => c.ships === s).length;
 
-	/** Groups of one gate point: safety (fail closed) first, then the fail-open questions. */
+	/** Groups of one gate point: safety (fail closed by default) first, then the fail-open questions. */
 	function groups(d: JobGates, p: GatePoint) {
 		const qs = d.questions.filter((q) => q.point === p);
 		const safety = qs.filter((q) => q.safety);
@@ -104,8 +106,8 @@
 		return [
 			{
 				key: 'safety',
-				label: 'Safety · fail closed',
-				sub: 'Any “true” stops the bot: a person takes over, or the text is redacted. Tenants cannot hide these.',
+				label: 'Safety · fail closed by default',
+				sub: 'Any “true” stops the bot: a person takes over, or the text is redacted. Enabled and fail-closed by default; a job designer may refine or turn them off like any other gate.',
 				rows: safety,
 			},
 			{ key: 'rest', label: restLabel, sub: restSub, rows: rest },
@@ -266,16 +268,16 @@
 												</button>
 												<label
 													class="jg-toggle"
-													title={q.safety
-														? 'A safety question is always asked (D29).'
-														: canWrite
-															? 'Ask this question in this job. Saved to draft.'
-															: writeHint('job_designer')}
+													title={!canWrite
+														? writeHint('job_designer')
+														: q.safety
+															? 'Safety questions are enabled and fail closed by default. Turn this one off for this job in the draft if it does not fit.'
+															: 'Ask this question in this job. Saved to draft.'}
 												>
 													<input
 														type="checkbox"
 														checked={q.enabled}
-														disabled={q.safety || !canWrite || busyKey === q.key}
+														disabled={!canWrite || busyKey === q.key}
 														onchange={(e) => setEnabled(q.key, e.currentTarget.checked)}
 													/>
 													{q.enabled ? 'Asked' : 'Off'}
