@@ -1,4 +1,4 @@
--- 0282 — licences exist per tenant only (owner ruling 2026-12-14). Forward-only (pre-prod).
+-- 0270 — licences exist per tenant only (owner ruling 2026-12-14). Forward-only (pre-prod).
 --
 -- A tenant has one licence (`tenants.licence_id`); members are metered through their usage rows and seats, never
 -- licensed themselves. Gate 2, the runtime and `/api/me` already read only the tenant licence; this migration
