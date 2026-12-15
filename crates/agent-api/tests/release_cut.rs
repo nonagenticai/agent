@@ -873,30 +873,22 @@ async fn identical_request_joins_and_a_different_one_is_refused() {
 
 #[tokio::test]
 async fn a_live_lease_is_not_reclaimed_and_a_lapsed_one_is() {
-    let (e, f, tok) = setup().await;
-    let at = put_target(&e, &f, &tok, sel(&["chat"]), Value::Null).await;
-    let (s, b) = send(
-        &e.app,
-        req(
-            "POST",
-            &uri(&f, "releases"),
-            Some(&tok),
-            json!({"apply": false, "selection_seen_at": at}),
-        ),
+    let (e, f, _tok) = setup().await;
+    // Insert the row directly rather than through POST /releases: the route kicks the real cut worker, whose
+    // claim races this test's lapsed-lease flip and can take the lease first (a flake under parallel load).
+    let stored = json!({"apply": false, "selection_seen_at": null, "adopt_pins": null});
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO release_cut (tenant_id, job_id, job_key, requested_by, input, \
+                state, lease_owner, leased_until) \
+         VALUES ($1, $2, $3, '{\"sub\":\"u-cut-admin\",\"actor\":\"u-cut-admin\",\"platform\":false}', \
+                $4, 'running', 'other', now() + interval '1 hour') \
+         RETURNING id",
     )
-    .await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM release_cut WHERE job_id = $1")
-        .bind(f.job.job_id)
-        .fetch_one(&e.owner)
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE release_cut SET state = 'running', lease_owner = 'other', \
-                leased_until = now() + interval '1 hour' WHERE id = $1",
-    )
-    .bind(id)
-    .execute(&e.owner)
+    .bind(f.tenant)
+    .bind(f.job.job_id)
+    .bind(&f.job.job_key)
+    .bind(&stored)
+    .fetch_one(&e.owner)
     .await
     .unwrap();
     let granted: bool = sqlx::query_scalar("SELECT release_cut_claim($1, 'me', 120)")
