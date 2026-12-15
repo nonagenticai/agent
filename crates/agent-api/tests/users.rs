@@ -1,5 +1,5 @@
 //! B1 T12: invites, add by sub, roles, soft disable / enable, re-home and member activity (crate::routes::users), with
-//! the member licence of D77 (pending inside the transaction, mint / revoke after COMMIT). Real Postgres 18 (one
+//! member CRUD with no licences call (licences exist per tenant only, owner 2026-12-14). Real Postgres 19 (one
 //! container for this binary); Keycloak and licences are the in-process fake (tests/common/fakes.rs).
 use crate::common;
 
@@ -46,29 +46,9 @@ async fn post(e: &TestEnv, uri: &str, token: &str) -> (StatusCode, Value) {
     send(&e.app, json("POST", uri, Some(token), json!({}))).await
 }
 
-async fn entitlement(e: &TestEnv, t: Uuid, sub: &str) -> Option<(String, Option<String>)> {
-    sqlx::query_as(
-        "SELECT status, license_id FROM member_entitlement WHERE tenant_id = $1 AND user_sub = $2",
-    )
-    .bind(t)
-    .bind(sub)
-    .fetch_optional(&e.owner)
-    .await
-    .unwrap()
-}
-
-/// An active member with an active member licence `lic-<sub>`.
-async fn licensed_member(e: &TestEnv, t: Uuid, sub: &str, role: &str) {
+/// A member of `t` with `role` (no licence of their own: licences exist per tenant only).
+async fn member_of(e: &TestEnv, t: Uuid, sub: &str, role: &str) {
     insert_user(&e.owner, sub, t, role).await;
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, license_id, license_subject_id, status) \
-         VALUES ($1, $2, 'lic-' || $2, 'subject-1', 'active')",
-    )
-    .bind(t)
-    .bind(sub)
-    .execute(&e.owner)
-    .await
-    .unwrap();
 }
 
 async fn audit_count(e: &TestEnv, action: &str, status: &str) -> i64 {
@@ -140,8 +120,8 @@ async fn invite_new_email_creates_identity_member_and_sends_once() {
 }
 
 /// SECURITY (CP invite-service): a PRE-EXISTING portal account is never seated by an invite — no member row, no
-/// roles, no entitlement, no licence. A pending invite bound to it is recorded and the access email sent; it is seated
-/// (with the invited roles, then licensed) only when it signs in with the VERIFIED invited email.
+/// roles, no licence call. A pending invite bound to it is recorded and the access email sent; it is seated (with the
+/// invited roles) only when it signs in with the VERIFIED invited email.
 #[tokio::test]
 async fn invite_never_seats_an_existing_identity_until_a_verified_sign_in() {
     let (e, up, t) = setup().await;
@@ -163,7 +143,6 @@ async fn invite_never_seats_an_existing_identity_until_a_verified_sign_in() {
         );
     }
     assert_eq!(home(&e, "kc-bob").await, None, "not seated");
-    assert_eq!(entitlement(&e, t, "kc-bob").await, None, "no entitlement");
     let (state, roles, bound): (String, Vec<String>, Option<String>) = sqlx::query_as(
         "SELECT state, roles, invitee_sub FROM member_invites WHERE tenant_id = $1 AND email = 'bob@example.test'",
     )
@@ -201,7 +180,12 @@ async fn invite_never_seats_an_existing_identity_until_a_verified_sign_in() {
         .await
         .unwrap();
     assert_eq!(roles, common::role_keys("tenant_admin"));
-    assert_eq!(entitlement(&e, t, "kc-bob").await.unwrap().0, "active");
+    let g = lock(&up.mock);
+    assert!(
+        g.issued.iter().all(|(_, h)| !h.starts_with("kc-")),
+        "seating a member makes no licence call: {:?}",
+        g.issued
+    );
 }
 
 #[tokio::test]
@@ -229,11 +213,6 @@ async fn invite_keycloak_down_502_and_nothing_created() {
         .await
         .unwrap();
     assert_eq!(n, 1, "only the admin");
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM member_entitlement")
-        .fetch_one(&e.owner)
-        .await
-        .unwrap();
-    assert_eq!(n, 0);
     assert!(lock(&up.mock).emails.is_empty());
 }
 
@@ -637,23 +616,25 @@ async fn no_email_in_any_audit_row() {
 }
 
 #[tokio::test]
-async fn invite_writes_pending_entitlement_and_makes_no_licences_call() {
-    let (e, up, t) = setup().await;
+async fn invite_makes_no_licences_call() {
+    let (e, up, _t) = setup().await;
     let (s, b) = invite(&e, "hal@example.test", "tenant_user").await;
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     let sub = b["sub"].as_str().unwrap();
-    assert_eq!(
-        entitlement(&e, t, sub).await,
-        Some(("pending".to_string(), None))
-    );
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE sub = $1)")
+        .bind(sub)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert!(exists, "the member row exists");
     let g = lock(&up.mock);
     assert_eq!(g.minted, 0);
     assert!(g.issued.is_empty() && g.registered.is_empty() && g.calls.is_empty());
 }
 
 #[tokio::test]
-async fn add_by_sub_mints_after_commit_and_stores_active() {
-    let (e, up, t) = setup().await;
+async fn add_by_sub_makes_no_licences_call() {
+    let (e, up, _t) = setup().await;
     kc_user(&up, "kc-ivy", "Ivy@Example.test");
     let (s, b) = send(
         &e.app,
@@ -668,21 +649,18 @@ async fn add_by_sub_mints_after_commit_and_stores_active() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(b["sub"], "kc-ivy");
     assert_eq!(b["email"], "ivy@example.test");
-    let (status, lic) = entitlement(&e, t, "kc-ivy").await.unwrap();
-    assert_eq!(status, "active");
-    assert!(lic.is_some());
     {
         let g = lock(&up.mock);
-        assert_eq!(g.minted, 1);
-        assert_eq!(g.issued, [(t.to_string(), "kc-ivy".to_string())]);
+        assert_eq!(g.minted, 0);
+        assert!(g.issued.is_empty() && g.calls.is_empty());
     }
-    assert_eq!(audit_count(&e, "license.issue", "success").await, 1);
+    assert_eq!(audit_count(&e, "license.issue", "success").await, 0);
     let origin: String = sqlx::query_scalar("SELECT origin FROM users WHERE sub = 'kc-ivy'")
         .fetch_one(&e.owner)
         .await
         .unwrap();
     assert_eq!(origin, "add_by_sub");
-    // licences down: the member is added, the entitlement stays pending for the tick
+    // licences down changes nothing: a member never asks licences
     kc_user(&up, "kc-jo", "jo@example.test");
     lock(&up.mock).licences_down = true;
     let (s, _) = send(
@@ -696,63 +674,52 @@ async fn add_by_sub_mints_after_commit_and_stores_active() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
-    assert_eq!(entitlement(&e, t, "kc-jo").await.unwrap().0, "pending");
+    assert!(lock(&up.mock).calls.is_empty());
 }
 
 #[tokio::test]
-async fn disable_revokes_entitlement_and_checks_the_body() {
+async fn disable_makes_no_licences_call_and_checks_the_body() {
     let (e, up, t) = setup().await;
-    licensed_member(&e, t, "u-kim", "tenant_user").await;
+    member_of(&e, t, "u-kim", "tenant_user").await;
     let (s, b) = post(&e, "/api/tenant/users/u-kim/disable", &admin()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        entitlement(&e, t, "u-kim").await,
-        Some(("revoked".to_string(), Some("lic-u-kim".to_string())))
-    );
-    assert_eq!(lock(&up.mock).revoked, ["lic-u-kim"]);
-    assert_eq!(audit_count(&e, "license.revoke", "success").await, 1);
-}
-
-#[tokio::test]
-async fn disable_revoke_failure_stays_revoking_and_audits() {
-    let (e, up, t) = setup().await;
-    licensed_member(&e, t, "u-lou", "tenant_user").await;
-    lock(&up.mock).revoke_noop = true;
-    let (s, b) = post(&e, "/api/tenant/users/u-lou/disable", &admin()).await;
-    assert_eq!(s, StatusCode::OK, "the disable stands: {b}");
-    assert_eq!(entitlement(&e, t, "u-lou").await.unwrap().0, "revoking");
-    let details: Value = sqlx::query_scalar(
-        "SELECT details FROM audit_event WHERE action = 'license.revoke_failed' AND status = 'failure'",
-    )
-    .fetch_one(&e.owner)
-    .await
-    .unwrap();
-    assert_eq!(
-        details["code"], "licence_not_revoked",
-        "a 200 no-op is not a revoke"
-    );
+    assert!(b["disabled_at"].is_string(), "{b}");
+    {
+        let g = lock(&up.mock);
+        assert!(
+            g.calls.is_empty(),
+            "a member disable never calls licences: {:?}",
+            g.calls
+        );
+    }
     assert_eq!(audit_count(&e, "license.revoke", "success").await, 0);
 }
 
 #[tokio::test]
-async fn enable_remints_after_commit() {
+async fn disable_with_licences_down_still_disables_without_a_call() {
     let (e, up, t) = setup().await;
-    licensed_member(&e, t, "u-max", "tenant_user").await;
+    member_of(&e, t, "u-lou", "tenant_user").await;
+    lock(&up.mock).licences_down = true;
+    let (s, b) = post(&e, "/api/tenant/users/u-lou/disable", &admin()).await;
+    assert_eq!(s, StatusCode::OK, "the disable stands: {b}");
+    assert!(b["disabled_at"].is_string(), "{b}");
+    assert!(lock(&up.mock).calls.is_empty());
+    assert_eq!(audit_count(&e, "license.revoke_failed", "failure").await, 0);
+    assert_eq!(audit_count(&e, "license.revoke", "success").await, 0);
+}
+
+#[tokio::test]
+async fn enable_makes_no_licences_call() {
+    let (e, up, t) = setup().await;
+    member_of(&e, t, "u-max", "tenant_user").await;
     post(&e, "/api/tenant/users/u-max/disable", &admin()).await;
-    assert_eq!(entitlement(&e, t, "u-max").await.unwrap().0, "revoked");
     let (s, b) = post(&e, "/api/tenant/users/u-max/enable", &admin()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b["disabled_at"].is_null());
-    let (status, lic) = entitlement(&e, t, "u-max").await.unwrap();
-    assert_eq!(status, "active");
-    assert_ne!(lic.as_deref(), Some("lic-u-max"), "a new licence");
     {
         let g = lock(&up.mock);
-        assert_eq!(g.minted, 1);
-        assert_eq!(
-            g.calls.first().map(String::as_str),
-            Some("revoke:lic-u-max")
-        );
+        assert!(g.calls.is_empty(), "no licence call: {:?}", g.calls);
+        assert_eq!(g.minted, 0);
     }
     assert_eq!(audit_count(&e, "user.enable", "success").await, 1);
     // enabling an enabled member is a no-op
@@ -761,11 +728,11 @@ async fn enable_remints_after_commit() {
 }
 
 #[tokio::test]
-async fn rehome_revokes_source_entitlement_and_mints_target_after_commit() {
+async fn rehome_moves_the_member_with_no_licences_call() {
     let (e, up, from) = setup().await;
     let to = Uuid::new_v4();
     insert_tenant(&e.owner, to, "Beta").await;
-    licensed_member(&e, from, "u-ned", "tenant_user").await;
+    member_of(&e, from, "u-ned", "tenant_user").await;
     sqlx::query("UPDATE users SET disabled_at = now() WHERE sub = 'u-ned'")
         .execute(&e.owner)
         .await
@@ -781,19 +748,10 @@ async fn rehome_revokes_source_entitlement_and_mints_target_after_commit() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(entitlement(&e, from, "u-ned").await.unwrap().0, "revoked");
-    let (status, lic) = entitlement(&e, to, "u-ned").await.unwrap();
-    assert_eq!(status, "active");
+    assert_eq!(home(&e, "u-ned").await, Some(to), "moved");
     let g = lock(&up.mock);
-    assert_eq!(
-        g.calls,
-        [
-            "revoke:lic-u-ned".to_string(),
-            format!("mint:{}", lic.unwrap())
-        ],
-        "revoke the source, then mint the target"
-    );
-    assert_eq!(g.issued, [(to.to_string(), "u-ned".to_string())]);
+    assert!(g.calls.is_empty(), "no licence call: {:?}", g.calls);
+    assert!(g.issued.is_empty() && g.revoked.is_empty());
 }
 
 #[tokio::test]
@@ -953,11 +911,10 @@ async fn a_verified_email_accepts_its_invite_on_sign_in() {
         ("invite", Some("zoe@example.test"))
     );
     assert_eq!(audit_count(&e, "user.invite_accept", "success").await, 1);
-    // licensed after COMMIT, the same path as any new member
-    let (status, lic) = entitlement(&e, t, "kc-zoe").await.unwrap();
-    assert_eq!(status, "active");
-    assert!(lic.is_some());
-    assert!(lock(&up.mock).issued.iter().any(|(_, h)| h == "kc-zoe"));
+    // licences exist per tenant only: seating a member makes no licence call
+    let g = lock(&up.mock);
+    assert_eq!(g.minted, 0);
+    assert!(g.issued.is_empty(), "{:?}", g.issued);
 }
 
 #[tokio::test]
@@ -1058,24 +1015,10 @@ async fn concurrent_sign_ins_accept_once() {
         .unwrap();
     assert_eq!(n, 1);
     assert_eq!(audit_count(&e, "user.invite_accept", "success").await, 1);
-    // One live licence: the accept's mint and a concurrent first-sign-in mint may both run; the conditional store
-    // keeps one and the loser revokes its own (D77 L4).
-    let (status, stored) = entitlement(&e, t, "kc-zoe").await.unwrap();
-    assert_eq!(status, "active");
-    let stored = stored.expect("a stored licence");
+    // no member licence exists: the concurrent sign-ins made no licences call at all
     let g = lock(&up.mock);
-    assert!(
-        !g.revoked.contains(&stored),
-        "the winner's licence is never revoked: {stored} in {:?}",
-        g.revoked
-    );
-    assert_eq!(
-        g.mint_ids.len() - g.revoked.len(),
-        1,
-        "one live licence: {:?} / {:?}",
-        g.mint_ids,
-        g.revoked
-    );
+    assert_eq!(g.minted, 0, "no licence mint");
+    assert!(g.issued.is_empty() && g.revoked.is_empty());
 }
 
 /// CP `invite_email_mismatch`: an invite bound to this account is NOT accepted when the token's verified email is
@@ -1121,7 +1064,7 @@ async fn a_bound_invite_needs_the_invited_email() {
     assert_eq!(home(&e, "kc-zoe").await, Some(t));
 }
 
-// ---- review #8: a re-entitle before the tick must not have its re-issued licence revoked --------------------------
+// ---- review #8 (tenant-only): no member licence is stored, so member writes never touch licences ------------------
 
 async fn parked(e: &TestEnv, t: Uuid) -> Vec<String> {
     sqlx::query_scalar("SELECT licence_revoke_pending FROM tenants WHERE id = $1")
@@ -1131,61 +1074,32 @@ async fn parked(e: &TestEnv, t: Uuid) -> Vec<String> {
         .unwrap()
 }
 
-/// The traced sequence: disable → the revoke fails (row `revoking`, licence still active) → re-enable before the
-/// reconciler retries (`entitle_pending` parks the id, row `pending`) → licences' `find_active_license` answers the
-/// same still-active id → stored `active`. Before the fix the next tick drained the parked id and revoked the
-/// licence the active entitlement points at.
+/// The traced sequence after the removal: disable → enable makes no licences call and leaves no parked id (a member
+/// holds no licence of their own; the tenant licence is unchanged by the member).
 #[tokio::test]
-async fn reenable_before_the_tick_keeps_the_reissued_licence() {
+async fn disable_then_enable_makes_no_licences_call() {
     let (e, up, t) = setup().await;
-    licensed_member(&e, t, "u-ivy", "tenant_user").await;
-    {
-        let mut g = lock(&up.mock);
-        g.revoke_noop = true;
-        g.active_by_holder
-            .insert("u-ivy".into(), "lic-u-ivy".into());
-    }
+    member_of(&e, t, "u-ivy", "tenant_user").await;
     let (s, b) = post(&e, "/api/tenant/users/u-ivy/disable", &admin()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        entitlement(&e, t, "u-ivy").await,
-        Some(("revoking".to_string(), Some("lic-u-ivy".to_string())))
-    );
-    lock(&up.mock).revoke_noop = false;
     let (s, b) = post(&e, "/api/tenant/users/u-ivy/enable", &admin()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        entitlement(&e, t, "u-ivy").await,
-        Some(("active".to_string(), Some("lic-u-ivy".to_string()))),
-        "licences answered the still-active licence"
-    );
-    assert!(
-        parked(&e, t).await.is_empty(),
-        "the stored id is this member's live licence: unparked with the store"
-    );
-    for _ in 0..2 {
-        agent_api::signup::provisioning::reconcile(&e.state)
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        entitlement(&e, t, "u-ivy").await,
-        Some(("active".to_string(), Some("lic-u-ivy".to_string())))
-    );
-    assert!(
-        !lock(&up.mock).revoked.contains(&"lic-u-ivy".to_string()),
-        "the active entitlement's licence was revoked"
-    );
+    assert!(b["disabled_at"].is_null());
     assert!(parked(&e, t).await.is_empty());
+    assert!(lock(&up.mock).calls.is_empty());
+    assert_eq!(audit_count(&e, "user.enable", "success").await, 1);
 }
 
-/// A parked id that an `active` entitlement already holds (state written before the fix) is unparked by the drain
-/// without a licences call.
+/// A parked id that the live tenant still holds (not archived) is unparked by the drain without a licences call.
 #[tokio::test]
-async fn drain_skips_a_parked_id_an_active_entitlement_holds() {
+async fn drain_skips_a_parked_id_the_tenant_holds() {
     let (e, up, t) = setup().await;
-    licensed_member(&e, t, "u-jay", "tenant_user").await;
-    sqlx::query("UPDATE tenants SET licence_revoke_pending = '{lic-u-jay}' WHERE id = $1")
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-tenant' WHERE id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tenants SET licence_revoke_pending = '{lic-tenant}' WHERE id = $1")
         .bind(t)
         .execute(&e.owner)
         .await
@@ -1194,47 +1108,46 @@ async fn drain_skips_a_parked_id_an_active_entitlement_holds() {
         .await
         .unwrap();
     assert!(parked(&e, t).await.is_empty());
-    assert!(!lock(&up.mock).revoked.contains(&"lic-u-jay".to_string()));
-    assert_eq!(
-        entitlement(&e, t, "u-jay").await,
-        Some(("active".to_string(), Some("lic-u-jay".to_string())))
-    );
+    assert!(!lock(&up.mock).revoked.contains(&"lic-tenant".to_string()));
+    let id: Option<String> = sqlx::query_scalar("SELECT licence_id FROM tenants WHERE id = $1")
+        .bind(t)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(id.as_deref(), Some("lic-tenant"));
 }
 
-/// The other order: the revoke landed (audited `license.revoke`) before the store of the id licences had answered
-/// earlier. The store refuses it (`Stale`) and the row stays `pending` for a fresh mint.
+/// The other order: the revoke landed (a tombstone) before the store of the id licences had answered earlier. The
+/// store refuses it (`Stale`) and the tenant stays without a licence for a fresh mint.
 #[tokio::test]
 async fn a_store_of_an_id_revoked_since_is_stale() {
-    let (e, up, t) = setup().await;
-    licensed_member(&e, t, "u-kat", "tenant_user").await;
-    let (s, b) = post(&e, "/api/tenant/users/u-kat/disable", &admin()).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(lock(&up.mock).revoked, ["lic-u-kat"]);
+    let (e, _up, t) = setup().await;
     sqlx::query(
-        "UPDATE member_entitlement SET status = 'pending', license_id = NULL, license_subject_id = NULL, \
-                revoked_at = NULL WHERE tenant_id = $1 AND user_sub = 'u-kat'",
+        "INSERT INTO licence_revocation (tenant_id, license_id, actor, via) VALUES ($1, 'lic-late', 'test', 'tenant')",
     )
     .bind(t)
     .execute(&e.owner)
     .await
     .unwrap();
     let issued = agent_api::identity::IssuedLicence {
-        license_id: "lic-u-kat".into(),
+        license_id: "lic-late".into(),
         subject_id: "subject-1".into(),
         token_sealed: "v2:gone:AAAA".into(),
     };
     let mut tx = agent_api::tenancy::begin_scoped(&e.state.db, t)
         .await
         .unwrap();
-    let stored = agent_api::identity::store_member_entitlement(&mut tx, t, "u-kat", &issued)
+    let stored = agent_api::identity::store_tenant_licence(&mut tx, t, &issued)
         .await
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(stored, agent_api::identity::Stored::Stale);
-    assert_eq!(
-        entitlement(&e, t, "u-kat").await,
-        Some(("pending".to_string(), None))
-    );
+    let id: Option<String> = sqlx::query_scalar("SELECT licence_id FROM tenants WHERE id = $1")
+        .bind(t)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert!(id.is_none(), "a tombstoned id is never stored: {id:?}");
 }
 
 async fn invite_named(e: &TestEnv, body: Value) -> (StatusCode, Value) {
@@ -1315,36 +1228,33 @@ async fn a_hung_licences_revoke_is_bounded_and_releases_the_pool() {
     .await;
     let t = Uuid::new_v4();
     insert_tenant(&e.owner, t, "Alpha").await;
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-tenant' WHERE id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     insert_user(&e.owner, "u-admin", t, "tenant_admin").await;
-    // more members than the pool has connections (10), each holding a licence
-    let subs: Vec<String> = (0..12).map(|i| format!("u-m{i}")).collect();
-    for s in &subs {
-        licensed_member(&e, t, s, "tenant_user").await;
-    }
     // licences accepts the connection and never answers in time
     lock(&up.mock).revoke_delay_ms = 30_000;
     let started = std::time::Instant::now();
-    let mut calls = tokio::task::JoinSet::new();
-    for s in &subs {
-        let app = e.app.clone();
-        let uri = format!("/api/tenant/users/{s}/disable");
-        calls.spawn(async move { send(&app, json("POST", &uri, Some(&admin()), json!({}))).await });
-    }
-    let all = tokio::time::timeout(std::time::Duration::from_secs(8), calls.join_all())
-        .await
-        .expect("every disable answers within the bound, not the licences hang");
-    for (s, b) in &all {
-        assert_eq!(*s, StatusCode::OK, "the disable stands: {b}");
-    }
+    let (s, b) = send(
+        &e.app,
+        json(
+            "POST",
+            &format!("/api/tenants/{t}/offboard"),
+            Some(&super_admin()),
+            json!({"confirm_name": "Alpha"}),
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["licence_revoked"], false);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(8),
-        "{:?}",
-        started.elapsed()
+        elapsed < std::time::Duration::from_secs(8),
+        "the offboard answers within the bound, not the licences hang: {elapsed:?}"
     );
-    // the rows wait for the tick, audited as unavailable
-    for s in &subs {
-        assert_eq!(entitlement(&e, t, s).await.unwrap().0, "revoking", "{s}");
-    }
+    assert_eq!(parked(&e, t).await, ["lic-tenant"], "parked for the tick");
     let unavailable: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_event WHERE action = 'license.revoke_failed' \
           AND details->>'code' = 'licences_unavailable'",
@@ -1352,7 +1262,7 @@ async fn a_hung_licences_revoke_is_bounded_and_releases_the_pool() {
     .fetch_one(&e.owner)
     .await
     .unwrap();
-    assert_eq!(unavailable, 12);
+    assert_eq!(unavailable, 1);
     // every pooled connection is back: none is held by an abandoned licences call
     let mut idle = false;
     for _ in 0..50 {
@@ -1370,8 +1280,7 @@ async fn a_hung_licences_revoke_is_bounded_and_releases_the_pool() {
     );
     // and the API still answers at once
     let quick = std::time::Instant::now();
-    let (s, _) = send(&e.app, get("/api/tenant/users/activity", Some(&admin()))).await;
-    assert_eq!(s, StatusCode::OK);
+    let _ = send(&e.app, get("/api/me", Some(&admin()))).await;
     assert!(quick.elapsed() < std::time::Duration::from_secs(1));
 }
 

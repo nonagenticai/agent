@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use agent_api::config::Config;
 use agent_api::identity::{
-    Identity, IssuedLicence, RevokeOutcome, Stored, keycloak_error, store_member_entitlement,
-    store_tenant_licence,
+    Identity, IssuedLicence, RevokeOutcome, Stored, keycloak_error, store_tenant_licence,
 };
 use agent_api::tenancy::begin_scoped;
 use axum::http::StatusCode;
@@ -130,13 +129,10 @@ async fn revoke_noop_200_body_is_not_revoked() {
 }
 
 #[tokio::test]
-async fn issue_member_licence_registers_creates_and_seals() {
+async fn issue_tenant_licence_registers_creates_and_seals() {
     let (id, up) = identity().await;
     let t = Uuid::new_v4();
-    let l = id
-        .issue_member_licence(t, "Globex", "eu", "u-1")
-        .await
-        .unwrap();
+    let l = id.issue_tenant_licence(t, "Globex", "eu").await.unwrap();
     assert!(l.token_sealed.starts_with("v2:v1:"));
     assert_eq!(
         id.cipher.open(t, &l.token_sealed).unwrap(),
@@ -144,7 +140,11 @@ async fn issue_member_licence_registers_creates_and_seals() {
     );
     let g = lock(&up.mock);
     assert_eq!(g.registered, [t.to_string()]);
-    assert_eq!(g.issued, [(t.to_string(), "u-1".to_string())]);
+    assert_eq!(
+        g.issued,
+        [(t.to_string(), format!("agent-tenant:{t}:a"))],
+        "licences exist per tenant only: the synthetic tenant subject"
+    );
     assert_eq!(g.mint_ids.as_slice(), std::slice::from_ref(&l.license_id));
 }
 
@@ -161,31 +161,7 @@ async fn store_lost_race_reports_lost_race_and_keeps_the_winner() {
     let e = common::env().await;
     let t = Uuid::new_v4();
     common::insert_tenant(&e.owner, t, "Alpha").await;
-    sqlx::query("INSERT INTO member_entitlement (tenant_id, user_sub) VALUES ($1, 'u-1')")
-        .bind(t)
-        .execute(&e.owner)
-        .await
-        .unwrap();
     let mut tx = begin_scoped(&e.state.db, t).await.unwrap();
-    assert_eq!(
-        store_member_entitlement(&mut tx, t, "u-1", &licence("lic-win"))
-            .await
-            .unwrap(),
-        Stored::Stored
-    );
-    assert_eq!(
-        store_member_entitlement(&mut tx, t, "u-1", &licence("lic-lose"))
-            .await
-            .unwrap(),
-        Stored::LostRace
-    );
-    assert_eq!(
-        store_member_entitlement(&mut tx, t, "u-nobody", &licence("lic-x"))
-            .await
-            .unwrap(),
-        Stored::LostRace,
-        "no pending row: nothing stored"
-    );
     assert_eq!(
         store_tenant_licence(&mut tx, t, &licence("t-win"))
             .await
@@ -199,21 +175,14 @@ async fn store_lost_race_reports_lost_race_and_keeps_the_winner() {
         Stored::LostRace
     );
     tx.commit().await.unwrap();
-    let (status, lic, token): (String, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT status, license_id, token_encrypted FROM member_entitlement WHERE user_sub = 'u-1'",
-    )
-    .fetch_one(&e.owner)
-    .await
-    .unwrap();
-    assert_eq!(status, "active");
-    assert_eq!(lic.as_deref(), Some("lic-win"));
-    assert_eq!(token.as_deref(), Some("v2:gone:lic-win"));
-    let tl: Option<String> = sqlx::query_scalar("SELECT licence_id FROM tenants WHERE id = $1")
-        .bind(t)
-        .fetch_one(&e.owner)
-        .await
-        .unwrap();
+    let (tl, token): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT licence_id, licence_token_encrypted FROM tenants WHERE id = $1")
+            .bind(t)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
     assert_eq!(tl.as_deref(), Some("t-win"));
+    assert_eq!(token.as_deref(), Some("v2:gone:t-win"));
 }
 
 // ---- B1b T10: the licence carries the tenant's residency region ---------------------------------------------------
@@ -223,12 +192,10 @@ async fn every_issue_sends_the_residency_region() {
     let (id, up) = identity().await;
     let (eu, us) = (Uuid::new_v4(), Uuid::new_v4());
     id.issue_tenant_licence(eu, "Globex", "eu").await.unwrap();
-    id.issue_member_licence(eu, "Globex", "eu", "u-1")
+    id.issue_tenant_licence(Uuid::new_v4(), "Globex", "eu")
         .await
         .unwrap();
-    id.issue_member_licence(us, "Initech", "us", "u-2")
-        .await
-        .unwrap();
+    id.issue_tenant_licence(us, "Initech", "us").await.unwrap();
     id.create_licence(us, "u-3", "US").await.unwrap();
     let g = lock(&up.mock);
     assert_eq!(
@@ -249,12 +216,10 @@ async fn a_residency_licences_has_no_region_for_is_issued_without_one() {
     let (id, up) = identity().await;
     lock(&up.mock).no_regions = true;
     let t = Uuid::new_v4();
-    id.issue_member_licence(t, "Globex", "eu", "u-1")
-        .await
-        .unwrap();
+    id.issue_tenant_licence(t, "Globex", "eu").await.unwrap();
     // a miss is re-read next time: a region registered later is picked up
     lock(&up.mock).no_regions = false;
-    id.issue_member_licence(t, "Globex", "eu", "u-2")
+    id.issue_tenant_licence(Uuid::new_v4(), "Globex", "eu")
         .await
         .unwrap();
     let g = lock(&up.mock);
@@ -267,7 +232,7 @@ async fn a_failed_region_read_fails_the_issue() {
     let (id, up) = identity().await;
     lock(&up.mock).regions_down = true;
     let e = id
-        .issue_member_licence(Uuid::new_v4(), "Globex", "eu", "u-1")
+        .issue_tenant_licence(Uuid::new_v4(), "Globex", "eu")
         .await
         .unwrap_err();
     assert_eq!(e.status, Some(503), "{e}");
@@ -282,8 +247,8 @@ async fn a_failed_region_read_fails_the_issue() {
 #[tokio::test]
 async fn a_second_issue_inside_the_ttl_makes_no_second_regions_call() {
     let (id, up) = identity().await;
-    for sub in ["u-1", "u-2", "u-3"] {
-        id.issue_member_licence(Uuid::new_v4(), "Globex", "eu", sub)
+    for _ in 0..3 {
+        id.issue_tenant_licence(Uuid::new_v4(), "Globex", "eu")
             .await
             .unwrap();
     }
@@ -295,15 +260,13 @@ async fn the_region_list_is_re_read_once_the_ttl_has_passed() {
     let (mut id, up) = identity().await;
     id.licences.set_regions_ttl(Duration::from_millis(50));
     let t = Uuid::new_v4();
-    id.issue_member_licence(t, "Globex", "eu", "u-1")
-        .await
-        .unwrap();
-    id.issue_member_licence(t, "Globex", "eu", "u-2")
+    id.issue_tenant_licence(t, "Globex", "eu").await.unwrap();
+    id.issue_tenant_licence(Uuid::new_v4(), "Globex", "eu")
         .await
         .unwrap();
     assert_eq!(lock(&up.mock).region_lookups, 1, "inside the TTL");
     tokio::time::sleep(Duration::from_millis(120)).await;
-    id.issue_member_licence(t, "Globex", "eu", "u-3")
+    id.issue_tenant_licence(Uuid::new_v4(), "Globex", "eu")
         .await
         .unwrap();
     let g = lock(&up.mock);
@@ -318,11 +281,9 @@ async fn the_region_list_is_re_read_once_the_ttl_has_passed() {
 async fn an_unknown_region_re_reads_once_then_is_issued_without_one() {
     let (id, up) = identity().await;
     let t = Uuid::new_v4();
-    id.issue_member_licence(t, "Globex", "eu", "u-1")
-        .await
-        .unwrap();
+    id.issue_tenant_licence(t, "Globex", "eu").await.unwrap();
     assert_eq!(lock(&up.mock).region_lookups, 1);
-    id.issue_member_licence(t, "Globex", "zz", "u-2")
+    id.issue_tenant_licence(Uuid::new_v4(), "Globex", "zz")
         .await
         .unwrap();
     let g = lock(&up.mock);

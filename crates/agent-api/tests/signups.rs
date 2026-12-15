@@ -1,6 +1,6 @@
 //! Early-access signup (D73, guide contracts C1–C6): intake guard, validation, de-dupe, queue ceiling,
 //! Telegram (send-only, names in code entities, C1 buttons), the super_admin queue, the journaled approval
-//! (tenant → licences → Keycloak user → membership → member licence → ONE email, last), the tick retry, and
+//! (tenant → licences → Keycloak user → membership → ONE email, last; licences exist per tenant only), the tick retry, and
 //! the Telegram decision door (C3, idempotent). Real Postgres 18 (one container for this binary) and one
 //! in-process fake for Keycloak / licences / Turnstile / Telegram.
 use crate::common;
@@ -369,7 +369,7 @@ async fn approve_provisions_every_step_and_sends_one_email_last() {
             .all(|(_, status, _)| status == "ok"),
         "every step ok: {st:?}"
     );
-    assert_eq!(st.len(), 7);
+    assert_eq!(st.len(), 6);
 
     let sub = {
         let g = lock(&up.mock);
@@ -383,15 +383,12 @@ async fn approve_provisions_every_step_and_sends_one_email_last() {
         // both name parts, so the portal profile is complete and first login asks only for a password
         assert_eq!(g.created_reps[0]["firstName"], "Ann");
         assert_eq!(g.created_reps[0]["lastName"], "Early");
-        // the tenant's own licence (licences_tenant, D77 L4), then the requester's member licence
+        // the tenant's own licence (licences_tenant, D77 L4); no member licence exists
         assert_eq!(
             g.issued,
-            [
-                (tenant.to_string(), format!("agent-tenant:{tenant}:a")),
-                (tenant.to_string(), sub.clone())
-            ]
+            [(tenant.to_string(), format!("agent-tenant:{tenant}:a"))]
         );
-        assert_eq!(g.minted, 2);
+        assert_eq!(g.minted, 1);
         // attributes before the email: locale + signup_app
         let attrs = &g.users.iter().find(|u| u.0 == sub).unwrap().2;
         assert_eq!(attrs["locale"], json!(["de"]));
@@ -418,13 +415,12 @@ async fn approve_provisions_every_step_and_sends_one_email_last() {
         json!(common::ALL_ROLES),
         "first member: every role (D88)"
     );
-    let sealed: String = sqlx::query_scalar(
-        "SELECT token_encrypted FROM member_entitlement WHERE tenant_id = $1 AND status = 'active'",
-    )
-    .bind(tenant)
-    .fetch_one(&e.owner)
-    .await
-    .unwrap();
+    let sealed: String =
+        sqlx::query_scalar("SELECT licence_token_encrypted FROM tenants WHERE id = $1")
+            .bind(tenant)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
     assert!(
         sealed.starts_with("v2:v1:") && !sealed.contains("tok-"),
         "sealed, not clear"
@@ -610,7 +606,7 @@ async fn a_failed_email_is_retried_without_redoing_the_licence() {
     assert_eq!(s, StatusCode::OK);
     let st = steps(&e, id).await;
     assert_eq!(
-        st[5],
+        st[4],
         (
             "invite_email".into(),
             "pending".into(),
@@ -636,10 +632,10 @@ async fn a_failed_email_is_retried_without_redoing_the_licence() {
             .iter()
             .filter(|(_, holder)| !holder.starts_with("agent-tenant:"))
             .count(),
-        1,
-        "the member licence was not created twice"
+        0,
+        "no member licence is ever created"
     );
-    assert_eq!(g.minted, 2, "tenant + member, once each");
+    assert_eq!(g.minted, 1, "the tenant licence, once");
 }
 
 /// (status, code, message) of one step.
@@ -711,14 +707,7 @@ async fn a_pre_existing_identity_is_never_seated_or_licensed_at_approval() {
             s == StatusCode::FORBIDDEN || me["tenant"].is_null(),
             "not provisioned: {s} {me}"
         );
-        // no member licence, no entitlement, no email; the tenant licence only
-        let ents: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM member_entitlement WHERE tenant_id = $1")
-                .bind(tenant)
-                .fetch_one(&e.owner)
-                .await
-                .unwrap();
-        assert_eq!(ents, 0);
+        // no member licence, no email; the tenant licence only
         {
             let g = lock(&up.mock);
             assert!(g.created.is_empty(), "no identity created");
@@ -736,7 +725,7 @@ async fn a_pre_existing_identity_is_never_seated_or_licensed_at_approval() {
         assert_eq!(state, "pending");
         assert_eq!(roles, common::ALL_ROLES.map(String::from).to_vec());
         assert_eq!(invitee.as_deref(), Some("kc-existing"));
-        for name in ["membership", "member_licence", "invite_email"] {
+        for name in ["membership", "invite_email"] {
             let (status, code, message) = step(&e, id, name).await;
             assert_eq!(status, "skipped", "{name}");
             assert_eq!(code.as_deref(), Some("existing_identity_invite_pending"));
@@ -1421,7 +1410,7 @@ async fn a_failed_approve_stays_pending_and_the_next_one_resumes_the_same_worksp
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
     assert_eq!(b["error"]["code"], "internal");
     let journal = b["error"]["steps"].as_array().unwrap().clone();
-    assert_eq!(journal.len(), 7, "{b}");
+    assert_eq!(journal.len(), 6, "{b}");
     assert_eq!(signup_status(&e, id).await, "pending", "nothing decided");
     assert_eq!(
         tenant_count(&e).await,
@@ -1862,22 +1851,21 @@ async fn platform_rows(e: &TestEnv, action: &str) -> Vec<(String, String, Value)
     .unwrap()
 }
 
-/// (step status, entitlement status) for the requester's member licence of `tenant`.
+/// (step status, stored tenant licence id) for the tenant licence of `tenant`.
 async fn licence_pair(e: &TestEnv, id: Uuid, tenant: Uuid) -> (String, Option<String>) {
     let step: String = sqlx::query_scalar(
-        "SELECT status FROM signup_provisioning_steps WHERE signup_id = $1 AND step = 'member_licence'",
+        "SELECT status FROM signup_provisioning_steps WHERE signup_id = $1 AND step = 'licences_tenant'",
     )
     .bind(id)
     .fetch_one(&e.owner)
     .await
     .unwrap();
-    let ent: Option<String> =
-        sqlx::query_scalar("SELECT status FROM member_entitlement WHERE tenant_id = $1")
-            .bind(tenant)
-            .fetch_optional(&e.owner)
-            .await
-            .unwrap();
-    (step, ent)
+    let lic: Option<String> = sqlx::query_scalar("SELECT licence_id FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    (step, lic)
 }
 
 #[tokio::test]
@@ -2016,8 +2004,8 @@ async fn signup_decisions_land_in_platform_audit_only() {
     }
     assert_eq!(
         actions.iter().filter(|a| *a == "license.issue").count(),
-        2,
-        "tenant licence + member licence: {actions:?}"
+        1,
+        "the tenant licence only: {actions:?}"
     );
 }
 
@@ -2042,7 +2030,7 @@ async fn retry_requeues_failed_steps_and_runs_them() {
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["requeued"], json!(["licences_tenant"]));
     let steps = b["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 7);
+    assert_eq!(steps.len(), 6);
     assert!(
         steps
             .iter()
@@ -2196,17 +2184,16 @@ async fn launch_mounted_while_dark() {
 }
 
 #[tokio::test]
-async fn member_licence_step_ok_iff_entitlement_active() {
-    // success: step ok and the entitlement active, together
+async fn licences_tenant_step_ok_iff_the_tenant_licence_is_stored() {
+    // success: step ok and the tenant licence stored, together
     let (e, up) = env_on().await;
     let id = submit(&e, "ann@globex.com").await;
     let tenant = approve_ok(&e, id, "eu").await;
-    assert_eq!(
-        licence_pair(&e, id, tenant).await,
-        ("ok".to_string(), Some("active".to_string()))
-    );
+    let (step, lic) = licence_pair(&e, id, tenant).await;
+    assert_eq!(step, "ok");
+    assert!(lic.is_some());
 
-    // mint failure: neither ok nor active
+    // mint failure: the step waits for the tick and no licence is stored
     let id = submit(&e, "bob@initech.com").await;
     lock(&up.mock).mint_down = true;
     // the intake body names the same company: a second workspace needs its own name
@@ -2222,48 +2209,38 @@ async fn member_licence_step_ok_iff_entitlement_active() {
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let tenant: Uuid = b["tenant"]["id"].as_str().unwrap().parse().unwrap();
-    // let the tenant licence exist so the run reaches the member licence while mints still fail
-    sqlx::query("UPDATE tenants SET licence_id = 'lic-pre' WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
-    force_due(&e, id).await;
-    let sg = e.state.signup.clone().unwrap();
-    agent_api::signup::provisioning::tick(&e.state, &sg)
-        .await
-        .unwrap();
-    let (step, ent) = licence_pair(&e, id, tenant).await;
-    assert_eq!(step, "pending", "a mint failure is retried");
-    assert_eq!(ent.as_deref(), Some("pending"));
+    let (step, lic) = licence_pair(&e, id, tenant).await;
+    assert_ne!(step, "ok", "a mint failure is retried");
+    assert_eq!(lic, None);
 
-    // retry after the failure: ok and active together
+    // retry after the mint failure: ok and stored together
     lock(&up.mock).mint_down = false;
+    let sg = e.state.signup.clone().unwrap();
     force_due(&e, id).await;
     agent_api::signup::provisioning::tick(&e.state, &sg)
         .await
         .unwrap();
-    assert_eq!(
-        licence_pair(&e, id, tenant).await,
-        ("ok".to_string(), Some("active".to_string()))
-    );
+    let (step, lic) = licence_pair(&e, id, tenant).await;
+    assert_eq!(step, "ok", "the tick finishes the licence step");
+    assert!(lic.is_some(), "the tenant licence is stored");
 }
 
 #[tokio::test]
 async fn signup_mints_after_commit_never_inside_the_txn() {
     let (e, up) = env_on().await;
-    // the entitlement write (inside the member licence step's transaction) fails
+    // the store of the tenant licence (after the creating transaction committed) fails
     for sql in [
-        "CREATE FUNCTION test_no_entitlement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'nope'; END $$",
-        "CREATE TRIGGER test_no_entitlement BEFORE INSERT ON member_entitlement FOR EACH ROW EXECUTE FUNCTION test_no_entitlement()",
+        "CREATE FUNCTION test_no_licence_store() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.licence_id IS NOT NULL AND OLD.licence_id IS NULL THEN RAISE EXCEPTION 'nope'; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER test_no_licence_store BEFORE UPDATE ON tenants FOR EACH ROW EXECUTE FUNCTION test_no_licence_store()",
     ] {
         sqlx::query(sql).execute(&e.owner).await.unwrap();
     }
     let id = submit(&e, "ann@globex.com").await;
     let tenant = approve_ok(&e, id, "eu").await;
-    let (step, ent) = licence_pair(&e, id, tenant).await;
-    assert_eq!(step, "pending");
-    assert_eq!(ent, None);
+    let (step, lic) = licence_pair(&e, id, tenant).await;
+    assert_ne!(step, "ok", "the licence step did not land");
+    assert_eq!(lic, None);
     let g = lock(&up.mock);
     assert!(
         g.issued
@@ -2297,41 +2274,28 @@ async fn licensed(e: &TestEnv, name: &str) -> Uuid {
 }
 
 #[tokio::test]
-async fn tick_mints_pending_and_revokes_revoking_entitlements() {
+async fn tick_heals_tenant_licences_only() {
     let (e, up) = reconcile_env().await;
-    let t = licensed(&e, "Recon").await;
-    for (sub, status, lic) in [("u-p", "pending", None), ("u-r", "revoking", Some("lic-r"))] {
-        common::insert_user(&e.owner, sub, t, "tenant_user").await;
-        sqlx::query(
-            "INSERT INTO member_entitlement (tenant_id, user_sub, status, license_id) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(t)
-        .bind(sub)
-        .bind(status)
-        .bind(lic)
-        .execute(&e.owner)
-        .await
-        .unwrap();
-    }
+    let _t = licensed(&e, "Recon").await;
+    let need = Uuid::new_v4();
+    common::insert_tenant(&e.owner, need, "Needsco").await;
+    // its app licences are held, so only the missing tenant licence is work for this pass
+    common::app_licences_held(&e.owner, need).await;
     let r = agent_api::signup::provisioning::reconcile(&e.state)
         .await
         .unwrap();
-    assert_eq!((r.minted, r.revoked, r.failed), (1, 1, 0), "{r:?}");
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT user_sub, status FROM member_entitlement WHERE tenant_id = $1 ORDER BY user_sub",
-    )
-    .bind(t)
-    .fetch_all(&e.owner)
-    .await
-    .unwrap();
     assert_eq!(
-        rows,
-        [
-            ("u-p".to_string(), "active".to_string()),
-            ("u-r".to_string(), "revoked".to_string())
-        ]
+        (r.minted, r.revoked, r.drained, r.tenant_licences, r.failed),
+        (0, 0, 0, 1, 0),
+        "{r:?}"
     );
-    assert_eq!(lock(&up.mock).revoked, ["lic-r"]);
+    let lic: Option<String> = sqlx::query_scalar("SELECT licence_id FROM tenants WHERE id = $1")
+        .bind(need)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert!(lic.is_some(), "the tick minted the tenant licence");
+    assert_eq!(lock(&up.mock).issued.len(), 1);
     // nothing left: a second pass does nothing
     let r = agent_api::signup::provisioning::reconcile(&e.state)
         .await
@@ -2633,8 +2597,8 @@ async fn reject_never_touches_a_pre_existing_identity() {
 }
 
 /// The approval of a pre-existing identity finishes when that person signs in with the VERIFIED invited email: the
-/// invite bound to their account is accepted, they are seated with every role, licensed through the signup's own
-/// `member_licence` step, and the signup's journal shows the skipped steps done.
+/// invite bound to their account is accepted, they are seated with every role (no member licence: licences exist per
+/// tenant only), and the signup's journal shows the skipped steps done.
 #[tokio::test]
 async fn a_pre_existing_identity_is_seated_when_it_signs_in_verified() {
     let (e, up) = env_on().await;
@@ -2663,21 +2627,21 @@ async fn a_pre_existing_identity_is_seated_when_it_signs_in_verified() {
     assert_eq!(me["roles"], json!(common::ALL_ROLES));
     for (name, status, code) in [
         ("membership", "ok", Some("invite_accepted")),
-        ("member_licence", "ok", None),
         ("invite_email", "ok", Some("invite_accepted")),
     ] {
         let (s, c, _) = step(&e, id, name).await;
         assert_eq!((s.as_str(), c.as_deref()), (status, code), "{name}");
     }
-    assert_eq!(
-        licence_pair(&e, id, tenant).await,
-        ("ok".to_string(), Some("active".to_string()))
-    );
+    let (step_status, lic) = licence_pair(&e, id, tenant).await;
+    assert_eq!(step_status, "ok");
+    assert!(lic.is_some(), "the tenant licence is stored");
     assert!(
         lock(&up.mock)
             .issued
             .iter()
-            .any(|(_, h)| h == "kc-existing")
+            .all(|(_, h)| h.starts_with("agent-tenant:")),
+        "no member licence is issued: {:?}",
+        lock(&up.mock).issued
     );
     let (state, by): (String, Option<String>) =
         sqlx::query_as("SELECT state, accepted_by FROM member_invites WHERE tenant_id = $1")

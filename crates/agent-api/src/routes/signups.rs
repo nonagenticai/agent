@@ -733,9 +733,7 @@ fn mail_note(steps: &[StepRow], app_url: &str) -> String {
             provisioning::email_note(steps, app_url).unwrap_or_else(|| "email step done".into())
         }
         "failed" => "email FAILED - Retry it on the Agent signups page".into(),
-        _ if status("member_licence") != "ok" || status("licences_tenant") != "ok" => {
-            "email follows once the licence is ready".into()
-        }
+        _ if status("licences_tenant") != "ok" => "email follows once the licence is ready".into(),
         _ => "email pending (retried automatically)".into(),
     }
 }

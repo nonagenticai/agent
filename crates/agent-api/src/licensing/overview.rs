@@ -6,8 +6,8 @@
 //! - `keyring[].added_at` is `null`: agent-api does not know when a kid was added (the plan's
 //!   `LICENSE_TOKEN_KID_ADDED` variable does not exist). Kids are the configured key set plus any kid a stored token
 //!   names that the set lacks (`configured: false`: those tokens do not open).
-//! - `keyring[].sealed` counts tenant AND member tokens of every tenant (archived included): a kid is safe to drop only
-//!   when no stored token of any holder names it.
+//! - `keyring[].sealed` counts the tenant licence tokens of every tenant (archived included): a kid is safe to drop
+//!   only when no stored token names it.
 //! - `bundle` and `metering_emit_enabled` are omitted (D70 superseded the bundle minter; agent-api has no metering
 //!   emit switch).
 //! - Added: `tenants[].last_reissue` (R2, crate::licensing::store::LastReissue + `old_still_valid`: a re-mint whose old
@@ -31,9 +31,9 @@ use crate::tenancy::begin_scoped;
 /// What a tenant stores, read in its scoped transaction (kids only, never a token).
 #[derive(Clone, Debug, Default)]
 struct Held {
-    /// The kid of the tenant's own token (`None`: no token).
+    /// The kid of the tenant's token (`None`: no token).
     own_kid: Option<String>,
-    /// Every stored token's kid (own + members).
+    /// The stored token's kid (none when unreadable).
     kids: Vec<String>,
     /// `tenants.licence_revoke_pending`.
     parked: Vec<String>,
@@ -47,11 +47,6 @@ async fn held(st: &AppState, tenant: Uuid) -> ApiResult<Held> {
     .bind(tenant)
     .fetch_optional(&mut *tx)
     .await?;
-    let members: Vec<String> = sqlx::query_scalar(
-        "SELECT token_encrypted FROM member_entitlement WHERE token_encrypted IS NOT NULL",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
     tx.commit().await?;
     let (own, parked) = own.unwrap_or_default();
     let mut h = Held {
@@ -59,7 +54,7 @@ async fn held(st: &AppState, tenant: Uuid) -> ApiResult<Held> {
         parked,
         ..Held::default()
     };
-    for t in own.iter().chain(members.iter()) {
+    for t in own.iter() {
         if let Some(k) = Keyring::kid_of(t) {
             h.kids.push(k.to_string());
         }

@@ -1,8 +1,8 @@
 //! Tenant read models (B1 T10, X7): the `Tenant`, `TenantUser`, licence and offboard answers of the UI
 //! (`web/src/lib/api/types/{core,platform,tenant}.ts`), read inside a transaction scoped to the tenant.
 //!
-//! The licence (X7 `tenant::licence`, D77 L8) is derived from the tenant licence (`tenants.licence_id`, L1), the
-//! caller's own `member_entitlement` row (L2) and the tenant status. B7 adds the keyring `kid` and the gate-2 verdict
+//! The licence (X7 `tenant::licence`, D77 L8) is derived from the tenant licence (`tenants.licence_id`, L1) and the
+//! tenant status: licences exist per tenant only (owner 2026-12-14). B7 adds the keyring `kid` and the gate-2 verdict
 //! cache; until then `kid` is null (`v1:` tokens carry none), `checked_at` is now and nothing is platform-owned. The
 //! sealed token never leaves this module.
 use chrono::{DateTime, Utc};
@@ -83,11 +83,8 @@ pub fn tenant_json(t: &TenantRow, plan: &str) -> Value {
     })
 }
 
-/// The caller's own entitlement: (status, license_id, error_code).
-type Entitlement = (String, Option<String>, Option<String>);
-
-/// Why the licence is not (or not fully) usable, as a code; `None` when it is.
-fn reason(t: &TenantRow, member: Option<&Entitlement>) -> Option<&'static str> {
+/// Why the licence is not usable, as a code; `None` when it is. Licences exist per tenant only.
+fn reason(t: &TenantRow) -> Option<&'static str> {
     if t.licence_id.is_none() {
         return Some("tenant_licence_pending");
     }
@@ -96,32 +93,16 @@ fn reason(t: &TenantRow, member: Option<&Entitlement>) -> Option<&'static str> {
         "suspended" => return Some("tenant_suspended"),
         _ => {}
     }
-    match member.map(|(s, _, _)| s.as_str()) {
-        Some("pending") => Some("member_licence_pending"),
-        Some("revoking" | "revoked") => Some("member_licence_revoked"),
-        Some("error") => Some("member_licence_error"),
-        _ => None,
-    }
+    None
 }
 
-/// The tenant's licence for `sub` (the caller; `None` on platform routes): `(LicenceSummary, tenant
-/// LicenceVerdict, Option<TenantLicence>)` (X7). The connection must be scoped to the tenant.
+/// The tenant's licence: `(LicenceSummary, tenant LicenceVerdict, Option<TenantLicence>)` (X7). The connection must
+/// be scoped to the tenant.
 pub async fn licence(
-    conn: &mut PgConnection,
+    _conn: &mut PgConnection,
     t: &TenantRow,
     plan: &str,
-    sub: Option<&str>,
 ) -> ApiResult<(Value, Value, Value)> {
-    let member: Option<Entitlement> =
-        match sub {
-            Some(s) => sqlx::query_as(
-                "SELECT status, license_id, error_code FROM member_entitlement WHERE user_sub = $1",
-            )
-            .bind(s)
-            .fetch_optional(&mut *conn)
-            .await?,
-            None => None,
-        };
     let verdict = json!({
         "status": licence_status(t),
         "app": "agent",
@@ -130,7 +111,7 @@ pub async fn licence(
         "licence_id": t.licence_id,
         "holder_sub": t.licence_id.as_ref().map(|_| tenant_licence_subject(t.id)),
         "checked_at": Utc::now(),
-        "reason": reason(t, member.as_ref()),
+        "reason": reason(t),
         "platform_owned": false,
     });
     Ok((summary(t, plan), verdict, tenant_licence(t, plan)))
@@ -168,7 +149,7 @@ pub fn platform_verdict(t: &TenantRow) -> Value {
         "tenant_id": t.id,
         "status": status,
         "checked_at": Utc::now(),
-        "reason": reason(t, None),
+        "reason": reason(t),
         "age_seconds": 0,
         "fails_closed": status != "active",
     })
@@ -228,7 +209,7 @@ pub async fn user(conn: &mut PgConnection, sub: &str) -> ApiResult<Option<UserRo
 }
 
 /// The stored `OffboardResult` (platform.ts) of the scoped tenant, `None` before an offboard. `licence_revoked` is read
-/// now: true once no revoke is parked (`tenants.licence_revoke_pending`) and no member licence is still `revoking`.
+/// now: true once no revoke is parked (`tenants.licence_revoke_pending`).
 pub async fn offboard(conn: &mut PgConnection, tenant: Uuid) -> ApiResult<Option<Value>> {
     type Stored = (DateTime<Utc>, String, i32, Value, Value);
     let row: Option<Stored> = sqlx::query_as(
@@ -241,9 +222,7 @@ pub async fn offboard(conn: &mut PgConnection, tenant: Uuid) -> ApiResult<Option
         return Ok(None);
     };
     let revoked: bool = sqlx::query_scalar(
-        "SELECT cardinality(t.licence_revoke_pending) = 0 \
-                AND NOT EXISTS (SELECT 1 FROM member_entitlement e WHERE e.status = 'revoking') \
-           FROM tenants t WHERE t.id = $1",
+        "SELECT cardinality(t.licence_revoke_pending) = 0 FROM tenants t WHERE t.id = $1",
     )
     .bind(tenant)
     .fetch_one(&mut *conn)

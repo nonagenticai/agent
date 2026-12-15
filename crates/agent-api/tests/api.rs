@@ -27,7 +27,6 @@ async fn migrations_carry_no_seed_data() {
         "users",
         "signup_approvals",
         "signup_provisioning_steps",
-        "member_entitlement",
         "member_session",
         "tenant_offboard",
         "super_admin_active",

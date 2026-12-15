@@ -1,11 +1,10 @@
 //! Invite acceptance on sign-in (CP `acceptInvite`): a person who is not a member yet and whose access token marks
 //! its `email` VERIFIED accepts a pending, unexpired `member_invites` row — one bound to its subject first (a
 //! signup's pre-existing identity), else the oldest unbound one for that address (`agent_accept_invite`, migration
-//! 0040: claimed once under concurrent sign-ins, the member seated with the
-//! invite's role set and a `pending` entitlement, in one transaction). After COMMIT: the audit row
-//! `user.invite_accept`, then the licence — for an invite a signup approval recorded, through that signup's own
-//! `member_licence` step (its seat / email steps are marked done, so the journal shows how it finished); else
-//! [`crate::members::ensure_member_licence`]. An unverified or absent email, or an expired invite, accepts nothing.
+//! 0040: claimed once under concurrent sign-ins, the member seated with the invite's role set, in one transaction).
+//! After COMMIT: the audit row `user.invite_accept`; for an invite a signup approval recorded, its seat / email
+//! steps are marked done and the signup runs again for its remaining steps. Licences exist per tenant only: no
+//! licence call is made for the member. An unverified or absent email, or an expired invite, accepts nothing.
 use uuid::Uuid;
 
 use crate::audit::{self, Actor, Event};
@@ -61,25 +60,17 @@ pub async fn accept_invite(st: &AppState, sub: &str, email: &str, name: &str) ->
     }
     audit::record_alone(&st.db, tenant, &actor, e).await?;
     tracing::info!(%tenant, %invite, "invite_accepted");
-    match (signup, st.signup.clone()) {
-        (Some(id), Some(sg)) => {
-            complete_signup(st, id, sub).await?;
-            if let Err(e) = crate::signup::provisioning::run(st, &sg, id).await {
-                tracing::warn!(signup = %id, error = %e, "invite_accept_signup_run_failed");
-            }
-        }
-        _ => {
-            if let Err(e) = crate::members::ensure_member_licence(st, tenant, sub, &actor).await {
-                tracing::warn!(%tenant, error = %e, "invite_accept_licence_failed");
-            }
+    if let (Some(id), Some(sg)) = (signup, st.signup.clone()) {
+        complete_signup(st, id, sub).await?;
+        if let Err(e) = crate::signup::provisioning::run(st, &sg, id).await {
+            tracing::warn!(signup = %id, error = %e, "invite_accept_signup_run_failed");
         }
     }
     Ok(true)
 }
 
-/// The signup that recorded the invite: its skipped seat is now `ok`, its member licence due now (run by the same
-/// step the approve uses), its email `ok` (the person is signed in; nothing to send). The identity is the subject
-/// that accepted.
+/// The signup that recorded the invite: its skipped seat is now `ok`, its email `ok` (the person is signed in;
+/// nothing to send). The identity is the subject that accepted.
 async fn complete_signup(st: &AppState, id: Uuid, sub: &str) -> ApiResult<()> {
     let mut tx = begin_platform(&st.db).await?;
     sqlx::query(
@@ -92,14 +83,12 @@ async fn complete_signup(st: &AppState, id: Uuid, sub: &str) -> ApiResult<()> {
     .await?;
     sqlx::query(
         "UPDATE signup_provisioning_steps \
-            SET status = CASE step WHEN 'member_licence' THEN 'pending' ELSE 'ok' END, \
-                code = CASE step WHEN 'member_licence' THEN NULL ELSE $2 END, \
+            SET status = 'ok', code = $2, \
                 message = CASE step \
                     WHEN 'membership' THEN 'seated when the requester signed in with the verified invited email' \
                     WHEN 'invite_email' THEN 'no email needed: the requester signed in and accepted the invite' END, \
-                attempts = 0, last_attempt_at = now(), lease_until = NULL, updated_at = now(), \
-                next_attempt_at = CASE step WHEN 'member_licence' THEN now() END \
-          WHERE signup_id = $1 AND step IN ('membership', 'member_licence', 'invite_email') AND status = 'skipped'",
+                attempts = 0, last_attempt_at = now(), lease_until = NULL, updated_at = now() \
+          WHERE signup_id = $1 AND step IN ('membership', 'invite_email') AND status = 'skipped'",
     )
     .bind(id)
     .bind(INVITE_ACCEPTED)

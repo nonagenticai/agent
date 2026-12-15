@@ -29,8 +29,7 @@ async fn overview(Member(t): Member, State(st): State<AppState>) -> ApiResult<Js
     let on_bus = agent_status::bus_up(&st).await;
     let mut tx = t.begin(&st.db).await?;
     let r = row(&mut tx, &t).await?;
-    let sub = (!t.caller.super_admin).then_some(t.caller.sub.as_str());
-    let (_, verdict, _) = tenant::licence(&mut tx, &r, plan(&st), sub).await?;
+    let (_, verdict, _) = tenant::licence(&mut tx, &r, plan(&st)).await?;
     let (integrations, blocks) = home::integrations(&mut tx).await?;
     let jobs = jobs::summaries(&mut tx, on_bus).await?;
     let members = home::member_counts(&mut tx).await?;

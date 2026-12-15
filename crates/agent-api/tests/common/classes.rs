@@ -45,7 +45,6 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("provision_outbox", Class::Tenant),
     ("provision_state", Class::Tenant),
     // 0037 (B1 T5, D77)
-    ("member_entitlement", Class::Tenant),
     // 0038 (B1 review #2): the licence reconciler's per-item backoff, written as agent_platform
     ("licence_work_backoff", Class::Platform),
     // 0039 (B1 T21, D79): view-as

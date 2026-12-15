@@ -1,12 +1,14 @@
 //! Licence history tables (B7 T3c + R2, migration 0096).
 //!
 //! - `licence_revocation` (tenant, RLS): the revoked-licence tombstone. One row per `(tenant_id, license_id)`, written
-//!   by [`record_revocation`] in the transaction of every revoke licences confirmed (member revoke, tenant revoke,
-//!   drain of a parked id, re-issue, a lost race's give-back). [`is_revoked`] is the guard that a revoked id is never
-//!   stored again (crate::identity::licence_revoked). `agent_app` may SELECT and INSERT, never UPDATE or DELETE.
-//! - `licence_reissue` (platform): one row per re-issue / re-mint of a holder's licence ([`record_reissue`], from
+//!   by [`record_revocation`] in the transaction of every revoke licences confirmed (tenant revoke, drain of a parked
+//!   id, re-issue, a lost race's give-back). [`is_revoked`] is the guard that a revoked id is never stored again
+//!   (crate::identity::licence_revoked). `agent_app` may SELECT and INSERT, never UPDATE or DELETE.
+//! - `licence_reissue` (platform): one row per re-issue / re-mint of the tenant's licence ([`record_reissue`], from
 //!   crate::licensing::reissue); [`last_reissue`] / [`last_reissues`] answer the newest one per tenant for the
-//!   licensing pages. Reached as `agent_platform` only (crate::platform_db). Never a token in either table.
+//!   licensing pages. Reached as `agent_platform` only (crate::platform_db). Never a token in either table. Licences
+//!   exist per tenant only; rows written before 2026-12-14 by the removed per-member path may still carry
+//!   `holder = 'member'` (history is never rewritten) and are not "last reissue" of a tenant licence.
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
@@ -19,22 +21,19 @@ use crate::error::ApiResult;
 /// Which path confirmed a revoke (`licence_revocation.via`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
-    /// A member's licence (disable, invite revoke, offboard): crate::members::revoke_member_licence.
-    Member,
     /// The tenant's own licence (offboard): crate::tenants::lifecycle::revoke_tenant_licence.
     Tenant,
     /// A parked id drained by the provisioning tick: crate::tenants::lifecycle::drain_parked.
     Drain,
     /// The old licence of a re-issue / re-mint: crate::licensing::reissue.
     Reissue,
-    /// A losing minter's licence given back: crate::members::orphan_if_unrevoked.
+    /// A losing minter's licence given back: crate::tenants::lifecycle::orphan_if_unrevoked.
     LostRace,
 }
 
 impl Via {
     pub fn as_str(self) -> &'static str {
         match self {
-            Via::Member => "member",
             Via::Tenant => "tenant",
             Via::Drain => "drain",
             Via::Reissue => "reissue",
@@ -90,10 +89,6 @@ pub async fn is_revoked(
 pub struct NewReissue<'a> {
     pub tenant: Uuid,
     pub actor: &'a str,
-    /// `tenant` or `member`.
-    pub holder: &'a str,
-    /// The member's `sub` (`holder = member` only).
-    pub member_sub: Option<&'a str>,
     /// `reissue` or `remint`.
     pub kind: &'a str,
     /// `expired`, `revoked`, `inactive`, `unreadable`, `leaked` or `requested` (an operator re-issue on any verdict).
@@ -109,19 +104,18 @@ pub struct NewReissue<'a> {
     pub status: &'a str,
 }
 
-/// Write one `licence_reissue` row; `conn` must be `agent_platform` (`begin_platform` or `enter`). Answers its id.
+/// Write one `licence_reissue` row (always the tenant's own licence); `conn` must be `agent_platform`
+/// (`begin_platform` or `enter`). Answers its id.
 pub async fn record_reissue(conn: &mut PgConnection, r: &NewReissue<'_>) -> ApiResult<Uuid> {
     Ok(sqlx::query_scalar(
         "INSERT INTO licence_reissue \
                 (tenant_id, actor, holder, member_sub, kind, reason, old_licence_id, new_licence_id, kid, \
                  old_revoke, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         VALUES ($1, $2, 'tenant', NULL, $3, $4, $5, $6, $7, $8, $9) \
          RETURNING id",
     )
     .bind(r.tenant)
     .bind(r.actor)
-    .bind(r.holder)
-    .bind(r.member_sub)
     .bind(r.kind)
     .bind(r.reason)
     .bind(r.old_licence_id)
@@ -133,7 +127,7 @@ pub async fn record_reissue(conn: &mut PgConnection, r: &NewReissue<'_>) -> ApiR
     .await?)
 }
 
-/// The newest re-issue of a tenant (`TenantLicence.last_reissue`). Serialises without any token.
+/// The newest re-issue of a tenant's licence (`TenantLicence.last_reissue`). Serialises without any token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct LastReissue {
     #[serde(skip)]
@@ -142,26 +136,27 @@ pub struct LastReissue {
     pub kind: String,
     pub reason: String,
     pub actor: String,
-    pub holder: String,
-    pub member_sub: Option<String>,
     pub old_licence_id: Option<String>,
     pub new_licence_id: Option<String>,
     pub old_revoke: String,
     pub status: String,
 }
 
-const LAST_COLUMNS: &str = "tenant_id, at, kind, reason, actor, holder, member_sub, old_licence_id, new_licence_id, \
-                            old_revoke, status";
+const LAST_COLUMNS: &str =
+    "tenant_id, at, kind, reason, actor, old_licence_id, new_licence_id, old_revoke, status";
 
-/// The newest `licence_reissue` row of `tenant` (re-issue or re-mint, tenant or member holder), if any; `conn` must
-/// be `agent_platform`.
+/// The newest `licence_reissue` row of `tenant` (re-issue or re-mint of the tenant licence), if any; `conn` must be
+/// `agent_platform`.
 pub async fn last_reissue(conn: &mut PgConnection, tenant: Uuid) -> ApiResult<Option<LastReissue>> {
-    Ok(sqlx::query_as::<_, LastReissue>(sqlx::AssertSqlSafe(format!(
-        "SELECT {LAST_COLUMNS} FROM licence_reissue WHERE tenant_id = $1 ORDER BY at DESC, id DESC LIMIT 1"
-    )))
-    .bind(tenant)
-    .fetch_optional(conn)
-    .await?)
+    Ok(
+        sqlx::query_as::<_, LastReissue>(sqlx::AssertSqlSafe(format!(
+            "SELECT {LAST_COLUMNS} FROM licence_reissue \
+          WHERE tenant_id = $1 AND holder = 'tenant' ORDER BY at DESC, id DESC LIMIT 1"
+        )))
+        .bind(tenant)
+        .fetch_optional(conn)
+        .await?,
+    )
 }
 
 /// [`last_reissue`] for several tenants at once (the overview), keyed by tenant; tenants without a row are absent.
@@ -171,7 +166,7 @@ pub async fn last_reissues(
 ) -> ApiResult<HashMap<Uuid, LastReissue>> {
     let rows = sqlx::query_as::<_, LastReissue>(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT ON (tenant_id) {LAST_COLUMNS} FROM licence_reissue \
-          WHERE tenant_id = ANY ($1) ORDER BY tenant_id, at DESC, id DESC"
+          WHERE tenant_id = ANY ($1) AND holder = 'tenant' ORDER BY tenant_id, at DESC, id DESC"
     )))
     .bind(tenants.to_vec())
     .fetch_all(conn)
@@ -185,15 +180,9 @@ mod tests {
 
     #[test]
     fn via_strings_match_the_check() {
-        let all = [
-            Via::Member,
-            Via::Tenant,
-            Via::Drain,
-            Via::Reissue,
-            Via::LostRace,
-        ];
+        let all = [Via::Tenant, Via::Drain, Via::Reissue, Via::LostRace];
         let s: Vec<&str> = all.iter().map(|v| v.as_str()).collect();
-        assert_eq!(s, ["member", "tenant", "drain", "reissue", "lost_race"]);
+        assert_eq!(s, ["tenant", "drain", "reissue", "lost_race"]);
     }
 
     #[test]
@@ -204,8 +193,6 @@ mod tests {
             kind: "reissue".into(),
             reason: "requested".into(),
             actor: "sa-1".into(),
-            holder: "tenant".into(),
-            member_sub: None,
             old_licence_id: Some("lic-old".into()),
             new_licence_id: Some("lic-new".into()),
             old_revoke: "revoked".into(),

@@ -1,7 +1,7 @@
 //! Licence issuance. Ported from strata_configurator `licenses_admin.rs` (after commonpractice
 //! `services/licenses-admin.ts` and `license-provisioning.ts`), split into the steps the early-access
 //! approve journal records separately (crate::signup::provisioning): register the tenant in the licences
-//! registry (`PUT /tenants/{id}`, idempotent), create the member licence for the holder's `sub`, and mint
+//! registry (`PUT /tenants/{id}`, idempotent), create the tenant's licence (licences exist per tenant only), and mint
 //! its opaque token. Each is fatal on failure; the journal retries.
 //!
 //! The licences admin API sits behind the `secure-apps` realm: this client authenticates as the
@@ -322,10 +322,10 @@ impl LicensesAdmin {
         Ok(())
     }
 
-    /// Create `tenant`'s member licence for `holder_sub` on `LICENSE_APP_KEY` / `LICENSE_PLAN_CODE`, in the region of
-    /// the tenant's `residency` (B1b T10: `LicenseCreate.region_id`; without it licences stores `region_id` NULL). A
-    /// residency licences has no region for is issued without one, warned and counted
-    /// (`agent_licence_region_unmapped_total`), never refused.
+    /// Create `tenant`'s licence for `holder_sub` (the tenant's synthetic subject) on `LICENSE_APP_KEY` /
+    /// `LICENSE_PLAN_CODE`, in the region of the tenant's `residency` (B1b T10: `LicenseCreate.region_id`; without it
+    /// licences stores `region_id` NULL). A residency licences has no region for is issued without one, warned and
+    /// counted (`agent_licence_region_unmapped_total`), never refused.
     pub async fn create_licence(
         &self,
         tenant: Uuid,
