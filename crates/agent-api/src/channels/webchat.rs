@@ -2868,10 +2868,12 @@ mod tests {
             allowed_origins: BTreeSet::new(),
             public_url: "https://chat.nonagentic.ai".to_string(),
         }));
-        assert!(
-            MAX_STREAMS_PER_CONVERSATION >= 3,
-            "two tabs plus a reload/reconnect overlap must not be refused"
-        );
+        const {
+            assert!(
+                MAX_STREAMS_PER_CONVERSATION >= 3,
+                "two tabs plus a reload/reconnect overlap must not be refused"
+            );
+        }
         let mut held = Vec::new();
         for n in 0..MAX_STREAMS_PER_CONVERSATION {
             held.push(
