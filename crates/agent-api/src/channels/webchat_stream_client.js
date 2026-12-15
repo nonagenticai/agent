@@ -123,14 +123,17 @@
       maxRetryAfterMs: opts.maxRetryAfterMs
     };
 
-    function cancelBody(res) {
-      if (res && res.body && typeof res.body.cancel === "function") {
-        try {
-          res.body.cancel();
-        } catch (e) {
-          /* already gone */
-        }
+    function quietCancel(target) {
+      if (!target || typeof target.cancel !== "function") return;
+      try {
+        var p = target.cancel();
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      } catch (e) {
+        /* already gone */
       }
+    }
+    function cancelBody(res) {
+      if (res) quietCancel(res.body);
     }
     function clearTimer() {
       if (timer !== null) {
@@ -259,11 +262,7 @@
         for (;;) {
           var chunk = await reader.read();
           if (closed || mine !== generation) {
-            try {
-              reader.cancel();
-            } catch (e) {
-              /* already closed */
-            }
+            quietCancel(reader);
             return;
           }
           if (chunk.done) break;
@@ -272,11 +271,7 @@
           buf = parts.pop();
           for (var i = 0; i < parts.length; i++) absorb(parts[i]);
           if (buf.length > MAX_BUFFER) {
-            try {
-              reader.cancel();
-            } catch (e) {
-              /* already closed */
-            }
+            quietCancel(reader);
             break;
           }
         }
@@ -285,11 +280,7 @@
       } catch (e) {
         /* network or abort while reading: reconnect below unless closed */
       }
-      try {
-        reader.cancel();
-      } catch (e) {
-        /* already closed */
-      }
+      quietCancel(reader);
       ctrl = null;
       if (closed || mine !== generation) return;
       schedule(serverRetryMs);
