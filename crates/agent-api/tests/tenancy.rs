@@ -3,8 +3,6 @@
 //! Postgres 18 (one container for this binary).
 use crate::common;
 
-use agent_api::audit::Actor;
-use agent_api::members::{MintOutcome, ensure_member_licence};
 use agent_api::tenancy::{JobMember, Member, Requires, SaInTenant, TenantAdmin, TenantCtx};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -491,93 +489,70 @@ async fn identity_env() -> (TestEnv, Upstream) {
     (e, up)
 }
 
-async fn pending_member(e: &TestEnv, sub: &str) -> Uuid {
-    let t = tenant_with_member(e, "Globex", sub, "tenant_user").await;
-    sqlx::query("INSERT INTO member_entitlement (tenant_id, user_sub) VALUES ($1, $2)")
-        .bind(t)
-        .bind(sub)
-        .execute(&e.owner)
-        .await
-        .unwrap();
-    t
-}
-
-async fn entitlement(e: &TestEnv, sub: &str) -> (String, Option<String>, Option<String>) {
-    sqlx::query_as(
-        "SELECT status, license_id, error_code FROM member_entitlement WHERE user_sub = $1",
-    )
-    .bind(sub)
-    .fetch_one(&e.owner)
-    .await
-    .unwrap()
+async fn member_tenant(e: &TestEnv, sub: &str) -> Uuid {
+    tenant_with_member(e, "Globex", sub, "tenant_user").await
 }
 
 #[tokio::test]
-async fn me_mints_pending_invite_entitlement_once() {
+async fn me_records_the_session_and_makes_no_licences_call() {
     let (e, up) = identity_env().await;
-    let t = pending_member(&e, "u-1").await;
+    let t = member_tenant(&e, "u-1").await;
     let (s, b) = send(&e.app, req("/api/me", &person("u-1", &[]), &[])).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    let (status, lic, err) = entitlement(&e, "u-1").await;
-    assert_eq!(status, "active");
-    assert!(lic.is_some());
-    assert!(err.is_none());
+    assert_eq!(b["tenant"]["id"], t.to_string());
     {
         let g = lock(&up.mock);
-        assert_eq!(g.minted, 1);
-        assert_eq!(g.issued, [(t.to_string(), "u-1".to_string())]);
+        assert_eq!(g.minted, 0, "no licence is minted for a member");
+        assert!(g.issued.is_empty(), "{:?}", g.issued);
     }
     let audited: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE action = 'license.issue'")
             .fetch_one(&e.owner)
             .await
             .unwrap();
-    assert_eq!(audited, 1);
+    assert_eq!(audited, 0);
+    // the session is recorded; a second /api/me still makes no licences call
     let (s, _) = send(&e.app, req("/api/me", &person("u-1", &[]), &[])).await;
     assert_eq!(s, StatusCode::OK);
-    let g = lock(&up.mock);
-    assert_eq!(g.minted, 1, "the second /api/me makes no licences call");
-    assert_eq!(g.issued.len(), 1);
+    {
+        let g = lock(&up.mock);
+        assert_eq!(g.minted, 0);
+        assert!(g.issued.is_empty());
+    }
+    // licences exist per tenant only: there is no per-member entitlement storage
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('member_entitlement')::text")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(table.is_none(), "member_entitlement is gone: {table:?}");
 }
 
 #[tokio::test]
-async fn me_mint_failure_keeps_pending_and_answers_200() {
+async fn me_still_answers_200_with_licences_down() {
     let (e, up) = identity_env().await;
-    pending_member(&e, "u-1").await;
+    member_tenant(&e, "u-1").await;
     lock(&up.mock).mint_down = true;
     let (s, b) = send(&e.app, req("/api/me", &person("u-1", &[]), &[])).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["tenant"]["name"], "Globex");
-    let (status, lic, err) = entitlement(&e, "u-1").await;
-    assert_eq!(status, "pending");
-    assert!(lic.is_none());
-    assert_eq!(err.as_deref(), Some("licences_unavailable"));
+    let g = lock(&up.mock);
+    assert_eq!(g.minted, 0, "a member sign-in never asks licences");
+    assert!(g.issued.is_empty());
 }
 
 #[tokio::test]
-async fn me_concurrent_mint_lost_race_revokes_the_loser() {
+async fn two_sessions_at_once_make_no_licence_call() {
     let (e, up) = identity_env().await;
-    let t = pending_member(&e, "u-1").await;
-    // both runners read `pending` before either stores: the mint is slow
-    lock(&up.mock).mint_delay_ms = 400;
-    let actor = Actor::member("u-1", false);
-    let (r1, r2) = tokio::join!(
-        ensure_member_licence(&e.state, t, "u-1", &actor),
-        ensure_member_licence(&e.state, t, "u-1", &actor),
+    member_tenant(&e, "u-1").await;
+    lock(&up.mock).mint_delay_ms = 200;
+    let (a, b) = tokio::join!(
+        send(&e.app, req("/api/me", &person("u-1", &[]), &[])),
+        send(&e.app, req("/api/me", &person("u-1", &[]), &[])),
     );
-    let mut outcomes = [r1.unwrap(), r2.unwrap()];
-    outcomes.sort_by_key(|o| matches!(o, MintOutcome::LostRace));
-    let MintOutcome::Stored(winner) = outcomes[0].clone() else {
-        panic!("one runner stores: {outcomes:?}");
-    };
-    assert_eq!(outcomes[1], MintOutcome::LostRace, "{outcomes:?}");
-    let (status, lic, _) = entitlement(&e, "u-1").await;
-    assert_eq!(
-        (status.as_str(), lic.as_deref()),
-        ("active", Some(winner.as_str()))
-    );
+    assert_eq!(a.0, StatusCode::OK, "{}", a.1);
+    assert_eq!(b.0, StatusCode::OK, "{}", b.1);
     let g = lock(&up.mock);
-    assert_eq!(g.minted, 2);
-    assert_eq!(g.revoked.len(), 1, "the loser's licence is revoked");
-    assert_ne!(g.revoked[0], winner, "never the winner's");
+    assert_eq!(g.minted, 0);
+    assert!(g.issued.is_empty() && g.revoked.is_empty());
 }

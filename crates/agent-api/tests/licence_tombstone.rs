@@ -1,6 +1,6 @@
 //! The revoked-licence tombstone (B7 T3c, `licence_revocation`) and the re-issue history (R2, `licence_reissue`),
-//! migration 0096 (crate::licensing::store). Real Postgres 18 (one container for this binary); Keycloak and licences
-//! are the in-process fake.
+//! migration 0096 (crate::licensing::store). Licences exist per tenant only (0270 removed the per-member storage).
+//! Real Postgres 19 (one container for this binary); Keycloak and licences are the in-process fake.
 use crate::common;
 
 use std::borrow::Cow;
@@ -13,7 +13,7 @@ use agent_api::platform_db::begin_platform;
 use agent_api::tenancy::begin_scoped;
 use axum::http::StatusCode;
 use common::fakes::{self, Upstream, lock};
-use common::{TestEnv, insert_tenant, insert_user, json, person, send, sqlstate, super_admin};
+use common::{TestEnv, insert_tenant, insert_user, json, send, sqlstate, super_admin};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -25,20 +25,6 @@ async fn setup() -> (TestEnv, Upstream, Uuid) {
     insert_tenant(&e.owner, t, "Alpha").await;
     insert_user(&e.owner, "u-admin", t, "tenant_admin").await;
     (e, up, t)
-}
-
-/// An active member with an active member licence `lic-<sub>`.
-async fn licensed_member(e: &TestEnv, t: Uuid, sub: &str) {
-    insert_user(&e.owner, sub, t, "tenant_user").await;
-    sqlx::query(
-        "INSERT INTO member_entitlement (tenant_id, user_sub, license_id, license_subject_id, status) \
-         VALUES ($1, $2, 'lic-' || $2, 'subject-1', 'active')",
-    )
-    .bind(t)
-    .bind(sub)
-    .execute(&e.owner)
-    .await
-    .unwrap();
 }
 
 /// `(via, actor, audit_id IS NOT NULL)` of every tombstone of `license_id` on `t`.
@@ -54,28 +40,12 @@ async fn tombstones(owner: &PgPool, t: Uuid, license_id: &str) -> Vec<(String, S
     .unwrap()
 }
 
-async fn disable(e: &TestEnv, sub: &str) {
-    let (s, b) = send(
-        &e.app,
-        json(
-            "POST",
-            &format!("/api/tenant/users/{sub}/disable"),
-            Some(&person("u-admin", &[])),
-            json!({}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-}
-
-/// A store of `license_id` for `sub` (whose entitlement is put back to `pending` first).
-async fn store_again(e: &TestEnv, t: Uuid, sub: &str, license_id: &str) -> Stored {
+/// A store of `license_id` on the tenant (whose stored licence is cleared first).
+async fn store_again(e: &TestEnv, t: Uuid, license_id: &str) -> Stored {
     sqlx::query(
-        "UPDATE member_entitlement SET status = 'pending', license_id = NULL, license_subject_id = NULL, \
-                token_encrypted = NULL, revoked_at = NULL WHERE tenant_id = $1 AND user_sub = $2",
+        "UPDATE tenants SET licence_id = NULL, licence_token_encrypted = NULL WHERE id = $1",
     )
     .bind(t)
-    .bind(sub)
     .execute(&e.owner)
     .await
     .unwrap();
@@ -85,7 +55,7 @@ async fn store_again(e: &TestEnv, t: Uuid, sub: &str, license_id: &str) -> Store
         token_sealed: "v2:gone:AAAA".into(),
     };
     let mut tx = begin_scoped(&e.state.db, t).await.unwrap();
-    let stored = agent_api::identity::store_member_entitlement(&mut tx, t, sub, &issued)
+    let stored = agent_api::identity::store_tenant_licence(&mut tx, t, &issued)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -109,14 +79,6 @@ type ReissueRow = (
 async fn every_revoke_path_writes_one_tombstone() {
     let (e, _up, t) = setup().await;
     let actor = Actor::system("tombstone-test");
-
-    // member: a disable
-    licensed_member(&e, t, "u-kat").await;
-    disable(&e, "u-kat").await;
-    assert_eq!(
-        tombstones(&e.owner, t, "lic-u-kat").await,
-        [("member".to_string(), "u-admin".to_string(), true)]
-    );
 
     // tenant: the tenant's own licence
     let r =
@@ -174,7 +136,7 @@ async fn every_revoke_path_writes_one_tombstone() {
             .fetch_one(&e.owner)
             .await
             .unwrap();
-    assert_eq!(total, 4);
+    assert_eq!(total, 3);
 }
 
 #[tokio::test]
@@ -191,7 +153,7 @@ async fn reissue_writes_a_tombstone_and_a_reissue_row() {
             "POST",
             &format!("/api/tenants/{t}/licence/reissue"),
             Some(&super_admin()),
-            json!({"tenant_licence": true}),
+            json!({"expected_licence_id": "lic-tenant"}),
         ),
     )
     .await;
@@ -243,7 +205,6 @@ async fn reissue_writes_a_tombstone_and_a_reissue_row() {
         .unwrap()
         .expect("a row");
     assert_eq!(last.new_licence_id.as_deref(), Some(new.as_str()));
-    assert_eq!(last.holder, "tenant");
     ptx.commit().await.unwrap();
     assert!(lock(&up.mock).revoked.contains(&"lic-tenant".to_string()));
 }
@@ -255,8 +216,6 @@ async fn last_reissue_is_the_newest_row_per_tenant() {
     let row = |tenant: Uuid, new: &'static str| NewReissue {
         tenant,
         actor: "sa-1",
-        holder: "member",
-        member_sub: Some("u-1"),
         kind: "reissue",
         reason: "requested",
         old_licence_id: Some("lic-old"),
@@ -294,7 +253,6 @@ async fn last_reissue_is_the_newest_row_per_tenant() {
     // `at` is the transaction time: the id (uuidv7) orders rows written in one transaction
     let last = store::last_reissue(&mut ptx, t).await.unwrap().unwrap();
     assert_eq!(last.new_licence_id.as_deref(), Some("lic-b"));
-    assert_eq!(last.member_sub.as_deref(), Some("u-1"));
     let all = store::last_reissues(&mut ptx, &[t, other, Uuid::new_v4()])
         .await
         .unwrap();
@@ -321,27 +279,22 @@ async fn last_reissue_is_the_newest_row_per_tenant() {
 #[tokio::test]
 async fn a_tombstoned_id_is_never_stored_and_survives_audit_retention() {
     let (e, _up, t) = setup().await;
-    licensed_member(&e, t, "u-kat").await;
-    disable(&e, "u-kat").await;
-    assert_eq!(
-        store_again(&e, t, "u-kat", "lic-u-kat").await,
-        Stored::Stale
-    );
+    let actor = Actor::system("tombstone-test");
+    let r =
+        agent_api::tenants::lifecycle::revoke_tenant_licence(&e.state, &actor, t, "lic-own", true)
+            .await
+            .unwrap();
+    assert_eq!(r, RevokeResult::Revoked("lic-own".into()));
+    assert_eq!(store_again(&e, t, "lic-own").await, Stored::Stale);
     // audit retention deletes the revoke row (as the owner): the tombstone still holds
     sqlx::query("DELETE FROM audit_event WHERE tenant_id = $1 AND action = 'license.revoke'")
         .bind(t)
         .execute(&e.owner)
         .await
         .unwrap();
-    assert_eq!(
-        store_again(&e, t, "u-kat", "lic-u-kat").await,
-        Stored::Stale
-    );
+    assert_eq!(store_again(&e, t, "lic-own").await, Stored::Stale);
     // another id stores
-    assert_eq!(
-        store_again(&e, t, "u-kat", "lic-fresh").await,
-        Stored::Stored
-    );
+    assert_eq!(store_again(&e, t, "lic-fresh").await, Stored::Stored);
 }
 
 #[tokio::test]
@@ -349,7 +302,7 @@ async fn agent_app_cannot_update_or_delete_tombstones_nor_read_reissues() {
     let (e, _up, t) = setup().await;
     let mut tx = begin_scoped(&e.state.db, t).await.unwrap();
     assert!(
-        store::record_revocation(&mut tx, t, "lic-1", Via::Member, "u-admin", None)
+        store::record_revocation(&mut tx, t, "lic-1", Via::Tenant, "u-admin", None)
             .await
             .unwrap()
     );

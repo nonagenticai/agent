@@ -101,11 +101,16 @@
 		replacing = true;
 		replaceError = null;
 		try {
+			const expectedLicenceId = t.licence?.licence_id ?? '';
 			const a =
 				replaceMode === 'remint'
-					? await api().remintTenantLicence(t.tenant_id, { confirmName, reason: remintReason })
-					: await api().reissueTenantLicence(t.tenant_id, { tenantLicence: true });
-			replaced = a.results.find((r) => r.holder === 'tenant') ?? a.results[0] ?? null;
+					? await api().remintTenantLicence(t.tenant_id, {
+							confirmName,
+							expectedLicenceId,
+							reason: remintReason,
+						})
+					: await api().reissueTenantLicence(t.tenant_id, { expectedLicenceId });
+			replaced = a.results[0] ?? null;
 			toast(
 				replaced?.status === 'reissued'
 					? `New licence ${replaced.new_licence_id} issued for ${t.name}.`

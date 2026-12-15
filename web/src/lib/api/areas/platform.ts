@@ -120,25 +120,27 @@ export type PlatformApi = {
 	/** `POST /api/tenants/{id}/licence/reseal` — re-seal this tenant's stored token under the current kid. */
 	resealTenantLicence(id: TenantId): Promise<ResealResult>;
 	/**
-	 * `POST /api/tenants/{id}/licence/reissue` `{tenant_licence?, member_sub?}` (F-31, super_admin) — revoke the
-	 * holder's licence and issue a new one in the tenant's residency region; members are never disabled. At least
-	 * one of `tenantLicence: true` / `memberSub`. 403 `super_admin_required`; 404 `tenant_not_found`,
-	 * `user_not_found`; 409 `tenant_archived`, `tenant_suspended`, `no_licence`, `concurrent_reissue`, `concurrent_change`,
+	 * `POST /api/tenants/{id}/licence/reissue` `{expected_licence_id}` (F-31, super_admin) — revoke the tenant's
+	 * licence and issue a new one in the tenant's residency region; members are never disabled. Licences exist per
+	 * tenant only: `expectedLicenceId` is the tenant's stored licence id the operator read; a stale value answers 409
+	 * `licence_changed` and nothing changes. 403 `super_admin_required`; 404 `tenant_not_found`; 409 `tenant_archived`,
+	 * `tenant_suspended`, `no_licence`, `licence_changed`, `concurrent_reissue`, `concurrent_change`,
 	 * `licence_revoke_refused`, `region_unmapped`; 422 `invalid_input`; 502 `licences_unavailable` (nothing changed).
 	 */
-	reissueTenantLicence(
-		id: TenantId,
-		input: { tenantLicence?: boolean; memberSub?: Sub },
-	): Promise<ReissueAnswer>;
+	reissueTenantLicence(id: TenantId, input: { expectedLicenceId: string }): Promise<ReissueAnswer>;
 	/**
-	 * `POST /api/tenants/{id}/licence/remint` `{confirm_name, reason?}` (F-32, R1, super_admin) — the leaked-token
-	 * path: the tenant licence is replaced and the old one revoked at once (never left for an overlap); members are
-	 * untouched. `confirmName` must equal the tenant's name. 403 `super_admin_required`; 404 `tenant_not_found`; 409 as
+	 * `POST /api/tenants/{id}/licence/remint` `{confirm_name, expected_licence_id, reason?}` (F-32, R1, super_admin) —
+	 * the leaked-token path: the tenant licence is replaced and the old one revoked at once (never left for an
+	 * overlap). `confirmName` must equal the tenant's name; `expectedLicenceId` is the stored licence id the operator
+	 * read (stale → 409 `licence_changed`). 403 `super_admin_required`; 404 `tenant_not_found`; 409 as
 	 * `reissueTenantLicence`; 422 `confirm_name_mismatch` (nothing changed), `invalid_input` (`reason` over 200
 	 * characters or secret-/email-shaped); 502 `licences_unavailable`. `old_revoke: pending` = licences did not confirm
 	 * the revoke: the old token stays valid until the retry tick revokes it (the tenant gets a `licence` attention item).
 	 */
-	remintTenantLicence(id: TenantId, input: { confirmName: string; reason?: string }): Promise<ReissueAnswer>;
+	remintTenantLicence(
+		id: TenantId,
+		input: { confirmName: string; expectedLicenceId: string; reason?: string },
+	): Promise<ReissueAnswer>;
 
 	// ---- signups (P3)
 	/** `GET /api/signup-approvals?status=` — 404 `not_found` while early access is off (dark feature, K21). */

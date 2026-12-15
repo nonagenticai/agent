@@ -687,8 +687,6 @@ export interface LastReissue {
 	kind: 'reissue' | 'remint';
 	reason: 'expired' | 'revoked' | 'inactive' | 'unreadable' | 'leaked' | 'requested';
 	actor: string;
-	holder: 'tenant' | 'member';
-	member_sub: Sub | null;
 	old_licence_id: string | null;
 	new_licence_id: string | null;
 	old_revoke: 'revoked' | 'pending' | 'none';
@@ -756,13 +754,11 @@ export interface ResealResult {
 }
 
 /**
- * One holder's licence re-issue (F-31): the old licence is revoked, a new one minted in the tenant's residency region.
+ * The tenant licence re-issue (F-31): the old licence is revoked, a new one minted in the tenant's residency region.
  * `pending` = the old revoke did not confirm in time (parked for the retry tick) or the new mint failed after the old
  * was revoked; the provisioning tick finishes it and `new_licence_id` is null until then.
  */
 export interface ReissueResult {
-	holder: 'tenant' | 'member';
-	sub: Sub | null;
 	old_licence_id: string;
 	new_licence_id: string | null;
 	old_revoke: 'revoked' | 'pending';
@@ -776,7 +772,6 @@ export interface ReissueAnswer {
 	/** `remint` = the leaked-token path (`remintTenantLicence`). */
 	kind?: 'reissue' | 'remint';
 	residency: Residency;
-	members_unchanged: boolean;
 	results: ReissueResult[];
 }
 

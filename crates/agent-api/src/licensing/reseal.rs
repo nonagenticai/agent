@@ -1,7 +1,7 @@
-//! Licence-token reseal (B7 T3): move every stored licence token (the tenant's own, `tenants.licence_token_encrypted`,
-//! and its members', `member_entitlement.token_encrypted`) to the keyring's CURRENT kid, so an old kid can leave
-//! `LICENSE_TOKEN_ENC_KEYS` once nothing is sealed under it. Only the envelope at rest changes: the licence, its id and
-//! the token inside stay the same (a leaked token is re-minted, crate::licensing::reissue::remint, not resealed).
+//! Licence-token reseal (B7 T3): move every stored licence token (`tenants.licence_token_encrypted`, one per tenant;
+//! licences exist per tenant only) to the keyring's CURRENT kid, so an old kid can leave `LICENSE_TOKEN_ENC_KEYS` once
+//! nothing is sealed under it. Only the envelope at rest changes: the licence, its id and the token inside stay the
+//! same (a leaked token is re-minted, crate::licensing::reissue::remint, not resealed).
 //!
 //! - [`reseal_all`] (`resealLicences`): every non-archived tenant, each in its own `begin_scoped` transaction; one
 //!   `licence_reseal_run` row (0090) + platform audit `license.reseal` with counts only (no token, no tenant id in
@@ -55,13 +55,12 @@ fn seal_failed(e: crate::crypto::keyring::KeyringError) -> ApiError {
     ApiError::Internal(anyhow::anyhow!("licence token reseal: {e}"))
 }
 
-/// Reseal `tenant`'s tokens (own + members) in one scoped transaction.
+/// Reseal `tenant`'s own licence token in one scoped transaction.
 async fn reseal_tenant(st: &AppState, tenant: Uuid) -> ApiResult<One> {
     let cipher = &st.identity.cipher;
     let current = cipher.current_kid().to_string();
     let mut one = One::default();
     let mut tx = begin_scoped(&st.db, tenant).await?;
-    // The tenants row first, then the entitlements (the order every licence transaction takes).
     let own: Option<Option<String>> =
         sqlx::query_scalar("SELECT licence_token_encrypted FROM tenants WHERE id = $1")
             .bind(tenant)
@@ -87,37 +86,6 @@ async fn reseal_tenant(st: &AppState, tenant: Uuid) -> ApiResult<One> {
             }
             Err(e) => {
                 tracing::warn!(%tenant, holder = "tenant", error = %e, "licence_reseal_token_unreadable");
-                one.unreadable += 1;
-            }
-        }
-    }
-    let members: Vec<(String, String)> = sqlx::query_as(
-        "SELECT user_sub, token_encrypted FROM member_entitlement \
-          WHERE token_encrypted IS NOT NULL ORDER BY user_sub",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    for (sub, old) in members {
-        if !behind(&old, &current) {
-            continue;
-        }
-        match cipher.open(tenant, &old) {
-            Ok(token) => {
-                let new = cipher.seal(tenant, &token).map_err(seal_failed)?;
-                let n = sqlx::query(
-                    "UPDATE member_entitlement SET token_encrypted = $3 \
-                      WHERE user_sub = $1 AND token_encrypted = $2",
-                )
-                .bind(&sub)
-                .bind(&old)
-                .bind(&new)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-                one.resealed += u32::from(n == 1);
-            }
-            Err(e) => {
-                tracing::warn!(%tenant, holder = "member", error = %e, "licence_reseal_token_unreadable");
                 one.unreadable += 1;
             }
         }

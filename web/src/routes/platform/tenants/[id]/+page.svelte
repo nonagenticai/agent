@@ -205,8 +205,10 @@
 		reissuing = true;
 		reissueError = null;
 		try {
-			const a = await api().reissueTenantLicence(detail.tenant.id, { tenantLicence: true });
-			reissued = a.results.find((r) => r.holder === 'tenant') ?? a.results[0] ?? null;
+			const a = await api().reissueTenantLicence(detail.tenant.id, {
+				expectedLicenceId: detail.licence?.licence_id ?? '',
+			});
+			reissued = a.results[0] ?? null;
 			toast(
 				reissued?.status === 'reissued'
 					? `New licence ${reissued.new_licence_id} issued.`

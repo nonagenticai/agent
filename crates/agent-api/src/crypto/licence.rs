@@ -1,4 +1,4 @@
-//! Tenant and member licence tokens at rest (B7 T1; replaces the retired `license_token.rs`).
+//! Tenant licence tokens at rest (B7 T1; replaces the retired `license_token.rs`).
 //!
 //! Tokens are sealed under the [`Purpose::LicenceToken`] keyring (crate::crypto::keyring): `v2:<kid>:…`,
 //! AES-256-GCM, associated data = the tenant id's 16 bytes ‖ kid, so a token copied onto another tenant's row (or

@@ -200,16 +200,14 @@ export function httpB1(req: Req): Pick<Api, B1Method> {
 		// The API refuses unknown fields: send only what was asked for.
 		reissueTenantLicence: (id, input) =>
 			req<R<'reissueTenantLicence'>>('POST', `/api/tenants/${seg(id)}/licence/reissue`, {
-				body: {
-					...(input.tenantLicence ? { tenant_licence: true } : {}),
-					...(input.memberSub ? { member_sub: input.memberSub } : {}),
-				},
+				body: { expected_licence_id: input.expectedLicenceId },
 			}),
 		// B7 T3b: the leaked-token re-mint; `reason` only when given.
 		remintTenantLicence: (id, input) =>
 			req<R<'remintTenantLicence'>>('POST', `/api/tenants/${seg(id)}/licence/remint`, {
 				body: {
 					confirm_name: input.confirmName,
+					expected_licence_id: input.expectedLicenceId,
 					...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
 				},
 			}),

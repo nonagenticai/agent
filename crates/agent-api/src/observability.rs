@@ -127,24 +127,7 @@ pub const ZERO_COUNTERS: &[(&str, &[(&str, &str)])] = &[
         "agent_licence_reissue_total",
         &[("holder", "tenant"), ("outcome", "pending")],
     ),
-    (
-        "agent_licence_reissue_total",
-        &[("holder", "member"), ("outcome", "pending")],
-    ),
     ("agent_member_seen_errors_total", &[]),
-    (
-        "agent_member_licence_errors_total",
-        &[("code", "licences_unavailable")],
-    ),
-    (
-        "agent_member_licence_errors_total",
-        &[("code", "licence_refused")],
-    ),
-    (
-        "agent_member_licence_errors_total",
-        &[("code", "licence_stale")],
-    ),
-    ("agent_member_licence_errors_total", &[("code", "internal")]),
     (
         "agent_tenant_licence_errors_total",
         &[("code", "licences_unavailable")],

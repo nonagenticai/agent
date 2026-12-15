@@ -24,5 +24,8 @@ crates/agent-api/tests/release_draft.rs	b3836753996113bf6bab0d93ead7c6789df660e7
 crates/agent-api/tests/release_draft.rs	f3787edab0fe0a80941df966d4638a41d89f28a7
 crates/agent-api/tests/release_draft.rs	ffab4c5267656c279969dde00cdfe11b9f473848
 crates/agent-api/tests/roles.rs	2cf9b3403bdedb904caa65381a47eb3db9828568
+crates/agent-api/tests/schema.rs	0aa43568c7e70920ec0ef17ccfe7915bff154eae
+crates/agent-api/tests/schema.rs	433a82240586f5d190ab04619b6616616afe806d
 crates/agent-api/tests/schema.rs	9bcc3ca6c41fcab882c8fe849c2162710d89e591
 crates/agent-api/tests/schema.rs	e5d8bf4b814cf9ffb2d31b28698bce63abb70358
+crates/agent-api/tests/schema.rs	eec0d602267f3c314a77a4782ee15f27d33cfd14

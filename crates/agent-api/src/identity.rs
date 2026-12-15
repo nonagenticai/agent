@@ -2,11 +2,11 @@
 //! from crate::signup::provisioning so create-tenant, invite, add-by-sub, rehome and `/api/me` call the same code
 //! the approval journal does.
 //!
-//! Licences follow commonpractice `license-provisioning.ts` (D77): the entitlement row (or the tenant's
-//! `licence_id IS NULL`) is written INSIDE the caller's transaction, the licence is minted AFTER it commits,
-//! and the token is stored with a conditional UPDATE ([`store_member_entitlement`], [`store_tenant_licence`]).
-//! Zero rows updated means another runner stored first ([`Stored::LostRace`]): the caller revokes its own
-//! token. There is no pre-commit mint and no give-back-on-rollback, which could orphan a licence.
+//! Licences follow commonpractice `license-provisioning.ts` (D77) and exist per tenant only: the tenant's licence
+//! is minted AFTER the transaction commits and its token is stored with a conditional UPDATE
+//! ([`store_tenant_licence`]). Zero rows updated means another runner stored first ([`Stored::LostRace`]): the
+//! caller revokes its own token. There is no pre-commit mint and no give-back-on-rollback, which could orphan a
+//! licence.
 //!
 //! Every Keycloak failure is an error, never "no such user": only a 404 on a read is `None`.
 use sqlx::PgConnection;
@@ -359,17 +359,6 @@ impl Identity {
             .await
     }
 
-    /// `sub`'s member licence on `tenant`. Store it with [`store_member_entitlement`].
-    pub async fn issue_member_licence(
-        &self,
-        tenant: Uuid,
-        name: &str,
-        residency: &str,
-        sub: &str,
-    ) -> Result<IssuedLicence, UpstreamError> {
-        self.issue(tenant, name, residency, sub).await
-    }
-
     /// Revoke `license_id` on `tenant`, reading the body (a 200 can be a no-op).
     ///
     /// Bounded by `LICENCES_REVOKE_TIMEOUT_MS` (B1b T8): the member / tenant revokes make this call while their
@@ -485,52 +474,10 @@ async fn claim_parked(conn: &mut PgConnection, tenant: Uuid, license_id: &str) -
     Ok(n == 1)
 }
 
-/// Store a minted member licence on `sub`'s entitlement, only while it is still `pending` without a licence
-/// (D77 L4). `conn` is scoped to `tenant` (`begin_scoped`). Zero rows = [`Stored::LostRace`]; the winner's row
-/// is left as it is. Review #8: an id agent revoked since is [`Stored::Stale`]; a stored id that is parked in
-/// `tenants.licence_revoke_pending` (licences re-issued a still-active licence of this member that a failed revoke had
-/// parked) is unparked in the same transaction: it is this member's live licence now, not one to revoke.
-pub async fn store_member_entitlement(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    sub: &str,
-    l: &IssuedLicence,
-) -> ApiResult<Stored> {
-    if stale(conn, tenant, &l.license_id).await? {
-        return Ok(Stored::Stale);
-    }
-    // T0d: the tenants row before the entitlement row (advisory lock → tenants → entitlement), also when nothing is
-    // parked (claim_parked's UPDATE then locks nothing): the caller's `license.issue` audit reaches it after the
-    // store, which deadlocked against an offboard holding the row and updating the entitlement.
-    crate::tenancy::lock_tenant_row(conn, tenant).await?;
-    let claimed = claim_parked(conn, tenant, &l.license_id).await?;
-    let n = sqlx::query(
-        "UPDATE member_entitlement \
-            SET license_id = $3, license_subject_id = $4, token_encrypted = $5, status = 'active', \
-                error_code = NULL, updated_at = now() \
-          WHERE tenant_id = $1 AND user_sub = $2 AND status = 'pending' AND license_id IS NULL",
-    )
-    .bind(tenant)
-    .bind(sub)
-    .bind(&l.license_id)
-    .bind(&l.subject_id)
-    .bind(&l.token_sealed)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    if n != 1 {
-        if claimed {
-            crate::members::park(conn, tenant, &l.license_id).await?;
-        }
-        return Ok(Stored::LostRace);
-    }
-    Ok(Stored::Stored)
-}
-
 /// Store a minted tenant licence on `tenants`, only while `licence_id IS NULL` and the tenant is `active` (D77 L1/L4;
 /// a licence minted while an offboard committed must not land on the archived tenant). `conn` is scoped to
-/// `tenant`. Zero rows = [`Stored::LostRace`]. Review #8, as [`store_member_entitlement`]: a revoked id is
-/// [`Stored::Stale`], a stored parked id is unparked.
+/// `tenant`. Zero rows = [`Stored::LostRace`]. Review #8: a revoked id is [`Stored::Stale`], a stored parked id is
+/// unparked.
 pub async fn store_tenant_licence(
     conn: &mut PgConnection,
     tenant: Uuid,

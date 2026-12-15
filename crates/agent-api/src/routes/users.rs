@@ -12,12 +12,11 @@
 //! - `GET /api/tenant/users/activity` — any member: `MemberActivity[]`.
 //! - `POST /api/users/{sub}/rehome` `{tenant_id}` — super_admin: `TenantUser` in the target tenant.
 //!
-//! Licences (D77 L5/L9/L10): a membership write leaves the member's entitlement `pending` (or `revoking`) inside its
-//! transaction; the mint (crate::members::ensure_member_licence) or revoke (crate::members::revoke_member_licence)
-//! runs after COMMIT, and a failure stays `pending` / `revoking` for the provisioning tick. An invite seats ONLY an
-//! identity it created (minted on the invitee's first `GET /api/me`); a pre-existing portal account gets a pending
-//! `member_invites` row bound to it and is seated when it signs in with the verified invited email (CP). No email address ever reaches an audit row: an
-//! invite records `email_domain`.
+//! Licences exist per tenant only (owner 2026-12-14): a membership write (invite, add, disable, enable, rehome) makes
+//! no licences call; the tenant's licence is unchanged by members joining or leaving. An invite seats ONLY an
+//! identity it created; a pre-existing portal account gets a pending `member_invites` row bound to it and is seated
+//! when it signs in with the verified invited email (CP). No email address ever reaches an audit row: an invite
+//! records `email_domain`.
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -32,7 +31,7 @@ use crate::audit::{self, Actor, Event, PlatformEvent};
 use crate::auth::{Role, RoleSet};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::identity::{PersonNames, keycloak_error, person_name};
-use crate::members::{self, entitle_pending, entitle_revoking};
+use crate::members;
 use crate::platform_db::{begin_platform, enter, leave};
 use crate::readmodel::tenant::{self as tenant_rm, UserRow, user_json};
 use crate::state::AppState;
@@ -255,7 +254,6 @@ async fn invite(
                 e.into()
             }
         })?;
-        entitle_pending(&mut tx, t.tenant, &sub).await?;
     }
     // The invite record (0040, owner F-01): state, expiry, resend bookkeeping. Accepted on the invitee's first
     // sign-in (crate::members::seen); list / resend / revoke are B1b.
@@ -376,7 +374,6 @@ async fn add_by_sub(
             e.into()
         }
     })?;
-    entitle_pending(&mut tx, t.tenant, &sub).await?;
     audit::record(
         &mut tx,
         &actor,
@@ -384,27 +381,10 @@ async fn add_by_sub(
     )
     .await?;
     tx.commit().await?;
-    mint_after_commit(&st, t.tenant, &sub, &actor).await;
     Ok((
         StatusCode::CREATED,
         Json(answer(&st, t.tenant, &sub).await?),
     ))
-}
-
-/// The member licence after COMMIT (D77 L10): a failure stays `pending` for the tick and never fails the request.
-async fn mint_after_commit(st: &AppState, tenant: Uuid, sub: &str, actor: &Actor) {
-    match members::ensure_member_licence(st, tenant, sub, actor).await {
-        Ok(o) => tracing::debug!(outcome = ?o, "member_licence_after_commit"),
-        Err(e) => tracing::warn!(error = %e, "member_licence_after_commit_failed"),
-    }
-}
-
-/// The revoke after COMMIT: a failure stays `revoking` (audited) for the tick and never fails the request.
-async fn revoke_after_commit(st: &AppState, tenant: Uuid, sub: &str, actor: &Actor) {
-    match members::revoke_member_licence(st, tenant, sub, actor, true).await {
-        Ok(o) => tracing::debug!(outcome = ?o, "member_revoke_after_commit"),
-        Err(e) => tracing::warn!(error = %e, "member_revoke_after_commit_failed"),
-    }
 }
 
 // ---- role, disable, enable --------------------------------------------------------------------------------------
@@ -483,7 +463,6 @@ async fn disable(
     .bind(&t.caller.sub)
     .execute(&mut *tx)
     .await?;
-    entitle_revoking(&mut tx, &u.sub).await?;
     let actor = t.actor();
     audit::record(
         &mut tx,
@@ -492,7 +471,6 @@ async fn disable(
     )
     .await?;
     tx.commit().await?;
-    revoke_after_commit(&st, t.tenant, &u.sub, &actor).await;
     Ok(Json(answer(&st, t.tenant, &u.sub).await?))
 }
 
@@ -515,7 +493,6 @@ async fn enable(
     .bind(&t.caller.sub)
     .execute(&mut *tx)
     .await?;
-    entitle_pending(&mut tx, t.tenant, &u.sub).await?;
     let actor = t.actor();
     audit::record(
         &mut tx,
@@ -524,7 +501,6 @@ async fn enable(
     )
     .await?;
     tx.commit().await?;
-    mint_after_commit(&st, t.tenant, &u.sub, &actor).await;
     Ok(Json(answer(&st, t.tenant, &u.sub).await?))
 }
 
@@ -667,9 +643,7 @@ async fn rehome(
     let mut tx = begin_platform(&st.db).await?;
     let from = rehome_locked(&mut tx, &sub, to).await?;
     leave(&mut tx).await?;
-    // The tenant it left: the member licence there stops.
     set_tenant(&mut tx, from).await?;
-    entitle_revoking(&mut tx, &sub).await?;
     audit::record(
         &mut tx,
         &actor,
@@ -678,14 +652,13 @@ async fn rehome(
             .detail("to", to.to_string()),
     )
     .await?;
-    // The tenant it joined: enabled as an observer (no roles), a pending entitlement.
+    // The tenant it joined: enabled as an observer (no roles).
     set_tenant(&mut tx, to).await?;
     sqlx::query("UPDATE users SET updated_by = $2 WHERE sub = $1")
         .bind(&sub)
         .bind(&c.sub)
         .execute(&mut *tx)
         .await?;
-    entitle_pending(&mut tx, to, &sub).await?;
     audit::record(
         &mut tx,
         &actor,
@@ -709,8 +682,5 @@ async fn rehome(
     )
     .await?;
     tx.commit().await?;
-    // After COMMIT (D77 L9/L10): revoke the licence it left, then mint the one it joined.
-    revoke_after_commit(&st, from, &sub, &actor).await;
-    mint_after_commit(&st, to, &sub, &actor).await;
     Ok(Json(answer(&st, to, &sub).await?))
 }

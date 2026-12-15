@@ -1,19 +1,18 @@
-//! Tenant lifecycle (B1 T13; P3 T13/T15, spec 04 §7b, D77): create / import, suspend / resume, offboard.
+//! Tenant lifecycle (B1 T13; P3 T13/T15, spec 04 §7b, D77): create / import, suspend / resume, offboard. Licences
+//! exist per tenant only (owner 2026-12-14): a member joining or leaving never touches one.
 //!
 //! Create, in this order: validate (422) → name taken (409) → resolve the first admin in Keycloak (an email: the
 //! existing identity or a new one; a sub: it must exist) → a member elsewhere is 409 `user_exists` (no licences call; the
 //! portal identity stays, harmless) → ONE mixed-role transaction: the tenant (no licence yet, L1), its first admin
-//! (every role, D88; origin `tenant_create`), the admin's `pending` entitlement (L2), the tenant audit rows, the
-//! provisioning hook, the platform audit row → COMMIT. Only then (L10) the tenant licence and the admin's member licence
-//! are minted and stored (conditional UPDATE, L4); a licences refusal is platform-audited `license.issue_failed` and
-//! leaves the rows for the provisioning tick (L7): the create still answers 201. A failure before COMMIT minted
-//! nothing, so there is nothing to give back.
+//! (every role, D88; origin `tenant_create`), the tenant audit rows, the provisioning hook, the platform audit row
+//! → COMMIT. Only then (L10) the tenant licence is minted and stored (conditional UPDATE, L4); a licences refusal is
+//! platform-audited `license.issue_failed` and leaves the row for the provisioning tick (L7): the create still
+//! answers 201. A failure before COMMIT minted nothing, so there is nothing to give back.
 //!
-//! Offboard: archive, disable every member, set every member licence `revoking`, cancel pending data-plane rows, store
-//! the `OffboardResult` and audit both logs in one transaction; after COMMIT revoke each member licence and the tenant
-//! licence, reading the body (a 200 can be a no-op). A licence that did not revoke is parked in
-//! `tenants.licence_revoke_pending` and audited `license.revoke_failed`; the offboard still completes (L6). Keycloak is
-//! never touched and no licence row is deleted.
+//! Offboard: archive, disable every member, cancel pending data-plane rows, store the `OffboardResult` and audit
+//! both logs in one transaction; after COMMIT revoke the tenant licence, reading the body (a 200 can be a no-op). A
+//! licence that did not revoke is parked in `tenants.licence_revoke_pending` and audited `license.revoke_failed`;
+//! the offboard still completes (L6). Keycloak is never touched and no licence row is deleted.
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -24,7 +23,7 @@ use crate::identity::{
     PersonNames, RevokeOutcome, Stored, keycloak_error, lock_licence, store_tenant_licence,
 };
 use crate::licensing::store::{Via, record_revocation};
-use crate::members::{self, MintOutcome, RevokeResult, entitle_pending, park, revoke_code};
+use crate::members::{self, MintOutcome, RevokeResult, park, revoke_code};
 use crate::platform_db::{enter, leave};
 use crate::readmodel::{self, platform, tenant::TenantRow};
 use crate::state::AppState;
@@ -204,7 +203,6 @@ pub async fn create_tenant(st: &AppState, actor: &Actor, input: CreateInput) -> 
             e.into()
         }
     })?;
-    entitle_pending(&mut tx, id, &sub).await?;
     audit::record(
         &mut tx,
         actor,
@@ -230,7 +228,7 @@ pub async fn create_tenant(st: &AppState, actor: &Actor, input: CreateInput) -> 
     leave(&mut tx).await?;
     tx.commit().await?;
 
-    // After COMMIT (D77 L10): the tenant licence, then the first admin's member licence.
+    // After COMMIT (D77 L10): the tenant licence.
     let licence_id = match ensure_tenant_licence(st, id, actor).await {
         Ok(MintOutcome::Stored(l)) => Some(l),
         Ok(MintOutcome::Failed(code)) => {
@@ -243,11 +241,6 @@ pub async fn create_tenant(st: &AppState, actor: &Actor, input: CreateInput) -> 
             None
         }
     };
-    match members::ensure_member_licence(st, id, &sub, actor).await {
-        Ok(MintOutcome::Failed(code)) => issue_failed(st, actor, id, &name, "member", code).await,
-        Ok(_) => {}
-        Err(e) => tracing::warn!(tenant = %id, error = %e, "member_licence_after_create_failed"),
-    }
     let sent = st.identity.send_access(&sub, existed).await;
     members::access_email_outcome(st, id, actor, &sub, "first_admin", &sent).await;
     Ok(Created {
@@ -646,14 +639,6 @@ pub async fn offboard(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    sqlx::query(
-        "UPDATE member_entitlement \
-            SET status = CASE WHEN license_id IS NULL THEN 'revoked' ELSE 'revoking' END, \
-                revoked_at = CASE WHEN license_id IS NULL THEN now() END, updated_at = now() \
-          WHERE status IN ('pending', 'active', 'error')",
-    )
-    .execute(&mut *tx)
-    .await?;
     // The tenant licence is parked in the same transaction, so the tick owns it even if this request dies after
     // COMMIT; the revoke below unparks it.
     if let Some(license_id) = &row.licence_id {
@@ -689,10 +674,6 @@ pub async fn offboard(
             .detail("outbox_cancelled", cancelled.len()),
     )
     .await?;
-    let revoking: Vec<String> =
-        sqlx::query_scalar("SELECT user_sub FROM member_entitlement WHERE status = 'revoking'")
-            .fetch_all(&mut *tx)
-            .await?;
     enter(&mut tx).await?;
     audit::record_platform(
         &mut tx,
@@ -707,19 +688,8 @@ pub async fn offboard(
     // B4 T1: an archived tenant is served no more.
     crate::runtime::scopes::changed(st, tenant).await;
 
-    // After COMMIT (D77 L6): revoke every member licence and the tenant licence, reading each body.
-    // A failure here never aborts the offboard: whatever is not revoked stays parked / revoking for the tick.
-    for sub in &revoking {
-        match members::revoke_member_licence(st, tenant, sub, actor, true).await {
-            Ok(RevokeResult::Failed(_, license_id)) => {
-                if let Err(e) = park_alone(st, tenant, &license_id).await {
-                    tracing::warn!(%tenant, error = %e, "offboard_park_failed");
-                }
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(%tenant, error = %e, "offboard_member_revoke_failed"),
-        }
-    }
+    // After COMMIT (D77 L6): revoke the tenant licence, reading its body. A failure here never aborts the offboard:
+    // whatever is not revoked stays parked for the tick.
     if let Some(license_id) = &row.licence_id
         && let Err(e) = revoke_tenant_licence(st, actor, tenant, license_id, true).await
     {
@@ -738,23 +708,16 @@ pub async fn offboard(
     Ok(stored)
 }
 
-async fn park_alone(st: &AppState, tenant: Uuid, license_id: &str) -> ApiResult<()> {
-    let mut tx = begin_scoped(&st.db, tenant).await?;
-    park(&mut tx, tenant, license_id).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// The reconciler's drain of one parked id (D77 L7), under the licence lock (crate::identity::lock_licence) held
 /// across the licences call, so no store of the same id can interleave (review #8). Re-read under the tenant scope
 /// first:
 /// - an id that is no longer parked (another path revoked or claimed it) is done;
-/// - an id held by a live holder — an `active` / `pending` member entitlement, or the licence of a tenant that is not
-///   archived — is unparked WITHOUT a call: licences re-issued that still-active licence to its holder (a member
-///   disabled, the revoke failed, re-enabled before the tick: `find_active_license` answers the parked id), and
-///   revoking it would leave an active entitlement on a revoked licence;
-/// - an id already revoked (its member entitlement is `revoked`, or a `license.revoke` is audited for it) is unparked
-///   without a call (licences would answer a no-op for it);
+/// - an id held by the live tenant — the licence of a tenant that is not archived — is unparked WITHOUT a call:
+///   licences re-issued that still-active licence to the tenant (the revoke failed and the mint before the tick
+///   adopted the parked id: `find_active_license` answers it), and revoking it would leave an active tenant on a
+///   revoked licence;
+/// - an id already revoked (a `license.revoke` is audited for it, the tombstone) is unparked without a call (licences
+///   would answer a no-op for it);
 /// - anything else is revoked as [`revoke_tenant_licence`] does (`audit_failure` passed through).
 pub async fn drain_parked(
     st: &AppState,
@@ -765,12 +728,9 @@ pub async fn drain_parked(
 ) -> ApiResult<RevokeResult> {
     let mut tx = begin_scoped(&st.db, tenant).await?;
     lock_licence(&mut tx, tenant, license_id).await?;
-    let (parked, held, done): (bool, bool, bool) = sqlx::query_as(
+    let (parked, held): (bool, bool) = sqlx::query_as(
         "SELECT $2 = ANY (t.licence_revoke_pending), \
-                EXISTS (SELECT 1 FROM member_entitlement e \
-                         WHERE e.license_id = $2 AND e.status IN ('active', 'pending')) \
-                OR (t.licence_id IS NOT DISTINCT FROM $2 AND t.status <> 'archived'), \
-                EXISTS (SELECT 1 FROM member_entitlement e WHERE e.license_id = $2 AND e.status = 'revoked') \
+                (t.licence_id IS NOT DISTINCT FROM $2 AND t.status <> 'archived') \
            FROM tenants t WHERE t.id = $1",
     )
     .bind(tenant)
@@ -788,7 +748,7 @@ pub async fn drain_parked(
         tracing::warn!(%tenant, "parked_licence_held_unparked_not_revoked");
         return Ok(RevokeResult::NothingToRevoke);
     }
-    if done || crate::identity::licence_revoked(&mut tx, tenant, license_id).await? {
+    if crate::identity::licence_revoked(&mut tx, tenant, license_id).await? {
         members::unpark(&mut tx, tenant, license_id).await?;
         tx.commit().await?;
         return Ok(RevokeResult::Revoked(license_id.to_string()));
@@ -840,18 +800,9 @@ async fn revoke_locked(
         st.identity.revoke_licence(tenant, license_id).await
     };
     if r == RevokeOutcome::Revoked {
-        // T0d: the tenants row before the entitlement rows (unpark locks it only when the id is parked); after the
-        // licences call, so never held across it.
+        // T0d: the tenants row after the licences call, so never held across it.
         lock_tenant_row(&mut tx, tenant).await?;
         members::unpark(&mut tx, tenant, license_id).await?;
-        // A member licence parked by an offboard: its entitlement is revoked now too.
-        sqlx::query(
-            "UPDATE member_entitlement SET status = 'revoked', revoked_at = now(), updated_at = now() \
-              WHERE license_id = $1 AND status = 'revoking'",
-        )
-        .bind(license_id)
-        .execute(&mut *tx)
-        .await?;
         let audit_id = audit::record(
             &mut tx,
             actor,

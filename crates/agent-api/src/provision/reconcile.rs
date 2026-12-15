@@ -13,7 +13,7 @@
 //!   are the platform's, D70), and any target strata did not answer for (no URL, no token pair, unreachable): its
 //!   drift is left as it was.
 //! - Not done here (retired by later decisions): the licence re-ensure of the P4 plan (D70 retired the bundle
-//!   minter; D77 mints and revokes tenant/member licences inline with the signup tick's licence reconciler as the
+//!   minter; D77 mints and revokes tenant licences inline with the signup tick's licence reconciler as the
 //!   backstop, so no `licence_ensure` op or sender exists) and the A1 manifest-cache refresh (no A1 client exists).
 //! - Runs only in `agent-api` (spawned from its `main`, never from `agent-edge` or the agents, 06 §4.1): hourly after
 //!   a startup jitter of at most 10 minutes, at most 2 tenants per second.

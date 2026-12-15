@@ -6,9 +6,7 @@
 //! live view (D88/D79, plan §R.4).
 //!
 //! For a member of an active tenant it is also the invite-accept moment (D77 L5; Keycloak has no accept callback):
-//! the session is recorded (crate::members::seen) and a `pending` member entitlement is minted after the read
-//! committed, at most once per sub per 5 minutes. A mint failure is logged and counted, the row stays `pending`
-//! for the provisioning tick, and this still answers 200.
+//! the session is recorded (crate::members::seen). Licences exist per tenant only: nothing is minted here.
 //!
 //! View-as (D79): `PUT /api/me/view-as {roles, ttl_seconds?}` narrows the caller's roles in the active tenant for
 //! 60 s..8 h (default 1 h) and `DELETE /api/me/view-as` ends it (always allowed, idempotent). Both answer `Me`. The
@@ -28,7 +26,7 @@ use uuid::Uuid;
 use crate::audit::{self, Actor, Event};
 use crate::auth::{Caller, RoleSet, TenantStatus, ViewAs};
 use crate::error::{ApiError, ApiJson, ApiResult};
-use crate::members::{self, seen};
+use crate::members::seen;
 use crate::state::AppState;
 use crate::tenancy::{
     Member, TenantCtx, active_tenant_from, begin_scoped, record_switch, sa_view_as, tenant_status,
@@ -111,7 +109,7 @@ async fn active(
     Ok(Some((h.tenant, h.roles, view)))
 }
 
-/// A member of an active home tenant: record the session, and mint a pending entitlement (throttled). Never fails.
+/// A member of an active home tenant: record the session. Never fails.
 async fn member_side_effects(st: &AppState, caller: &Caller, headers: &HeaderMap) {
     let Some(h) = caller.home.as_ref() else {
         return;
@@ -120,24 +118,6 @@ async fn member_side_effects(st: &AppState, caller: &Caller, headers: &HeaderMap
         return;
     }
     seen::record(st, caller, h.tenant, seen::surface(headers)).await;
-    if !st.seen.due(format!("mint\u{1f}{}", caller.sub)) {
-        return;
-    }
-    match members::ensure_member_licence(
-        st,
-        h.tenant,
-        &caller.sub,
-        &Actor::member(&caller.sub, false),
-    )
-    .await
-    {
-        Ok(outcome) => tracing::debug!(outcome = ?outcome, "me_member_licence"),
-        Err(e) => {
-            metrics::counter!("agent_member_licence_errors_total", "code" => "internal")
-                .increment(1);
-            tracing::warn!(error = %e, "me_member_licence_failed");
-        }
-    }
 }
 
 /// The `Me` answer. `record`: record a super_admin's tenant switch (GET only).
