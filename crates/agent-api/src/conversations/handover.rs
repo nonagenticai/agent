@@ -3,6 +3,8 @@
 //! `applyAssign`: `queued → assigned → waiting_customer → resolved | returned_to_agent`, `waiting_customer → assigned`
 //! when the customer answers. Assignees are enabled members holding `support_agent` or `support_manager` (D88); a super_admin may take an
 //! item for itself. Every change runs in one transaction with `FOR UPDATE` on the item.
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
@@ -913,9 +915,139 @@ pub async fn notify_workers(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: 
             "handover_notify_workers_failed"
         );
     }
+    // Website jobs mirrored to a Conveyor tenant also record the handover as a CRM card (best effort,
+    // background: the customer's turn and the agent-side queue never wait on the CRM write). The
+    // MCP tool is idempotent on the conversation and handover id, so a retry finishes a partial write.
+    let (sink_st, sink_item) = (st.clone(), item_id.to_string());
+    tokio::spawn(async move {
+        record_crm_handover(&sink_st, tenant, job_id, &sink_item).await;
+    });
     // support routing: after the worker channels have the queued item (a worker thread's reply is a Take), hand it to
     // an online member when the tenant's routing is on; an item a Take / Assign created is already assigned
     crate::support::routing::auto_assign_item(st, tenant, job_id, item_id).await;
+}
+
+/// The argument object of `crm_record_handover`: the conversation and handover ids are always present;
+/// optional facts are sent only when non-blank (the MCP schema types them as strings, never null).
+fn handover_sink_args(
+    conversation_id: &str,
+    handover_id: &str,
+    reason: Option<&str>,
+    name: Option<&str>,
+    email: Option<&str>,
+    subject: Option<&str>,
+    summary: Option<&str>,
+) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("conversation_id".into(), json!(conversation_id));
+    m.insert("handover_id".into(), json!(handover_id));
+    let mut put = |k: &str, v: Option<&str>| {
+        if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
+            m.insert(k.into(), json!(v));
+        }
+    };
+    put("reason", reason);
+    put("name", name);
+    put("email", email);
+    put("subject", subject);
+    put("summary", summary);
+    Value::Object(m)
+}
+
+/// Record a handover in the tenant's Conveyor CRM through the MCP builtin `crm_record_handover`, only for
+/// jobs whose conversations are mapped for export (`conversation_export_target`); an unmapped job never
+/// writes to any CRM. Failures are logged by code/status only (no conversation text, no secrets).
+async fn record_crm_handover(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) {
+    let Some(mcp) = st.connectors.mcp() else {
+        return;
+    };
+    let mut tx = match store::begin_job(&st.db, tenant, job_id).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::warn!(item = item_id, code = e.code(), "handover_crm_sink_failed");
+            return;
+        }
+    };
+    let mapped: Result<bool, sqlx::Error> = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM conversation_export_target \
+                        WHERE tenant_id = app_current_tenant() AND job_id = $1)",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *tx)
+    .await;
+    match mapped {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(item = item_id, error = %e, "handover_crm_sink_failed");
+            return;
+        }
+    }
+    let row = sqlx::query(
+        "SELECT h.conversation_id, h.subject, h.customer, h.reason, \
+                (SELECT pi.subject FROM party_identity pi \
+                  WHERE pi.party_id = h.party_id AND pi.channel = 'email' \
+                  ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1) AS customer_email \
+           FROM agent_handover_items_owned h WHERE h.id = $1",
+    )
+    .bind(item_id)
+    .fetch_optional(&mut *tx)
+    .await;
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(item = item_id, error = %e, "handover_crm_sink_failed");
+            return;
+        }
+    };
+    let conversation_id: String = row.get("conversation_id");
+    let excerpt = store::last_shared(&mut tx, &conversation_id, 6)
+        .await
+        .unwrap_or_default();
+    let mut summary = excerpt
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.text.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if summary.chars().count() > 1500 {
+        summary = summary.chars().take(1500).collect();
+    }
+    let reason: Option<String> = row.get("reason");
+    let name: Option<String> = row.get("customer");
+    let email: Option<String> = row.get("customer_email");
+    let subject: Option<String> = row.get("subject");
+    let _ = tx.commit().await;
+    let body = handover_sink_args(
+        &conversation_id,
+        item_id,
+        reason.as_deref(),
+        name.as_deref(),
+        email.as_deref(),
+        subject.as_deref(),
+        (!summary.trim().is_empty()).then_some(summary.as_str()),
+    );
+    let req = crate::connectors::wire::RenderedRequest {
+        method: "POST".into(),
+        path: "/crm_record_handover".into(),
+        query: Vec::new(),
+        headers: Vec::new(),
+        body: Some(body),
+    };
+    match mcp
+        .call_builtin(tenant, "crm.record_handover", &req, Duration::from_secs(30))
+        .await
+    {
+        Ok(r) if (200..300).contains(&r.status) => {
+            tracing::info!(item = item_id, "handover_crm_recorded")
+        }
+        Ok(r) => tracing::warn!(
+            item = item_id,
+            status = r.status,
+            "handover_crm_record_failed"
+        ),
+        Err(e) => tracing::warn!(item = item_id, code = e.code, "handover_crm_record_failed"),
+    }
 }
 
 async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) -> ApiResult<()> {
@@ -1042,5 +1174,25 @@ mod tests {
             assert_eq!(State::parse(s).unwrap().as_str(), s);
         }
         assert!(State::parse("nope").is_none());
+    }
+
+    #[test]
+    fn handover_sink_args_omits_blank_optional_fields() {
+        let v = handover_sink_args(
+            "conv-1",
+            "HO-7",
+            Some("customer_asked"),
+            Some(" "),
+            Some("a@example.com"),
+            None,
+            Some("hello"),
+        );
+        assert_eq!(v["conversation_id"], "conv-1");
+        assert_eq!(v["handover_id"], "HO-7");
+        assert_eq!(v["reason"], "customer_asked");
+        assert_eq!(v["email"], "a@example.com");
+        assert_eq!(v["summary"], "hello");
+        assert!(v.get("name").is_none());
+        assert!(v.get("subject").is_none());
     }
 }
