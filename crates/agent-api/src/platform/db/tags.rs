@@ -119,7 +119,7 @@ fn stack_entries(
     let (industry, selected_departments) = head_hierarchy(head)?;
     let by_key: BTreeMap<&str, &Layer> = heads.iter().map(|h| (h.key.as_str(), h)).collect();
     let mut included: BTreeSet<String> = BTreeSet::new();
-    let mut include =
+    let include =
         |family: &str, wanted: Scope, allow_retired: bool, included: &mut BTreeSet<String>| {
             let Some(layer) = by_key.get(family) else {
                 return;

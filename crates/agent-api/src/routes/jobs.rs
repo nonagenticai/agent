@@ -502,13 +502,14 @@ async fn insert(
     templates::region_refusal(&mut *conn, checked).await?;
     let pins = job_pins_for_selection(&mut *conn, &template.pins, checked).await?;
     templates::template_refusal(checked, &pins)?;
+    let pins_value = serde_json::to_value(&pins).map_err(|e| ApiError::Internal(e.into()))?;
     let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO jobs (key, label, pins, template_layer, template_version, created_by, audience, languages) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, '{{en}}'::text[])) RETURNING {JOB_COLUMNS}"
     )))
     .bind(key)
     .bind(label)
-    .bind(&pins)
+    .bind(&pins_value)
     .bind(&tag.layer)
     .bind(tag.version)
     .bind(&actor.id)
