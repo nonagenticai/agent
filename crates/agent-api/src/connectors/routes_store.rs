@@ -336,34 +336,82 @@ async fn expected_pinned(
             };
             let k = op_key(&op);
             let star = format!("{}.{}", op.object, op.verb);
-            let Some(def) = catalogue
-                .iter()
-                .find(|d| d.key == k)
-                .or_else(|| catalogue.iter().find(|d| d.key == star))
-            else {
-                // not in the compiled catalogue: nothing can describe or route it
-                continue;
-            };
             if out.ops.iter().any(|o| same_op(&o.op_ref(), &op)) {
                 continue;
             }
+            if let Some(def) = catalogue
+                .iter()
+                .find(|d| d.key == k)
+                .or_else(|| catalogue.iter().find(|d| d.key == star))
+            {
+                out.ops.push(ExpectedOperation {
+                    object: op.object.clone(),
+                    verb: op.verb.clone(),
+                    variant: op.variant.clone(),
+                    modality: text_attr(&def.attrs, "modality", "observe"),
+                    is_derive: def
+                        .attrs
+                        .get("is_derive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    side_effect: text_attr(&def.attrs, "side_effect", "R"),
+                    identity_level: text_attr(&def.attrs, "identity_level", "0"),
+                    stages: def.stages.clone(),
+                    required,
+                    note: String::new(),
+                });
+                out.defs.push(def.clone());
+                continue;
+            }
+            // The runtime's static built-ins (`surface.show`, …) are operations even when the pinned layer rows
+            // do not declare them. An expectation naming one is still an expected operation: its route can be
+            // written, and routing readiness can see it.
+            let Some(b) = crate::runtime::catalog::builtin_defs()
+                .into_iter()
+                .find(|d| d.key == k || d.key == star)
+            else {
+                // not in the compiled catalogue or the built-ins: nothing can describe or route it
+                continue;
+            };
+            let side = format!("{:?}", b.side_effect);
+            let modality = if b.side_effect == agent_model::kinds::catalog::SideEffect::R {
+                "observe"
+            } else {
+                "do"
+            };
+            let level = crate::runtime::catalog::level_wire(b.identity_level).to_owned();
+            let mut attrs = serde_json::Map::new();
+            attrs.insert("side_effect".to_owned(), Value::String(side.clone()));
+            attrs.insert("modality".to_owned(), Value::String(modality.to_owned()));
+            attrs.insert("identity_level".to_owned(), Value::String(level.clone()));
+            attrs.insert("is_derive".to_owned(), Value::Bool(false));
             out.ops.push(ExpectedOperation {
                 object: op.object.clone(),
                 verb: op.verb.clone(),
                 variant: op.variant.clone(),
-                modality: text_attr(&def.attrs, "modality", "observe"),
-                is_derive: def
-                    .attrs
-                    .get("is_derive")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                side_effect: text_attr(&def.attrs, "side_effect", "R"),
-                identity_level: text_attr(&def.attrs, "identity_level", "0"),
-                stages: def.stages.clone(),
+                modality: modality.to_owned(),
+                is_derive: false,
+                side_effect: side,
+                identity_level: level,
+                stages: Vec::new(),
                 required,
-                note: String::new(),
+                note: "Built-in operation".to_owned(),
             });
-            out.defs.push(def.clone());
+            out.defs.push(OperationRow {
+                attrs,
+                key: b.key.clone(),
+                object: b.object.clone(),
+                verb: b.verb.clone(),
+                variant: b.variant.clone(),
+                discriminator: None,
+                overridden: Vec::new(),
+                inherited: Vec::new(),
+                description: String::new(),
+                retail: None,
+                stages: Vec::new(),
+                extra_errors: Vec::new(),
+                error_states: b.error_states.clone(),
+            });
         }
     }
     Ok(out)
