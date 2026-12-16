@@ -195,7 +195,7 @@ async fn a_stale_unapplied_approval_does_not_shadow_the_current_release() {
         .bind(id)
         .bind(hash)
         .bind(bundle_hash)
-        .bind(json!({"rules": rules}))
+        .bind(json!({"rules": &rules}))
         .bind(&selection)
         .bind(state)
         .bind(offset_secs)
