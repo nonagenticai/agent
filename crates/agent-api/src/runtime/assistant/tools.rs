@@ -5,7 +5,9 @@
 //!
 //! Inputs the runtime fills itself ([`RUNTIME_INPUTS`]) are never offered: the model cannot name them, and a value
 //! it sends anyway is dropped by [`input_of`] (prompt-injection safety: a conversation must not choose whom a
-//! ticket is raised for).
+//! ticket is raised for). Web-chat attribution inputs ([`ATTRIBUTION_INPUTS`]) are hidden per operation, only when
+//! that operation's declaration carries the full attribution contract ([`declares_attribution`]); a tool that
+//! declares `origin` or `utm_*` for its own purpose keeps it as a model input.
 //!
 //! A2: an input the job's declaration for the op maps to conversation state (`InputDecl::State`) is not offered
 //! either, and [`input_of`] drops it if the model sends it anyway — the runner fills it (runner step 3c), from state,
@@ -51,19 +53,21 @@ pub const ATTRIBUTION_INPUTS: [&str; 6] = [
     "utm_campaign",
 ];
 
-/// Declared inputs the runtime fills, never the model: `customer_email` of `case.create` is the case party's email
-/// (crate::runtime::runner::ops::with_customer_email), `conversation_id` is the thread the turn runs in, and the
-/// [`ATTRIBUTION_INPUTS`] are the session's landing-page attribution.
-pub const RUNTIME_INPUTS: [&str; 8] = [
-    crate::runtime::runner::ops::CUSTOMER_EMAIL,
-    CONVERSATION_ID,
-    "origin",
-    "landing_page",
-    "referrer",
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-];
+/// Declared inputs the runtime always fills, never the model: `customer_email` of `case.create` is the case party's
+/// email (crate::runtime::runner::ops::with_customer_email), and `conversation_id` is the thread the turn runs in.
+/// The [`ATTRIBUTION_INPUTS`] are hidden only for an operation that declares the full contract
+/// ([`declares_attribution`]).
+pub const RUNTIME_INPUTS: [&str; 2] =
+    [crate::runtime::runner::ops::CUSTOMER_EMAIL, CONVERSATION_ID];
+
+/// Whether an operation's declared inputs carry the web-chat attribution contract: the declaration names every
+/// [`ATTRIBUTION_INPUTS`] entry. A partial declaration (`origin` or `utm_source` alone) is that tool's own input,
+/// not session attribution, so it stays model-controlled.
+pub fn declares_attribution(declared: &[String]) -> bool {
+    ATTRIBUTION_INPUTS
+        .iter()
+        .all(|a| declared.iter().any(|d| d.as_str() == *a))
+}
 
 /// Insert the non-blank attribution values the tool declares into its canonical input (`origin`, landing page,
 /// referrer and the three campaign UTM inputs); inputs the catalogue does not declare are never added.
@@ -183,13 +187,18 @@ pub fn offered(
             n += 1;
         }
         let from_state = state_inputs(d, key);
+        let hide_attribution = declares_attribution(&def.inputs);
         tools.push(Tool {
             name,
             op_key: key.to_owned(),
             inputs: def
                 .inputs
                 .iter()
-                .filter(|i| !RUNTIME_INPUTS.contains(&i.as_str()) && !from_state.contains(i))
+                .filter(|i| {
+                    !RUNTIME_INPUTS.contains(&i.as_str())
+                        && !(hide_attribution && ATTRIBUTION_INPUTS.contains(&i.as_str()))
+                        && !from_state.contains(i)
+                })
                 .cloned()
                 .collect(),
             side_effect: format!("{:?}", def.side_effect),
@@ -510,6 +519,90 @@ mod tests {
         assert_eq!(
             Value::Object(input_of(&tools[0], &args)),
             json!({"subject": "x"})
+        );
+    }
+
+    /// The attribution contract is hidden and runtime-filled for the operation that declares it; an unrelated tool
+    /// that legitimately declares an input named `origin` or `utm_source` keeps it as a model input.
+    #[test]
+    fn attribution_inputs_are_hidden_only_for_the_attribution_contract() {
+        let d = RuntimeDesign::blank(
+            crate::design::JobRef {
+                id: uuid::Uuid::nil(),
+                key: "care".into(),
+            },
+            crate::design::DesignOf::Draft,
+        );
+        let mut capture = crate::runtime::catalog::builtin_defs()
+            .into_iter()
+            .find(|d| d.key == "case.create{complaint}")
+            .expect("a built-in def");
+        capture.key = "tool.crm_capture_lead".into();
+        capture.inputs = [
+            "name",
+            "email",
+            "company_name",
+            "conversation_id",
+            "origin",
+            "landing_page",
+            "referrer",
+            "utm_source",
+            "utm_medium",
+            "utm_campaign",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(declares_attribution(&capture.inputs));
+        let catalog = One(capture);
+        let tools = offered(&catalog, &d, &AllTools, "assistant", None);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0].inputs,
+            ["name", "email", "company_name"],
+            "attribution and conversation_id are hidden from the model"
+        );
+        let args = json!({
+            "name": "Ada",
+            "email": "ada@example.test",
+            "company_name": "Example",
+            "origin": "https://spoof.test",
+            "landing_page": "https://spoof.test/offer",
+            "referrer": "https://spoof.test/ref",
+            "utm_source": "spoof",
+            "utm_medium": "spoof",
+            "utm_campaign": "spoof",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert_eq!(
+            Value::Object(input_of(&tools[0], &args)),
+            json!({"name": "Ada", "email": "ada@example.test", "company_name": "Example"}),
+            "model-supplied attribution values are dropped"
+        );
+
+        // an unrelated operation declaring generic names for its own purpose keeps them
+        let mut unrelated = crate::runtime::catalog::builtin_defs()
+            .into_iter()
+            .find(|d| d.key == "knowledge.search")
+            .expect("a built-in def");
+        unrelated.key = "inventory.list".into();
+        unrelated.inputs = ["warehouse", "origin", "utm_source"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(!declares_attribution(&unrelated.inputs));
+        let catalog = One(unrelated);
+        let tools = offered(&catalog, &d, &AllTools, "assistant", None);
+        assert_eq!(tools[0].inputs, ["warehouse", "origin", "utm_source"]);
+        let args = json!({"warehouse": "ams", "origin": "nl", "utm_source": "erp"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            Value::Object(input_of(&tools[0], &args)),
+            json!({"warehouse": "ams", "origin": "nl", "utm_source": "erp"})
         );
     }
 

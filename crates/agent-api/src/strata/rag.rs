@@ -9,6 +9,8 @@
 //!
 //! R10/R11: a pack root the tenant may no longer read answers 404 `not_found` naming the store;
 //! [`unreadable_store`] tells that apart so the caller (T10) can retry without that pack.
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -483,8 +485,43 @@ fn note_ambiguous(op: &'static str, e: ApiError) -> ApiError {
     e
 }
 
-/// `POST /api/query` on `target` (timeout [`LONG_TIMEOUT`]). An empty `Roots` / `Leaves` makes no call and answers an
-/// empty result (strata would refuse it 422). Errors as `upstream`; see [`unreadable_store`] for a 404.
+/// Attempts of one `/api/query` call: the initial try plus at most two retries on a transient failure.
+const QUERY_ATTEMPTS: usize = 3;
+/// First retry delay; each retry adds 50% jitter on top of the exponential base (100 ms, 200 ms).
+const QUERY_RETRY_BASE_MS: u64 = 100;
+/// Longest wait between attempts, including an upstream `Retry-After` (keeps a query bounded inside the caller's
+/// budget; a longer server-requested wait is clamped).
+const QUERY_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// A transient strata answer worth retrying: 429 (tenant query concurrency), 503 (licence introspect slots full
+/// or an unavailable dependency) and 502 `upstream_unavailable`.
+fn transient(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::SERVICE_UNAVAILABLE
+        || (status == StatusCode::BAD_GATEWAY
+            && body
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                == Some("upstream_unavailable"))
+}
+
+/// Delay before retry `attempt` (1-based): the upstream `Retry-After` (clamped to [`QUERY_RETRY_MAX`]), else the
+/// exponential base plus 0..=50% jitter so concurrent clients do not retry in lockstep.
+fn retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    if let Some(d) = retry_after {
+        return d.min(QUERY_RETRY_MAX);
+    }
+    let shift = attempt.saturating_sub(1).min(4) as u32;
+    let base = QUERY_RETRY_BASE_MS.saturating_mul(1u64 << shift);
+    let jitter = Uuid::new_v4().as_u64_pair().0 % (base / 2 + 1);
+    Duration::from_millis(base + jitter).min(QUERY_RETRY_MAX)
+}
+
+/// `POST /api/query` on `target` (timeout [`LONG_TIMEOUT`]), with bounded retry ([`QUERY_ATTEMPTS`]) on transient
+/// 429 / 503 / 502 `upstream_unavailable` answers (and transport unavailability), honouring `Retry-After` when
+/// present with small jittered exponential backoff otherwise. An empty `Roots` / `Leaves` makes no call and answers
+/// an empty result (strata would refuse it 422). Errors as `upstream`; see [`unreadable_store`] for a 404.
 pub async fn query(
     http: &reqwest::Client,
     p: &Plane<'_>,
@@ -499,14 +536,46 @@ pub async fn query(
         let (k, v) = target.field();
         m.insert(k.to_string(), v);
     }
-    let r = p
-        .call("query", Method::POST, "/api/query")
-        .json(body)
-        .timeout(LONG_TIMEOUT)
-        .send(http)
-        .await
-        .map_err(|e| note_ambiguous("query", e))?;
-    p.decode("query", r.body)
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let sent = p
+            .call("query", Method::POST, "/api/query")
+            .json(body.clone())
+            .timeout(LONG_TIMEOUT)
+            .send_any(http)
+            .await;
+        let reply = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                let transient_error =
+                    e.status_and_code() == (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                if transient_error && attempt < QUERY_ATTEMPTS {
+                    tokio::time::sleep(retry_delay(attempt, None)).await;
+                    continue;
+                }
+                return Err(note_ambiguous("query", e));
+            }
+        };
+        if reply.status.is_success() {
+            return p.decode("query", reply.body);
+        }
+        if transient(reply.status, &reply.body) && attempt < QUERY_ATTEMPTS {
+            let wait = retry_delay(attempt, reply.retry_after);
+            tracing::warn!(
+                upstream = p.service().name(),
+                op = "query",
+                status = reply.status.as_u16(),
+                attempt,
+                retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "upstream transient failure; retrying"
+            );
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        let e = crate::upstream::refusal(p.service().name(), reply.status, &reply.body);
+        return Err(note_ambiguous("query", e));
+    }
 }
 
 /// The store a 404 `not_found` names (`"not found: store <uuid>"`, strata `src/query.rs`): a target the tenant may
@@ -1171,4 +1240,42 @@ pub async fn ingest_document_json(
         return Err(ApiError::Unprocessable("invalid_input", message));
     }
     platform_answer(p, r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_is_honoured_and_clamped() {
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(1))),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(30))),
+            QUERY_RETRY_MAX
+        );
+    }
+
+    #[test]
+    fn backoff_is_small_bounded_and_jittered() {
+        for attempt in [1usize, 2] {
+            let base = QUERY_RETRY_BASE_MS * (1u64 << (attempt - 1));
+            let d = retry_delay(attempt, None).as_millis() as u64;
+            assert!(d >= base && d <= base + base / 2, "{attempt}: {d}");
+        }
+        assert!(retry_delay(20, None) <= QUERY_RETRY_MAX);
+    }
+
+    #[test]
+    fn only_transient_answers_are_retried() {
+        let err = json!({"error": {"code": "upstream_unavailable"}});
+        assert!(transient(StatusCode::TOO_MANY_REQUESTS, &Value::Null));
+        assert!(transient(StatusCode::SERVICE_UNAVAILABLE, &Value::Null));
+        assert!(transient(StatusCode::BAD_GATEWAY, &err));
+        assert!(!transient(StatusCode::BAD_GATEWAY, &Value::Null));
+        assert!(!transient(StatusCode::CONFLICT, &err));
+        assert!(!transient(StatusCode::UNPROCESSABLE_ENTITY, &Value::Null));
+    }
 }

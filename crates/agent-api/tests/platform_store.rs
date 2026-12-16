@@ -748,8 +748,8 @@ async fn tag_stack_names_lower_heads() {
     let dept_tag = cut(db, &dept, &NoHooks).await.unwrap();
     let job_tag = cut(db, &job, &NoHooks).await.unwrap();
 
-    // a seeded base (T6) and the seeded base departments (D116 S2) sit in every stack; these assertions look at the
-    // industry heads only
+    // `base` and any selected department's base_dept sit in the stack; these assertions look at the industry heads
+    // only
     let industry_part = |stack: &Value| -> Vec<Value> {
         stack
             .as_array()

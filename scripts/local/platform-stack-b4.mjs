@@ -398,8 +398,8 @@ async function webChat(cust) {
 const REFUND_ASK = 'I changed my mind about my wool rug, please refund it.';
 
 // ===== authoring (product routes only; idempotent) ============================================================================
-// b4's platform rows live in b4's OWN template family, industry_dept/retail/b4_lib: a tag stacks only base, every base_dept
-// head and the industry head of the SAME industry (tags.rs stack_for), never another industry_dept of the same rank, so the
+// b4's platform rows live in b4's OWN template family, industry_dept/retail/b4_lib: a tag stacks only base, its own industry
+// and its selected department's base_dept (tags.rs stack_for), never a sibling industry_dept or unrelated base_dept, so the
 // smoke's industry_dept/retail/customer_service and every job built from it never see these rows. Nothing the smoke authored
 // is read, patched or tagged here.
 const B4_FAMILY = 'industry_dept/retail/b4_lib_v2';

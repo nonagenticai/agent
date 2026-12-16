@@ -19,7 +19,7 @@
 //!
 //! ⛔ The token is never logged or stored; [`AppToken`] has no `Display` and no `Serialize`.
 use std::collections::HashMap;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
@@ -123,6 +123,9 @@ struct Cached {
     until: Instant,
 }
 
+/// The cache key of one tenant's token for one app in the configured bundle.
+type TokenKey = (Uuid, &'static str, String);
+
 /// The bundle-token minter (see the module doc). One per process, in `AppState`.
 pub struct BundleMinter {
     cfg: Option<BundleMinterConfig>,
@@ -132,7 +135,10 @@ pub struct BundleMinter {
     http: reqwest::Client,
     /// The minter client's access token and when it must be refreshed. The lock is held across a fetch.
     client_token: Mutex<Option<(String, Instant)>>,
-    cache: StdMutex<HashMap<(Uuid, &'static str, String), Cached>>,
+    cache: StdMutex<HashMap<TokenKey, Cached>>,
+    /// Per-key single-flight guards: concurrent cold-cache callers of the same key serialize across
+    /// check-mint-insert, so only one token is minted. Weak so idle keys leave the map when callers drop their guard.
+    flights: StdMutex<HashMap<TokenKey, Weak<Mutex<()>>>>,
 }
 
 /// `BUNDLE_MINTER_LICENSES_URL` and `BUNDLE_MINTER_TOKEN_URL`, parsed and checked once.
@@ -155,7 +161,34 @@ impl BundleMinter {
             http,
             client_token: Mutex::new(None),
             cache: StdMutex::new(HashMap::new()),
+            flights: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// `key`'s cached token while still inside its lifetime; drops an expired entry.
+    fn cached(&self, key: &TokenKey) -> Option<Minted> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.get(key).map(|h| (h.until, h.minted.clone()));
+        match hit {
+            Some((until, minted)) if Instant::now() < until => Some(minted),
+            Some(_) => {
+                cache.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// The single-flight guard for `key`: one async mutex shared by concurrent cold-cache callers of that key.
+    fn flight(&self, key: &TokenKey) -> Arc<Mutex<()>> {
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = flights.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        flights.retain(|_, w| w.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        flights.insert(key.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     /// The configured URLs, parsed: `Err` when this process has no usable minter configuration.
@@ -262,16 +295,16 @@ impl BundleMinter {
         let Some(c) = &self.cfg else {
             return Err(MintError::NotConfigured);
         };
-        let key = (tenant, app.key(), c.bundle.clone());
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let hit = cache.get(&key).map(|h| (h.until, h.minted.clone()));
-            if let Some((until, minted)) = hit {
-                if Instant::now() < until {
-                    return Ok(minted);
-                }
-                cache.remove(&key);
-            }
+        let key: TokenKey = (tenant, app.key(), c.bundle.clone());
+        if let Some(minted) = self.cached(&key) {
+            return Ok(minted);
+        }
+        // Single-flight per key: a burst of cold-cache callers (e.g. a validation grid's parallel questions)
+        // mints one token; the waiters re-check the cache and reuse it.
+        let flight = self.flight(&key);
+        let _guard = flight.lock().await;
+        if let Some(minted) = self.cached(&key) {
+            return Ok(minted);
         }
         let ttl_minutes = c.ttl_minutes.to_string();
         let url = self.urls()?.licences.endpoint_with_query(

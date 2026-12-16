@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -23,14 +24,23 @@ use uuid::Uuid;
 use crate::design::{self, DesignOf, JobRef};
 use crate::error::ApiResult;
 use crate::knowledge::kinds;
+use crate::knowledge::stores::LeafSetAnswer;
 use crate::netguard;
 use crate::providers::llm::ResolvedLlm;
 use crate::state::AppState;
-use crate::strata::rag::QueryReq;
+use crate::strata::rag::{Hit, QueryReq};
 use crate::usage::LlmUsage;
 
-/// A cut run's concurrency (B8-5).
+/// A cut run's question concurrency (B8-5).
 pub const CONCURRENCY: usize = 8;
+/// Kinds searched concurrently inside one question. Kept at 1: with [`CONCURRENCY`] questions in flight a grid
+/// runs at most [`STRATA_QUERY_LIMIT`] strata `/api/query` calls at once. Strata's licence introspect pool and
+/// per-tenant query concurrency are both 8; the previous per-question `join_all` over 9–10 kinds burst ~48 calls
+/// for a 5-question grid and answered 503/429. Sequential kinds fit [`PER_QUESTION`] (observed ~2–3 s per search,
+/// ≤ 10 kinds) while all questions of a request still run in parallel inside [`REQUEST_BUDGET`].
+pub const KIND_CONCURRENCY: usize = 1;
+/// Most concurrent strata `/api/query` calls one grid run may issue (`CONCURRENCY * KIND_CONCURRENCY`).
+pub const STRATA_QUERY_LIMIT: usize = 8;
 /// One question's budget: answer + judge (B8-5). A live answer from the RAG plane plus the Laya judge takes
 /// 10–15 s in production; 20 s left every question pending on the first real grid run (2026-12-16), so the
 /// budget covers the observed latency while the request path still honours [`REQUEST_BUDGET`].
@@ -350,53 +360,124 @@ impl Answerer for KnowledgeAnswerer {
                 top_k: Some(TOP_HITS),
                 ..QueryReq::default()
             };
-            let mut texts = Vec::new();
-            let mut cited: Vec<String> = Vec::new();
-            let mut failed = None;
-            // The kinds are independent reads: querying them one after another made a question with five kinds
-            // wait for five sequential RAG searches (10–15 s live), which is what blew the old 20 s budget.
-            let searched = futures_util::future::join_all(kinds.iter().map(|(stage, kind)| {
-                let st = &self.st;
-                let job = &self.job;
-                let req = &req;
-                let of = &of;
-                async move {
-                    kinds::search(st, self.tenant, job, stage, kind, of, req)
-                        .await
-                        .map_err(|e| e.code())
-                }
-            }))
+            let tenant = self.tenant;
+            let st = &self.st;
+            let job = &self.job;
+            let of = &of;
+            let req = &req;
+            let searched = search_kinds(&kinds, move |stage, kind| async move {
+                kinds::search(st, tenant, job, stage, kind, of, req)
+                    .await
+                    .map_err(|e| e.code())
+            })
             .await;
-            for res in searched {
-                match res {
-                    Ok(a) => {
-                        for h in a.resp.results.iter().take(TOP_HITS) {
-                            texts.push(h.text.trim().to_string());
-                            let c = h.title.clone().unwrap_or_else(|| h.source.clone());
-                            if !c.trim().is_empty() && !cited.contains(&c) {
-                                cited.push(c);
-                            }
-                        }
-                    }
-                    Err(code) => failed = Some(code),
-                }
-            }
-            if texts.is_empty()
-                && let Some(code) = failed
-            {
-                return Err(code);
-            }
-            let mut response: String = texts
-                .into_iter()
-                .take(TOP_HITS)
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if response.chars().count() > MAX_RESPONSE {
-                response = response.chars().take(MAX_RESPONSE).collect();
-            }
-            Ok(Answer { response, cited })
+            compose_answer(searched)
         })
     }
+}
+
+/// Search each kind over the grid's shared concurrency budget: at most [`KIND_CONCURRENCY`] searches in flight for
+/// one question, independent of how many kinds matched (the answers are then merged by [`compose_answer`]).
+async fn search_kinds<'a, F, Fut, T>(kinds: &'a [(String, String)], mut search: F) -> Vec<T>
+where
+    F: FnMut(&'a str, &'a str) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let futures: Vec<Fut> = kinds
+        .iter()
+        .map(|(stage, kind)| search(stage.as_str(), kind.as_str()))
+        .collect();
+    stream::iter(futures)
+        .buffer_unordered(KIND_CONCURRENCY.max(1))
+        .collect()
+        .await
+}
+
+/// A hit's rank across kinds, the same rule the runner's `knowledge.search` uses: rerank, else dense, else lexical.
+fn hit_score(h: &Hit) -> f32 {
+    h.scores
+        .rerank
+        .or(h.scores.dense)
+        .or(h.scores.lexical)
+        .unwrap_or(0.0)
+}
+
+/// Merge every kind's hits into one answer. Hits from all kinds are ranked by [`hit_score`] (highest first),
+/// deduplicated by `(text, citation)`, and the first [`TOP_HITS`] form the response and its `cited` list; lower
+/// hits are neither quoted nor cited. If no kind returned a hit and at least one failed, the last failure's code is
+/// the error; if some kinds failed but others returned hits, the hits still answer.
+fn compose_answer(
+    searched: Vec<Result<LeafSetAnswer, &'static str>>,
+) -> Result<Answer, &'static str> {
+    struct Candidate {
+        score: f32,
+        text: String,
+        citation: String,
+    }
+    let mut hits: Vec<Candidate> = Vec::new();
+    let mut failed: Option<&'static str> = None;
+    for res in searched {
+        match res {
+            Ok(answer) => {
+                for hit in answer.resp.results {
+                    let text = hit.text.trim().to_string();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let score = hit_score(&hit);
+                    let citation = hit
+                        .title
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or(hit.source);
+                    let citation = citation.trim().to_string();
+                    hits.push(Candidate {
+                        score,
+                        text,
+                        citation,
+                    });
+                }
+            }
+            Err(code) => failed = Some(code),
+        }
+    }
+    if hits.is_empty() {
+        return match failed {
+            Some(code) => Err(code),
+            None => Ok(Answer {
+                response: String::new(),
+                cited: Vec::new(),
+            }),
+        };
+    }
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut top: Vec<Candidate> = Vec::new();
+    for hit in hits {
+        if top
+            .iter()
+            .any(|t| t.text == hit.text && t.citation == hit.citation)
+        {
+            continue;
+        }
+        top.push(hit);
+        if top.len() == TOP_HITS {
+            break;
+        }
+    }
+    let mut cited: Vec<String> = Vec::new();
+    for hit in &top {
+        if !hit.citation.is_empty() && !cited.contains(&hit.citation) {
+            cited.push(hit.citation.clone());
+        }
+    }
+    let mut response = top
+        .into_iter()
+        .map(|h| h.text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if response.chars().count() > MAX_RESPONSE {
+        response = response.chars().take(MAX_RESPONSE).collect();
+    }
+    Ok(Answer { response, cited })
 }
 
 /// The judge's one Laya question (B8-2: "same answer?", yes / partly / no).
@@ -574,7 +655,42 @@ impl Judge for NoJudge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn hit(id: u128, text: &str, title: &str, dense: f32) -> Hit {
+        serde_json::from_value(json!({
+            "chunk_id": Uuid::from_u128(id),
+            "document_id": Uuid::from_u128(id + 1000),
+            "text": text,
+            "source": "upload",
+            "title": title,
+            "scores": {"dense": dense},
+        }))
+        .expect("Hit")
+    }
+
+    fn hit_with_rerank(id: u128, text: &str, title: &str, dense: f32, rerank: f32) -> Hit {
+        serde_json::from_value(json!({
+            "chunk_id": Uuid::from_u128(id),
+            "document_id": Uuid::from_u128(id + 1000),
+            "text": text,
+            "source": "upload",
+            "title": title,
+            "scores": {"dense": dense, "rerank": rerank},
+        }))
+        .expect("Hit")
+    }
+
+    fn leaf_answer(hits: Vec<Hit>) -> Result<LeafSetAnswer, &'static str> {
+        Ok(LeafSetAnswer {
+            resp: crate::strata::rag::QueryResp {
+                results: hits,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
 
     fn q(n: u128) -> Question {
         Question {
@@ -692,6 +808,119 @@ mod tests {
             .filter(|o| matches!(o, Outcome::NotReached))
             .count();
         assert!(graded >= 2 && unreached >= 1, "{out:?}");
+    }
+
+    #[test]
+    fn ranking_puts_high_score_tenant_hits_first_and_cites_only_top_hits() {
+        let base1 = hit(
+            1,
+            "Base accessibility guidance",
+            "guide.accessibility",
+            0.42,
+        );
+        let base2 = hit(2, "Base opening hours", "base.hours", 0.55);
+        let web1 = hit(
+            3,
+            "Our website returns policy: 30 days.",
+            "Website returns",
+            0.93,
+        );
+        let web2 = hit(4, "Website delivery costs", "Website delivery", 0.88);
+        let web3 = hit(5, "Website contact page", "Website contact", 0.80);
+        let low = hit(6, "Low score document", "Other doc", 0.20);
+        let answer = compose_answer(vec![
+            leaf_answer(vec![base1, base2]),
+            leaf_answer(vec![web1, web2, web3, low]),
+        ])
+        .expect("answer");
+        let lines: Vec<&str> = answer.response.split("\n\n").collect();
+        assert_eq!(lines.len(), TOP_HITS, "{lines:?}");
+        assert_eq!(lines[0], "Our website returns policy: 30 days.");
+        assert_eq!(lines[1], "Website delivery costs");
+        assert_eq!(lines[2], "Website contact page");
+        assert_eq!(
+            answer.cited,
+            ["Website returns", "Website delivery", "Website contact"],
+            "cited names only the documents of the top hits, never every hit"
+        );
+    }
+
+    #[test]
+    fn rerank_score_wins_over_dense_when_ranking_across_kinds() {
+        // rerank 0.32 lowers the first hit below the dense-only second (0.5); rerank is the ranking score
+        let reranked_low = hit_with_rerank(1, "First", "First doc", 0.95, 0.32);
+        let dense_only = hit(2, "Second", "Second doc", 0.50);
+        let answer = compose_answer(vec![leaf_answer(vec![reranked_low, dense_only])]).unwrap();
+        assert!(answer.response.starts_with("Second"), "{}", answer.response);
+        assert_eq!(answer.cited[0], "Second doc");
+    }
+
+    #[test]
+    fn duplicate_hits_across_kinds_are_quoted_and_cited_once() {
+        let a = hit(1, "Returns take 30 days.", "Returns policy", 0.9);
+        let b = hit(2, "Returns take 30 days.", "Returns policy", 0.85);
+        let c = hit(3, "Other policy", "Other", 0.7);
+        let answer = compose_answer(vec![leaf_answer(vec![a]), leaf_answer(vec![b, c])]).unwrap();
+        assert_eq!(
+            answer.response.matches("Returns take 30 days.").count(),
+            1,
+            "{}",
+            answer.response
+        );
+        assert_eq!(answer.cited, ["Returns policy", "Other"]);
+    }
+
+    #[test]
+    fn partial_failure_still_answers_and_all_failure_is_an_error() {
+        let web = hit(1, "Returns take 30 days.", "Returns policy", 0.9);
+        let ok = compose_answer(vec![Err("rate_limited"), leaf_answer(vec![web])]).unwrap();
+        assert!(ok.response.contains("Returns take 30 days."));
+        assert_eq!(ok.cited, ["Returns policy"]);
+        assert_eq!(
+            compose_answer(vec![Err("rate_limited"), Err("unavailable")]).unwrap_err(),
+            "unavailable"
+        );
+        let empty: Vec<Result<LeafSetAnswer, &'static str>> = Vec::new();
+        assert_eq!(
+            compose_answer(empty).unwrap(),
+            Answer {
+                response: String::new(),
+                cited: Vec::new()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn kind_searches_stay_within_the_strata_concurrency_budget() {
+        const {
+            assert!(
+                CONCURRENCY * KIND_CONCURRENCY <= STRATA_QUERY_LIMIT,
+                "a grid may issue at most STRATA_QUERY_LIMIT concurrent strata queries"
+            );
+        }
+        let kinds: Vec<(String, String)> = (0..8)
+            .map(|i| ("support".to_string(), format!("k{i}")))
+            .collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let out = search_kinds(&kinds, |_stage, _kind| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                now
+            }
+        })
+        .await;
+        assert_eq!(out.len(), 8);
+        assert!(
+            peak.load(Ordering::SeqCst) <= KIND_CONCURRENCY,
+            "peak in-flight kind searches {} exceeds {KIND_CONCURRENCY}",
+            peak.load(Ordering::SeqCst)
+        );
     }
 
     #[test]

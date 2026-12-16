@@ -340,6 +340,11 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     // 0246: the job's own operations (design kind `job_operation`, the Test design reads the working rows)
     ("table", "job_operation", "", "SELECT"),
     ("table", "job_tool_policy", "", "SELECT"),
+    // 0284: the runtime's savepoint-guarded durable compile cache (release::compile l2_load / l2_store)
+    ("table", "release_compile_cache", "", "SELECT"),
+    ("table", "release_compile_cache", "", "INSERT"),
+    ("table", "release_compile_cache", "", "UPDATE"),
+    ("table", "release_compile_cache", "", "DELETE"),
     // 0281 (web presence): conversation export target and outbox
     ("table", "conversation_export_target", "", "SELECT"),
     ("table", "conversation_export_seq", "", "USAGE"),

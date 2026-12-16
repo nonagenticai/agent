@@ -102,6 +102,12 @@ fn bundle_invalid(id: &str) -> ApiError {
     )
 }
 
+/// The job-layer pin of a release (`job/<key>@vN`), the `jobs.template_layer`/`template_version` pointer an apply
+/// records; `None` for a job with no job-layer pin (a blank or legacy job).
+pub fn job_layer_pin(pins: &[TemplatePin]) -> Option<&TemplatePin> {
+    pins.iter().find(|p| p.layer.starts_with("job/"))
+}
+
 /// The job's releases oldest → newest (fixture `releaseOrder`: cut order).
 async fn release_order(c: &mut PgConnection, job: &JobRef) -> ApiResult<Vec<String>> {
     Ok(sqlx::query_scalar(
@@ -325,12 +331,29 @@ pub async fn apply(
     .execute(&mut *c)
     .await?;
     let new_pins = row.pins()?;
-    sqlx::query("UPDATE jobs SET current_release_id = $2, pins = $3 WHERE id = $1")
+    if let Some(job_pin) = job_layer_pin(&new_pins) {
+        // the template pointer follows the job-layer tag the applied release pins, so it is never stale after
+        // an adopting cut/apply (display/newer reads use it)
+        sqlx::query(
+            "UPDATE jobs SET current_release_id = $2, pins = $3, template_layer = $4, template_version = $5 \
+              WHERE id = $1",
+        )
         .bind(jr.id)
         .bind(id)
         .bind(&row.pins)
+        .bind(&job_pin.layer)
+        .bind(job_pin.version)
         .execute(&mut *c)
         .await?;
+    } else {
+        // a job with no job-layer pin (a blank/legacy job) keeps its pointer as it was
+        sqlx::query("UPDATE jobs SET current_release_id = $2, pins = $3 WHERE id = $1")
+            .bind(jr.id)
+            .bind(id)
+            .bind(&row.pins)
+            .execute(&mut *c)
+            .await?;
+    }
     // B4 §0 R7: live moved (apply, rollback or re-apply) — the job's prod scope re-reads its design once the
     // caller commits (never for a rolled-back transaction)
     nudge_on_commit(&mut *c, &[jr.id], NudgeEnv::Prod).await?;
@@ -820,5 +843,25 @@ mod tests {
         assert_eq!(mark_rollback(&json!({"rollback": "rb-7"})), Some(7));
         assert_eq!(mark_rollback(&json!({"rollback": null})), None);
         assert_eq!(mark_rollback(&json!({})), None);
+    }
+
+    #[test]
+    fn job_layer_pin_reads_the_job_family_pointer() {
+        let pins = vec![
+            TemplatePin {
+                layer: "base".into(),
+                version: 28,
+            },
+            TemplatePin {
+                layer: "job/website_chat_agent".into(),
+                version: 12,
+            },
+        ];
+        assert_eq!(
+            job_layer_pin(&pins).map(|p| (p.layer.as_str(), p.version)),
+            Some(("job/website_chat_agent", 12))
+        );
+        // a blank/legacy job pins no job family and keeps its pointer unchanged
+        assert!(job_layer_pin(&pins[..1]).is_none());
     }
 }

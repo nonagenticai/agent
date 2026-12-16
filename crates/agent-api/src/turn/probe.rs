@@ -26,7 +26,7 @@ use std::time::Duration;
 use agent_model::kinds::catalog::SideEffect;
 use serde_json::{Map, Value};
 
-use super::drain::{GATE_BLOCKED_TEXT, KNOWN_CUSTOMER_IDENTITY, LicenceGate};
+use super::drain::{KNOWN_CUSTOMER_IDENTITY, LicenceGate, gate_block_text};
 use super::qualify::{self, Draft, LlmUsage, Outcome};
 use super::{REFUSAL_TEXT, TURN_FAILED};
 use crate::connectors::routes_store;
@@ -267,7 +267,7 @@ async fn turn(
         return Ok(answered(notice, true));
     }
     if verdict.decision == Decision::Block {
-        return Ok(answered(GATE_BLOCKED_TEXT, false));
+        return Ok(answered(gate_block_text(&design, &verdict), false));
     }
     let hint = opts.gates.hinter.hint(&verdict, &design);
     let model = match resolved {

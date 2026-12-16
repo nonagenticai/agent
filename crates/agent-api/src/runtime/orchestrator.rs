@@ -2288,11 +2288,7 @@ impl<P: ProcedureSource> Orchestrator<P> {
                             );
                         }
                         // the session's landing-page attribution: runtime-filled, never model-chosen
-                        if def
-                            .inputs
-                            .iter()
-                            .any(|i| assistant::tools::ATTRIBUTION_INPUTS.contains(&i.as_str()))
-                        {
+                        if assistant::tools::declares_attribution(&def.inputs) {
                             if session_attribution.is_none() {
                                 session_attribution =
                                     Some(self.conversation_attribution(&req.conversation_id).await);

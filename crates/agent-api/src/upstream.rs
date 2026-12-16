@@ -101,6 +101,8 @@ pub enum Payload {
 pub struct Reply {
     pub status: StatusCode,
     pub body: Value,
+    /// `Retry-After` seconds when the response carried a numeric one (for callers that retry 429/503 themselves).
+    pub retry_after: Option<Duration>,
 }
 
 /// One upstream request: `Call::new(..)`, then [`Call::auth`] / [`Call::json`] / [`Call::multipart`] /
@@ -241,6 +243,12 @@ impl<'a> Call<'a> {
                 unavailable(name)
             })?;
         let status = StatusCode::from_u16(resp.status().as_u16()).map_err(|_| unavailable(name))?;
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|_| unavailable(name))? {
             if bytes.len() + chunk.len() > MAX_BODY_BYTES {
@@ -265,7 +273,11 @@ impl<'a> Call<'a> {
                 Err(_) => Value::Null,
             }
         };
-        Ok(Reply { status, body })
+        Ok(Reply {
+            status,
+            body,
+            retry_after,
+        })
     }
 }
 

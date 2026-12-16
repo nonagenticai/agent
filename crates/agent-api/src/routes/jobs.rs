@@ -432,11 +432,29 @@ async fn tenant_selection(
     Ok(sel)
 }
 
+/// The pins a job created (or repointed) from a template tag carries: the tag's pins reconciled to the job's
+/// actual selection — base, its industry, the selected departments and their existing `base_dept` archetypes, and
+/// the job/other families the tag pins — so sibling departments and unrelated `base_dept` families in a template
+/// stack never contaminate the job. Any hierarchy family the tag did not pin is completed from the newest tags
+/// (D116).
+async fn job_pins_for_selection(
+    conn: &mut PgConnection,
+    pins: &[templates::TemplatePin],
+    selection: &Selection,
+) -> ApiResult<Vec<templates::TemplatePin>> {
+    let extends =
+        crate::release::compile::selected_department_extends(&mut *conn, selection).await?;
+    let reconciled =
+        crate::release::compile::reconcile_pins_for_selection(pins, selection, &extends);
+    templates::complete_pins(&mut *conn, reconciled, selection).await
+}
+
 /// Insert the job from `tag` in the scoped transaction, adopt the tag's industry while the tenant has none, run the
 /// creation hook. 422 `hierarchy_incomplete` / `department_industry_mismatch` / `duplicate_department` (D106/D115)
 /// when the template's selection or pins lack one industry and one or more of its departments; 409 `job_exists`
 /// when the tenant has that key. With `tenant_create`: 422 `industry_mismatch` / `departments_not_in_template` and
-/// the job's selection from the company profile (D123/D124).
+/// the job's selection from the company profile (D123/D124). The job's pins are the tag's pins reconciled to that
+/// selection, never the template's full stack.
 #[allow(clippy::too_many_arguments)]
 async fn insert(
     conn: &mut PgConnection,
@@ -482,13 +500,16 @@ async fn insert(
     let checked = selection.as_ref().unwrap_or(&template.default_selection);
     templates::template_refusal(checked, &template.pins)?;
     templates::region_refusal(&mut *conn, checked).await?;
+    let pins = job_pins_for_selection(&mut *conn, &template.pins, checked).await?;
+    templates::template_refusal(checked, &pins)?;
+    let pins_value = serde_json::to_value(&pins).map_err(|e| ApiError::Internal(e.into()))?;
     let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO jobs (key, label, pins, template_layer, template_version, created_by, audience, languages) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, '{{en}}'::text[])) RETURNING {JOB_COLUMNS}"
     )))
     .bind(key)
     .bind(label)
-    .bind(&tag.pins)
+    .bind(&pins_value)
     .bind(&tag.layer)
     .bind(tag.version)
     .bind(&actor.id)
@@ -914,7 +935,7 @@ async fn repoint(
 
     let tag = tagged(&mut tx, &layer, version).await?;
     let template = templates::resolve_template(&mut tx, &tag.layer, tag.version).await?;
-    let pins: Vec<templates::TemplatePin> =
+    let tag_pins: Vec<templates::TemplatePin> =
         serde_json::from_value(tag.pins.clone()).map_err(|e| ApiError::Internal(e.into()))?;
     let (company, company_region): (String, Option<String>) =
         sqlx::query_as("SELECT industry, region FROM tenants WHERE id = $1")
@@ -932,8 +953,11 @@ async fn repoint(
             Err(e) => return Err(e),
         }
     }
-    templates::template_refusal(&sel, &pins)?;
+    templates::template_refusal(&sel, &tag_pins)?;
     templates::region_refusal(&mut tx, &sel).await?;
+    let pins = job_pins_for_selection(&mut tx, &tag_pins, &sel).await?;
+    templates::template_refusal(&sel, &pins)?;
+    let pins_value = serde_json::to_value(&pins).map_err(|e| ApiError::Internal(e.into()))?;
 
     let mut move_industry = false;
     if let Some(industry) = tag.industry.clone() {
@@ -986,7 +1010,7 @@ async fn repoint(
                          draft_rev = draft_rev + 1, updated_at = now() WHERE id = $1",
     )
     .bind(j.job_id)
-    .bind(&tag.pins)
+    .bind(&pins_value)
     .bind(&tag.layer)
     .bind(tag.version)
     .execute(&mut *tx)
@@ -1053,7 +1077,7 @@ async fn repoint(
             .detail("template_from", old_template)
             .detail("template_to", format!("{}@v{}", tag.layer, tag.version))
             .detail("pins_from", row.pins.clone())
-            .detail("pins_to", tag.pins.clone())
+            .detail("pins_to", pins_value.clone())
             .detail("industry_from", company)
             .detail("industry_to", tag.industry.clone())
             .detail("company_departments_cleared", move_industry),

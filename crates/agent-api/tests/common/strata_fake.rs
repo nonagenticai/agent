@@ -78,6 +78,8 @@ pub struct Scripted {
     pub body: Value,
     /// Only for a request of this tenant (`None`: any tenant).
     pub tenant: Option<Uuid>,
+    /// Numeric `Retry-After` seconds to send with the scripted answer.
+    pub retry_after: Option<u64>,
 }
 
 /// One request held after it is recorded ([`Mock::pause_at`]): `reached` is notified when it arrives, its answer
@@ -179,6 +181,26 @@ impl Mock {
             status,
             body,
             tenant: None,
+            retry_after: None,
+        });
+    }
+
+    /// [`Mock::script`] with a numeric `Retry-After` header on the scripted answer.
+    pub fn script_retry_after(
+        &mut self,
+        method: &str,
+        path: &str,
+        status: u16,
+        body: Value,
+        retry_after: u64,
+    ) {
+        self.scripted.push(Scripted {
+            method: method.to_string(),
+            path: path.to_string(),
+            status,
+            body,
+            tenant: None,
+            retry_after: Some(retry_after),
         });
     }
 
@@ -190,6 +212,7 @@ impl Mock {
             status,
             body,
             tenant: Some(tenant),
+            retry_after: None,
         });
     }
 
@@ -650,11 +673,18 @@ async fn handle(
             s.method == method.as_str() && s.path == path && s.tenant.is_none_or(|t| t == tenant)
         }) {
             let s = g.scripted.remove(i);
-            return if s.body.is_null() {
+            let mut r = if s.body.is_null() {
                 empty(s.status)
             } else {
                 ok(s.status, s.body)
             };
+            if let Some(secs) = s.retry_after {
+                r.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    HeaderValue::from_str(&secs.to_string()).expect("retry-after header"),
+                );
+            }
+            return r;
         }
     }
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();

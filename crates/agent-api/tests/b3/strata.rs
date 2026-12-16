@@ -496,6 +496,126 @@ async fn query_response_accepts_mode_used_null_and_layer() {
     assert_eq!(routed.routing.mode_used, Some(rag::RouteMode::Hybrid));
 }
 
+/// A transient strata answer (429/503/502 `upstream_unavailable`) is retried with bounded attempts and jittered
+/// backoff; an honoured `Retry-After` waits at least that long.
+#[tokio::test]
+async fn query_retries_transient_answers_with_backoff_and_retry_after() {
+    let a = Uuid::new_v4();
+    let (e, fake) = setup(&[a], &[]).await;
+    let leaf = {
+        let mut g = lock(&fake.rag);
+        let root = g.add_store(a, None, "router", "faq");
+        g.add_store(a, Some(root), "leaf", "policy")
+    };
+    let p = plane(&e, a, Service::Rag).await;
+    let target = QueryTarget::Leaves(vec![StrataStoreId(leaf)]);
+    let queries = |fake: &StrataFake| -> usize {
+        fake.rag_requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path == "/api/query")
+            .count()
+    };
+    // 503 then 429 then success: initial try plus two retries
+    {
+        let mut g = lock(&fake.rag);
+        g.script(
+            "POST",
+            "/api/query",
+            503,
+            json!({"error": {"code": "unavailable", "message": "no introspect slots"}}),
+        );
+        g.script(
+            "POST",
+            "/api/query",
+            429,
+            json!({"error": {"code": "rate_limited", "message": "too many queries"}}),
+        );
+    }
+    rag::query(&e.state.http, &p, &target, &q("hours"))
+        .await
+        .expect("retried to success");
+    assert_eq!(queries(&fake), 3, "one initial call and two retries");
+    // 502 upstream_unavailable is retried too
+    lock(&fake.rag).script(
+        "POST",
+        "/api/query",
+        502,
+        json!({"error": {"code": "upstream_unavailable", "message": "embed down"}}),
+    );
+    rag::query(&e.state.http, &p, &target, &q("hours"))
+        .await
+        .expect("retried 502 upstream_unavailable");
+    assert_eq!(queries(&fake), 5);
+    // Retry-After is honoured (clamped to 5 s)
+    lock(&fake.rag).script_retry_after(
+        "POST",
+        "/api/query",
+        503,
+        json!({"error": {"code": "unavailable"}}),
+        1,
+    );
+    let started = std::time::Instant::now();
+    rag::query(&e.state.http, &p, &target, &q("hours"))
+        .await
+        .expect("retried after Retry-After");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "waited for Retry-After: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(queries(&fake), 7);
+}
+
+#[tokio::test]
+async fn query_stops_after_three_attempts_and_returns_the_upstream_error() {
+    let a = Uuid::new_v4();
+    let (e, fake) = setup(&[a], &[]).await;
+    let leaf = {
+        let mut g = lock(&fake.rag);
+        let root = g.add_store(a, None, "router", "faq");
+        g.add_store(a, Some(root), "leaf", "policy")
+    };
+    let p = plane(&e, a, Service::Rag).await;
+    let target = QueryTarget::Leaves(vec![StrataStoreId(leaf)]);
+    {
+        let mut g = lock(&fake.rag);
+        for _ in 0..3 {
+            g.script(
+                "POST",
+                "/api/query",
+                503,
+                json!({"error": {"code": "unavailable"}}),
+            );
+        }
+    }
+    let err = rag::query(&e.state.http, &p, &target, &q("hours"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    let sent = fake
+        .rag_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/query")
+        .count();
+    assert_eq!(sent, 3, "attempts are capped at three; no loop");
+    // a non-transient refusal is not retried
+    lock(&fake.rag).script(
+        "POST",
+        "/api/query",
+        409,
+        json!({"error": {"code": "conflict", "message": "conflict: retry"}}),
+    );
+    let before = fake.rag_requests().len();
+    let err = rag::query(&e.state.http, &p, &target, &q("hours"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_and_code(), (StatusCode::CONFLICT, "conflict"));
+    assert_eq!(fake.rag_requests().len() - before, 1);
+}
+
 /// R10/R11 client half: a pack root the tenant can no longer read answers 404 naming the store, told apart from
 /// other errors; the pack listing reads 404 (platform knowledge off) as no packs.
 #[tokio::test]
