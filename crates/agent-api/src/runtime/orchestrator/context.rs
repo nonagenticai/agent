@@ -37,7 +37,7 @@ use crate::runtime::design::RuntimeDesign;
 use crate::runtime::domain::{
     self, OP_CALL, OpCall, OpResult, OpState, Plan, QualifiedRequest, ROLE_PROCEDURE,
 };
-use crate::runtime::routes::{ResolvedTarget, RouteQuery, RouteResolver};
+use crate::runtime::routes::{ResolvedTarget, RouteQuery};
 
 /// What `context_party` reads from the case's conversation state: identity level, the known `subject`, identity source,
 /// typed customer email.
