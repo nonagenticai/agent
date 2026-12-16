@@ -454,23 +454,46 @@ async fn platform_packs(Member(t): Member, State(st): State<AppState>) -> ApiRes
 // ---------------------------------------------------------------------------------------------------------------
 // knowledgeCoverage
 
-/// The language of a strata document: its upload's, else its metadata's, else `und` (G5, as `knowledgeDocuments`).
-fn doc_language(d: &rag::Document, uploads: &HashMap<Uuid, String>) -> String {
-    let upload = d
-        .source_id
-        .as_deref()
-        .and_then(|s| s.strip_prefix("upload:"))
-        .and_then(|u| Uuid::parse_str(u).ok())
-        .and_then(|u| uploads.get(&u));
-    match upload {
-        Some(l) => l.clone(),
-        None => d
-            .metadata
-            .get("language")
-            .and_then(Value::as_str)
-            .unwrap_or(UNKNOWN_LANGUAGE)
-            .to_string(),
+/// The language of a strata document: its upload's, else its metadata's, else its source's, else `und`
+/// (G5, as `knowledgeDocuments`). A source-ingested document (website, api, file) carries the source row's
+/// language: strata does not copy the ingest `options.language` into the document metadata.
+fn doc_language(
+    d: &rag::Document,
+    uploads: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, String>,
+) -> String {
+    resolve_doc_language(
+        d.source_id.as_deref(),
+        d.metadata.get("language").and_then(Value::as_str),
+        uploads,
+        sources,
+    )
+}
+
+/// [`doc_language`] without the strata document wrapper: upload language, else metadata language, else the
+/// source row's language (source-ingested documents carry no metadata language), else `und`.
+fn resolve_doc_language(
+    source_id: Option<&str>,
+    metadata_language: Option<&str>,
+    uploads: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, String>,
+) -> String {
+    if let Some(sid) = source_id {
+        if let Some(l) = sid
+            .strip_prefix("upload:")
+            .and_then(|u| Uuid::parse_str(u).ok())
+            .and_then(|u| uploads.get(&u))
+        {
+            return l.clone();
+        }
+        if let Some(l) = Uuid::parse_str(sid).ok().and_then(|id| sources.get(&id)) {
+            if let Some(meta) = metadata_language {
+                return meta.to_string();
+            }
+            return l.clone();
+        }
     }
+    metadata_language.unwrap_or(UNKNOWN_LANGUAGE).to_string()
 }
 
 /// strata's documents of `leaves` (agent store id, its strata store in the job's pinned generation); `None` when
@@ -480,6 +503,7 @@ async fn strata_docs(
     p: &Plane<'_>,
     leaves: &[(Uuid, StrataStoreId)],
     uploads: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, String>,
 ) -> Option<Vec<CoverageDoc>> {
     let q = DocumentsQuery {
         limit: Some(DOC_CAP),
@@ -492,7 +516,7 @@ async fn strata_docs(
         out.extend(page.items.iter().map(|d| CoverageDoc {
             id: d.id.to_string(),
             store_id,
-            language: doc_language(d, uploads),
+            language: doc_language(d, uploads, sources),
         }));
     }
     Some(out)
@@ -511,6 +535,12 @@ async fn coverage_view(JobMember(j): JobMember, State(st): State<AppState>) -> A
     let local = coverage::upload_docs(&mut tx).await?;
     let uploads: HashMap<Uuid, String> =
         sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM knowledge_upload")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    let sources: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM source")
             .fetch_all(&mut *tx)
             .await?
             .into_iter()
@@ -538,7 +568,7 @@ async fn coverage_view(JobMember(j): JobMember, State(st): State<AppState>) -> A
         (local, false)
     } else {
         let fetched = match strata::plane(&st, j.t.tenant, Service::Rag).await {
-            Ok(p) => strata_docs(&st, &p, &leaves, &uploads).await,
+            Ok(p) => strata_docs(&st, &p, &leaves, &uploads, &sources).await,
             Err(_) => None,
         };
         match fetched {
@@ -548,4 +578,52 @@ async fn coverage_view(JobMember(j): JobMember, State(st): State<AppState>) -> A
     };
     let cov = coverage::coverage_of(&jr.key, &languages, &kinds_in, &all, &docs);
     Ok(stale(cov.json(), is_stale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_ingested_document_carries_its_source_language() {
+        let source_id = Uuid::new_v4();
+        let sources = HashMap::from([(source_id, "en".to_string())]);
+        assert_eq!(
+            resolve_doc_language(
+                Some(&source_id.to_string()),
+                None,
+                &HashMap::new(),
+                &sources
+            ),
+            "en"
+        );
+        assert_eq!(
+            resolve_doc_language(
+                Some(&source_id.to_string()),
+                Some("nl"),
+                &HashMap::new(),
+                &sources
+            ),
+            "nl"
+        );
+    }
+
+    #[test]
+    fn an_unknown_document_language_stays_und() {
+        assert_eq!(
+            resolve_doc_language(Some("not-a-uuid"), None, &HashMap::new(), &HashMap::new()),
+            UNKNOWN_LANGUAGE
+        );
+        let upload_id = Uuid::new_v4();
+        let uploads = HashMap::from([(upload_id, "fr".to_string())]);
+        assert_eq!(
+            resolve_doc_language(
+                Some(&format!("upload:{upload_id}")),
+                None,
+                &uploads,
+                &HashMap::new()
+            ),
+            "fr"
+        );
+    }
 }

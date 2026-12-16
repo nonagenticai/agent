@@ -227,6 +227,43 @@ async fn an_unidentified_case_loads_no_context() {
     );
 }
 
+/// A scope whose routes offer no operation at all.
+struct NothingOffered;
+
+impl agent_api::runtime::routes::RouteResolver for NothingOffered {
+    fn resolve<'a>(
+        &'a self,
+        _c: &'a mut sqlx::PgConnection,
+        _q: &'a agent_api::runtime::routes::RouteQuery,
+    ) -> BoxFuture<'a, agent_api::error::ApiResult<ResolvedTarget>> {
+        Box::pin(async { Ok(ResolvedTarget::NotOffered) })
+    }
+}
+
+/// An identified case on a job whose routes offer none of the customer-list reads dispatches no context read:
+/// the catalogue lists an operation (the pinned template's compile), only a route offers it.
+/// Mutation: the phase dispatching every catalogue operation that matches the context allowlist.
+#[tokio::test]
+async fn an_identified_case_with_no_offered_route_loads_no_context() {
+    let fx = setup("ctx-unoffered").await;
+    let o = orch(&fx, StaticProcedures).with_routes(Arc::new(NothingOffered));
+    insert_case(&fx, "CS-1", &current_design(&fx).await).await;
+    identify(&fx, "CS-1").await;
+    o.on_qualified(qualified(&request("CS-1"))).await.unwrap();
+    let cs = calls(&fx, "CS-1").await;
+    assert!(
+        cs.iter().all(|c| !is_ctx(c)),
+        "no context read without an offered route: {cs:?}"
+    );
+    assert!(
+        o.cases()
+            .customer_context_raw("CS-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// Counts every call; answers `out`.
 struct Rows {
     out: Value,

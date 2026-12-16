@@ -377,9 +377,10 @@ pub async fn route_prod(e: &TestEnv, f: &ContractJob) {
     .await;
 }
 
-/// What the orchestrator flows run in the test environment: `order.read` and `case.create` are routed (to the case
-/// queue; a fake runner answers every call, so the target is not exercised). The delivery operations are NOT routed:
-/// a delivery complaint on these routes hands over `not_offered` before any call, until a test offers them.
+/// What the orchestrator flows run in the test environment: `order.read`, the customer-list reads the context
+/// phase asks for (`order.list`, `payment.list`, `return.list`) and `case.create` are routed (to the case queue; a
+/// fake runner answers every call, so the target is not exercised). The delivery operations are NOT routed: a
+/// delivery complaint on these routes hands over `not_offered` before any call, until a test offers them.
 pub async fn route_test(e: &TestEnv, f: &ContractJob) {
     route(
         e,
@@ -387,6 +388,9 @@ pub async fn route_test(e: &TestEnv, f: &ContractJob) {
         "test",
         &[
             ("order", "read", "agent_cases"),
+            ("order", "list", "agent_cases"),
+            ("payment", "list", "agent_cases"),
+            ("return", "list", "agent_cases"),
             ("case", "create", "agent_cases"),
         ],
     )
