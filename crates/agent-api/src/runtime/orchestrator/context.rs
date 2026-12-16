@@ -125,6 +125,7 @@ impl<P: ProcedureSource> Orchestrator<P> {
         let (mut tx, job) = self.begin().await?;
         let mut candidates: Vec<String> =
             cc::CONTEXT_OPS.iter().map(|op| (*op).to_owned()).collect();
+        candidates.push(cc::PARTY_LOOKUP_OP.to_owned());
         for op in crate::runtime::resolve::record_ops() {
             if !candidates.iter().any(|c| c == op) {
                 candidates.push(op.to_owned());
