@@ -892,10 +892,12 @@ mod tests {
 
     #[tokio::test]
     async fn kind_searches_stay_within_the_strata_concurrency_budget() {
-        assert!(
-            CONCURRENCY * KIND_CONCURRENCY <= STRATA_QUERY_LIMIT,
-            "a grid may issue at most {STRATA_QUERY_LIMIT} concurrent strata queries"
-        );
+        const {
+            assert!(
+                CONCURRENCY * KIND_CONCURRENCY <= STRATA_QUERY_LIMIT,
+                "a grid may issue at most STRATA_QUERY_LIMIT concurrent strata queries"
+            );
+        }
         let kinds: Vec<(String, String)> = (0..8)
             .map(|i| ("support".to_string(), format!("k{i}")))
             .collect();
