@@ -41,6 +41,8 @@ pub struct MinterState {
     pub echo_bundle: Option<String>,
     /// The Keycloak token endpoint answers 500 while set.
     pub token_down: bool,
+    /// Delay before a bundle-token mint is handled (milliseconds): tests hold concurrent callers in flight.
+    pub mint_delay_ms: u64,
 }
 
 pub type Shared = Arc<Mutex<MinterState>>;
@@ -153,6 +155,13 @@ async fn bundle_token(
     Query(q): Query<HashMap<String, String>>,
     h: HeaderMap,
 ) -> Response {
+    let delay = s
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mint_delay_ms;
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     let mut g = s.lock().unwrap_or_else(PoisonError::into_inner);
     let bearer = h
         .get(header::AUTHORIZATION)

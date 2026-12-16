@@ -238,6 +238,36 @@ async fn a_mint_is_cached_until_expiry_minus_the_skew() {
 }
 
 #[tokio::test]
+async fn concurrent_cold_cache_callers_mint_one_token() {
+    let f = fx(true).await;
+    let m = f.e.state.bundle_minter.clone();
+    f.minter.lock().mint_delay_ms = 150;
+    let tenant = f.tenant;
+    let calls = (0..8).map(|_| {
+        let m = m.clone();
+        async move { m.mint(tenant, App::StrataRag).await.expect("mint") }
+    });
+    let results = futures_util::future::join_all(calls).await;
+    assert_eq!(
+        f.minter.mint_count(),
+        1,
+        "one mint for concurrent cold-cache callers of the same key"
+    );
+    assert_eq!(
+        f.minter.lock().client_token_calls,
+        1,
+        "the client token is fetched once too"
+    );
+    for r in &results {
+        assert_eq!(r.token.expose(), GOOD);
+        assert_eq!(r.licence_id, "lic-strata-rag");
+    }
+    // a later call still hits the cache
+    m.mint(tenant, App::StrataRag).await.unwrap();
+    assert_eq!(f.minter.mint_count(), 1);
+}
+
+#[tokio::test]
 async fn a_token_inside_the_skew_is_not_usable() {
     let f = fx(true).await;
     f.minter.lock().expires_in_secs = 20; // under the 30 s skew
