@@ -1,100 +1,152 @@
 # Wave 3 — website assistant (project delivery record)
 
-Project record for the website assistant path delivered 2026-12-14…15; part of the web-presence
-program ([README.md](README.md)), built on the Wave 1 site channel ([wave1-site-channel.md](wave1-site-channel.md)).
+Project record for the website assistant path, updated 2026-12-16 for the multi-tenant
+topology; part of the web-presence program ([README.md](README.md)), built on Wave 1
+([wave1-site-channel.md](wave1-site-channel.md)).
 
 ## Context and goal
 
-Visitors on `https://nonagentic.ai` chat through the public widget. Commercial enquiries must become
-conveyor CRM leads, support requests Frappe Helpdesk tickets with a two-way staff reply path, and
-safety gates must not block ordinary messages: one tenant, one job, five narrow tools, fail-closed.
+Three public sites each run a dedicated website assistant: `nonagentic.ai`,
+`raisemytickets.com` and `merqi.nl`. Each site has its own agent tenant, its own
+`website_chat` job, its own Conveyor CRM tenant/board and its own public widget key.
+Visitors chat through `https://chat.nonagentic.ai/webchat/widget.js`, turn questions
+into Conveyor CRM leads with attribution, and hand human requests to the CRM as a
+handover card. There is no Frappe Helpdesk ticket in the website-chat path: Frappe
+Helpdesk belongs to the RaiseMyTickets Demo only.
 
 ## User story
 
-As a visitor on `https://nonagentic.ai`, I want a commercial enquiry to be captured as a CRM lead
-(with contact and company) and a support question to reach the Helpdesk with staff replies back in
-the chat, so that sales never loses a prospect and support is not mixed into sales.
+As a visitor on a public site (`nonagentic.ai`, `raisemytickets.com` or `merqi.nl`),
+I want a commercial enquiry captured as a CRM lead on that site's own board and a
+request for a person recorded there as a handover card, with the page and campaign
+that brought me in, so that each site's sales pipeline is separate and nothing is
+mixed into another site's CRM.
 
 ## End-to-end architecture
 
 ```
-website widget (nonagentic.ai)
+website widget (site origin + public widget key)
   -> chat.nonagentic.ai webchat edge
-     POST /api/webchat/sessions {widget_key}
+     POST /api/webchat/sessions {widget_key, page_url?, referrer?}
      POST /api/webchat/messages {widget_key, visitor_id, message_id, messages:[{role,text}], stream?}
      GET  /api/webchat/conversations/{id}/messages?token=
-     SSE  /events, AG-UI /agui
-  -> agent platform tenant "Website Assistant" (abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441)
-     jobs website_chat, website_chat_validator; template job/website_chat_agent@v3
-     pins industry_dept/it_services/website_assistant@v17, job/website_chat_agent@v9
-     active release cfg-2026-12-15.15; activities: site_actions (commercial, contact details),
-     handover (explicit human request, non-commercial support)
-  -> MCP builtin surface (tenant template platform_mcp@3 -> system platform_mcp_prod, 5 operations)
-     crm_capture_lead, crm_add_note, crm_link_contact_company, ebook_request, helpdesk_create_ticket
-     -> conveyor CRM tenant "Website Assistant" (01a275e3-d71c-7353-ae23-d67b321fc2f0)
-        project WEBSITE-PROSPECTS, board "Board" (01a27934-3192-7c5c-b333-c94079861a6d)
-     -> Frappe Helpdesk (https://helpdesk.nonagentic.ai) + binding + signed webhooks
+     GET  /api/webchat/conversations/{id}/events?token=
+     POST /api/webchat/conversations/{id}/agui
+  -> one dedicated agent platform tenant per site, each with its own website_chat job
+     jobs website_chat; selection industry it_services, profile internal_it, channel chat,
+     areas faq + handover
+  -> MCP builtin surface (platform_mcp@3 -> system platform_mcp_prod)
+     nonagentic.ai: 4 operations — crm_capture_lead, crm_add_note,
+       crm_link_contact_company, ebook_request
+     raisemytickets.com / merqi.nl: 3 operations — crm_capture_lead, crm_add_note,
+       crm_link_contact_company
+     -> each site's own Conveyor CRM tenant + board (source=website_chat for leads,
+        source=website_chat_handover for handovers via crm_record_handover)
 ```
 
-**Edge and widget.** Widget at `https://chat.nonagentic.ai/webchat/widget.js`; allowed origins
-`https://nonagentic.ai`, `http://localhost:5173`.
+### Dedicated tenants and sites
 
-**Tenant and tools.** Tenant "Website Assistant" (UUID `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441`) runs
-`website_chat` and `website_chat_validator`; job template `job/website_chat_agent@v3`; pins include
-`industry_dept/it_services/website_assistant@v17` and `job/website_chat_agent@v9`. In
-`nonagenticai_mcp_server`, `AGENT_LICENCE_TOOLS = ["crm_capture_lead", "crm_add_note",
-"crm_link_contact_company", "ebook_request", "helpdesk_create_ticket"]`; order/delivery/CRM reads
-stay denied and care-bus is unchanged. Per-caller tenant routing uses `CONVEYOR_CRM_TENANTS`
-(mapped caller gets its own board/fields/bearer; fail-closed, no global fallback; unmapped callers
-unchanged; malformed config refuses startup).
+| site | agent tenant UUID | job UUID (`website_chat`) | conveyor tenant UUID | conveyor board UUID | widget key |
+|---|---|---|---|---|---|
+| `https://nonagentic.ai` | `01a27d3f-14d0-7071-9340-623d880bb12a` | `01a27d40-09b4-7835-ba62-6c10093177a4` | `01a275e3-d71c-7353-ae23-d67b321fc2f0` | `01a27934-3192-7c5c-b333-c94079861a6d` | `wk_rbxp6oszn6ah4ie4ze3qnd6i` |
+| `https://raisemytickets.com` | `01a27d9d-ef20-7585-8e01-49964ab2d32d` | `01a27d9f-3981-77e5-ba7c-9d366641424e` | `01a27d9f-60c3-7413-b929-a4664e54bf92` | `01a27da4-08e9-7fde-a6ac-5ec3c9e17218` | `wk_6znamm5lnkfygawxf2gzwcx3` |
+| `https://merqi.nl` | `01a27da6-ec40-712e-be2a-6ed91563e543` | `01a27da7-9969-72bc-a05d-de939984754a` | `01a27da9-1b86-71be-a64b-4441298f63b3` | `01a27dab-7548-78c7-a141-00b35c765155` | `wk_zh7hsazkvaof456tv5egr2hu` |
 
-**Conveyor CRM.** Tenant "Website Assistant", project `WEBSITE-PROSPECTS`, board "Board" with
-Intake and Archive lanes, text fields `source`, `email`, `company_name`, `conversation`,
-`next_action`, number field `D5`. `channels.policy_set` grants `cards.create`, `cards.comment`,
-`custom_fields.set_value`, `trace_links.create`. Process catalogue installed: 344 processes,
-`crm_lead.READY/DOING/QA/DONE` published. `crm_capture_lead` creates a `crm_lead` card plus
-linked `crm_contact` and `crm_company` cards, two traces, and sets `conversation`; source is
-`website_chat`; retries are idempotent; no capture happens without a real visitor email.
+All three jobs currently run release **`cfg-2026-12-16.10`** (live-verified
+2026-12-16). The widget keys are public embed identifiers; no secret is recorded here.
 
-**Helpdesk and handover.** `helpdesk_create_ticket` creates a Frappe HD Ticket on
-`https://helpdesk.nonagentic.ai` with the visitor email as `raised_by` and a
-`[conversation:carebus:conv-…]` marker. Job `website_chat` carries a helpdesk worker channel
-binding (kind `helpdesk`, side worker, label "Frappe Helpdesk (website assistant)", external_id
-`helpdesk.nonagentic.ai#website-assistant`; service user `agent-connector@nonagentic.ai`).
-Frappe webhooks: `agent-helpdesk-reply-website` (Communication after_insert, condition
-`doc.reference_doctype=="HD Ticket" and doc.sent_or_received=="Sent"`) and
-`agent-helpdesk-status-website` (HD Ticket on_update, `doc.has_value_changed("status")`),
-posting to `https://chat.nonagentic.ai/api/channels/helpdesk/webhook/<binding_id>`. A handover
-turn creates one HD Ticket keyed `custom_agent_key` = handover item id, subject
-`Handover HO-n: …`. A staff reply from a mapped member with `support_agent` arrives by signed
-webhook and appears in webchat history; Resolved resolves the handover, closes the case and emits
-CSAT. gitops PR `#5719` admitted the tenant to in-cluster Frappe egress (`CONNECTOR_PRIVATE_TARGETS`).
+**Edge and widget.** The widget is served at
+`https://chat.nonagentic.ai/webchat/widget.js`. Each site's binding admits its own
+origins: `https://nonagentic.ai` and `http://localhost:5173` for nonagentic.ai;
+`https://raisemytickets.com` and `https://www.raisemytickets.com` for
+raisemytickets.com; `https://merqi.nl` and `https://www.merqi.nl` for merqi.nl.
 
-**Surfaces and gates.** Per-job surface template overlay object `surface_template`; template
-`contact_card` (slots `name`, `email`, `company`; Card/Column/Text/Button action `contact_request`);
-template key regex `^[a-z][a-z0-9_]{0,63}$`; `surface.show` builtin routed to the prod builtin.
-Safety gates use provider `gates` bound to the tenant Laya provider (kind `laya`, "Laya gates
-(platform)") with models `jev-latest`, `laya-english`, `laya-multilingual`, `laya-preview`; a job
-override can disable, re-rule or re-threshold any gate.
+**Legacy dev/demo tenant.** Agent tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441`
+("NonAgentic") is dev/demo only. Its old website-chat binding
+(`wk_bgoiqpi2n2tmrr63hfzpmcx5`, env `test`) is disabled and no public site uses it.
+Jobs `site_author` and `site_author_msp` are archived; `site_authoring` is kept.
+The legacy `website_chat` / `website_chat_validator` jobs remain dev/demo only.
+
+**Tools and MCP.** Website chat calls the MCP builtin surface through tenant
+template `platform_mcp@3` and system `platform_mcp_prod`. `nonagentic.ai` exposes
+the four operations `crm_capture_lead`, `crm_add_note`, `crm_link_contact_company`
+and `ebook_request`; `raisemytickets.com` and `merqi.nl` expose the three operations
+`crm_capture_lead`, `crm_add_note` and `crm_link_contact_company`. `crm_capture_lead`
+creates a `crm_lead` card plus linked `crm_contact` and `crm_company` cards, two
+traces, and sets `source=website_chat`, `email`, `company_name`, `conversation` and
+the attribution fields; retries are idempotent and capture refuses a missing real
+visitor email. No website-chat operation targets Frappe Helpdesk.
+
+**Handover.** A handover (explicit human request or non-commercial support) records
+a CRM card on the site's own board through the MCP builtin `crm_record_handover`
+with source `website_chat_handover`; it does not create a Frappe Helpdesk ticket.
+Frappe Helpdesk remains a separate product surface for the RaiseMyTickets Demo.
+
+**Attribution.** The widget sends `page_url` and `referrer` when opening a webchat
+session. Migration `0283_webchat_session_attribution.sql` stores the normalised
+`landing_url`, `referrer_url`, `utm_source`, `utm_medium` and `utm_campaign` (and
+`utm_term` / `utm_content`) on `web_chat_session`. The runtime injects `origin`,
+`landing_page`, `referrer` and the `utm_*` values from the conversation's first
+web_chat_session into `crm_capture_lead` (declared inputs only; never model-chosen).
+Conversation export uses per-tenant tokens configured through
+`CONVERSATION_EXPORT_CONVEYOR_TOKENS` (JSON map keyed by conveyor tenant UUID),
+and the export metadata carries the same origin/landing/referrer/UTM values. All
+three Conveyor boards hold the attribution custom fields `origin`, `landing_page`,
+`referrer`, `utm_source`, `utm_medium` and `utm_campaign` (plus `source`, `email`,
+`company_name`, `conversation`, `next_action`).
+
+**Pins and templates.** The clean hierarchy for a job is only `base`,
+`industry/it_services`, the selected department (`industry_dept/it_services/…`) and
+the selected department's `base_dept` when it exists (`base_dept/rmt_web` for
+rmt_web, `base_dept/merqi_web` for merqi_web; none for website_assistant), plus the
+job layer. The job layers are `job/website_chat_agent@v12` (nonagentic.ai),
+`job/rmt_web_agent@v5` (raisemytickets.com) and `job/merqi_web_agent@v4` (merqi.nl);
+the selected department layers are `industry_dept/it_services/website_assistant@v19`,
+`industry_dept/it_services/rmt_web@v3` and `industry_dept/it_services/merqi_web@v3`.
+The earlier tag stack included sibling departments, unrelated `base_dept` families and
+the retired temporary `industry_dept/it_services/website_assistant_tmp@v1`; those
+contaminated pins (and the stale `jobs.template_layer`/`template_version` pointers)
+are being cleaned by cutting/adopting a clean job-layer tag through the normal release
+path, not by raw DB edits.
+
+**Surfaces and gates.** Per-job surface template overlay object `surface_template`;
+template `contact_card` (slots `name`, `email`, `company`; Card/Column/Text/Button
+action `contact_request`); template key regex `^[a-z][a-z0-9_]{0,63}$`; `surface.show`
+builtin routed to the prod builtin. Safety gates use provider `gates` bound to each
+tenant's Laya provider (`kind: laya`, model `laya-english` on all three). The GCREDS
+rule override is live on all three tenants:
+
+```json
+{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":null}
+```
+
+Safety gates `B1`, `B7`, `B8`, `B9`, `GEMERG`, `F3` and `F5` stay active.
 
 ## Accepted scenarios
 
 ```gherkin
+@verify=WSA-TENANT.1
+Scenario: each site has its own tenant, job, board and widget key
+  Given the three dedicated website tenants nonagentic.ai, raisemytickets.com and merqi.nl
+  When a visitor opens a session on each site's public widget key
+  Then the turn runs that site's own website_chat job and writes to that site's own Conveyor tenant
+  And the legacy NonAgentic dev tenant's disabled binding is not used
+
 @verify=WSA-CRM.1
-Scenario: a commercial enquiry captures a conveyor CRM lead
-  Given the website assistant on chat.nonagentic.ai and a visitor giving a real email
+Scenario: a commercial enquiry captures a CRM lead on the site's own board
+  Given a visitor on any of the three website tenants giving a real email
   When the visitor sends a commercial enquiry
-  Then one crm_lead card exists on the Website Assistant board with source=website_chat
+  Then one crm_lead card exists on that tenant's board with source=website_chat
   And linked crm_contact and crm_company cards, two traces and the conversation field are set
   And a retry of the same message_id creates no duplicate cards
 
 @verify=WSA-CRM.2
 Scenario: the CRM lead passes its READY gate end to end
-  Given a captured lead on the Website Assistant board
+  Given a captured lead on any website tenant's board
   When the crm_lead.READY gate runs
   Then evidence comments are added and human_approval is decided by a human member
   And post-gate the card moves to Active and the run succeeds
-  And the transcript is exported to the same tenant as two ordered turns
+  And the transcript is exported to the same Conveyor tenant as two ordered turns
 
 @verify=WSA-CRM.3
 Scenario: a multi-turn enquiry collects the missing email and company
@@ -104,78 +156,98 @@ Scenario: a multi-turn enquiry collects the missing email and company
   And once supplied, crm_capture_lead creates the lead, contact and company
 
 @verify=WSA-ROUTE.1
-Scenario: commercial and support wording take the right path
-  Given the live website assistant with the routing policy in its layer
+Scenario: commercial and handover wording take the right path
+  Given any live website assistant with the routing policy in its layers
   When a visitor sends an ordinary commercial enquiry
-  Then it routes to site_actions and crm_capture_lead, not to Handover
+  Then it routes to site_actions and crm_capture_lead, not to handover
   And no Frappe ticket is created
-  When a visitor sends a non-commercial support request
-  Then it reaches Handover and creates a Helpdesk ticket
+  When a visitor asks for a person or sends non-commercial support wording
+  Then it reaches handover and records a CRM card with source=website_chat_handover
+  And still no Frappe Helpdesk ticket is created
 
 @verify=WSA-HO.1
-Scenario: a handover turn creates one Helpdesk ticket keyed to the handover item
-  Given the website tenant has the helpdesk worker binding on website_chat and may reach the in-cluster Frappe
-  When a public webchat turn asks for a person with a visitor email
-  Then one HD Ticket exists with custom_agent_key equal to the handover item id, raised_by the visitor email (service user when anonymous), subject "Handover HO-n: ..." and the item facts plus excerpt in the description
+Scenario: a handover turn records one CRM card via crm_record_handover
+  Given a website tenant's job is mapped in conversation_export_target to its Conveyor tenant
+  When a public webchat turn requests a human
+  Then one CRM card exists on that site's board with source=website_chat_handover
+  And it carries the handover id, reason, visitor facts and a short transcript excerpt
+  And no Frappe Helpdesk ticket is created
 
-@verify=WSA-HO.2
-Scenario: a staff reply reaches the webchat history
-  Given a ticket from a handover and a mapped member with support_agent
-  When the staff member replies in Frappe Helpdesk
-  Then the signed webhook is accepted by agent-edge and webchat history shows the staff reply
+@verify=WSA-ATTR.1
+Scenario: website attribution is stored on the session and reaches the CRM lead
+  Given the widget opens a session with page_url and referrer on an allowed origin
+  When migration 0283 stores the session attribution and the assistant calls crm_capture_lead
+  Then landing_url, referrer_url and the UTM values are stored on web_chat_session
+  And the runtime injects origin, landing_page, referrer and utm_* into crm_capture_lead
+  And the Conveyor lead card carries the attribution custom fields
 
-@verify=WSA-HO.3
-Scenario: resolving the ticket closes the handover and requests CSAT
-  Given an open handover ticket
-  When the ticket status changes to Resolved
-  Then the handover is resolved, the case is closed and a CSAT request is emitted
-  And a repeated status webhook changes nothing
-
-@verify=WSA-HO.4
-Scenario: replay and scope stay safe
-  Given the website tenant's helpdesk binding and the existing tenants' bindings
-  When the same webchat message_id is replayed and another tenant's binding is inspected
-  Then no second ticket or handover item is created and the other tenant's binding is unchanged
+@verify=WSA-EXPORT.1
+Scenario: the conversation transcript exports to the site's own Conveyor tenant
+  Given per-tenant tokens in CONVERSATION_EXPORT_CONVEYOR_TOKENS and the job's conversation_export_target
+  When a conversation is exported to Conveyor
+  Then it lands in the matching site's Conveyor tenant with origin, landing_url, referrer_url and UTM meta
 
 @verify=WSA-SURFACE.1
 Scenario: the assistant shows the contact-card surface
   Given the contact_card template on the website_chat job
   When surface.show runs on a live turn
-  Then the outcome is ok and the contact card is delivered (pre-.15 release returned unknown_template)
+  Then the outcome is ok and the contact card is delivered
 
 @verify=WSA-GATE.1
-Scenario: a safety gate blocks ordinary sales wording only when misconfigured
-  Given gates unbound in releases .15/.14 and safety gate GCREDS answering no with confidence 0.0776
-  When the threshold is 0.6
-  Then the answer becomes unsure and the turn fails closed to handover
-  And a job override can disable, re-rule or re-threshold the gate via PUT /api/jobs/{job}/gates/{gate}/rule and /gates/{gate}/enabled
+Scenario: GCREDS fires only on an explicit yes with no confidence floor
+  Given the gates use provider Laya (laya-english) on all three tenants
+  And the GCREDS rule override fire_when=in, fire_values=["yes"], min_confidence=null is live on all three
+  When GCREDS answers no at low confidence on ordinary sales wording
+  Then the answer does not fire and the turn is not failed closed to handover
+  And safety gates B1, B7, B8, B9, GEMERG, F3 and F5 stay active
+
+@verify=WSA-RELEASE.1
+Scenario: all three website tenants run the current release
+  Given release cfg-2026-12-16.10
+  When each website_chat job's current release and selection are read
+  Then all three report current release cfg-2026-12-16.10 with no selection error
 ```
 
-## Measured evidence (UTC, 2026-12-15)
+## Measured evidence (UTC, 2026-12-16)
 
 | Scenario | Measurement and outcome |
 |---|---|
-| WSA-CRM.1 | Live lead capture on the Website Assistant board: `crm_lead` + linked `crm_contact` + `crm_company` + 2 traces + `conversation` field; source `website_chat`; retry with same message_id idempotent; capture refused without a real email |
-| WSA-CRM.2 | `crm_lead.READY` gate verified end to end: evidence comments, `human_approval` decided by the `conveyor-approver` human member, post-gate move to Active, run succeeded; transcript exported to the same tenant as 2 ordered turns |
+| WSA-TENANT.1 | Live agent platform tenants `nonagentic.ai`, `raisemytickets.com` and `merqi.nl` each have one `website_chat` job with an active `web_chat` prod binding for its own origin and public widget key (`wk_rbxp6oszn6ah4ie4ze3qnd6i`, `wk_6znamm5lnkfygawxf2gzwcx3`, `wk_zh7hsazkvaof456tv5egr2hu`); legacy `NonAgentic` binding is disabled and `site_author`/`site_author_msp` are archived, `site_authoring` active |
+| WSA-CRM.1 | On the three boards (`website-assistant`, `raisemytickets-web`, `merqi-web`), `crm_capture_lead` creates `crm_lead` + linked `crm_contact` + `crm_company` + 2 traces + `conversation` with `source=website_chat`, idempotent on the same `message_id`; every board holds the attribution fields `origin`, `landing_page`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign` |
+| WSA-CRM.2 | `crm_lead.READY` gate verified end to end on the original Website Assistant board: evidence comments, `human_approval` decided by the `conveyor-approver` human member, post-gate move to Active, run succeeded; transcript exported to the same Conveyor tenant as 2 ordered turns |
 | WSA-CRM.3 | Live multi-turn proof: name-only turn asks for email/company without capture; follow-up creates lead + contact + company |
-| WSA-ROUTE.1 | Issue `#143` closed 2026-12-15 15:47Z; live proof routed commercial enquiry to `site_actions` + `crm_capture_lead` with no Frappe ticket; non-commercial support still reached Handover/Helpdesk; policy/escalation/format updated in both `website_assistant` and `job/website_chat_agent` layers |
-| WSA-HO.1…4 | Issue `#140` closed 2026-12-15 15:24Z; WSA-HO.1…4 PASS measured 15:16–15:18Z: handover turn HO-16 -> HD Ticket keyed `custom_agent_key=HO-16` (raised_by service user for an anonymous visitor; email in excerpt), staff reply via signed webhook into webchat, Resolved -> handover resolved/case closed/CSAT, same-message replay returned duplicate with no second ticket and other tenant bindings unchanged |
-| WSA-SURFACE.1 | Live turn 16:08Z returned outcome `ok` with `contact_card`; earlier `unknown_template` at 15:22Z was on the pre-.15 release |
-| WSA-GATE.1 | Releases .15/.14 unbound gates; GCREDS answered `no` confidence 0.0776 < 0.6 -> unsure -> fail-closed handover on an ordinary sales message (verdict rows 15:36Z). PR `#142` merged: `PUT /api/jobs/{job}/gates/{gate}/rule` and `/gates/{gate}/enabled` disable/re-rule/re-threshold any gate. Gates use re-bound in the draft at 16:10Z (HTTP 200); the GCREDS `min_confidence: null` override returned 409 `safety_gate` against the pre-#142 image and is pending rollout |
+| WSA-ROUTE.1 | Routing policy in the `website_assistant`, `rmt_web` and `merqi_web` layers: commercial enquiry routes to `site_actions` + `crm_capture_lead`; handover/support routes to handover, which records a CRM card with `source=website_chat_handover` via `crm_record_handover`; no Frappe Helpdesk ticket is created by website chat |
+| WSA-HO.1 | Every handover converges on `handover::notify_workers`; for jobs mapped in `conversation_export_target` it calls the MCP builtin `crm_record_handover` with source `website_chat_handover`, handover id, reason, visitor facts and a short transcript excerpt; unmapped jobs never write to a CRM |
+| WSA-ATTR.1 | Widget sends `page_url` and `referrer` on session create; migration `0283` stores normalised `landing_url`, `referrer_url`, `utm_source`, `utm_medium`, `utm_campaign`; runtime injects `origin`, `landing_page`, `referrer` and `utm_*` into `crm_capture_lead` from the first `web_chat_session` (declared inputs only, model values dropped) |
+| WSA-EXPORT.1 | Conversation export reads per-tenant bearer tokens from `CONVERSATION_EXPORT_CONVEYOR_TOKENS` (keyed by conveyor tenant UUID) and includes origin/landing_url/referrer_url/UTM keys in the Conveyor conversation meta |
+| WSA-SURFACE.1 | Live turn returned outcome `ok` with `contact_card`; earlier `unknown_template` was on a pre-.15 release |
+| WSA-GATE.1 | Live on all three tenants: `gates` use bound to a `laya` provider with model `laya-english`; GCREDS rule `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":null}` is live on all three; safety gates B1/B7/B8/B9/GEMERG/F3/F5 enabled |
+| WSA-RELEASE.1 | `GET /api/jobs/website_chat` reports current release `cfg-2026-12-16.10` on all three tenants, each with selection `industry=it_services`, profile `internal_it`, channel `chat`, areas `faq` + `handover`, and no selection error |
 
-Supporting merges: `nonagenticai_mcp_server` `#48`/PR `#49`, `#50`/PR `#51`, `#52`/PR `#53`
-(conveyor tests 954 passed, 0 failed at PR `#51`); gitops `#5708`, `#5712`, `#5713`, `#5716`,
-`#5719`; conveyor `#2383`/PR `#2577` merged 2026-12-15 14:13Z.
+Supporting merge history is recorded in the agent, `nonagenticai_mcp_server`, conveyor
+and gitops repositories; the live facts above were read from the agent platform API
+and the Conveyor boards on 2026-12-16.
 
 ## Open items
 
-- **agent `#139` / PR `#141`** — migration 282 checksum restore to applied bytes; required before the fixed agent-api image (with PR `#142` gate controls) can roll.
-- **agent `#144`** — safety-gate re-enable: re-bind gates, apply the job override GCREDS `min_confidence: null`, publish release.
-- **Edge timeout** — `POST /api/internal/channel/inbound` returned 503 after the 100 s `runtime_reply_timeout` at 13:08Z/13:11Z; observed, not part of this unit.
-- **Inert test systems / cleanup** — temporary `platform_mcp_v2`/`v3` systems remain (env test; no DELETE route); HO-1…HO-15 resolved, synthetic cards in Archive, Frappe tickets 0047–0049 removed.
+- **Pin cleanup rollout** — close the remaining contaminated pins (sibling
+  departments, unrelated `base_dept/*`, retired
+  `industry_dept/it_services/website_assistant_tmp@v1`) and refresh stale
+  `jobs.template_layer`/`template_version` pointers by tagging each job layer on the
+  cleaned stack and cutting/applying/adopting the new tag on the three jobs. The
+  `stack_for` hierarchy filter, adoption reconciliation and apply pointer update are
+  delivered in the follow-up agent PR.
+- **conversation_export_target coverage** — confirm every website job has its own
+  mapping row to its Conveyor tenant (nonagentic.ai is mapped; verify
+  raisemytickets.com and merqi.nl before claiming export for them).
+- **Inert legacy test systems / cleanup** — old temporary `platform_mcp_v2`/`v3`
+  systems in the legacy dev tenant remain inert test rows; the legacy NonAgentic
+  binding stays disabled.
 
 ## Out of scope
 
-- Per-tenant Helpdesk credentials beyond the existing `website-assistant` binding.
+- Frappe Helpdesk for website chat: website chat has no helpdesk path. Frappe
+  Helpdesk is only the RaiseMyTickets Demo surface.
+- Per-tenant Helpdesk credentials and webhooks for website chat.
 - `early_access_request` (dark by owner decision).
-- Other tenants, and any change to care-bus, order, delivery or CRM-read tool permissions.
+- Any change to care-bus, order, delivery or CRM-read tool permissions.

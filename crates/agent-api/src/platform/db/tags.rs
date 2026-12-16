@@ -1,9 +1,10 @@
 //! Family tags (`layer_tag` + `layer_tag_row`, migration 0041; plan B6-3, B6-4, B6-5): tagging a family, its
 //! stack, the content hash, and the tag readers. `tag_family` also runs the `job_template_tag` projection
 //! (crate::platform::templates, Ruling 17) under the family lock.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use agent_model::layer::Scope;
+use agent_model::compile::Selection;
+use agent_model::layer::{LayerKey, Scope};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::layers::{self, LAYER_COLUMNS, Layer};
-use super::lock_family;
 use super::rows::KeyedRow;
+use super::{corrupt, lock_family};
 use crate::audit::{self, Actor, PlatformEvent};
 use crate::error::{ApiError, ApiResult};
 use crate::platform::hooks::GeneratorGuard;
@@ -60,30 +61,119 @@ pub async fn latest_tags(conn: &mut PgConnection) -> ApiResult<BTreeMap<String, 
 }
 
 /// The families `head` composes on, bottom up, each at its latest non-provisional tag (B6-4; port of the web
-/// `layerStack` / `composesUnder`): base and every base_dept head (D116) under everything above them, and the
-/// industry and industry_dept heads of the head's industry (a job head's industry is its `template_selection.industry`) under a higher scope. Families
-/// with no tag yet are left out; the head itself never is in it.
+/// `layerStack` / `composesUnder`), restricted to the selection's hierarchy:
+///
+/// - `base`;
+/// - the selected `industry/<industry>`;
+/// - for each selected department (`industry_dept/<i>/<d>`): that department and, if it exists, the
+///   `base_dept/<a>` of its archetype (`<d>`, or the department layer's `extends` `<a>`).
+///
+/// Sibling departments and unrelated `base_dept` families never enter a stack (a retired temporary department
+/// is no exception: it is included only when the selection actually names it). Families with no tag yet are
+/// left out; the head itself never is in it.
 pub async fn stack_for(conn: &mut PgConnection, head: &Layer) -> ApiResult<Vec<StackEntry>> {
-    let rank = head.parsed_scope()?.rank();
-    let industry = head.template_industry();
     let latest = latest_tags(&mut *conn).await?;
     let heads = sqlx::query_as::<_, Layer>(sqlx::AssertSqlSafe(format!(
         "SELECT {LAYER_COLUMNS} FROM layer WHERE family = key ORDER BY key"
     )))
     .fetch_all(&mut *conn)
     .await?;
-    let mut below: Vec<(u8, String, i32)> = Vec::new();
-    for h in &heads {
-        let scope = h.parsed_scope()?;
-        // D116 (S2): base and every base_dept head compose under a higher head whatever its industry; an
-        // industry head ranks below base_dept, so it never stacks one.
-        let under = scope.rank() < rank
-            && (matches!(scope, Scope::Base | Scope::BaseDept)
-                || (h.template_industry().is_some() && h.template_industry() == industry));
-        if under && let Some(v) = latest.get(&h.key) {
-            below.push((scope.rank(), h.key.clone(), *v));
+    stack_entries(head, &heads, &latest)
+}
+
+/// The industry and selected department layer keys a template head composes with.
+fn head_hierarchy(head: &Layer) -> ApiResult<(Option<String>, Vec<String>)> {
+    match head.parsed_scope()? {
+        Scope::Job => match head.template_selection.as_ref().filter(|v| !v.is_null()) {
+            Some(v) => {
+                let sel: Selection = serde_json::from_value(v.clone()).map_err(|e| {
+                    corrupt(format!(
+                        "layer {} has an unreadable template_selection: {e}",
+                        head.key
+                    ))
+                })?;
+                Ok((
+                    (!sel.industry.is_empty()).then_some(sel.industry),
+                    sel.departments,
+                ))
+            }
+            None => Ok((head.template_industry().map(str::to_owned), Vec::new())),
+        },
+        Scope::IndustryDept => Ok((head.industry.clone(), vec![head.key.clone()])),
+        Scope::Industry => Ok((head.industry.clone(), Vec::new())),
+        Scope::Base | Scope::BaseDept | Scope::Profile => Ok((None, Vec::new())),
+    }
+}
+
+/// Pure [`stack_for`] over the platform's head rows and latest tag versions.
+fn stack_entries(
+    head: &Layer,
+    heads: &[Layer],
+    latest: &BTreeMap<String, i32>,
+) -> ApiResult<Vec<StackEntry>> {
+    let rank = head.parsed_scope()?.rank();
+    let (industry, departments) = head_hierarchy(head)?;
+    let by_key: BTreeMap<&str, &Layer> = heads.iter().map(|h| (h.key.as_str(), h)).collect();
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut include = |family: &str, scope: Scope, selected: &mut BTreeSet<String>| {
+        let Some(layer) = by_key.get(family) else {
+            return;
+        };
+        if layer.parsed_scope().ok() == Some(scope)
+            && scope.rank() < rank
+            && latest.contains_key(family)
+        {
+            selected.insert(family.to_owned());
+        }
+    };
+    include("base", Scope::Base, &mut selected);
+    if let Some(industry) = industry.as_deref() {
+        include(
+            &format!("industry/{industry}"),
+            Scope::Industry,
+            &mut selected,
+        );
+    }
+    for dept_key in &departments {
+        let Ok(dept) = LayerKey::parse_label(dept_key) else {
+            continue;
+        };
+        if dept.scope != Scope::IndustryDept {
+            continue;
+        }
+        if let Some(selected_industry) = industry.as_deref()
+            && dept.industry.as_deref() != Some(selected_industry)
+        {
+            continue;
+        }
+        let Some(name) = dept.department.as_deref() else {
+            continue;
+        };
+        include(dept_key, Scope::IndustryDept, &mut selected);
+        let mut archetypes: BTreeSet<String> = BTreeSet::new();
+        archetypes.insert(name.to_owned());
+        if let Some(layer) = by_key.get(dept_key.as_str())
+            && let Some(extends) = layer.extends.as_deref().map(str::trim)
+            && !extends.is_empty()
+        {
+            archetypes.insert(extends.to_owned());
+        }
+        for archetype in archetypes {
+            include(
+                &format!("base_dept/{archetype}"),
+                Scope::BaseDept,
+                &mut selected,
+            );
         }
     }
+    let mut below: Vec<(u8, String, i32)> = selected
+        .into_iter()
+        .filter_map(|layer| {
+            let scope = by_key.get(layer.as_str())?.parsed_scope().ok()?;
+            let version = *latest.get(&layer)?;
+            Some((scope.rank(), layer, version))
+        })
+        .collect();
     below.sort();
     Ok(below
         .into_iter()
@@ -309,6 +399,231 @@ mod tests {
             op: op.into(),
             fields_hash: agent_model::canonical::fields_hash(fields),
         }
+    }
+
+    fn head(
+        key: &str,
+        scope: &str,
+        industry: Option<&str>,
+        department: Option<&str>,
+        extends: Option<&str>,
+        selection: Option<Value>,
+    ) -> Layer {
+        Layer {
+            id: Uuid::nil(),
+            key: key.to_owned(),
+            scope: scope.to_owned(),
+            industry: industry.map(str::to_owned),
+            department: department.map(str::to_owned),
+            job: None,
+            rule: None,
+            dimension_key: None,
+            dimension_value: None,
+            region: None,
+            family: key.to_owned(),
+            label: None,
+            rollout_wave: None,
+            wave_label: None,
+            extends: extends.map(str::to_owned),
+            areas: Vec::new(),
+            template_selection: selection,
+            created_at: Utc::now(),
+            retired_at: None,
+        }
+    }
+
+    fn hierarchy_fixture() -> (Vec<Layer>, BTreeMap<String, i32>) {
+        let heads = vec![
+            head("base", "base", None, None, None, None),
+            head(
+                "industry/it_services",
+                "industry",
+                Some("it_services"),
+                None,
+                None,
+                None,
+            ),
+            head(
+                "industry/retail",
+                "industry",
+                Some("retail"),
+                None,
+                None,
+                None,
+            ),
+            head(
+                "base_dept/billing",
+                "base_dept",
+                None,
+                Some("billing"),
+                None,
+                None,
+            ),
+            head(
+                "base_dept/merqi_web",
+                "base_dept",
+                None,
+                Some("merqi_web"),
+                None,
+                None,
+            ),
+            head(
+                "base_dept/rmt_web",
+                "base_dept",
+                None,
+                Some("rmt_web"),
+                None,
+                None,
+            ),
+            head(
+                "industry_dept/it_services/website_assistant",
+                "industry_dept",
+                Some("it_services"),
+                Some("website_assistant"),
+                None,
+                None,
+            ),
+            head(
+                "industry_dept/it_services/website_assistant_tmp",
+                "industry_dept",
+                Some("it_services"),
+                Some("website_assistant_tmp"),
+                None,
+                None,
+            ),
+            head(
+                "industry_dept/it_services/rmt_web",
+                "industry_dept",
+                Some("it_services"),
+                Some("rmt_web"),
+                None,
+                None,
+            ),
+            head(
+                "industry_dept/it_services/merqi_web",
+                "industry_dept",
+                Some("it_services"),
+                Some("merqi_web"),
+                None,
+                None,
+            ),
+            head(
+                "industry_dept/it_services/msp_demo",
+                "industry_dept",
+                Some("it_services"),
+                Some("msp_demo"),
+                None,
+                None,
+            ),
+            head(
+                "job/website_chat_agent",
+                "job",
+                None,
+                None,
+                None,
+                Some(json!({
+                    "industry": "it_services",
+                    "departments": ["industry_dept/it_services/website_assistant"],
+                    "profile": null,
+                })),
+            ),
+            head(
+                "job/rmt_web_agent",
+                "job",
+                None,
+                None,
+                None,
+                Some(json!({
+                    "industry": "it_services",
+                    "departments": ["industry_dept/it_services/rmt_web"],
+                    "profile": null,
+                })),
+            ),
+            head(
+                "job/merqi_web_agent",
+                "job",
+                None,
+                None,
+                None,
+                Some(json!({
+                    "industry": "it_services",
+                    "departments": ["industry_dept/it_services/merqi_web"],
+                    "profile": null,
+                })),
+            ),
+        ];
+        let latest: BTreeMap<String, i32> = heads
+            .iter()
+            .map(|h| (h.key.clone(), 1))
+            .chain([
+                ("base".to_owned(), 28),
+                ("industry/it_services".to_owned(), 2),
+            ])
+            .collect();
+        (heads, latest)
+    }
+
+    fn stack_keys(head: &Layer, heads: &[Layer], latest: &BTreeMap<String, i32>) -> Vec<String> {
+        stack_entries(head, heads, latest)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.layer)
+            .collect()
+    }
+
+    #[test]
+    fn stack_keeps_only_the_selected_hierarchy() {
+        let (mut heads, latest) = hierarchy_fixture();
+        // a retired layer is never stacked unless the selection names it
+        if let Some(tmp) = heads
+            .iter_mut()
+            .find(|h| h.key == "industry_dept/it_services/website_assistant_tmp")
+        {
+            tmp.retired_at = Some(Utc::now());
+        }
+        let job = |key: &str| {
+            heads
+                .iter()
+                .find(|h| h.key == key)
+                .expect("fixture job head")
+                .clone()
+        };
+
+        assert_eq!(
+            stack_keys(&job("job/website_chat_agent"), &heads, &latest),
+            [
+                "base",
+                "industry/it_services",
+                "industry_dept/it_services/website_assistant",
+            ]
+        );
+        assert_eq!(
+            stack_keys(&job("job/rmt_web_agent"), &heads, &latest),
+            [
+                "base",
+                "industry/it_services",
+                "base_dept/rmt_web",
+                "industry_dept/it_services/rmt_web",
+            ]
+        );
+        assert_eq!(
+            stack_keys(&job("job/merqi_web_agent"), &heads, &latest),
+            [
+                "base",
+                "industry/it_services",
+                "base_dept/merqi_web",
+                "industry_dept/it_services/merqi_web",
+            ]
+        );
+        // a department head stacks base + its industry + its own base_dept, never a sibling or itself
+        let dept = heads
+            .iter()
+            .find(|h| h.key == "industry_dept/it_services/rmt_web")
+            .unwrap();
+        assert_eq!(
+            stack_keys(dept, &heads, &latest),
+            ["base", "industry/it_services", "base_dept/rmt_web",]
+        );
     }
 
     #[test]

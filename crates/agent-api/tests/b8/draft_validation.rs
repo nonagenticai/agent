@@ -270,8 +270,8 @@ async fn add_cards(x: &Fx, cards: &[(&str, Vec<Value>)]) {
     .await
     .expect("tag the family");
     tx.commit().await.unwrap();
-    // re-pin to the new tag's own stack (`stack_rule`: base and every base_dept head under the family, D116), which
-    // the compile requires of a template cut after the base departments; pins the new stack does not name are kept.
+    // re-pin to the new tag's own stack (base, the selected industry and department, and its base_dept if it
+    // exists); pins the new stack does not name are kept.
     // The family is no `job_template_tag` (the job family specialises the department), so the cut is read from the
     // tag itself: its stack plus the family at the new version
     let mut cut: Vec<TemplatePin> = serde_json::from_value(tag.stack.clone()).unwrap();

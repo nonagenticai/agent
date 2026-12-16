@@ -48,10 +48,11 @@
 //! canonical JSON of `{selection, pins, revision}`. Arrays keep their order (the bundle echoes the selection's
 //! channel and region order). `revision` = [`COMPILER_REVISION`] + the platform store's row, layer and tag counts:
 //! rows are append-only and tags immutable, so any store change that can alter a compile changes the key.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use agent_model::compile::{self as model, Items, Selection};
+use agent_model::compile::{self as model, Items, Selection, parse_department};
+use agent_model::layer::{LayerKey, Scope};
 use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -230,13 +231,17 @@ pub async fn run_pins_adopted(
 
 /// The pins a cut compiles (fixture `adoptedPins` + B6 §4): every family in `adopt` moves to its newest tag
 /// (`compiler.latest_tags`), and each adopted tag brings the stack it was cut on (a stack entry raises a lower pin
-/// of its family or adds a missing family; it never lowers a pin). Refusals: 422 `unknown_layer` (the job does not
-/// pin it), 409 `nothing_to_adopt` (already the newest tag). Empty `adopt` returns `pins` unchanged.
+/// of its family or adds a missing family; it never lowers a pin). When a job-layer tag is adopted, the resulting
+/// pins are reconciled to `selection`'s hierarchy so a contaminated job (sibling departments, unrelated
+/// `base_dept/*` families, retired non-selected layers) is repaired through the normal cut path.
+/// Refusals: 422 `unknown_layer` (the job does not pin it), 409 `nothing_to_adopt` (already the newest tag). Empty
+/// `adopt` returns `pins` unchanged.
 pub async fn adopted_pins(
     c: &mut PgConnection,
     compiler: &dyn TemplateCompiler,
     pins: &[TemplatePin],
     adopt: &[String],
+    selection: &Selection,
 ) -> ApiResult<Vec<TemplatePin>> {
     let mut want: Vec<&str> = Vec::new();
     for l in adopt {
@@ -262,34 +267,129 @@ pub async fn adopted_pins(
             ));
         }
     }
+    let adopted: Vec<TemplatePin> = pins
+        .iter()
+        .filter(|p| want.contains(&p.layer.as_str()))
+        .map(|p| TemplatePin {
+            layer: p.layer.clone(),
+            version: latest.get(&p.layer).copied().unwrap_or(p.version),
+        })
+        .collect();
+    let mut stacks: BTreeMap<String, Vec<TemplatePin>> = BTreeMap::new();
+    for a in &adopted {
+        stacks.insert(a.layer.clone(), compiler.stack(&mut *c, a).await?);
+    }
+    let department_extends = if want.iter().any(|l| l.starts_with("job/")) {
+        selected_department_extends(&mut *c, selection).await?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(apply_adopted_pins(
+        pins,
+        &want,
+        &latest,
+        &stacks,
+        Some(selection),
+        &department_extends,
+    ))
+}
+
+/// The `extends` archetype of each selected department layer, by layer key.
+async fn selected_department_extends(
+    c: &mut PgConnection,
+    selection: &Selection,
+) -> ApiResult<BTreeMap<String, String>> {
+    if selection.departments.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT key, extends FROM layer WHERE key = ANY($1)")
+            .bind(&selection.departments)
+            .fetch_all(&mut *c)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(key, extends)| {
+            extends
+                .map(|e| e.trim().to_owned())
+                .filter(|e| !e.is_empty())
+                .map(|e| (key, e))
+        })
+        .collect())
+}
+
+/// The pins a job-layer adoption keeps: only `selection`'s legitimate hierarchy families (`base`, its
+/// `industry/<i>`, each selected department's `industry_dept` and existing `base_dept` archetype, and the
+/// `job/*` family), plus families the layer grammar cannot classify or scopes that are not template hierarchy
+/// members (profiles, unknown families) so legitimate pins the platform still needs are preserved.
+pub fn reconcile_pins_for_selection(
+    pins: &[TemplatePin],
+    selection: &Selection,
+    department_extends: &BTreeMap<String, String>,
+) -> Vec<TemplatePin> {
+    let industry = format!("industry/{}", selection.industry);
+    let mut base_depts: BTreeSet<String> = BTreeSet::new();
+    for dept in &selection.departments {
+        if let Some((_, name)) = parse_department(dept) {
+            base_depts.insert(format!("base_dept/{name}"));
+        }
+        if let Some(archetype) = department_extends.get(dept)
+            && !archetype.trim().is_empty()
+        {
+            base_depts.insert(format!("base_dept/{}", archetype.trim()));
+        }
+    }
+    pins.iter()
+        .filter(|p| match LayerKey::parse_label(&p.layer) {
+            Ok(k) => match k.scope {
+                Scope::Industry => p.layer == industry,
+                Scope::IndustryDept => selection.departments.contains(&p.layer),
+                Scope::BaseDept => base_depts.contains(&p.layer),
+                _ => true,
+            },
+            Err(_) => true,
+        })
+        .cloned()
+        .collect()
+}
+
+/// Pure core of [`adopted_pins`]: raise adopted versions, union each adopted tag's stack (raising an existing pin
+/// or adding a missing family; never lowering), then reconcile a job-layer adoption to `selection`'s hierarchy.
+fn apply_adopted_pins(
+    pins: &[TemplatePin],
+    want: &[&str],
+    latest: &BTreeMap<String, i32>,
+    stacks: &BTreeMap<String, Vec<TemplatePin>>,
+    selection: Option<&Selection>,
+    department_extends: &BTreeMap<String, String>,
+) -> Vec<TemplatePin> {
     let mut out: Vec<TemplatePin> = pins
         .iter()
-        .map(|p| {
-            let version = if want.contains(&p.layer.as_str()) {
+        .map(|p| TemplatePin {
+            layer: p.layer.clone(),
+            version: if want.contains(&p.layer.as_str()) {
                 latest.get(&p.layer).copied().unwrap_or(p.version)
             } else {
                 p.version
-            };
-            TemplatePin {
-                layer: p.layer.clone(),
-                version,
-            }
+            },
         })
         .collect();
-    let adopted: Vec<TemplatePin> = out
-        .iter()
-        .filter(|p| want.contains(&p.layer.as_str()))
-        .cloned()
-        .collect();
-    for a in &adopted {
-        for s in compiler.stack(&mut *c, a).await? {
-            match out.iter_mut().find(|p| p.layer == s.layer) {
-                Some(p) => p.version = p.version.max(s.version),
-                None => out.push(s),
+    for a in want {
+        if let Some(stack) = stacks.get(*a) {
+            for s in stack {
+                match out.iter_mut().find(|p| p.layer == s.layer) {
+                    Some(p) => p.version = p.version.max(s.version),
+                    None => out.push(s.clone()),
+                }
             }
         }
     }
-    Ok(out)
+    if want.iter().any(|l| l.starts_with("job/"))
+        && let Some(sel) = selection
+    {
+        out = reconcile_pins_for_selection(&out, sel, department_extends);
+    }
+    out
 }
 
 // ---- selection checks (fixture `invalidSelection` / `selectionError`) --------------------------------------------
@@ -1318,6 +1418,115 @@ mod tests {
         assert_eq!(job_key(&pins), Some("customer_care_agent"));
         assert_eq!(job_template_version(&pins[..1]), 0);
         assert_eq!(job_key(&pins[..1]), None);
+    }
+
+    fn selection(industry: &str, departments: &[&str]) -> Selection {
+        Selection {
+            industry: industry.to_owned(),
+            departments: departments.iter().map(|d| (*d).to_owned()).collect(),
+            ..Selection::default()
+        }
+    }
+
+    fn pins_sorted(mut pins: Vec<TemplatePin>) -> Vec<(String, i32)> {
+        pins.sort_by(|a, b| a.layer.cmp(&b.layer));
+        pins.into_iter().map(|p| (p.layer, p.version)).collect()
+    }
+
+    /// A contaminated job pin list adopted to a clean job-layer tag reconciles to the selected hierarchy only:
+    /// sibling departments, unrelated base_dept families and the retired temporary department are dropped, while
+    /// base, the selected industry, the selected department and the job layer remain at the adopted/raised versions.
+    #[test]
+    fn adopting_a_clean_job_tag_cleans_contaminated_pins() {
+        let contaminated = vec![
+            pin("base", 28),
+            pin("industry/it_services", 2),
+            pin("base_dept/billing", 4),
+            pin("base_dept/customer_service", 1),
+            pin("base_dept/rmt_web", 1),
+            pin("industry_dept/it_services/devops", 6),
+            pin("industry_dept/it_services/rmt_web", 3),
+            pin("industry_dept/it_services/website_assistant", 19),
+            pin("industry_dept/it_services/website_assistant_tmp", 1),
+            pin("job/website_chat_agent", 9),
+        ];
+        let latest = BTreeMap::from([
+            ("job/website_chat_agent".to_owned(), 13),
+            ("base".to_owned(), 28),
+            ("industry/it_services".to_owned(), 2),
+        ]);
+        let clean_stack = vec![
+            pin("base", 28),
+            pin("industry/it_services", 2),
+            pin("industry_dept/it_services/website_assistant", 20),
+        ];
+        let stacks = BTreeMap::from([("job/website_chat_agent".to_owned(), clean_stack)]);
+        let sel = selection(
+            "it_services",
+            &["industry_dept/it_services/website_assistant"],
+        );
+        let out = apply_adopted_pins(
+            &contaminated,
+            &["job/website_chat_agent"],
+            &latest,
+            &stacks,
+            Some(&sel),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            pins_sorted(out),
+            vec![
+                ("base".to_owned(), 28),
+                ("industry/it_services".to_owned(), 2),
+                ("industry_dept/it_services/website_assistant".to_owned(), 20),
+                ("job/website_chat_agent".to_owned(), 13),
+            ]
+        );
+    }
+
+    /// A selected department that has a base_dept family keeps it through adoption; a sibling's base_dept does not.
+    #[test]
+    fn adopting_a_clean_job_tag_keeps_only_the_selected_base_dept() {
+        let contaminated = vec![
+            pin("base", 28),
+            pin("industry/it_services", 2),
+            pin("base_dept/rmt_web", 1),
+            pin("base_dept/merqi_web", 1),
+            pin("industry_dept/it_services/merqi_web", 3),
+            pin("industry_dept/it_services/rmt_web", 3),
+            pin("job/rmt_web_agent", 2),
+        ];
+        let latest = BTreeMap::from([
+            ("job/rmt_web_agent".to_owned(), 6),
+            ("base".to_owned(), 28),
+            ("industry/it_services".to_owned(), 2),
+        ]);
+        let clean_stack = vec![
+            pin("base", 28),
+            pin("industry/it_services", 2),
+            pin("base_dept/rmt_web", 1),
+            pin("industry_dept/it_services/rmt_web", 4),
+        ];
+        let stacks = BTreeMap::from([("job/rmt_web_agent".to_owned(), clean_stack)]);
+        let sel = selection("it_services", &["industry_dept/it_services/rmt_web"]);
+        let out = apply_adopted_pins(
+            &contaminated,
+            &["job/rmt_web_agent"],
+            &latest,
+            &stacks,
+            Some(&sel),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            pins_sorted(out),
+            vec![
+                ("base".to_owned(), 28),
+                ("base_dept/rmt_web".to_owned(), 1),
+                ("industry/it_services".to_owned(), 2),
+                ("industry_dept/it_services/rmt_web".to_owned(), 4),
+                ("job/rmt_web_agent".to_owned(), 6),
+            ]
+        );
     }
 
     /// A slot the `rule_slot` kind accepts (its defaulted `inputs`, `values` and value `hint` left out) reads as a

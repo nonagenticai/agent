@@ -358,6 +358,83 @@ async fn change_saved_after_cut_survives_apply() {
     assert!(rows.iter().all(|p| p.key != "setting:stance"), "{rows:?}");
 }
 
+/// Adopting a newer job-layer tag and applying the release moves the stored `jobs.template_layer` /
+/// `template_version` pointer with the adopted pin, so the job board's template display and `newer` comparison do
+/// not stay on the old pointer.
+#[tokio::test]
+async fn adopting_a_newer_job_tag_updates_the_pointer_after_apply() {
+    let (e, f, tok) = setup().await;
+    let at = put_target(&e.app, &f, &tok).await;
+    let (before_layer, before_version): (Option<String>, Option<i32>) =
+        sqlx::query_as("SELECT template_layer, template_version FROM jobs WHERE id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(before_layer.as_deref(), Some("job/customer_care_agent"));
+    let current = before_version.expect("the created job has a template pointer");
+    let newer = current + 1;
+    let mut tx = e.owner.begin().await.unwrap();
+    let inserted = sqlx::query(
+        "INSERT INTO layer_tag (family, version, content_hash, note, provisional, stack, tagged_by) \
+         SELECT family, $2, content_hash, 'adopt test', false, stack, 'test' FROM layer_tag \
+          WHERE family = $1 AND version = $3",
+    )
+    .bind("job/customer_care_agent")
+    .bind(newer)
+    .bind(current)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 1, "the current job tag exists");
+    sqlx::query(
+        "INSERT INTO layer_tag_row (family, version, row_id) \
+         SELECT family, $2, row_id FROM layer_tag_row WHERE family = $1 AND version = $3",
+    )
+    .bind("job/customer_care_agent")
+    .bind(newer)
+    .bind(current)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let (s, b) = design_contract::approve_cut(
+        &e.app,
+        &f,
+        &tok,
+        json!({
+            "apply": true,
+            "selection_seen_at": at,
+            "adopt_pins": ["job/customer_care_agent"],
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let release_id = b["release"]["id"].as_str().expect("release id");
+    let (layer, version): (Option<String>, Option<i32>) =
+        sqlx::query_as("SELECT template_layer, template_version FROM jobs WHERE id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(layer.as_deref(), Some("job/customer_care_agent"));
+    assert_eq!(version, Some(newer));
+    let pins: Value =
+        sqlx::query_scalar("SELECT pins FROM job_release WHERE job_id = $1 AND release_id = $2")
+            .bind(f.job.job_id)
+            .bind(release_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(
+        pins.as_array().is_some_and(|ps| ps
+            .iter()
+            .any(|p| { p["layer"] == "job/customer_care_agent" && p["version"] == newer })),
+        "the release pins the adopted job tag: {pins}"
+    );
+}
+
 #[tokio::test]
 async fn already_current_is_noop() {
     let (e, f, tok) = setup().await;

@@ -454,6 +454,7 @@ async fn job_pins_follow_template_tombstones_and_adopts() {
         e.state.compiler.as_ref(),
         &pins,
         &[RETAIL.to_string()],
+        &sel(),
     )
     .await
     .unwrap();

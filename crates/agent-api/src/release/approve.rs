@@ -316,7 +316,7 @@ pub async fn approve(
     crate::platform::templates::region_refusal(&mut *c, &sel).await?;
     // 4
     let adopt: Vec<String> = input.adopt_pins.clone().unwrap_or_default();
-    let pins = adopted_pins(&mut *c, compiler, &job_pins, &adopt).await?;
+    let pins = adopted_pins(&mut *c, compiler, &job_pins, &adopt, &sel).await?;
     // 5
     let compiled = compiler
         .compile_cut(&mut *c, &sel, &pins)
