@@ -15,7 +15,8 @@
 //!    transaction (R6: before the publish) → XADD `request.qualified` on `bus:customer:{area}`. A P1 `handover`
 //!    verdict queues the case instead (reason `gate_blocked`, or `gate_unavailable` when the gate service did not
 //!    answer, D94) and step 2 absorbs every later message of the conversation into that item (N-12); a `block`
-//!    verdict answers [`GATE_BLOCKED_TEXT`] and runs nothing. The route hint of the verdict (F-19) travels on the
+//!    verdict answers the deciding question's effective `customer_reply` (F-16; [`GATE_BLOCKED_TEXT`] when none)
+//!    and runs nothing. The route hint of the verdict (F-19) travels on the
 //!    `qualified` event and `request.qualified`.
 //!
 //! A turn that fails tells the conversation ([`super::TURN_FAILED`]); its messages are not re-queued, so an outage
@@ -53,9 +54,18 @@ use crate::state::AppState;
 /// The turn's audit actor (refusals; the runtime's own writes).
 const SERVICE: &str = "service:agent-api-turn";
 
-/// The reply of a turn the request gate blocked (P1 `block`): nothing else runs for it.
+/// The reply of a turn the request gate blocked (P1 `block`): nothing else runs for it. The deciding question's
+/// configured `customer_reply` wins (F-16); this library text is the fallback when no question or text is set.
 pub const GATE_BLOCKED_TEXT: &str =
     "Sorry, I can't help with that here. Please rephrase your question or ask for a person.";
+
+/// F-16: the customer text for a P1 `block` verdict: the deciding question's effective `customer_reply`, else
+/// [`GATE_BLOCKED_TEXT`] (the block path has no handover library default of its own).
+pub(crate) fn gate_block_text(design: &RuntimeDesign, verdict: &GateVerdict) -> String {
+    crate::job_design::gates::hooks::customer_text(design, verdict)
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| GATE_BLOCKED_TEXT.to_owned())
+}
 
 /// Gate 2 at the drain (R11): may this tenant's turn run? B7's implementation is
 /// [`crate::licensing::gate::VerdictGate`] (tenant status, then the licence verdict).
@@ -274,7 +284,8 @@ async fn turn(
         return gate_handover(st, bus, ctx, &conv, &design, &verdict, reason, &msgs).await;
     }
     if verdict.decision == Decision::Block {
-        return reply(st, bus, ctx, GATE_BLOCKED_TEXT, false).await;
+        let text = gate_block_text(&design, &verdict);
+        return reply(st, bus, ctx, &text, false).await;
     }
     let hint = gates.hinter.hint(&verdict, &design);
     let model = match resolved {
@@ -1375,8 +1386,113 @@ async fn save_draft(bus: &Bus, conversation_id: &str, draft: Option<&Draft>) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::design::DesignOf;
+    use crate::job_design::gates::library::DEFAULT_BLOCK_REPLY;
+    use crate::job_design::runtime::{GateSet, JobDesign};
+    use crate::job_design::types::EffGateQuestion;
     use crate::runtime::domain::Slots;
+
+    fn gate_question(key: &str, reply: Option<&str>) -> EffGateQuestion {
+        serde_json::from_value(json!({
+            "key": key,
+            "group": "tenant",
+            "layer": "base",
+            "point": "P1",
+            "type": "noul",
+            "question": "Is this a blocked request?",
+            "options": [],
+            "generated_from": null,
+            "threshold": "any true",
+            "threshold_value": null,
+            "fail": "open",
+            "safety": false,
+            "effect": "block the turn",
+            "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null,
+                     "margin": null},
+            "action": "block",
+            "tools": null,
+            "origin": "tenant",
+            "updated_by": null,
+            "updated_at": "2026-12-16T00:00:00Z",
+            "base_threshold_value": null,
+            "threshold_refined": false,
+            "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null,
+                          "margin": null},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0},
+            "enabled": true,
+            "customer_reply": reply,
+            "customer_reply_default": null
+        }))
+        .expect("EffGateQuestion")
+    }
+
+    fn design_with_gates(questions: Vec<EffGateQuestion>) -> RuntimeDesign {
+        let mut d = RuntimeDesign::blank(
+            JobRef {
+                id: Uuid::nil(),
+                key: "test".into(),
+            },
+            DesignOf::Draft,
+        );
+        d.job_design = Arc::new(JobDesign {
+            gates: GateSet::new(questions),
+            ..JobDesign::default()
+        });
+        d
+    }
+
+    fn block(deciding: &[&str]) -> GateVerdict {
+        GateVerdict {
+            decision: Decision::Block,
+            cause: VerdictCause::Fired,
+            deciding: deciding.iter().map(|s| (*s).to_owned()).collect(),
+            evaluation_id: None,
+            answers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn block_uses_the_deciding_questions_configured_customer_reply() {
+        let design = design_with_gates(vec![gate_question(
+            "GCREDS",
+            Some(
+                "For your security, please never share passwords, codes or full card details in this chat.",
+            ),
+        )]);
+        assert_eq!(
+            gate_block_text(&design, &block(&["GCREDS"])),
+            "For your security, please never share passwords, codes or full card details in this chat."
+        );
+    }
+
+    #[test]
+    fn block_without_a_configured_reply_falls_back_to_the_library_default() {
+        let design = design_with_gates(vec![gate_question("GCREDS", None)]);
+        assert_eq!(
+            gate_block_text(&design, &block(&["GCREDS"])),
+            DEFAULT_BLOCK_REPLY
+        );
+        assert_eq!(
+            gate_block_text(&design_with_gates(Vec::new()), &block(&["GCREDS"])),
+            DEFAULT_BLOCK_REPLY
+        );
+    }
+
+    #[test]
+    fn gate_block_text_falls_back_when_customer_text_is_none() {
+        let design = design_with_gates(Vec::new());
+        let allow = GateVerdict::allow();
+        assert_eq!(
+            gate_block_text(&design, &allow),
+            GATE_BLOCKED_TEXT,
+            "a block verdict always has a customer text; the fallback covers None/empty"
+        );
+    }
 
     fn conv(
         identity_source: Option<&str>,
