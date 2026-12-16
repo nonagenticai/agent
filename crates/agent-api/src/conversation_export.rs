@@ -112,8 +112,13 @@ async fn export_group(
     let mut tx = crate::conversations::store::begin_job(&st.db, tenant, job)
         .await
         .map_err(|e| e.to_string())?;
-    let meta: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT channel, customer_id FROM conversation WHERE job_id = $1 AND conversation_id = $2",
+    let meta: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT c.channel, c.customer_id, \
+                (SELECT s.origin FROM web_chat_session s \
+                  WHERE s.tenant_id = c.tenant_id AND s.job_id = c.job_id \
+                    AND s.conversation_id = c.conversation_id \
+                  ORDER BY s.created_at LIMIT 1) \
+           FROM conversation c WHERE c.job_id = $1 AND c.conversation_id = $2",
     )
     .bind(job)
     .bind(conversation)
@@ -121,25 +126,34 @@ async fn export_group(
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    let (channel, customer_id) = meta.unwrap_or_else(|| ("web_chat".to_owned(), None));
-    let client = match std::env::var("CONVERSATION_EXPORT_CONVEYOR_TOKEN") {
-        Ok(token) if !token.trim().is_empty() => {
-            ConveyorClient::for_tenant_with_token(st, conveyor_tenant, token.trim().to_owned())
-                .map_err(|e| e.to_string())?
-        }
-        _ => ConveyorClient::for_tenant(st, conveyor_tenant)
+    let (channel, customer_id, origin) =
+        meta.unwrap_or_else(|| ("web_chat".to_owned(), None, None));
+    let token_map = std::env::var("CONVERSATION_EXPORT_CONVEYOR_TOKENS").ok();
+    let legacy_token = std::env::var("CONVERSATION_EXPORT_CONVEYOR_TOKEN").ok();
+    let client = match select_export_token(
+        conveyor_tenant,
+        token_map.as_deref(),
+        legacy_token.as_deref(),
+    ) {
+        Some(token) => ConveyorClient::for_tenant_with_token(st, conveyor_tenant, token)
+            .map_err(|e| e.to_string())?,
+        None => ConveyorClient::for_tenant(st, conveyor_tenant)
             .await
             .map_err(|e| e.to_string())?,
     };
+    let mut export_meta = json!({
+        "source": "agent",
+        "agent_tenant_id": tenant.to_string(),
+        "agent_job_id": job.to_string(),
+    });
+    if let Some(origin) = origin.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+        export_meta["origin"] = json!(origin);
+    }
     let upsert = json!({
         "external_id": conversation,
         "channel": channel,
         "external_customer_ref": customer_id,
-        "meta": {
-            "source": "agent",
-            "agent_tenant_id": tenant.to_string(),
-            "agent_job_id": job.to_string(),
-        },
+        "meta": export_meta,
     });
     client
         .invoke_action(
@@ -174,6 +188,37 @@ async fn export_group(
         .await
         .map_err(|e| format!("import_turns: {e}"))?;
     Ok(())
+}
+
+/// The Conveyor bearer for `conveyor_tenant`: a per-tenant JSON map (`CONVERSATION_EXPORT_CONVEYOR_TOKENS`,
+/// keyed by conveyor tenant UUID) when configured, else the legacy single `CONVERSATION_EXPORT_CONVEYOR_TOKEN`.
+/// Conveyor resolves a licence bearer's tenant from the token, never the header, so one token cannot export to
+/// another tenant's header; a map that is set but has no entry for the tenant returns `None` (the caller falls
+/// back to minting, never to another tenant's token).
+fn select_export_token(
+    conveyor_tenant: Uuid,
+    tokens_json: Option<&str>,
+    legacy: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = tokens_json.map(str::trim).filter(|s| !s.is_empty()) {
+        let map: BTreeMap<String, String> = match serde_json::from_str(raw) {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(error = %e, "CONVERSATION_EXPORT_CONVEYOR_TOKENS is not a JSON map");
+                return None;
+            }
+        };
+        let want = conveyor_tenant.to_string();
+        return map
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&want))
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|t| !t.is_empty());
+    }
+    legacy
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
 }
 
 fn conveyor_role(role: &str) -> &'static str {
@@ -246,4 +291,44 @@ async fn mark_failed(
         .await;
     }
     let _ = tx.commit().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_export_token;
+
+    #[test]
+    fn per_tenant_token_map_selects_the_matching_tenant_and_never_legacy() {
+        let a = uuid::Uuid::from_u128(1);
+        let b = uuid::Uuid::from_u128(2);
+        let map = format!(r#"{{"{}":"token-a","{}":"token-b"}}"#, a, b);
+        assert_eq!(
+            select_export_token(a, Some(&map), Some("legacy")),
+            Some("token-a".into())
+        );
+        assert_eq!(
+            select_export_token(b, Some(&map), Some("legacy")),
+            Some("token-b".into())
+        );
+        let only_a = format!(r#"{{"{}":"token-a"}}"#, a);
+        assert_eq!(select_export_token(b, Some(&only_a), Some("legacy")), None);
+        assert_eq!(
+            select_export_token(a, Some("not json"), Some("legacy")),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_token_is_used_only_without_a_map() {
+        let a = uuid::Uuid::from_u128(1);
+        assert_eq!(
+            select_export_token(a, None, Some(" legacy ")),
+            Some("legacy".into())
+        );
+        assert_eq!(
+            select_export_token(a, Some("  "), Some("legacy")),
+            Some("legacy".into())
+        );
+        assert_eq!(select_export_token(a, None, Some("  ")), None);
+    }
 }
