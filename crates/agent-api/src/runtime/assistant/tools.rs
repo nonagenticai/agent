@@ -40,10 +40,55 @@ impl ToolsetIndex for NoToolset {
 /// capture tools key their idempotency on it, and a model-chosen value would collide across conversations).
 pub const CONVERSATION_ID: &str = "conversation_id";
 
+/// The website attribution inputs the runtime fills from the conversation's `web_chat_session` (never the
+/// model): a CRM capture tool declares them and gets only non-blank stored values.
+pub const ATTRIBUTION_INPUTS: [&str; 6] = [
+    "origin",
+    "landing_page",
+    "referrer",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+];
+
 /// Declared inputs the runtime fills, never the model: `customer_email` of `case.create` is the case party's email
-/// (crate::runtime::runner::ops::with_customer_email), and `conversation_id` is the thread the turn runs in.
-pub const RUNTIME_INPUTS: [&str; 2] =
-    [crate::runtime::runner::ops::CUSTOMER_EMAIL, CONVERSATION_ID];
+/// (crate::runtime::runner::ops::with_customer_email), `conversation_id` is the thread the turn runs in, and the
+/// [`ATTRIBUTION_INPUTS`] are the session's landing-page attribution.
+pub const RUNTIME_INPUTS: [&str; 8] = [
+    crate::runtime::runner::ops::CUSTOMER_EMAIL,
+    CONVERSATION_ID,
+    "origin",
+    "landing_page",
+    "referrer",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+];
+
+/// Insert the non-blank attribution values the tool declares into its canonical input (`origin`, landing page,
+/// referrer and the three campaign UTM inputs); inputs the catalogue does not declare are never added.
+pub fn inject_attribution(
+    input: &mut Map<String, Value>,
+    declared: &[String],
+    origin: Option<&str>,
+    attr: &crate::conversations::webchat_sessions::WebChatAttribution,
+) {
+    let values = [
+        ("origin", origin),
+        ("landing_page", attr.landing_url.as_deref()),
+        ("referrer", attr.referrer_url.as_deref()),
+        ("utm_source", attr.utm_source.as_deref()),
+        ("utm_medium", attr.utm_medium.as_deref()),
+        ("utm_campaign", attr.utm_campaign.as_deref()),
+    ];
+    for (key, value) in values {
+        if declared.iter().any(|i| i == key)
+            && let Some(v) = value.map(str::trim).filter(|v| !v.is_empty())
+        {
+            input.insert(key.to_owned(), Value::String(v.to_owned()));
+        }
+    }
+}
 
 /// How many characters of the job's surface-template list the `surface.show` tool description carries.
 pub const SURFACE_TEMPLATES_CHARS: usize = 1500;
@@ -466,5 +511,46 @@ mod tests {
             Value::Object(input_of(&tools[0], &args)),
             json!({"subject": "x"})
         );
+    }
+
+    #[test]
+    fn attribution_is_injected_only_for_declared_inputs_and_non_blank_values() {
+        let attr = crate::conversations::webchat_sessions::WebChatAttribution {
+            landing_url: Some("https://nonagentic.ai/pricing".into()),
+            referrer_url: Some("https://search.example/".into()),
+            utm_source: Some("newsletter".into()),
+            utm_medium: None,
+            utm_campaign: Some("launch".into()),
+            utm_term: None,
+            utm_content: None,
+        };
+        let declared: Vec<String> = [
+            "name",
+            "origin",
+            "landing_page",
+            "referrer",
+            "utm_source",
+            "utm_medium",
+            "utm_campaign",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut input = Map::new();
+        inject_attribution(&mut input, &declared, Some("https://nonagentic.ai"), &attr);
+        assert_eq!(input["origin"], "https://nonagentic.ai");
+        assert_eq!(input["landing_page"], "https://nonagentic.ai/pricing");
+        assert_eq!(input["referrer"], "https://search.example/");
+        assert_eq!(input["utm_source"], "newsletter");
+        assert_eq!(input["utm_campaign"], "launch");
+        assert!(input.get("utm_medium").is_none());
+        let mut narrow = Map::new();
+        inject_attribution(
+            &mut narrow,
+            &["name".to_string()],
+            Some("https://nonagentic.ai"),
+            &attr,
+        );
+        assert!(narrow.is_empty());
     }
 }
