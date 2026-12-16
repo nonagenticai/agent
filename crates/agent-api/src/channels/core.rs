@@ -785,6 +785,12 @@ pub struct WebChatSessionReq {
     /// The host's signed known-customer assertion (B7): verified by agent-api, never stored or logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_assertion: Option<String>,
+    /// The page the widget opened on (same-origin, validated and normalised by agent-api).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    /// The browser's `document.referrer` (http(s), validated and normalised by agent-api).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer: Option<String>,
 }
 
 impl fmt::Debug for WebChatSessionReq {

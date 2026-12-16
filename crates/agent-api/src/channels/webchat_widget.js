@@ -1408,9 +1408,23 @@
     });
   }
 
+  /* Where the visitor opened the chat: the page URL (with UTM query, parsed by the API) and the
+   * browser referrer. Sent only when a new session is created; a resume or message carries neither. */
+  function attribution() {
+    var a = {};
+    try {
+      if (location && location.href) a.page_url = String(location.href).slice(0, 1000);
+    } catch (e) {}
+    try {
+      if (document && document.referrer) a.referrer = String(document.referrer).slice(0, 1000);
+    } catch (e) {}
+    return a;
+  }
+
   async function openSession(token, ctx) {
     ctx = ctx || {};
     var ep = epoch;
+    var attr = attribution();
     var res;
     try {
       res = await fetch(SESSIONS, {
@@ -1421,7 +1435,9 @@
         body: JSON.stringify({
           widget_key: key,
           turnstile_token: token || undefined,
-          customer_assertion: ctx.assertion || undefined
+          customer_assertion: ctx.assertion || undefined,
+          page_url: attr.page_url,
+          referrer: attr.referrer
         })
       });
     } catch (e) {

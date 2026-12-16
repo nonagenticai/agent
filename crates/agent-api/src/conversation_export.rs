@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sqlx::FromRow;
+use sqlx::{FromRow, Row};
 use uuid::Uuid;
 
+use crate::conversations::webchat_sessions::WebChatAttribution;
 use crate::conveyor::ConveyorClient;
 use crate::error::ApiResult;
 use crate::state::AppState;
@@ -112,13 +113,18 @@ async fn export_group(
     let mut tx = crate::conversations::store::begin_job(&st.db, tenant, job)
         .await
         .map_err(|e| e.to_string())?;
-    let meta: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT c.channel, c.customer_id, \
-                (SELECT s.origin FROM web_chat_session s \
-                  WHERE s.tenant_id = c.tenant_id AND s.job_id = c.job_id \
-                    AND s.conversation_id = c.conversation_id \
-                  ORDER BY s.created_at LIMIT 1) \
-           FROM conversation c WHERE c.job_id = $1 AND c.conversation_id = $2",
+    let meta = sqlx::query(
+        "SELECT c.channel, c.customer_id, s.origin, s.landing_url, s.referrer_url, \
+                s.utm_source, s.utm_medium, s.utm_campaign, s.utm_term, s.utm_content \
+           FROM conversation c \
+           LEFT JOIN LATERAL ( \
+                SELECT origin, landing_url, referrer_url, utm_source, utm_medium, utm_campaign, utm_term, utm_content \
+                  FROM web_chat_session s \
+                 WHERE s.tenant_id = c.tenant_id AND s.job_id = c.job_id \
+                   AND s.conversation_id = c.conversation_id \
+                 ORDER BY s.created_at LIMIT 1 \
+           ) s ON true \
+          WHERE c.job_id = $1 AND c.conversation_id = $2",
     )
     .bind(job)
     .bind(conversation)
@@ -126,8 +132,34 @@ async fn export_group(
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    let (channel, customer_id, origin) =
-        meta.unwrap_or_else(|| ("web_chat".to_owned(), None, None));
+    let (channel, customer_id, attribution) = match meta {
+        Some(row) => {
+            let text = |col: &str| -> Option<String> {
+                row.try_get::<Option<String>, _>(col).ok().flatten()
+            };
+            let channel = row
+                .try_get::<Option<String>, _>("channel")
+                .ok()
+                .flatten()
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| "web_chat".to_owned());
+            let customer_id = row
+                .try_get::<Option<String>, _>("customer_id")
+                .ok()
+                .flatten();
+            let attribution = WebChatAttribution {
+                landing_url: text("landing_url"),
+                referrer_url: text("referrer_url"),
+                utm_source: text("utm_source"),
+                utm_medium: text("utm_medium"),
+                utm_campaign: text("utm_campaign"),
+                utm_term: text("utm_term"),
+                utm_content: text("utm_content"),
+            };
+            (channel, customer_id, Some((text("origin"), attribution)))
+        }
+        None => ("web_chat".to_owned(), None, None),
+    };
     let token_map = std::env::var("CONVERSATION_EXPORT_CONVEYOR_TOKENS").ok();
     let legacy_token = std::env::var("CONVERSATION_EXPORT_CONVEYOR_TOKEN").ok();
     let client = match select_export_token(
@@ -146,8 +178,8 @@ async fn export_group(
         "agent_tenant_id": tenant.to_string(),
         "agent_job_id": job.to_string(),
     });
-    if let Some(origin) = origin.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
-        export_meta["origin"] = json!(origin);
+    if let Some((origin, attribution)) = attribution.as_ref() {
+        session_meta_mut(&mut export_meta, origin.as_deref(), attribution);
     }
     let upsert = json!({
         "external_id": conversation,
@@ -188,6 +220,27 @@ async fn export_group(
         .await
         .map_err(|e| format!("import_turns: {e}"))?;
     Ok(())
+}
+
+/// Add the web session's origin and attribution to a conversation upsert's `meta`. Only non-blank values
+/// are written; a conversation with no web chat session keeps the base meta.
+fn session_meta_mut(meta: &mut Value, origin: Option<&str>, attribution: &WebChatAttribution) {
+    if let Some(origin) = origin.map(str::trim).filter(|o| !o.is_empty()) {
+        meta["origin"] = json!(origin);
+    }
+    for (key, value) in [
+        ("landing_url", &attribution.landing_url),
+        ("referrer_url", &attribution.referrer_url),
+        ("utm_source", &attribution.utm_source),
+        ("utm_medium", &attribution.utm_medium),
+        ("utm_campaign", &attribution.utm_campaign),
+        ("utm_term", &attribution.utm_term),
+        ("utm_content", &attribution.utm_content),
+    ] {
+        if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            meta[key] = json!(v);
+        }
+    }
 }
 
 /// The Conveyor bearer for `conveyor_tenant`: a per-tenant JSON map (`CONVERSATION_EXPORT_CONVEYOR_TOKENS`,
@@ -295,7 +348,8 @@ async fn mark_failed(
 
 #[cfg(test)]
 mod tests {
-    use super::select_export_token;
+    use super::{WebChatAttribution, select_export_token, session_meta_mut};
+    use serde_json::json;
 
     #[test]
     fn per_tenant_token_map_selects_the_matching_tenant_and_never_legacy() {
@@ -330,5 +384,29 @@ mod tests {
             Some("legacy".into())
         );
         assert_eq!(select_export_token(a, None, Some("  ")), None);
+    }
+
+    #[test]
+    fn export_meta_carries_origin_and_attribution_and_omits_blanks() {
+        let mut meta = json!({"source": "agent"});
+        let attr = WebChatAttribution {
+            landing_url: Some("https://nonagentic.ai/pricing".into()),
+            referrer_url: None,
+            utm_source: Some("newsletter".into()),
+            utm_medium: None,
+            utm_campaign: Some("launch".into()),
+            utm_term: Some("  ".into()),
+            utm_content: None,
+        };
+        session_meta_mut(&mut meta, Some("https://nonagentic.ai"), &attr);
+        assert_eq!(meta["origin"], "https://nonagentic.ai");
+        assert_eq!(meta["landing_url"], "https://nonagentic.ai/pricing");
+        assert_eq!(meta["utm_source"], "newsletter");
+        assert_eq!(meta["utm_campaign"], "launch");
+        assert!(meta.get("referrer_url").is_none());
+        assert!(meta.get("utm_term").is_none());
+        let mut bare = json!({"source": "agent"});
+        session_meta_mut(&mut bare, Some("  "), &WebChatAttribution::default());
+        assert_eq!(bare, json!({"source": "agent"}));
     }
 }
