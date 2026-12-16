@@ -529,6 +529,7 @@ async fn create_web_chat_session(
             "This origin may not open a chat.".into(),
         ));
     }
+    let attribution = attribution_of(origin, b.page_url.as_deref(), b.referrer.as_deref());
     // Turnstile before the limits: a visitor who has not solved the challenge yet spends no session
     let sealed = (
         row.get::<Option<Vec<u8>>, _>("secret_enc"),
@@ -608,9 +609,11 @@ async fn create_web_chat_session(
     let expires: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
         "INSERT INTO web_chat_session \
             (id, tenant_id, job_id, binding_id, token_hash, origin, ip_hash, created_at, last_seen_at, expires_at, \
-             customer_ref, customer_email, identified_at, customer_name) \
+             customer_ref, customer_email, identified_at, customer_name, \
+             landing_url, referrer_url, utm_source, utm_medium, utm_campaign, utm_term, utm_content) \
          VALUES ($1, app_current_tenant(), $2, $3, $4, $5, $6, now(), now(), now() + interval '24 hours', \
-                 $7, $8, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END, $9) \
+                 $7, $8, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END, $9, \
+                 $10, $11, $12, $13, $14, $15, $16) \
          RETURNING expires_at",
     )
     .bind(id)
@@ -622,6 +625,13 @@ async fn create_web_chat_session(
     .bind(verified.as_ref().map(|a| a.sub.as_str()))
     .bind(verified.as_ref().and_then(|a| a.email.as_deref()))
     .bind(display_name(verified.as_ref().and_then(|a| a.name.as_deref())))
+    .bind(attribution.landing_url.as_deref())
+    .bind(attribution.referrer_url.as_deref())
+    .bind(attribution.utm_source.as_deref())
+    .bind(attribution.utm_medium.as_deref())
+    .bind(attribution.utm_campaign.as_deref())
+    .bind(attribution.utm_term.as_deref())
+    .bind(attribution.utm_content.as_deref())
     .fetch_one(&mut *tx)
     .await
     .map_err(down)?;
@@ -1072,6 +1082,168 @@ pub async fn attach(conn: &mut PgConnection, s: &Admitted, conversation_id: &str
     }
 }
 
+/// Attribution captured once when a web chat session opens: the same-origin landing page (normalised:
+/// no query, no fragment) and the UTM values parsed from its query; the http(s) referrer (normalised:
+/// no query, no fragment, no userinfo). Every field is bounded and optional so an unusable value is
+/// dropped without refusing the visitor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebChatAttribution {
+    pub landing_url: Option<String>,
+    pub referrer_url: Option<String>,
+    pub utm_source: Option<String>,
+    pub utm_medium: Option<String>,
+    pub utm_campaign: Option<String>,
+    pub utm_term: Option<String>,
+    pub utm_content: Option<String>,
+}
+
+fn clean_attr_url(raw: &str, max: usize) -> Option<&str> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.chars().count() > max
+        || t.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(t)
+}
+
+fn pct_decode(raw: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn utm_value(raw: &str) -> Option<String> {
+    let v = pct_decode(raw).trim().to_string();
+    if v.is_empty() || v.chars().count() > 200 || v.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(v)
+}
+
+fn landing_of(origin: &str, raw: &str) -> Option<(String, Vec<(String, String)>)> {
+    let t = clean_attr_url(raw, 1000)?;
+    if t.len() < origin.len()
+        || !t.as_bytes()[..origin.len()].eq_ignore_ascii_case(origin.as_bytes())
+    {
+        return None;
+    }
+    let rest = &t[origin.len()..];
+    if !matches!(
+        rest.chars().next(),
+        None | Some('/') | Some('?') | Some('#')
+    ) {
+        return None;
+    }
+    let no_frag = rest.split('#').next().unwrap_or("");
+    let (path_raw, query) = match no_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (no_frag, None),
+    };
+    let path = if path_raw.is_empty() { "/" } else { path_raw };
+    let landing = format!("{origin}{path}");
+    if landing.chars().count() > 1000 {
+        return None;
+    }
+    let mut utm: Vec<(String, String)> = Vec::new();
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = k.to_ascii_lowercase();
+            if matches!(
+                key.as_str(),
+                "utm_source" | "utm_medium" | "utm_campaign" | "utm_term" | "utm_content"
+            ) && !utm.iter().any(|(kk, _)| *kk == key)
+                && let Some(vv) = utm_value(v)
+            {
+                utm.push((key, vv));
+            }
+        }
+    }
+    Some((landing, utm))
+}
+
+fn referrer_of(raw: &str) -> Option<String> {
+    let t = clean_attr_url(raw, 1000)?;
+    let no_frag = t.split('#').next().unwrap_or("");
+    let no_query = no_frag.split('?').next().unwrap_or("");
+    let bytes = no_query.as_bytes();
+    let (scheme, rest) = if bytes
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        ("https", &no_query[8..])
+    } else if bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        ("http", &no_query[7..])
+    } else {
+        return None;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let authority = authority.to_ascii_lowercase();
+    let out = format!("{scheme}://{authority}{path}");
+    (out.chars().count() <= 1000).then_some(out)
+}
+
+/// The stored attribution for one new session. `origin` is the already-validated binding origin;
+/// a landing URL must share it exactly (prefix with a URL boundary), so a body cannot claim another site.
+pub fn attribution_of(
+    origin: &str,
+    page_url: Option<&str>,
+    referrer: Option<&str>,
+) -> WebChatAttribution {
+    let mut a = WebChatAttribution::default();
+    if let Some(raw) = page_url
+        && let Some((landing, utm)) = landing_of(origin, raw)
+    {
+        a.landing_url = Some(landing);
+        for (k, v) in utm {
+            match k.as_str() {
+                "utm_source" => a.utm_source = Some(v),
+                "utm_medium" => a.utm_medium = Some(v),
+                "utm_campaign" => a.utm_campaign = Some(v),
+                "utm_term" => a.utm_term = Some(v),
+                "utm_content" => a.utm_content = Some(v),
+                _ => {}
+            }
+        }
+    }
+    if let Some(raw) = referrer {
+        a.referrer_url = referrer_of(raw);
+    }
+    a
+}
+
 /// Delete counter windows older than 2 h (and abuse events older than 7 days, sessions expired for over a day): the
 /// number of counter rows deleted.
 pub async fn sweep(db: &PgPool) -> Result<i32, sqlx::Error> {
@@ -1144,5 +1316,51 @@ mod tests {
             ip_hash(&"ab".repeat(16)).unwrap_err().code(),
             "invalid_ip_hash"
         );
+    }
+
+    #[test]
+    fn attribution_keeps_same_origin_landing_and_utm_only() {
+        let a = attribution_of(
+            "https://nonagentic.ai",
+            Some(
+                "https://nonagentic.ai/pricing?utm_source=newsletter&utm_medium=email&utm_campaign=launch&fbclid=secret#plans",
+            ),
+            Some("https://search.example/page?q=secret#top"),
+        );
+        assert_eq!(
+            a.landing_url.as_deref(),
+            Some("https://nonagentic.ai/pricing")
+        );
+        assert_eq!(
+            a.referrer_url.as_deref(),
+            Some("https://search.example/page")
+        );
+        assert_eq!(a.utm_source.as_deref(), Some("newsletter"));
+        assert_eq!(a.utm_medium.as_deref(), Some("email"));
+        assert_eq!(a.utm_campaign.as_deref(), Some("launch"));
+        assert_eq!((a.utm_term, a.utm_content), (None, None));
+    }
+
+    #[test]
+    fn attribution_decodes_utm_and_drops_foreign_or_malformed_urls() {
+        let a = attribution_of(
+            "https://merqi.nl",
+            Some("https://merqi.nl/?utm_source=LinkedIn&utm_campaign=spring%20launch"),
+            Some("javascript:alert(1)"),
+        );
+        assert_eq!(a.landing_url.as_deref(), Some("https://merqi.nl/"));
+        assert_eq!(a.utm_source.as_deref(), Some("LinkedIn"));
+        assert_eq!(a.utm_campaign.as_deref(), Some("spring launch"));
+        assert_eq!(a.referrer_url, None);
+        for bad in [
+            "https://merqi.nl.evil.test/",
+            "https://merqi.nl@evil.test/",
+            "https://merqi.nl\\@evil.test/",
+            "http://merqi.nl/",
+            "ftp://merqi.nl/",
+        ] {
+            let b = attribution_of("https://merqi.nl", Some(bad), None);
+            assert_eq!(b.landing_url, None, "{bad}");
+        }
     }
 }

@@ -44,7 +44,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use redis::AsyncCommands;
 use serde_json::{Map, Value, json};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 use super::assistant::turn::{self as assistant_turn, LoopState, Pending};
 use super::assistant::{self, Assistant};
@@ -945,6 +945,48 @@ impl<P: ProcedureSource> Orchestrator<P> {
             s.set(&self.scope, release, rev);
         }
         Ok((tx, job, d))
+    }
+
+    /// The first `web_chat_session` attribution of a conversation (origin and landing-page/UTM values),
+    /// loaded in a short scoped read; a missing session or a read failure answers empty.
+    async fn conversation_attribution(
+        &self,
+        conversation_id: &str,
+    ) -> (
+        Option<String>,
+        crate::conversations::webchat_sessions::WebChatAttribution,
+    ) {
+        let mut attribution = crate::conversations::webchat_sessions::WebChatAttribution::default();
+        let Ok((mut tx, _job)) = self.begin().await else {
+            return (None, attribution);
+        };
+        let row = sqlx::query(
+            "SELECT origin, landing_url, referrer_url, utm_source, utm_medium, utm_campaign, \
+                    utm_term, utm_content \
+               FROM web_chat_session WHERE conversation_id = $1 \
+              ORDER BY created_at LIMIT 1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&mut *tx)
+        .await;
+        let mut origin = None;
+        if let Ok(Some(r)) = row {
+            let text = |col: &str| -> Option<String> {
+                r.try_get::<Option<String>, _>(col).ok().flatten()
+            };
+            origin = text("origin");
+            attribution = crate::conversations::webchat_sessions::WebChatAttribution {
+                landing_url: text("landing_url"),
+                referrer_url: text("referrer_url"),
+                utm_source: text("utm_source"),
+                utm_medium: text("utm_medium"),
+                utm_campaign: text("utm_campaign"),
+                utm_term: text("utm_term"),
+                utm_content: text("utm_content"),
+            };
+        }
+        let _ = tx.commit().await;
+        (origin, attribution)
     }
 
     // ---- deadline sweep ----------------------------------------------------------------------------------------
@@ -2223,6 +2265,10 @@ impl<P: ProcedureSource> Orchestrator<P> {
         self.cases
             .init_pending(&req.case_id, round, pending.len())
             .await?;
+        let mut session_attribution: Option<(
+            Option<String>,
+            crate::conversations::webchat_sessions::WebChatAttribution,
+        )> = None;
         for (tc, p) in reply.tool_calls.iter().zip(&pending) {
             match assistant::tools::by_name(&state.tools, &tc.name) {
                 Some(tool) => {
@@ -2230,15 +2276,36 @@ impl<P: ProcedureSource> Orchestrator<P> {
                     let step = Step::op(&p.step, &operation, variant.as_deref(), Value::Null);
                     let mut input = assistant::tools::input_of(tool, &tc.arguments);
                     // the thread id is the runtime's, never the model's: MCP capture tools key their idempotency on it
-                    if design.catalog.get(&tool.op_key).is_some_and(|d| {
-                        d.inputs
+                    if let Some(def) = design.catalog.get(&tool.op_key) {
+                        if def
+                            .inputs
                             .iter()
                             .any(|i| i == assistant::tools::CONVERSATION_ID)
-                    }) {
-                        input.insert(
-                            assistant::tools::CONVERSATION_ID.to_owned(),
-                            Value::String(req.conversation_id.clone()),
-                        );
+                        {
+                            input.insert(
+                                assistant::tools::CONVERSATION_ID.to_owned(),
+                                Value::String(req.conversation_id.clone()),
+                            );
+                        }
+                        // the session's landing-page attribution: runtime-filled, never model-chosen
+                        if def
+                            .inputs
+                            .iter()
+                            .any(|i| assistant::tools::ATTRIBUTION_INPUTS.contains(&i.as_str()))
+                        {
+                            if session_attribution.is_none() {
+                                session_attribution =
+                                    Some(self.conversation_attribution(&req.conversation_id).await);
+                            }
+                            if let Some((origin, attr)) = session_attribution.as_ref() {
+                                assistant::tools::inject_attribution(
+                                    &mut input,
+                                    &def.inputs,
+                                    origin.as_deref(),
+                                    attr,
+                                );
+                            }
+                        }
                     }
                     self.dispatch(req, plan, round, &step, input, 1).await?;
                 }

@@ -221,6 +221,36 @@ impl RouteResolver for EffectiveRoutes {
     ) -> BoxFuture<'a, ApiResult<ResolvedTarget>> {
         Box::pin(self.resolve_in(c, q))
     }
+
+    fn offered<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        q: &'a RouteQuery,
+        ops: &'a [String],
+    ) -> BoxFuture<'a, ApiResult<std::collections::HashSet<String>>> {
+        Box::pin(async move {
+            let of = match q.env {
+                Env::Prod => routes_store::DesignOf::Live,
+                Env::Test => routes_store::DesignOf::Draft,
+            };
+            let routes =
+                routes_store::effective(&mut *c, &self.reg, q.job_id, q.env.as_str(), of).await?;
+            let mut out = std::collections::HashSet::new();
+            for op in ops {
+                let target = match route_for(&routes, op) {
+                    Some(r) => target_of(&r.target, op),
+                    None => self.defaults.default_target(&RouteQuery {
+                        op: op.clone(),
+                        ..q.clone()
+                    }),
+                };
+                if !matches!(target, ResolvedTarget::NotOffered) {
+                    out.insert(op.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// The declared input types (0243) of each of `keys` the job routes to a system on `env`: those of the template op

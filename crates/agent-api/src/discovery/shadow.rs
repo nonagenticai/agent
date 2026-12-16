@@ -212,4 +212,18 @@ impl RouteResolver for ShadowRoutes {
             Ok(target)
         })
     }
+
+    fn offered<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        q: &'a RouteQuery,
+        ops: &'a [String],
+    ) -> BoxFuture<'a, ApiResult<std::collections::HashSet<String>>> {
+        Box::pin(async move {
+            if active(&mut *c, q.tenant, q.job_id, q.env.as_str()).await? {
+                return Ok(ops.iter().cloned().collect());
+            }
+            self.inner.offered(&mut *c, q, ops).await
+        })
+    }
 }

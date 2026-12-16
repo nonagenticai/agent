@@ -858,22 +858,26 @@ pub async fn webhook(
             );
         }
         Event::Reply { .. } => {
-            if let Some(m) = staff_inbound(&binding, &ev)
-                && st.dedupe.first_time(kind, &m.external_id)
-            {
-                metrics::counter!("agent_edge_staff_messages_total", "channel" => kind.as_str())
-                    .increment(1);
-                let r = match staff_req(worker.as_ref(), &m, &binding, binding_id).await {
-                    None => None,
-                    Some(req) => match core.staff_checked(&req).await {
-                        Err(e) if e.retryable() => {
-                            st.dedupe.forget(kind, &m.external_id);
-                            return core_unavailable(binding_id, &e);
-                        }
-                        r => Some(r.map_err(CoreError::from)),
-                    },
-                };
-                tokio::spawn(async move { confirm_staff(worker, &m, r).await });
+            if let Some(m) = staff_inbound(&binding, &ev) {
+                // Frappe may deliver the same ticket's events to several bindings (staging or legacy
+                // webhooks). Scope the edge dedupe to this binding so a wrong-binding delivery cannot
+                // consume the reply before the ticket's own binding sees it.
+                let dedupe_id = format!("{binding_id}:{}", m.external_id);
+                if st.dedupe.first_time(kind, &dedupe_id) {
+                    metrics::counter!("agent_edge_staff_messages_total", "channel" => kind.as_str())
+                        .increment(1);
+                    let r = match staff_req(worker.as_ref(), &m, &binding, binding_id).await {
+                        None => None,
+                        Some(req) => match core.staff_checked(&req).await {
+                            Err(e) if e.retryable() => {
+                                st.dedupe.forget(kind, &dedupe_id);
+                                return core_unavailable(binding_id, &e);
+                            }
+                            r => Some(r.map_err(CoreError::from)),
+                        },
+                    };
+                    tokio::spawn(async move { confirm_staff(worker, &m, r).await });
+                }
             }
         }
         Event::Closed {
@@ -883,7 +887,7 @@ pub async fn webhook(
             modified,
             ..
         } => {
-            let key = format!("hd-state:{ticket}:{status}:{modified}");
+            let key = format!("hd-state:{binding_id}:{ticket}:{status}:{modified}");
             if st.dedupe.first_time(kind, &key) {
                 let req = StaffStateReq {
                     tenant: binding.scope.tenant,

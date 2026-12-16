@@ -162,6 +162,60 @@ fn subjects(items: &Value, code: &str) -> Vec<String> {
 
 // ---- tests ----------------------------------------------------------------------------------------------------------
 
+/// A stale approved cut that was never applied (older than the current release) must not shadow the current
+/// release in readiness: the target is the newest approved release by approval time.
+#[tokio::test]
+async fn a_stale_unapplied_approval_does_not_shadow_the_current_release() {
+    let fx = setup().await;
+    let rules = draft_rules(&fx).await;
+    let selection: Value = sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
+        .bind(fx.f.job.job_id)
+        .fetch_one(&fx.e.owner)
+        .await
+        .unwrap();
+    let stale = RELEASE;
+    let current = "cfg-2026-10-20.2";
+    for (id, state, hash, bundle_hash, offset_secs, released) in [
+        (stale, "approved", 'a', 'b', -3600.0, false),
+        (current, "current", 'c', 'd', 0.0, true),
+    ] {
+        let hash = format!("sha256:{}", hash.to_string().repeat(64));
+        let bundle_hash = format!("sha256:{}", bundle_hash.to_string().repeat(64));
+        let released_by = released.then_some("u-rm");
+        sqlx::query(
+            r#"INSERT INTO job_release (tenant_id, job_id, release_id, hash, bundle_hash, bundle, selection, pins,
+                   provenance, requires, causes, state, approved_by, approved_at, released_by, released_at,
+                   snapshot_kinds)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, '[]', '{}', '{"slots": [], "routes": [], "test_routes": []}',
+                       '{}', $8, 'u-rm', now() + make_interval(secs => $9), $10,
+                       CASE WHEN $11 THEN now() ELSE NULL END, ARRAY['rule_values'])"#,
+        )
+        .bind(fx.f.tenant)
+        .bind(fx.f.job.job_id)
+        .bind(id)
+        .bind(hash)
+        .bind(bundle_hash)
+        .bind(json!({"rules": &rules}))
+        .bind(&selection)
+        .bind(state)
+        .bind(offset_secs)
+        .bind(released_by)
+        .bind(released)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE jobs SET current_release_id = $2 WHERE id = $1")
+        .bind(fx.f.job.job_id)
+        .bind(current)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    let b = read(&fx, "/readiness/board").await;
+    assert_eq!(b["release"]["id"], current, "{b}");
+    assert_eq!(b["release"]["state"], "current", "{b}");
+}
+
 #[tokio::test]
 async fn no_release_verdict_no_release() {
     let fx = setup().await;

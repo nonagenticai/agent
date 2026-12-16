@@ -21,7 +21,7 @@
 //! The first reads are the lists; the answer of `order.list` triggers the `order.read` fan-out; the last answer
 //! assembles the context, caches it per conversation and proceeds with the case. A failed read narrows the context and
 //! never blocks the case.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use redis::AsyncCommands;
@@ -33,9 +33,11 @@ use crate::runtime::bus::Envelope;
 use crate::runtime::catalog::OperationCatalog;
 use crate::runtime::conditions::CaseFacts;
 use crate::runtime::customer_context::{self as cc, CtxStep, StepRes};
+use crate::runtime::design::RuntimeDesign;
 use crate::runtime::domain::{
     self, OP_CALL, OpCall, OpResult, OpState, Plan, QualifiedRequest, ROLE_PROCEDURE,
 };
+use crate::runtime::routes::RouteQuery;
 
 /// What `context_party` reads from the case's conversation state: identity level, the known `subject`, identity source,
 /// typed customer email.
@@ -58,9 +60,10 @@ impl<P: ProcedureSource> Orchestrator<P> {
             return Ok(true);
         };
         let design = self.runtime_design().await?;
+        let offered = self.offered_ops(&design).await?;
         // retail reads start from order.list; every other industry from its own record lists (policy.list, ...)
-        if !cc::offers_any(|op: &str| design.catalog.get(op).is_some()) {
-            tracing::debug!(case_id = %req.case_id, "customer context: the design offers no customer list; skipped");
+        if !cc::offers_any(|op: &str| offered.contains(op)) {
+            tracing::debug!(case_id = %req.case_id, "customer context: the job offers no customer list; skipped");
             let _: bool = c.hset_nx(&key, "ctx:state", "skip").await?;
             return Ok(true);
         }
@@ -90,7 +93,7 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 .as_ref()
                 .is_some_and(|s| cc::is_fresh(s, &party, now))
             {
-                if design.catalog.get(cc::PARTY_LOOKUP_OP).is_none() {
+                if !offered.contains(cc::PARTY_LOOKUP_OP) {
                     self.finish_unresolved(req, &party, cc::PARTY_LOOKUP_UNAVAILABLE)
                         .await?;
                     return Ok(true);
@@ -114,12 +117,47 @@ impl<P: ProcedureSource> Orchestrator<P> {
         Ok(false)
     }
 
+    /// The customer-context and record operations the job actually offers in this environment: the route
+    /// resolver gives a target other than `not_offered` and the compile catalogue knows the operation. Context
+    /// reads are only dispatched for these; an operation the job does not offer would only record `not_offered`
+    /// failures and raise operation alarms.
+    async fn offered_ops(&self, design: &RuntimeDesign) -> Result<HashSet<String>> {
+        let (mut tx, job) = self.begin().await?;
+        let mut candidates: Vec<String> = Vec::new();
+        for op in cc::CONTEXT_OPS {
+            if design.catalog.get(op).is_some() && !candidates.iter().any(|c| c == op) {
+                candidates.push(op.to_owned());
+            }
+        }
+        for op in crate::runtime::resolve::record_ops() {
+            if design.catalog.get(op).is_some() && !candidates.iter().any(|c| c == op) {
+                candidates.push(op.to_owned());
+            }
+        }
+        if design.catalog.get(cc::PARTY_LOOKUP_OP).is_some()
+            && !candidates.iter().any(|c| c == cc::PARTY_LOOKUP_OP)
+        {
+            candidates.push(cc::PARTY_LOOKUP_OP.to_owned());
+        }
+        let q = RouteQuery {
+            tenant: self.scope.tenant,
+            job_id: job.id,
+            job_key: job.key.clone(),
+            env: self.scope.env,
+            op: String::new(),
+        };
+        let out = self.routes.offered(&mut tx, &q, &candidates).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
     /// Dispatch the first reads for `party` and mark the phase `loading`.
     async fn start_reads(&self, req: &QualifiedRequest, plan: &Plan, party: &str) -> Result<()> {
         let key = self.cases.key(&req.case_id);
         let mut c = self.bus.conn();
         let design = self.runtime_design().await?;
-        let offers = |op: &str| design.catalog.get(op).is_some();
+        let offered = self.offered_ops(&design).await?;
+        let offers = |op: &str| offered.contains(op);
         let steps = cc::stage1(party, offers);
         let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
         let _: () = c.hset(&key, "ctx:party", party).await?;

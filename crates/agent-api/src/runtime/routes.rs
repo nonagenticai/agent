@@ -17,6 +17,8 @@
 //!
 //! [`ResolvedTarget`] is B7's `connectors::runtime::ResolvedTarget` (re-exported): one type from the resolver to the
 //! executor.
+use std::collections::HashSet;
+
 use futures_util::future::BoxFuture;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -58,6 +60,32 @@ pub trait RouteResolver: Send + Sync {
         c: &'a mut PgConnection,
         q: &'a RouteQuery,
     ) -> BoxFuture<'a, ApiResult<ResolvedTarget>>;
+
+    /// The subset of `ops` this resolver offers (target other than `not_offered`). The default loops
+    /// [`Self::resolve`]; database-backed resolvers should override it with one route read for the job/env.
+    fn offered<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        q: &'a RouteQuery,
+        ops: &'a [String],
+    ) -> BoxFuture<'a, ApiResult<HashSet<String>>> {
+        Box::pin(async move {
+            let mut out = HashSet::new();
+            for op in ops {
+                let oq = RouteQuery {
+                    op: op.clone(),
+                    ..q.clone()
+                };
+                if !matches!(
+                    self.resolve(&mut *c, &oq).await?,
+                    ResolvedTarget::NotOffered
+                ) {
+                    out.insert(op.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// The R10 defaults (pure: reads no table).

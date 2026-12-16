@@ -561,7 +561,12 @@ fn ingest_job_of(d: &rag::Document, u: &UploadLink) -> Option<String> {
 }
 
 /// `KnowledgeDocument`.
-fn doc_json(d: &rag::Document, store: Uuid, uploads: &HashMap<Uuid, UploadLink>) -> Value {
+fn doc_json(
+    d: &rag::Document,
+    store: Uuid,
+    uploads: &HashMap<Uuid, UploadLink>,
+    sources: &HashMap<Uuid, String>,
+) -> Value {
     let up = upload_of(d).and_then(|u| uploads.get(&u));
     let language = up
         .map(|u| u.language.clone())
@@ -570,6 +575,13 @@ fn doc_json(d: &rag::Document, store: Uuid, uploads: &HashMap<Uuid, UploadLink>)
                 .get("language")
                 .and_then(Value::as_str)
                 .map(str::to_string)
+        })
+        .or_else(|| {
+            d.source_id
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .and_then(|id| sources.get(&id))
+                .cloned()
         })
         .unwrap_or_else(|| UNKNOWN_LANGUAGE.to_string());
     json!({
@@ -624,6 +636,12 @@ async fn documents(
         tx.commit().await?;
         return Ok(Json(json!({"items": [], "next": null})));
     };
+    let sources: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM source")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
     let p = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
         .await?
         .with_actor(&t.caller.sub);
@@ -638,7 +656,7 @@ async fn documents(
     let items: Vec<Value> = page
         .items
         .iter()
-        .map(|d| doc_json(d, s.id, &uploads))
+        .map(|d| doc_json(d, s.id, &uploads, &sources))
         .collect();
     Ok(Json(json!({"items": items, "next": page.next})))
 }

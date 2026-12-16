@@ -983,6 +983,12 @@ struct SessionBody {
     /// B7: the tenant's signed customer assertion (a JWT), verified by core only. Never logged, never stored here.
     #[serde(default)]
     customer_assertion: Option<String>,
+    /// The page the widget opened on; core validates it against the admitted origin and stores attribution.
+    #[serde(default)]
+    page_url: Option<String>,
+    /// The browser's `document.referrer`; core validates it and stores it as attribution.
+    #[serde(default)]
+    referrer: Option<String>,
 }
 
 /// The longest `customer_assertion` relayed (core's `webchat_identity::MAX_ASSERTION_BYTES`).
@@ -1154,6 +1160,18 @@ async fn handle_session(
         // siteverify's `remoteip` only; agent-api keeps the hash
         client_ip: (ip != "unknown").then(|| ip.clone()),
         customer_assertion: assertion.map(str::to_string),
+        page_url: b
+            .page_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 1000)
+            .map(str::to_string),
+        referrer: b
+            .referrer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 1000)
+            .map(str::to_string),
     };
     match core.webchat_session(&req).await {
         Ok(s) if session_id_of(&s.session_token) == Some(s.session_id.as_str()) => {

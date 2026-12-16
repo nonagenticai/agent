@@ -117,7 +117,9 @@ fn check_own(key: &str, d: &OwnOpDef) -> Result<(), String> {
 /// The declarative base of every tenant template (OQ-3).
 pub const BASE: &str = "generic_rest@2";
 /// Tenant ops declare no timeout: every call gets this one.
-pub const TIMEOUT_MS: u64 = 10_000;
+/// A tenant template operation's call timeout. 10 s proved too tight for the platform MCP CRM writes (live
+/// `crm_capture_lead` calls ran 12.4 s before timing out, 2026-12-16); 30 s is the connector ceiling.
+pub const TIMEOUT_MS: u64 = 30_000;
 /// The auth kinds a tenant template may use (`bundle_token` is the platform's own).
 pub const AUTH_KINDS: [&str; 7] = [
     "none",

@@ -305,7 +305,7 @@ async fn start_container() -> (String, ContainerAsync<Postgres>) {
             // Parallel migrations use PostgreSQL dynamic shared memory; Docker's default 64 MiB is too small
             // for the full B4 suite. This is a limit, allocated only as the server needs it.
             .with_shm_size(1024 * 1024 * 1024)
-            .with_cmd(["postgres", "-c", "max_connections=300", "-c", "fsync=off"])
+            .with_cmd(["postgres", "-c", "max_connections=600", "-c", "fsync=off"])
             .start()
             .await
         {
@@ -580,7 +580,7 @@ fn with_user(url: &str, user: &str, password: &str) -> String {
 }
 
 /// Is this the shared test server briefly refusing a connection because every slot is in use, rather than a real
-/// failure? The CI Postgres runs `max_connections=300` for the whole parallel suite; when the slots are out the
+/// failure? The CI Postgres runs `max_connections=600` for the whole parallel suite; when the slots are out the
 /// server answers "too many clients already" (or the pool gives up waiting for one to free), and the test that
 /// happened to ask at that moment is unrelated to the refusal. Measured on the estate runner 2026-11-30: 1-2 of
 /// 2552 tests per run panicked in harness setup on exactly this before the test body ran.

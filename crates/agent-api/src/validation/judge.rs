@@ -31,8 +31,10 @@ use crate::usage::LlmUsage;
 
 /// A cut run's concurrency (B8-5).
 pub const CONCURRENCY: usize = 8;
-/// One question's budget: answer + judge (B8-5).
-pub const PER_QUESTION: Duration = Duration::from_secs(20);
+/// One question's budget: answer + judge (B8-5). A live answer from the RAG plane plus the Laya judge takes
+/// 10–15 s in production; 20 s left every question pending on the first real grid run (2026-12-16), so the
+/// budget covers the observed latency while the request path still honours [`REQUEST_BUDGET`].
+pub const PER_QUESTION: Duration = Duration::from_secs(60);
 /// A request's total budget (B8-5: Cloudflare cuts at ~100 s). The approve-triggered grid has none (no request
 /// waits for it, T12a).
 pub const REQUEST_BUDGET: Duration = Duration::from_secs(85);
@@ -351,9 +353,22 @@ impl Answerer for KnowledgeAnswerer {
             let mut texts = Vec::new();
             let mut cited: Vec<String> = Vec::new();
             let mut failed = None;
-            for (stage, kind) in &kinds {
-                match kinds::search(&self.st, self.tenant, &self.job, stage, kind, &of, &req).await
-                {
+            // The kinds are independent reads: querying them one after another made a question with five kinds
+            // wait for five sequential RAG searches (10–15 s live), which is what blew the old 20 s budget.
+            let searched = futures_util::future::join_all(kinds.iter().map(|(stage, kind)| {
+                let st = &self.st;
+                let job = &self.job;
+                let req = &req;
+                let of = &of;
+                async move {
+                    kinds::search(st, self.tenant, job, stage, kind, of, req)
+                        .await
+                        .map_err(|e| e.code())
+                }
+            }))
+            .await;
+            for res in searched {
+                match res {
                     Ok(a) => {
                         for h in a.resp.results.iter().take(TOP_HITS) {
                             texts.push(h.text.trim().to_string());
@@ -363,7 +378,7 @@ impl Answerer for KnowledgeAnswerer {
                             }
                         }
                     }
-                    Err(e) => failed = Some(e.code()),
+                    Err(code) => failed = Some(code),
                 }
             }
             if texts.is_empty()

@@ -268,18 +268,27 @@ pub async fn newer(conn: &mut PgConnection, j: &JobRow) -> ApiResult<Vec<Value>>
         .as_array()
         .map(|a| a.iter().map(pin_key).collect())
         .unwrap_or_default();
-    let families: Vec<&str> = current.iter().filter_map(|(l, _)| *l).collect();
-    Ok(pins
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
+    Ok(newer_pins(
+        pins.as_array().map(Vec::as_slice).unwrap_or_default(),
+        &current,
+    ))
+}
+
+/// The pins of `template_pins` for a layer the job already pins whose version is newer than the job's pin.
+/// Older template pins (a job that upgraded a layer after its template tag was cut) are never "newer".
+fn newer_pins(template_pins: &[Value], current: &[(Option<&str>, Option<i64>)]) -> Vec<Value> {
+    template_pins
+        .iter()
         .filter(|p| {
-            let (layer, _) = pin_key(p);
-            layer.is_some_and(|l| families.contains(&l))
-                && !current.iter().any(|c| *c == pin_key(p))
+            let (Some(layer), Some(version)) = pin_key(p) else {
+                return false;
+            };
+            current
+                .iter()
+                .any(|(l, v)| *l == Some(layer) && v.is_some_and(|c| version > c))
         })
-        .collect())
+        .cloned()
+        .collect()
 }
 
 /// `JobBoardRow` of a job of the scoped tenant: the summary, the X7 board extras, `newer` and the open upgrade request.
@@ -300,4 +309,44 @@ pub async fn board_row(
     .await?;
     row["upgrade_requested_at"] = json!(requested);
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn newer_ignores_template_pins_older_than_the_job_pin() {
+        let template_pins = vec![
+            json!({"layer": "base", "version": 28}),
+            json!({"layer": "industry_dept/it_services/website_assistant", "version": 16}),
+        ];
+        let current = vec![
+            (Some("base"), Some(28)),
+            (
+                Some("industry_dept/it_services/website_assistant"),
+                Some(17),
+            ),
+        ];
+        assert!(newer_pins(&template_pins, &current).is_empty());
+    }
+
+    #[test]
+    fn newer_keeps_template_pins_above_the_job_pin() {
+        let template_pins = vec![
+            json!({"layer": "base", "version": 29}),
+            json!({"layer": "industry_dept/it_services/website_assistant", "version": 16}),
+            json!({"layer": "unrelated", "version": 99}),
+        ];
+        let current = vec![
+            (Some("base"), Some(28)),
+            (
+                Some("industry_dept/it_services/website_assistant"),
+                Some(17),
+            ),
+        ];
+        let got = newer_pins(&template_pins, &current);
+        assert_eq!(got, vec![json!({"layer": "base", "version": 29})]);
+    }
 }
