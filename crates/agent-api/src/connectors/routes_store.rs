@@ -373,48 +373,61 @@ async fn expected_pinned(
                 // not in the compiled catalogue or the built-ins: nothing can describe or route it
                 continue;
             };
-            let side = format!("{:?}", b.side_effect);
-            let modality = if b.side_effect == agent_model::kinds::catalog::SideEffect::R {
-                "observe"
-            } else {
-                "do"
-            };
-            let level = crate::runtime::catalog::level_wire(b.identity_level).to_owned();
-            let mut attrs = serde_json::Map::new();
-            attrs.insert("side_effect".to_owned(), Value::String(side.clone()));
-            attrs.insert("modality".to_owned(), Value::String(modality.to_owned()));
-            attrs.insert("identity_level".to_owned(), Value::String(level.clone()));
-            attrs.insert("is_derive".to_owned(), Value::Bool(false));
-            out.ops.push(ExpectedOperation {
-                object: op.object.clone(),
-                verb: op.verb.clone(),
-                variant: op.variant.clone(),
-                modality: modality.to_owned(),
-                is_derive: false,
-                side_effect: side,
-                identity_level: level,
-                stages: Vec::new(),
-                required,
-                note: "Built-in operation".to_owned(),
-            });
-            out.defs.push(OperationRow {
-                attrs,
-                key: b.key.clone(),
-                object: b.object.clone(),
-                verb: b.verb.clone(),
-                variant: b.variant.clone(),
-                discriminator: None,
-                overridden: Vec::new(),
-                inherited: Vec::new(),
-                description: String::new(),
-                retail: None,
-                stages: Vec::new(),
-                extra_errors: Vec::new(),
-                error_states: b.error_states.clone(),
-            });
+            let (expected, row) = builtin_expected(&b, &op, required);
+            out.ops.push(expected);
+            out.defs.push(row);
         }
     }
     Ok(out)
+}
+
+/// The expected-operation row of a runtime built-in named by a template expectation.
+fn builtin_expected(
+    b: &crate::runtime::catalog::OpDef,
+    op: &OpRef,
+    required: bool,
+) -> (ExpectedOperation, OperationRow) {
+    let side = format!("{:?}", b.side_effect);
+    let modality = if b.side_effect == agent_model::kinds::catalog::SideEffect::R {
+        "observe"
+    } else {
+        "do"
+    };
+    let level = crate::runtime::catalog::level_wire(b.identity_level).to_owned();
+    let mut attrs = serde_json::Map::new();
+    attrs.insert("side_effect".to_owned(), Value::String(side.clone()));
+    attrs.insert("modality".to_owned(), Value::String(modality.to_owned()));
+    attrs.insert("identity_level".to_owned(), Value::String(level.clone()));
+    attrs.insert("is_derive".to_owned(), Value::Bool(false));
+    (
+        ExpectedOperation {
+            object: op.object.clone(),
+            verb: op.verb.clone(),
+            variant: op.variant.clone(),
+            modality: modality.to_owned(),
+            is_derive: false,
+            side_effect: side,
+            identity_level: level,
+            stages: Vec::new(),
+            required,
+            note: "Built-in operation".to_owned(),
+        },
+        OperationRow {
+            attrs,
+            key: b.key.clone(),
+            object: b.object.clone(),
+            verb: b.verb.clone(),
+            variant: b.variant.clone(),
+            discriminator: None,
+            overridden: Vec::new(),
+            inherited: Vec::new(),
+            description: String::new(),
+            retail: None,
+            stages: Vec::new(),
+            extra_errors: Vec::new(),
+            error_states: b.error_states.clone(),
+        },
+    )
 }
 
 /// `(object, verb, variant, env, target_kind, instance_id, detail, url, updated_by, updated_at)`.
@@ -695,5 +708,23 @@ mod tests {
         );
         assert!(variants_in("optional").is_empty());
         assert!(variants_in("required \u{b7} {*}").is_empty());
+    }
+
+    #[test]
+    fn a_builtin_expectation_is_an_expected_operation_even_without_a_layer_row() {
+        let b = crate::runtime::catalog::builtin_defs()
+            .into_iter()
+            .find(|d| d.key == "surface.show")
+            .expect("surface.show is a runtime built-in");
+        let op = parse_op_key("surface.show");
+        let (expected, row) = builtin_expected(&b, &op, false);
+        assert_eq!(expected.object, "surface");
+        assert_eq!(expected.verb, "show");
+        assert_eq!(expected.variant, "*");
+        assert_eq!(expected.side_effect, "W");
+        assert_eq!(expected.identity_level, "0");
+        assert_eq!(expected.modality, "do");
+        assert!(!expected.required);
+        assert_eq!(row.key, "surface.show");
     }
 }
