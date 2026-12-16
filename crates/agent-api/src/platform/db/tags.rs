@@ -61,16 +61,19 @@ pub async fn latest_tags(conn: &mut PgConnection) -> ApiResult<BTreeMap<String, 
 }
 
 /// The families `head` composes on, bottom up, each at its latest non-provisional tag (B6-4; port of the web
-/// `layerStack` / `composesUnder`), restricted to the selection's hierarchy:
+/// `layerStack` / `composesUnder`):
 ///
 /// - `base`;
-/// - the selected `industry/<industry>`;
-/// - for each selected department (`industry_dept/<i>/<d>`): that department and, if it exists, the
-///   `base_dept/<a>` of its archetype (`<d>`, or the department layer's `extends` `<a>`).
+/// - the head's `industry/<industry>` (a job head's industry is its `template_selection.industry`);
+/// - for a **job template** head: every active (non-retired) `industry_dept/<industry>/<d>` of that industry, plus
+///   the existing `base_dept/<a>` archetype of each included department (`<d>`, or the department layer's
+///   `extends` `<a>`); a department named by the head's `template_selection` is included even if it was later
+///   retired, while retired layers no selection names are left out;
+/// - for an `industry_dept` head: only that department's hierarchy (never a sibling).
 ///
-/// Sibling departments and unrelated `base_dept` families never enter a stack (a retired temporary department
-/// is no exception: it is included only when the selection actually names it). Families with no tag yet are
-/// left out; the head itself never is in it.
+/// Unrelated industries and unrelated `base_dept` families never enter a stack. Families with no tag yet are left
+/// out; the head itself never is in it. A job's own pins are reconciled to its stored selection at creation and
+/// adoption, so sibling departments in a template stack never contaminate the job's pins.
 pub async fn stack_for(conn: &mut PgConnection, head: &Layer) -> ApiResult<Vec<StackEntry>> {
     let latest = latest_tags(&mut *conn).await?;
     let heads = sqlx::query_as::<_, Layer>(sqlx::AssertSqlSafe(format!(
@@ -111,50 +114,88 @@ fn stack_entries(
     heads: &[Layer],
     latest: &BTreeMap<String, i32>,
 ) -> ApiResult<Vec<StackEntry>> {
-    let rank = head.parsed_scope()?.rank();
-    let (industry, departments) = head_hierarchy(head)?;
+    let scope = head.parsed_scope()?;
+    let rank = scope.rank();
+    let (industry, selected_departments) = head_hierarchy(head)?;
     let by_key: BTreeMap<&str, &Layer> = heads.iter().map(|h| (h.key.as_str(), h)).collect();
-    let mut selected: BTreeSet<String> = BTreeSet::new();
-    let include = |family: &str, scope: Scope, selected: &mut BTreeSet<String>| {
-        let Some(layer) = by_key.get(family) else {
-            return;
+    let mut included: BTreeSet<String> = BTreeSet::new();
+    let mut include =
+        |family: &str, wanted: Scope, allow_retired: bool, included: &mut BTreeSet<String>| {
+            let Some(layer) = by_key.get(family) else {
+                return;
+            };
+            if layer.parsed_scope().ok() == Some(wanted)
+                && wanted.rank() < rank
+                && (allow_retired || layer.retired_at.is_none())
+                && latest.contains_key(family)
+            {
+                included.insert(family.to_owned());
+            }
         };
-        if layer.parsed_scope().ok() == Some(scope)
-            && scope.rank() < rank
-            && latest.contains_key(family)
-        {
-            selected.insert(family.to_owned());
-        }
-    };
-    include("base", Scope::Base, &mut selected);
+    include("base", Scope::Base, false, &mut included);
     if let Some(industry) = industry.as_deref() {
         include(
             &format!("industry/{industry}"),
             Scope::Industry,
-            &mut selected,
+            false,
+            &mut included,
         );
     }
+    let mut departments: Vec<String> = Vec::new();
+    match scope {
+        Scope::Job => {
+            // A selected department of this industry stays named (even when a legacy template selection names
+            // a layer retired later); every other active department of the same industry composes into the
+            // template's stack. Retired non-selected layers and other industries are excluded.
+            for dept in &selected_departments {
+                let same_industry = industry.as_deref().is_none_or(|ind| {
+                    LayerKey::parse_label(dept)
+                        .ok()
+                        .and_then(|k| k.industry)
+                        .as_deref()
+                        == Some(ind)
+                });
+                if same_industry {
+                    departments.push(dept.clone());
+                }
+            }
+            if let Some(industry) = industry.as_deref() {
+                for h in heads {
+                    if h.parsed_scope().ok() == Some(Scope::IndustryDept)
+                        && h.retired_at.is_none()
+                        && h.industry.as_deref() == Some(industry)
+                        && latest.contains_key(&h.key)
+                    {
+                        departments.push(h.key.clone());
+                    }
+                }
+            }
+        }
+        Scope::IndustryDept => departments.push(head.key.clone()),
+        _ => {}
+    }
+    departments.sort();
+    departments.dedup();
     for dept_key in &departments {
-        let Ok(dept) = LayerKey::parse_label(dept_key) else {
+        let selected = scope == Scope::Job && selected_departments.contains(dept_key);
+        include(dept_key, Scope::IndustryDept, selected, &mut included);
+        let Some(layer) = by_key.get(dept_key.as_str()) else {
             continue;
         };
-        if dept.scope != Scope::IndustryDept {
+        if layer.retired_at.is_some() && !selected {
             continue;
         }
-        if let Some(selected_industry) = industry.as_deref()
-            && dept.industry.as_deref() != Some(selected_industry)
-        {
-            continue;
-        }
-        let Some(name) = dept.department.as_deref() else {
-            continue;
-        };
-        include(dept_key, Scope::IndustryDept, &mut selected);
         let mut archetypes: BTreeSet<String> = BTreeSet::new();
-        archetypes.insert(name.to_owned());
-        if let Some(layer) = by_key.get(dept_key.as_str())
-            && let Some(extends) = layer.extends.as_deref().map(str::trim)
-            && !extends.is_empty()
+        if let Ok(key) = LayerKey::parse_label(dept_key)
+            && let Some(name) = key.department
+        {
+            archetypes.insert(name);
+        }
+        if let Some(extends) = layer
+            .extends
+            .as_deref()
+            .map(str::trim)
+            .filter(|extends| !extends.is_empty())
         {
             archetypes.insert(extends.to_owned());
         }
@@ -162,11 +203,12 @@ fn stack_entries(
             include(
                 &format!("base_dept/{archetype}"),
                 Scope::BaseDept,
-                &mut selected,
+                false,
+                &mut included,
             );
         }
     }
-    let mut below: Vec<(u8, String, i32)> = selected
+    let mut below: Vec<(u8, String, i32)> = included
         .into_iter()
         .filter_map(|layer| {
             let scope = by_key.get(layer.as_str())?.parsed_scope().ok()?;
@@ -572,9 +614,9 @@ mod tests {
     }
 
     #[test]
-    fn stack_keeps_only_the_selected_hierarchy() {
+    fn job_template_stack_includes_active_siblings_of_its_industry_only() {
         let (mut heads, latest) = hierarchy_fixture();
-        // a retired layer is never stacked unless the selection names it
+        // the retired temporary department must not enter a stack (it is not in any job template's selection)
         if let Some(tmp) = heads
             .iter_mut()
             .find(|h| h.key == "industry_dept/it_services/website_assistant_tmp")
@@ -588,33 +630,34 @@ mod tests {
                 .expect("fixture job head")
                 .clone()
         };
-
-        assert_eq!(
-            stack_keys(&job("job/website_chat_agent"), &heads, &latest),
-            [
-                "base",
-                "industry/it_services",
-                "industry_dept/it_services/website_assistant",
-            ]
-        );
-        assert_eq!(
-            stack_keys(&job("job/rmt_web_agent"), &heads, &latest),
-            [
-                "base",
-                "industry/it_services",
-                "base_dept/rmt_web",
-                "industry_dept/it_services/rmt_web",
-            ]
-        );
-        assert_eq!(
-            stack_keys(&job("job/merqi_web_agent"), &heads, &latest),
-            [
-                "base",
-                "industry/it_services",
-                "base_dept/merqi_web",
-                "industry_dept/it_services/merqi_web",
-            ]
-        );
+        let want = [
+            "base",
+            "industry/it_services",
+            "base_dept/merqi_web",
+            "base_dept/rmt_web",
+            "industry_dept/it_services/merqi_web",
+            "industry_dept/it_services/msp_demo",
+            "industry_dept/it_services/rmt_web",
+            "industry_dept/it_services/website_assistant",
+        ];
+        for name in [
+            "job/website_chat_agent",
+            "job/rmt_web_agent",
+            "job/merqi_web_agent",
+        ] {
+            let got = stack_keys(&job(name), &heads, &latest);
+            assert_eq!(got, want, "{name}: {got:?}");
+            for forbidden in [
+                "industry/retail",
+                "base_dept/billing",
+                "industry_dept/it_services/website_assistant_tmp",
+            ] {
+                assert!(
+                    !got.iter().any(|l| l == forbidden),
+                    "{name}: {forbidden} entered"
+                );
+            }
+        }
         // a department head stacks base + its industry + its own base_dept, never a sibling or itself
         let dept = heads
             .iter()

@@ -234,6 +234,102 @@ async fn create_from_template_pins_the_tag() {
     assert_eq!(industry, "retail");
 }
 
+/// The template tag stack grows sibling departments of the same industry, but a job created from it pins only its
+/// own selection (plus the selected department's base_dept); unrelated sibling base_dept pins are dropped.
+#[tokio::test]
+async fn job_creation_reconciles_template_stack_to_its_selection() {
+    let e = common::env().await;
+    tenant(&e).await;
+    let sibling = "industry_dept/retail/returns";
+    let sibling_id = layer(
+        &e,
+        json!({"scope": "industry_dept", "industry": "retail", "department": "returns",
+               "label": "Returns"}),
+        sibling,
+    )
+    .await;
+    publish(&e, sibling, "industry_dept.retail.returns", &sibling_id).await;
+    for dept in ["customer_service", "returns"] {
+        let key = format!("base_dept/{dept}");
+        let id = layer(
+            &e,
+            json!({"scope": "base_dept", "department": dept, "label": dept}),
+            &key,
+        )
+        .await;
+        publish(&e, &key, &format!("base_dept.{dept}"), &id).await;
+    }
+    // a new job-layer tag cut on the restored stack carries the active sibling and both base_depts
+    let job_id: String =
+        sqlx::query_scalar("SELECT id::text FROM layer WHERE key = 'job/customer_care_agent'")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    let (s, b) = sa_post(
+        &e,
+        &format!("/api/layers/{job_id}/rows"),
+        json!({"kind": "job_setting", "key": "sibling_stack_test", "op": "add",
+               "fields": {"label": "Sibling stack test"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = sa_post(
+        &e,
+        "/api/platform/templates/job.customer_care_agent/tags",
+        json!({"note": "sibling stack"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let version = b["version"].as_i64().expect("tag version");
+    let tag_layers: Vec<String> = sqlx::query_scalar(
+        "SELECT p->>'layer' FROM job_template_tag, jsonb_array_elements(pins) p \
+          WHERE layer = 'job/customer_care_agent' AND version = $1",
+    )
+    .bind(version as i32)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    for want in [
+        "industry_dept/retail/returns",
+        "base_dept/returns",
+        "base_dept/customer_service",
+    ] {
+        assert!(
+            tag_layers.iter().any(|l| l == want),
+            "{want}: {tag_layers:?}"
+        );
+    }
+
+    let (s, b) = create_as(
+        &e,
+        "u-admin",
+        json!({"template": format!("job/customer_care_agent@v{version}")}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let layers: Vec<String> = b["pins"]
+        .as_array()
+        .expect("pins")
+        .iter()
+        .map(|p| p["layer"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    for want in [
+        "base",
+        "industry/retail",
+        "base_dept/customer_service",
+        "industry_dept/retail/customer_service",
+        "job/customer_care_agent",
+    ] {
+        assert!(layers.iter().any(|l| l == want), "{want}: {layers:?}");
+    }
+    for unwanted in ["industry_dept/retail/returns", "base_dept/returns"] {
+        assert!(
+            !layers.iter().any(|l| l == unwanted),
+            "{unwanted} contaminated the job pins: {layers:?}"
+        );
+    }
+}
+
 /// `POST /api/jobs/{job}/repoint` as `sub`.
 async fn repoint(e: &common::TestEnv, sub: &str, job: &str, body: Value) -> (StatusCode, Value) {
     send(

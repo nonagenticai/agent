@@ -295,7 +295,7 @@ pub async fn adopted_pins(
 }
 
 /// The `extends` archetype of each selected department layer, by layer key.
-async fn selected_department_extends(
+pub(crate) async fn selected_department_extends(
     c: &mut PgConnection,
     selection: &Selection,
 ) -> ApiResult<BTreeMap<String, String>> {

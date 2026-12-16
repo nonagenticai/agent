@@ -147,10 +147,13 @@ attribution custom fields listed in §1. `crm_lead.READY` gate: evidence comment
 A job's stack must contain only its selected hierarchy: `base`,
 `industry/it_services`, the selected department and its `base_dept` when it exists
 (`base_dept/rmt_web` for rmt_web, `base_dept/merqi_web` for merqi_web; none for
-website_assistant), plus the job layer. Known contaminated pins include sibling
-departments, unrelated `base_dept` families and the retired temporary
-`industry_dept/it_services/website_assistant_tmp@v1`; clean them through the normal
-release path (new clean job-layer tag + cut/apply adopting it), which also updates
+website_assistant), plus the job layer. A job-layer tag stack composes all active
+(non-retired) departments of its industry and their `base_dept` archetypes, excluding
+the retired temporary `industry_dept/it_services/website_assistant_tmp@v1`; job pins
+are reconciled to the stored selection at creation and on adoption. Known contaminated
+job pins include sibling departments, unrelated `base_dept` families and the retired
+temporary layer; clean them through the normal release path (new job-layer tag +
+cut/apply adopting it), which reconciles the job pins and updates
 `jobs.template_layer`/`template_version` to the adopted job-layer tag.
 
 ## 4. Verification recipes
@@ -341,7 +344,7 @@ must not be handed over.
 
 ## 7. Links
 
-- Agent repo: website-assistant follow-up PR for `stack_for`, adoption
+- Agent repo: website-assistant follow-up PR for `stack_for`, creation/adoption pin
   reconciliation and template-pointer updates.
 - `nonagenticai_mcp_server`: MCP builtin carebus capture/handover tools.
 - `gitops-production`: per-tenant MCP config (`CONVEYOR_CRM_TENANTS`,

@@ -103,11 +103,14 @@ job layer. The job layers are `job/website_chat_agent@v12` (nonagentic.ai),
 `job/rmt_web_agent@v5` (raisemytickets.com) and `job/merqi_web_agent@v4` (merqi.nl);
 the selected department layers are `industry_dept/it_services/website_assistant@v19`,
 `industry_dept/it_services/rmt_web@v3` and `industry_dept/it_services/merqi_web@v3`.
-The earlier tag stack included sibling departments, unrelated `base_dept` families and
-the retired temporary `industry_dept/it_services/website_assistant_tmp@v1`; those
-contaminated pins (and the stale `jobs.template_layer`/`template_version` pointers)
-are being cleaned by cutting/adopting a clean job-layer tag through the normal release
-path, not by raw DB edits.
+A job-layer tag stack composes every active (non-retired) department of its industry
+and their `base_dept` archetypes; the retired temporary
+`industry_dept/it_services/website_assistant_tmp@v1` is excluded. Job pins are
+reconciled to the job's stored selection at creation and when a job-layer tag is
+adopted, so a job holds only its selected hierarchy. Contaminated pins (sibling
+departments, unrelated `base_dept` families and the retired temporary layer) and stale
+`jobs.template_layer`/`template_version` pointers are being cleaned by cutting/adopting
+a new job-layer tag through the normal release path, not by raw DB edits.
 
 **Surfaces and gates.** Per-job surface template overlay object `surface_template`;
 template `contact_card` (slots `name`, `email`, `company`; Card/Column/Text/Button
@@ -233,10 +236,10 @@ and the Conveyor boards on 2026-12-16.
 - **Pin cleanup rollout** — close the remaining contaminated pins (sibling
   departments, unrelated `base_dept/*`, retired
   `industry_dept/it_services/website_assistant_tmp@v1`) and refresh stale
-  `jobs.template_layer`/`template_version` pointers by tagging each job layer on the
-  cleaned stack and cutting/applying/adopting the new tag on the three jobs. The
-  `stack_for` hierarchy filter, adoption reconciliation and apply pointer update are
-  delivered in the follow-up agent PR.
+  `jobs.template_layer`/`template_version` pointers by tagging each job layer and
+  cutting/applying/adopting the new tag on the three jobs. The `stack_for`
+  active-industry stack, creation/adoption pin reconciliation and apply pointer update
+  are delivered in the follow-up agent PR.
 - **conversation_export_target coverage** — confirm every website job has its own
   mapping row to its Conveyor tenant (nonagentic.ai is mapped; verify
   raisemytickets.com and merqi.nl before claiming export for them).
