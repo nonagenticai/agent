@@ -37,7 +37,7 @@ use crate::runtime::design::RuntimeDesign;
 use crate::runtime::domain::{
     self, OP_CALL, OpCall, OpResult, OpState, Plan, QualifiedRequest, ROLE_PROCEDURE,
 };
-use crate::runtime::routes::{ResolvedTarget, RouteQuery};
+use crate::runtime::routes::RouteQuery;
 
 /// What `context_party` reads from the case's conversation state: identity level, the known `subject`, identity source,
 /// typed customer email.
@@ -123,33 +123,30 @@ impl<P: ProcedureSource> Orchestrator<P> {
     /// failures and raise operation alarms.
     async fn offered_ops(&self, design: &RuntimeDesign) -> Result<HashSet<String>> {
         let (mut tx, job) = self.begin().await?;
-        let mut candidates: Vec<String> =
-            cc::CONTEXT_OPS.iter().map(|op| (*op).to_owned()).collect();
-        candidates.push(cc::PARTY_LOOKUP_OP.to_owned());
-        for op in crate::runtime::resolve::record_ops() {
-            if !candidates.iter().any(|c| c == op) {
+        let mut candidates: Vec<String> = Vec::new();
+        for op in cc::CONTEXT_OPS {
+            if design.catalog.get(op).is_some() && !candidates.iter().any(|c| c == op) {
                 candidates.push(op.to_owned());
             }
         }
-        let mut out = HashSet::new();
-        for op in candidates {
-            if design.catalog.get(&op).is_none() {
-                continue;
-            }
-            let q = RouteQuery {
-                tenant: self.scope.tenant,
-                job_id: job.id,
-                job_key: job.key.clone(),
-                env: self.scope.env,
-                op: op.clone(),
-            };
-            if !matches!(
-                self.routes.resolve(&mut tx, &q).await?,
-                ResolvedTarget::NotOffered
-            ) {
-                out.insert(op);
+        for op in crate::runtime::resolve::record_ops() {
+            if design.catalog.get(op).is_some() && !candidates.iter().any(|c| c == op) {
+                candidates.push(op.to_owned());
             }
         }
+        if design.catalog.get(cc::PARTY_LOOKUP_OP).is_some()
+            && !candidates.iter().any(|c| c == cc::PARTY_LOOKUP_OP)
+        {
+            candidates.push(cc::PARTY_LOOKUP_OP.to_owned());
+        }
+        let q = RouteQuery {
+            tenant: self.scope.tenant,
+            job_id: job.id,
+            job_key: job.key.clone(),
+            env: self.scope.env,
+            op: String::new(),
+        };
+        let out = self.routes.offered(&mut tx, &q, &candidates).await?;
         tx.commit().await?;
         Ok(out)
     }

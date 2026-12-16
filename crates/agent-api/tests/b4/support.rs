@@ -387,6 +387,7 @@ pub async fn route_test(e: &TestEnv, f: &ContractJob) {
         f,
         "test",
         &[
+            ("party", "list", "agent_cases"),
             ("order", "read", "agent_cases"),
             ("order", "list", "agent_cases"),
             ("payment", "list", "agent_cases"),
