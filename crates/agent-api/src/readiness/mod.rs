@@ -703,7 +703,7 @@ pub async fn checked_with(
     let target = sqlx::query_as::<_, TargetRow>(
         "SELECT release_id, hash, state, approved_by, approved_at, selection, requires, causes \
            FROM job_release WHERE job_id = $1 AND state IN ('approved', 'current') \
-          ORDER BY (state = 'approved') DESC, approved_at DESC, release_id DESC LIMIT 1",
+          ORDER BY approved_at DESC, (state = 'approved') DESC, release_id DESC LIMIT 1",
     )
     .bind(job.id)
     .fetch_optional(&mut *c)

@@ -162,6 +162,44 @@ fn subjects(items: &Value, code: &str) -> Vec<String> {
 
 // ---- tests ----------------------------------------------------------------------------------------------------------
 
+/// A stale approved cut that was never applied (older than the current release) must not shadow the current
+/// release in readiness: the target is the newest approved release by approval time.
+#[tokio::test]
+async fn a_stale_unapplied_approval_does_not_shadow_the_current_release() {
+    let fx = setup().await;
+    insert_approved(&fx).await;
+    let stale = RELEASE;
+    let current = "cfg-2026-10-20.2";
+    sqlx::query("UPDATE job_release SET approved_at = now() - interval '1 hour' WHERE job_id = $1 AND release_id = $2")
+        .bind(fx.f.job.job_id)
+        .bind(stale)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO job_release (tenant_id, job_id, release_id, hash, bundle_hash, bundle, selection, pins,
+               provenance, requires, causes, state, approved_by, approved_at, snapshot_kinds)
+           SELECT tenant_id, job_id, $2, 'sha256:' || repeat('c', 64), 'sha256:' || repeat('d', 64), bundle,
+                  selection, pins, provenance, requires, causes, 'current', approved_by, now(), snapshot_kinds
+             FROM job_release WHERE job_id = $1 AND release_id = $3"#,
+    )
+    .bind(fx.f.job.job_id)
+    .bind(current)
+    .bind(stale)
+    .execute(&fx.e.owner)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE jobs SET current_release_id = $2 WHERE id = $1")
+        .bind(fx.f.job.job_id)
+        .bind(current)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    let b = read(&fx, "/readiness/board").await;
+    assert_eq!(b["release"]["id"], current, "{b}");
+    assert_eq!(b["release"]["state"], "current", "{b}");
+}
+
 #[tokio::test]
 async fn no_release_verdict_no_release() {
     let fx = setup().await;
