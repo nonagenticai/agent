@@ -502,9 +502,8 @@
 		{#if bump}
 			<Callout kind="info" title="draft rev {bump.from} → {bump.to}">
 				{bump.op} saved to draft: <a href="/chat">test it in the test chat</a> (test env), then
-				<a href="/admin/jobs/{app.job}/release">review &amp; publish</a>. Once published, a write already
-				planned on the old routes returns <span class="mono">route_changed</span> and re-plans — it is never sent
-				to the old system.
+				<a href="/admin/jobs/{app.job}/release">review release</a>. Once live, a write already planned on the
+				old routes returns <span class="mono">route_changed</span> and re-plans — it is never sent to the old system.
 			</Callout>
 		{/if}
 
