@@ -335,10 +335,29 @@
 							backToPlatform={session.superAdmin ? () => void switchTenant(null) : undefined}
 						/>
 					{:else if access === 'super_admin_only'}
-						<div class="callout err" data-testid="super-admin-only">
-							<strong>Super-admin only</strong>
-							<span>Platform pages are for platform super admins. Nothing was loaded.</span>
-						</div>
+						{#if session.member && session.has('tenant_admin')}
+							<div class="callout info" data-testid="super-admin-only">
+								<strong>Platform-only page</strong>
+								<span>
+									Agent role grants, platform templates and platform settings are set by the platform super
+									admin. In your tenant you can {#if app.job}<a
+											href={`/admin/jobs/${encodeURIComponent(app.job)}/toolsets`}
+										>
+											narrow tool grants per activity
+										</a>, change assistant settings and
+										<a href={`/admin/jobs/${encodeURIComponent(app.job)}/operations`}>
+											route operations
+										</a>{:else}<a href="/admin/jobs">open a job</a> to narrow tool grants per activity, change assistant
+										settings and route operations{/if}; manage people on
+									<a href="/admin/users">Team &amp; access</a>.
+								</span>
+							</div>
+						{:else}
+							<div class="callout err" data-testid="super-admin-only">
+								<strong>Super-admin only</strong>
+								<span>Platform pages are for platform super admins. Nothing was loaded.</span>
+							</div>
+						{/if}
 					{:else if access === 'pick_tenant'}
 						<div class="callout info" data-testid="pick-tenant">
 							<strong>Choose a tenant to see this page</strong>

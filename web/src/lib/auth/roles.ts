@@ -8,6 +8,12 @@ import type { Session } from './session.svelte';
 export function writeHint(role: Role): string {
 	return `Needs the ${ROLE_LABEL[role]} role`;
 }
+
+/** The hint of a write any of `roles` may make. */
+export function writeAnyHint(roles: readonly Role[]): string {
+	const labels = roles.map((r) => ROLE_LABEL[r]);
+	return `Needs the ${labels.length > 1 ? `${labels.slice(0, -1).join(', ')} or ${labels[labels.length - 1]}` : labels[0]} role`;
+}
 /** Shown instead of a super_admin-only control's action to tenant members. */
 export const SUPER_ADMIN_HINT = 'Super-admin only';
 
@@ -16,6 +22,11 @@ type Who = Pick<Session, 'superAdmin' | 'member' | 'has'>;
 /** May make the writes §R.1 gives `role` in the active tenant (effective roles: held ∩ view-as). */
 export function canWrite(s: Who, role: Role): boolean {
 	return s.member && s.has(role);
+}
+
+/** May make a write any of `roles` allows in the active tenant (effective roles: held ∩ view-as). */
+export function canWriteAny(s: Who, roles: readonly Role[]): boolean {
+	return s.member && roles.some((r) => s.has(r));
 }
 
 /**
@@ -62,6 +73,14 @@ export function canEditStaffTeam(s: Who): boolean {
 	return s.member && (s.has('tenant_admin') || s.has('support_manager'));
 }
 
+/** D88 + D125: the handover SLA/hours policy may be saved by a tenant_admin or a support_manager. */
+export const HANDOVER_POLICY_ROLES = ['tenant_admin', 'support_manager'] as const satisfies readonly Role[];
+
+/** May save the job's handover SLA/hours policy: a tenant_admin or a support_manager. */
+export function canEditHandoverPolicy(s: Who): boolean {
+	return canWriteAny(s, HANDOVER_POLICY_ROLES);
+}
+
 /** The hint of a channel write the caller may not make (D126). */
 export const CHANNELS_HINT = `Needs the ${ROLE_LABEL.tenant_admin} or ${ROLE_LABEL.integrations_manager} role`;
 
@@ -87,6 +106,18 @@ export function canSuperAdminInTenant(s: Pick<Session, 'superAdmin' | 'member'>)
 export function writeAttrs(s: Who, role: Role): { disabled: boolean; title: string | undefined } {
 	const ok = canWrite(s, role);
 	return { disabled: !ok, title: ok ? undefined : writeHint(role) };
+}
+
+/** Props for a write button any of `roles` may make (e.g. handover policy: tenant_admin or support_manager). */
+export function writeAnyAttrs(
+	s: Who,
+	roles: readonly Role[],
+): {
+	disabled: boolean;
+	title: string | undefined;
+} {
+	const ok = canWriteAny(s, roles);
+	return { disabled: !ok, title: ok ? undefined : writeAnyHint(roles) };
 }
 
 /**
