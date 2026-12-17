@@ -13,6 +13,7 @@ mod api_keys;
 mod app_licence_retry;
 mod app_licences;
 mod audit;
+mod authoring;
 mod b12_migration_order;
 mod b13_migration_order;
 mod b2_schema;

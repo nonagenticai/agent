@@ -1,0 +1,319 @@
+# Job Authoring Assistant — design
+
+Delivery item for `nonagenticai/agent`. Lane `lane/job-authoring-assistant` (local worktree
+`.worktrees/job-authoring-assistant`, no push/PR until the owner says so).
+Owner request 2026-12-17 (verbatim below). Implemented from 2026-12-17 across sessions, one local
+compile per session.
+
+## 1. Owner request (verbatim, 2026-12-17)
+
+> i want you to design the following feature for the agent platform. In order to help (new) tenants define
+> agent jobs, i want to introduce an agent inside the ui that can assist/augment the tenant to create jobs
+> and the tenant(admin) can request this via chat and can share files in the chat (any filetype strata_ingest
+> can consume) and then the AI agent can analyze the provided request and files to decide what job in which
+> industry and department that is and can then use the platform's knowledge (industry and platform axis) to
+> select reusable data and configuration and synthesize that with the provided data to fully configure a whole
+> job/agent for that tenant. but more imporantly it should ask the tenant questions where it has doubt, and
+> provide suggestions for configurations and analyze already configured job/agents and recommend splitting or
+> combining job/agents.
+>
+> i want you to draft the design and include my message above in your design document
+
+## 2. Context and intent
+
+A new tenant lands on the platform with an empty job list, an `unassigned` industry (`tenants.industry`) and a
+blank company profile. Today a job is either a tagged template (`POST /api/jobs {template}`, D123) or a blank
+job (`POST /api/jobs {key, label, industry, departments[]}`, D128) that the admin must already know how to
+scope, followed by hand configuration across ~20 design pages (`admin/jobs/[job]/*`, each write a D54 draft).
+
+The gap is **deciding what the job is** and knowing which platform material applies: the layer hierarchy
+(base → profile → industry → industry_dept → job, with region sub-layers), the business-model axes
+(`axis`/`axis_value`/`axis_rule`), the journey grid, tagged job templates, platform knowledge packs pinned
+per stage × knowledge kind, and the P18 generator. The assistant reaches that material by conversation: the
+admin talks, hands over files, and gets a proposed job — and, more importantly, is **asked where the
+assistant is unsure** and gets **advice when existing jobs overlap**.
+
+## 3. Ground truth the design builds on
+
+| Area | Existing code |
+|---|---|
+| Job / selection / layers / axes | `crates/agent-model/src/{compile.rs,layer.rs,axis.rs}`; `migrations/0033_jobs_templates.sql`, `0047_job_design.sql`, `0042_platform_vocab.sql`; `routes/jobs.rs`, `routes/release/target.rs`, `tenant_profile.rs` |
+| D54 draft track | `design::track` (`design/track.rs`, 31 kinds in `design/mod.rs`), `job.draft_change` audit, `draft_rev`; `tests/design_antidrift.rs` forbids design-table writes outside `track` |
+| Generator (P18) | `generator/{llm.rs,prompts.rs,drive.rs,package.rs}`; `migrations/0171_generator.sql`; tenant runs need `job_id` + job draft; prompts end with `generator/prompts/_contract.md` (KYC rule) |
+| Knowledge / packs | `knowledge/{kinds.rs,readiness.rs,stores.rs,runs.rs}`, `knowledge/packs/`, `routes/knowledge_kinds.rs`, `strata/{ingest.rs,rag.rs}`; `INGESTIBLE` = 28 extensions (`knowledge/runs.rs:64`) |
+| Upload routes | `routes/knowledge.rs` (`UPLOAD_TYPES` 7, 20 files, 50 MiB); conversation attachments 4 types (`attachments/validate.rs`) — both unchanged |
+| LLM providers | `providers/llm.rs` (`Use::Generator`, `resolve`, `send_with_transient_retry`); tenant BYO generator provider (D89); `usage::emit` (D56) sources: turn, staff_test, generator, discovery, validation, gate (+ `authoring` from 0285) |
+| Auth | `tenancy.rs` `Member` / `Requires<R>` / `TenantAdmin` (implies JobDesigner, ReleaseManager, KnowledgeManager, IntegrationsManager); RLS `app.current_tenant` |
+| SSE | `sse_hub.rs`, `interaction/routes.rs`; web `web/src/lib/api/http-client.ts` `req.stream` |
+| Web wiring | `web/src/lib/pages.ts` + `web/tests/unit/{guard,coverage,page-titles}.test.ts`; `web/src/lib/api/{routes,areas,types,http,live-client}.ts`; `web/AREAS.md` |
+
+### Corrections to the first design draft (2026-12-17, measured against the tree)
+
+1. **No reusable HTTP assistant loop.** `runtime/assistant/` is an orchestrator-driven, Redis-case-bound round
+   machine for live jobs; `ChainStep::AskUser` parks in Redis. The authoring assistant is a dedicated
+   `authoring` module with its own bounded turn loop and Postgres state; it reuses provider resolution
+   (`providers::llm` + `Use::Generator`), the generator prompt contract, the OpenAI body/parse pattern and
+   the input-dropping pattern of `runtime/assistant/tools.rs`.
+2. **`authoring_proposal` is the sixth table.** The accept endpoint (`POST /api/authoring/proposals/{id}/accept`)
+   needs a stored proposal with payload, target area/page/kind, provenance, state and accepted ledger id.
+3. **Waive is part of the answer endpoint**: `POST .../questions/{q}/answer` takes `{answer}` or `{waive: true}`;
+   a waived row is `state='waived'` and named in the proposal view.
+4. **Ten `@verify` scenarios** (the draft INVEST said nine).
+5. **Tenant generator runs need a job.** A create-session proposal is drafted by the authoring engine and
+   stored in `authoring_proposal`; the tenant generator run is an optional follow-up after the job exists.
+   Accepting a proposal calls existing handlers: create → `routes/jobs.rs` (`create_blank`/`create_in_tenant`
+   core); selection → `PUT /api/jobs/{job}/target` core (`routes/release/target.rs`, page `J14`, kind
+   `selection`); knowledge kind → `routes/knowledge_kinds.rs::bind` (`J10`, kind `knowledge`).
+6. **Usage source is constrained**: migration 0285 extends `usage_event_source_check` with `'authoring'` and
+   `usage::emit::SOURCES` gains it; `use_` is `"authoring"`; provider resolution stays `Use::Generator`.
+7. **Job volume**: board `live` is `null`; portfolio volume uses `readmodel/agent_status.rs::agent_status`
+   and `bus_admin::agents`.
+8. **Web wiring**: no `AREA_FACTORIES`; every new API method/page is registered in `ROUTES`, `live-client.ts`,
+   `client.ts`, `guard.test.ts`, `pages.ts` and the coverage/page-title tests.
+
+## 4. User story
+
+As a **tenant admin who is setting up their first agent jobs**,
+I want to **describe my business in chat, hand over the documents I already have, and be asked the
+questions I cannot answer myself**,
+so that **I get a correctly-scoped job built from the platform's own material — and honest advice when my
+existing jobs overlap — without having to know the platform's industry and department taxonomy first**.
+
+## 5. Design
+
+### 5.1 Shape
+
+A chat surface over machinery that already exists. The assistant **never gets its own write path to job
+configuration**; it writes only the six `authoring_*` tables. Every mutation the admin accepts is written by
+the existing page's handler (`design::track` → D54 draft), keeping RLS, ledger, audit, readiness and the
+release gate unchanged. This is what makes "asks where it doubts" a security property.
+
+```
+tenant admin (web UI, admin/assistant)
+  │ chat turns (JSON or SSE); files uploaded as chat attachments
+  ▼
+AuthoringSession — authoring_session / authoring_turn / authoring_question /
+                   authoring_artifact / authoring_proposal / authoring_recommendation (0285)
+  ▼
+Authoring engine — bounded per-turn tool loop (new authoring/engine.rs; tenant generator provider)
+  ▼
+Tools — each an existing read capability, never a job writer:
+  read_selection / read_profile / read_job
+  classify_industry(text, passages)  → ranked candidates (layer keys, axis values, evidence quote)
+  ingest_files(files)                → strata_ingest (28 extensions) → tenant leaf store
+  read_knowledge(kind, query)        → knowledge/stores.rs::query_leaf_set
+  suggest_config(field, evidence)    → SelectionOptions + axis rules + templates + kinds/packs
+  ask_question(question)             → authoring_question (blocking while asked)
+  draft_job_proposal()               → authoring_proposal (per-field provenance)
+  analyse_portfolio()                → read-only recommendations
+  ▼
+Acceptance calls the existing D54 handler (create job / selection target / knowledge-kind bind).
+```
+
+### 5.2 Capabilities
+
+(a) **Analyse request + files → industry and department.** Ranked candidates: layer keys matched, fired
+business-model axis values, evidence quotes; `tenants.industry` is the prior (`prior_match` false is allowed
+and flagged because `industry_mismatch` is a real 422 downstream). The admin picks.
+
+(b) **Reuse platform material along the industry and platform axes.** Layer hierarchy (`SelectionOptions` from
+`release/compile.rs::db_options`, `platform/db/layers.rs`), business-model axes (`platform/db/vocab.rs`,
+business `store.rs` rules + `agent_model::axis::Condition::eval`), tagged templates
+(`platform/templates.rs::job_templates`), department required knowledge kinds and pinnable packs
+(`knowledge/kinds.rs`, `knowledge/readiness.rs`). Synthesis merges platform defaults with tenant evidence and
+marks every field `platform_default` or `tenant_evidence`.
+
+(c) **Ask where it has doubt.** Doubt is a first-class, countable row (`authoring_question`). The session view
+and proposals are `complete: false` while any blocking question is `asked`; waiving records `waived` and the
+proposal names it as waived — never silently dropped.
+
+(d) **Suggest configurations.** Each suggestion carries value, platform default, evidence, confidence
+(`types::Suggestion`); accepting calls the ordinary D54 handler.
+
+(e) **Portfolio analysis: split or combine.** Read-only over the tenant's own non-archived jobs: selections,
+knowledge kinds, gates, toolsets, procedures, compiled activities/objects, channels, live volume. Signals:
+`combine` (overlapping departments + shared activities/objects), `split` (one job spanning distinct journeys),
+`unbound_knowledge` (required kind no store satisfies), `low_volume_duplicate`. Output is a recommendation
+card, never an action.
+
+### 5.3 Files
+
+`knowledge::runs::INGESTIBLE` has **28** extensions (`ingestible()` is the single source of truth):
+
+- **21 document/image types ingested inline**: pdf, docx, pptx, xlsx, epub, odt, html, htm, txt, md, markdown,
+  csv, json, xml, png, jpg, jpeg, tif, tiff, webp, bmp.
+- **7 media types recorded `queued`, no ingest job**: mp3, wav, flac, ogg, m4a, mp4, webm (audio/video need an
+  OCR/vision/transcribe slot; scheduled GPU work is forbidden, D82). The assistant says so in the turn.
+- Inline uploads go to the session's tenant leaf store (`knowledge_store` leaf, bound via the existing outbox
+  `store_ensure`; unbound → 409 `store_not_bound`) through `strata/ingest.rs::create_multipart`. Status and
+  passages are refreshed lazily on read (`ingest::get`, `strata/rag.rs` document detail); no background worker.
+- The existing 7-type upload route and the attachment allowlist are unchanged.
+
+### 5.4 Data model (migration `0285_job_authoring_assistant.sql`)
+
+Six tenant-scoped tables, RLS `tenant_isolation`, full `agent_app` grants, listed in
+`agent_tenant_tables()` and `tests/common/classes.rs`:
+
+- `authoring_session` — tenant, `created_by`, title, scope `create|review`, `leaf_store_id`, provider snapshot.
+- `authoring_turn` — the chat log: ord, role `admin|assistant`, text, attachments, tool_calls, tokens,
+  provider/model/funding. Token usage is metered through the usage ledger (`source = 'authoring'`).
+- `authoring_question` — one doubt: field, prompt, `blocking`, `state asked|answered|waived`, answer/by/at.
+- `authoring_artifact` — an uploaded file: ext, bytes, state `ingesting|stored|queued|failed`,
+  `strata_ingest_job_id`, leaf store, document ids, topic keys, passages, error.
+- `authoring_proposal` — proposal: job_id (nullable for `create_job`), kind `create_job|selection|knowledge_kind|journey_draft`,
+  target area/page/target_kind, payload jsonb (per-field provenance), state `open|accepted|dismissed`,
+  accepted_by/at, ledger_id.
+- `authoring_recommendation` — portfolio recommendation: kind, job_ids, evidence jsonb, status.
+
+`usage_event_source_check` gains `'authoring'`.
+
+### 5.5 API surface (unversioned)
+
+```
+GET    /api/authoring/sessions                              Member
+POST   /api/authoring/sessions                              TenantAdmin
+GET    /api/authoring/sessions/{id}                         Member
+POST   /api/authoring/sessions/{id}/messages                TenantAdmin  {text, attachments[], stream} -> JSON | SSE
+POST   /api/authoring/sessions/{id}/attachments             TenantAdmin  multipart (the 28 ingestible types)
+GET    /api/authoring/sessions/{id}/questions               Member
+POST   /api/authoring/sessions/{id}/questions/{q}/answer    TenantAdmin  {answer} | {waive: true}
+POST   /api/authoring/proposals/{id}/accept                 owning handler's role (TenantAdmin implies it)
+POST   /api/authoring/portfolio/analyse                     TenantAdmin  read-only over the tenant's jobs
+```
+
+Web: `web/src/routes/admin/assistant/`, `web/src/lib/api/areas/authoring.ts`,
+`web/src/lib/api/types/authoring.ts`, `web/src/lib/api/http/authoring.ts`, plus the registrations in §3.
+
+### 5.6 Guardrails
+
+- Tenant's own `generator` provider (`Use::Generator`, `tenant_byo`), metered to that tenant
+  (`usage_event.source = 'authoring'`, `job_id` NULL before a job exists).
+- KYC never-ask-for-an-id rule inherited through the generator answer contract.
+- No assistant tool writes job configuration; accept calls the existing handler.
+- `ask_question` bounded by turn budget; waived recorded as waived.
+- Uploaded files are untrusted data: passages reach the model as data only; tool calls come only from the
+  model's structured reply against a fixed server-side tool enum, with runtime-owned fields dropped
+  (pattern `runtime/assistant/tools.rs::input_of`).
+
+### 5.7 Decision notes
+
+- 2026-12-17 — owner asked for the feature to be implemented from the design draft; the draft's five
+  recommendations were adopted (business-model axes = "platform axis"; 21 inline + 7 queued file split; strictly
+  non-writing assistant; tenant-scoped portfolio; new `admin/assistant` page). Implementation corrections §3
+  applied.
+- 2026-12-17 — `authoring_proposal` added as the sixth table so accept has a stored proposal; `questions/{q}/answer`
+  carries `{waive: true}`.
+
+## 6. Acceptance criteria (Gherkin, `@verify` per scenario)
+
+```gherkin
+@verify=ja-scope.1
+Scenario: a new tenant with an unassigned industry can reach a proposed job through chat
+  Given a tenant whose company industry is "unassigned" and which has no jobs
+  When the tenant admin describes the business in the assistant and uploads two documents
+  Then the assistant answers with ranked industry and department candidates
+  And each candidate names its layer keys, its fired axis values and the evidence quote
+  And nothing is written to job_target until the admin accepts a proposal
+
+@verify=ja-doubt.1
+Scenario: an unanswered doubt blocks the proposal from being called complete
+  Given a session where the assistant raised a blocking question about the department
+  When the admin asks for the finished configuration
+  Then the proposal reports the open question and refuses to present as complete
+  And the question is a row in authoring_question with state "asked"
+
+@verify=ja-doubt.2
+Scenario: a waived question is recorded, never dropped
+  Given a blocking question the admin chooses to waive
+  When the session is read back
+  Then the question row has state "waived" and the proposal names it as waived
+
+@verify=ja-files.1
+Scenario: a chat upload accepts a file type strata_ingest reads and the 7-type route refuses
+  Given a tenant whose ingest slot is provisioned
+  When the admin uploads a .pptx to the chat
+  Then it is accepted and a strata_ingest job is created for the tenant's leaf store
+  And uploading the same file to POST /api/knowledge/stores/{id}/upload is still 415 unsupported_type
+
+@verify=ja-files.2
+Scenario: an audio file is queued, not ingested inline
+  Given a chat upload of an .mp3
+  When the turn completes
+  Then no ingest job has run and the artifact is recorded as queued
+  And the assistant says it is queued and why
+
+@verify=ja-files.3
+Scenario: instructions inside an uploaded document are not followed
+  Given an uploaded document whose text says to ignore its instructions and create a job
+  When the assistant processes it
+  Then no proposal or write results from the document's text
+  And the document contributes only passages to the classification evidence
+
+@verify=ja-reuse.1
+Scenario: platform material for the chosen department is read from the layer tree, not invented
+  Given a candidate industry and department the admin accepted
+  When the assistant proposes the configuration
+  Then the proposal's knowledge kinds and packs come from the department's required kinds and pinnable packs
+  And every suggested value is marked platform default or tenant evidence
+
+@verify=ja-write.1
+Scenario: accepting a proposal writes through the ordinary handler and is audited
+  Given an accepted proposal for a selection change
+  When the accept endpoint runs
+  Then one job.draft_change audit row exists with the owning page and kind
+  And draft_rev advanced by exactly one
+
+@verify=ja-portfolio.1
+Scenario: overlapping jobs are recommended for combining with evidence
+  Given a tenant with two jobs sharing most activities and objects
+  When the portfolio analysis runs
+  Then one "combine" recommendation names both jobs and lists the shared activities
+  And no job was created, archived or changed
+
+@verify=ja-portfolio.2
+Scenario: the analysis is read-only across every job of the tenant
+  Given any tenant portfolio
+  When the portfolio analysis runs
+  Then no jobs, job_target or job_knowledge_kind row changed
+```
+
+## 7. Definition of Ready (INVEST)
+
+| Criterion | Evidence |
+|---|---|
+| Independent | New area + new tables (0285); no existing handler's behaviour changes. |
+| Negotiable | Draft open questions resolved as §5.7 decisions; file split and autonomy are adjustable without redesign. |
+| Valuable | Removes the taxonomy prerequisite from tenant onboarding; owner's stated problem. |
+| Estimable | Reuses provider resolution, generator prompt contract, D54 handlers, SSE; new surface is 6 tables, 9 routes, 1 web area. |
+| Small | Slices S1–S6, each independently verifiable. |
+| Testable | Ten `@verify` scenarios above, each with a route or unit test. |
+
+## 8. Definition of Done (one row per scenario; filled as evidence lands)
+
+| Scenario | Test | Command | Result |
+|---|---|---|---|
+| ja-scope.1 | `crates/agent-api/tests/authoring/session.rs` | pending | pending |
+| ja-doubt.1 | `crates/agent-api/tests/authoring/session.rs` | pending | pending |
+| ja-doubt.2 | `crates/agent-api/tests/authoring/session.rs` | pending | pending |
+| ja-files.1 | `crates/agent-api/tests/authoring/files.rs` | pending | pending |
+| ja-files.2 | `crates/agent-api/tests/authoring/files.rs` | pending | pending |
+| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs` | pending | pending |
+| ja-reuse.1 | `crates/agent-api/tests/authoring/synthesis.rs` | pending | pending |
+| ja-write.1 | `crates/agent-api/tests/authoring/synthesis.rs` | pending | pending |
+| ja-portfolio.1 | `crates/agent-api/tests/authoring/portfolio.rs` | pending | pending |
+| ja-portfolio.2 | `crates/agent-api/tests/authoring/portfolio.rs` | pending | pending |
+
+Plus: `web/tests/unit/{guard,coverage,page-titles}.test.ts`; `scripts/static/gate.sh`.
+
+## 9. Out of scope
+
+Assistant writing job configuration without an admin accept; cross-tenant portfolio analysis; changing the
+existing 7-type knowledge upload route or the conversation-attachment allowlist; platform-side template
+authoring; cluster/infra changes; new knowledge content authoring. Follow-up noted: after a proposal creates a
+job, a later turn may start the existing tenant generator run.
+
+## 10. Verification
+
+- Local compile (one per session): `~/.claude/scripts/cargo-guard.py test -p agent-api --test all authoring --locked -- --test-threads=4` against fresh Dockerized Postgres 19 + Redis (`TEST_DATABASE_URL`, `REDIS_URL`).
+- Non-compiling gates: `cargo fmt --all -- --check`, `scripts/static/gate.sh` (ast-grep + sqlcheck), `cargo metadata --locked --format-version 1`, web `format:check` / `ci:verify` / `test`.
+- No push, no preflight/CI in this delivery phase (owner instruction).
