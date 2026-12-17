@@ -3,15 +3,23 @@
 	// waits for a person. This page is the overview: the queue with its SLA state, the metrics, and the job's SLA
 	// policy and business hours. Working a case (take, assign, reply, resolve, feedback) happens in the staff
 	// workspace: a row opens `/support/{job}/c/{conversation_id}`. The SLA policy is job configuration, so it follows
-	// D54: saved to the draft, tried in the test chat, live with the next release. Support manager role; without it the
-	// editor shows disabled with the note. Times are local (`stamp`); the zone is named once, in the header.
+	// D54: saved to the draft, tried in the test chat, live with the next release. Tenant admin or support manager
+	// role; without it the editor shows disabled with the note. Times are local (`stamp`); the zone is named once, in the header.
 	import { onDestroy, onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
 	import { chatHref } from '$lib/release/chat-link';
 	import { Resource } from '$lib/load.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { writeHint, canWrite, writeAttrs, canEditStaffTeam } from '$lib/auth/roles';
+	import {
+		CHANNELS_HINT,
+		HANDOVER_POLICY_ROLES,
+		canEditChannels,
+		canEditHandoverPolicy,
+		canEditStaffTeam,
+		writeAnyAttrs,
+		writeAnyHint,
+	} from '$lib/auth/roles';
 	import { ApiError } from '$lib/api/errors';
 	import type { JobRoutingMode, JobStaff } from '$lib/api/types/tenant';
 	import { BINDING_KIND_LABEL } from '$lib/api/types/conversations';
@@ -86,13 +94,13 @@
 	onDestroy(() => {
 		if (queueSoon) clearTimeout(queueSoon);
 	});
-	/** §R.1 Support manager: the handover/SLA policy. */
-	const manager = $derived(canWrite(session, 'support_manager'));
+	/** D88 + D125: tenant_admin or support_manager saves the handover/SLA policy. */
+	const manager = $derived(canEditHandoverPolicy(session));
 
 	// D125 Staff team: who works this job's handovers. Empty = every conversation worker of the company. A
 	// tenant_admin or a support_manager edits it; it is live setting (not draft-gated): `PUT /api/jobs/{job}/staff`.
 	const mayEditStaff = $derived(canEditStaffTeam(session));
-	const mayReadBindings = $derived(canWrite(session, 'integrations_manager'));
+	const mayReadBindings = $derived(canEditChannels(session));
 	// D126.3: the staff side is one section: this team plus the job's worker-side channel bindings
 	const bindings = new Resource(
 		() => api().channelBindings(),
@@ -217,7 +225,7 @@
 		}
 	}
 	const POLICY_REASON =
-		'The SLA policy is job configuration: a Support manager saves it to the draft; it is tested and published with a release (D54).';
+		'The SLA policy is job configuration: a Tenant admin or Support manager saves it to the draft; it is tested and published with a release (D54).';
 </script>
 
 <PageHead
@@ -227,7 +235,13 @@
 	{#snippet actions()}
 		<a class="btn primary" href={WORKSPACE_HOME} data-testid="workspace-link">Open the workspace</a>
 		<a class="btn" href="{job}/conversations" data-testid="conversations-link">Conversations</a>
-		<a class="btn" href="{job}/channels" data-testid="channels-link">Channel bindings</a>
+		{#if mayReadBindings}
+			<a class="btn" href="{job}/channels" data-testid="channels-link">Channel bindings</a>
+		{:else}
+			<button class="btn" type="button" disabled title={CHANNELS_HINT} data-testid="channels-link">
+				Channel bindings
+			</button>
+		{/if}
 		<a class="btn" href="{job}/cases">All cases</a>
 	{/snippet}
 </PageHead>
@@ -448,7 +462,7 @@
 											min="1"
 											aria-label="Draft first response minutes, {pr}"
 											bind:value={edit[pr].first_response_min}
-											{...writeAttrs(session, 'support_manager')}
+											{...writeAnyAttrs(session, HANDOVER_POLICY_ROLES)}
 										/>
 									</td>
 									<td>
@@ -458,7 +472,7 @@
 											min="1"
 											aria-label="Draft resolve minutes, {pr}"
 											bind:value={edit[pr].resolve_min}
-											{...writeAttrs(session, 'support_manager')}
+											{...writeAnyAttrs(session, HANDOVER_POLICY_ROLES)}
 										/>
 									</td>
 								{/if}
@@ -472,7 +486,7 @@
 				<HoursEditor
 					bind:value={editHours}
 					live={p.hours.live}
-					attrs={writeAttrs(session, 'support_manager')}
+					attrs={writeAnyAttrs(session, HANDOVER_POLICY_ROLES)}
 					error={manager ? hoursErr : null}
 				/>
 			{/if}
@@ -482,7 +496,7 @@
 					type="button"
 					data-testid="save-policy"
 					disabled={!manager || !!editError || !!hoursErr}
-					title={!manager ? writeHint('support_manager') : (editError ?? hoursErr ?? undefined)}
+					title={!manager ? writeAnyHint(HANDOVER_POLICY_ROLES) : (editError ?? hoursErr ?? undefined)}
 					onclick={savePolicy}
 				>
 					Save policy to draft
@@ -495,8 +509,8 @@
 	</LoadState>
 </section>
 
-<section class="j21-staff" data-testid="staff-team">
-	<h2>Staff side</h2>
+<section class="j21-staff" id="team-routing" data-testid="staff-team">
+	<h2>Team &amp; routing</h2>
 	<p class="muted" data-testid="staff-side-note">
 		An enabled staff channel routes this job's handovers to that tool instead of the internal team.
 	</p>
@@ -509,8 +523,7 @@
 		{#snippet children()}
 			{#if !mayEditStaff}
 				<p class="muted small" data-testid="staff-disabled-reason">
-					{writeHint('tenant_admin')} or {writeHint('support_manager').replace('Needs the ', '')} to change the
-					team.
+					{writeAnyHint(HANDOVER_POLICY_ROLES)} to change the team.
 				</p>
 			{/if}
 			{#if members.length === 0}
@@ -611,37 +624,41 @@
 	</LoadState>
 
 	<h3>Staff channels</h3>
-	<LoadState resource={bindings}>
-		{#snippet children()}
-			{#if workerBindings.length === 0}
-				<p class="muted" data-testid="staff-bindings-empty">
-					No staff channel is bound: handovers go to the internal team above.
-				</p>
-			{:else}
-				<ul class="j21-team" data-testid="staff-bindings">
-					{#each workerBindings as b (b.id)}
-						<li data-binding={b.id}>
-							<span>
-								<b>{b.label}</b>
-								<span class="muted">{BINDING_KIND_LABEL[b.kind] ?? b.kind}</span>
-								<span class="chip {b.enabled ? 'ok' : 'muted'}">{b.enabled ? 'enabled' : 'disabled'}</span>
-								<span class="chip {b.verified ? 'ok' : 'warn'}">
-									{b.verified ? 'verified' : 'not verified'}
-								</span>
-							</span>
-							<a class="btn sm" href="{job}/channels" data-testid="staff-binding-edit">Edit</a>
-						</li>
-					{/each}
-				</ul>
-				{#if routedExternally}
-					<p class="muted small" data-testid="staff-routed-externally">
-						This job has an enabled staff channel: its handovers go to that tool, not to the internal team.
+	{#if !mayReadBindings}
+		<p class="muted small" data-testid="staff-bindings-role-note">{CHANNELS_HINT}</p>
+	{:else}
+		<LoadState resource={bindings}>
+			{#snippet children()}
+				{#if workerBindings.length === 0}
+					<p class="muted" data-testid="staff-bindings-empty">
+						No staff channel is bound: handovers go to the internal team above.
 					</p>
+				{:else}
+					<ul class="j21-team" data-testid="staff-bindings">
+						{#each workerBindings as b (b.id)}
+							<li data-binding={b.id}>
+								<span>
+									<b>{b.label}</b>
+									<span class="muted">{BINDING_KIND_LABEL[b.kind] ?? b.kind}</span>
+									<span class="chip {b.enabled ? 'ok' : 'muted'}">{b.enabled ? 'enabled' : 'disabled'}</span>
+									<span class="chip {b.verified ? 'ok' : 'warn'}">
+										{b.verified ? 'verified' : 'not verified'}
+									</span>
+								</span>
+								<a class="btn sm" href="{job}/channels" data-testid="staff-binding-edit">Edit</a>
+							</li>
+						{/each}
+					</ul>
+					{#if routedExternally}
+						<p class="muted small" data-testid="staff-routed-externally">
+							This job has an enabled staff channel: its handovers go to that tool, not to the internal team.
+						</p>
+					{/if}
 				{/if}
-			{/if}
-			<a class="btn" href="{job}/channels" data-testid="staff-channels-link">Manage staff channels</a>
-		{/snippet}
-	</LoadState>
+				<a class="btn" href="{job}/channels" data-testid="staff-channels-link">Manage staff channels</a>
+			{/snippet}
+		</LoadState>
+	{/if}
 </section>
 
 <style>
@@ -673,6 +690,7 @@
 	.j21-feedback,
 	.j21-staff {
 		margin-top: 24px;
+		scroll-margin-top: 70px;
 	}
 	.j21-team {
 		list-style: none;

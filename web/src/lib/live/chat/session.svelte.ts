@@ -9,7 +9,14 @@
 // (`chatConversation`) to catch up on what the stream did not replay. The class's surface is the same for both.
 import type { Api } from '$lib/api/client';
 import { ApiError } from '$lib/api/errors';
-import type { ChatEnv, ChatEvent, Conversation, ConversationStart, CsatRequest } from '$lib/api/types/live';
+import type {
+	ChatEnv,
+	ChatEvent,
+	Conversation,
+	ConversationStart,
+	ConversationSurface,
+	CsatRequest,
+} from '$lib/api/types/live';
 import { chatEventOf } from '$lib/api/http/b4';
 import { createFeed, createSseFeed, type Feed, type FeedOpts, type FeedStatus } from '../feed';
 import type { Pending } from './looks';
@@ -39,6 +46,19 @@ import {
 	take,
 	writeValue,
 } from './outbox';
+
+/** One stored surface (`Conversation.surfaces`) as a chat event (same shape as a live surface frame). */
+function surfaceEvent(conversationId: string, s: ConversationSurface): ChatEvent {
+	return {
+		conversation_id: conversationId,
+		message_id: `srf_${s.surfaceId}`,
+		role: 'system',
+		text: '',
+		at_ms: 0,
+		kind: 'surface',
+		surface: s.operations,
+	};
+}
 
 /** `conversationEvents` is needed only with `sse` (the replay loop reads `chatConversation`). */
 export type ChatApi = Pick<Api, 'startChat' | 'chatConversation' | 'sendChatMessage'> &
@@ -187,7 +207,7 @@ export class LiveChat {
 				channel: 'staff',
 				started_at: new Date(conv.messages[0]?.at_ms ?? Date.now()).toISOString(),
 			};
-			await this.open(start, g, conv.messages);
+			await this.open(start, g, conv.messages, conv.surfaces ?? []);
 			return g === this.gen ? conv : null;
 		} catch (e) {
 			if (g !== this.gen) return null;
@@ -236,7 +256,12 @@ export class LiveChat {
 		return g;
 	}
 
-	private async open(c: ConversationStart, g: number, log: ChatEvent[]) {
+	private async open(
+		c: ConversationStart,
+		g: number,
+		log: ChatEvent[],
+		surfaces: ConversationSurface[] = [],
+	) {
 		const id = c.conversation_id;
 		writeValue(CONVERSATION_KEY, id, this.store);
 		this.o.writeUrl?.(id);
@@ -244,11 +269,14 @@ export class LiveChat {
 		this.conversation = c;
 		this.#box = loadOutbox(id, this.store);
 		this.add(log);
+		this.add(surfaces.map((s) => surfaceEvent(id, s)));
 		const opts: FeedOpts<ChatEvent> = {
 			pull: async () => {
 				const conv = await this.o.api().chatConversation(id);
 				if (g === this.gen) this.csat = conv.csat_request ?? null;
-				return conv.messages.filter((m) => !this.seen.has(m.message_id));
+				const fresh = conv.messages.filter((m) => !this.seen.has(m.message_id));
+				// Surfaces are returned every pull and upserted by stable id (web presence: a reload paints them).
+				return [...fresh, ...(conv.surfaces ?? []).map((s) => surfaceEvent(id, s))];
 			},
 			onEvents: (events) => {
 				if (g !== this.gen) return;
@@ -323,6 +351,21 @@ export class LiveChat {
 
 	private add(events: ChatEvent[]) {
 		for (const e of events) {
+			if (e.kind === 'surface') {
+				// A surface frame updates its surface in place by its stable frame id (`srf_<surfaceId>`).
+				const i = this.messages.findIndex((m) => m.kind === 'surface' && m.message_id === e.message_id);
+				if (i >= 0) {
+					if (JSON.stringify(this.messages[i]!.surface) !== JSON.stringify(e.surface)) {
+						const next = [...this.messages];
+						next[i] = e;
+						this.messages = next;
+					}
+				} else {
+					this.seen.add(e.message_id);
+					this.messages.push(e);
+				}
+				continue;
+			}
 			if (this.seen.has(e.message_id)) {
 				// The transcript may deliver a reply before its SSE frame; only the frame carries the trace.
 				if (e.trace) {

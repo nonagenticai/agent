@@ -151,7 +151,7 @@ export interface Condition {
 export interface ProcedureHistoryEntry {
 	at: Iso;
 	actor: Sub;
-	action: 'create' | 'approve' | 'transition';
+	action: 'create' | 'approve' | 'transition' | 'update';
 	from: VersionStatus | null;
 	to: VersionStatus | null;
 	ok: boolean;
@@ -230,6 +230,9 @@ export interface ProcedureVersionInput {
 	/** T7a: stored verbatim (422 `invalid_pddl` over 64 KiB). */
 	pddl_domain?: string | null;
 }
+
+/** `PUT /api/jobs/{job}/procedures/{name}/versions/{v}` body: the create input without name and version. */
+export type ProcedureVersionEdit = Omit<ProcedureVersionInput, 'name' | 'version'>;
 
 // ---- J10 knowledge kinds ------------------------------------------------------------------------------------
 

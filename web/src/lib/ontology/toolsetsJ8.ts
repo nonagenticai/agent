@@ -6,6 +6,7 @@ import type {
 	SideEffect,
 	Toolset,
 	ToolsetActivityProcedure,
+	ToolsetRole,
 	ToolsetRow,
 } from '$lib/api/types/ontology';
 import { catalogueOp, opLabel } from './catalogue';
@@ -172,3 +173,36 @@ export const ROLE_LABEL: Record<AgentRoleKey, string> = {
 	post_gate: 'Post-gate',
 	assistant: 'Assistant',
 };
+
+/**
+ * The J8 selection derived from the job's own roles and activities: keep `role` / `activity` when the job has them,
+ * else prefer Procedure (the role that acts) and the first activity the job defines. Never a template default that the
+ * job does not have.
+ */
+export function initialSelection(
+	meta: { roles: readonly { role: AgentRoleKey }[]; activities: readonly { key: string }[] },
+	role: AgentRoleKey,
+	activity: string,
+): { role: AgentRoleKey; activity: string } {
+	const hasRole = meta.roles.some((r) => r.role === role);
+	const nextRole = hasRole
+		? role
+		: (meta.roles.find((r) => r.role === 'procedure')?.role ?? meta.roles[0]?.role ?? role);
+	const hasActivity = meta.activities.some((a) => a.key === activity);
+	const nextActivity = hasActivity ? activity : (meta.activities[0]?.key ?? activity);
+	return { role: nextRole, activity: nextActivity };
+}
+
+/** Whether a role's on/off switch and settings are per job (only `assistant` today) or set by the platform. */
+export function roleConfigKind(r: Pick<ToolsetRole, 'configurable'>): 'job' | 'platform' {
+	return r.configurable ? 'job' : 'platform';
+}
+
+/** Why a non-configurable agent role is what it is (shown beside its job status). */
+export function roleConfigText(r: Pick<ToolsetRole, 'role' | 'configurable'>): string {
+	if (roleConfigKind(r) === 'job') return 'Job-configurable';
+	if (r.role === 'procedure') return 'Derived from each activity’s expected operations; platform-derived.';
+	if (r.role === 'qualifier' || r.role === 'post_gate')
+		return 'Grants set by the platform; platform-derived.';
+	return 'Platform-derived; not configurable per job.';
+}

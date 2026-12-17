@@ -66,6 +66,7 @@ export const nextStatuses = (s: VersionStatus): VersionStatus[] => NEXT_STATUS[s
 export function historyText(h: ProcedureHistoryEntry): string {
 	if (h.action === 'create') return 'Created as DRAFT';
 	if (h.action === 'approve') return 'Approved';
+	if (h.action === 'update') return 'Edited';
 	if (!h.ok) return `${h.from ?? '?'} → ${h.to ?? '?'} refused${h.reason ? ` (${h.reason})` : ''}`;
 	if (h.reason?.startsWith('replaced by'))
 		return `Archived: ${h.reason.slice(12)} was published in its place`;
