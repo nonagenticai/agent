@@ -851,6 +851,9 @@ const ANY_OF: &[(&str, &str)] = &[
         "/api/jobs/{job}/channel-bindings/{id}/webhook-repair",
     ),
     ("POST", "/api/jobs/{job}/channel-bindings/{id}/test-session"),
+    // authoring proposal accept: the owning handler's role per proposal kind (release_manager, job_designer or
+    // tenant_admin; an observer is refused with tenant_admin before the proposal is read)
+    ("POST", "/api/authoring/proposals/{id}/accept"),
 ];
 
 /// B8 startRun: one door for both scopes, so the route takes any member and the handler checks by `scope` (a platform

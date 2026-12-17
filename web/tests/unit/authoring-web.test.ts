@@ -154,6 +154,7 @@ describe('authoring proposal payload helpers', () => {
 	it('reads waived ids, selection and evidence pairs without trusting the payload shape', () => {
 		expect(waivedIdsOf({ waived_question_ids: ['q1', 7, 'q2'] })).toEqual(['q1', 'q2']);
 		expect(waivedIdsOf(null)).toEqual([]);
+		expect(waivedIdsOf({ waived_question_ids: [] }, { waived_question_ids: ['q9'] })).toEqual(['q9']);
 		expect(selectionOf({ selection: { industry: 'retail' } })).toEqual({ industry: 'retail' });
 		expect(selectionOf({ selection: null })).toBeNull();
 		expect(selectionOf({})).toBeNull();

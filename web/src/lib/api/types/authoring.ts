@@ -95,6 +95,10 @@ export interface AuthoringProposal {
 	area: string;
 	page: string;
 	target_kind: string;
+	/** Blocking questions of the session still `asked` (derived at read); non-empty blocks accept. */
+	open_question_ids: string[];
+	/** Questions the admin waived (`state = 'waived'`, derived at read). */
+	waived_question_ids: string[];
 	payload: Record<string, unknown>;
 	state: AuthoringProposalState | string;
 	accepted_by: string | null;

@@ -102,13 +102,14 @@ impl AuthoringLlm {
     }
 
     /// One JSON-mode chat call. `messages` are the non-system turns (`[{"role":"user"|"assistant",
-    /// "content":"..."}]`). Returns the parsed JSON object and its metered usage.
-    pub async fn chat_json(
+    /// "content":"..."}]`). Returns the raw answer text (before JSON parsing, so callers can meter
+    /// the call even when the answer is unusable) and its metered usage.
+    pub async fn chat_raw(
         &self,
         system: &str,
         messages: &[Value],
         max_tokens: u64,
-    ) -> ApiResult<(Value, LlmUsage)> {
+    ) -> ApiResult<(String, LlmUsage)> {
         let started = Instant::now();
         let mut usage = LlmUsage {
             provider_id: self.provider_id.clone(),
@@ -152,8 +153,7 @@ impl AuthoringLlm {
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| unreachable("content"))?;
-        let parsed = parse_json_object(content)?;
-        Ok((parsed, usage))
+        Ok((content.to_owned(), usage))
     }
 }
 

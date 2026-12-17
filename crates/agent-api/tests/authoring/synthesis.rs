@@ -1,4 +1,6 @@
 //! Slice S4 tests: ja-reuse.1, ja-write.1.
+use std::sync::{Arc, Mutex};
+
 use crate::common;
 use crate::common::design_contract;
 use crate::common::platform::{DEPARTMENT_LAYER, INDUSTRY_LAYER};
@@ -11,7 +13,12 @@ use agent_api::authoring::types::{
     AuthoringProposal, SOURCE_PLATFORM_DEFAULT, SOURCE_TENANT_EVIDENCE,
 };
 use agent_api::tenancy::{TenantCtx, begin_scoped};
+use axum::Json;
+use axum::Router;
+use axum::extract::State;
 use axum::http::StatusCode;
+use axum::routing::post;
+use base64::Engine as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -168,6 +175,7 @@ async fn ja_reuse_1_platform_material_from_department() {
         &session,
         "We run a retail customer service desk",
         &[],
+        None,
     )
     .await
     .expect("a proposal is drafted");
@@ -740,12 +748,13 @@ async fn ja_write_accept_role_gate_is_per_proposal_kind() {
     .await
     .unwrap();
 
-    // a member with no roles cannot accept a selection proposal
+    // a member with no accepting role is refused before the proposal is read (`missing_role: tenant_admin`,
+    // the §R.1 key of the ANY_OF route)
     let sel_uri = format!("/api/authoring/proposals/{selection_proposal}/accept");
     let (s, b) = send(&e.app, req("POST", &sel_uri, Some(&plain), json!({}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     assert_eq!(b["error"]["code"], json!("forbidden"), "{b}");
-    assert_eq!(b["error"]["missing_role"], json!("release_manager"), "{b}");
+    assert_eq!(b["error"]["missing_role"], json!("tenant_admin"), "{b}");
     let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
         .bind(selection_proposal)
         .fetch_one(&e.owner)
@@ -785,4 +794,262 @@ async fn ja_write_accept_role_gate_is_per_proposal_kind() {
     assert_eq!(b["proposal"]["accepted_by"], json!("u-admin"), "{b}");
     assert_eq!(b["job"]["key"], json!("role_gate_job"), "{b}");
     assert_eq!(b["draft_rev"], json!(1), "{b}");
+}
+
+/// A classifier answer with two valid platform pairs: retail/customer_service ranked first,
+/// telecom/support ranked second.
+fn two_candidate_answer() -> Value {
+    json!({
+        "candidates": [
+            {
+                "industry": "retail",
+                "department": "customer_service",
+                "layer_keys": ["industry/retail", "industry_dept/retail/customer_service"],
+                "axis_values": [],
+                "evidence": [{"kind": "layer_key", "quote": "industry_dept/retail/customer_service"}],
+                "confidence": 0.9
+            },
+            {
+                "industry": "telecom",
+                "department": "support",
+                "layer_keys": ["industry/telecom", "industry_dept/telecom/support"],
+                "axis_values": [],
+                "evidence": [
+                    {"kind": "layer_key", "quote": "industry_dept/telecom/support"},
+                    {"kind": "layer_key", "quote": "base"}
+                ],
+                "confidence": 0.7
+            }
+        ]
+    })
+}
+
+struct CandidateFake {
+    bodies: Mutex<Vec<Value>>,
+}
+
+async fn candidate_completions(
+    State(fake): State<Arc<CandidateFake>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    fake.bodies.lock().unwrap().push(body);
+    let content = two_candidate_answer().to_string();
+    Json(json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+    }))
+}
+
+/// ja-reuse.1 / DESIGN §5.2(a): the admin picks the candidate; the assistant never picks silently.
+/// With the classifier ranking retail/customer_service first and telecom/support second, supplying
+/// telecom/support as the preferred pick drafts a proposal for telecom/support; with no preference
+/// the ranked first candidate retail/customer_service is drafted.
+#[tokio::test]
+async fn ja_reuse_1_admin_preferred_candidate_is_chosen() {
+    let fake = Arc::new(CandidateFake {
+        bodies: Mutex::new(Vec::new()),
+    });
+    let app = Router::new()
+        .route("/v1/chat/completions", post(candidate_completions))
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}/v1");
+    let port = addr.port();
+
+    let tenant = Uuid::now_v7();
+    let key = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
+    let e = common::env_with(|vars| {
+        vars.insert(
+            "PROVIDER_SECRET_KEYS".to_string(),
+            format!(r#"{{"p1":"{key}"}}"#),
+        );
+        vars.insert("PROVIDER_SECRET_KEY_CURRENT".to_string(), "p1".to_string());
+        vars.insert(
+            "CONNECTOR_PRIVATE_TARGETS".to_string(),
+            json!([{"host": "127.0.0.1", "port": port, "scheme": "http", "tenants": [tenant]}])
+                .to_string(),
+        );
+    })
+    .await;
+    insert_tenant(&e.owner, tenant, &format!("S4 preferred {tenant}")).await;
+    insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
+    insert_user(&e.owner, "u-im", tenant, "integrations_manager").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'unassigned', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(Vec::<String>::new())
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    // A second valid platform pair: industry telecom / department support (retail/customer_service
+    // comes from the shared platform offering).
+    let (s, b) = sa(
+        &e,
+        "POST",
+        "/api/layers",
+        json!({"scope": "industry", "industry": "telecom", "label": "Telecom"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create telecom industry layer: {b}");
+    add_row(
+        &e,
+        "industry/telecom",
+        "job_setting",
+        "industry_default",
+        json!({"label": "Telecom default"}),
+    )
+    .await;
+    tag(&e, "industry/telecom").await;
+    let (s, b) = sa(
+        &e,
+        "POST",
+        "/api/layers",
+        json!({
+            "scope": "industry_dept",
+            "industry": "telecom",
+            "department": "support",
+            "label": "Support",
+            "areas": ["support-desk"]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create telecom support layer: {b}");
+    add_row(
+        &e,
+        "industry_dept/telecom/support",
+        "job_setting",
+        "department_default",
+        json!({"label": "Support default"}),
+    )
+    .await;
+    tag(&e, "industry_dept/telecom/support").await;
+
+    // Bind the tenant's generator use to the fake classifier provider.
+    let im = person("u-im", &[]);
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/providers",
+            Some(im.as_str()),
+            json!({
+                "name": "Fake classifier",
+                "kind": "openai",
+                "base_url": base_url,
+                "models": ["gpt-classify"],
+                "secret": "sk-test"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create provider: {b}");
+    let pid = b["id"].as_str().expect("provider id").to_string();
+    let (s, b) = send(
+        &e.app,
+        req(
+            "PUT",
+            "/api/providers/uses/generator",
+            Some(im.as_str()),
+            json!({"provider_id": pid, "model": "gpt-classify"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "bind generator use: {b}");
+
+    let session = {
+        let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
+        let s = store::insert_session(&mut tx, "u-admin", "s4 preferred", "create")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        s
+    };
+    let t = tenant_ctx(tenant, "u-admin");
+    let text = "We run a telecom support desk";
+
+    // The admin accepted telecom/support: the proposal is telecom/support, not the first candidate.
+    let picked: AuthoringProposal = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &session,
+        text,
+        &[],
+        Some(("telecom", "support")),
+    )
+    .await
+    .expect("a proposal is drafted with the preferred candidate");
+    assert_eq!(
+        picked.payload["selection"]["industry"],
+        json!("telecom"),
+        "{}",
+        picked.payload
+    );
+    assert_eq!(
+        picked.payload["selection"]["departments"],
+        json!(["industry_dept/telecom/support"]),
+        "{}",
+        picked.payload
+    );
+    let suggestions = picked.payload["suggestions"]
+        .as_array()
+        .expect("suggestions array");
+    let industry_suggestion = suggestions
+        .iter()
+        .find(|s| s["field"] == json!("selection.industry"))
+        .expect("selection.industry suggestion");
+    assert_eq!(
+        industry_suggestion["value"],
+        json!("telecom"),
+        "{industry_suggestion}"
+    );
+    let departments_suggestion = suggestions
+        .iter()
+        .find(|s| s["field"] == json!("selection.departments"))
+        .expect("selection.departments suggestion");
+    assert_eq!(
+        departments_suggestion["value"],
+        json!(["industry_dept/telecom/support"]),
+        "{departments_suggestion}"
+    );
+    assert!(
+        departments_suggestion["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["kind"] == json!("layer_key") && ev["quote"] == json!("base")),
+        "the preferred candidate's classifier evidence is kept, proving the matching candidate \
+         (not a synthetic pick) was chosen: {departments_suggestion}"
+    );
+
+    // With no preference the classifier's first candidate retail/customer_service is drafted.
+    let defaulted: AuthoringProposal =
+        draft_proposal(&e.state.db, &e.state, &t, &session, text, &[], None)
+            .await
+            .expect("a proposal is drafted without a preferred candidate");
+    assert_eq!(
+        defaulted.payload["selection"]["industry"],
+        json!("retail"),
+        "{}",
+        defaulted.payload
+    );
+    assert_eq!(
+        defaulted.payload["selection"]["departments"],
+        json!([DEPARTMENT_LAYER]),
+        "{}",
+        defaulted.payload
+    );
+    assert_eq!(
+        fake.bodies.lock().unwrap().len(),
+        2,
+        "one classifier call per drafted proposal"
+    );
 }

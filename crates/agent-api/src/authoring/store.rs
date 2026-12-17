@@ -343,6 +343,7 @@ pub async fn list_artifacts(
 }
 
 /// Replace an artifact's ingest progress (state, ingest job, documents, passages, error).
+#[allow(clippy::too_many_arguments)]
 pub async fn update_artifact(
     c: &mut PgConnection,
     id: Uuid,

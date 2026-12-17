@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::llm::AuthoringLlm;
+use super::llm::{AuthoringLlm, parse_json_object};
 use super::prompts;
 use super::types::{AuthoringArtifact, AxisHit, Candidate, Evidence};
 use crate::error::{ApiError, ApiResult};
@@ -101,7 +101,7 @@ pub async fn classify(
     let user = user_message(text, &catalogue, &passages);
     let system = prompts::with_contract(CLASSIFY_PROMPT);
     let messages = vec![json!({"role": "user", "content": user})];
-    let (answer, usage) = llm.chat_json(&system, &messages, 2048).await?;
+    let (content, usage) = llm.chat_raw(&system, &messages, 2048).await?;
     // The call succeeded and returned usage: meter it before anything can fail on the answer.
     let mut tx = tenancy::begin_scoped(db, tenant).await?;
     let conv = session_id.to_string();
@@ -121,6 +121,7 @@ pub async fn classify(
     )
     .await?;
     tx.commit().await?;
+    let answer = parse_json_object(&content)?;
     let raw = answer
         .get("candidates")
         .and_then(Value::as_array)

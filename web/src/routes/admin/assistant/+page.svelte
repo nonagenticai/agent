@@ -670,7 +670,7 @@
 						<ul class="list-plain" data-testid="authoring-proposals">
 							{#each proposals as p (p.id)}
 								{@const sug = suggestionsOf(p.payload)}
-								{@const wa = waivedIdsOf(p.payload)}
+								{@const wa = waivedIdsOf(p.payload, p)}
 								{@const sel = selectionOf(p.payload)}
 								<li class="prop">
 									<div class="prop-head">

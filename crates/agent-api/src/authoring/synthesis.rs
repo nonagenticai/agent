@@ -143,6 +143,57 @@ fn is_fallback_error(e: &ApiError) -> bool {
     }
 }
 
+/// The normalised `(industry, department layer key)` of a raw industry/department pair.
+fn normalize_pair(industry: &str, department: &str) -> (String, String) {
+    let industry = normalize_industry(industry);
+    let department = normalize_department(&industry, department);
+    (industry, department)
+}
+
+/// A chosen pair built from a normalised, platform-validated industry/department with the given evidence.
+/// `None` when the pair is not a valid platform option.
+fn chosen_pair(
+    options: &SelectionOptions,
+    profile: &TenantProfile,
+    industry: &str,
+    department: &str,
+    evidence: Vec<Evidence>,
+) -> Option<Chosen> {
+    if !valid_pair(options, industry, department) {
+        return None;
+    }
+    let from_profile_industry = normalize_industry(&profile.industry).as_str() == industry;
+    let from_profile_department = profile.departments.iter().any(|d| d.as_str() == department);
+    Some(Chosen {
+        industry: industry.to_string(),
+        department: department.to_string(),
+        evidence,
+        from_profile_industry,
+        from_profile_department,
+    })
+}
+
+/// Evidence for an admin-picked industry/department the classifier did not return.
+fn preferred_evidence(industry: &str, department: &str) -> Vec<Evidence> {
+    vec![
+        Evidence {
+            kind: "layer_key".into(),
+            quote: format!("industry/{industry}"),
+            source: Some("layer".into()),
+        },
+        Evidence {
+            kind: "layer_key".into(),
+            quote: department.to_string(),
+            source: Some("layer".into()),
+        },
+        Evidence {
+            kind: "request".into(),
+            quote: format!("admin picked industry={industry} department={department}"),
+            source: None,
+        },
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn choose_candidate(
     db: &PgPool,
@@ -151,6 +202,7 @@ async fn choose_candidate(
     session_id: Uuid,
     request: &str,
     artifacts: &[AuthoringArtifact],
+    preferred: Option<(&str, &str)>,
     options: &SelectionOptions,
     profile: &TenantProfile,
 ) -> ApiResult<Chosen> {
@@ -160,6 +212,10 @@ async fn choose_candidate(
             "No industry and department of the platform matches this company.".into(),
         )
     };
+    // The admin's pick wins: matching a classifier candidate keeps that candidate's evidence; a
+    // preference the classifier did not return (or could not be classified) is validated against
+    // the platform options directly and carries admin-pick evidence.
+    let preferred = preferred.map(|(industry, department)| normalize_pair(industry, department));
     match super::classify::classify(
         db,
         st,
@@ -172,28 +228,54 @@ async fn choose_candidate(
     .await
     {
         Ok(candidates) => {
-            for c in candidates {
-                let industry = normalize_industry(&c.industry);
-                let department = normalize_department(&industry, &c.department);
-                if !valid_pair(options, &industry, &department) {
-                    continue;
+            if let Some((pref_industry, pref_department)) = &preferred {
+                if let Some(c) = candidates.iter().find(|c| {
+                    let (industry, department) = normalize_pair(&c.industry, &c.department);
+                    industry.as_str() == pref_industry.as_str()
+                        && department.as_str() == pref_department.as_str()
+                }) && let Some(chosen) = chosen_pair(
+                    options,
+                    profile,
+                    pref_industry,
+                    pref_department,
+                    c.evidence.clone(),
+                ) {
+                    return Ok(chosen);
                 }
-                let from_profile_industry = normalize_industry(&profile.industry) == industry;
-                let from_profile_department = profile
-                    .departments
-                    .iter()
-                    .any(|d| d.as_str() == department.as_str());
-                return Ok(Chosen {
-                    industry,
-                    department,
-                    evidence: c.evidence,
-                    from_profile_industry,
-                    from_profile_department,
-                });
+                if let Some(chosen) = chosen_pair(
+                    options,
+                    profile,
+                    pref_industry,
+                    pref_department,
+                    preferred_evidence(pref_industry, pref_department),
+                ) {
+                    return Ok(chosen);
+                }
+            }
+            for c in candidates {
+                let (industry, department) = normalize_pair(&c.industry, &c.department);
+                if let Some(chosen) =
+                    chosen_pair(options, profile, &industry, &department, c.evidence)
+                {
+                    return Ok(chosen);
+                }
             }
             profile_fallback(options, profile).ok_or_else(no_candidate)
         }
-        Err(e) if is_fallback_error(&e) => profile_fallback(options, profile).ok_or(e),
+        Err(e) if is_fallback_error(&e) => {
+            if let Some((pref_industry, pref_department)) = &preferred
+                && let Some(chosen) = chosen_pair(
+                    options,
+                    profile,
+                    pref_industry,
+                    pref_department,
+                    preferred_evidence(pref_industry, pref_department),
+                )
+            {
+                return Ok(chosen);
+            }
+            profile_fallback(options, profile).ok_or(e)
+        }
         Err(e) => Err(e),
     }
 }
@@ -348,8 +430,10 @@ fn suggestion(
 /// Draft a `create_job` proposal for `session` from the platform's own material (deterministic; no LLM call).
 ///
 /// The candidate comes from slice S3's classifier, falling back to the tenant profile (industry + its first valid
-/// department) when classification has no candidate or the tenant has no usable generator provider. Every suggestion
-/// is marked `platform_default` or `tenant_evidence`; the proposal is stored open with `job_id` NULL.
+/// department) when classification has no candidate or the tenant has no usable generator provider. When the
+/// admin supplied a `preferred` `(industry, department)` pick, that pair is chosen instead whenever it is a valid
+/// platform option (keeping the matching classifier candidate's evidence). Every suggestion is marked
+/// `platform_default` or `tenant_evidence`; the proposal is stored open with `job_id` NULL.
 pub async fn draft_proposal(
     db: &PgPool,
     st: &AppState,
@@ -357,6 +441,7 @@ pub async fn draft_proposal(
     session: &AuthoringSession,
     request: &str,
     artifacts: &[AuthoringArtifact],
+    preferred: Option<(&str, &str)>,
 ) -> ApiResult<AuthoringProposal> {
     // 1. the company profile and the platform's selection options (short read transaction)
     let (profile, options) = {
@@ -368,7 +453,7 @@ pub async fn draft_proposal(
     };
     // 2. the industry/department candidate (classify may call the tenant provider; no transaction open)
     let chosen = choose_candidate(
-        db, st, t, session.id, request, artifacts, &options, &profile,
+        db, st, t, session.id, request, artifacts, preferred, &options, &profile,
     )
     .await?;
     let artifact_evidence = super::ingest::evidence_from_artifacts(artifacts);

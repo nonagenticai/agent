@@ -102,9 +102,15 @@ export function suggestionsOf(payload: Record<string, unknown> | null | undefine
 	});
 }
 
-/** The proposal payload's `waived_question_ids` (booking codes), empty when absent. */
-export function waivedIdsOf(payload: Record<string, unknown> | null | undefined): string[] {
-	const raw = payload && Array.isArray(payload.waived_question_ids) ? payload.waived_question_ids : [];
+/** The proposal's waived question ids: the derived top-level list when the proposal is given, else the
+ * payload's snapshot; empty when absent. */
+export function waivedIdsOf(
+	payload: Record<string, unknown> | null | undefined,
+	proposal?: Pick<AuthoringProposal, 'waived_question_ids'> | null,
+): string[] {
+	const raw =
+		proposal?.waived_question_ids ??
+		(payload && Array.isArray(payload.waived_question_ids) ? payload.waived_question_ids : []);
 	return raw.filter((x): x is string => typeof x === 'string');
 }
 

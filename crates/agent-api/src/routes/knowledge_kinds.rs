@@ -380,6 +380,7 @@ pub(crate) async fn prefetch_pack_listing(
 /// proposal accept: runs inside the caller's transaction `tx` (tenant-scoped; the caller commits). `store` and
 /// `pins` are the checked values of [`parse_bind_input`]; `listing` is the tenant's pack listing when `pins` is
 /// given (read by [`prefetch_pack_listing`] before the transaction opened).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn bind_core(
     tx: &mut PgConnection,
     st: &AppState,

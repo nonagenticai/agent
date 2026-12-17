@@ -215,14 +215,19 @@ fn blank_from_payload(
     })
 }
 
-/// `POST /api/authoring/proposals/{id}/accept` (DESIGN.md §5.5). Any member is admitted here; the owning handler's
-/// role is enforced per kind below (a tenant_admin implies all four, D127). Blocking questions block acceptance
-/// (`409 open_questions`).
+/// `POST /api/authoring/proposals/{id}/accept` (DESIGN.md §5.5). Any member is admitted here and the role is
+/// checked before the proposal is read (`ANY_OF` in tests/roles.rs): an observer is refused `missing_role:
+/// tenant_admin`; the owning handler's role is then enforced per kind below (a tenant_admin implies all, D127).
+/// Blocking questions block acceptance (`409 open_questions`).
 async fn accept(
     Member(t): Member,
     State(st): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    // role check BEFORE any lookup or strata call: one of the three accepting roles, else the §R.1 key
+    if t.require(Role::ReleaseManager).is_err() && t.require(Role::JobDesigner).is_err() {
+        return Err(crate::tenancy::missing_role(Role::TenantAdmin));
+    }
     let listing = prefetch_listing(&st, &t, id).await?;
     let on_bus = crate::readmodel::agent_status::bus_up(&st).await;
     let mut tx = t.begin(&st.db).await?;
