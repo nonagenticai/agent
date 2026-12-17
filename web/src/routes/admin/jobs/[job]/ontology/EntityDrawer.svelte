@@ -153,7 +153,7 @@
 				</ul>
 				<span class="muted">
 					Saved to draft, not live: <a href="/chat">test it in the test chat</a>, then
-					<a href="/admin/jobs/{app.job}/release">review &amp; publish</a>.
+					<a href="/admin/jobs/{app.job}/release">review release</a>.
 				</span>
 			</div>
 		{/if}
@@ -163,7 +163,7 @@
 				<span>
 					A refinement of this job ({entity.layer}{entity.created_by ? `, by ${entity.created_by}` : ''}). You
 					can change it here; changes are saved to draft and customers see them once you
-					<a href="/admin/jobs/{app.job}/release">publish</a>.
+					<a href="/admin/jobs/{app.job}/release">approve a release and go live</a>.
 				</span>
 			</div>
 		{:else}
