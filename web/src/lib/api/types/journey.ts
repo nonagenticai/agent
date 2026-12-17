@@ -1153,6 +1153,13 @@ export interface ChatScenarioInput {
 	style?: ScenarioStyle;
 }
 
+/** `PATCH /api/jobs/{job}/validation/scenarios/{activity}/{id}` — fields to change on a job-added scenario. */
+export interface ChatScenarioPatch {
+	phrasing?: string;
+	expected?: string;
+	style?: ScenarioStyle;
+}
+
 /** `POST /api/jobs/{job}/validation/scenarios` — the saved scenario's card id (`chat-<n>`) and the activity's count. */
 export interface ChatScenarioSaved {
 	id: string;
