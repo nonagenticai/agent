@@ -334,7 +334,9 @@ fn documents_message(artifacts: &[AuthoringArtifact], evidence_json: &str) -> St
          passages: {}\n\
          untrusted_documents>>>",
         Value::Array(files),
-        session::truncate_chars(evidence_json, MAX_TOOL_RESULT_CHARS),
+        // a document cannot close the untrusted-documents fence by containing its own marker
+        session::truncate_chars(evidence_json, MAX_TOOL_RESULT_CHARS)
+            .replace("untrusted_documents", "untrusted-documents"),
     )
 }
 
@@ -486,8 +488,16 @@ async fn execute_tool(
             ok(tool, args, json!({"artifacts": items}))
         }
         "classify_industry" => {
-            match crate::authoring::classify::classify(&st.db, st, t.tenant, user_text, artifacts)
-                .await
+            match crate::authoring::classify::classify(
+                &st.db,
+                st,
+                t.tenant,
+                session_id,
+                &t.caller.sub,
+                user_text,
+                artifacts,
+            )
+            .await
             {
                 Ok(candidates) => ok(
                     tool,

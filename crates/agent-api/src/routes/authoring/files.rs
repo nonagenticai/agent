@@ -5,8 +5,9 @@
 //! - media (7 audio/video types): recorded `queued` with no strata_ingest job and no strata call;
 //! - inline documents/images (21 types): uploaded into the session's tenant leaf store through
 //!   `strata_ingest` (`source_id = authoring_artifact:<id>`); the leaf store is created lazily
-//!   (kind `leaf`, bound by the existing `store_ensure` outbox), and an unbound store is 409
-//!   `store_not_bound` — strata is never called with a null store.
+//!   (kind `leaf`, `store_ensure` outbox row) and bound in strata_rag synchronously on first
+//!   inline upload (`ingest::bind_leaf_store`) before any strata_ingest call; if it still cannot
+//!   be bound the answer is 409 `store_not_bound` — strata is never called with a null store.
 //!
 //! No database transaction is held across the strata call.
 use axum::extract::multipart::MultipartRejection;
@@ -107,7 +108,7 @@ async fn read_form(mut form: Multipart) -> ApiResult<Vec<FilePart>> {
 /// The session's tenant leaf store, created on first inline upload: a `knowledge_store` leaf
 /// row (`key = authoring_<first 8 hex of the session id>`) plus its `store_ensure` outbox row,
 /// recorded on `authoring_session.leaf_store_id`, all in one transaction. Returns the store row
-/// (its `strata_store_id` may still be NULL until the outbox drainer binds it).
+/// (its `strata_store_id` may still be NULL; the caller binds it via `ingest::bind_leaf_store`).
 async fn ensure_leaf_store(
     t: &tenancy::TenantCtx,
     st: &AppState,
@@ -206,7 +207,9 @@ async fn mark_failed(t: &tenancy::TenantCtx, st: &AppState, id: Uuid, msg: &str)
 
 /// `POST /api/authoring/sessions/{id}/attachments` (tenant_admin, multipart `file` parts) → 202
 /// `{"artifacts": [...]}`. 404 `authoring_session_not_found`; 415 `unsupported_type`;
-/// 422 `no_file`, `too_many_files`, `invalid_file_name`; 413 `too_large`; 409 `store_not_bound`.
+/// 422 `no_file`, `too_many_files`, `invalid_file_name`; 413 `too_large`; 409 `store_not_bound`
+/// (fallback: the leaf is still unbound after the synchronous strata_rag bind); 503 `unavailable`
+/// (strata_rag unreachable/refusing the bind).
 async fn upload(
     Requires(t, _): Requires<role::TenantAdmin>,
     State(st): State<AppState>,
@@ -238,6 +241,10 @@ async fn upload(
     let has_inline = files.iter().any(|f| is_inline(&f.ext));
     let inline = if has_inline {
         let row = ensure_leaf_store(&t, &st, id).await?;
+        // First upload on a fresh session: bind the leaf in strata_rag now (the outbox drainer
+        // binds only later), outside any transaction; strata unreachable is a 5xx, never a 409.
+        let row =
+            crate::authoring::ingest::bind_leaf_store(&st, t.tenant, &t.caller.sub, &row).await?;
         let Some(sid) = row.strata() else {
             return Err(ApiError::Conflict(
                 "store_not_bound",

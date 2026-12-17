@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::store;
 use super::types::{AuthoringArtifact, Evidence, MEDIA_EXTENSIONS};
 use crate::error::ApiResult;
+use crate::knowledge::stores::StoreRow;
 use crate::state::AppState;
 use crate::strata::{self, Service, ingest, rag};
 use crate::tenancy;
@@ -72,6 +73,102 @@ pub fn evidence_from_artifacts(artifacts: &[AuthoringArtifact]) -> Vec<Evidence>
         }
     }
     out
+}
+
+/// Binds a session's `knowledge_store` leaf in strata_rag synchronously when its `strata_store_id`
+/// is still NULL (fresh session: created by `ensure_leaf_store` with its `store_ensure` outbox row,
+/// which the drainer binds only later). A row already bound is returned unchanged without a call.
+///
+/// Creates the leaf store at the root of the tenant's tree (strata `name` = store key, `description`
+/// = store label) on the tenant's strata_rag plane; a 409 `duplicate_name` (an earlier attempt or
+/// the drainer created it meanwhile) binds the existing root store of that name. The binding is
+/// persisted on the `knowledge_store` row in its own short tenant-scoped transaction; no transaction
+/// is held across the strata call. The outbox row stays and its drainer send then finds the store
+/// bound and finishes without a call.
+///
+/// strata unreachable or refusing the call answers 503 `unavailable` (never a silent queue or 409);
+/// the outbox row remains for retries.
+pub async fn bind_leaf_store(
+    st: &AppState,
+    tenant: Uuid,
+    sub: &str,
+    row: &StoreRow,
+) -> ApiResult<StoreRow> {
+    if row.strata().is_some() {
+        return Ok(row.clone());
+    }
+    // strata_rag's data plane in its own short transaction (never held across the call). The
+    // provisioning gate is skipped on purpose: the leaf's own `store_ensure` row was just queued
+    // and its pending state would make `gate` answer 409 `provision_pending` until it drains.
+    let p = {
+        let mut tx = tenancy::begin_scoped(&st.db, tenant).await?;
+        let p = strata::plane_in(st, &mut tx, tenant, Service::Rag)
+            .await?
+            .with_actor(sub);
+        tx.commit().await?;
+        p
+    };
+    let new = rag::NewStore {
+        parent_id: None,
+        kind: rag::StoreKind::Leaf,
+        name: row.key.clone(),
+        description: row.label.clone(),
+    };
+    let sid = match rag::create_store(&st.http, &p, &new).await {
+        Ok(v) => v.id,
+        Err(e) if e.code() == "duplicate_name" => {
+            let stores = match rag::stores(&st.http, &p).await {
+                Ok(stores) => stores,
+                Err(e) => {
+                    tracing::warn!(
+                        store = %row.id,
+                        key = %row.key,
+                        error = %e,
+                        "listing strata_rag stores after duplicate_name failed"
+                    );
+                    return Err(crate::upstream::unavailable(Service::Rag.name()));
+                }
+            };
+            let found = stores
+                .iter()
+                .find(|s| s.parent_id.is_none() && s.name == row.key)
+                .map(|s| s.id);
+            match found {
+                Some(sid) => sid,
+                None => {
+                    tracing::warn!(
+                        store = %row.id,
+                        key = %row.key,
+                        "strata_rag refused duplicate_name but lists no matching root store"
+                    );
+                    return Err(crate::upstream::unavailable(Service::Rag.name()));
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                store = %row.id,
+                key = %row.key,
+                error = %e,
+                "creating the authoring leaf store in strata_rag failed"
+            );
+            return Err(crate::upstream::unavailable(Service::Rag.name()));
+        }
+    };
+    let mut tx = tenancy::begin_scoped(&st.db, tenant).await?;
+    sqlx::query(
+        "UPDATE knowledge_store SET strata_store_id = $2, updated_at = clock_timestamp() \
+          WHERE id = $1 AND strata_store_id IS NULL",
+    )
+    .bind(row.id)
+    .bind(sid.0)
+    .execute(&mut *tx)
+    .await?;
+    let bound = crate::knowledge::stores::by_id(&mut tx, row.id, false)
+        .await?
+        .ok_or_else(crate::knowledge::stores::store_not_found)?;
+    tx.commit().await?;
+    Ok(bound)
 }
 
 /// `authoring_artifact.document_ids` of a strata_ingest job view.

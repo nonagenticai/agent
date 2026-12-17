@@ -115,6 +115,16 @@ pub struct AuthoringProposal {
     pub area: String,
     pub page: String,
     pub target_kind: String,
+    /// Blocking questions of the proposal's session still `asked` (derived from `authoring_question`);
+    /// non-empty means the proposal is not complete and cannot be accepted (`409 open_questions`).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub open_question_ids: Vec<Uuid>,
+    /// Questions of the proposal's session the admin waived (`state = 'waived'`, derived from
+    /// `authoring_question`); named here, never silently dropped.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub waived_question_ids: Vec<Uuid>,
     pub payload: Value,
     pub state: String,
     pub accepted_by: Option<String>,

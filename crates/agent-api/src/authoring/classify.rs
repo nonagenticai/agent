@@ -1,10 +1,11 @@
 //! Slice S3 — industry/department classification over the platform layer tree and business-model
 //! axes, with evidence quotes from the request and uploaded passages.
 //!
-//! Pure read + one model call: classification writes nothing. The model's answer is sanitised
-//! against the real platform catalogue (selection options, layer rows, axis vocabulary, tagged job
-//! templates) and the passages actually sent, so invented material and fabricated quotes can never
-//! leave this module.
+//! Pure read + one metered model call: classification writes no authoring or job rows, only the
+//! `usage_event` ledger row (`source = 'authoring'`) for the model call. The model's answer is
+//! sanitised against the real platform catalogue (selection options, layer rows, axis vocabulary,
+//! tagged job templates) and the passages actually sent, so invented material and fabricated quotes
+//! can never leave this module.
 use std::collections::BTreeSet;
 
 use agent_model::axis::{Condition, holds};
@@ -22,6 +23,7 @@ use crate::platform::templates::{self, JobTemplateTag};
 use crate::release::bundle::SelectionOptions;
 use crate::state::AppState;
 use crate::tenancy;
+use crate::usage::emit::{UsageEvent, emit};
 
 const CLASSIFY_PROMPT: &str = include_str!("prompts/classify.md");
 const MAX_PASSAGES_PER_ARTIFACT: usize = 3;
@@ -81,12 +83,15 @@ fn unusable() -> ApiError {
 
 /// Classify the admin request and uploaded artifact passages into ranked industry/department
 /// candidates. Reads the platform catalogue and resolves the tenant's `generator` provider in short
-/// tenant-scoped transactions, calls the model, and sanitises the answer against the real catalogue.
-/// Writes nothing.
+/// tenant-scoped transactions, calls the model, meters the call (`usage_event.source = 'authoring'`)
+/// in its own short tenant-scoped transaction, and sanitises the answer against the real catalogue.
+/// Writes no authoring or job rows.
 pub async fn classify(
     db: &PgPool,
     st: &AppState,
     tenant: Uuid,
+    session_id: Uuid,
+    actor: &str,
     text: &str,
     artifacts: &[AuthoringArtifact],
 ) -> ApiResult<Vec<Candidate>> {
@@ -96,7 +101,26 @@ pub async fn classify(
     let user = user_message(text, &catalogue, &passages);
     let system = prompts::with_contract(CLASSIFY_PROMPT);
     let messages = vec![json!({"role": "user", "content": user})];
-    let (answer, _usage) = llm.chat_json(&system, &messages, 2048).await?;
+    let (answer, usage) = llm.chat_json(&system, &messages, 2048).await?;
+    // The call succeeded and returned usage: meter it before anything can fail on the answer.
+    let mut tx = tenancy::begin_scoped(db, tenant).await?;
+    let conv = session_id.to_string();
+    emit(
+        &mut tx,
+        &st.cfg.metering,
+        &UsageEvent {
+            job_id: None,
+            source: "authoring",
+            use_: "authoring",
+            activity: Some("authoring"),
+            conversation_id: Some(conv.as_str()),
+            case_id: None,
+            actor,
+            usage: &usage,
+        },
+    )
+    .await?;
+    tx.commit().await?;
     let raw = answer
         .get("candidates")
         .and_then(Value::as_array)
@@ -325,7 +349,10 @@ fn user_message(text: &str, catalogue: &Value, passages: &[Passage]) -> String {
         s.push_str("(no document passages)\n");
     } else {
         for p in passages {
-            s.push_str(&format!("--- document: {} ---\n{}\n", p.source, p.text));
+            // a document cannot close the untrusted-data fence by containing its own marker
+            let source = p.source.replace("UNTRUSTED_DATA_", "UNTRUSTED-DATA_");
+            let text = p.text.replace("UNTRUSTED_DATA_", "UNTRUSTED-DATA_");
+            s.push_str(&format!("--- document: {source} ---\n{text}\n"));
         }
     }
     s.push_str("<<<UNTRUSTED_DATA_END>>>\n");

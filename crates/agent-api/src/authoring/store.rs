@@ -374,6 +374,18 @@ pub async fn update_artifact(
 
 // ----- proposals -----
 
+/// Attach the session's current question state (blocking `asked` and `waived` ids) to a proposal.
+async fn with_question_state(
+    c: &mut PgConnection,
+    mut proposal: AuthoringProposal,
+) -> ApiResult<AuthoringProposal> {
+    let open = open_blocking_question_ids(&mut *c, proposal.session_id).await?;
+    let waived = waived_question_ids(&mut *c, proposal.session_id).await?;
+    proposal.open_question_ids = open;
+    proposal.waived_question_ids = waived;
+    Ok(proposal)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_proposal(
     c: &mut PgConnection,
@@ -385,7 +397,7 @@ pub async fn insert_proposal(
     target_kind: &str,
     payload: &Value,
 ) -> ApiResult<AuthoringProposal> {
-    Ok(sqlx::query_as::<_, AuthoringProposal>(
+    let proposal = sqlx::query_as::<_, AuthoringProposal>(
         "INSERT INTO authoring_proposal \
          (session_id, job_id, kind, area, page, target_kind, payload) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -399,34 +411,43 @@ pub async fn insert_proposal(
     .bind(page)
     .bind(target_kind)
     .bind(payload)
-    .fetch_one(c)
-    .await?)
+    .fetch_one(&mut *c)
+    .await?;
+    with_question_state(c, proposal).await
 }
 
 pub async fn list_proposals(
     c: &mut PgConnection,
     session_id: Uuid,
 ) -> ApiResult<Vec<AuthoringProposal>> {
-    Ok(sqlx::query_as::<_, AuthoringProposal>(
+    let mut rows = sqlx::query_as::<_, AuthoringProposal>(
         "SELECT id, tenant_id, session_id, job_id, kind, area, page, target_kind, payload, state, accepted_by, \
                 accepted_at, ledger_id, created_at \
          FROM authoring_proposal WHERE session_id = $1 ORDER BY created_at, id",
     )
     .bind(session_id)
-    .fetch_all(c)
-    .await?)
+    .fetch_all(&mut *c)
+    .await?;
+    let open = open_blocking_question_ids(&mut *c, session_id).await?;
+    let waived = waived_question_ids(&mut *c, session_id).await?;
+    for proposal in &mut rows {
+        proposal.open_question_ids = open.clone();
+        proposal.waived_question_ids = waived.clone();
+    }
+    Ok(rows)
 }
 
 pub async fn get_proposal(c: &mut PgConnection, id: Uuid) -> ApiResult<AuthoringProposal> {
-    sqlx::query_as::<_, AuthoringProposal>(
+    let proposal = sqlx::query_as::<_, AuthoringProposal>(
         "SELECT id, tenant_id, session_id, job_id, kind, area, page, target_kind, payload, state, accepted_by, \
                 accepted_at, ledger_id, created_at \
          FROM authoring_proposal WHERE id = $1",
     )
     .bind(id)
-    .fetch_optional(c)
+    .fetch_optional(&mut *c)
     .await?
-    .ok_or_else(proposal_not_found)
+    .ok_or_else(proposal_not_found)?;
+    with_question_state(c, proposal).await
 }
 
 pub async fn mark_proposal_accepted(
@@ -435,7 +456,7 @@ pub async fn mark_proposal_accepted(
     by: &str,
     ledger_id: Option<i64>,
 ) -> ApiResult<AuthoringProposal> {
-    Ok(sqlx::query_as::<_, AuthoringProposal>(
+    let proposal = sqlx::query_as::<_, AuthoringProposal>(
         "UPDATE authoring_proposal SET state = 'accepted', accepted_by = $2, accepted_at = now(), ledger_id = $3 \
          WHERE id = $1 \
          RETURNING id, tenant_id, session_id, job_id, kind, area, page, target_kind, payload, state, accepted_by, \
@@ -444,8 +465,9 @@ pub async fn mark_proposal_accepted(
     .bind(id)
     .bind(by)
     .bind(ledger_id)
-    .fetch_one(c)
-    .await?)
+    .fetch_one(&mut *c)
+    .await?;
+    with_question_state(c, proposal).await
 }
 
 /// Attach the job a `create_job` proposal created (before marking it accepted).

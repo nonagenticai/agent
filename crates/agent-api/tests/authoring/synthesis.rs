@@ -177,6 +177,16 @@ async fn ja_reuse_1_platform_material_from_department() {
     assert_eq!(proposal.page, "J1");
     assert_eq!(proposal.state, "open");
     assert!(proposal.job_id.is_none(), "no job exists before accept");
+    assert!(
+        proposal.open_question_ids.is_empty(),
+        "{:?}",
+        proposal.open_question_ids
+    );
+    assert!(
+        proposal.waived_question_ids.is_empty(),
+        "{:?}",
+        proposal.waived_question_ids
+    );
 
     let selection = &proposal.payload["selection"];
     assert_eq!(selection["industry"], json!("retail"), "{selection}");
@@ -342,6 +352,12 @@ async fn ja_write_1_accept_selection_writes_once_audited() {
     .fetch_one(&e.owner)
     .await
     .unwrap();
+    let ledger_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
 
     let accept_uri = format!("/api/authoring/proposals/{proposal_id}/accept");
     let (s, b) = send(&e.app, req("POST", &accept_uri, Some(&tok), json!({}))).await;
@@ -349,6 +365,12 @@ async fn ja_write_1_accept_selection_writes_once_audited() {
     assert_eq!(b["proposal"]["id"], json!(proposal_id), "{b}");
     assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
     assert_eq!(b["proposal"]["accepted_by"], json!("u-admin"), "{b}");
+    assert_eq!(b["proposal"]["open_question_ids"], json!([]), "{b}");
+    assert_eq!(b["proposal"]["waived_question_ids"], json!([]), "{b}");
+    let ledger_id = b["draft_ledger_id"]
+        .as_i64()
+        .expect("draft_ledger_id is the saved ledger row id");
+    assert_eq!(b["proposal"]["ledger_id"], json!(ledger_id), "{b}");
     assert_eq!(b["draft_rev"], json!(rev_before + 1), "{b}");
 
     let rev_after: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
@@ -364,6 +386,45 @@ async fn ja_write_1_accept_selection_writes_once_audited() {
         .await
         .unwrap();
     assert_eq!(stored, changed, "the selection proposal was saved");
+    assert_eq!(
+        stored["areas"],
+        json!(["order-support"]),
+        "the proposal's areas landed: {stored}"
+    );
+    assert_eq!(
+        stored["dimensions"]["channel"],
+        json!(["chat"]),
+        "the proposal's channel landed: {stored}"
+    );
+
+    // exactly one design ledger row for the accepted selection, addressed by the response id
+    let ledger_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        ledger_after,
+        ledger_before + 1,
+        "exactly one design ledger row for the accepted selection"
+    );
+    let (l_job, l_kind, l_area, l_page, l_key): (Uuid, String, String, String, String) =
+        sqlx::query_as("SELECT job_id, kind, area, page, key FROM draft_ledger WHERE id = $1")
+            .bind(ledger_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(l_job, f.job.job_id);
+    assert_eq!(
+        (
+            l_kind.as_str(),
+            l_area.as_str(),
+            l_page.as_str(),
+            l_key.as_str()
+        ),
+        ("selection", "selection", "J14", "selection")
+    );
 
     let audit_after: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_event \
@@ -421,4 +482,307 @@ async fn ja_write_1_accept_selection_writes_once_audited() {
         .await
         .unwrap();
     assert_eq!(still, changed, "the selection is unchanged by the refusal");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap(),
+        ledger_after,
+        "no ledger row for a refused accept"
+    );
+}
+
+/// A `create_job` proposal accept creates the blank job and applies the proposal's full selection
+/// (areas and `dimensions.channel` included) through the owning handler core in the same
+/// transaction: exactly one draft ledger row and one `job.draft_change` audit row, `draft_rev`
+/// advanced by one, the proposal accepted with that ledger id, and the returned job summary
+/// consistent with the saved job.
+#[tokio::test]
+async fn ja_write_create_job_accept_applies_full_selection() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    let tok = person("u-admin", &[]);
+
+    let selection = json!({
+        "profile": "retail_ecommerce",
+        "industry": "retail",
+        "departments": ["industry_dept/retail/customer_service"],
+        "areas": ["order-support"],
+        "dimensions": {"channel": ["chat"]},
+        "region": "eu",
+    });
+    let session_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_session (tenant_id, created_by, title, scope) \
+         VALUES ($1, 'u-admin', 's4 create job', 'create') RETURNING id",
+    )
+    .bind(f.tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let proposal_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_proposal \
+            (tenant_id, session_id, job_id, kind, area, page, target_kind, payload) \
+         VALUES ($1, $2, NULL, 'create_job', 'jobs', 'J1', '', $3) RETURNING id",
+    )
+    .bind(f.tenant)
+    .bind(session_id)
+    .bind(json!({
+        "selection": selection.clone(),
+        "key": "assistant_job",
+        "label": "Assistant job",
+    }))
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+
+    let accept_uri = format!("/api/authoring/proposals/{proposal_id}/accept");
+    let (s, b) = send(&e.app, req("POST", &accept_uri, Some(&tok), json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    assert_eq!(b["proposal"]["id"], json!(proposal_id), "{b}");
+    assert_eq!(b["proposal"]["kind"], json!("create_job"), "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["proposal"]["accepted_by"], json!("u-admin"), "{b}");
+    assert_eq!(b["proposal"]["open_question_ids"], json!([]), "{b}");
+    assert_eq!(b["proposal"]["waived_question_ids"], json!([]), "{b}");
+    let ledger_id = b["draft_ledger_id"]
+        .as_i64()
+        .expect("draft_ledger_id is the saved ledger row id");
+    assert_eq!(b["proposal"]["ledger_id"], json!(ledger_id), "{b}");
+    assert_eq!(
+        b["draft_rev"],
+        json!(1),
+        "the blank job starts at draft_rev 0 and the selection write advances it by one: {b}"
+    );
+
+    let job_key = b["job"]["key"].as_str().expect("job.key").to_string();
+    assert_eq!(job_key, "assistant_job", "{b}");
+    assert_eq!(b["job"]["label"], json!("Assistant job"), "{b}");
+    assert_eq!(b["job"]["tenant_id"], json!(f.tenant), "{b}");
+    assert_eq!(b["job"]["region"], json!("eu"), "{b}");
+    assert_eq!(b["job"]["template"], Value::Null, "{b}");
+    assert_eq!(
+        b["job"]["draft_rev"], b["draft_rev"],
+        "the returned job summary carries the saved draft_rev: {b}"
+    );
+
+    let job_id: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE tenant_id = $1 AND key = $2")
+        .bind(f.tenant)
+        .bind(&job_key)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    let stored: Value = sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
+        .bind(job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored, selection,
+        "the proposal's full selection is the job_target"
+    );
+    assert_eq!(
+        stored["areas"],
+        json!(["order-support"]),
+        "the proposal's areas landed: {stored}"
+    );
+    assert_eq!(
+        stored["dimensions"]["channel"],
+        json!(["chat"]),
+        "the proposal's channel landed: {stored}"
+    );
+
+    let (state, accepted_by, proposal_job, ledger): (
+        String,
+        Option<String>,
+        Option<Uuid>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT state, accepted_by, job_id, ledger_id FROM authoring_proposal WHERE id = $1",
+    )
+    .bind(proposal_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "accepted");
+    assert_eq!(accepted_by.as_deref(), Some("u-admin"));
+    assert_eq!(proposal_job, Some(job_id));
+    assert_eq!(ledger, Some(ledger_id));
+
+    // exactly one design ledger row and one job.draft_change audit row for the new job
+    let ledger_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(ledger_rows, 1, "exactly one design ledger row");
+    let (l_kind, l_area, l_page, l_key): (String, String, String, String) = sqlx::query_as(
+        "SELECT kind, area, page, key FROM draft_ledger WHERE id = $1 AND job_id = $2",
+    )
+    .bind(ledger_id)
+    .bind(job_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            l_kind.as_str(),
+            l_area.as_str(),
+            l_page.as_str(),
+            l_key.as_str()
+        ),
+        ("selection", "selection", "J14", "selection")
+    );
+    let draft_changes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event \
+          WHERE tenant_id = $1 AND action = 'job.draft_change' AND job = $2",
+    )
+    .bind(f.tenant)
+    .bind(&job_key)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(draft_changes, 1, "exactly one job.draft_change audit row");
+    let details: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_event \
+          WHERE tenant_id = $1 AND action = 'job.draft_change' AND job = $2",
+    )
+    .bind(f.tenant)
+    .bind(&job_key)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(details["kind"], json!("selection"), "{details}");
+    assert_eq!(details["page"], json!("J14"), "{details}");
+    assert_eq!(details["ledger_id"], json!(ledger_id), "{details}");
+    let db_rev: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(db_rev, 1, "draft_rev advanced once");
+
+    // the proposal is no longer open: a second accept is refused and writes nothing
+    let (s, b) = send(&e.app, req("POST", &accept_uri, Some(&tok), json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("proposal_not_open"), "{b}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT draft_rev FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap(),
+        1,
+        "a refused accept does not write"
+    );
+}
+
+/// Accept is gated per proposal kind, not by tenant_admin alone: a `release_manager` accepts a
+/// selection proposal while a bare member (no roles) gets 403; a `job_designer` gets 403 on a
+/// `create_job` proposal, which a `tenant_admin` accepts.
+#[tokio::test]
+async fn ja_write_accept_role_gate_is_per_proposal_kind() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-release", f.tenant, "release_manager").await;
+    insert_user(&e.owner, "u-designer", f.tenant, "job_designer").await;
+    insert_user(&e.owner, "u-plain", f.tenant, "tenant_user").await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    let release = person("u-release", &[]);
+    let designer = person("u-designer", &[]);
+    let plain = person("u-plain", &[]);
+    let admin = person("u-admin", &[]);
+
+    let session_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_session (tenant_id, created_by, title, scope) \
+         VALUES ($1, 'u-admin', 's4 roles', 'create') RETURNING id",
+    )
+    .bind(f.tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let selection = json!({
+        "profile": "retail_ecommerce",
+        "industry": "retail",
+        "departments": ["industry_dept/retail/customer_service"],
+        "areas": ["order-support"],
+        "dimensions": {"channel": ["chat"]},
+        "region": "eu",
+    });
+    let selection_proposal: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_proposal \
+            (tenant_id, session_id, job_id, kind, area, page, target_kind, payload) \
+         VALUES ($1, $2, $3, 'selection', 'selection', 'J14', 'selection', $4) RETURNING id",
+    )
+    .bind(f.tenant)
+    .bind(session_id)
+    .bind(f.job.job_id)
+    .bind(json!({"selection": selection.clone()}))
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let create_proposal: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_proposal \
+            (tenant_id, session_id, job_id, kind, area, page, target_kind, payload) \
+         VALUES ($1, $2, NULL, 'create_job', 'jobs', 'J1', '', $3) RETURNING id",
+    )
+    .bind(f.tenant)
+    .bind(session_id)
+    .bind(json!({
+        "selection": selection.clone(),
+        "key": "role_gate_job",
+        "label": "Role gate job",
+    }))
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+
+    // a member with no roles cannot accept a selection proposal
+    let sel_uri = format!("/api/authoring/proposals/{selection_proposal}/accept");
+    let (s, b) = send(&e.app, req("POST", &sel_uri, Some(&plain), json!({}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["error"]["code"], json!("forbidden"), "{b}");
+    assert_eq!(b["error"]["missing_role"], json!("release_manager"), "{b}");
+    let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
+        .bind(selection_proposal)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(state, "open", "a refused accept leaves the proposal open");
+
+    // a release_manager (not tenant_admin) accepts the selection proposal
+    let (s, b) = send(&e.app, req("POST", &sel_uri, Some(&release), json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["proposal"]["accepted_by"], json!("u-release"), "{b}");
+    assert!(b["draft_ledger_id"].is_i64(), "{b}");
+
+    // a job_designer cannot accept a create_job proposal
+    let create_uri = format!("/api/authoring/proposals/{create_proposal}/accept");
+    let (s, b) = send(&e.app, req("POST", &create_uri, Some(&designer), json!({}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["error"]["code"], json!("forbidden"), "{b}");
+    assert_eq!(b["error"]["missing_role"], json!("tenant_admin"), "{b}");
+    let jobs_created: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE tenant_id = $1 AND key = 'role_gate_job'",
+    )
+    .bind(f.tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        jobs_created, 0,
+        "a refused create_job accept creates no job"
+    );
+
+    // a tenant_admin accepts the create_job proposal
+    let (s, b) = send(&e.app, req("POST", &create_uri, Some(&admin), json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["proposal"]["accepted_by"], json!("u-admin"), "{b}");
+    assert_eq!(b["job"]["key"], json!("role_gate_job"), "{b}");
+    assert_eq!(b["draft_rev"], json!(1), "{b}");
 }

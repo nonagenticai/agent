@@ -241,6 +241,13 @@ async fn ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses() {
         assert_eq!(job["store_id"], json!(strata_store_id));
     }
 
+    // an already-bound leaf store needs no strata_rag call (bind_leaf_store returns early)
+    assert!(
+        fake.rag_requests().is_empty(),
+        "a bound leaf store needs no rag call: {:?}",
+        fake.rag_requests()
+    );
+
     // the existing 7-type knowledge upload route still refuses .pptx
     let req = upload_req(
         &format!("/api/knowledge/stores/{store_id}/upload"),
@@ -397,6 +404,20 @@ async fn ja_files_2_mp3_queued_not_ingested() {
     let turn = turn.expect("an assistant turn was stored");
     assert!(turn.to_ascii_lowercase().contains("queued"), "{turn}");
     assert!(turn.contains("clip.mp3"), "{turn}");
+    // ja-files.2 pins the reason, not just the word "queued": not ingested yet, waiting for a
+    // slot, and no ingest job runs now.
+    assert!(
+        turn.contains("Queued (not ingested yet): clip.mp3"),
+        "names the file as not ingested yet: {turn}"
+    );
+    assert!(
+        turn.contains("Audio/video files wait for an OCR/vision/transcribe slot"),
+        "states why the media file is queued: {turn}"
+    );
+    assert!(
+        turn.contains("no ingest job runs now"),
+        "states that no ingest job runs now: {turn}"
+    );
     assert!(
         llm.calls.load(Ordering::SeqCst) >= 1,
         "the assistant called the tenant generator provider"
@@ -413,4 +434,185 @@ async fn ja_files_2_mp3_queued_not_ingested() {
         .await
         .unwrap();
     assert_eq!(state, "queued", "the artifact stays queued after the turn");
+}
+
+/// First inline upload on a fresh authoring session (`leaf_store_id` NULL): the route creates the
+/// `authoring_<8hex>` leaf and binds it in strata_rag synchronously in the same request — 202 with
+/// an ingesting artifact, never 409 `store_not_bound` — and the ingest job targets that bound
+/// strata store.
+#[tokio::test]
+async fn ja_files_first_inline_upload_binds_leaf_store() {
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| fake.env(&[tenant], v)).await;
+    insert_tenant(&e.owner, tenant, &format!("Files bind {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+    let hex = session_id.simple().to_string();
+    let expected_key = format!("authoring_{}", &hex[..8]);
+
+    let req = upload_req(
+        &format!("/api/authoring/sessions/{session_id}/attachments"),
+        &admin,
+        &[file("brief.txt", b"Returns are accepted within 30 days.")],
+    );
+    let (s, b) = send(&e.app, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let arts = b["artifacts"].as_array().expect("artifacts array");
+    assert_eq!(arts.len(), 1, "{b}");
+    let a = &arts[0];
+    assert_eq!(a["file_name"], json!("brief.txt"));
+    assert_eq!(a["ext"], json!("txt"));
+    assert_eq!(a["state"], json!("ingesting"));
+    let job_id: Uuid = a["strata_ingest_job_id"]
+        .as_str()
+        .expect("strata ingest job id set")
+        .parse()
+        .expect("ingest job id is a uuid");
+    let leaf_id: Uuid = a["leaf_store_id"]
+        .as_str()
+        .expect("leaf store id set")
+        .parse()
+        .expect("leaf store id is a uuid");
+
+    // the session names the created leaf; the leaf row is bound to the strata_rag store
+    let session_leaf: Option<Uuid> =
+        sqlx::query_scalar("SELECT leaf_store_id FROM authoring_session WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(session_leaf, Some(leaf_id));
+    let (key, label, parent_id, kind, region, strata_store_id): (
+        String,
+        String,
+        Option<Uuid>,
+        String,
+        String,
+        Option<Uuid>,
+    ) = sqlx::query_as(
+        "SELECT key, label, parent_id, kind, region, strata_store_id \
+           FROM knowledge_store WHERE id = $1",
+    )
+    .bind(leaf_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(key, expected_key);
+    assert_eq!(label, "Authoring files");
+    assert_eq!(parent_id, None);
+    assert_eq!(kind, "leaf");
+    assert_eq!(region, "eu");
+    let strata_store_id = strata_store_id.expect("leaf store bound to strata_rag");
+
+    // exactly one POST /api/stores with the leaf's key/label, and the fake holds that store
+    let posts: Vec<_> = fake
+        .rag_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/stores")
+        .collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(
+        posts[0].body,
+        json!({
+            "parent_id": null,
+            "kind": "leaf",
+            "name": expected_key,
+            "description": "Authoring files",
+        }),
+        "the bind POST body: {:?}",
+        posts[0].body
+    );
+    {
+        let g = lock(&fake.rag);
+        let stores: Vec<_> = g.stores.iter().filter(|s| s.tenant == tenant).collect();
+        assert_eq!(stores.len(), 1, "{stores:?}");
+        assert_eq!(stores[0].id, strata_store_id);
+        assert_eq!(stores[0].name, expected_key);
+        assert_eq!(stores[0].kind, "leaf");
+        assert_eq!(stores[0].description, "Authoring files");
+        assert_eq!(stores[0].parent_id, None);
+    }
+
+    // the strata_ingest job targets the bound strata store
+    let job = {
+        let g = lock(&fake.ingest);
+        g.jobs
+            .iter()
+            .find(|(t, _)| *t == tenant)
+            .map(|(_, j)| j.clone())
+            .expect("strata_ingest job created")
+    };
+    assert_eq!(job["id"], json!(job_id));
+    assert_eq!(job["store_id"], json!(strata_store_id));
+}
+
+/// A first inline upload whose strata_rag bind fails answers 503 `unavailable`, creates no
+/// artifact row and makes no ingest request (the bind runs before any artifact insert); the leaf
+/// stays recorded on the session but unbound for a later retry.
+#[tokio::test]
+async fn ja_files_first_inline_upload_strata_bind_failure_is_503_no_artifact() {
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| fake.env(&[tenant], v)).await;
+    insert_tenant(&e.owner, tenant, &format!("Files bind fail {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+    lock(&fake.rag).script(
+        "POST",
+        "/api/stores",
+        500,
+        json!({"error": {"code": "internal", "message": "boom"}}),
+    );
+
+    let req = upload_req(
+        &format!("/api/authoring/sessions/{session_id}/attachments"),
+        &admin,
+        &[file("brief.txt", b"Returns are accepted within 30 days.")],
+    );
+    let (s, b) = send(&e.app, req).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["error"]["code"], json!("unavailable"), "{b}");
+
+    // no artifact row and no ingest request after a failed bind
+    let artifacts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_artifact WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(artifacts, 0, "no artifact row after a failed bind");
+    assert!(
+        fake.ingest_requests().is_empty(),
+        "no ingest request after a failed bind: {:?}",
+        fake.ingest_requests()
+    );
+    let posts: Vec<_> = fake
+        .rag_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/stores")
+        .collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+
+    // the lazily created leaf is recorded but remains unbound for the next attempt
+    let leaf_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT leaf_store_id FROM authoring_session WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    let leaf_id = leaf_id.expect("the leaf store was created before the bind");
+    let strata_store_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT strata_store_id FROM knowledge_store WHERE id = $1")
+            .bind(leaf_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(strata_store_id, None, "the failed bind persisted nothing");
 }

@@ -3,7 +3,8 @@
 //! Accepting an open proposal runs the ordinary D54 handler core of its owning page inside one transaction:
 //! `selection` -> `routes/release/target.rs::save_target_core` (kind `selection`, page J14);
 //! `knowledge_kind` -> `routes/knowledge_kinds.rs::bind_core` (kind `knowledge`, page J10);
-//! `create_job` -> `routes/jobs.rs::create_blank_core` (blank job; tenant_admin).
+//! `create_job` -> `routes/jobs.rs::create_blank_core` (blank job; tenant_admin), then
+//! `routes/release/target.rs::save_target_core` with the proposal's full selection (`areas`, `dimensions.channel`).
 //! The assistant itself never writes job configuration; this route only calls those cores and marks the proposal
 //! `accepted` with the caller as `accepted_by`.
 use agent_model::compile::Selection;
@@ -25,7 +26,7 @@ use crate::routes::knowledge_kinds::{
 use crate::routes::release::target::save_target_core;
 use crate::state::AppState;
 use crate::strata::rag::PlatformPack;
-use crate::tenancy::{JobCtx, Requires, TenantCtx, role};
+use crate::tenancy::{JobCtx, Member, TenantCtx};
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/authoring/proposals/{id}/accept", post(accept))
@@ -214,10 +215,11 @@ fn blank_from_payload(
     })
 }
 
-/// `POST /api/authoring/proposals/{id}/accept` (DESIGN.md §5.5). A tenant_admin (or an owning-role member where the
-/// kind's handler allows it) accepts an open proposal; blocking questions block acceptance (`409 open_questions`).
+/// `POST /api/authoring/proposals/{id}/accept` (DESIGN.md §5.5). Any member is admitted here; the owning handler's
+/// role is enforced per kind below (a tenant_admin implies all four, D127). Blocking questions block acceptance
+/// (`409 open_questions`).
 async fn accept(
-    Requires(t, _): Requires<role::TenantAdmin>,
+    Member(t): Member,
     State(st): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<Json<Value>> {
@@ -324,15 +326,37 @@ async fn accept(
             t.require(Role::TenantAdmin)?;
             let selection = proposal_selection(&proposal.payload)?;
             let blank = blank_from_payload(&proposal.payload, &selection)?;
-            let row = crate::routes::jobs::create_blank_core(&mut tx, &st, &t, blank).await?;
+            let mut row = crate::routes::jobs::create_blank_core(&mut tx, &st, &t, blank).await?;
             store::set_proposal_job(&mut tx, proposal.id, row.id).await?;
+            // the creation hook inserted the job_target row with the blank selection; apply the proposal's full
+            // selection (areas, dimensions.channel, ...) through the owning handler core in the same transaction
+            let j = JobCtx {
+                t: t.clone(),
+                job_id: row.id,
+                job_key: row.key.clone(),
+            };
+            crate::tenancy::set_job(&mut tx, row.id).await?;
+            let stored_at: Option<(Option<DateTime<Utc>>,)> =
+                sqlx::query_as("SELECT updated_at FROM job_target WHERE job_id = $1")
+                    .bind(row.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let expected = stored_at
+                .and_then(|r| r.0)
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+            let saved = save_target_core(&mut tx, &st, &j, selection, expected.as_deref()).await?;
+            // the row was read before the draft write: reflect the new revision in the summary
+            row.draft_rev = saved.draft_rev;
             let summary = crate::readmodel::jobs::summary(&mut tx, &row, on_bus).await?;
-            let updated = store::mark_proposal_accepted(&mut tx, id, &t.caller.sub, None).await?;
+            let updated =
+                store::mark_proposal_accepted(&mut tx, id, &t.caller.sub, saved.ledger_id).await?;
             tx.commit().await?;
             crate::runtime::scopes::changed(&st, t.tenant).await;
             Ok(Json(json!({
                 "proposal": updated,
                 "job": summary,
+                "draft_rev": saved.draft_rev,
+                "draft_ledger_id": saved.ledger_id,
             })))
         }
         other => Err(unacceptable(format!(

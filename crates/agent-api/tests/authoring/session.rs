@@ -388,6 +388,26 @@ async fn ja_scope_1_ranked_candidates_with_evidence_and_no_write() {
     .await
     .unwrap();
     assert!(events >= 2, "usage_events for the turn: {events}");
+    // Every successful model call the fake served is metered against this session's conversation:
+    // the two engine rounds plus the one classify call the classify_industry tool made.
+    let served = w.fake.seen.lock().unwrap().len();
+    assert_eq!(served, 3, "two engine rounds plus one classify call");
+    let session_metered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM usage_event \
+          WHERE tenant_id = $1 AND source = 'authoring' \
+            AND conversation_id = $2 AND job_id IS NULL",
+    )
+    .bind(w.tenant)
+    .bind(&id)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        session_metered, served as i64,
+        "every successful model call (engine rounds + classify) is metered, job-less, \
+         on the session conversation"
+    );
+    assert_eq!(events, served as i64, "no other authoring usage rows exist");
     assert_eq!(turn["tokens_in"], json!(240));
     assert_eq!(turn["tokens_out"], json!(60));
     assert_eq!(turn["model"], json!("gpt-authoring"));
@@ -409,22 +429,32 @@ async fn ja_scope_1_ranked_candidates_with_evidence_and_no_write() {
     assert_eq!(jobs, 0, "no job was created");
 }
 
-/// ja-doubt.1: the model raises a blocking question about the department and claims `complete`.
-/// The question is stored `asked` + blocking, the session view is not complete, and the reply
-/// names the open question and says the configuration is not complete.
+/// ja-doubt.1: the model raises a blocking question about the department, drafts a proposal through
+/// `draft_job_proposal`, and claims `complete`. The question is stored `asked` + blocking, the
+/// session view is not complete, the proposal names the open question (and no waived ones), and the
+/// reply names the open question and says the configuration is not complete.
 #[tokio::test]
 async fn ja_doubt_1_blocking_question_prevents_complete() {
-    let engine = vec![json!({
-        "reply": "Here is the finished configuration.",
-        "tool_calls": [],
-        "questions": [{
-            "field": "department",
-            "prompt": "Which department handles refunds?",
-            "blocking": true
-        }],
-        "complete": true
-    })];
-    let w = world(engine, vec![]).await;
+    let engine = vec![
+        json!({
+            "reply": "",
+            "tool_calls": [{"tool": "draft_job_proposal", "args": {}}],
+            "questions": [{
+                "field": "department",
+                "prompt": "Which department handles refunds?",
+                "blocking": true
+            }],
+            "complete": false
+        }),
+        json!({
+            "reply": "Here is the finished configuration.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": true
+        }),
+    ];
+    // draft_job_proposal runs S3's classify through the same tenant binding: one candidate answer.
+    let w = world(engine, vec![candidate_answer()]).await;
     let id = w.create_session("Doubt", "create").await;
     let (s, b) = w
         .send_message(&id, "give me the finished configuration", vec![])
@@ -452,6 +482,32 @@ async fn ja_doubt_1_blocking_question_prevents_complete() {
         json!("Which department handles refunds?")
     );
 
+    // A proposal exists in the session and carries the still-open blocking question id (derived
+    // fresh from authoring_question), with no waived question.
+    let proposals = view["proposals"].as_array().expect("proposals array");
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    let proposal = &proposals[0];
+    assert_eq!(proposal["kind"], json!("create_job"), "{proposal}");
+    assert_eq!(proposal["state"], json!("open"), "{proposal}");
+    assert_eq!(
+        proposal["open_question_ids"],
+        json!([qid]),
+        "the proposal names the open blocking question: {proposal}"
+    );
+    assert_eq!(
+        proposal["waived_question_ids"],
+        json!([]),
+        "nothing was waived: {proposal}"
+    );
+    let calls = b["turn"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    let draft = calls
+        .iter()
+        .find(|c| c["tool"] == json!("draft_job_proposal"))
+        .expect("draft_job_proposal tool record");
+    assert_eq!(draft["status"], json!("ok"), "{draft}");
+
     // The authoring_question row is persisted as asked + blocking.
     let row: (String, bool) = sqlx::query_as(
         "SELECT state, blocking FROM authoring_question \
@@ -476,21 +532,31 @@ async fn ja_doubt_1_blocking_question_prevents_complete() {
     );
 }
 
-/// ja-doubt.2: waiving a blocking question records state `waived`; the session view names it in
-/// `waived_question_ids` and becomes complete when no other blocking question is open.
+/// ja-doubt.2: with a proposal in the session, waiving a blocking question records state `waived`;
+/// the session view and the proposal's freshly derived `waived_question_ids` name it, the proposal
+/// has no open questions left, and the session becomes complete.
 #[tokio::test]
 async fn ja_doubt_2_waive_is_recorded() {
-    let engine = vec![json!({
-        "reply": "I need one answer before finishing.",
-        "tool_calls": [],
-        "questions": [{
-            "field": "department",
-            "prompt": "Which department handles refunds?",
-            "blocking": true
-        }],
-        "complete": true
-    })];
-    let w = world(engine, vec![]).await;
+    let engine = vec![
+        json!({
+            "reply": "",
+            "tool_calls": [{"tool": "draft_job_proposal", "args": {}}],
+            "questions": [{
+                "field": "department",
+                "prompt": "Which department handles refunds?",
+                "blocking": true
+            }],
+            "complete": false
+        }),
+        json!({
+            "reply": "I need one answer before finishing.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": true
+        }),
+    ];
+    // draft_job_proposal runs S3's classify through the same tenant binding: one candidate answer.
+    let w = world(engine, vec![candidate_answer()]).await;
     let id = w.create_session("Waive", "create").await;
     let (s, b) = w.send_message(&id, "make the configuration", vec![]).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -499,6 +565,22 @@ async fn ja_doubt_2_waive_is_recorded() {
         .expect("open question id")
         .to_string();
     assert_eq!(b["session"]["complete"], json!(false), "{b}");
+    let proposals = b["session"]["proposals"]
+        .as_array()
+        .expect("proposals array");
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(
+        proposals[0]["open_question_ids"],
+        json!([qid.as_str()]),
+        "the proposal names the open blocking question: {}",
+        proposals[0]
+    );
+    assert_eq!(
+        proposals[0]["waived_question_ids"],
+        json!([]),
+        "nothing is waived yet: {}",
+        proposals[0]
+    );
 
     // The questions list route returns the open question.
     let (s, qs) = common::send(
@@ -546,7 +628,9 @@ async fn ja_doubt_2_waive_is_recorded() {
     .unwrap();
     assert_eq!(row, ("waived".to_string(), None));
 
-    // Reading the session back: the waived id is named and the session is complete.
+    // Reading the session back: the waived id is named on the session and on the proposal (derived
+    // fresh from the question rows), the proposal has no open questions left, and the session is
+    // complete.
     let (s, view) = common::send(
         &w.app,
         common::get(&format!("/api/authoring/sessions/{id}"), Some(&w.admin)),
@@ -561,5 +645,22 @@ async fn ja_doubt_2_waive_is_recorded() {
     assert!(
         waived.iter().any(|v| v.as_str() == Some(qid.as_str())),
         "waived question is named: {waived:?}"
+    );
+    let proposals = view["proposals"].as_array().expect("proposals array");
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    let proposal = &proposals[0];
+    assert_eq!(
+        proposal["open_question_ids"],
+        json!([]),
+        "no blocking question remains open on the proposal: {proposal}"
+    );
+    let proposal_waived = proposal["waived_question_ids"]
+        .as_array()
+        .expect("proposal waived_question_ids");
+    assert!(
+        proposal_waived
+            .iter()
+            .any(|v| v.as_str() == Some(qid.as_str())),
+        "the proposal names the waived question: {proposal}"
     );
 }

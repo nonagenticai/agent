@@ -143,10 +143,12 @@ fn is_fallback_error(e: &ApiError) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn choose_candidate(
     db: &PgPool,
     st: &AppState,
     t: &TenantCtx,
+    session_id: Uuid,
     request: &str,
     artifacts: &[AuthoringArtifact],
     options: &SelectionOptions,
@@ -158,7 +160,17 @@ async fn choose_candidate(
             "No industry and department of the platform matches this company.".into(),
         )
     };
-    match super::classify::classify(db, st, t.tenant, request, artifacts).await {
+    match super::classify::classify(
+        db,
+        st,
+        t.tenant,
+        session_id,
+        &t.caller.sub,
+        request,
+        artifacts,
+    )
+    .await
+    {
         Ok(candidates) => {
             for c in candidates {
                 let industry = normalize_industry(&c.industry);
@@ -355,7 +367,10 @@ pub async fn draft_proposal(
         (profile, options)
     };
     // 2. the industry/department candidate (classify may call the tenant provider; no transaction open)
-    let chosen = choose_candidate(db, st, t, request, artifacts, &options, &profile).await?;
+    let chosen = choose_candidate(
+        db, st, t, session.id, request, artifacts, &options, &profile,
+    )
+    .await?;
     let artifact_evidence = super::ingest::evidence_from_artifacts(artifacts);
     // 3. platform material + proposal insert (no network inside the transaction)
     let mut tx = t.begin(db).await?;
