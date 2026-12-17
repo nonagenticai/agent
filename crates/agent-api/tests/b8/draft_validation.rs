@@ -735,3 +735,159 @@ async fn a_scenario_saved_from_the_chat_is_compiled_after_the_platforms() {
     assert!(!text.contains("where is my parcel"), "{text}");
     assert!(!text.contains("gives the order status"), "{text}");
 }
+
+/// F-55: a scenario the job added can be edited and removed; platform scenarios stay read-only; the audit carries
+/// ids, changed fields and counts only, never the scenario text.
+#[tokio::test]
+async fn a_saved_scenario_can_be_edited_and_removed_but_a_platform_one_is_not() {
+    let x = setup().await;
+    let a = x.activities[0].0.clone();
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    for (phrasing, expected) in [
+        ("where is my parcel", "gives the order status"),
+        ("and now?", "gives it again"),
+    ] {
+        let (st, v) = call(
+            &x,
+            "POST",
+            "validation/scenarios",
+            &x.designer,
+            json!({"activity": a.as_str(), "phrasing": phrasing, "expected": expected}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    // edit chat-1 in place: the id and order stay, the text and style change
+    let path = format!("validation/scenarios/{a}/chat-1");
+    let (st, v) = call(
+        &x,
+        "PATCH",
+        &path,
+        &x.designer,
+        json!({"phrasing": "  where is my parcel now?  ", "expected": "gives the status", "style": "nl"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], "chat-1", "{v}");
+    assert_eq!(v["scenarios"], 2, "{v}");
+    let d = draft(&x).await;
+    assert_eq!(
+        ids(&d),
+        [
+            format!("{a}/s1"),
+            format!("{a}/chat-1"),
+            format!("{a}/chat-2")
+        ]
+    );
+    let edited = d["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == json!(format!("{a}/chat-1")))
+        .expect("chat-1 is still compiled")
+        .clone();
+    assert_eq!(edited["phrasing"], "where is my parcel now?");
+    assert_eq!(edited["expected"], "gives the status");
+    assert_eq!(edited["style"], "nl");
+    // refusals: empty patch, empty text, unknown style, a platform scenario id, a missing id
+    let (st, v) = call(&x, "PATCH", &path, &x.designer, json!({})).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_scenario", "{v}");
+    let (st, v) = call(&x, "PATCH", &path, &x.designer, json!({"phrasing": "  "})).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_scenario", "{v}");
+    let (st, v) = call(&x, "PATCH", &path, &x.designer, json!({"style": "loud"})).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_scenario", "{v}");
+    let (st, v) = call(
+        &x,
+        "PATCH",
+        &format!("validation/scenarios/{a}/s1"),
+        &x.designer,
+        json!({"phrasing": "changed"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "scenario_not_found", "{v}");
+    let (st, v) = call(
+        &x,
+        "PATCH",
+        &format!("validation/scenarios/{a}/chat-9"),
+        &x.designer,
+        json!({"phrasing": "changed"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "scenario_not_found", "{v}");
+    // only a job_designer may remove one
+    let (st, v) = call(&x, "DELETE", &path, &x.observer, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["missing_role"], "job_designer", "{v}");
+    // delete chat-2: only that addition goes; the platform scenario stays
+    let (st, v) = call(
+        &x,
+        "DELETE",
+        &format!("validation/scenarios/{a}/chat-2"),
+        &x.designer,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+    let d = draft(&x).await;
+    assert_eq!(ids(&d), [format!("{a}/s1"), format!("{a}/chat-1")]);
+    let (st, v) = call(
+        &x,
+        "DELETE",
+        &format!("validation/scenarios/{a}/chat-2"),
+        &x.designer,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "scenario_not_found", "{v}");
+    // a platform scenario is not deletable
+    let (st, v) = call(
+        &x,
+        "DELETE",
+        &format!("validation/scenarios/{a}/s1"),
+        &x.designer,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "scenario_not_found", "{v}");
+    let (st, v) = call(&x, "DELETE", &path, &x.designer, json!({})).await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+    let d = draft(&x).await;
+    assert_eq!(ids(&d), [format!("{a}/s1")]);
+    // the audit carries ids, changed fields and counts, never the scenario text
+    let details: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE action = 'validation.scenario_update' AND job = $1 \
+          ORDER BY id LIMIT 1",
+    )
+    .bind(x.f.job.job_key.clone())
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(details["scenario"], "chat-1", "{details}");
+    assert_eq!(details["fields"], json!(["phrasing", "expected", "style"]));
+    let del: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE action = 'validation.scenario_delete' AND job = $1 \
+          ORDER BY id LIMIT 1",
+    )
+    .bind(x.f.job.job_key.clone())
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(del["activity"], a.as_str(), "{del}");
+    assert_eq!(del["scenario"], "chat-2", "{del}");
+    assert_eq!(del["scenarios"], 1, "{del}");
+    for text in [details.to_string(), del.to_string()] {
+        assert!(!text.contains("where is my parcel"), "{text}");
+        assert!(!text.contains("gives the status"), "{text}");
+    }
+}

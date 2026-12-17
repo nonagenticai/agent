@@ -21,6 +21,11 @@
 //! - `POST /api/jobs/{job}/validation/scenarios` (F-55) — `job_designer`: 201 `{id, activity, scenarios}`; appends one
 //!   test-chat exchange to the job's draft card of the activity (`add_scenarios`); 404 `activity_not_found`, 409
 //!   `activity_hidden`, 422 `invalid_scenario`.
+//! - `PATCH /api/jobs/{job}/validation/scenarios/{activity}/{id}` (F-55) — `job_designer`: 200
+//!   `{id, activity, scenarios}`; updates one job-added scenario (`update_scenario`); 404 `activity_not_found` /
+//!   `scenario_not_found`, 422 `invalid_scenario`.
+//! - `DELETE /api/jobs/{job}/validation/scenarios/{activity}/{id}` (F-55) — `job_designer`: 204; removes one
+//!   job-added scenario (`remove_scenario`); 404 `activity_not_found` / `scenario_not_found`.
 //! - `GET /api/jobs/{job}/releases/{id}/validation` — any member: the cut + its latest grid run (`grid`).
 //!
 //! Live data (D69): the grid and question writes are live data, and no write here is a LIVE design write — the F-55
@@ -58,6 +63,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/jobs/{job}/validation/scenarios",
             post(save_chat_scenario),
+        )
+        .route(
+            "/api/jobs/{job}/validation/scenarios/{activity}/{id}",
+            patch(update_chat_scenario).delete(delete_chat_scenario),
         )
         .route("/api/jobs/{job}/validation/questions", post(add_question))
         .route(
@@ -144,6 +153,88 @@ async fn save_chat_scenario(
         StatusCode::CREATED,
         Json(json!({"id": id, "activity": activity, "scenarios": count})),
     ))
+}
+
+/// `updateChatScenario` (F-55): edit one scenario the job added to the activity's draft card. The audit carries
+/// ids, changed field names and the count only, never the scenario's text.
+async fn update_chat_scenario(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, activity, id)): ApiPath<(String, String, String)>,
+    ApiJson(input): ApiJson<refine::ScenarioPatch>,
+) -> ApiResult<Json<Value>> {
+    let activity = activity.trim().to_owned();
+    let id = id.trim().to_owned();
+    let jr = job_ref(&j);
+    let mut tx = j.begin(&st.db).await?;
+    design::ensure_job(&mut tx, &st.design, &jr).await?;
+    let (count, fields) = refine::update_scenario(
+        &mut tx,
+        &st.design,
+        st.compiler.as_ref(),
+        &j,
+        &activity,
+        &id,
+        input,
+    )
+    .await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new(
+            "validation.scenario_update",
+            "job_activity",
+            activity.clone(),
+        )
+        .job(&j.job_key)
+        .detail("activity", activity.clone())
+        .detail("scenario", id.clone())
+        .detail("fields", fields)
+        .detail("scenarios", count),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"id": id, "activity": activity, "scenarios": count}),
+    ))
+}
+
+/// `deleteChatScenario` (F-55): remove one scenario the job added to the activity's draft card.
+async fn delete_chat_scenario(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, activity, id)): ApiPath<(String, String, String)>,
+) -> ApiResult<StatusCode> {
+    let activity = activity.trim().to_owned();
+    let id = id.trim().to_owned();
+    let jr = job_ref(&j);
+    let mut tx = j.begin(&st.db).await?;
+    design::ensure_job(&mut tx, &st.design, &jr).await?;
+    let count = refine::remove_scenario(
+        &mut tx,
+        &st.design,
+        st.compiler.as_ref(),
+        &j,
+        &activity,
+        &id,
+    )
+    .await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new(
+            "validation.scenario_delete",
+            "job_activity",
+            activity.clone(),
+        )
+        .job(&j.job_key)
+        .detail("activity", activity.clone())
+        .detail("scenario", id.clone())
+        .detail("scenarios", count),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `runValidationCut`.
