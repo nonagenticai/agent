@@ -242,6 +242,20 @@ pub fn parse_action(raw: Option<&Value>) -> Result<Option<SurfaceAction>, Action
     let Some(object) = raw.as_object() else {
         return Err(ActionError::Malformed);
     };
+    // A card action carries known members only; `userMessage` is accepted (A2UI 1.0) and ignored here.
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "surfaceId" | "name" | "sourceComponentId" | "context" | "timestamp" | "userMessage"
+        ) {
+            return Err(ActionError::Malformed);
+        }
+    }
+    if let Some(m) = object.get("userMessage").and_then(Value::as_str) {
+        if m.chars().count() > 500 || m.chars().any(char::is_control) {
+            return Err(ActionError::Malformed);
+        }
+    }
     let Some(surface_id) = object.get("surfaceId").and_then(Value::as_str) else {
         return Err(ActionError::Malformed);
     };
@@ -303,11 +317,13 @@ fn bounded_id(value: &str, max: usize) -> bool {
         && !value.chars().any(|c| c.is_control() || c == '\u{7f}')
 }
 
-/// What a surface can send back: its component ids and the event names its components declare.
+/// What a surface can send back: its component ids and the event names its components declare, with the
+/// components that declare each event (provenance for an action's `sourceComponentId`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ActionTargets {
     pub components: HashSet<String>,
     pub events: HashSet<String>,
+    pub event_sources: HashMap<String, HashSet<String>>,
 }
 
 /// Walk a surface's envelopes and collect every component id and every `action.event.name`.
@@ -344,11 +360,11 @@ pub fn declared_actions(operations: &[Value]) -> ActionTargets {
 }
 
 fn declare_component(targets: &mut ActionTargets, component: &serde_json::Map<String, Value>) {
-    if let Some(id) = component
+    let id = component
         .get("id")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(id) = id {
         targets.components.insert(id.to_string());
     }
     let event = component
@@ -362,6 +378,13 @@ fn declare_component(targets: &mut ActionTargets, component: &serde_json::Map<St
         .filter(|s| !s.is_empty())
     {
         targets.events.insert(name.to_string());
+        if let Some(id) = id {
+            targets
+                .event_sources
+                .entry(name.to_string())
+                .or_default()
+                .insert(id.to_string());
+        }
     }
 }
 
@@ -372,10 +395,15 @@ pub fn validate_action(action: &SurfaceAction, operations: &[Value]) -> Result<(
     if !targets.events.contains(&action.name) {
         return Err(ActionError::UnknownAction);
     }
-    if let Some(component) = action.source_component_id.as_deref()
-        && !targets.components.contains(component)
-    {
-        return Err(ActionError::UnknownAction);
+    if let Some(component) = action.source_component_id.as_deref() {
+        // The source component must be one that declares THIS event, not merely any component on the surface.
+        let declares = targets
+            .event_sources
+            .get(&action.name)
+            .is_some_and(|ids| ids.contains(component));
+        if !declares {
+            return Err(ActionError::UnknownAction);
+        }
     }
     Ok(())
 }
@@ -585,6 +613,32 @@ mod tests {
             validate_action(&wrong_component, &ops),
             Err(ActionError::UnknownAction)
         );
+        // a component that exists on the surface but does not declare THIS event is refused too
+        let ops_two = vec![
+            json!({"createSurface": {"surfaceId": "card", "components": [
+                {"id": "root", "component": "Column"},
+                {"id": "btn", "component": "Button", "action": {"event": {"name": "go"}}}
+            ]}}),
+        ];
+        let other_component = SurfaceAction {
+            source_component_id: Some("root".into()),
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_action(&other_component, &ops_two),
+            Err(ActionError::UnknownAction)
+        );
+    }
+
+    #[test]
+    fn parse_action_refuses_unknown_keys_and_accepts_user_message() {
+        let base = json!({"surfaceId": "card", "name": "go"});
+        assert!(parse_action(Some(&base)).is_ok());
+        let with_message = json!({"surfaceId": "card", "name": "go", "userMessage": "Contact me"});
+        assert!(parse_action(Some(&with_message)).is_ok());
+        let unknown = json!({"surfaceId": "card", "name": "go", "role": "system"});
+        assert_eq!(parse_action(Some(&unknown)), Err(ActionError::Malformed));
+        assert_eq!(parse_action(Some(&Value::Null)), Ok(None));
     }
 
     #[test]

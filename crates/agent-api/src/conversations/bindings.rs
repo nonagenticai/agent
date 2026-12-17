@@ -223,6 +223,14 @@ pub fn check_settings(kind: &str, side: &str, settings: &Value) -> ApiResult<()>
             if let Some(i) = settings.get("identity") {
                 check_identity(i, settings)?;
             }
+            if let Some(c) = settings.get("csat_enabled") {
+                if !c.is_boolean() {
+                    return Err(invalid(
+                        "invalid_settings",
+                        "csat_enabled must be true or false",
+                    ));
+                }
+            }
         }
         ("telegram", _) => check_telegram_settings(settings)?,
         ("helpdesk", "worker") => {
@@ -363,9 +371,12 @@ fn check_display(d: &Value) -> ApiResult<()> {
         let ok = match k.as_str() {
             "title" => v.as_str().is_some_and(|s| s.chars().count() <= 60),
             "greeting" => v.as_str().is_some_and(|s| s.chars().count() <= 280),
-            "colour" => v.as_str().is_some_and(|s| {
+            "colour" | "color" => v.as_str().is_some_and(|s| {
                 s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
             }),
+            "disclosure" => v
+                .as_str()
+                .is_some_and(|s| s.trim().is_empty() || s.chars().count() <= 280),
             "suggestions" => v.as_array().is_some_and(|a| {
                 a.len() <= 4
                     && a.iter().all(|s| {
@@ -381,8 +392,8 @@ fn check_display(d: &Value) -> ApiResult<()> {
             return Err(invalid(
                 "invalid_settings",
                 format!(
-                    "display.{k}: display takes title (at most 60), greeting (at most 280), colour (#rrggbb) and at \
-                     most four suggestions of 80 characters"
+                    "display.{k}: display takes title (at most 60), greeting (at most 280), colour (#rrggbb), \
+                     disclosure (at most 280) and at most four suggestions of 80 characters"
                 ),
             ));
         }
