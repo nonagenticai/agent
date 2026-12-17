@@ -401,8 +401,9 @@ pub fn answer_body(
     question: &str,
     passages: &[Passage],
 ) -> Value {
-    let system = prompt::assemble(&design.into(), channel, Some(passages))
-        .with_task("answer", citations::ANSWER_TASK);
+    let task = prompt::task_with_job_context(citations::ANSWER_TASK, &design.settings);
+    let system =
+        prompt::assemble(&design.into(), channel, Some(passages)).with_task("answer", &task);
     json!({
         "model": model,
         "messages": [system.message(), {"role": "user", "content": question}],

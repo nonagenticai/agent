@@ -42,15 +42,29 @@ impl ToolsetIndex for NoToolset {
 /// capture tools key their idempotency on it, and a model-chosen value would collide across conversations).
 pub const CONVERSATION_ID: &str = "conversation_id";
 
-/// The website attribution inputs the runtime fills from the conversation's `web_chat_session` (never the
-/// model): a CRM capture tool declares them and gets only non-blank stored values.
-pub const ATTRIBUTION_INPUTS: [&str; 6] = [
+/// The website attribution contract a CRM capture tool declares (the six fields `crm_capture_lead` has always
+/// received); a declaration naming every one of these gets the runtime-filled attribution values, never the model's.
+pub const ATTRIBUTION_CONTRACT: [&str; 6] = [
     "origin",
     "landing_page",
     "referrer",
     "utm_source",
     "utm_medium",
     "utm_campaign",
+];
+
+/// The website attribution inputs the runtime fills from the conversation's `web_chat_session` (never the
+/// model): the contract's six plus the two extended UTM parameters, hidden and filled only when the operation
+/// declares them too.
+pub const ATTRIBUTION_INPUTS: [&str; 8] = [
+    "origin",
+    "landing_page",
+    "referrer",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
 ];
 
 /// Declared inputs the runtime always fills, never the model: `customer_email` of `case.create` is the case party's
@@ -64,13 +78,14 @@ pub const RUNTIME_INPUTS: [&str; 2] =
 /// [`ATTRIBUTION_INPUTS`] entry. A partial declaration (`origin` or `utm_source` alone) is that tool's own input,
 /// not session attribution, so it stays model-controlled.
 pub fn declares_attribution(declared: &[String]) -> bool {
-    ATTRIBUTION_INPUTS
+    ATTRIBUTION_CONTRACT
         .iter()
         .all(|a| declared.iter().any(|d| d.as_str() == *a))
 }
 
 /// Insert the non-blank attribution values the tool declares into its canonical input (`origin`, landing page,
-/// referrer and the three campaign UTM inputs); inputs the catalogue does not declare are never added.
+/// referrer, the three campaign UTM inputs and, when declared, `utm_term` / `utm_content`); inputs the catalogue
+/// does not declare are never added.
 pub fn inject_attribution(
     input: &mut Map<String, Value>,
     declared: &[String],
@@ -84,6 +99,8 @@ pub fn inject_attribution(
         ("utm_source", attr.utm_source.as_deref()),
         ("utm_medium", attr.utm_medium.as_deref()),
         ("utm_campaign", attr.utm_campaign.as_deref()),
+        ("utm_term", attr.utm_term.as_deref()),
+        ("utm_content", attr.utm_content.as_deref()),
     ];
     for (key, value) in values {
         if declared.iter().any(|i| i == key)
@@ -614,8 +631,8 @@ mod tests {
             utm_source: Some("newsletter".into()),
             utm_medium: None,
             utm_campaign: Some("launch".into()),
-            utm_term: None,
-            utm_content: None,
+            utm_term: Some("ai agents".into()),
+            utm_content: Some("hero".into()),
         };
         let declared: Vec<String> = [
             "name",
@@ -637,6 +654,16 @@ mod tests {
         assert_eq!(input["utm_source"], "newsletter");
         assert_eq!(input["utm_campaign"], "launch");
         assert!(input.get("utm_medium").is_none());
+        assert!(
+            input.get("utm_term").is_none() && input.get("utm_content").is_none(),
+            "the extended UTM inputs are filled only when the operation declares them"
+        );
+        // an operation declaring all eight gets term and content too
+        let mut full = Map::new();
+        let all: Vec<String> = ATTRIBUTION_INPUTS.iter().map(|s| s.to_string()).collect();
+        inject_attribution(&mut full, &all, Some("https://nonagentic.ai"), &attr);
+        assert_eq!(full["utm_term"], "ai agents");
+        assert_eq!(full["utm_content"], "hero");
         let mut narrow = Map::new();
         inject_attribution(
             &mut narrow,

@@ -2191,12 +2191,14 @@ impl<P: ProcedureSource> Orchestrator<P> {
             .await?;
             tx.commit().await?;
         }
-        // A5: the job's own task prompt, else the audience's default
+        // A5: the job's own task prompt, else the audience's default; the job's `actor`/`stance` settings reach
+        // the answer model too, as they do the qualifier
         let task = design.job_design.roles.system_prompt(&audience);
-        let body = assistant_turn::body_with(
+        let body = assistant_turn::body_with_settings(
             &model.model,
             &prompt,
             &task,
+            &design.settings,
             &assistant_turn::user_message(req, text.as_deref()),
             &state.messages,
             &assistant::tools::specs(&state.tools),

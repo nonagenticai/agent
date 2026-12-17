@@ -1193,7 +1193,18 @@
       if (seen[d.id]) return;
       seen[d.id] = true;
     }
-    receive(d.text, d.kind === "csat_request", d.name, files);
+    var text = d.text;
+    /* A handover notice carries its ETA when the job has a policy; the server text already names it, but an older
+       edge frame with a bare notice still shows the number rather than a vague "a colleague will reply". */
+    if (
+      d.kind === "handover_notice" &&
+      typeof d.eta_minutes === "number" &&
+      d.eta_minutes > 0 &&
+      !/\bminutes?\b/i.test(text)
+    ) {
+      text = (text ? text + " " : "") + "Expect a reply within about " + d.eta_minutes + " minutes.";
+    }
+    receive(text, d.kind === "csat_request", d.name, files, d.citations);
   }
 
   function openEvents() {
@@ -1240,12 +1251,27 @@
               var out = { role: m.role === "customer" || m.role === "user" ? "user" : "assistant", text: m.text };
               var refs = cleanRefs(m.attachments);
               if (refs.length) out.attachments = refs;
+              var cites = cleanCitations(m.citations);
+              if (cites.length) out.citations = cites;
+              if (typeof m.name === "string" && m.name) out.name = m.name.slice(0, 80);
+              if (m.csat) out.csat = true;
               return out;
             })
             .slice(-KEEP);
-          save();
-          render();
         }
+        /* The stored A2UI surfaces replay first, like the stream does on connect, so a reloaded tab paints the
+           cards the visitor had (a surface deleted before the reload is simply absent). */
+        if (j && Array.isArray(j.surfaces) && SURF) {
+          var nextSurfaces = {};
+          for (var si = 0; si < j.surfaces.length; si++) {
+            var sf = j.surfaces[si];
+            if (!sf || typeof sf.surfaceId !== "string" || !sf.surfaceId || !Array.isArray(sf.operations)) continue;
+            SURF.applyEnvelopes(nextSurfaces, sf.operations);
+          }
+          state.surfaces = nextSurfaces;
+        }
+        save();
+        render();
       } else if (res.status === 403 || res.status === 401) {
         /* a refused conversation token, or a session that ended or was blocked: the conversation is over */
         state.conv = null;

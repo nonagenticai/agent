@@ -867,7 +867,7 @@ impl std::fmt::Debug for KnownCustomer {
     }
 }
 
-/// A web chat message's session, admitted ([`admit`]).
+/// A web chat message's session, verified ([`verify`]).
 #[derive(Clone, Debug)]
 pub struct Admitted {
     pub session_id: Uuid,
@@ -875,6 +875,10 @@ pub struct Admitted {
     pub conversation_id: Option<String>,
     /// The known customer of an identified session (from the row); `None` for an anonymous one.
     pub customer: Option<KnownCustomer>,
+    /// The binding's settings (limits, csat, …).
+    pub settings: Value,
+    /// Hex `sha256(salt ‖ client ip)` (already validated).
+    pub ip_hex: String,
 }
 
 /// Block session `sid` (`reason` `rate_limited` | `repeat_text`, for 1 h; a rotated or identity-rotated session stays blocked for good), audited.
@@ -917,15 +921,11 @@ async fn block(
     Ok(())
 }
 
-/// Admit one web chat message on a core binding (called by `inbound` after its body checks and `checked_binding`):
-/// the session (`session_token`, party `wc:<session_id>`), its slide, the limits and the abuse rules. `text` is the
-/// checked message text (only its hash is kept).
-pub async fn admit(
-    st: &AppState,
-    b: &InboundReq,
-    job_key: &str,
-    text: &str,
-) -> ApiResult<Admitted> {
+/// Verify one web chat message's session on a core binding (called by `inbound` after its body checks and
+/// `checked_binding`): the session (`session_token`, party `wc:<session_id>`) is known, of this binding, live, not
+/// blocked, the party matches and an identified session is inside `session_hours`. Read-only and counts nothing, so
+/// the caller can dedupe a retried message ([`meter`]) before any rate window is touched.
+pub async fn verify(st: &AppState, b: &InboundReq) -> ApiResult<Admitted> {
     let token = b
         .session_token
         .as_deref()
@@ -959,15 +959,6 @@ pub async fn admit(
         return Err(session_blocked());
     }
     let conversation_id: Option<String> = row.get("conversation_id");
-    sqlx::query(
-        "UPDATE web_chat_session SET last_seen_at = now(), \
-                expires_at = least(now() + interval '24 hours', created_at + interval '7 days') \
-          WHERE id = $1",
-    )
-    .bind(sid)
-    .execute(&mut *tx)
-    .await
-    .map_err(down)?;
     let settings: Value =
         sqlx::query_scalar("SELECT settings FROM connector_bindings WHERE id = $1")
             .bind(b.binding_id)
@@ -991,10 +982,42 @@ pub async fn admit(
             name: row.get("customer_name"),
         });
     tx.commit().await.map_err(down)?;
-    // the limits: counted outside any transaction, so a refusal still counts. Only the session's own window is abuse
-    // by this session: the shared per-IP and per-binding windows refuse (429) without counting toward its block, so
-    // a busy network or widget cannot get a quiet visitor blocked
-    let limits = Limits::of(&settings);
+    Ok(Admitted {
+        session_id: sid,
+        conversation_id,
+        customer,
+        settings,
+        ip_hex,
+    })
+}
+
+/// Count one NEW web chat message (never a retried `message_id`) against the session's slide, the durable limits
+/// and the abuse rules. `text` is the checked message text (only its hash is kept). The limits are counted outside
+/// any transaction, so a refusal still counts. Only the session's own window is abuse by this session: the shared
+/// per-IP and per-binding windows refuse (429) without counting toward its block, so a busy network or widget cannot
+/// get a quiet visitor blocked.
+pub async fn meter(
+    st: &AppState,
+    b: &InboundReq,
+    a: &Admitted,
+    job_key: &str,
+    text: &str,
+) -> ApiResult<()> {
+    let sid = a.session_id;
+    let mut tx = store::begin_job(&st.db, b.tenant, b.job_id)
+        .await
+        .map_err(closed)?;
+    sqlx::query(
+        "UPDATE web_chat_session SET last_seen_at = now(), \
+                expires_at = least(now() + interval '24 hours', created_at + interval '7 days') \
+          WHERE id = $1",
+    )
+    .bind(sid)
+    .execute(&mut *tx)
+    .await
+    .map_err(down)?;
+    tx.commit().await.map_err(down)?;
+    let limits = Limits::of(&a.settings);
     let windows = [
         (
             format!("wcm:s:{sid}"),
@@ -1003,7 +1026,7 @@ pub async fn admit(
             true,
         ),
         (
-            format!("wcm:ip:{ip_hex}"),
+            format!("wcm:ip:{}", a.ip_hex),
             600,
             limits.msgs_per_ip_10m,
             false,
@@ -1050,11 +1073,7 @@ pub async fn admit(
         block(st, b, job_key, sid, "repeat_text").await?;
         return Err(session_blocked());
     }
-    Ok(Admitted {
-        session_id: sid,
-        conversation_id,
-        customer,
-    })
+    Ok(())
 }
 
 /// One session is one conversation: the first message ties the session to `conversation_id`. `inbound` already swaps

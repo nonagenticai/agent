@@ -1649,8 +1649,15 @@ async fn post(
         });
         crate::turn::publish_message(bus, &place.conversation_id, &data).await;
     }
-    let delivered =
-        staff::notify_customer(st, scope, &place.conversation_id, DeliverKind::Text, text).await;
+    let delivered = staff::notify_customer(
+        st,
+        scope,
+        &place.conversation_id,
+        DeliverKind::Text,
+        text,
+        None,
+    )
+    .await;
     // A retry that found the row already stored must not fire the callback twice.
     if first {
         crate::interaction::webhook::notify_message(

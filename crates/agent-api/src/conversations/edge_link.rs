@@ -66,6 +66,7 @@ impl EdgeLink {
     /// Deliver `text` to the customer conversation `conversation`; the provider's message id on success.
     /// `last_customer_at_ms` is the customer's newest message.
     /// `name` is the staff author's display name on a staff reply (web chat shows it); `None` otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub async fn deliver(
         &self,
         conversation: &ConversationRef,
@@ -74,6 +75,7 @@ impl EdgeLink {
         name: Option<&str>,
         binding_id: Option<Uuid>,
         last_customer_at_ms: Option<i64>,
+        eta_minutes: Option<u32>,
     ) -> Result<String, DeliveryError> {
         self.deliver_with(
             conversation,
@@ -83,6 +85,7 @@ impl EdgeLink {
             &[],
             binding_id,
             last_customer_at_ms,
+            eta_minutes,
         )
         .await
     }
@@ -99,13 +102,14 @@ impl EdgeLink {
         attachments: &[crate::attachments::AttachmentRef],
         binding_id: Option<Uuid>,
         last_customer_at_ms: Option<i64>,
+        eta_minutes: Option<u32>,
     ) -> Result<String, DeliveryError> {
         let body = DeliverReq {
             conversation: conversation.clone(),
             message: DeliverMessage {
                 kind,
                 text: text.to_string(),
-                eta_minutes: None,
+                eta_minutes,
                 name: name.map(str::to_string),
                 attachments: attachments.to_vec(),
             },

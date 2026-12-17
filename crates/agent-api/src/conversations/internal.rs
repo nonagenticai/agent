@@ -343,13 +343,30 @@ async fn inbound_message(
         Some(&b.external_id),
     )
     .await?;
-    // B13 §3: web chat on a core binding needs its session (`session_token`, party `wc:<session_id>`), then the
-    // durable limits and abuse rules; fail closed (503) when the database cannot answer
+    // B13 §3: web chat on a core binding needs its verified session (`session_token`, party `wc:<session_id>`);
+    // its slide, durable limits and abuse rules ([`webchat_sessions::meter`]) are applied only to a NEW message,
+    // never to a retried `message_id`, so dedupe comes before metering (R-03).
     let wc_session = if kind == "web_chat" {
-        Some(super::webchat_sessions::admit(&st, &b, &job_key, &text).await?)
+        Some(super::webchat_sessions::verify(&st, &b).await?)
     } else {
         None
     };
+    if let Some(s) = &wc_session {
+        let retried = match s.conversation_id.as_deref() {
+            Some(conv_id) => {
+                let mut probe = store::begin_job(&st.db, b.tenant, b.job_id).await?;
+                let found = store::retry_state(&mut probe, conv_id, &b.message_id)
+                    .await?
+                    .is_some();
+                probe.commit().await?;
+                found
+            }
+            None => false,
+        };
+        if !retried {
+            super::webchat_sessions::meter(&st, &b, s, &job_key, &text).await?;
+        }
+    }
     let scope = Scope {
         tenant: b.tenant,
         job_id: b.job_id,
@@ -468,12 +485,17 @@ async fn inbound_message(
                 && let Some(item) = open_item.as_ref()
                 && handover::queued_by(&mut tx, item, &b.message_id).await?
             {
+                let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item.id)
+                    .await
+                    .ok()
+                    .flatten();
                 tx.commit().await?;
                 return Ok(Json(InboundResp::Queued {
                     conversation_id: conv.id.clone(),
                     case_id: item.case_id.clone(),
                     item_id: item.id.clone(),
                     notice: true,
+                    eta_minutes,
                 }));
             }
             tx.commit().await?;
@@ -835,6 +857,7 @@ async fn inbound_message(
             case_id: item.case_id,
             item_id: item.id,
             notice: false,
+            eta_minutes: None,
         }));
     }
     if silenced {
@@ -845,6 +868,7 @@ async fn inbound_message(
             case_id,
             item_id: String::new(),
             notice: false,
+            eta_minutes: None,
         }));
     }
     // the customer asks for a person (every other message the agent would answer took the runtime branch above)
@@ -873,8 +897,13 @@ async fn inbound_message(
             .detail("channel", kind),
     )
     .await?;
-    // the notice the edge sends for `notice: true`, in the transcript too (B13)
-    handover::store_notice(&mut tx, b.job_id, &conv.id, &case_id).await?;
+    // the notice the edge sends for `notice: true`, in the transcript too (B13); the ETA comes from the job's
+    // policy/business hours when configured (None stays honest)
+    let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item_id)
+        .await
+        .ok()
+        .flatten();
+    handover::store_notice(&mut tx, b.job_id, &conv.id, &case_id, eta_minutes).await?;
     let item = handover::view(&mut tx, &item_id).await?;
     tx.commit().await?;
     staff::publish(&st, &scope, &conv.id, "message", frame).await;
@@ -892,6 +921,7 @@ async fn inbound_message(
         case_id,
         item_id,
         notice: true,
+        eta_minutes,
     }))
 }
 
@@ -1033,17 +1063,23 @@ fn runtime_resp(conversation_id: &str, o: Outcome) -> InboundResp {
             text: crate::runtime::reply::with_floor(&text),
             citations,
         },
-        Outcome::Queued { case_id, item_id } => InboundResp::Queued {
+        Outcome::Queued {
+            case_id,
+            item_id,
+            eta_minutes,
+        } => InboundResp::Queued {
             conversation_id: conversation_id.to_string(),
             case_id,
             item_id,
             notice: true,
+            eta_minutes,
         },
         Outcome::StaffControl => InboundResp::Queued {
             conversation_id: conversation_id.to_string(),
             case_id: String::new(),
             item_id: String::new(),
             notice: false,
+            eta_minutes: None,
         },
     }
 }
@@ -1386,17 +1422,114 @@ async fn conversation_messages(
     let ids: Vec<Uuid> = msgs.iter().map(|m| m.message_id).collect();
     let mut files =
         super::webchat_attachments::refs_by_message(&mut tx, &conversation_id, &ids).await?;
+    // Citations of the agent replies: `answer_grounding.sources`, raw (the edge filters them to the public shape).
+    let mut citations: std::collections::HashMap<Uuid, Vec<Value>> =
+        std::collections::HashMap::new();
+    // Staff replies name their author by display name (0192 `author_sub` beside `author`): keep only a
+    // customer-facing name, never an email or the Keycloak sub.
+    let mut staff_subs: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
+    if !ids.is_empty() {
+        let rows = sqlx::query(
+            "SELECT message_id, sources FROM answer_grounding WHERE message_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in rows {
+            let sources = r
+                .try_get::<Value, _>("sources")
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            if !sources.is_empty() {
+                citations.insert(r.get::<Uuid, _>("message_id"), sources);
+            }
+        }
+        let rows = sqlx::query(
+            "SELECT message_id, author, COALESCE(author_sub, '') AS author_sub \
+               FROM conversation_message WHERE message_id = ANY($1) AND role = 'staff'",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in rows {
+            let author: String = r.get::<Option<String>, _>("author").unwrap_or_default();
+            let sub: String = r.get("author_sub");
+            let name = staff::customer_facing_name(&author, &sub);
+            if let Some(n) = name {
+                staff_subs.insert(r.get::<Uuid, _>("message_id"), n.to_string());
+            }
+        }
+    }
+    // Latest CSAT request state, and whether the stored prompt still awaits its rating.
+    let csat_row = sqlx::query(
+        "SELECT case_id, state, rating, expires_at <= now() AS expired \
+           FROM case_csat WHERE conversation_id = $1 ORDER BY requested_at DESC LIMIT 1",
+    )
+    .bind(&conversation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (csat_body, csat_prompt) = match csat_row {
+        Some(r) => {
+            let state: String = r.get("state");
+            let expired: bool = r.get("expired");
+            let open = state == "asked" && !expired;
+            (
+                Some(json!({
+                    "case_id": r.get::<String, _>("case_id"),
+                    "state": state,
+                    "rating": r.get::<Option<i16>, _>("rating"),
+                    "open": open,
+                })),
+                open,
+            )
+        }
+        None => (None, false),
+    };
+    // The last stored CSAT prompt (author `csat`, the prompt text) is the one the widget shows buttons under.
+    let csat_prompt_at = if csat_prompt {
+        msgs.iter().rposition(|m| {
+            m.role == "agent"
+                && m.author == super::csat::PROMPT_AUTHOR
+                && m.text == super::csat::PROMPT
+        })
+    } else {
+        None
+    };
+    // The conversation's stored A2UI surfaces (base-first envelopes), oldest first.
+    let surface_rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT surface_id, operations FROM conversation_surface \
+          WHERE conversation_id = $1 ORDER BY updated_at, surface_id",
+    )
+    .bind(&conversation_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let surfaces: Vec<crate::channels::core::StoredSurface> = surface_rows
+        .into_iter()
+        .map(
+            |(surface_id, operations)| crate::channels::core::StoredSurface {
+                surface_id,
+                operations: operations.as_array().cloned().unwrap_or_default(),
+            },
+        )
+        .collect();
     tx.commit().await?;
     Ok(Json(HistoryResp {
         messages: msgs
             .into_iter()
-            .map(|m| HistoryMessage {
+            .enumerate()
+            .map(|(i, m)| HistoryMessage {
                 attachments: files.remove(&m.message_id).unwrap_or_default(),
+                citations: citations.remove(&m.message_id).unwrap_or_default(),
+                name: staff_subs.remove(&m.message_id),
+                csat: csat_prompt_at == Some(i),
                 role: m.role,
                 text: m.text,
                 at_ms: m.at_ms,
             })
             .collect(),
+        surfaces,
+        csat: csat_body,
     }))
 }
 

@@ -1399,12 +1399,28 @@ async fn handle_message(
         };
         return core_message(core, &b, scope, binding_id, wire).await;
     }
+    // R-03: the message id is this route's retry dedupe key. In the in-process (no-core) path a retried POST must
+    // return the accepted outcome without running (and metering) the turn a second time.
+    let dedupe_key = format!(
+        "{}:{}",
+        b.widget_key,
+        b.message_id.as_deref().unwrap_or_default()
+    );
+    if !st.dedupe.first_time(ChannelKind::WebChat, &dedupe_key) {
+        if let Some(outcome) = st.dedupe.recall(ChannelKind::WebChat, &dedupe_key) {
+            return Json(outcome).into_response();
+        }
+        return Json(json!({"status": "duplicate", "text": null})).into_response();
+    }
     let mut input = Vec::with_capacity(b.messages.len());
     for m in b.messages {
         let role = match m.role.as_str() {
             "user" => Role::User,
             "assistant" => Role::Assistant,
-            _ => return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_messages"),
+            _ => {
+                st.dedupe.forget(ChannelKind::WebChat, &dedupe_key);
+                return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_messages");
+            }
         };
         if !m.text.trim().is_empty() {
             input.push(Message::text(role, m.text));
@@ -1423,13 +1439,23 @@ async fn handle_message(
             Err(ApiError::TooLarge(..)) if req.input.len() > 1 => {
                 req.input.remove(0);
             }
-            Err(e) => return e.into_response(),
+            Err(e) => {
+                st.dedupe.forget(ChannelKind::WebChat, &dedupe_key);
+                return e.into_response();
+            }
         }
     }
     metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
     let events = st.backend.respond(req);
     if b.stream {
-        return stream_answer(events, st.answer_deadline);
+        return stream_answer_recorded(
+            events,
+            st.answer_deadline,
+            Some(StreamRecord {
+                dedupe: st.dedupe.clone(),
+                key: dedupe_key,
+            }),
+        );
     }
     match tokio::time::timeout(st.answer_deadline, collect(events)).await {
         Ok(Ok(r)) => {
@@ -1442,15 +1468,19 @@ async fn handle_message(
             if !citations.is_empty() {
                 body["citations"] = json!(citations);
             }
+            st.dedupe
+                .remember(ChannelKind::WebChat, &dedupe_key, body.clone());
             Json(body).into_response()
         }
         Ok(Err(e)) => {
+            st.dedupe.forget(ChannelKind::WebChat, &dedupe_key);
             let code = public_code(&e);
             tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
             let (status, _) = ApiError::from(e).status_and_code();
             error(status, code)
         }
         Err(_) => {
+            st.dedupe.forget(ChannelKind::WebChat, &dedupe_key);
             tracing::warn!(channel = CHANNEL, "channel_answer_timeout");
             error(StatusCode::GATEWAY_TIMEOUT, "timeout")
         }
@@ -1552,7 +1582,6 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
         accept_only: false,
         attachments: t.attachments,
     };
-    metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
     let mut kind: Option<&'static str> = None;
     let (status, text, conversation_id, citations) = match core.webchat_inbound(&req).await {
         Ok(InboundResp::Answered {
@@ -1564,11 +1593,12 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
         Ok(InboundResp::Queued {
             conversation_id,
             notice,
+            eta_minutes,
             ..
         }) => (
             "queued",
             notice
-                .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes: None }))
+                .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes }))
                 .flatten(),
             Some(conversation_id),
             Vec::new(),
@@ -1618,6 +1648,10 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
             return Err(error(StatusCode::BAD_GATEWAY, "upstream_error"));
         }
     };
+    // R-03: a retried message (`duplicate`) did not run a turn again and is not counted as a new message.
+    if status != "duplicate" {
+        metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
+    }
     Ok(TurnDone {
         status,
         text,
@@ -2457,6 +2491,24 @@ async fn history(
         Ok(h) => {
             // a reloaded tab learns the admin's current customer-files switch here (it has no session open to read it from)
             let mut body = serde_json::to_value(&h).unwrap_or_else(|_| json!({}));
+            // citations are filtered here, at the edge: answer_grounding keeps excerpts and store identifiers that
+            // must never reach a visitor
+            if let Some(msgs) = body
+                .get_mut("messages")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for m in msgs {
+                    let Some(o) = m.as_object_mut() else { continue };
+                    let Some(raw) = o.remove("citations") else {
+                        continue;
+                    };
+                    let raw = raw.as_array().cloned().unwrap_or_default();
+                    let public = public_citations(&raw);
+                    if !public.is_empty() {
+                        o.insert("citations".into(), json!(public));
+                    }
+                }
+            }
             if let Some(o) = body.as_object_mut() {
                 o.insert("attachments".into(), json!(customer_files));
             }
@@ -2515,50 +2567,87 @@ fn error_event(code: &'static str) -> Event {
         .data(json!({"code": code}).to_string())
 }
 
+/// What to remember when a streamed answer finishes: the accepted outcome keyed by the request's dedupe key, so a
+/// retried POST returns it instead of running the turn again (R-03).
+#[derive(Clone)]
+struct StreamRecord {
+    dedupe: std::sync::Arc<crate::channels::memory::Dedupe>,
+    key: String,
+}
+
 /// SSE: `delta` `{text}` …, then `done`; the `done` frame carries `{"citations":[…]}` when the answer cited sources
 /// (title + `provenance.source_url`), else `{}`; or one `error` `{code}`. The deadline bounds the whole answer.
 fn stream_answer(
     events: BoxStream<'static, Result<BackendEvent, BackendError>>,
     deadline: Duration,
 ) -> Response {
+    stream_answer_recorded(events, deadline, None)
+}
+
+fn stream_answer_recorded(
+    events: BoxStream<'static, Result<BackendEvent, BackendError>>,
+    deadline: Duration,
+    record: Option<StreamRecord>,
+) -> Response {
     let until = tokio::time::Instant::now() + deadline;
-    let frames = stream::unfold(Some(events), move |state| async move {
-        let mut events = state?;
-        loop {
-            match tokio::time::timeout_at(until, events.next()).await {
-                Err(_) => {
-                    tracing::warn!(channel = CHANNEL, "channel_answer_timeout");
-                    return Some((error_event("timeout"), None));
-                }
-                Ok(None) => return Some((error_event("upstream_error"), None)),
-                Ok(Some(Err(e))) => {
-                    let code = public_code(&e);
-                    tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
-                    return Some((error_event(code), None));
-                }
-                Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
-                    // Filter through `public_citations` before deciding emptiness: a source with a title but no
-                    // followable URL still names a document, so only a source with neither a title nor an
-                    // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
-                    // "nothing survives" is the empty frame `{}`.
-                    let public = public_citations(&citations);
-                    let data = if public.is_empty() {
-                        "{}".to_string()
-                    } else {
-                        json!({ "citations": public }).to_string()
-                    };
-                    return Some((Event::default().event("done").data(data), None));
-                }
-                Ok(Some(Ok(BackendEvent::Delta(t)))) if t.is_empty() => continue,
-                Ok(Some(Ok(BackendEvent::Delta(t)))) => {
-                    let e = Event::default()
-                        .event("delta")
-                        .data(json!({"text": t}).to_string());
-                    return Some((e, Some(events)));
+    let frames = stream::unfold(
+        Some((events, String::new(), record)),
+        move |state| async move {
+            let (mut events, mut acc, record) = state?;
+            loop {
+                let forget = |record: &Option<StreamRecord>| {
+                    if let Some(r) = record {
+                        r.dedupe.forget(ChannelKind::WebChat, &r.key);
+                    }
+                };
+                match tokio::time::timeout_at(until, events.next()).await {
+                    Err(_) => {
+                        forget(&record);
+                        tracing::warn!(channel = CHANNEL, "channel_answer_timeout");
+                        return Some((error_event("timeout"), None));
+                    }
+                    Ok(None) => {
+                        forget(&record);
+                        return Some((error_event("upstream_error"), None));
+                    }
+                    Ok(Some(Err(e))) => {
+                        forget(&record);
+                        let code = public_code(&e);
+                        tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
+                        return Some((error_event(code), None));
+                    }
+                    Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
+                        // Filter through `public_citations` before deciding emptiness: a source with a title but no
+                        // followable URL still names a document, so only a source with neither a title nor an
+                        // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
+                        // "nothing survives" is the empty frame `{}`.
+                        let public = public_citations(&citations);
+                        if let Some(r) = &record {
+                            let mut body = json!({"status": "answered", "text": acc});
+                            if !public.is_empty() {
+                                body["citations"] = json!(public.clone());
+                            }
+                            r.dedupe.remember(ChannelKind::WebChat, &r.key, body);
+                        }
+                        let data = if public.is_empty() {
+                            "{}".to_string()
+                        } else {
+                            json!({ "citations": public }).to_string()
+                        };
+                        return Some((Event::default().event("done").data(data), None));
+                    }
+                    Ok(Some(Ok(BackendEvent::Delta(t)))) if t.is_empty() => continue,
+                    Ok(Some(Ok(BackendEvent::Delta(t)))) => {
+                        acc.push_str(&t);
+                        let e = Event::default()
+                            .event("delta")
+                            .data(json!({"text": t}).to_string());
+                        return Some((e, Some((events, acc, record))));
+                    }
                 }
             }
-        }
-    });
+        },
+    );
     Sse::new(frames.map(Ok::<_, Infallible>))
         .keep_alive(KeepAlive::default())
         .into_response()
