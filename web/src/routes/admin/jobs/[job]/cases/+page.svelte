@@ -8,9 +8,9 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { session } from '$lib/auth/session.svelte';
-	import { writeAttrs } from '$lib/auth/roles';
-	import { SUPPORT_ROLES_NOTE } from '$lib/runtime/support-D55';
+	import { WORK_HINT, workAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
 	import { setQuery } from '$lib/query';
 	import { jobPath } from '$lib/scope';
@@ -183,8 +183,8 @@
 						: ''}
 				</span>
 			</header>
-			{#if people.length && writeAttrs(session, 'support_agent').disabled}
-				<p class="muted small" data-testid="support-roles-note">{SUPPORT_ROLES_NOTE}</p>
+			{#if people.length && workAttrs(session).disabled}
+				<p class="muted small" data-testid="support-roles-note">{WORK_HINT}</p>
 			{/if}
 			{#if people.length}
 				<ol class="j19-people list-plain">
@@ -311,7 +311,7 @@
 						: ' (no unpublished changes)'}
 				</span>
 				<span class="j19-runs-links">
-					<a href="/chat">Test in test chat</a>
+					<a href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 					<a href={href('/release')}>Review &amp; publish</a>
 				</span>
 			</p>
