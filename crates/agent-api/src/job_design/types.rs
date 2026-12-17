@@ -260,6 +260,7 @@ pub enum HistoryAction {
     Create,
     Approve,
     Transition,
+    Update,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -364,6 +365,22 @@ pub struct ProcedureVersionInput {
     #[serde(default)]
     pub tool_requirements: Vec<String>,
     /// T7a: stored verbatim, never parsed.
+    #[serde(default)]
+    pub pddl_domain: Option<String>,
+}
+
+/// `PUT /api/jobs/{job}/procedures/{name}/versions/{v}` (`job_designer`, DRAFT/CANARY tenant versions only): the
+/// same body as [`ProcedureVersionInput`] without the name and version the path already names.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcedureVersionEdit {
+    pub context_space: String,
+    pub description: String,
+    pub steps: Vec<ProcedureStep>,
+    #[serde(default)]
+    pub success_criteria: Vec<Condition>,
+    #[serde(default)]
+    pub tool_requirements: Vec<String>,
     #[serde(default)]
     pub pddl_domain: Option<String>,
 }

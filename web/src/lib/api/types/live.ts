@@ -56,6 +56,10 @@ export interface TestReadiness {
 /**
  * One chat event on this app's SSE stream (`event: chat`). Only the agent reply that opened a case carries `case_id`. Agent
  * replies also carry their grounding (`citations`/`sources`, faq_ask shape — see types/grounding).
+ *
+ * Web presence: a `surface` frame (`kind: 'surface'`) is not a text line — its `surface` holds the cumulative A2UI
+ * envelopes the chat renders with the shared surface renderer. Its `message_id` is the stable frame id
+ * (`srf_<surfaceId>`), so a re-shown template updates the same surface.
  */
 export interface ChatEvent extends AnswerGrounding {
 	conversation_id: string;
@@ -69,6 +73,25 @@ export interface ChatEvent extends AnswerGrounding {
 	at_ms: number;
 	/** L2 (staff test chat only): how the agent reached this reply, and where the other design would differ. */
 	trace?: ReplyTrace;
+	/** A2UI surface frame (web presence): `surface` holds the cumulative envelopes; it renders as a card, not a line. */
+	kind?: 'surface';
+	surface?: unknown[];
+}
+
+/** One A2UI card action the staff test chat posts back (`action` of `sendChatMessage`). */
+export interface ChatSurfaceAction {
+	surfaceId: string;
+	name: string;
+	sourceComponentId?: string;
+	context?: Record<string, unknown>;
+	timestamp?: string;
+	userMessage?: string;
+}
+
+/** One stored A2UI surface of a conversation (`Conversation.surfaces`, oldest first). */
+export interface ConversationSurface {
+	surfaceId: string;
+	operations: unknown[];
 }
 
 // ---- L2 reasoning trail + test cases (D54 TEST step) --------------------------------------------------------------
@@ -221,6 +244,8 @@ export interface Conversation {
 	case_ids: string[];
 	/** F-13 (B4 T16b): the conversation's latest rating request (agent-api `csat::latest`), null when none. */
 	csat_request?: CsatRequest | null;
+	/** Web presence: A2UI surfaces the conversation stored, so a reload paints the cards again. */
+	surfaces?: ConversationSurface[];
 }
 
 /**

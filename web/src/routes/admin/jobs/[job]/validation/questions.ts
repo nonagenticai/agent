@@ -2,6 +2,14 @@
 import { ApiError } from '$lib/api/errors';
 import type { ValidationQuestionPatch, ValidationRow } from '$lib/api/types/journey';
 
+/** The release cut a `?release=<id>` deep link selects: that release's cut, else the newest cut (first item). */
+export function cutForRelease<T extends { release: { id: string } }>(
+	cuts: T[],
+	releaseId: string | null | undefined,
+): T | undefined {
+	return cuts.find((c) => c.release.id === releaseId) ?? cuts[0];
+}
+
 /** The verdict counts the release cut shows: pass / rejected / pending, and how many rejections cite a citation. */
 export interface VerdictCounts {
 	pass: number;

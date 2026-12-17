@@ -12,6 +12,10 @@
 //!   right after the message is stored; the reply arrives on `GET …/conversations/{id}/events`. 422 `empty_message` /
 //!   `message_too_long`; 409 `conversation_ended`; 409 `conversation_busy` (nothing stored) while a turn runs. The
 //!   send goes through the one channel-agnostic path, crate::turn::accept_customer_message.
+//! - Web presence: the same route with `action` (`{surfaceId, name, sourceComponentId?, context?, timestamp?}`) is an
+//!   A2UI card Button's click: validated against the surface THIS conversation stored (the same
+//!   `parse_action`/`validate_action` the webchat edge applies) and carried into the turn as its action prompt; a
+//!   present-but-wrong action is 422 `a2ui_action_malformed` / `unknown_surface_action`, never a text turn.
 //! - The same path with a `kind` in the body (`{kind: "reply" | "note", text, client_msg_id}`) is the Staff Workspace
 //!   Send (SW T3, crate::conversations::routes::send_message) on any channel's conversation; it checks its own role by
 //!   kind.
@@ -247,6 +251,22 @@ struct SendBody {
     /// SW-9: ids of uploaded attachments a reply carries (at most 5).
     #[serde(default)]
     attachments: Vec<Uuid>,
+    /// Web presence: an A2UI card action (`{surfaceId, name, sourceComponentId?, context?, timestamp?}`) a surface
+    /// Button sent. Validated against the conversation's stored surface; absent on a plain text message.
+    #[serde(default)]
+    action: Option<Value>,
+}
+
+/// 422 with the A2UI action error's own wire code (the same codes the webchat edge answers).
+fn action_refusal(e: crate::interaction::ActionError) -> ApiError {
+    let message = match e {
+        crate::interaction::ActionError::Malformed => "The surface action is not valid.",
+        crate::interaction::ActionError::UnknownSurface
+        | crate::interaction::ActionError::UnknownAction => {
+            "This conversation's surface does not declare that action."
+        }
+    };
+    ApiError::Unprocessable(e.code(), message.into())
 }
 
 /// `sendChatMessage`: 202 once the message is stored and queued; the turn runs after the answer. With a `kind`: the
@@ -269,20 +289,36 @@ async fn send_chat_message(
         )
         .await;
     }
-    store::require_clean([b.text.as_str()])?;
-    let text = b.text.trim();
-    if text.is_empty() {
-        return Err(ApiError::Unprocessable(
-            "empty_message",
-            "Type a message first.".into(),
-        ));
-    }
-    if text.chars().count() > MAX_CHAT_TEXT {
-        return Err(ApiError::Unprocessable(
-            "message_too_long",
-            "Messages are at most 2,000 characters.".into(),
-        ));
-    }
+    // Web presence: a card's Button action is a turn of its own (the webchat edge's action path). A present-but-wrong
+    // action is refused here, never turned into a text turn that looks like a click happened.
+    let action = match b.action.as_ref().filter(|v| !v.is_null()) {
+        Some(raw) => match crate::interaction::a2ui::parse_action(Some(raw)) {
+            Ok(Some(action)) => Some(action),
+            Ok(None) => None,
+            Err(e) => return Err(action_refusal(e)),
+        },
+        None => None,
+    };
+    let text = match action.as_ref() {
+        Some(_) => String::new(),
+        None => {
+            store::require_clean([b.text.as_str()])?;
+            let text = b.text.trim();
+            if text.is_empty() {
+                return Err(ApiError::Unprocessable(
+                    "empty_message",
+                    "Type a message first.".into(),
+                ));
+            }
+            if text.chars().count() > MAX_CHAT_TEXT {
+                return Err(ApiError::Unprocessable(
+                    "message_too_long",
+                    "Messages are at most 2,000 characters.".into(),
+                ));
+            }
+            text.to_string()
+        }
+    };
     // The transaction is the tenant/job scope: `j.begin` sets the RLS GUCs, so this single read
     // is not "just a SELECT" — a bare pool connection sees no rows and answers 404.
     let conv = {
@@ -298,6 +334,30 @@ async fn send_chat_message(
             "No such conversation in this job.".into(),
         ));
     }
+    // A card action is validated against the surface THIS conversation stored (the store is populated by
+    // `surface.show` before its frame ships); the turn carries the action prompt the model reads.
+    let text = match action.as_ref() {
+        Some(action) => {
+            let stored = crate::conversations::surface::load_one(
+                &st,
+                j.t.tenant,
+                j.job_id,
+                &id,
+                &action.surface_id,
+            )
+            .await?;
+            let Some(surface) = stored else {
+                return Err(action_refusal(
+                    crate::interaction::ActionError::UnknownSurface,
+                ));
+            };
+            if let Err(e) = crate::interaction::a2ui::validate_action(action, &surface.operations) {
+                return Err(action_refusal(e));
+            }
+            crate::interaction::a2ui::action_prompt(action)
+        }
+        None => text,
+    };
     if conv.env == "test" {
         warm_draft(&st, &j).await;
     }
@@ -314,7 +374,7 @@ async fn send_chat_message(
             conv: &conv,
             author: &author,
             actor: j.t.actor(),
-            text,
+            text: &text,
             external_id: None,
         },
         turn::AuthorRole::User,

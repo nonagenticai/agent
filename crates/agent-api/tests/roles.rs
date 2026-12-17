@@ -563,9 +563,14 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/ontology/relations",
         "job_designer",
     ),
-    // B5 T7 (J12): createProcedureVersion, approveProcedure, setProcedureStatus (BY_BODY: → PUBLISHED is
-    // release_manager's; an observer is refused job_designer)
+    // B5 T7 (J12): createProcedureVersion, updateProcedureVersion, approveProcedure, setProcedureStatus (BY_BODY:
+    // → PUBLISHED is release_manager's; an observer is refused job_designer)
     ("POST", "/api/jobs/{job}/procedures", "job_designer"),
+    (
+        "PUT",
+        "/api/jobs/{job}/procedures/{name}/versions/{v}",
+        "job_designer",
+    ),
     (
         "POST",
         "/api/jobs/{job}/procedures/{name}/versions/{v}/approve",
