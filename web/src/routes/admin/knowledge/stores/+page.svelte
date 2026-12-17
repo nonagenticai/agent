@@ -275,10 +275,14 @@
 	<ol class="t7-flow" aria-label="How knowledge reaches the agent" data-testid="t7-flow">
 		<li class="t7-hop" class:bad={sum.gapKinds.length > 0}>
 			<span class="label">1 · Job needs</span>
-			<b>{sum.required} required kinds</b>
+			<b>{job.empty ? '—' : `${sum.required} required kinds`}</b>
 			<span class="muted">
-				{sum.requiredCovered} covered{sum.gapKinds.length ? ` · ${sum.gapKinds.length} missing` : ''} ·
-				{#if job.empty}<a href={JOBS_HREF}>{jobLabel}</a>{:else}<a href={kindsHref}>{jobLabel}</a>{/if}
+				{#if job.empty}
+					<a href={JOBS_HREF}>{jobLabel}</a>
+				{:else}
+					{sum.requiredCovered} covered{sum.gapKinds.length ? ` · ${sum.gapKinds.length} missing` : ''} ·
+					<a href={kindsHref}>{jobLabel}</a>
+				{/if}
 			</span>
 		</li>
 		<li class="t7-hop">

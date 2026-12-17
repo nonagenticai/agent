@@ -254,13 +254,15 @@
 		<span>each operation of the job → one system</span>
 	</li>
 	<li>
-		<b>{jobLabel}</b>
+		<b>{job.empty ? 'An agent/job' : jobLabel}</b>
 		<span>can act when every required operation is ready</span>
 	</li>
 </ol>
 
 <Card
-	title="Can {jobLabel} do its job on your systems?"
+	title={job.empty
+		? 'Can an agent do its job on your systems?'
+		: `Can ${jobLabel} do its job on your systems?`}
 	sub="Every operation the job requires, resolved per environment to the system it is routed to. Ready = routed to a healthy, non-stub system with a green contract test (or served by the agent itself)."
 >
 	{#snippet actions()}
