@@ -420,6 +420,19 @@ pub fn missing_role(r: Role) -> ApiError {
         .with("missing_role", r.key())
 }
 
+/// 403 `forbidden` for a write any of `roles` may make: `missing_role` is the first role (the route's §R.1 entry,
+/// which existing clients read), `allowed_roles` lists every accepted role, and the message names each role.
+pub fn missing_any_role(roles: &[Role]) -> ApiError {
+    let first = roles.first().copied().unwrap_or(Role::SupportAgent);
+    let keys: Vec<&'static str> = roles.iter().map(|r| r.key()).collect();
+    ApiError::Forbidden(
+        "forbidden",
+        format!("this needs one of the {} roles", keys.join(" or ")),
+    )
+    .with("missing_role", first.key())
+    .with("allowed_roles", serde_json::json!(keys))
+}
+
 /// The role markers of [`Requires`] / [`JobRequires`]: one zero-sized type per [`Role`].
 pub mod role {
     use crate::auth::Role;

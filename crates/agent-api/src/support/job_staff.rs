@@ -24,7 +24,7 @@ use crate::auth::{CONVERSATION_WORKERS_SQL, Role, RoleSet};
 use crate::conversations::store;
 use crate::error::{ApiError, ApiJson, ApiResult};
 use crate::state::AppState;
-use crate::tenancy::{JobCtx, JobMember, missing_role};
+use crate::tenancy::{JobCtx, JobMember, missing_any_role};
 
 /// SQL predicate: job `{job}` (an expression naming `jobs.id`/`conversation.job_id` with `tenant_id` expression
 /// `{tenant}`) has an empty team or has `{sub}` (a bind or column) on it.
@@ -259,7 +259,7 @@ pub async fn put_staff(
     ApiJson(raw): ApiJson<Value>,
 ) -> ApiResult<Json<Value>> {
     if !can_edit(&j) {
-        return Err(missing_role(Role::SupportManager));
+        return Err(missing_any_role(&[Role::SupportManager, Role::TenantAdmin]));
     }
     let b: StaffBody = serde_json::from_value(raw).map_err(|e| {
         ApiError::BadRequest(

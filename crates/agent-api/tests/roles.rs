@@ -829,6 +829,8 @@ const ANY_OF: &[(&str, &str)] = &[
     ("PUT", "/api/support/routing"),
     // D125: a job's staff team and routing, tenant_admin or support_manager
     ("PUT", "/api/jobs/{job}/staff"),
+    // D88 + D125: the handover SLA/hours policy, tenant_admin or support_manager
+    ("PUT", "/api/jobs/{job}/handover/policy"),
     // D126: a job's channel bindings, tenant_admin or integrations_manager (an observer is refused with
     // integrations_manager)
     ("POST", "/api/jobs/{job}/channel-bindings"),
@@ -1092,6 +1094,23 @@ async fn roles_check_rejects_unknown_and_duplicate() {
             .iter()
             .all(|r| !r["description"].as_str().unwrap().is_empty())
     );
+    assert_eq!(
+        b[0]["implies"],
+        json!([
+            "job_designer",
+            "release_manager",
+            "knowledge_manager",
+            "integrations_manager"
+        ])
+    );
+    let mgr = b
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "support_manager")
+        .unwrap();
+    assert_eq!(mgr["implies"], json!(["support_agent"]));
+    assert_eq!(b[1]["implies"], json!([]));
 }
 
 #[tokio::test]
