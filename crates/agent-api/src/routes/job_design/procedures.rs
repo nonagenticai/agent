@@ -8,6 +8,7 @@
 //! | procedures | `GET /api/jobs/{job}/procedures` | member | — |
 //! | procedureVersions | `GET /api/jobs/{job}/procedures/{name}` | member | — |
 //! | createProcedureVersion | `POST /api/jobs/{job}/procedures` | job_designer | `procedure` |
+//! | updateProcedureVersion | `PUT /api/jobs/{job}/procedures/{name}/versions/{v}` | job_designer | `procedure` |
 //! | approveProcedure | `POST …/procedures/{name}/versions/{v}/approve` | release_manager | `procedure` |
 //! | setProcedureStatus | `POST …/procedures/{name}/versions/{v}/status` `{to}` | job_designer; → PUBLISHED: release_manager | `procedure` |
 //!
@@ -30,7 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -47,7 +48,7 @@ use crate::job_design::context_space::{self, EffSpace};
 use crate::job_design::keys::is_snake_name;
 use crate::job_design::types::{
     CatalogueOperation, Condition, ContextSpace, HistoryAction, Origin, Paged,
-    ProcedureHistoryEntry, ProcedureStep, ProcedureTestRun, ProcedureVersion,
+    ProcedureHistoryEntry, ProcedureStep, ProcedureTestRun, ProcedureVersion, ProcedureVersionEdit,
     ProcedureVersionInput, ProcedureView, TestRunOutcome, VersionStatus,
 };
 use crate::job_design::{catalogue_with_builtins, grant_allows, op_label};
@@ -63,6 +64,10 @@ pub fn routes() -> Router<AppState> {
             get(procedures).post(create_procedure_version),
         )
         .route("/api/jobs/{job}/procedures/{name}", get(procedure_versions))
+        .route(
+            "/api/jobs/{job}/procedures/{name}/versions/{v}",
+            put(update_procedure_version),
+        )
         .route(
             "/api/jobs/{job}/procedures/{name}/versions/{v}/approve",
             post(approve_procedure),
@@ -885,6 +890,58 @@ async fn insert_history(c: &mut PgConnection, h: Hist<'_>) -> ApiResult<()> {
     Ok(())
 }
 
+/// Validate a version's body against the job's draft bases and normalise its steps (shared by create and edit):
+/// the space exists, the steps name catalogue operations (their numbering, modality, side effect and identity
+/// level come from the catalogue), and roles, caps, conditions, tool requirements and PDDL are checked.
+#[allow(clippy::too_many_arguments)]
+fn prepare_version(
+    bases: &Bases,
+    spaces: &[EffSpace],
+    context_space: &str,
+    steps_in: Vec<ProcedureStep>,
+    success_criteria: &[Condition],
+    tool_requirements_in: Vec<String>,
+    pddl_domain: Option<&str>,
+) -> ApiResult<(Vec<ProcedureStep>, Vec<String>)> {
+    if !spaces.iter().any(|s| s.key == context_space) {
+        return Err(ApiError::Unprocessable(
+            "unknown_context_space",
+            format!("No context space {context_space}."),
+        ));
+    }
+    if steps_in.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "invalid_steps",
+            "A procedure needs at least one step.".into(),
+        ));
+    }
+    let catalogue = catalogue_with_builtins(&bases.operations);
+    let mut steps = Vec::with_capacity(steps_in.len());
+    for (n, s) in steps_in.into_iter().enumerate() {
+        let Some(cat) = catalogue_op(&catalogue, &s.operation, s.variant.as_deref()) else {
+            return Err(ApiError::Unprocessable(
+                "unknown_operation",
+                "Every step names an operation from the catalogue.".into(),
+            ));
+        };
+        steps.push(ProcedureStep {
+            step_number: u32::try_from(n + 1).unwrap_or(u32::MAX),
+            modality: cat.modality,
+            side_effect: cat.side_effect,
+            identity_level: cat.identity_level.clone(),
+            confirm_back: cat.side_effect != agent_model::kinds::catalog::SideEffect::R,
+            ..s
+        });
+    }
+    // T7a (F-15, F-20): roles, caps, conditions, success criteria, tool requirements, PDDL
+    let roles: Vec<&str> = bases.agent_roles.iter().map(|r| r.key.as_str()).collect();
+    check_steps(&steps, &roles)?;
+    check_conditions(&steps, success_criteria)?;
+    let tool_requirements = check_tool_requirements(&catalogue, tool_requirements_in)?;
+    check_pddl(pddl_domain)?;
+    Ok((steps, tool_requirements))
+}
+
 /// The new DRAFT version and its `create` history row (the `mutate` of the tracked write).
 async fn insert_version(c: &mut PgConnection, job: Uuid, v: Ver, actor: String) -> ApiResult<()> {
     let steps = serde_json::to_value(&v.steps)
@@ -981,36 +1038,15 @@ async fn create_procedure_version(
             ),
         ));
     }
-    if i.steps.is_empty() {
-        return Err(ApiError::Unprocessable(
-            "invalid_steps",
-            "A procedure needs at least one step.".into(),
-        ));
-    }
-    let catalogue = catalogue_with_builtins(&bases.operations);
-    let mut steps = Vec::with_capacity(i.steps.len());
-    for (n, s) in i.steps.into_iter().enumerate() {
-        let Some(cat) = catalogue_op(&catalogue, &s.operation, s.variant.as_deref()) else {
-            return Err(ApiError::Unprocessable(
-                "unknown_operation",
-                "Every step names an operation from the catalogue.".into(),
-            ));
-        };
-        steps.push(ProcedureStep {
-            step_number: u32::try_from(n + 1).unwrap_or(u32::MAX),
-            modality: cat.modality,
-            side_effect: cat.side_effect,
-            identity_level: cat.identity_level.clone(),
-            confirm_back: cat.side_effect != agent_model::kinds::catalog::SideEffect::R,
-            ..s
-        });
-    }
-    // T7a (F-15, F-20): roles, caps, conditions, success criteria, tool requirements, PDDL
-    let roles: Vec<&str> = bases.agent_roles.iter().map(|r| r.key.as_str()).collect();
-    check_steps(&steps, &roles)?;
-    check_conditions(&steps, &i.success_criteria)?;
-    let tool_requirements = check_tool_requirements(&catalogue, i.tool_requirements)?;
-    check_pddl(i.pddl_domain.as_deref())?;
+    let (steps, tool_requirements) = prepare_version(
+        &bases,
+        &spaces,
+        &i.context_space,
+        i.steps,
+        &i.success_criteria,
+        i.tool_requirements,
+        i.pddl_domain.as_deref(),
+    )?;
     let actor = j.t.caller.sub.clone();
     let v = Ver {
         name: i.name.clone(),
@@ -1041,6 +1077,134 @@ async fn create_procedure_version(
     .await?;
     let d = load(&mut tx, &st, &j).await?;
     let out = d.view_of(&i.name, version)?;
+    tx.commit().await?;
+    Ok(Json(out))
+}
+
+// ---- updateProcedureVersion ---------------------------------------------------------------------------------------
+
+/// One edited tenant version, as the tracked write's mutate takes it.
+struct EditedVersion {
+    job: Uuid,
+    name: String,
+    version: u32,
+    context_space: String,
+    description: String,
+    steps: Vec<ProcedureStep>,
+    success_criteria: Vec<Condition>,
+    tool_requirements: Vec<String>,
+    pddl_domain: Option<String>,
+    actor: String,
+}
+
+/// Write the edited body over a tenant version and append its `update` history row (the `mutate` of the tracked
+/// write).
+async fn update_version_row(c: &mut PgConnection, e: EditedVersion) -> ApiResult<()> {
+    let steps = serde_json::to_value(&e.steps)
+        .map_err(|err| internal(format!("procedure steps do not encode: {err}")))?;
+    let success = serde_json::to_value(&e.success_criteria)
+        .map_err(|err| internal(format!("procedure success criteria do not encode: {err}")))?;
+    let done = sqlx::query(
+        "UPDATE procedure_version \
+            SET context_space = $4, description = $5, steps = $6, success_criteria = $7, \
+                tool_requirements = $8, pddl_domain = $9, updated_at = clock_timestamp() \
+          WHERE job_id = $1 AND name = $2 AND version = $3",
+    )
+    .bind(e.job)
+    .bind(&e.name)
+    .bind(i32::try_from(e.version).unwrap_or(i32::MAX))
+    .bind(&e.context_space)
+    .bind(&e.description)
+    .bind(&steps)
+    .bind(&success)
+    .bind(&e.tool_requirements)
+    .bind(&e.pddl_domain)
+    .execute(&mut *c)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(not_found(&e.name, &e.version.to_string()));
+    }
+    insert_history(
+        &mut *c,
+        Hist {
+            name: &e.name,
+            version: e.version,
+            actor: &e.actor,
+            action: "update",
+            from: None,
+            to: None,
+            ok: true,
+            reason: None,
+        },
+    )
+    .await
+}
+
+/// `updateProcedureVersion`: edit an existing tenant DRAFT or CANARY version in place. Base versions and versions
+/// that are already PUBLISHED/ARCHIVED/DISCARDED are refused (409); the edit is one tracked draft write (ledger +
+/// audit `job.draft_change`) and one `update` history row.
+async fn update_procedure_version(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, name, v)): ApiPath<(String, String, String)>,
+    ApiJson(raw): ApiJson<Value>,
+) -> ApiResult<Json<ProcedureView>> {
+    let i: ProcedureVersionEdit = body(raw)?;
+    let jr = job_ref(&j);
+    let mut tx = j.begin(&st.db).await?;
+    lock_job(&mut tx, jr.id).await?;
+    let (p, bases, spaces) = find_version(&mut tx, &st, &jr, &name, &v).await?;
+    if p.origin == Origin::Base {
+        return Err(ApiError::Conflict(
+            "base_version",
+            "Base versions change with a template release. Start a tenant version from it.".into(),
+        ));
+    }
+    if !matches!(p.status, VersionStatus::Draft | VersionStatus::Canary) {
+        return Err(ApiError::Conflict(
+            "not_editable",
+            format!(
+                "{}@{} is {}; only a DRAFT or CANARY version can be edited.",
+                name,
+                p.version,
+                status_text(p.status)
+            ),
+        ));
+    }
+    let (steps, tool_requirements) = prepare_version(
+        &bases,
+        &spaces,
+        &i.context_space,
+        i.steps,
+        &i.success_criteria,
+        i.tool_requirements,
+        i.pddl_domain.as_deref(),
+    )?;
+    let w = DraftWrite {
+        area: AREA,
+        page: PAGE,
+        kind: "procedure",
+        r#ref: place(&name),
+        label: Label::Now(format!("{name}@{} edited", p.version)),
+    };
+    let edited = EditedVersion {
+        job: jr.id,
+        name: name.clone(),
+        version: p.version,
+        context_space: i.context_space,
+        description: i.description.trim().to_owned(),
+        steps,
+        success_criteria: i.success_criteria,
+        tool_requirements,
+        pddl_domain: i.pddl_domain,
+        actor: j.t.caller.sub.clone(),
+    };
+    design::track::<(), _>(&mut tx, &st.design, &j, w, move |c| {
+        Box::pin(update_version_row(c, edited))
+    })
+    .await?;
+    let d = load(&mut tx, &st, &j).await?;
+    let out = d.view_of(&name, p.version)?;
     tx.commit().await?;
     Ok(Json(out))
 }

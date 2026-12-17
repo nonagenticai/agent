@@ -12,7 +12,8 @@
 		surfaceId = 'preview',
 		onAction,
 	}: {
-		components: unknown[];
+		/** Components as an array (template authoring) or an id-keyed map (a live surface frame). */
+		components: unknown[] | Record<string, unknown>;
 		data?: Record<string, unknown>;
 		surfaceId?: string;
 		onAction?: (action: SurfaceAction) => void;

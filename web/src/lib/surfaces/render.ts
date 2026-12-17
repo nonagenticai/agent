@@ -31,6 +31,89 @@ export interface RenderOpts {
 	onDataChange?: (surfaceId: string) => void;
 }
 
+/** One live surface's current state, ready for [`renderSurface`] / `SurfacePreview`. */
+export interface SurfaceState {
+	surfaceId: string;
+	/** Components indexed by id (the renderer accepts an array or an id-keyed map). */
+	components: Record<string, JsonObject>;
+	dataModel: Record<string, unknown>;
+}
+
+/** The surface id an A2UI envelope list names (for a stable frame id when a frame carries none). */
+export function surfaceIdFromEnvelopes(envelopes: unknown[]): string {
+	for (const entry of envelopes) {
+		if (!isObject(entry)) continue;
+		for (const key of ['createSurface', 'updateComponents', 'updateDataModel', 'deleteSurface']) {
+			const payload = entry[key];
+			if (isObject(payload) && typeof payload.surfaceId === 'string' && payload.surfaceId) {
+				return payload.surfaceId;
+			}
+		}
+	}
+	return '';
+}
+
+/**
+ * Apply one frame's A2UI 1.0 envelope list to a surface map, mirroring the public widget's `applyEnvelopes`: a
+ * repeated `createSurface` replaces the surface, `updateComponents` merges by id, `updateDataModel` accepts both
+ * `{path, value}` and `{data}`/`{value}`, and `deleteSurface` removes it. Returns true when any surface changed.
+ */
+export function applySurfaceEnvelopes(surfaces: Record<string, SurfaceState>, envelopes: unknown[]): boolean {
+	if (!Array.isArray(envelopes)) return false;
+	let changed = false;
+	for (const entry of envelopes) {
+		if (!isObject(entry)) continue;
+		if (isObject(entry.createSurface)) {
+			const created = entry.createSurface;
+			const sid = typeof created.surfaceId === 'string' ? created.surfaceId : '';
+			if (!sid) continue;
+			const idx = indexComponents(created.components);
+			const data = created.dataModel != null ? created.dataModel : created.data;
+			let model: Record<string, unknown> = {};
+			if (isObject(data)) {
+				try {
+					model = JSON.parse(JSON.stringify(data)) as Record<string, unknown>;
+				} catch {
+					model = { ...data };
+				}
+			}
+			surfaces[sid] = { surfaceId: sid, components: idx.components, dataModel: model };
+			changed = true;
+		} else if (isObject(entry.updateComponents)) {
+			const upd = entry.updateComponents;
+			const sid = typeof upd.surfaceId === 'string' ? upd.surfaceId : '';
+			const target = surfaces[sid];
+			if (!target) continue;
+			const next = indexComponents(upd.components);
+			for (const [cid, component] of Object.entries(next.components)) {
+				target.components[cid] = component;
+			}
+			changed = true;
+		} else if (isObject(entry.updateDataModel)) {
+			const dm = entry.updateDataModel;
+			const sid = typeof dm.surfaceId === 'string' ? dm.surfaceId : '';
+			const target = surfaces[sid];
+			if (!target) continue;
+			if (typeof dm.path === 'string' && dm.path) {
+				setPointer(target.dataModel, dm.path, dm.value);
+			} else if (isObject(dm.data)) {
+				Object.assign(target.dataModel, dm.data);
+			} else if (isObject(dm.value)) {
+				Object.assign(target.dataModel, dm.value);
+			}
+			changed = true;
+		} else if (isObject(entry.deleteSurface)) {
+			const del = entry.deleteSurface;
+			const sid = typeof del.surfaceId === 'string' ? del.surfaceId : '';
+			if (sid && surfaces[sid]) {
+				delete surfaces[sid];
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
 function el(doc: Document, tag: string, cls?: string): HTMLElement {
 	const node = doc.createElement(tag);
 	if (cls) node.className = cls;

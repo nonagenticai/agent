@@ -5,9 +5,11 @@ import {
 	gridActive,
 	gridProgress,
 	gridStatusLine,
+	releaseTabFromSearch,
 	releaseValidationUi,
 	triggerLabel,
 } from '../../src/routes/admin/jobs/[job]/release/[id]/validation-tab';
+import { cutForRelease } from '../../src/routes/admin/jobs/[job]/validation/questions';
 
 const run = (o: Partial<ValidationGridRun>): ValidationGridRun => ({
 	id: 'g1',
@@ -35,5 +37,17 @@ describe('grid run wording', () => {
 		expect(gridActive(run({ status: 'running' }))).toBe(true);
 		expect(gridActive(run({ status: 'done' }))).toBe(false);
 		expect(triggerLabel('manual')).toBe('run by a person');
+	});
+});
+
+describe('deep links into validation', () => {
+	it('reads ?tab= for the release detail and ?release= for the knowledge cuts', () => {
+		expect(releaseTabFromSearch('')).toBe('overview');
+		expect(releaseTabFromSearch('?tab=validation')).toBe('validation');
+		expect(releaseTabFromSearch('?tab=nope')).toBe('overview');
+		const cuts = [{ release: { id: 'cfg-1' } }, { release: { id: 'cfg-2' } }];
+		expect(cutForRelease(cuts, 'cfg-2')?.release.id).toBe('cfg-2');
+		expect(cutForRelease(cuts, 'missing')?.release.id).toBe('cfg-1');
+		expect(cutForRelease(cuts, null)?.release.id).toBe('cfg-1');
 	});
 });
