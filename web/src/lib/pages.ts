@@ -838,6 +838,7 @@ const NAV_ENTRIES: NavEntry[] = [
 	e('workspace', 'more', 'T7', 'Platform knowledge', '/admin/knowledge/platform'),
 	e('workspace', 'more', 'T6', 'Providers'),
 	e('workspace', 'more', 'T12', 'Connector templates'),
+	e('workspace', 'more', 'T15', 'Identity procedures'),
 	e('dev', undefined, 'L4', 'Talk to a job'),
 ];
 
