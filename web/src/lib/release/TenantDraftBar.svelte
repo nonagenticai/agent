@@ -3,6 +3,7 @@
 	// connector templates). Nothing saved here is live on save: it goes to the draft of every job, is tried in the test
 	// chat, and reaches a job's Production when that job publishes a release. Shows the draft-vs-live diff per job.
 	import { api, app } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import type { TenantDesignRow } from '$lib/api/types/release';
 
 	let {
@@ -41,8 +42,8 @@
 		{/if}
 	</span>
 	<span class="draft-bar-links">
-		<a href="/chat">Test in test chat</a>
-		<a class="btn sm" href="/admin/jobs/{app.job}/release">Review &amp; publish</a>
+		<a href={chatHref(app.job, { env: 'test' })}>Try in test chat</a>
+		<a class="btn sm" href="/admin/jobs/{app.job}/release">Review release</a>
 	</span>
 	{#if rows?.length}
 		<ul class="tdb-rows">

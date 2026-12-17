@@ -13,6 +13,7 @@
 	import { ReleaseError } from '$lib/api/areas/release';
 	import { Resource } from '$lib/load.svelte';
 	import { jobPath } from '$lib/scope';
+	import { checklistOf } from '$lib/release/checklist';
 	import { hrefOf, pageById, routesOf } from '$lib/pages';
 	import type {
 		DraftSummary,
@@ -139,6 +140,21 @@
 	}
 
 	const wa = $derived(writeAttrs(session, 'release_manager'));
+	/** Go-live blockers of an approved release — the same checklist the Releases page applies before Go live. */
+	const blockers = $derived.by(() => {
+		const d = detail.value.state === 'ok' ? detail.value.data : null;
+		if (!d || d.state !== 'approved') return 0;
+		const b = around?.board;
+		if (!b || (b.release && b.release.id !== d.id)) return 0;
+		return checklistOf(b).mustFix.length;
+	});
+	const applyTitle = $derived(
+		wa.disabled
+			? wa.title
+			: blockers > 0
+				? `Fix ${blockers} go-live blocker${blockers === 1 ? '' : 's'} first`
+				: undefined,
+	);
 	let busy = $state(false);
 	let refused = $state<{ code: string; message: string; blocking: ReadinessItem[] } | null>(null);
 	/** Apply `target` (this release, or the previous one for "roll back"). */
@@ -201,8 +217,8 @@
 			<button
 				class="btn primary"
 				type="button"
-				disabled={busy || (!rb && wa.disabled)}
-				title={rb ? 'See the impact first, then confirm' : wa.title}
+				disabled={busy || wa.disabled || (!rb && blockers > 0)}
+				title={rb ? (wa.disabled ? wa.title : 'See the impact first, then confirm') : applyTitle}
 				onclick={() => (rb ? previewRollback(id) : apply(id, false))}
 			>
 				{rb ? 'Roll back to this…' : 'Apply'}
@@ -376,7 +392,7 @@
 								changes only.
 								{#if a?.draft?.count}
 									{a.draft.count} unpublished change{a.draft.count === 1 ? '' : 's'} saved after it wait for the
-									next cut: <a href={jobPath(app.job, '/release')}>Review &amp; publish</a>.
+									next cut: <a href={jobPath(app.job, '/release')}>Review release</a>.
 								{/if}
 							</p>
 						{:else}
@@ -556,8 +572,8 @@
 									<button
 										class="btn"
 										type="button"
-										disabled={busy}
-										title="See the impact first, then confirm"
+										disabled={busy || wa.disabled}
+										title={wa.disabled ? wa.title : 'See the impact first, then confirm'}
 										onclick={() => previewRollback(id)}
 									>
 										Roll back to {d.id}…
@@ -571,8 +587,8 @@
 									<button
 										class="btn"
 										type="button"
-										disabled={busy}
-										title="See the impact first, then confirm"
+										disabled={busy || wa.disabled}
+										title={wa.disabled ? wa.title : 'See the impact first, then confirm'}
 										onclick={() => previewRollback(prev.id)}
 									>
 										Roll back to {prev.id}…

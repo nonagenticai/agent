@@ -14,6 +14,7 @@
 	// ask Telegram; the explicit "Repair webhook" action does, spec 17 F-35).
 	import { onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
+	import type { JobSummary } from '$lib/api/types/core';
 	import { ApiError } from '$lib/api/errors';
 	import { Resource } from '$lib/load.svelte';
 	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
@@ -74,7 +75,16 @@
 	import Card from '$lib/ui/Card.svelte';
 
 	const res = new Resource(() => api().channelBindings());
-	onMount(() => res.refresh());
+	/** The job's release state: publishing a customer binding needs an applied release (409 `no_release`). */
+	const jobInfo = new Resource<JobSummary>(
+		() => api().job(app.job),
+		() => false,
+	);
+	onMount(() => {
+		void res.refresh();
+		void jobInfo.refresh();
+	});
+	const noRelease = $derived(jobInfo.value.state === 'ok' && !jobInfo.value.data.current_release);
 	/** The tenant's attachment storage, read-only (a platform super_admin sets it). A failed read just hides the line. */
 	let quota = $state<AttachmentQuota | null>(null);
 	onMount(async () => {
@@ -634,7 +644,7 @@
 </PageHead>
 
 <LiveNote
-	what="Bindings act on live traffic: a new binding routes that channel's messages to this job at once."
+	what="Bindings act on live traffic: a new binding routes that channel's messages to this job at once. Publishing a customer binding switches its live traffic independently of a job release (it needs an applied release, 409 no_release); the Test env answers with the draft."
 />
 
 {#if quota}
@@ -759,12 +769,24 @@
 										</button>
 									{/if}
 									{#if b.side === 'customer'}
+										{#if b.env !== 'prod' && noRelease}
+											<span
+												class="muted small cb-pre"
+												data-testid="binding-publish-precondition"
+												title="Publishing is refused with 409 no_release until the job has an applied release."
+											>
+												Needs an applied release (no_release)
+											</span>
+										{/if}
 										<button
 											class="btn sm"
 											type="button"
 											data-testid={b.env === 'prod' ? 'binding-unpublish' : 'binding-publish'}
 											disabled={pub.disabled || busy === b.id}
-											title={busyWhy(b.id, pub.title)}
+											title={busyWhy(
+												b.id,
+												pub.title ?? (noRelease ? 'Apply a release first (409 no_release)' : undefined),
+											)}
 											onclick={() =>
 												ask(
 													b.env === 'prod' ? 'Unpublish this binding?' : 'Publish this binding?',
@@ -1509,6 +1531,12 @@
 	}
 	.cb-id {
 		overflow-wrap: anywhere;
+	}
+	.cb-pre {
+		display: inline-block;
+		margin-right: 4px;
+		white-space: normal;
+		max-width: 18ch;
 	}
 	.cb-snippet {
 		white-space: pre-wrap;

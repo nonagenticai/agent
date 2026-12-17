@@ -1,5 +1,5 @@
 <script lang="ts">
-	// J14 Release = "Review & publish" (D54) + J16 Conflicts as the `#conflicts` tab. Nothing a tenant changes is live
+	// J14 Release = "Review release" (D54) + J16 Conflicts as the `#conflicts` tab. Nothing a tenant changes is live
 	// on save: changes collect in the draft, are tried in the test chat, a cut (approveRelease) freezes them with any
 	// template upgrade into an immutable release, and apply makes it current in Production. Approve and apply are two
 	// steps with two audit events (05 §4.2–4.3, K41); apply refuses while readiness gaps remain (K25 → J3; Production
@@ -47,6 +47,7 @@
 		type ReleaseTab,
 	} from '$lib/release/flow';
 	import ReleaseFlow from '$lib/release/ReleaseFlow.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { pendingKindsLine, uncoveredChip } from '$lib/release/pending-kinds';
 	import RollbackPreviewJ14 from '$lib/release/RollbackPreviewJ14.svelte';
 	import { rollbackPreviewTitle } from '$lib/release/J15-detail';
@@ -60,7 +61,6 @@
 	import TechDetail from '$lib/ui/TechDetail.svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
-	import RefinementsPanel from '../refinements/RefinementsPanel.svelte';
 	import ConflictsPanel from './ConflictsPanel.svelte';
 	import SelectionEditor from './SelectionEditor.svelte';
 
@@ -700,6 +700,10 @@
 				title="What's in this release"
 				sub="Every change saved to the draft, with what Production runs today. The test chat runs the draft."
 			>
+				<p class="muted small" data-testid="draft-included-note">
+					Every saved draft change is included in the next release. Discard is the only way to leave one out —
+					there is no per-change picker.
+				</p>
 				{#if pendingLine}
 					<p class="muted small" data-testid="pending-kinds">{pendingLine}</p>
 				{/if}
@@ -814,7 +818,7 @@
 				sub="Has each change been tried on the draft? The test environment runs the draft; Production keeps the live release until you go live."
 			>
 				{#snippet actions()}
-					<a class="btn sm" href="/chat">Test in test chat</a>
+					<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 					<a class="btn sm" href={jobPath(app.job, '/validation')}>Run the test suite</a>
 				{/snippet}
 				{#if evidence}
@@ -881,7 +885,8 @@
 									{#each ev.unexercised as d (d.id)}<li>{plain(d.label)}</li>{/each}
 								</ul>
 								<span class="small">
-									Try {ev.unexercised.length === 1 ? 'it' : 'them'} in the <a href="/chat">test chat</a>
+									Try {ev.unexercised.length === 1 ? 'it' : 'them'} in the
+									<a href={chatHref(app.job, { env: 'test' })}>test chat</a>
 									and save the conversation as a test case, or add a scenario in the
 									<a href={jobPath(app.job, '/validation')}>test suite</a>.
 								</span>
@@ -1115,8 +1120,8 @@
 												<button
 													class="btn sm"
 													type="button"
-													disabled={busy}
-													title="See what customers lose and get back, then confirm"
+													disabled={wa.disabled || busy}
+													title={wa.title ?? 'See what customers lose and get back, then confirm'}
 													data-testid="rollback-{r.id}"
 													onclick={() => openRollback(r.id)}
 												>
@@ -1240,8 +1245,12 @@
 		</Card>
 	</div>
 	<div class="j14-history">
-		<h2 class="j14-h">{L.refinements}</h2>
-		<RefinementsPanel embedded />
+		<Card
+			title="Base &amp; refinements"
+			sub="Refinements, instructions, job settings and context spaces are edited on the Design page."
+		>
+			<a class="btn sm" href={jobPath(app.job, '/refinements')}>Open Base &amp; refinements</a>
+		</Card>
 	</div>
 {/snippet}
 

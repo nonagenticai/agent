@@ -112,7 +112,31 @@
 					<label for="ins-{slot}"><b>{LABEL[slot][0]}</b></label>
 					<span class="muted small">{LABEL[slot][1]}</span>
 					{#if r.hidden}
-						<p class="muted">Hidden for this job. Unhide it in the refinements first.</p>
+						<p class="muted">
+							Hidden for this job — the inherited text is not used. Back to inherited removes the hide from
+							the draft and restores the inherited instruction.
+						</p>
+						{#if r.base}
+							<div class="muted small" data-testid="instruction-{slot}-inherited">
+								<b>Inherited:</b> <span class="inh">{textOf(r.base.text)}</span>
+							</div>
+						{/if}
+						{#if errors[slot]}
+							<div class="callout err" role="alert">
+								<strong>Not saved</strong><span>{errors[slot]}</span>
+							</div>
+						{/if}
+						<div class="row">
+							<button
+								type="button"
+								class="btn"
+								disabled={attrs.disabled || busy !== null}
+								title={attrs.title}
+								onclick={() => revert(slot)}
+							>
+								{busy === slot ? 'Restoring…' : 'Back to inherited'}
+							</button>
+						</div>
 					{:else}
 						<textarea
 							id="ins-{slot}"
