@@ -3,6 +3,7 @@ import type { JobKey } from '$lib/api/types/core';
 import type {
 	InteractOptions,
 	Interaction,
+	SurfaceTemplate,
 	VoiceTurn,
 	VoiceTurnInput,
 	WebhookSecret,
@@ -33,4 +34,22 @@ export type InteractionApi = {
 	 * key; 403 for other roles.
 	 */
 	webhookSecret(job: JobKey): Promise<WebhookSecret>;
+	/**
+	 * `GET /api/jobs/{job}/surface-templates` — any member: the job's authored A2UI surface templates (the
+	 * designer's draft). Each template declares typed `slots` and Basic Catalog `components` that bind
+	 * `{"@path": "/<slot>"}` values.
+	 */
+	surfaceTemplates(job: JobKey): Promise<SurfaceTemplate[]>;
+	/**
+	 * `PUT /api/jobs/{job}/surface-templates/{key}` (job_designer) — create or replace one template. The body's
+	 * `key` must match the path; the server validates it against the Basic Catalog and answers 422
+	 * `invalid_surface_template` with the first problem. Saved to draft; reachable by `surface.show` once a
+	 * release containing it is published.
+	 */
+	saveSurfaceTemplate(job: JobKey, key: string, template: SurfaceTemplate): Promise<SurfaceTemplate>;
+	/**
+	 * `DELETE /api/jobs/{job}/surface-templates/{key}` (job_designer) — remove one template from the draft;
+	 * 404 `surface_template_not_found` when it does not exist.
+	 */
+	deleteSurfaceTemplate(job: JobKey, key: string): Promise<void>;
 };
