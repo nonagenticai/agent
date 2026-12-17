@@ -80,23 +80,33 @@
 		() => api().job(app.job),
 		() => false,
 	);
+	const job = $derived(`/admin/jobs/${app.job}`);
+	const may = $derived(canEditChannels(session));
+	const hint = $derived(may ? undefined : CHANNELS_HINT);
 	onMount(() => {
-		void res.refresh();
 		void jobInfo.refresh();
+	});
+	// Every channel-binding read (and the attachment quota) needs tenant_admin or integrations_manager (D126); other
+	// roles see the role note below and ask nothing the server would refuse with 403.
+	$effect(() => {
+		if (!may || res.updatedAt) return;
+		void res.refresh();
 	});
 	const noRelease = $derived(jobInfo.value.state === 'ok' && !jobInfo.value.data.current_release);
 	/** The tenant's attachment storage, read-only (a platform super_admin sets it). A failed read just hides the line. */
 	let quota = $state<AttachmentQuota | null>(null);
-	onMount(async () => {
-		try {
-			quota = (await api().attachmentQuota?.()) ?? null;
-		} catch {
-			quota = null;
-		}
+	let quotaAsked = $state(false);
+	$effect(() => {
+		if (!may || quotaAsked) return;
+		quotaAsked = true;
+		void (async () => {
+			try {
+				quota = (await api().attachmentQuota?.()) ?? null;
+			} catch {
+				quota = null;
+			}
+		})();
 	});
-	const job = $derived(`/admin/jobs/${app.job}`);
-	const may = $derived(canEditChannels(session));
-	const hint = $derived(may ? undefined : CHANNELS_HINT);
 	/** AD-07: a control disabled because its binding is mid-action must say so, never lose its title. */
 	const busyWhy = (id: string, base?: string) =>
 		busy === id ? 'This integration is busy with another action; wait for it to finish.' : base;
@@ -647,244 +657,488 @@
 	what="Bindings act on live traffic: a new binding routes that channel's messages to this job at once. Publishing a customer binding switches its live traffic independently of a job release (it needs an applied release, 409 no_release); the Test env answers with the draft."
 />
 
-{#if quota}
-	<p class="muted small" data-testid="attachment-quota">
-		Photo and PDF storage: {sizeLabel(quota.used_bytes)} used of {sizeLabel(quota.quota_bytes)}{quota.custom
-			? ''
-			: ' (the platform default)'}. Your platform administrator sets this limit.
-	</p>
-{/if}
+{#if !may}
+	<p class="muted" data-testid="bindings-role-note">{CHANNELS_HINT}</p>
+{:else}
+	{#if quota}
+		<p class="muted small" data-testid="attachment-quota">
+			Photo and PDF storage: {sizeLabel(quota.used_bytes)} used of {sizeLabel(quota.quota_bytes)}{quota.custom
+				? ''
+				: ' (the platform default)'}. Your platform administrator sets this limit.
+		</p>
+	{/if}
 
-<LoadState resource={res} empty="No channels bound yet. Add one below.">
-	{#snippet children(page)}
-		<Card cls="flush">
-			<div class="tbl-wrap">
-				<table class="tbl" data-testid="bindings">
-					<thead>
-						<tr>
-							<th>Channel</th><th>Side</th><th>Bound to</th><th>State</th><th aria-label="Binding actions"
-							></th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each page.items as b (b.id)}
-							<tr data-testid="binding-row" data-id={b.id} data-kind={b.kind} data-enabled={b.enabled}>
-								<td><b>{b.label}</b><span class="cell-sub">{BINDING_KIND_LABEL[b.kind] ?? b.kind}</span></td>
-								<td data-label="Side">
-									<span class="chip {b.side === 'customer' ? 'cust' : 'work'}">
-										{b.side === 'customer' ? 'customers' : 'staff'}
-									</span>
-								</td>
-								<td data-label="Bound to">
-									<span class="mono cb-id">{b.external_id}</span><span class="cell-sub">
-										{settingsText(b)}
-									</span>
-								</td>
-								<td data-label="State">
-									<span class="chip {b.enabled ? 'ok' : 'muted'}">{b.enabled ? 'enabled' : 'disabled'}</span>
-									{#if b.side === 'customer'}<span
-											class="chip {b.env === 'prod' ? 'ok' : 'warn'}"
-											data-testid="binding-env"
-											data-env={b.env}
-											title={b.env === 'prod'
-												? 'Live: customers get the released job.'
-												: 'Test: answers with the draft design until published.'}
-										>
-											{b.env === 'prod' ? 'Live' : 'Test'}
-										</span>{/if}
-									{#if !b.verified}<span class="chip warn" data-testid="binding-unverified">
-											not verified
-										</span>{/if}
-									{#if b.kind === 'telegram'}
-										{@const w = b.webhook ?? null}
-										<span
-											class="chip {w ? WEBHOOK_CHIP[w.status] : 'muted'}"
-											data-testid="binding-webhook"
-											data-status={w?.status ?? 'unknown'}
-										>
-											webhook {w?.status ?? 'unknown'}
+	<LoadState resource={res} empty="No channels bound yet. Add one below.">
+		{#snippet children(page)}
+			<Card cls="flush">
+				<div class="tbl-wrap">
+					<table class="tbl" data-testid="bindings">
+						<thead>
+							<tr>
+								<th>Channel</th><th>Side</th><th>Bound to</th><th>State</th><th aria-label="Binding actions"
+								></th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each page.items as b (b.id)}
+								<tr data-testid="binding-row" data-id={b.id} data-kind={b.kind} data-enabled={b.enabled}>
+									<td>
+										<b>{b.label}</b><span class="cell-sub">{BINDING_KIND_LABEL[b.kind] ?? b.kind}</span>
+									</td>
+									<td data-label="Side">
+										<span class="chip {b.side === 'customer' ? 'cust' : 'work'}">
+											{b.side === 'customer' ? 'customers' : 'staff'}
 										</span>
-										<span class="cell-sub" data-testid="binding-webhook-detail">{webhookDetail(w)}</span>
-									{/if}
-									<span class="cell-sub" data-testid="binding-credential">
-										{b.has_credential
-											? `own credential ${b.credential_fpr ?? ''}`.trim()
-											: 'platform credential'}
-									</span>
-								</td>
-								<td class="r cb-act">
-									{#if b.kind === 'web_chat'}
-										<button
-											class="btn sm"
-											type="button"
-											data-testid="binding-snippet-toggle"
-											aria-expanded={shown === b.id}
-											onclick={() => togglePanel(b)}
-										>
-											Widget
-										</button>
-									{:else}
-										<button
-											class="btn sm"
-											type="button"
-											data-testid="binding-edit"
-											aria-expanded={gEditing === b.id}
-											onclick={() => openGeneric(b)}
-										>
-											Edit
-										</button>
-									{/if}
-									{#if b.kind === 'telegram'}
-										<button
-											class="btn sm"
-											type="button"
-											data-testid="binding-test-message"
-											disabled={!may || testing === b.id}
-											title={busyWhy(b.id, hint)}
-											onclick={() =>
-												ask(
-													'Send a test message?',
-													'It sends a real message to this binding’s chat.',
-													'Send test message',
-													() => void sendTest(b),
-												)}
-										>
-											{testing === b.id ? 'Sending…' : 'Send test message'}
-										</button>
-										<button
-											class="btn sm"
-											type="button"
-											data-testid="binding-webhook-repair"
-											disabled={!may || repairing === b.id}
-											title={busyWhy(b.id, hint)}
-											onclick={() =>
-												ask(
-													'Repair the webhook?',
-													'The bot is re-pointed at this edge. Safe to repeat.',
-													'Repair webhook',
-													() => void repairWebhook(b),
-												)}
-										>
-											{repairing === b.id ? 'Repairing…' : 'Repair webhook'}
-										</button>
-									{/if}
-									{#if b.side === 'customer'}
-										{#if b.env !== 'prod' && noRelease}
-											<span
-												class="muted small cb-pre"
-												data-testid="binding-publish-precondition"
-												title="Publishing is refused with 409 no_release until the job has an applied release."
+									</td>
+									<td data-label="Bound to">
+										<span class="mono cb-id">{b.external_id}</span><span class="cell-sub">
+											{settingsText(b)}
+										</span>
+									</td>
+									<td data-label="State">
+										<span class="chip {b.enabled ? 'ok' : 'muted'}">
+											{b.enabled ? 'enabled' : 'disabled'}
+										</span>
+										{#if b.side === 'customer'}<span
+												class="chip {b.env === 'prod' ? 'ok' : 'warn'}"
+												data-testid="binding-env"
+												data-env={b.env}
+												title={b.env === 'prod'
+													? 'Live: customers get the released job.'
+													: 'Test: answers with the draft design until published.'}
 											>
-												Needs an applied release (no_release)
+												{b.env === 'prod' ? 'Live' : 'Test'}
+											</span>{/if}
+										{#if !b.verified}<span class="chip warn" data-testid="binding-unverified">
+												not verified
+											</span>{/if}
+										{#if b.kind === 'telegram'}
+											{@const w = b.webhook ?? null}
+											<span
+												class="chip {w ? WEBHOOK_CHIP[w.status] : 'muted'}"
+												data-testid="binding-webhook"
+												data-status={w?.status ?? 'unknown'}
+											>
+												webhook {w?.status ?? 'unknown'}
 											</span>
+											<span class="cell-sub" data-testid="binding-webhook-detail">{webhookDetail(w)}</span>
+										{/if}
+										<span class="cell-sub" data-testid="binding-credential">
+											{b.has_credential
+												? `own credential ${b.credential_fpr ?? ''}`.trim()
+												: 'platform credential'}
+										</span>
+									</td>
+									<td class="r cb-act">
+										{#if b.kind === 'web_chat'}
+											<button
+												class="btn sm"
+												type="button"
+												data-testid="binding-snippet-toggle"
+												aria-expanded={shown === b.id}
+												onclick={() => togglePanel(b)}
+											>
+												Widget
+											</button>
+										{:else}
+											<button
+												class="btn sm"
+												type="button"
+												data-testid="binding-edit"
+												aria-expanded={gEditing === b.id}
+												onclick={() => openGeneric(b)}
+											>
+												Edit
+											</button>
+										{/if}
+										{#if b.kind === 'telegram'}
+											<button
+												class="btn sm"
+												type="button"
+												data-testid="binding-test-message"
+												disabled={!may || testing === b.id}
+												title={busyWhy(b.id, hint)}
+												onclick={() =>
+													ask(
+														'Send a test message?',
+														'It sends a real message to this binding’s chat.',
+														'Send test message',
+														() => void sendTest(b),
+													)}
+											>
+												{testing === b.id ? 'Sending…' : 'Send test message'}
+											</button>
+											<button
+												class="btn sm"
+												type="button"
+												data-testid="binding-webhook-repair"
+												disabled={!may || repairing === b.id}
+												title={busyWhy(b.id, hint)}
+												onclick={() =>
+													ask(
+														'Repair the webhook?',
+														'The bot is re-pointed at this edge. Safe to repeat.',
+														'Repair webhook',
+														() => void repairWebhook(b),
+													)}
+											>
+												{repairing === b.id ? 'Repairing…' : 'Repair webhook'}
+											</button>
+										{/if}
+										{#if b.side === 'customer'}
+											{#if b.env !== 'prod' && noRelease}
+												<span
+													class="muted small cb-pre"
+													data-testid="binding-publish-precondition"
+													title="Publishing is refused with 409 no_release until the job has an applied release."
+												>
+													Needs an applied release (no_release)
+												</span>
+											{/if}
+											<button
+												class="btn sm"
+												type="button"
+												data-testid={b.env === 'prod' ? 'binding-unpublish' : 'binding-publish'}
+												disabled={pub.disabled || busy === b.id}
+												title={busyWhy(
+													b.id,
+													pub.title ?? (noRelease ? 'Apply a release first (409 no_release)' : undefined),
+												)}
+												onclick={() =>
+													ask(
+														b.env === 'prod' ? 'Unpublish this binding?' : 'Publish this binding?',
+														b.env === 'prod'
+															? 'Customers stop reaching it until it is published again.'
+															: 'Customers reach it from now on.',
+														b.env === 'prod' ? 'Unpublish' : 'Publish',
+														() => void setLive(b, b.env !== 'prod'),
+													)}
+											>
+												{b.env === 'prod' ? 'Unpublish' : 'Publish'}
+											</button>
 										{/if}
 										<button
 											class="btn sm"
 											type="button"
-											data-testid={b.env === 'prod' ? 'binding-unpublish' : 'binding-publish'}
-											disabled={pub.disabled || busy === b.id}
-											title={busyWhy(
-												b.id,
-												pub.title ?? (noRelease ? 'Apply a release first (409 no_release)' : undefined),
-											)}
+											data-testid="binding-toggle"
+											disabled={!may || busy === b.id}
+											title={busyWhy(b.id, hint)}
 											onclick={() =>
-												ask(
-													b.env === 'prod' ? 'Unpublish this binding?' : 'Publish this binding?',
-													b.env === 'prod'
-														? 'Customers stop reaching it until it is published again.'
-														: 'Customers reach it from now on.',
-													b.env === 'prod' ? 'Unpublish' : 'Publish',
-													() => void setLive(b, b.env !== 'prod'),
-												)}
+												b.enabled
+													? ask(
+															'Disable this binding?',
+															'Customers stop reaching it until it is enabled again.',
+															'Disable',
+															() => void toggle(b),
+														)
+													: void toggle(b)}
 										>
-											{b.env === 'prod' ? 'Unpublish' : 'Publish'}
+											{b.enabled ? 'Disable' : 'Enable'}
 										</button>
-									{/if}
-									<button
-										class="btn sm"
-										type="button"
-										data-testid="binding-toggle"
-										disabled={!may || busy === b.id}
-										title={busyWhy(b.id, hint)}
-										onclick={() =>
-											b.enabled
-												? ask(
-														'Disable this binding?',
-														'Customers stop reaching it until it is enabled again.',
-														'Disable',
-														() => void toggle(b),
-													)
-												: void toggle(b)}
-									>
-										{b.enabled ? 'Disable' : 'Enable'}
-									</button>
-									{#if confirming === b.id}
-										<span class="cb-confirm" role="group" aria-label={`Delete “${b.label}”?`}>
+										{#if confirming === b.id}
+											<span class="cb-confirm" role="group" aria-label={`Delete “${b.label}”?`}>
+												<button
+													class="btn sm danger"
+													type="button"
+													data-testid="binding-delete-confirm"
+													disabled={!may || busy === b.id}
+													onclick={() => remove(b)}
+												>
+													Delete binding
+												</button>
+												<button class="btn sm" type="button" onclick={() => (confirming = null)}>
+													Cancel
+												</button>
+											</span>
+										{:else}
 											<button
 												class="btn sm danger"
 												type="button"
-												data-testid="binding-delete-confirm"
+												data-testid="binding-delete"
 												disabled={!may || busy === b.id}
-												onclick={() => remove(b)}
+												title={busyWhy(b.id, hint)}
+												onclick={() => (confirming = b.id)}
 											>
-												Delete binding
+												Delete…
 											</button>
-											<button class="btn sm" type="button" onclick={() => (confirming = null)}>Cancel</button>
-										</span>
-									{:else}
-										<button
-											class="btn sm danger"
-											type="button"
-											data-testid="binding-delete"
-											disabled={!may || busy === b.id}
-											title={busyWhy(b.id, hint)}
-											onclick={() => (confirming = b.id)}
-										>
-											Delete…
-										</button>
-									{/if}
-								</td>
-							</tr>
-							{#if testResult?.id === b.id || testError?.id === b.id}
-								<tr class="cb-verify-row">
-									<td colspan="5" data-testid="binding-test-result">
-										{#if testError?.id === b.id}
-											<span role="alert">
-												<span class="mono">{testError.code}</span> — {testError.message}
-											</span>
-										{:else if testResult}
-											Test message {testResult.delivered ? 'delivered' : 'not delivered'}: “{testResult.text}”
 										{/if}
 									</td>
 								</tr>
-							{/if}
-							{#if gEditing === b.id}
-								<tr class="cb-snippet-row">
-									<td colspan="5" data-testid="generic-panel">
-										<form
-											class="cb-widget"
-											data-testid="generic-edit-form"
-											onsubmit={(e) => {
-												e.preventDefault();
-												void saveGeneric(b);
-											}}
-										>
-											<label class="field">
-												Label
-												<input
-													class="input"
-													bind:value={gLabel}
-													maxlength="120"
-													data-testid="edit-label"
-													disabled={!may}
-												/>
-											</label>
-											{#if b.kind === 'telegram'}
+								{#if testResult?.id === b.id || testError?.id === b.id}
+									<tr class="cb-verify-row">
+										<td colspan="5" data-testid="binding-test-result">
+											{#if testError?.id === b.id}
+												<span role="alert">
+													<span class="mono">{testError.code}</span> — {testError.message}
+												</span>
+											{:else if testResult}
+												Test message {testResult.delivered ? 'delivered' : 'not delivered'}: “{testResult.text}”
+											{/if}
+										</td>
+									</tr>
+								{/if}
+								{#if gEditing === b.id}
+									<tr class="cb-snippet-row">
+										<td colspan="5" data-testid="generic-panel">
+											<form
+												class="cb-widget"
+												data-testid="generic-edit-form"
+												onsubmit={(e) => {
+													e.preventDefault();
+													void saveGeneric(b);
+												}}
+											>
+												<label class="field">
+													Label
+													<input
+														class="input"
+														bind:value={gLabel}
+														maxlength="120"
+														data-testid="edit-label"
+														disabled={!may}
+													/>
+												</label>
+												{#if b.kind === 'telegram'}
+													<label class="cb-check">
+														<input
+															type="checkbox"
+															bind:checked={gAttCustomer}
+															data-testid="edit-attach-customer"
+															disabled={!may}
+														/> Customers can send photos and PDFs
+													</label>
+													<label class="cb-check">
+														<input
+															type="checkbox"
+															bind:checked={gAttStaff}
+															data-testid="edit-attach-staff"
+															disabled={!may}
+														/> Staff can send photos and PDFs
+													</label>
+												{/if}
+												{#each settingFields(b) as f (f.key)}
+													<label class="field">
+														{f.label}
+														{#if f.area}
+															<textarea
+																class="input mono"
+																rows="2"
+																bind:value={gF[f.key]}
+																data-testid="edit-{f.key}"
+																disabled={!may}></textarea>
+														{:else}
+															<input
+																class="input mono"
+																placeholder={f.placeholder}
+																bind:value={gF[f.key]}
+																data-testid="edit-{f.key}"
+																disabled={!may}
+															/>
+														{/if}
+													</label>
+												{/each}
+												{#if CREDENTIAL_FIELDS[b.kind].length}
+													<fieldset class="cb-cred" data-testid="edit-credential">
+														<legend>
+															Replace credential{b.has_credential
+																? ' — one is set; fill in the fields to replace it, leave empty to keep it'
+																: ' — none set'}
+														</legend>
+														{#each CREDENTIAL_FIELDS[b.kind] as f (f.key)}
+															<label class="field">
+																{f.label}
+																<input
+																	class="input"
+																	type="password"
+																	autocomplete="new-password"
+																	value={gCred[f.key] ?? ''}
+																	oninput={(e) => (gCred = { ...gCred, [f.key]: e.currentTarget.value })}
+																	data-testid="edit-cred-{f.key}"
+																	disabled={!may}
+																/>
+															</label>
+														{/each}
+													</fieldset>
+												{/if}
+												{#if gError}
+													<p class="cb-unavailable small" role="alert" data-testid="edit-error">
+														<span class="mono">{gError.code}</span> — {gError.message}
+													</p>
+												{/if}
+												<div class="row">
+													<button
+														class="btn primary sm"
+														type="submit"
+														data-testid="edit-save"
+														disabled={!may || gBusy || !gLabel.trim()}
+														title={busyWhy(b.id, hint)}
+													>
+														{gBusy ? 'Saving…' : 'Save'}
+													</button>
+													<button class="btn sm" type="button" onclick={() => (gEditing = null)}>
+														Cancel
+													</button>
+												</div>
+											</form>
+										</td>
+									</tr>
+								{/if}
+								{#if b.kind === 'web_chat' && shown === b.id}
+									<tr class="cb-snippet-row">
+										<td colspan="5" data-testid="binding-panel">
+											<p class="muted small">
+												{#if b.settings?.allowed_origins?.length}
+													Paste this before <code>&lt;/body&gt;</code> on {b.settings.allowed_origins.join(
+														', ',
+													)}.
+												{:else}
+													No sites yet — only the hosted test page can open this chat. Add your website's
+													origin to embed it, then paste this before <code>&lt;/body&gt;</code>.
+												{/if}
+											</p>
+											<pre class="cb-snippet" data-testid="binding-snippet">{webChatSnippet(b)}</pre>
+											<button class="btn sm" type="button" onclick={() => copy(webChatSnippet(b))}>
+												Copy
+											</button>
+											{#if webChatDemoUrl(b)}
+												<a
+													class="btn sm"
+													href={webChatDemoUrl(b)}
+													target="_blank"
+													rel="noopener"
+													data-testid="webchat-try"
+												>
+													Try it
+												</a>
+												<span class="muted small">Opens the hosted test page with this widget.</span>
+											{:else}
+												<span class="muted small" data-testid="webchat-try-off">
+													Enable this binding to try it on the hosted test page.
+												</span>
+											{/if}
+											{#if b.env === 'test'}
+												{#if b.settings?.identity?.mode === 'hs256' && b.has_credential}
+													<form
+														class="row"
+														data-testid="webchat-try-as-form"
+														onsubmit={(e) => {
+															e.preventDefault();
+															void tryAsCustomer(b);
+														}}
+													>
+														<label class="field">
+															Customer reference from your system
+															<input
+																class="input"
+																bind:value={tryRef}
+																maxlength="200"
+																autocomplete="off"
+																data-testid="webchat-try-customer"
+																disabled={!may}
+															/>
+														</label>
+														<button
+															class="btn sm"
+															type="submit"
+															data-testid="webchat-try-as"
+															disabled={!may || !tryRef.trim() || tryBusy === b.id}
+														>
+															Try as this customer
+														</button>
+														<span class="muted small">
+															Opens the test page signed in as that customer, as your site would.
+														</span>
+														{#if tryError?.id === b.id}
+															<span class="small" role="alert" data-testid="webchat-try-as-error">
+																{tryError.message}
+															</span>
+														{/if}
+													</form>
+												{:else}
+													<p class="muted small" data-testid="webchat-try-anon-note">
+														The test page opens as an anonymous visitor. To try this channel as one of your
+														customers, set customer identity to HS256 and make its secret first.
+													</p>
+												{/if}
+											{/if}
+
+											<form
+												class="cb-widget"
+												data-testid="widget-form"
+												onsubmit={(e) => {
+													e.preventDefault();
+													void savePanel(b);
+												}}
+											>
+												<fieldset class="cb-cred">
+													<legend>What the widget shows</legend>
+													<label class="field">
+														Title ({display.title.length}/{WEBCHAT_TITLE_MAX})
+														<input
+															class="input"
+															bind:value={display.title}
+															maxlength={WEBCHAT_TITLE_MAX}
+															placeholder="Chat with us"
+															data-testid="widget-title"
+															disabled={!may}
+														/>
+													</label>
+													<label class="field">
+														Greeting ({display.greeting.length}/{WEBCHAT_GREETING_MAX})
+														<textarea
+															class="input"
+															rows="2"
+															bind:value={display.greeting}
+															maxlength={WEBCHAT_GREETING_MAX}
+															placeholder="Hi! How can we help?"
+															data-testid="widget-greeting"
+															disabled={!may}></textarea>
+													</label>
+													<label class="field">
+														Suggested questions (one per line, at most {WEBCHAT_SUGGESTION_MAX})
+														<textarea
+															class="input"
+															rows="3"
+															bind:value={display.suggestions}
+															placeholder="Where is my parcel?&#10;How do I return an item?"
+															data-testid="widget-suggestions"
+															disabled={!may}></textarea>
+													</label>
+													<label class="field">
+														Colour (#rrggbb)
+														<span class="row">
+															<input
+																class="input mono cb-colour"
+																bind:value={display.colour}
+																placeholder="#1f6feb"
+																data-testid="widget-colour"
+																disabled={!may}
+															/>
+															<input
+																type="color"
+																aria-label="Pick the colour"
+																value={WEBCHAT_COLOUR_RE.test(display.colour) ? display.colour : '#1f6feb'}
+																oninput={(e) => (display.colour = e.currentTarget.value)}
+																disabled={!may}
+															/>
+														</span>
+													</label>
+												</fieldset>
+												<label class="field">
+													Websites that may show this chat (one origin per line)
+													<textarea
+														class="input mono"
+														rows="2"
+														bind:value={wOrigins}
+														placeholder="https://shop.example.com"
+														data-testid="widget-origins"
+														disabled={!may}></textarea>
+												</label>
 												<label class="cb-check">
 													<input
 														type="checkbox"
 														bind:checked={gAttCustomer}
-														data-testid="edit-attach-customer"
+														data-testid="widget-attach-customer"
 														disabled={!may}
 													/> Customers can send photos and PDFs
 												</label>
@@ -892,620 +1146,400 @@
 													<input
 														type="checkbox"
 														bind:checked={gAttStaff}
-														data-testid="edit-attach-staff"
+														data-testid="widget-attach-staff"
 														disabled={!may}
 													/> Staff can send photos and PDFs
 												</label>
-											{/if}
-											{#each settingFields(b) as f (f.key)}
-												<label class="field">
-													{f.label}
-													{#if f.area}
-														<textarea
-															class="input mono"
-															rows="2"
-															bind:value={gF[f.key]}
-															data-testid="edit-{f.key}"
-															disabled={!may}></textarea>
-													{:else}
-														<input
-															class="input mono"
-															placeholder={f.placeholder}
-															bind:value={gF[f.key]}
-															data-testid="edit-{f.key}"
+												<label class="cb-check">
+													<input
+														type="checkbox"
+														bind:checked={csat}
+														data-testid="widget-csat"
+														disabled={!may}
+													/> Ask the customer for a rating (1–5) when a case closes
+												</label>
+												<fieldset class="cb-cred" data-testid="widget-turnstile">
+													<legend>Bot check before a chat starts (Cloudflare Turnstile)</legend>
+													<label class="field">
+														Turnstile
+														<Select
+															class="input"
+															options={TURNSTILE_MODES.map((m) => m.mode)}
+															labelOf={(k) => TURNSTILE_MODES.find((m) => m.mode === k)?.label ?? k}
+															bind:value={tsMode}
+															testid="widget-turnstile-mode"
 															disabled={!may}
 														/>
-													{/if}
-												</label>
-											{/each}
-											{#if CREDENTIAL_FIELDS[b.kind].length}
-												<fieldset class="cb-cred" data-testid="edit-credential">
-													<legend>
-														Replace credential{b.has_credential
-															? ' — one is set; fill in the fields to replace it, leave empty to keep it'
-															: ' — none set'}
-													</legend>
-													{#each CREDENTIAL_FIELDS[b.kind] as f (f.key)}
+													</label>
+													{#if tsMode === 'platform'}
+														<p class="muted small">
+															The platform's widget answers only on nonagentic.ai pages; on another site chats
+															cannot start — use your own widget there.
+														</p>
+													{:else if tsMode === 'own'}
 														<label class="field">
-															{f.label}
+															Site key
+															<input
+																class="input mono"
+																bind:value={tsSiteKey}
+																placeholder="0x4AAAAAAA…"
+																data-testid="widget-turnstile-site-key"
+																disabled={!may}
+															/>
+														</label>
+														<label class="field">
+															Secret key {tsHasSecret ? '(set — leave empty to keep it)' : ''}
 															<input
 																class="input"
 																type="password"
 																autocomplete="new-password"
-																value={gCred[f.key] ?? ''}
-																oninput={(e) => (gCred = { ...gCred, [f.key]: e.currentTarget.value })}
-																data-testid="edit-cred-{f.key}"
+																bind:value={tsSecret}
+																data-testid="widget-turnstile-secret"
+																disabled={!may}
+															/>
+														</label>
+													{/if}
+												</fieldset>
+												<fieldset class="cb-cred" data-testid="widget-identity">
+													<legend>Known customers (sign-in proof from your site)</legend>
+													<p class="muted small">
+														When your site already knows who is chatting, it can hand the chat a signed proof.
+														The chat then greets the customer by name and never asks who they are.
+													</p>
+													<label class="field">
+														Identity
+														<Select
+															class="input"
+															options={IDENTITY_MODES.map((m) => m.mode)}
+															labelOf={(k) => IDENTITY_MODES.find((m) => m.mode === k)?.label ?? k}
+															bind:value={idMode}
+															testid="widget-identity-mode"
+															disabled={!may}
+														/>
+													</label>
+													{#if idMode !== 'off'}
+														<label class="field">
+															Issuer
+															<input
+																class="input"
+																bind:value={idIssuer}
+																placeholder="https://shop.example"
+																data-testid="widget-identity-issuer"
+																disabled={!may}
+															/>
+														</label>
+														<label class="field">
+															Sign-in URL (where a visitor who is not signed in goes; optional)
+															<input
+																class="input"
+																bind:value={idSignIn}
+																placeholder="https://shop.example/login"
+																data-testid="widget-identity-sign-in"
+																disabled={!may}
+															/>
+														</label>
+														<label class="field">
+															Session hours (1–24; empty = {IDENTITY_DEFAULT_HOURS})
+															<input
+																class="input cb-num"
+																type="number"
+																min="1"
+																max="24"
+																step="1"
+																bind:value={idHours}
+																placeholder={String(IDENTITY_DEFAULT_HOURS)}
+																data-testid="widget-identity-hours"
+																disabled={!may}
+															/>
+														</label>
+													{/if}
+													{#if idMode === 'es256'}
+														<label class="field">
+															Public keys (JWK, one or two, each with a "kid")
+															<textarea
+																class="input mono"
+																rows="6"
+																bind:value={idJwks}
+																placeholder={'{"kty":"EC","crv":"P-256","kid":"2026-1","x":"…","y":"…"}'}
+																data-testid="widget-identity-jwks"
+																disabled={!may}></textarea>
+														</label>
+													{/if}
+													{#if idMode === 'hs256'}
+														<div class="cb-secret" data-testid="widget-identity-secret-box">
+															{#if b.settings?.identity?.mode !== 'hs256'}
+																<p class="muted small">
+																	Save the widget with HS256 first, then make the secret.
+																</p>
+															{/if}
+															<label class="cb-check">
+																<input
+																	type="checkbox"
+																	bind:checked={idRevoke}
+																	data-testid="widget-identity-revoke"
+																	disabled={!may}
+																/> Also sign out open identified chats
+															</label>
+															<button
+																class="btn sm"
+																type="button"
+																data-testid="widget-identity-secret-make"
+																disabled={!may || busy === b.id || b.settings?.identity?.mode !== 'hs256'}
+																title={busyWhy(b.id, hint)}
+																onclick={() => makeSecret(b)}
+															>
+																{b.has_credential || idSecret?.id === b.id
+																	? 'Rotate secret'
+																	: 'Generate secret'}
+															</button>
+															<span class="muted small">
+																The old secret keeps working for 24 hours, so you can switch your server over.
+															</span>
+															{#if idSecret && idSecret.id === b.id}
+																<div class="cb-once" role="alert" data-testid="widget-identity-secret-once">
+																	<p class="small">
+																		<strong>Copy this secret now.</strong> It is shown only once and cannot be read
+																		again. Put it in your server, never in a web page.
+																	</p>
+																	<code class="mono" data-testid="widget-identity-secret-value">
+																		{idSecret.secret}
+																	</code>
+																	<span class="muted small">Key id {idSecret.kid}</span>
+																	<span class="row">
+																		<button
+																			class="btn sm"
+																			type="button"
+																			data-testid="widget-identity-secret-copy"
+																			onclick={() => idSecret && copy(idSecret.secret, 'Secret')}
+																		>
+																			Copy
+																		</button>
+																		<button
+																			class="btn sm"
+																			type="button"
+																			data-testid="widget-identity-secret-done"
+																			onclick={() => (idSecret = null)}
+																		>
+																			I have saved it
+																		</button>
+																	</span>
+																</div>
+															{/if}
+														</div>
+													{/if}
+												</fieldset>
+												<fieldset class="cb-cred">
+													<legend>
+														Limits ({WEBCHAT_LIMIT_MIN}–{WEBCHAT_LIMIT_MAX}; empty = the default)
+													</legend>
+													{#each WEBCHAT_LIMITS as l (l.key)}
+														<label class="field">
+															{l.label}
+															<input
+																class="input cb-num"
+																type="number"
+																min={WEBCHAT_LIMIT_MIN}
+																max={WEBCHAT_LIMIT_MAX}
+																step="1"
+																placeholder={String(WEBCHAT_LIMIT_DEFAULTS[l.key])}
+																value={limits[l.key]}
+																oninput={(e) => (limits[l.key] = e.currentTarget.value)}
+																data-testid="widget-limit-{l.key}"
 																disabled={!may}
 															/>
 														</label>
 													{/each}
 												</fieldset>
-											{/if}
-											{#if gError}
-												<p class="cb-unavailable small" role="alert" data-testid="edit-error">
-													<span class="mono">{gError.code}</span> — {gError.message}
-												</p>
-											{/if}
-											<div class="row">
-												<button
-													class="btn primary sm"
-													type="submit"
-													data-testid="edit-save"
-													disabled={!may || gBusy || !gLabel.trim()}
-													title={busyWhy(b.id, hint)}
-												>
-													{gBusy ? 'Saving…' : 'Save'}
-												</button>
-												<button class="btn sm" type="button" onclick={() => (gEditing = null)}>Cancel</button>
-											</div>
-										</form>
-									</td>
-								</tr>
-							{/if}
-							{#if b.kind === 'web_chat' && shown === b.id}
-								<tr class="cb-snippet-row">
-									<td colspan="5" data-testid="binding-panel">
-										<p class="muted small">
-											{#if b.settings?.allowed_origins?.length}
-												Paste this before <code>&lt;/body&gt;</code> on {b.settings.allowed_origins.join(
-													', ',
-												)}.
-											{:else}
-												No sites yet — only the hosted test page can open this chat. Add your website's origin
-												to embed it, then paste this before <code>&lt;/body&gt;</code>.
-											{/if}
-										</p>
-										<pre class="cb-snippet" data-testid="binding-snippet">{webChatSnippet(b)}</pre>
-										<button class="btn sm" type="button" onclick={() => copy(webChatSnippet(b))}>Copy</button>
-										{#if webChatDemoUrl(b)}
-											<a
-												class="btn sm"
-												href={webChatDemoUrl(b)}
-												target="_blank"
-												rel="noopener"
-												data-testid="webchat-try"
-											>
-												Try it
-											</a>
-											<span class="muted small">Opens the hosted test page with this widget.</span>
-										{:else}
-											<span class="muted small" data-testid="webchat-try-off">
-												Enable this binding to try it on the hosted test page.
-											</span>
-										{/if}
-										{#if b.env === 'test'}
-											{#if b.settings?.identity?.mode === 'hs256' && b.has_credential}
-												<form
-													class="row"
-													data-testid="webchat-try-as-form"
-													onsubmit={(e) => {
-														e.preventDefault();
-														void tryAsCustomer(b);
-													}}
-												>
-													<label class="field">
-														Customer reference from your system
-														<input
-															class="input"
-															bind:value={tryRef}
-															maxlength="200"
-															autocomplete="off"
-															data-testid="webchat-try-customer"
-															disabled={!may}
-														/>
-													</label>
+												<div class="row">
+													<button
+														class="btn primary sm"
+														type="submit"
+														data-testid="widget-save"
+														disabled={!may || busy === b.id || !!panelError}
+														title={hint ?? panelError ?? undefined}
+													>
+														Save widget
+													</button>
+													{#if may && panelError}<span class="muted small" role="alert">
+															{panelError}
+														</span>{/if}
+												</div>
+											</form>
+
+											<div class="cb-rotate" data-testid="widget-rotate">
+												{#if rotating === b.id}
+													<p class="small" role="alert">
+														A new key ends every open chat on this widget, and the snippet on your site stops
+														working until you replace it with the new one.
+													</p>
+													<span
+														class="cb-confirm"
+														role="group"
+														aria-label={`Rotate the key of “${b.label}”?`}
+													>
+														<button
+															class="btn sm danger"
+															type="button"
+															data-testid="widget-rotate-confirm"
+															disabled={!may || busy === b.id}
+															onclick={() => rotate(b)}
+														>
+															Rotate key and end open chats
+														</button>
+														<button class="btn sm" type="button" onclick={() => (rotating = null)}>
+															Cancel
+														</button>
+													</span>
+												{:else}
 													<button
 														class="btn sm"
-														type="submit"
-														data-testid="webchat-try-as"
-														disabled={!may || !tryRef.trim() || tryBusy === b.id}
-													>
-														Try as this customer
-													</button>
-													<span class="muted small">
-														Opens the test page signed in as that customer, as your site would.
-													</span>
-													{#if tryError?.id === b.id}
-														<span class="small" role="alert" data-testid="webchat-try-as-error">
-															{tryError.message}
-														</span>
-													{/if}
-												</form>
-											{:else}
-												<p class="muted small" data-testid="webchat-try-anon-note">
-													The test page opens as an anonymous visitor. To try this channel as one of your
-													customers, set customer identity to HS256 and make its secret first.
-												</p>
-											{/if}
-										{/if}
-
-										<form
-											class="cb-widget"
-											data-testid="widget-form"
-											onsubmit={(e) => {
-												e.preventDefault();
-												void savePanel(b);
-											}}
-										>
-											<fieldset class="cb-cred">
-												<legend>What the widget shows</legend>
-												<label class="field">
-													Title ({display.title.length}/{WEBCHAT_TITLE_MAX})
-													<input
-														class="input"
-														bind:value={display.title}
-														maxlength={WEBCHAT_TITLE_MAX}
-														placeholder="Chat with us"
-														data-testid="widget-title"
-														disabled={!may}
-													/>
-												</label>
-												<label class="field">
-													Greeting ({display.greeting.length}/{WEBCHAT_GREETING_MAX})
-													<textarea
-														class="input"
-														rows="2"
-														bind:value={display.greeting}
-														maxlength={WEBCHAT_GREETING_MAX}
-														placeholder="Hi! How can we help?"
-														data-testid="widget-greeting"
-														disabled={!may}></textarea>
-												</label>
-												<label class="field">
-													Suggested questions (one per line, at most {WEBCHAT_SUGGESTION_MAX})
-													<textarea
-														class="input"
-														rows="3"
-														bind:value={display.suggestions}
-														placeholder="Where is my parcel?&#10;How do I return an item?"
-														data-testid="widget-suggestions"
-														disabled={!may}></textarea>
-												</label>
-												<label class="field">
-													Colour (#rrggbb)
-													<span class="row">
-														<input
-															class="input mono cb-colour"
-															bind:value={display.colour}
-															placeholder="#1f6feb"
-															data-testid="widget-colour"
-															disabled={!may}
-														/>
-														<input
-															type="color"
-															aria-label="Pick the colour"
-															value={WEBCHAT_COLOUR_RE.test(display.colour) ? display.colour : '#1f6feb'}
-															oninput={(e) => (display.colour = e.currentTarget.value)}
-															disabled={!may}
-														/>
-													</span>
-												</label>
-											</fieldset>
-											<label class="field">
-												Websites that may show this chat (one origin per line)
-												<textarea
-													class="input mono"
-													rows="2"
-													bind:value={wOrigins}
-													placeholder="https://shop.example.com"
-													data-testid="widget-origins"
-													disabled={!may}></textarea>
-											</label>
-											<label class="cb-check">
-												<input
-													type="checkbox"
-													bind:checked={gAttCustomer}
-													data-testid="widget-attach-customer"
-													disabled={!may}
-												/> Customers can send photos and PDFs
-											</label>
-											<label class="cb-check">
-												<input
-													type="checkbox"
-													bind:checked={gAttStaff}
-													data-testid="widget-attach-staff"
-													disabled={!may}
-												/> Staff can send photos and PDFs
-											</label>
-											<label class="cb-check">
-												<input
-													type="checkbox"
-													bind:checked={csat}
-													data-testid="widget-csat"
-													disabled={!may}
-												/> Ask the customer for a rating (1–5) when a case closes
-											</label>
-											<fieldset class="cb-cred" data-testid="widget-turnstile">
-												<legend>Bot check before a chat starts (Cloudflare Turnstile)</legend>
-												<label class="field">
-													Turnstile
-													<Select
-														class="input"
-														options={TURNSTILE_MODES.map((m) => m.mode)}
-														labelOf={(k) => TURNSTILE_MODES.find((m) => m.mode === k)?.label ?? k}
-														bind:value={tsMode}
-														testid="widget-turnstile-mode"
-														disabled={!may}
-													/>
-												</label>
-												{#if tsMode === 'platform'}
-													<p class="muted small">
-														The platform's widget answers only on nonagentic.ai pages; on another site chats
-														cannot start — use your own widget there.
-													</p>
-												{:else if tsMode === 'own'}
-													<label class="field">
-														Site key
-														<input
-															class="input mono"
-															bind:value={tsSiteKey}
-															placeholder="0x4AAAAAAA…"
-															data-testid="widget-turnstile-site-key"
-															disabled={!may}
-														/>
-													</label>
-													<label class="field">
-														Secret key {tsHasSecret ? '(set — leave empty to keep it)' : ''}
-														<input
-															class="input"
-															type="password"
-															autocomplete="new-password"
-															bind:value={tsSecret}
-															data-testid="widget-turnstile-secret"
-															disabled={!may}
-														/>
-													</label>
-												{/if}
-											</fieldset>
-											<fieldset class="cb-cred" data-testid="widget-identity">
-												<legend>Known customers (sign-in proof from your site)</legend>
-												<p class="muted small">
-													When your site already knows who is chatting, it can hand the chat a signed proof.
-													The chat then greets the customer by name and never asks who they are.
-												</p>
-												<label class="field">
-													Identity
-													<Select
-														class="input"
-														options={IDENTITY_MODES.map((m) => m.mode)}
-														labelOf={(k) => IDENTITY_MODES.find((m) => m.mode === k)?.label ?? k}
-														bind:value={idMode}
-														testid="widget-identity-mode"
-														disabled={!may}
-													/>
-												</label>
-												{#if idMode !== 'off'}
-													<label class="field">
-														Issuer
-														<input
-															class="input"
-															bind:value={idIssuer}
-															placeholder="https://shop.example"
-															data-testid="widget-identity-issuer"
-															disabled={!may}
-														/>
-													</label>
-													<label class="field">
-														Sign-in URL (where a visitor who is not signed in goes; optional)
-														<input
-															class="input"
-															bind:value={idSignIn}
-															placeholder="https://shop.example/login"
-															data-testid="widget-identity-sign-in"
-															disabled={!may}
-														/>
-													</label>
-													<label class="field">
-														Session hours (1–24; empty = {IDENTITY_DEFAULT_HOURS})
-														<input
-															class="input cb-num"
-															type="number"
-															min="1"
-															max="24"
-															step="1"
-															bind:value={idHours}
-															placeholder={String(IDENTITY_DEFAULT_HOURS)}
-															data-testid="widget-identity-hours"
-															disabled={!may}
-														/>
-													</label>
-												{/if}
-												{#if idMode === 'es256'}
-													<label class="field">
-														Public keys (JWK, one or two, each with a "kid")
-														<textarea
-															class="input mono"
-															rows="6"
-															bind:value={idJwks}
-															placeholder={'{"kty":"EC","crv":"P-256","kid":"2026-1","x":"…","y":"…"}'}
-															data-testid="widget-identity-jwks"
-															disabled={!may}></textarea>
-													</label>
-												{/if}
-												{#if idMode === 'hs256'}
-													<div class="cb-secret" data-testid="widget-identity-secret-box">
-														{#if b.settings?.identity?.mode !== 'hs256'}
-															<p class="muted small">
-																Save the widget with HS256 first, then make the secret.
-															</p>
-														{/if}
-														<label class="cb-check">
-															<input
-																type="checkbox"
-																bind:checked={idRevoke}
-																data-testid="widget-identity-revoke"
-																disabled={!may}
-															/> Also sign out open identified chats
-														</label>
-														<button
-															class="btn sm"
-															type="button"
-															data-testid="widget-identity-secret-make"
-															disabled={!may || busy === b.id || b.settings?.identity?.mode !== 'hs256'}
-															title={busyWhy(b.id, hint)}
-															onclick={() => makeSecret(b)}
-														>
-															{b.has_credential || idSecret?.id === b.id
-																? 'Rotate secret'
-																: 'Generate secret'}
-														</button>
-														<span class="muted small">
-															The old secret keeps working for 24 hours, so you can switch your server over.
-														</span>
-														{#if idSecret && idSecret.id === b.id}
-															<div class="cb-once" role="alert" data-testid="widget-identity-secret-once">
-																<p class="small">
-																	<strong>Copy this secret now.</strong> It is shown only once and cannot be read
-																	again. Put it in your server, never in a web page.
-																</p>
-																<code class="mono" data-testid="widget-identity-secret-value">
-																	{idSecret.secret}
-																</code>
-																<span class="muted small">Key id {idSecret.kid}</span>
-																<span class="row">
-																	<button
-																		class="btn sm"
-																		type="button"
-																		data-testid="widget-identity-secret-copy"
-																		onclick={() => idSecret && copy(idSecret.secret, 'Secret')}
-																	>
-																		Copy
-																	</button>
-																	<button
-																		class="btn sm"
-																		type="button"
-																		data-testid="widget-identity-secret-done"
-																		onclick={() => (idSecret = null)}
-																	>
-																		I have saved it
-																	</button>
-																</span>
-															</div>
-														{/if}
-													</div>
-												{/if}
-											</fieldset>
-											<fieldset class="cb-cred">
-												<legend>Limits ({WEBCHAT_LIMIT_MIN}–{WEBCHAT_LIMIT_MAX}; empty = the default)</legend>
-												{#each WEBCHAT_LIMITS as l (l.key)}
-													<label class="field">
-														{l.label}
-														<input
-															class="input cb-num"
-															type="number"
-															min={WEBCHAT_LIMIT_MIN}
-															max={WEBCHAT_LIMIT_MAX}
-															step="1"
-															placeholder={String(WEBCHAT_LIMIT_DEFAULTS[l.key])}
-															value={limits[l.key]}
-															oninput={(e) => (limits[l.key] = e.currentTarget.value)}
-															data-testid="widget-limit-{l.key}"
-															disabled={!may}
-														/>
-													</label>
-												{/each}
-											</fieldset>
-											<div class="row">
-												<button
-													class="btn primary sm"
-													type="submit"
-													data-testid="widget-save"
-													disabled={!may || busy === b.id || !!panelError}
-													title={hint ?? panelError ?? undefined}
-												>
-													Save widget
-												</button>
-												{#if may && panelError}<span class="muted small" role="alert">{panelError}</span>{/if}
-											</div>
-										</form>
-
-										<div class="cb-rotate" data-testid="widget-rotate">
-											{#if rotating === b.id}
-												<p class="small" role="alert">
-													A new key ends every open chat on this widget, and the snippet on your site stops
-													working until you replace it with the new one.
-												</p>
-												<span class="cb-confirm" role="group" aria-label={`Rotate the key of “${b.label}”?`}>
-													<button
-														class="btn sm danger"
 														type="button"
-														data-testid="widget-rotate-confirm"
+														data-testid="widget-rotate-start"
 														disabled={!may || busy === b.id}
-														onclick={() => rotate(b)}
+														title={busyWhy(b.id, hint)}
+														onclick={() => (rotating = b.id)}
 													>
-														Rotate key and end open chats
+														Rotate key…
 													</button>
-													<button class="btn sm" type="button" onclick={() => (rotating = null)}>
-														Cancel
-													</button>
-												</span>
-											{:else}
-												<button
-													class="btn sm"
-													type="button"
-													data-testid="widget-rotate-start"
-													disabled={!may || busy === b.id}
-													title={busyWhy(b.id, hint)}
-													onclick={() => (rotating = b.id)}
-												>
-													Rotate key…
-												</button>
-												<span class="muted small">Use it when the key leaked or the widget is abused.</span>
-											{/if}
-										</div>
-									</td>
-								</tr>
-							{/if}
-						{/each}
-					</tbody>
-				</table>
+													<span class="muted small">Use it when the key leaked or the widget is abused.</span>
+												{/if}
+											</div>
+										</td>
+									</tr>
+								{/if}
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			</Card>
+		{/snippet}
+	</LoadState>
+
+	<section class="cb-add" data-testid="binding-add" aria-label="Add a channel binding">
+		<h2>Add a binding</h2>
+		<form
+			class="cb-form"
+			onsubmit={(e) => {
+				e.preventDefault();
+				void add();
+			}}
+		>
+			<label class="field">
+				Channel
+				<Select
+					class="input"
+					options={[...BINDING_KINDS]}
+					labelOf={(k) => BINDING_KIND_LABEL[k]}
+					bind:value={kind}
+					testid="binding-kind"
+					disabled={!may}
+				/>
+			</label>
+			<label class="field">
+				Side
+				<Select
+					class="input"
+					options={sides}
+					labelOf={(s) => (s === 'customer' ? 'Customers reach the job here' : 'Staff get handovers here')}
+					bind:value={side}
+					testid="binding-side"
+					disabled={!may}
+				/>
+			</label>
+			<label class="field">
+				Label
+				<input class="input" bind:value={label} data-testid="binding-label" maxlength="120" disabled={!may} />
+			</label>
+			{#if idLabel}
+				<label class="field">
+					{idLabel}
+					<input
+						class="input mono"
+						bind:value={externalId}
+						data-testid="binding-external-id"
+						disabled={!may}
+					/>
+				</label>
+			{:else}
+				<p class="muted small">The web chat key (<code>wk_…</code>) is generated when you add the binding.</p>
+			{/if}
+
+			{#if kind === 'web_chat'}
+				<label class="field">
+					Allowed origins (one per line; empty = the hosted test page only)
+					<textarea
+						class="input mono"
+						rows="2"
+						placeholder="https://shop.example.com"
+						bind:value={origins}
+						data-testid="binding-origins"
+						disabled={!may}></textarea>
+				</label>
+			{:else if side === 'worker' && kind === 'helpdesk'}
+				<label class="field">
+					Helpdesk URL
+					<input
+						class="input mono"
+						placeholder="http://frappe.example.com:8000"
+						bind:value={hdBaseUrl}
+						data-testid="binding-hd-base-url"
+						disabled={!may}
+					/>
+				</label>
+				<label class="field">
+					Service user (ticket requester when the customer has no email)
+					<input
+						class="input mono"
+						placeholder="agent-bot@helpdesk.example.com"
+						bind:value={hdServiceUser}
+						data-testid="binding-hd-service-user"
+						disabled={!may}
+					/>
+				</label>
+			{/if}
+
+			{#if CREDENTIAL_FIELDS[kind].length}
+				<fieldset class="cb-cred">
+					<legend>
+						{credentialRequired(kind)
+							? 'Credential (required)'
+							: "Own credential (optional — leave empty to use the platform's)"}
+					</legend>
+					{#each CREDENTIAL_FIELDS[kind] as f (f.key)}
+						<label class="field">
+							{f.label}
+							<input
+								class="input"
+								type="password"
+								autocomplete="new-password"
+								value={cred[f.key] ?? ''}
+								oninput={(e) => (cred = { ...cred, [f.key]: e.currentTarget.value })}
+								data-testid="binding-cred-{f.key}"
+								disabled={!may}
+							/>
+						</label>
+					{/each}
+				</fieldset>
+			{/if}
+
+			<div class="row">
+				<button
+					class="btn primary"
+					type="submit"
+					data-testid="binding-create"
+					disabled={!may || saving || !!missing}
+					title={hint ?? missing ?? undefined}
+				>
+					Add binding
+				</button>
+				{#if may && missing}<span class="muted small">{missing}</span>{/if}
 			</div>
-		</Card>
-	{/snippet}
-</LoadState>
-
-<section class="cb-add" data-testid="binding-add" aria-label="Add a channel binding">
-	<h2>Add a binding</h2>
-	{#if !may}<p class="muted small" data-testid="bindings-role-note">
-			{CHANNELS_HINT}
-		</p>{/if}
-	<form
-		class="cb-form"
-		onsubmit={(e) => {
-			e.preventDefault();
-			void add();
-		}}
-	>
-		<label class="field">
-			Channel
-			<Select
-				class="input"
-				options={[...BINDING_KINDS]}
-				labelOf={(k) => BINDING_KIND_LABEL[k]}
-				bind:value={kind}
-				testid="binding-kind"
-				disabled={!may}
-			/>
-		</label>
-		<label class="field">
-			Side
-			<Select
-				class="input"
-				options={sides}
-				labelOf={(s) => (s === 'customer' ? 'Customers reach the job here' : 'Staff get handovers here')}
-				bind:value={side}
-				testid="binding-side"
-				disabled={!may}
-			/>
-		</label>
-		<label class="field">
-			Label
-			<input class="input" bind:value={label} data-testid="binding-label" maxlength="120" disabled={!may} />
-		</label>
-		{#if idLabel}
-			<label class="field">
-				{idLabel}
-				<input class="input mono" bind:value={externalId} data-testid="binding-external-id" disabled={!may} />
-			</label>
-		{:else}
-			<p class="muted small">The web chat key (<code>wk_…</code>) is generated when you add the binding.</p>
-		{/if}
-
-		{#if kind === 'web_chat'}
-			<label class="field">
-				Allowed origins (one per line; empty = the hosted test page only)
-				<textarea
-					class="input mono"
-					rows="2"
-					placeholder="https://shop.example.com"
-					bind:value={origins}
-					data-testid="binding-origins"
-					disabled={!may}></textarea>
-			</label>
-		{:else if side === 'worker' && kind === 'helpdesk'}
-			<label class="field">
-				Helpdesk URL
-				<input
-					class="input mono"
-					placeholder="http://frappe.example.com:8000"
-					bind:value={hdBaseUrl}
-					data-testid="binding-hd-base-url"
-					disabled={!may}
-				/>
-			</label>
-			<label class="field">
-				Service user (ticket requester when the customer has no email)
-				<input
-					class="input mono"
-					placeholder="agent-bot@helpdesk.example.com"
-					bind:value={hdServiceUser}
-					data-testid="binding-hd-service-user"
-					disabled={!may}
-				/>
-			</label>
-		{/if}
-
-		{#if CREDENTIAL_FIELDS[kind].length}
-			<fieldset class="cb-cred">
-				<legend>
-					{credentialRequired(kind)
-						? 'Credential (required)'
-						: "Own credential (optional — leave empty to use the platform's)"}
-				</legend>
-				{#each CREDENTIAL_FIELDS[kind] as f (f.key)}
-					<label class="field">
-						{f.label}
-						<input
-							class="input"
-							type="password"
-							autocomplete="new-password"
-							value={cred[f.key] ?? ''}
-							oninput={(e) => (cred = { ...cred, [f.key]: e.currentTarget.value })}
-							data-testid="binding-cred-{f.key}"
-							disabled={!may}
-						/>
-					</label>
-				{/each}
-			</fieldset>
-		{/if}
-
-		<div class="row">
-			<button
-				class="btn primary"
-				type="submit"
-				data-testid="binding-create"
-				disabled={!may || saving || !!missing}
-				title={hint ?? missing ?? undefined}
-			>
-				Add binding
-			</button>
-			{#if may && missing}<span class="muted small">{missing}</span>{/if}
-		</div>
-		{#if unavailable}<p class="cb-unavailable small" role="alert" data-testid="binding-unavailable">
-				{BINDING_UNAVAILABLE}
-			</p>{/if}
-	</form>
-</section>
+			{#if unavailable}<p class="cb-unavailable small" role="alert" data-testid="binding-unavailable">
+					{BINDING_UNAVAILABLE}
+				</p>{/if}
+		</form>
+	</section>
+{/if}
 
 <ConfirmDrawer
 	bind:open={confirmOpen}
