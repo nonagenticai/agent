@@ -10,6 +10,7 @@
 	import { setQuery } from '$lib/query';
 	import { duration } from '$lib/format';
 	import { api, app } from '$lib/app.svelte';
+	import { JOBS_HREF, jobHref } from '$lib/scope';
 	import { Resource } from '$lib/load.svelte';
 	import { debounce } from '$lib/debounce';
 	import type { Paged } from '$lib/api/types/core';
@@ -43,6 +44,10 @@
 	const action = $derived(param('action'));
 	const status = $derived(param('status'));
 	const job = $derived(param('job'));
+	/** Operation calls are job-scoped: follow the job filter (or the active job), else the Jobs list. */
+	const callsJob = $derived(job || app.job || app.jobs[0]?.key || '');
+	const callsHref = $derived(jobHref(callsJob, '/operation-calls'));
+	const callsLabel = $derived(callsJob ? (app.jobs.find((j) => j.key === callsJob)?.label ?? callsJob) : '');
 	const family = $derived(param('family'));
 	const before = $derived(param('before'));
 	const narrowed = $derived(!!(q || actorType || actor || action || status || job || family));
@@ -261,7 +266,11 @@
 			{c.total} operation calls: <b>{c.success}</b> ok · <b>{c.denied}</b> not allowed by policy ·
 			<b>{c.error}</b> failed · <b>{c.fallback}</b> fell back. Denials are the tool scope working; failures
 			are the system answering badly.
-			<a href={`/admin/jobs/${app.jobs[0]?.key ?? ''}/operation-calls`}>Operation calls →</a>
+			{#if callsJob}
+				<a href={callsHref}>Operation calls · {callsLabel} →</a>
+			{:else}
+				<a href={JOBS_HREF}>Choose an agent/job →</a>
+			{/if}
 		</p>
 	{/if}
 </div>

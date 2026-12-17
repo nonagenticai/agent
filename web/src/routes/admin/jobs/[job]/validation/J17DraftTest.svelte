@@ -195,8 +195,8 @@
 				<span class="j17-det">this page · Test environment</span>
 			</li>
 			<li>
-				<a class="j17-step" href="{base}/release">3 · Publish</a>
-				<span class="j17-det">cut → approve → apply</span>
+				<a class="j17-step" href="{base}/release">3 · Release</a>
+				<span class="j17-det">Review release → Approve release → Go live</span>
 			</li>
 			<li>
 				<span class="j17-step">4 · Live</span>
@@ -237,7 +237,7 @@
 						scenarios…{:else}Run on draft{/if}
 				</button>
 				<a class="btn" href={testChatHref(app.job)}>Try it in test chat</a>
-				<a class="btn" href="{base}/release">Review &amp; publish</a>
+				<a class="btn" href="{base}/release">Review release</a>
 			</div>
 		</section>
 

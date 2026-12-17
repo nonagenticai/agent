@@ -183,9 +183,9 @@
 			</ol>
 			<span class="j18-note">
 				{#if p.status === 'draft'}
-					<a href="/chat">Try it in the test chat</a> · <a href="{base}/release">Review &amp; publish</a>
+					<a href="/chat">Try it in the test chat</a> · <a href="{base}/release">Review release</a>
 				{:else if p.status === 'in_release'}
-					Bundled in the approved cut — <a href="{base}/release">apply it</a> to go live.
+					Bundled in the approved release — <a href="{base}/release">go live</a>.
 				{:else}
 					Live in production{#if p.release}&nbsp;since <span class="mono">{p.release}</span>{/if}.
 				{/if}
