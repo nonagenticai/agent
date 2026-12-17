@@ -6,8 +6,9 @@
 //! - A **turn** is one qualifier call (`use = 'qualify'`): the runtime qualifies every drained customer or staff turn
 //!   once. **Tokens** are `tokens_in + tokens_out` of every call.
 //! - `totals`, `funding`, `rows`, `daily` and `staff_daily` count conversation usage: every source but the
-//!   generator's (`generator`, `discovery`), which is `sources[generator]` (D56). Customers vs staff is the actor:
-//!   `callers:<channel>` or a staff sub.
+//!   generator's (`generator`, `discovery`) and the job authoring assistant's (`authoring`), reported apart as
+//!   `sources[generator]` (D56) and `sources[authoring]`. Customers vs staff is the actor: `callers:<channel>` or
+//!   a staff sub.
 //! - `previous` is the window before this one, `null` when it would reach past 90 days.
 //! - `drivers`: turns and tokens per (job, qualified activity) — the row's own activity, else the case the call
 //!   qualified (the conversation's first case started at or after the call), else `unqualified` — and `searches`,
@@ -26,6 +27,8 @@ use crate::readmodel::tenant::{TenantRow, licence_status};
 pub const FUNDING: [&str; 3] = ["local_gpu", "platform_external", "tenant_byo"];
 /// The sources that are generator usage, not conversation usage (D56).
 const GENERATOR_SOURCES: [&str; 2] = ["generator", "discovery"];
+/// The job authoring assistant's own source (0285): tenant usage, but not conversation usage.
+const AUTHORING_SOURCE: &str = "authoring";
 /// The furthest back the report reaches (`previous` is null beyond it).
 pub const LEDGER_DAYS: i64 = 90;
 
@@ -101,6 +104,10 @@ struct Slice {
 impl Slice {
     fn generator(&self) -> bool {
         GENERATOR_SOURCES.contains(&self.source.as_str())
+    }
+
+    fn authoring(&self) -> bool {
+        self.source == AUTHORING_SOURCE
     }
 
     fn customer(&self) -> bool {
@@ -266,7 +273,7 @@ pub async fn tenant_usage(
                 .bind(from)
                 .fetch_all(&mut *conn)
                 .await?;
-            let conv = prev.iter().filter(|s| !s.generator());
+            let conv = prev.iter().filter(|s| !s.generator() && !s.authoring());
             let (turns, tokens) = conv.fold((0, 0), |(a, b), s| (a + s.turns, b + s.tokens));
             json!({"turns": turns, "tokens": tokens})
         }
@@ -314,13 +321,22 @@ pub async fn tenant_usage(
     let mut funding = Lanes::default();
     let mut groups: BTreeMap<String, Bucket> = BTreeMap::new();
     let mut daily: BTreeMap<NaiveDate, (i64, i64, i64)> = BTreeMap::new();
-    let (mut customers, mut staff_src, mut gen_src) =
-        (Bucket::default(), Bucket::default(), Bucket::default());
+    let (mut customers, mut staff_src, mut gen_src, mut authoring_src) = (
+        Bucket::default(),
+        Bucket::default(),
+        Bucket::default(),
+        Bucket::default(),
+    );
     let (mut turns, mut tokens) = (0i64, 0i64);
     for s in &slices {
         if s.generator() {
             gen_src.tokens += s.tokens;
             gen_src.lanes.add(&s.funding, s.tokens);
+            continue;
+        }
+        if s.authoring() {
+            authoring_src.tokens += s.tokens;
+            authoring_src.lanes.add(&s.funding, s.tokens);
             continue;
         }
         turns += s.turns;
@@ -424,6 +440,7 @@ pub async fn tenant_usage(
             source("customers", "Customer conversations", &customers, Some(customers.turns)),
             source("staff", "Staff test chats", &staff_src, Some(staff_src.turns)),
             source("generator", "Generator runs", &gen_src, None),
+            source("authoring", "Job authoring assistant", &authoring_src, None),
         ],
         "plan": {"name": plan, "licence": licence_status(t), "allowance": null},
     }))

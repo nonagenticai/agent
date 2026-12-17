@@ -66,8 +66,9 @@ assistant is unsure** and gets **advice when existing jobs overlap**.
    `selection`); knowledge kind → `routes/knowledge_kinds.rs::bind` (`J10`, kind `knowledge`).
 6. **Usage source is constrained**: migration 0285 extends `usage_event_source_check` with `'authoring'` and
    `usage::emit::SOURCES` gains it; `use_` is `"authoring"`; provider resolution stays `Use::Generator`.
-7. **Job volume**: board `live` is `null`; portfolio volume uses `readmodel/agent_status.rs::agent_status`
-   and `bus_admin::agents`.
+7. **Job volume**: board `live` is `null`; portfolio volume is the tenant's own `agent_case` row count per
+   job (a deterministic read inside the analysis transaction; the `agent_status`/`bus_admin::agents`
+   read models open their own transactions and are not used inside portfolio analysis).
 8. **Web wiring**: no `AREA_FACTORIES`; every new API method/page is registered in `ROUTES`, `live-client.ts`,
    `client.ts`, `guard.test.ts`, `pages.ts` and the coverage/page-title tests.
 
@@ -97,15 +98,21 @@ AuthoringSession — authoring_session / authoring_turn / authoring_question /
   ▼
 Authoring engine — bounded per-turn tool loop (new authoring/engine.rs; tenant generator provider)
   ▼
-Tools — each an existing read capability, never a job writer:
-  read_selection / read_profile / read_job
-  classify_industry(text, passages)  → ranked candidates (layer keys, axis values, evidence quote)
-  ingest_files(files)                → strata_ingest (28 extensions) → tenant leaf store
-  read_knowledge(kind, query)        → knowledge/stores.rs::query_leaf_set
-  suggest_config(field, evidence)    → SelectionOptions + axis rules + templates + kinds/packs
+Tools — each an existing read capability, never a job writer (the fixed nine-tool server set):
+  read_profile()                     → company profile
+  read_selection {job?} / read_job {job?}
+  read_artifacts()                   → the session's uploaded files and states
+  classify_industry()                → ranked candidates (layer keys, axis values, evidence quote;
+                                       latest admin text + the session's uploaded passages)
+  read_knowledge {kind?, query?}     → platform kinds/packs filtered by kind/query; with query,
+                                       passages from the session's leaf store via
+                                       knowledge/stores.rs::query_leaf_set
   ask_question(question)             → authoring_question (blocking while asked)
-  draft_job_proposal()               → authoring_proposal (per-field provenance)
+  draft_job_proposal {industry?, department?}
+                                     → authoring_proposal with per-field suggestions/provenance
+                                       (SelectionOptions + axis rules + templates + kinds/packs)
   analyse_portfolio()                → read-only recommendations
+  Files are ingested by the chat upload route (POST …/attachments), not by a model tool.
   ▼
 Acceptance calls the existing D54 handler (create job / selection target / knowledge-kind bind).
 ```
@@ -162,7 +169,9 @@ Six tenant-scoped tables, RLS `tenant_isolation`, full `agent_app` grants, liste
   `strata_ingest_job_id`, leaf store, document ids, topic keys, passages, error.
 - `authoring_proposal` — proposal: job_id (nullable for `create_job`), kind `create_job|selection|knowledge_kind|journey_draft`,
   target area/page/target_kind, payload jsonb (per-field provenance), state `open|accepted|dismissed`,
-  accepted_by/at, ledger_id.
+  accepted_by/at, ledger_id. Accept handles `create_job`, `selection` and `knowledge_kind`;
+  `journey_draft` is a stored draft only (accept answers 422 `proposal_not_acceptable`, the UI shows
+  no Accept button for it).
 - `authoring_recommendation` — portfolio recommendation: kind, job_ids, evidence jsonb, status.
 
 `usage_event_source_check` gains `'authoring'`.
@@ -203,6 +212,16 @@ Web: `web/src/routes/admin/assistant/`, `web/src/lib/api/areas/authoring.ts`,
   applied.
 - 2026-12-17 — `authoring_proposal` added as the sixth table so accept has a stored proposal; `questions/{q}/answer`
   carries `{waive: true}`.
+- 2026-12-18 (Session 4) — tool list reconciled with the implementation: `suggest_config` is not a
+  model tool (suggestions are synthesised deterministically by `draft_job_proposal`, each carrying
+  value, provenance `platform_default|tenant_evidence`, evidence and confidence); file ingestion
+  happens on the upload route; `read_artifacts` is an extra read tool. `read_knowledge` now honours
+  `kind`/`query` and searches the session leaf store via `query_leaf_set`, propagating DB errors.
+  `journey_draft` stays a schema kind but is draft-only (no accept handler; UI hides Accept). SSE
+  `stream: true` returns one `turn` event after the turn completes (the page uses JSON). Portfolio
+  volume is the `agent_case` count (see §3 correction 7). The `authoring` usage source is reported
+  apart in `GET /api/tenant/usage` (`sources[authoring]`), never in conversation totals or staff
+  test chats.
 
 ## 6. Acceptance criteria (Gherkin, `@verify` per scenario)
 

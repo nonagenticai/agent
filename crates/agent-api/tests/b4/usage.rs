@@ -206,6 +206,12 @@ async fn seed_mix(f: &Fx) {
     generator.source = "generator";
     generator.use_ = "generator";
     seed(db, generator).await;
+    // a job-less authoring assistant call (0285 `authoring`): tenant usage, never conversation usage
+    let mut authoring = turn(f.tenant, f.returns, "u-admin", "tenant_byo", 700);
+    authoring.job = None;
+    authoring.source = "authoring";
+    authoring.use_ = "authoring";
+    seed(db, authoring).await;
     // 40 days ago: outside a 7-day window
     let mut old = turn(f.tenant, f.returns, "callers:web_chat", "local_gpu", 999);
     old.days_ago = 40;
@@ -285,6 +291,15 @@ async fn report_matches_seeded_events_per_group() {
     assert!(src("generator")["turns"].is_null());
     assert_eq!(src("generator")["tokens"], 1_000);
     assert_eq!(src("generator")["funding"]["platform_external"], 1_000);
+    // the authoring assistant's calls are reported apart and never inflate staff test chats
+    assert!(src("authoring")["turns"].is_null());
+    assert_eq!(src("authoring")["tokens"], 700);
+    assert_eq!(src("authoring")["funding"]["tenant_byo"], 700);
+    assert_eq!(
+        src("staff")["tokens"],
+        230,
+        "authoring is not staff chat usage"
+    );
 
     let b = report(&f.e, "7", "user").await;
     assert_eq!(b["rows"].as_array().unwrap().len(), 3, "{b}");
@@ -366,7 +381,7 @@ async fn funding_lanes_sum_to_total() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|s| s["key"] != "generator")
+            .filter(|s| s["key"] != "generator" && s["key"] != "authoring")
             .map(|s| {
                 assert_eq!(
                     lanes_sum(&s["funding"]),

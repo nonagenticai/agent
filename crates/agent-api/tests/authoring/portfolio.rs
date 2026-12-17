@@ -213,3 +213,65 @@ async fn ja_portfolio_2_analysis_is_read_only() {
             .unwrap();
     assert!(written > 0, "analysis wrote its recommendations");
 }
+
+/// A recommendation the next analysis no longer produces is closed (`dismissed`), not returned
+/// forever: after the shared activities are removed the combine advice disappears.
+#[tokio::test]
+async fn stale_recommendations_are_closed_by_the_next_analysis() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job_a = create_job(&e, t, "job_a", "Job A").await;
+    let job_b = create_job(&e, t, "job_b", "Job B").await;
+    add_activity_overlays(&e, t, job_a).await;
+    add_activity_overlays(&e, t, job_b).await;
+    let admin = person("u-admin", &[]);
+    let analyse = || async {
+        let (s, body) = send(
+            &e.app,
+            json(
+                "POST",
+                "/api/authoring/portfolio/analyse",
+                Some(&admin),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        body
+    };
+
+    let first = analyse().await;
+    let combines = |b: &Value| -> usize {
+        b["recommendations"]
+            .as_array()
+            .expect("recommendations array")
+            .iter()
+            .filter(|r| r["kind"] == "combine")
+            .count()
+    };
+    assert_eq!(combines(&first), 1, "{first}");
+
+    // the two jobs no longer share activities
+    sqlx::query("DELETE FROM job_overlay_row WHERE tenant_id = $1 AND job_id = $2")
+        .bind(t)
+        .bind(job_b)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+
+    let second = analyse().await;
+    assert_eq!(
+        combines(&second),
+        0,
+        "stale combine advice is not returned: {second}"
+    );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authoring_recommendation \
+          WHERE tenant_id = $1 AND kind = 'combine' AND status = 'open'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(open, 0, "the stale row was closed");
+}

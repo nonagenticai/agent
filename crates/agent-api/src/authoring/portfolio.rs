@@ -112,8 +112,31 @@ async fn gather(c: &mut PgConnection, id: Uuid, key: String, label: String) -> A
             if industry != selection.industry {
                 continue;
             }
-            // A pin/tag that is missing or refuses is skipped: the job still contributes its overlays.
-            if let Ok(journey) = grid::load_at(&mut *c, &pins, &selection, &department).await {
+            // A pin/tag that is missing or refuses is skipped: the job still contributes its
+            // overlays. The load runs under a savepoint so a failed statement does not abort the
+            // surrounding transaction (the later upserts would then fail with 25P02).
+            sqlx::query("SAVEPOINT portfolio_grid")
+                .execute(&mut *c)
+                .await?;
+            let journey = grid::load_at(&mut *c, &pins, &selection, &department).await;
+            let journey = match journey {
+                Ok(j) => {
+                    sqlx::query("RELEASE SAVEPOINT portfolio_grid")
+                        .execute(&mut *c)
+                        .await?;
+                    Some(j)
+                }
+                Err(_) => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT portfolio_grid")
+                        .execute(&mut *c)
+                        .await?;
+                    sqlx::query("RELEASE SAVEPOINT portfolio_grid")
+                        .execute(&mut *c)
+                        .await?;
+                    None
+                }
+            };
+            if let Some(journey) = journey {
                 for a in &journey.activities {
                     activities.insert(a.key.clone());
                     for o in &a.objects {
@@ -185,35 +208,31 @@ async fn gather(c: &mut PgConnection, id: Uuid, key: String, label: String) -> A
     .fetch_all(&mut *c)
     .await?;
 
-    // Best-effort evidence counters (degrade to 0).
+    // Evidence counters. Errors propagate: Postgres aborts the whole transaction on any failed
+    // statement, so "degrade to 0" would silently poison the later recommendation upsert.
     let volume: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_case WHERE job_id = $1")
         .bind(id)
         .fetch_one(&mut *c)
-        .await
-        .unwrap_or(0);
+        .await?;
     let gates: i64 = sqlx::query_scalar("SELECT count(*) FROM job_gate_question WHERE job_id = $1")
         .bind(id)
         .fetch_one(&mut *c)
-        .await
-        .unwrap_or(0);
+        .await?;
     let narrowings: i64 =
         sqlx::query_scalar("SELECT count(*) FROM toolset_narrowing WHERE job_id = $1")
             .bind(id)
             .fetch_one(&mut *c)
-            .await
-            .unwrap_or(0);
+            .await?;
     let procedures: i64 =
         sqlx::query_scalar("SELECT count(*) FROM procedure_version WHERE job_id = $1")
             .bind(id)
             .fetch_one(&mut *c)
-            .await
-            .unwrap_or(0);
+            .await?;
     let bindings: i64 =
         sqlx::query_scalar("SELECT count(*) FROM connector_bindings WHERE job_id = $1")
             .bind(id)
             .fetch_one(&mut *c)
-            .await
-            .unwrap_or(0);
+            .await?;
 
     Ok(JobFacts {
         id,
@@ -372,19 +391,40 @@ pub async fn analyse(
         }
     }
 
-    // Upsert recommendations; nothing else is written or deleted.
+    // Upsert the recommendations this analysis produces (re-opening a previously dismissed row),
+    // and close the open ones it no longer produces so stale advice is not returned forever.
+    // Only authoring_recommendation rows are touched; job data stays read-only.
     for rec in &recs {
         sqlx::query(
             "INSERT INTO authoring_recommendation (tenant_id, kind, job_ids, evidence) \
              VALUES (app_current_tenant(), $1, $2, $3) \
              ON CONFLICT (tenant_id, kind, job_ids) DO UPDATE \
-                 SET evidence = EXCLUDED.evidence, updated_at = now()",
+                 SET evidence = EXCLUDED.evidence, status = 'open', updated_at = now()",
         )
         .bind(rec.kind)
         .bind(rec.job_ids.as_slice())
         .bind(&rec.evidence)
         .execute(&mut *tx)
         .await?;
+    }
+    let open: Vec<(Uuid, String, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT id, kind, job_ids FROM authoring_recommendation WHERE status = 'open'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, kind, job_ids) in open {
+        let still = recs
+            .iter()
+            .any(|r| r.kind == kind.as_str() && r.job_ids == job_ids);
+        if !still {
+            sqlx::query(
+                "UPDATE authoring_recommendation SET status = 'dismissed', updated_at = now() \
+                  WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
 
     let out = store::list_recommendations(&mut *tx).await?;

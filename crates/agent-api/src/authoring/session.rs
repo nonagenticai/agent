@@ -115,6 +115,7 @@ pub async fn persist_admin_turn(
     text: &str,
     attachments: &[Uuid],
 ) -> ApiResult<AuthoringTurn> {
+    store::lock_session_for_turn(&mut *c, session_id).await?;
     let ord = store::next_turn_ord(&mut *c, session_id).await?;
     let no_calls = json!([]);
     store::insert_turn(

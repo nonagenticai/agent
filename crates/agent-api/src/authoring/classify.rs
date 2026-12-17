@@ -121,6 +121,7 @@ pub async fn classify(
     )
     .await?;
     tx.commit().await?;
+    let content = content.ok_or_else(super::llm::content_missing)?;
     let answer = parse_json_object(&content)?;
     let raw = answer
         .get("candidates")
@@ -165,7 +166,20 @@ async fn gather(
     let axes = vocab::axes(&mut *tx).await?;
     let axis_values = vocab::axis_values(&mut *tx, None).await?;
     let rules = vocab::axis_rules(&mut *tx).await?;
-    let templates = templates::job_templates(&mut *tx).await?;
+    // Retired tagged templates are not offered or accepted as evidence (synthesis filters them too).
+    let retired: Vec<(String, i32)> =
+        sqlx::query_as("SELECT layer, version FROM job_template_tag WHERE retired_at IS NOT NULL")
+            .fetch_all(&mut *tx)
+            .await?;
+    let templates: Vec<JobTemplateTag> = templates::job_templates(&mut *tx)
+        .await?
+        .into_iter()
+        .filter(|t| {
+            !retired
+                .iter()
+                .any(|(l, v)| l == &t.layer && *v == t.version)
+        })
+        .collect();
     let prior_row: Option<(String, Vec<String>, Option<String>, Vec<String>)> =
         sqlx::query_as::<_, (String, Vec<String>, Option<String>, Vec<String>)>(
             "SELECT industry, departments, region, languages FROM tenants WHERE id = $1",
@@ -182,8 +196,10 @@ async fn gather(
         },
         None => TenantPrior::default(),
     };
-    let llm = AuthoringLlm::resolve(&mut *tx, st, tenant).await?;
+    let pending = AuthoringLlm::resolve_db(&mut *tx, st, tenant).await?;
     tx.commit().await?;
+    // Netguard/DNS runs after the commit: no pool connection is held across it.
+    let llm = pending.finish(st, tenant).await?;
     Ok((
         PlatformCatalogue {
             options,
@@ -350,9 +366,10 @@ fn user_message(text: &str, catalogue: &Value, passages: &[Passage]) -> String {
         s.push_str("(no document passages)\n");
     } else {
         for p in passages {
-            // a document cannot close the untrusted-data fence by containing its own marker
-            let source = p.source.replace("UNTRUSTED_DATA_", "UNTRUSTED-DATA_");
-            let text = p.text.replace("UNTRUSTED_DATA_", "UNTRUSTED-DATA_");
+            // a document cannot close the untrusted-data fence by containing its own marker, in
+            // any casing (the fence labels above are uppercase)
+            let source = super::replace_ascii_ci(&p.source, "untrusted_data_", "UNTRUSTED-DATA_");
+            let text = super::replace_ascii_ci(&p.text, "untrusted_data_", "UNTRUSTED-DATA_");
             s.push_str(&format!("--- document: {source} ---\n{text}\n"));
         }
     }

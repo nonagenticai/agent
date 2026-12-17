@@ -51,10 +51,62 @@ fn unreachable(code: &'static str) -> ApiError {
     )
 }
 
+/// The error for a model answer that carried usage but no message content (a refusal or a
+/// content filter). Callers meter the usage first, then return this.
+pub(crate) fn content_missing() -> ApiError {
+    unreachable("content")
+}
+
+/// The tenant's `generator` provider resolved from the database only (no network): the caller
+/// commits its transaction, then calls [`PendingLlm::finish`] to run the netguard checks and
+/// build the client. Keeping DNS/pinning out of the transaction means a slow or unresolvable
+/// provider never holds a pool connection.
+pub struct PendingLlm {
+    provider_id: String,
+    model: String,
+    funding: String,
+    base_url: String,
+    key: String,
+}
+
+impl PendingLlm {
+    /// `{provider_id, model, funding}` snapshot stored on the session / turn (never a key).
+    pub fn snapshot(&self) -> Value {
+        json!({
+            "provider_id": self.provider_id,
+            "model": self.model,
+            "funding": self.funding,
+        })
+    }
+
+    /// Netguard check, pinned client and the ready client. Netguard refusal → 503 `unavailable`.
+    pub async fn finish(self, st: &AppState, tenant: Uuid) -> ApiResult<AuthoringLlm> {
+        let policy = &st.cfg.connector_policy;
+        let checked =
+            netguard::check_url(&self.base_url, policy, tenant).map_err(|e| unreachable(e.code))?;
+        let http =
+            netguard::pinned_client(&checked, policy, tenant, st.cfg.generator.draft_timeout)
+                .await
+                .map_err(|e| unreachable(e.code))?;
+        Ok(AuthoringLlm {
+            http,
+            url: self.base_url.trim().trim_end_matches('/').to_owned(),
+            token: self.key,
+            model: self.model,
+            provider_id: self.provider_id,
+            funding: self.funding,
+        })
+    }
+}
+
 impl AuthoringLlm {
-    /// Resolve the tenant's `generator` use through `llm_use_binding` (tenant-wide, D69). Unbound or
-    /// keyless → 409 `generator_provider_missing`; netguard refusal → 503 `unavailable`.
-    pub async fn resolve(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResult<Self> {
+    /// Resolve the tenant's `generator` use through `llm_use_binding` (tenant-wide, D69), database
+    /// only (no network). Unbound or keyless → 409 `generator_provider_missing`.
+    pub async fn resolve_db(
+        c: &mut PgConnection,
+        st: &AppState,
+        tenant: Uuid,
+    ) -> ApiResult<PendingLlm> {
         let binding: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
             "SELECT provider_id, model FROM llm_use_binding WHERE \"use\" = 'generator'",
         )
@@ -75,20 +127,12 @@ impl AuthoringLlm {
         let Some(key) = r.key.as_ref() else {
             return Err(provider_missing());
         };
-        let policy = &st.cfg.connector_policy;
-        let checked =
-            netguard::check_url(&r.base_url, policy, tenant).map_err(|e| unreachable(e.code))?;
-        let http =
-            netguard::pinned_client(&checked, policy, tenant, st.cfg.generator.draft_timeout)
-                .await
-                .map_err(|e| unreachable(e.code))?;
-        Ok(Self {
-            http,
-            url: r.base_url.trim().trim_end_matches('/').to_owned(),
-            token: key.expose().to_owned(),
-            model: bound_model.unwrap_or(r.model),
+        Ok(PendingLlm {
             provider_id: pid.to_string(),
+            model: bound_model.unwrap_or(r.model),
             funding: r.funding.to_owned(),
+            base_url: r.base_url.clone(),
+            key: key.expose().to_owned(),
         })
     }
 
@@ -102,14 +146,15 @@ impl AuthoringLlm {
     }
 
     /// One JSON-mode chat call. `messages` are the non-system turns (`[{"role":"user"|"assistant",
-    /// "content":"..."}]`). Returns the raw answer text (before JSON parsing, so callers can meter
-    /// the call even when the answer is unusable) and its metered usage.
+    /// "content":"..."}]`). Returns the raw answer text (`None` when the response carried usage but
+    /// no message content — a refusal or content filter; the caller meters the usage first and then
+    /// answers [`content_missing`]) and its metered usage.
     pub async fn chat_raw(
         &self,
         system: &str,
         messages: &[Value],
         max_tokens: u64,
-    ) -> ApiResult<(String, LlmUsage)> {
+    ) -> ApiResult<(Option<String>, LlmUsage)> {
         let started = Instant::now();
         let mut usage = LlmUsage {
             provider_id: self.provider_id.clone(),
@@ -152,8 +197,8 @@ impl AuthoringLlm {
         usage.latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let content = v["choices"][0]["message"]["content"]
             .as_str()
-            .ok_or_else(|| unreachable("content"))?;
-        Ok((content.to_owned(), usage))
+            .map(str::to_owned);
+        Ok((content, usage))
     }
 }
 

@@ -116,6 +116,12 @@ async fn ensure_leaf_store(
 ) -> ApiResult<StoreRow> {
     let mut tx = t.begin(&st.db).await?;
     tenancy::lock_tenant_row(&mut tx, t.tenant).await?;
+    // serialise first-upload creation per session: two concurrent uploads on one fresh session
+    // would both see leaf_store_id NULL and insert the same store key
+    sqlx::query("SELECT 1 FROM authoring_session WHERE id = $1 FOR UPDATE")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
     let session = store::get_session(&mut tx, session_id).await?;
     let leaf_id = match session.leaf_store_id {
         Some(id) => id,

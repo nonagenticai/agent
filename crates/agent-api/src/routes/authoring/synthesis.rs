@@ -228,6 +228,25 @@ async fn accept(
     if t.require(Role::ReleaseManager).is_err() && t.require(Role::JobDesigner).is_err() {
         return Err(crate::tenancy::missing_role(Role::TenantAdmin));
     }
+    // The owning role for this proposal's kind, checked BEFORE the pack-listing prefetch (an
+    // upstream strata call), the row lock and the open-question refusal: a refused caller learns
+    // only the role it lacks, and nothing upstream is called for it.
+    let kind = {
+        let mut tx = t.begin(&st.db).await?;
+        let p = store::get_proposal(&mut tx, id).await?;
+        tx.commit().await?;
+        p.kind
+    };
+    match kind.as_str() {
+        "selection" => t.require(Role::ReleaseManager)?,
+        "knowledge_kind" => t.require(Role::JobDesigner)?,
+        "create_job" => t.require(Role::TenantAdmin)?,
+        other => {
+            return Err(unacceptable(format!(
+                "Proposal kind {other:?} cannot be accepted."
+            )));
+        }
+    }
     let listing = prefetch_listing(&st, &t, id).await?;
     let on_bus = crate::readmodel::agent_status::bus_up(&st).await;
     let mut tx = t.begin(&st.db).await?;
@@ -298,6 +317,8 @@ async fn accept(
             let stage = req.stage;
             let kind = req.kind;
             let (store_binding, pins) = parse_bind_input(req.input)?;
+            // resolve the job first: an archived/missing job is a 404, never a 503 "try again"
+            let j = job_ctx_for(&mut tx, &t, job_id).await?;
             if pins.is_some() && listing.is_none() {
                 return Err(ApiError::Unavailable(
                     "unavailable",
@@ -305,7 +326,6 @@ async fn accept(
                     None,
                 ));
             }
-            let j = job_ctx_for(&mut tx, &t, job_id).await?;
             crate::tenancy::set_job(&mut tx, job_id).await?;
             let out = bind_core(
                 &mut tx,

@@ -5,7 +5,7 @@
 	// Reads are open to any tenant member; creating a session, messaging, uploading, answering, accepting and the
 	// portfolio analysis need tenant_admin. Every write goes through the authoring API — the page never calls fetch.
 	import { onMount } from 'svelte';
-	import { api, guard } from '$lib/app.svelte';
+	import { api, guard, guardOutcome } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canTenantAdmin, writeHint } from '$lib/auth/roles';
 	import { Latest, Resource } from '$lib/load.svelte';
@@ -242,6 +242,8 @@
 				chip.error = msg;
 			}
 			toast(`Not uploaded: ${msg}`, 'err');
+			// a mid-batch failure may still have stored earlier files: show what the server has
+			if (selectedId === id) await reloadView(id);
 		}
 	}
 
@@ -316,18 +318,15 @@
 		analysing = true;
 		recError = null;
 		const box: { v: AuthoringPortfolioResponse | null } = { v: null };
-		try {
-			const ok = await guard(
-				async () => {
-					box.v = await api().analyseAuthoringPortfolio();
-				},
-				'Portfolio analysed (read-only).',
-				'Analysis failed',
-			);
-			if (ok) recs = box.v?.recommendations ?? [];
-		} catch (e) {
-			recError = errText(e);
-		}
+		const out = await guardOutcome(
+			async () => {
+				box.v = await api().analyseAuthoringPortfolio();
+			},
+			'Portfolio analysed (read-only).',
+			'Analysis failed',
+		);
+		if (out.kind === 'ok') recs = box.v?.recommendations ?? [];
+		else recError = errText(out.error);
 		analysing = false;
 	}
 </script>
@@ -672,20 +671,27 @@
 								{@const sug = suggestionsOf(p.payload)}
 								{@const wa = waivedIdsOf(p.payload, p)}
 								{@const sel = selectionOf(p.payload)}
+								{@const openQ = p.open_question_ids ?? []}
+								{@const acceptable =
+									p.kind === 'create_job' || p.kind === 'selection' || p.kind === 'knowledge_kind'}
 								<li class="prop">
 									<div class="prop-head">
 										<Chip text={proposalKindLabel(p.kind)} variant="accent" title={p.kind} />
 										<Chip text={p.state} variant={proposalVariant(p.state)} />
-										{#if p.state === 'open'}
+										{#if p.state === 'open' && acceptable}
 											<button
 												class="btn sm primary accept"
 												type="button"
-												disabled={!canAdmin || busyProposal !== null}
-												title={adminHint}
+												disabled={!canAdmin || busyProposal !== null || openQ.length > 0}
+												title={openQ.length
+													? 'Answer or waive the open blocking questions first.'
+													: adminHint}
 												onclick={() => void acceptProposal(p)}
 											>
 												{busyProposal === p.id ? 'Accepting…' : 'Accept'}
 											</button>
+										{:else if p.state === 'open'}
+											<span class="muted small">Draft only — not accepted here.</span>
 										{/if}
 									</div>
 									<div class="muted small mono prop-target">
@@ -725,6 +731,11 @@
 												</li>
 											{/each}
 										</ul>
+									{/if}
+									{#if openQ.length}
+										<p class="muted small note-line">
+											Open blocking questions: <span class="mono">{openQ.join(', ')}</span>
+										</p>
 									{/if}
 									{#if wa.length}
 										<p class="muted small note-line">

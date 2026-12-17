@@ -112,6 +112,16 @@ pub async fn set_session_leaf_store(
 
 // ----- turns -----
 
+/// Lock the session row for the rest of the transaction so two concurrent writers (two sends, or
+/// an admin turn and an engine final write) cannot allocate the same `ord`. Released at commit.
+pub async fn lock_session_for_turn(c: &mut PgConnection, session_id: Uuid) -> ApiResult<()> {
+    sqlx::query("SELECT 1 FROM authoring_session WHERE id = $1 FOR UPDATE")
+        .bind(session_id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
 pub async fn next_turn_ord(c: &mut PgConnection, session_id: Uuid) -> ApiResult<i32> {
     let ord: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(ord), 0) + 1 FROM authoring_turn WHERE session_id = $1",

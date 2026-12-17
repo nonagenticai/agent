@@ -193,12 +193,13 @@ export interface AnswerAuthoringQuestionResponse {
 	question: AuthoringQuestion;
 }
 
-/** `POST /api/authoring/proposals/{id}/accept` answer (the stored proposal; the handler may add fields). */
+/** `POST /api/authoring/proposals/{id}/accept` answer: the stored proposal and the draft revision written. */
 export interface AcceptAuthoringProposalResponse {
 	proposal: AuthoringProposal;
-	job_id?: string | null;
-	ledger_id?: number | null;
-	[key: string]: unknown;
+	/** The created job summary (create_job proposals only). */
+	job?: unknown;
+	draft_rev?: number;
+	draft_ledger_id?: number;
 }
 
 /** `POST /api/authoring/portfolio/analyse` answer. */
