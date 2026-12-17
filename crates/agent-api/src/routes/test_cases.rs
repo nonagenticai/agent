@@ -8,11 +8,15 @@
 //!   `nothing_to_save`). It snapshots the turns (each with the summaries of the reply trace's `differs`), the
 //!   exercised change keys, `draft_rev`, `draft_fp` and `draft_keys` (the ledger keys of every unpublished change).
 //!   Audited (`test_case.save`, ids and counts only).
+//! - `PATCH /api/jobs/{job}/test-cases/{id}` `{title}` (`job_designer`) → 200 `TestCase`: rename a saved case;
+//!   404 `test_case_not_found`, 422 `title_required` / `title_too_long`; audited (`test_case.rename`).
+//! - `DELETE /api/jobs/{job}/test-cases/{id}` (`job_designer`) → 204: delete a saved case; 404
+//!   `test_case_not_found`; audited (`test_case.delete`).
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Json;
-use axum::routing::get;
+use axum::routing::{get, patch};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
@@ -20,7 +24,7 @@ use sqlx::{PgConnection, Row};
 use crate::audit::{self, Event};
 use crate::conversations::{iso, store};
 use crate::design::{self, JobRef, ledger};
-use crate::error::{ApiError, ApiJson, ApiResult};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::state::AppState;
 use crate::tenancy::{JobMember, JobRequires, role};
 
@@ -28,10 +32,41 @@ use crate::tenancy::{JobMember, JobRequires, role};
 pub const MAX_TITLE: usize = 120;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/jobs/{job}/test-cases",
-        get(test_cases).post(save_test_case),
-    )
+    Router::new()
+        .route(
+            "/api/jobs/{job}/test-cases",
+            get(test_cases).post(save_test_case),
+        )
+        .route(
+            "/api/jobs/{job}/test-cases/{id}",
+            patch(rename_test_case).delete(delete_test_case),
+        )
+}
+
+/// A trimmed, validated test case title (non-empty, at most [`MAX_TITLE`] characters).
+fn title_of(raw: &str) -> ApiResult<String> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "title_required",
+            "Give the test case a name.".into(),
+        ));
+    }
+    if title.chars().count() > MAX_TITLE {
+        return Err(ApiError::Unprocessable(
+            "title_too_long",
+            "Names are at most 120 characters.".into(),
+        ));
+    }
+    Ok(title.to_owned())
+}
+
+fn test_case_not_found() -> ApiError {
+    ApiError::Missing("test_case_not_found", "No such test case.".into())
+}
+
+fn parse_test_case_id(raw: &str) -> ApiResult<uuid::Uuid> {
+    uuid::Uuid::parse_str(raw.trim()).map_err(|_| test_case_not_found())
 }
 
 /// The job's draft as a saved test sees it: `(draft_fp, draft_keys)`.
@@ -192,19 +227,7 @@ async fn save_test_case(
     };
     let mut tx = j.begin(&st.db).await?;
     let conv = store::conversation_or_404(&mut tx, b.conversation_id.trim()).await?;
-    let title = b.title.trim();
-    if title.is_empty() {
-        return Err(ApiError::Unprocessable(
-            "title_required",
-            "Give the test case a name.".into(),
-        ));
-    }
-    if title.chars().count() > MAX_TITLE {
-        return Err(ApiError::Unprocessable(
-            "title_too_long",
-            "Names are at most 120 characters.".into(),
-        ));
-    }
+    let title = title_of(&b.title)?;
     if conv.env != "test" {
         return Err(ApiError::Conflict(
             "not_a_test_conversation",
@@ -242,7 +265,7 @@ async fn save_test_case(
          RETURNING id",
     )
     .bind(j.job_id)
-    .bind(title)
+    .bind(&title)
     .bind(&conv.id)
     .bind(&conv.customer_id)
     .bind(&release_id)
@@ -275,6 +298,85 @@ async fn save_test_case(
     Ok((StatusCode::CREATED, Json(view(&row, &fp))))
 }
 
+#[derive(Deserialize)]
+struct RenameBody {
+    #[serde(default)]
+    title: String,
+}
+
+/// `renameTestCase` (`PATCH /api/jobs/{job}/test-cases/{id}`): change the title only; the snapshot stays as saved.
+async fn rename_test_case(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, id)): ApiPath<(String, String)>,
+    ApiJson(b): ApiJson<RenameBody>,
+) -> ApiResult<Json<Value>> {
+    let id = parse_test_case_id(&id)?;
+    let title = title_of(&b.title)?;
+    let job = JobRef {
+        id: j.job_id,
+        key: j.job_key.clone(),
+    };
+    let mut tx = j.begin(&st.db).await?;
+    let n = sqlx::query("UPDATE test_case SET title = $3 WHERE id = $1 AND job_id = $2")
+        .bind(id)
+        .bind(j.job_id)
+        .bind(&title)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(test_case_not_found());
+    }
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new("test_case.rename", "test_case", id.to_string())
+            .job(&j.job_key)
+            .detail("title_chars", title.chars().count()),
+    )
+    .await?;
+    let (fp, _) = current_draft(&mut tx, &job).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM test_case t WHERE t.id = $1"
+    )))
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(view(&row, &fp)))
+}
+
+/// `deleteTestCase` (`DELETE /api/jobs/{job}/test-cases/{id}`): remove a saved test case (its conversation stays).
+async fn delete_test_case(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, id)): ApiPath<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let id = parse_test_case_id(&id)?;
+    let mut tx = j.begin(&st.db).await?;
+    let conversation_id: Option<String> = sqlx::query_scalar(
+        "DELETE FROM test_case WHERE id = $1 AND job_id = $2 RETURNING conversation_id",
+    )
+    .bind(id)
+    .bind(j.job_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(conversation_id) = conversation_id else {
+        return Err(test_case_not_found());
+    };
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new("test_case.delete", "test_case", id.to_string())
+            .job(&j.job_key)
+            .detail("conversation_id", conversation_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +389,18 @@ mod tests {
             refused: false,
             trace,
         }
+    }
+
+    #[test]
+    fn title_of_trims_and_enforces_length() {
+        assert_eq!(title_of("  Checkout flow  ").unwrap(), "Checkout flow");
+        let code = |raw: &str| match title_of(raw).unwrap_err() {
+            ApiError::Unprocessable(code, _) => code,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code("   "), "title_required");
+        assert_eq!(code(&"x".repeat(MAX_TITLE + 1)), "title_too_long");
+        assert_eq!(title_of(&"x".repeat(MAX_TITLE)).unwrap().len(), MAX_TITLE);
     }
 
     #[test]

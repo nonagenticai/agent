@@ -343,6 +343,8 @@ export const ROUTES = {
 	submitCsat: ['POST /api/jobs/{job}/conversations/{id}/csat'],
 	testCases: ['GET /api/jobs/{job}/test-cases'],
 	saveTestCase: ['POST /api/jobs/{job}/test-cases'],
+	renameTestCase: ['PATCH /api/jobs/{job}/test-cases/{id}'],
+	deleteTestCase: ['DELETE /api/jobs/{job}/test-cases/{id}'], // 204
 	// ---- B5 job design (plan 2026-10-20 T13, 30 methods; `http/b5.ts`): J11 ontology, J12 context spaces +
 	// procedures (`saveContextSpaceRequired` writes through B2's context-space PUT, R12), J7 gates, J8 toolsets
 	ontologyEntities: ['GET /api/jobs/{job}/ontology/entities?include_hidden=true'],
@@ -518,6 +520,8 @@ export const ROUTES = {
 	draftValidation: ['GET /api/jobs/{job}/validation/draft'],
 	runDraftValidation: ['POST /api/jobs/{job}/validation/draft/run'],
 	saveChatScenario: ['POST /api/jobs/{job}/validation/scenarios'],
+	updateChatScenario: ['PATCH /api/jobs/{job}/validation/scenarios/{activity}/{id}'],
+	deleteChatScenario: ['DELETE /api/jobs/{job}/validation/scenarios/{activity}/{id}'], // 204
 	discoveryState: ['GET /api/jobs/{job}/discovery'],
 	uploadDiscoveryImport: ['POST /api/jobs/{job}/discovery/imports'], // multipart
 	previewDiscoveryImport: ['POST /api/jobs/{job}/discovery/imports/preview'], // multipart
