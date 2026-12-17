@@ -685,10 +685,16 @@ async fn a_retried_message_id_is_deduped_before_metering() {
     .await;
     clear_of_window_end(3600).await;
     let s1 = session(&c, &ip(1)).await;
-    let msg = message(&c, &s1, "wk_test", "m1", "Same question");
+    let msg = message(
+        &c,
+        &s1,
+        "wk_test",
+        "m1",
+        "Same question, I want to talk to a human",
+    );
     let (s, first) = c.internal(INBOUND, msg.clone()).await;
     assert_eq!(s, StatusCode::OK, "{first}");
-    assert_eq!(first["status"], "answered", "{first}");
+    assert_eq!(first["status"], "queued", "{first}");
     for i in 0..6 {
         let (s, b) = c.internal(INBOUND, msg.clone()).await;
         assert_eq!(s, StatusCode::OK, "retry {i}: {b}");
@@ -711,6 +717,12 @@ async fn a_retried_message_id_is_deduped_before_metering() {
         c.texts("SELECT role FROM conversation_message ORDER BY at_ms, message_id")
             .await,
         ["customer", "agent"]
+    );
+    assert_eq!(
+        c.texts("SELECT count(*)::text FROM agent_handover_items")
+            .await,
+        vec!["1"],
+        "one handover item despite the retries"
     );
 }
 

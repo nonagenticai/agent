@@ -1454,6 +1454,7 @@ async fn handle_message(
             Some(StreamRecord {
                 dedupe: st.dedupe.clone(),
                 key: dedupe_key,
+                completed: false,
             }),
         );
     }
@@ -2568,11 +2569,20 @@ fn error_event(code: &'static str) -> Event {
 }
 
 /// What to remember when a streamed answer finishes: the accepted outcome keyed by the request's dedupe key, so a
-/// retried POST returns it instead of running the turn again (R-03).
-#[derive(Clone)]
+/// retried POST returns it instead of running the turn again (R-03). Dropping it before `completed` (a client
+/// disconnect mid-answer) forgets the key, so the retry runs the turn instead of being stuck as a duplicate.
 struct StreamRecord {
     dedupe: std::sync::Arc<crate::channels::memory::Dedupe>,
     key: String,
+    completed: bool,
+}
+
+impl Drop for StreamRecord {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.dedupe.forget(ChannelKind::WebChat, &self.key);
+        }
+    }
 }
 
 /// SSE: `delta` `{text}` …, then `done`; the `done` frame carries `{"citations":[…]}` when the answer cited sources
@@ -2594,25 +2604,15 @@ fn stream_answer_recorded(
     let frames = stream::unfold(
         Some((events, String::new(), record)),
         move |state| async move {
-            let (mut events, mut acc, record) = state?;
+            let (mut events, mut acc, mut record) = state?;
             loop {
-                let forget = |record: &Option<StreamRecord>| {
-                    if let Some(r) = record {
-                        r.dedupe.forget(ChannelKind::WebChat, &r.key);
-                    }
-                };
                 match tokio::time::timeout_at(until, events.next()).await {
                     Err(_) => {
-                        forget(&record);
                         tracing::warn!(channel = CHANNEL, "channel_answer_timeout");
                         return Some((error_event("timeout"), None));
                     }
-                    Ok(None) => {
-                        forget(&record);
-                        return Some((error_event("upstream_error"), None));
-                    }
+                    Ok(None) => return Some((error_event("upstream_error"), None)),
                     Ok(Some(Err(e))) => {
-                        forget(&record);
                         let code = public_code(&e);
                         tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
                         return Some((error_event(code), None));
@@ -2623,12 +2623,13 @@ fn stream_answer_recorded(
                         // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
                         // "nothing survives" is the empty frame `{}`.
                         let public = public_citations(&citations);
-                        if let Some(r) = &record {
+                        if let Some(r) = record.as_mut() {
                             let mut body = json!({"status": "answered", "text": acc});
                             if !public.is_empty() {
                                 body["citations"] = json!(public.clone());
                             }
                             r.dedupe.remember(ChannelKind::WebChat, &r.key, body);
+                            r.completed = true;
                         }
                         let data = if public.is_empty() {
                             "{}".to_string()
