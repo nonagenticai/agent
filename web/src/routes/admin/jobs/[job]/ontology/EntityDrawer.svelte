@@ -6,6 +6,7 @@
 	// procedures, the slots it supplies, the platform operations on its object).
 	// from cb:web/src/routes/admin/jobs/[job]/ontology/+page.svelte@45ee128 (entity drawer)
 	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs, writeHint, isSuperAdmin } from '$lib/auth/roles';
 	import Drawer from '$lib/ui/Drawer.svelte';
@@ -152,7 +153,8 @@
 					{/each}
 				</ul>
 				<span class="muted">
-					Saved to draft, not live: <a href="/chat">test it in the test chat</a>, then
+					Saved to draft, not live: <a href={chatHref(app.job, { env: 'test' })}>test it in the test chat</a>,
+					then
 					<a href="/admin/jobs/{app.job}/release">review &amp; publish</a>.
 				</span>
 			</div>

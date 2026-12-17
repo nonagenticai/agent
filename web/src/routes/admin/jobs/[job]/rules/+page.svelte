@@ -7,6 +7,7 @@
 	// go-live checklist (10 §5.2 step 7).
 	import { onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import DraftBar from '$lib/release/DraftBar.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, isSuperAdmin, writeHint, writeAttrs } from '$lib/auth/roles';
@@ -314,8 +315,8 @@
 				<b class="small">What this change does</b>
 				<ul class="small">
 					<li>
-						Saved to draft: the <a href="/chat">test chat</a> uses it for the next {editing.id} evaluation; customers
-						get it when you <a href="{base}/release">publish</a>.
+						Saved to draft: the <a href={chatHref(app.job, { env: 'test' })}>test chat</a> uses it for the
+						next {editing.id} evaluation; customers get it when you <a href="{base}/release">publish</a>.
 					</li>
 					<li>
 						Once published, open cases keep the decision they already got; a later turn that re-checks uses

@@ -6,6 +6,7 @@
 	// Test environment (test chat), and reaches customers only when a release publishes it (approve → apply).
 	import { onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { isSuperAdmin, writeAttrs } from '$lib/auth/roles';
@@ -366,7 +367,7 @@
 										</span>
 									</div>{/if}
 								<div class="row j5-draft-actions">
-									<a class="btn sm" href="/chat">Test in test chat</a>
+									<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 									<a class="btn sm primary" href="{base}/release">Review &amp; publish</a>
 								</div>
 							</div>

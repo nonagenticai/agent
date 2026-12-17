@@ -6,6 +6,7 @@
 	// test chat, and published by a release cut (J14), where conflicts with newer template tags are flagged (J16).
 	import { onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeHint, canWrite, isSuperAdmin, writeAttrs } from '$lib/auth/roles';
@@ -184,7 +185,7 @@
 					</span>
 					<span class="j4-desc">
 						{#if t.unreleased}<b class="warn-text">{t.unreleased} unpublished (draft)</b> — in the
-							<a href="/chat">test chat</a> now; customers get them when you publish.
+							<a href={chatHref(app.job, { env: 'test' })}>test chat</a> now; customers get them when you publish.
 						{:else if !(t.hidden + t.extensions + t.relabelled)}None yet: this job runs the template as
 							authored.
 						{:else if j.release}All of them are in the current release.

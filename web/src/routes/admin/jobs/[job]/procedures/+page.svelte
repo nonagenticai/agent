@@ -7,6 +7,7 @@
 	// from cb:web/src/routes/admin/jobs/[job]/procedures/+page.svelte@45ee128
 	import { onMount } from 'svelte';
 	import { api, app } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -114,7 +115,7 @@
 		apply to Production); customers keep the live version until then.
 	</p>
 	<div class="pr-pipe-acts">
-		<a class="btn" href="/chat">Test in test chat</a>
+		<a class="btn" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 		<a class="btn" href="/admin/jobs/{app.job}/release">Review &amp; publish</a>
 	</div>
 </section>

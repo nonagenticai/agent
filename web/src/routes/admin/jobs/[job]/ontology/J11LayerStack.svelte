@@ -4,6 +4,7 @@
 	// of change is made and how a tenant change reaches customers (draft → test chat → publish, D54). Each entity is the job's name
 	// for a platform object; operations and lifecycles live on the object.
 	import { app } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import type { LayerBand, TenantChanges } from '$lib/ontology/J11usage';
 
 	let {
@@ -107,8 +108,8 @@
 			still add synonyms and relations, or hide it for this job.
 		</p>
 		<p>
-			<b>What you add is saved to draft.</b> Try it in the <a href="/chat">test chat</a>; customers see it
-			when you publish:
+			<b>What you add is saved to draft.</b> Try it in the
+			<a href={chatHref(app.job, { env: 'test' })}>test chat</a>; customers see it when you publish:
 			<a href="/admin/jobs/{app.job}/refinements">Refinements</a> →
 			<a href="/admin/jobs/{app.job}/release">Review &amp; publish</a> (cut → approve → apply).
 		</p>
