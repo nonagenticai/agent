@@ -3,7 +3,7 @@
 //! `draftHandoverProposal`).
 //!
 //! - `handoverPolicy`: any member; `{job, live, draft, drafted}` (web `HandoverPolicyView`).
-//! - `saveHandoverPolicy`: `support_manager`; `{targets, hours?}`. Validates (`J21Handover.ts` `policyError`, 422
+//! - `saveHandoverPolicy`: `tenant_admin` or `support_manager`; `{targets, hours?}`. Validates (`J21Handover.ts` `policyError`, 422
 //!   `invalid_policy`; a bad `hours` (T16a) is 422 `invalid_policy` with `details.field = "hours"`), then writes the
 //!   draft through `design::track` (kind `handover_policy`, D54: never live on save; live items keep the due times
 //!   they were stamped with). No `hours` keeps the stored hours; `hours: null` = always staffed.
@@ -32,7 +32,7 @@ use crate::handover::feedback::{self, Verdict};
 use crate::handover::{hours, policy};
 use crate::interaction::Scope;
 use crate::state::AppState;
-use crate::tenancy::{JobCtx, JobMember, JobRequires, missing_role, role};
+use crate::tenancy::{JobCtx, JobMember, JobRequires, missing_any_role, missing_role, role};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -86,10 +86,21 @@ fn invalid_hours(msg: String) -> ApiError {
 }
 
 async fn save_handover_policy(
-    JobRequires(j, _): JobRequires<role::SupportManager>,
+    JobMember(j): JobMember,
     State(st): State<AppState>,
-    ApiJson(b): ApiJson<PolicyBody>,
+    ApiJson(raw): ApiJson<Value>,
 ) -> ApiResult<Json<Value>> {
+    // D88 + D125: a tenant_admin or a support_manager saves the handover SLA/hours policy; check the role before
+    // the body is read (tests/roles.rs ANY_OF, like the staff-team and routing writes).
+    if !(j.t.effective.has(Role::TenantAdmin) || j.t.effective.has(Role::SupportManager)) {
+        return Err(missing_any_role(&[Role::SupportManager, Role::TenantAdmin]));
+    }
+    let b: PolicyBody = serde_json::from_value(raw).map_err(|e| {
+        ApiError::BadRequest(
+            "invalid_body",
+            format!("The request body is not valid: {e}"),
+        )
+    })?;
     let targets = policy::validate(&b.targets)
         .map_err(|msg| ApiError::Unprocessable("invalid_policy", msg))?;
     let hours = match &b.hours {

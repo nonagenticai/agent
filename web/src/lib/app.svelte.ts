@@ -1,9 +1,15 @@
 import type { Api } from './api/client';
 import { ApiError, LicenceError, isLicenceCode, type LicenceCode } from './api/errors';
-import type { JobSummary, Me, Role, TenantSummary } from './api/types/core';
+import { ROLE_LABEL, type JobSummary, type Me, type Role, type TenantSummary } from './api/types/core';
 import { session } from './auth/session.svelte';
 import { toast } from './ui/toaster.svelte';
-import { CHECKING_TEXT, classifyWriteError, forbiddenText, type WriteOutcome } from './write-outcome';
+import {
+	CHECKING_TEXT,
+	allowedRoles,
+	classifyWriteError,
+	forbiddenText,
+	type WriteOutcome,
+} from './write-outcome';
 import { initAuth } from './auth/session';
 import type { AuthConfig } from './auth/config';
 import { appRequest, fetchMe, type Req } from './api/http-client';
@@ -265,6 +271,33 @@ export async function enterSuspended(): Promise<void> {
 	await refreshScope();
 }
 
+/**
+ * What to do after a 403: names the missing role(s) from the server's `missing_role` / `allowed_roles` details and
+ * who can grant them. A tenant_admin is never told to ask a tenant admin: either they lack one of the extra roles
+ * (Support agent, Support manager, Operator — assign it on Team & access) or the action is platform-only.
+ */
+export function forbiddenFollowUp(e: ApiError): string {
+	if (session.viewAs) return 'You are viewing as fewer roles; exit view-as to do this.';
+	const roles = allowedRoles(e);
+	if (e.code === 'super_admin_required')
+		return session.has('tenant_admin')
+			? 'This is a platform-only action; a platform super admin handles it.'
+			: 'Ask a platform super admin for it.';
+	if (session.has('tenant_admin')) {
+		const missing = roles.find((r) => !session.has(r));
+		if (missing)
+			return `Your Tenant admin role does not include the ${ROLE_LABEL[missing]} role; add it to your account on Team & access.`;
+		return 'This is a platform-only action; a platform super admin handles it.';
+	}
+	if (roles.length) {
+		const labels = roles.map((r) => ROLE_LABEL[r]);
+		const named =
+			labels.length > 1 ? `${labels.slice(0, -1).join(', ')} or ${labels[labels.length - 1]}` : labels[0];
+		return `Ask a tenant admin to grant you the ${named} role.`;
+	}
+	return 'Ask a tenant admin for it.';
+}
+
 const UNCERTAIN_TEXT =
 	'The write outcome is uncertain: no answer came back. Reload before trying again; the server may have accepted it.';
 
@@ -286,10 +319,7 @@ export async function guardOutcome(
 		return { kind: 'ok' };
 	} catch (e) {
 		if (e instanceof ApiError && e.status === 403) {
-			toast(
-				`${forbiddenText(e)} ${session.viewAs ? 'You are viewing as fewer roles; exit view-as to do this.' : 'Ask a tenant admin for it.'}`,
-				'err',
-			);
+			toast(`${forbiddenText(e)} ${forbiddenFollowUp(e)}`, 'err');
 			return { kind: 'rejected', error: e };
 		}
 		if (classifyWriteError(e) === 'uncertain') {

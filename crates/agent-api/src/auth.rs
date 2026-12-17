@@ -205,30 +205,45 @@ impl Role {
         }
     }
 
-    /// What the role holds the right to (the role catalog, `GET /api/roles`; mirrored by the web fixture).
+    /// Roles this role also grants in the role catalog (`GET /api/roles` `implies`). `tenant_admin` holds the four
+    /// configuration roles (D127, [`TENANT_ADMIN_IMPLIES`]); `support_manager` covers Support agent work in
+    /// conversations (owner decision 2026-10-26, [`CONVERSATION_WORKERS`]). The server's effective-role expansion
+    /// ([`RoleSet::effective`]) applies [`TENANT_ADMIN_IMPLIES`]; the conversation-worker rule is checked through
+    /// [`RoleSet::works_conversations`].
+    pub fn implies(self) -> &'static [Role] {
+        match self {
+            Role::TenantAdmin => &TENANT_ADMIN_IMPLIES,
+            Role::SupportManager => &SUPPORT_MANAGER_IMPLIES,
+            _ => &[],
+        }
+    }
+
+    /// What the role holds the right to (the role catalog, `GET /api/roles`; mirrored by the web fallback).
     pub fn description(self) -> &'static str {
         match self {
             Role::TenantAdmin => {
-                "Members and their roles, template upgrade requests, provisioning retry and cancel."
+                "Tenant administration: members and their roles, company profile and onboarding, job create/rename/archive and template upgrades, identity procedures and provisioning retry. Also grants the job design, release, knowledge and integrations roles."
             }
             Role::JobDesigner => {
-                "Every draft write of job design: settings, rules, ontology, procedures, gates, toolsets, journeys, test cases and discovery."
+                "Every draft write of job design: settings, rules, ontology, procedures, gates, toolsets, journeys, validation questions, test cases, discovery and surface templates."
             }
             Role::ReleaseManager => {
-                "Release targets, approving and applying releases, publishing procedure versions, validation cuts and verdicts."
+                "Release targets, cutting, approving and applying releases, publishing procedure versions, validation runs and verdicts."
             }
             Role::KnowledgeManager => {
                 "Knowledge stores, documents, uploads, ingest jobs, sources, golden questions, eval runs and model changes."
             }
             Role::IntegrationsManager => {
-                "LLM providers and bindings, provider slots, connectors, credentials, mappings, operation routes and channel tests."
+                "LLM providers and bindings, provider slots, connectors, credentials, mappings, operation routes, channel tests, channel bindings, API keys and per-operation tool policies."
             }
-            Role::SupportManager => "Handover assignment and the handover and SLA policy.",
+            Role::SupportManager => {
+                "Handover assignment, the handover SLA and hours policy, the job's staff team and routing, canned replies and the tenant calendar. Also does Support agent work in conversations."
+            }
             Role::SupportAgent => {
-                "Handing over and claiming cases, replies, taking over and handing back conversations."
+                "Handing over and claiming cases, replies, taking over and handing back conversations, presence and staff attachments."
             }
             Role::Operator => {
-                "Run management: unknown outcomes, stuck stream entries and dead letters."
+                "Run management: unknown outcomes, stuck stream entries, dead letters, MCP task answers and cancellations, and the operation-call check."
             }
         }
     }
@@ -247,6 +262,10 @@ pub const TENANT_ADMIN_IMPLIES: [Role; 4] = [
     Role::KnowledgeManager,
     Role::IntegrationsManager,
 ];
+
+/// A `support_manager` can do everything a `support_agent` can (owner decision 2026-10-26): the catalog shows it
+/// as an implied role. The server checks this through [`CONVERSATION_WORKERS`] / [`RoleSet::works_conversations`].
+pub const SUPPORT_MANAGER_IMPLIES: [Role; 1] = [Role::SupportAgent];
 
 /// A set of [`Role`]s (a member's held roles, a view-as, the effective set).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
