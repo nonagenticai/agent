@@ -312,7 +312,7 @@
 				</span>
 				<span class="j19-runs-links">
 					<a href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
-					<a href={href('/release')}>Review &amp; publish</a>
+					<a href={href('/release')}>Review release</a>
 				</span>
 			</p>
 		</section>

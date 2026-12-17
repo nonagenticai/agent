@@ -223,7 +223,7 @@
 						<b>Not live yet</b>
 						<span class="j4-desc">No release has been applied to this job.</span>
 					{/if}
-					<a class="j4-link" href="{base}/release">Review &amp; publish →</a>
+					<a class="j4-link" href="{base}/release">Review release →</a>
 				</div>
 			</section>
 

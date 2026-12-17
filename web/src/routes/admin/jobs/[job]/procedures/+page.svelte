@@ -111,12 +111,12 @@
 		</span>
 	</div>
 	<p class="muted pr-pipe-how">
-		Every change here is saved to draft. Test it in the test chat, then publish it with a release (approve →
-		apply to Production); customers keep the live version until then.
+		Every change here is saved to draft. Test it in the test chat, then take it live with a release (Approve
+		release → Go live); customers keep the live version until then.
 	</p>
 	<div class="pr-pipe-acts">
 		<a class="btn" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
-		<a class="btn" href="/admin/jobs/{app.job}/release">Review &amp; publish</a>
+		<a class="btn" href="/admin/jobs/{app.job}/release">Review release</a>
 	</div>
 </section>
 

@@ -337,7 +337,7 @@
 				{/if}
 				<div class="jg-side-links">
 					<a href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
-					<a href="/admin/jobs/{app.job}/release">Review &amp; publish</a>
+					<a href="/admin/jobs/{app.job}/release">Review release</a>
 					<a href="/admin/jobs/{app.job}/refinements">All refinements of this job</a>
 					{#if sa}<a href="/platform/gates">Edit the template questions (Gate library)</a>{/if}
 				</div>

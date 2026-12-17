@@ -40,9 +40,9 @@
 		<span class="j18-cap">runs only in the <a href={chatHref(app.job, { env: 'test' })}>test chat</a></span>
 	</li>
 	<li class="j18-node">
-		<span class="j18-step">5 · Publish</span>
+		<span class="j18-step">5 · Release</span>
 		<b>{tally.in_release} in a release</b>
-		<span class="j18-cap"><a href="{base}/release">review &amp; publish</a></span>
+		<span class="j18-cap"><a href="{base}/release">review release</a></span>
 	</li>
 	<li class="j18-node live">
 		<span class="j18-step">6 · Live</span>

@@ -503,7 +503,7 @@
 				</button>
 				{#if editError && manager}<span class="muted small">{editError}</span>{/if}
 				{#if p.drafted}<a class="btn" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
-					<a class="btn" href="{job}/release">Review &amp; publish</a>{/if}
+					<a class="btn" href="{job}/release">Review release</a>{/if}
 			</div>
 		{/snippet}
 	</LoadState>

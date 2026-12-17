@@ -109,9 +109,10 @@
 		</p>
 		<p>
 			<b>What you add is saved to draft.</b> Try it in the
-			<a href={chatHref(app.job, { env: 'test' })}>test chat</a>; customers see it when you publish:
+			<a href={chatHref(app.job, { env: 'test' })}>test chat</a>; customers see it when you approve a release
+			and go live:
 			<a href="/admin/jobs/{app.job}/refinements">Refinements</a> →
-			<a href="/admin/jobs/{app.job}/release">Review &amp; publish</a> (cut → approve → apply).
+			<a href="/admin/jobs/{app.job}/release">Review release</a> (Approve release → Go live).
 		</p>
 		<p class="j11-objects">
 			<b>Each entity is this job's name for a platform object</b> — what the agent can do with it (operations)

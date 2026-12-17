@@ -313,7 +313,7 @@
 						<span class="label">Next step</span>
 						<div class="row pd-links">
 							<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
-							<a class="btn sm" href="/admin/jobs/{app.job}/release">Review &amp; publish</a>
+							<a class="btn sm" href="/admin/jobs/{app.job}/release">Review release</a>
 						</div>
 						<div class="row">
 							{#if sel.origin === 'base'}

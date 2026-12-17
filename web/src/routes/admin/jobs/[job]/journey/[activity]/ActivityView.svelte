@@ -368,7 +368,7 @@
 									</div>{/if}
 								<div class="row j5-draft-actions">
 									<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
-									<a class="btn sm primary" href="{base}/release">Review &amp; publish</a>
+									<a class="btn sm primary" href="{base}/release">Review release</a>
 								</div>
 							</div>
 						{/if}
