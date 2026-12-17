@@ -22,6 +22,8 @@ export const B2_METHODS = [
 	'approveRelease',
 	'releaseCut',
 	'applyRelease',
+	'withdrawRelease',
+	'previewConflicts',
 	'releaseConflicts',
 	'resolveConflict',
 	'conflictBoard',
@@ -102,6 +104,14 @@ export function httpB2(req: Req, job: () => string): Pick<Api, B2Method> {
 		releaseCut: (id) => req<R<'releaseCut'>>('GET', `/api/jobs/${j()}/releases/cuts/${seg(id)}`),
 		applyRelease: (id) =>
 			releaseOp(req<R<'applyRelease'>>('POST', `/api/jobs/${j()}/releases/${seg(id)}/apply`)),
+		withdrawRelease: (id) =>
+			releaseOp(req<R<'withdrawRelease'>>('POST', `/api/jobs/${j()}/releases/${seg(id)}/withdraw`)),
+		previewConflicts: (adopt_pins) =>
+			releaseOp(
+				req<R<'previewConflicts'>>('POST', `/api/jobs/${j()}/releases/preview-conflicts`, {
+					body: { adopt_pins },
+				}),
+			),
 
 		// ---- conflicts + refinements
 		releaseConflicts: (status) =>

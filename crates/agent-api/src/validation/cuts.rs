@@ -93,7 +93,7 @@ pub async fn begin_job(
 /// The job's releases, newest first.
 pub async fn releases(c: &mut PgConnection, job: Uuid) -> ApiResult<Vec<CutRelease>> {
     Ok(sqlx::query_as::<_, CutRelease>(
-        "SELECT release_id, hash, state FROM job_release WHERE job_id = $1 \
+        "SELECT release_id, hash, state FROM job_release WHERE job_id = $1 AND state <> 'withdrawn' \
           ORDER BY approved_at DESC, release_id DESC",
     )
     .bind(job)

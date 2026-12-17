@@ -942,7 +942,7 @@ async fn leaf_release(
         .flatten(),
         DesignOf::Draft => {
             sqlx::query_scalar::<_, String>(
-                "SELECT release_id FROM job_release WHERE job_id = $1 \
+                "SELECT release_id FROM job_release WHERE job_id = $1 AND state <> 'withdrawn' \
               ORDER BY approved_at DESC, release_id DESC LIMIT 1",
             )
             .bind(job.id)

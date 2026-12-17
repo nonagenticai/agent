@@ -111,7 +111,8 @@ pub fn job_layer_pin(pins: &[TemplatePin]) -> Option<&TemplatePin> {
 /// The job's releases oldest → newest (fixture `releaseOrder`: cut order).
 async fn release_order(c: &mut PgConnection, job: &JobRef) -> ApiResult<Vec<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT release_id FROM job_release WHERE job_id = $1 ORDER BY approved_at, release_id",
+        "SELECT release_id FROM job_release WHERE job_id = $1 AND state <> 'withdrawn' \
+          ORDER BY approved_at, release_id",
     )
     .bind(job.id)
     .fetch_all(&mut *c)
@@ -275,6 +276,12 @@ pub async fn apply(
             rolled_back: 0,
             reapplied: 0,
         });
+    }
+    if row.state == "withdrawn" {
+        return Err(ApiError::Conflict(
+            "release_withdrawn",
+            format!("{id} was withdrawn; it cannot be applied."),
+        ));
     }
     let computed = bundle_hash(&row.bundle).ok();
     if computed.as_deref() != Some(row.bundle_hash.as_str()) {
@@ -700,6 +707,12 @@ pub async fn rollback_preview(
         .fetch_one(&mut *c)
         .await?;
     let row = summary::load(&mut *c, job, id).await?;
+    if row.state == "withdrawn" {
+        return Err(ApiError::Conflict(
+            "release_withdrawn",
+            format!("{id} was withdrawn; it cannot be applied."),
+        ));
+    }
     if row.snapshot_kinds.is_empty() {
         return Err(bundle_invalid(id));
     }

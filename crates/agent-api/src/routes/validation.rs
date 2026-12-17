@@ -429,12 +429,12 @@ struct QuestionPatch {
 }
 
 async fn has_release(c: &mut PgConnection, job: Uuid) -> ApiResult<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM job_release WHERE job_id = $1)")
-            .bind(job)
-            .fetch_one(&mut *c)
-            .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM job_release WHERE job_id = $1 AND state <> 'withdrawn')",
     )
+    .bind(job)
+    .fetch_one(&mut *c)
+    .await?)
 }
 
 async fn live_count(c: &mut PgConnection, job: Uuid) -> ApiResult<usize> {

@@ -153,6 +153,8 @@ export const ROUTES = {
 	approveRelease: ['POST /api/jobs/{job}/releases'],
 	releaseCut: ['GET /api/jobs/{job}/releases/cuts/{id}'],
 	applyRelease: ['POST /api/jobs/{job}/releases/{id}/apply'],
+	withdrawRelease: ['POST /api/jobs/{job}/releases/{id}/withdraw'],
+	previewConflicts: ['POST /api/jobs/{job}/releases/preview-conflicts'],
 	releaseConflicts: ['GET /api/jobs/{job}/release-conflicts?status='],
 	resolveConflict: ['POST /api/jobs/{job}/refinements/{revert|rebase}'],
 	conflictBoard: ['GET /api/jobs/{job}/release-conflicts/board?status='],
