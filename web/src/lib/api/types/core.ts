@@ -414,12 +414,23 @@ export interface JobSummary {
 	region?: string | null;
 }
 
-/** D59: the language tags a job may serve, with their labels. */
+/**
+ * D59: the language tags a job may serve, with their labels. ISO 639-1 codes; the vocabulary matches the
+ * 10 locales the public webchat widget ships. `ar` and `he` are right-to-left and are supported in display.
+ * Keep the order stable: existing entries stay first and new locales are appended (mirrors `LANGUAGES` in
+ * `crates/agent-api/src/routes/release/settings.rs`).
+ */
 export const LANGUAGE_LABEL: Record<string, string> = {
 	nl: 'Dutch',
 	en: 'English',
 	fr: 'French',
 	de: 'German',
+	es: 'Spanish',
+	pl: 'Polish',
+	ar: 'Arabic',
+	he: 'Hebrew',
+	zh: 'Chinese',
+	ru: 'Russian',
 };
 
 /** Formats a pin as `layer@vN`. */

@@ -117,7 +117,10 @@ the release reported by `GET /api/jobs/website_chat` (last measured `cfg-2026-12
   `widget.js`; surfaces replay on connect with stable `srf_<surfaceId>` frame ids; the widget
   reads `<html lang>`/`data-lang` for locale/RTL, renders an AI-assistant disclosure
   (`display.disclosure` overrides), exposes `window.nonagenticChat.open()/close()/toggle()/on()`
-  and opens on `[data-open-chat]` / `.cb-open` clicks.
+  and opens on `[data-open-chat]` / `.cb-open` clicks. The widget ships 10 locales —
+  `en, nl, de, fr, es, pl, ar, he, zh, ru` — and renders `ar`/`he` right-to-left; the platform
+  job-language vocabulary (`routes/release/settings.rs` `LANGUAGES`, web `LANGUAGE_LABEL`)
+  supports the same 10.
 - **Suggestions:** each binding's `display.suggestions` carries four opening questions.
 
 ### Provider binding (gates)
