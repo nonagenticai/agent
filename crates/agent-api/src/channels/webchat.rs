@@ -2577,6 +2577,7 @@ struct StreamRecord {
 
 /// SSE: `delta` `{text}` …, then `done`; the `done` frame carries `{"citations":[…]}` when the answer cited sources
 /// (title + `provenance.source_url`), else `{}`; or one `error` `{code}`. The deadline bounds the whole answer.
+#[cfg(test)]
 fn stream_answer(
     events: BoxStream<'static, Result<BackendEvent, BackendError>>,
     deadline: Duration,

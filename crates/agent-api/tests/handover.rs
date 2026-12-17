@@ -1098,17 +1098,12 @@ async fn handover_eta_follows_policy_and_business_hours() {
         "always staffed: the policy's first-response target"
     );
     tx.commit().await.unwrap();
-    // business hours with the only window NOT covering this UTC hour: closed now, so the ETA includes the wait
-    let now = chrono::Utc::now();
-    let h = chrono::Timelike::hour(&now);
-    let (from, to) = if h < 23 { (h + 1, h + 2) } else { (0, 1) };
-    let day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-        [chrono::Datelike::weekday(&now).num_days_from_monday() as usize];
+    // business hours open only on TOMORROW's weekday: today has no window, so the scope is closed now and the
+    // ETA includes the wait until the next open window
+    let today = chrono::Datelike::weekday(&chrono::Utc::now()).num_days_from_monday() as usize;
+    let day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][(today + 1) % 7];
     let mut weekly = serde_json::Map::new();
-    weekly.insert(
-        day.to_string(),
-        json!([{"from": format!("{from:02}:00"), "to": format!("{to:02}:00")}]),
-    );
+    weekly.insert(day.to_string(), json!([{"from": "00:00", "to": "01:00"}]));
     let hours = json!({
         "timezone": "UTC",
         "weekly": weekly,

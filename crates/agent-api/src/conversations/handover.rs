@@ -1355,7 +1355,7 @@ async fn handover_crm_facts(
         }
         None => SinkAttribution::default(),
     };
-    let excerpt = store::last_shared(&mut **tx, &conversation_id, 6)
+    let excerpt = store::last_shared(tx, &conversation_id, 6)
         .await
         .unwrap_or_default();
     let mut summary = excerpt
