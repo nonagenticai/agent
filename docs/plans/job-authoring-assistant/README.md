@@ -53,8 +53,13 @@ proposal calls the ordinary D54 handlers.
   `session.rs:1139` expects `"TOOL RESULT for create_job"` where the engine now correctly labels an
   unknown tool `"TOOL RESULT for unknown"`. Details and fixes in DESIGN.md §8. Nothing else red.
   Web checks re-run green (454/454); static gate green (sqlcheck 4261 prepared / 0 failed).
-- Session 3: fix those two test assertions only (no production change), re-run static gate, spend
-  the session's one compile on the same command; expect 42/42. Then report for the push/PR decision.
+- 2026-12-18 Session 3: fixed only the two test assertions (whitespace-normalised prompt match in
+  `classify.rs`; `"TOOL RESULT for unknown"` + no `create_job` label in `session.rs`), no production
+  change. Static gate green (rustfmt, ast-grep, sqlcheck 4261 prepared / 0 failed); `cargo metadata
+  --locked` ok. Session 3's one local compile (`cargo-guard.py test -p agent-api --test all authoring
+  --locked -- --test-threads=4`, fresh Postgres 19 + Redis) → **42 passed; 0 failed; 2638 filtered
+  out** (48.5 s), both `ja_files_3` tests green. All ten `@verify` scenarios pass. Nothing pushed;
+  awaiting the owner's push/preflight/PR decision.
 
 ## Decision notes
 

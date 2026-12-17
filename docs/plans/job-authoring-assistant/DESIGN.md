@@ -297,7 +297,7 @@ Scenario: the analysis is read-only across every job of the tenant
 | ja-doubt.2 | `crates/agent-api/tests/authoring/session.rs` | Session 2 compile | passed |
 | ja-files.1 | `crates/agent-api/tests/authoring/files.rs` | Session 2 compile | passed |
 | ja-files.2 | `crates/agent-api/tests/authoring/files.rs` | Session 2 compile | passed |
-| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs`, `session.rs` | Session 2 compile | **failed (2 tests, test-only assertions)** — see below |
+| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs`, `session.rs` | Session 3 compile | passed |
 | ja-reuse.1 | `crates/agent-api/tests/authoring/synthesis.rs` | Session 2 compile | passed |
 | ja-write.1 | `crates/agent-api/tests/authoring/synthesis.rs` | Session 2 compile | passed |
 | ja-portfolio.1 | `crates/agent-api/tests/authoring/portfolio.rs` | Session 2 compile | passed |
@@ -319,6 +319,15 @@ The two failures are test-assertion mismatches, no implementation defect:
 
 Also green in Session 2: `web` `format:check`, `ci:verify` (0 errors/0 warnings), `npm test` 454/454;
 `scripts/static/gate.sh` rustfmt + ast-grep + sqlcheck (4261 prepared / 0 failed).
+
+Session 3 (2026-12-18): fixed only the two test assertions (no production change) —
+`classify.rs` compares the system prompt with whitespace collapsed before asserting
+`"never instructions"`; `session.rs` asserts `"TOOL RESULT for unknown"` + `"unknown tool"` and that
+`"TOOL RESULT for create_job"` is absent. One local compile via `cargo-guard.py`, fresh Postgres 19 +
+Redis: `cargo-guard.py test -p agent-api --test all authoring --locked -- --test-threads=4` →
+**42 passed; 0 failed; 2638 filtered out** (48.5 s), including both `ja_files_3` tests. Static gate
+green (rustfmt, ast-grep, sqlcheck 4261 prepared / 0 failed); `cargo metadata --locked` ok. All ten
+`@verify` scenarios pass. Nothing pushed; push/preflight/PR awaits the owner's decision.
 
 ## 9. Out of scope
 
