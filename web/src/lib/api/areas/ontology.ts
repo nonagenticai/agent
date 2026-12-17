@@ -24,6 +24,7 @@ import type {
 	Modality,
 	OntologyEntity,
 	OntologyRelation,
+	ProcedureVersionEdit,
 	ProcedureVersionInput,
 	ProcedureView,
 	RelationInput,
@@ -72,6 +73,9 @@ export type OntologyApi = {
 	procedureVersions(name: string): Promise<ProcedureView[]>;
 	/** `POST /api/jobs/{job}/procedures` — a new tenant DRAFT version. */
 	createProcedureVersion(input: ProcedureVersionInput): Promise<ProcedureView>;
+	/** `PUT /api/jobs/{job}/procedures/{name}/versions/{v}` (job_designer) — edit a tenant DRAFT/CANARY version in
+	 *  place (saved to the draft; ledger + audit). 409 `base_version`, `not_editable`. */
+	updateProcedureVersion(name: string, version: number, input: ProcedureVersionEdit): Promise<ProcedureView>;
 	/** `POST /api/jobs/{job}/procedures/{name}/versions/{v}/approve` — adds the caller as a reviewer (CANARY). */
 	approveProcedure(name: string, version: number): Promise<ProcedureView>;
 	/** `POST /api/jobs/{job}/procedures/{name}/versions/{v}/status` */

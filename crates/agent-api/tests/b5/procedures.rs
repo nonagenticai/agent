@@ -592,6 +592,152 @@ async fn version_must_be_integer_422_invalid_version() {
     assert!(ledger(&x).await.is_empty());
 }
 
+// ---- updateProcedureVersion ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn update_edits_a_tenant_draft_or_canary_version_in_place() {
+    let x = setup().await;
+    create(&x, 1).await;
+    let mut body = json!({
+        "context_space": PROC_SPACE,
+        "description": "Edited description",
+        "steps": [step("order.read", None), step("knowledge.search", None)],
+        "tool_requirements": ["knowledge.search"],
+    });
+    let v = ok(write(
+        &x,
+        "PUT",
+        &format!("procedures/{PROC}/versions/1"),
+        &x.designer,
+        body.clone(),
+    )
+    .await);
+    assert_eq!(v["version"], json!(1));
+    assert_eq!(v["description"], json!("Edited description"));
+    assert_eq!(v["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(v["steps"][1]["operation"], json!("knowledge.search"));
+    assert_eq!(v["tool_requirements"], json!(["knowledge.search"]));
+    let h = v["history"].as_array().unwrap();
+    assert_eq!(h.last().unwrap()["action"], json!("update"));
+    assert_eq!(
+        ledger(&x).await.last().map(|r| r.3.clone()),
+        Some(format!("{PROC}@1 edited"))
+    );
+
+    // a CANARY version is editable too
+    ok(set_status(&x, &x.designer, PROC, 1, "CANARY").await);
+    body["description"] = json!("Canary edit");
+    let v = ok(write(
+        &x,
+        "PUT",
+        &format!("procedures/{PROC}/versions/1"),
+        &x.designer,
+        body.clone(),
+    )
+    .await);
+    assert_eq!(v["description"], json!("Canary edit"));
+    assert_eq!(v["status"], json!("CANARY"));
+
+    // the same validation rules as a create: empty steps, unknown operation, unknown field
+    let mut empty = body.clone();
+    empty["steps"] = json!([]);
+    refused(
+        write(
+            &x,
+            "PUT",
+            &format!("procedures/{PROC}/versions/1"),
+            &x.designer,
+            empty,
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_steps",
+    );
+    let mut bad_op = body.clone();
+    bad_op["steps"] = json!([step("nope.nope", None)]);
+    refused(
+        write(
+            &x,
+            "PUT",
+            &format!("procedures/{PROC}/versions/1"),
+            &x.designer,
+            bad_op,
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unknown_operation",
+    );
+    let mut extra = body.clone();
+    extra["surprise"] = json!(true);
+    refused(
+        write(
+            &x,
+            "PUT",
+            &format!("procedures/{PROC}/versions/1"),
+            &x.designer,
+            extra,
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_body",
+    );
+
+    // PUBLISHED is not editable
+    ok(set_status(&x, &x.admin, PROC, 1, "PUBLISHED").await);
+    refused(
+        write(
+            &x,
+            "PUT",
+            &format!("procedures/{PROC}/versions/1"),
+            &x.designer,
+            body.clone(),
+        )
+        .await,
+        StatusCode::CONFLICT,
+        "not_editable",
+    );
+    // a base version is read-only; a missing version is 404
+    let (name, top) = base_version(&x).await;
+    refused(
+        write(
+            &x,
+            "PUT",
+            &format!("procedures/{name}/versions/{top}"),
+            &x.designer,
+            body.clone(),
+        )
+        .await,
+        StatusCode::CONFLICT,
+        "base_version",
+    );
+    refused(
+        write(
+            &x,
+            "PUT",
+            &format!("procedures/{PROC}/versions/99"),
+            &x.designer,
+            body,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "procedure_not_found",
+    );
+    // the designer is required (observer refused before the body)
+    insert_user(&x.e.owner, "u-proc-observer", x.f.tenant, "tenant_user").await;
+    refused(
+        write(
+            &x,
+            "PUT",
+            &format!("procedures/{PROC}/versions/1"),
+            &person("u-proc-observer", &[]),
+            json!({}),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    );
+}
+
 // ---- approve / status ---------------------------------------------------------------------------------------------
 
 #[tokio::test]

@@ -1,6 +1,14 @@
 // Release detail › Validation tab (B8 T12a, F-06): the grid run that a person's approve queues, as the tab says it.
 import type { ValidationGridRun } from '$lib/api/types/journey';
 
+/** The two release-detail tabs (`?tab=` names the second so a link can open it). */
+export type ReleaseDetailTab = 'overview' | 'validation';
+
+/** Read `?tab=` from a query string: `validation` opens the Validation tab, anything else the Overview. */
+export function releaseTabFromSearch(search: string): ReleaseDetailTab {
+	return new URLSearchParams(search).get('tab') === 'validation' ? 'validation' : 'overview';
+}
+
 /** UI poll interval while a grid run is queued or running (a page poll, not a server schedule). Tests set it to 0. */
 export const releaseValidationUi = { pollMs: 5000 };
 

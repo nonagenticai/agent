@@ -5,6 +5,7 @@
 	// → superseded), readiness at apply, production outcomes since (J2), conflicts it raised (J16) and rollback.
 	// The frozen content, selection (profile values inlined) and provenance follow as the record.
 	import { onMount } from 'svelte';
+	import { replaceState } from '$app/navigation';
 	import { SELECTION_VALUE_KEYS, selectionValues } from '$lib/api/types/core';
 	import { api, app, guardOutcome } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
@@ -52,7 +53,9 @@
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import RollbackPreviewJ14 from '$lib/release/RollbackPreviewJ14.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import ReleaseValidationTab from './ReleaseValidationTab.svelte';
+	import { releaseTabFromSearch } from './validation-tab';
 
 	let { id }: { id: string } = $props();
 	/** Overview (everything below) or the Validation tab: the grid run an approve queues (B8 T12a). */
@@ -61,6 +64,21 @@
 		['validation', 'Validation'],
 	];
 	let tab = $state('overview');
+	let tabReady = $state(false);
+	/** Read `?tab=` so `…/release/{id}?tab=validation` is linkable and survives a reload. */
+	$effect(() => {
+		const t = tab;
+		if (!tabReady || typeof location === 'undefined') return;
+		const u = new URL(location.href);
+		if ((u.searchParams.get('tab') ?? 'overview') === t) return;
+		if (t === 'overview') u.searchParams.delete('tab');
+		else u.searchParams.set('tab', t);
+		try {
+			replaceState(u, {});
+		} catch {
+			/* no router (unit tests): the tab still switches */
+		}
+	});
 	/** Rollback goes through the impact preview + confirm (05 §4.4): the target's whole design comes back. */
 	let rbTarget = $state<string | null>(null);
 	let rbOpen = $state(false);
@@ -131,7 +149,11 @@
 		void loadAround();
 		if (showCompare) void compare.refresh();
 	}
-	onMount(refreshAll);
+	onMount(() => {
+		tab = releaseTabFromSearch(typeof location === 'undefined' ? '' : location.search);
+		tabReady = true;
+		refreshAll();
+	});
 
 	let showCompare = $state(false);
 	function toggleCompare() {
@@ -183,6 +205,21 @@
 		refreshAll();
 	}
 
+	/** Apply confirmation: one click never puts a release live without showing what it carries. */
+	let applyOpen = $state(false);
+	const applyDetail = $derived(detail.value.state === 'ok' ? detail.value.data : null);
+	const boardChecklist = $derived.by(() => {
+		const d = applyDetail;
+		const b = around?.board;
+		if (!d || !b || b.release?.id !== d.id) return null;
+		return checklistOf(b);
+	});
+	const draftCount = $derived(applyDetail ? (applyDetail.draft_count ?? applyDetail.drafts?.length ?? 0) : 0);
+	async function confirmApply() {
+		applyOpen = false;
+		if (applyDetail && blockers === 0) await apply(id, false);
+	}
+
 	const STATE = {
 		current: ['Live in Production', 'ok'],
 		approved: ['Approved · not applied', 'accent'],
@@ -219,7 +256,7 @@
 				type="button"
 				disabled={busy || wa.disabled || (!rb && blockers > 0)}
 				title={rb ? (wa.disabled ? wa.title : 'See the impact first, then confirm') : applyTitle}
-				onclick={() => (rb ? previewRollback(id) : apply(id, false))}
+				onclick={() => (rb ? previewRollback(id) : (applyOpen = true))}
 			>
 				{rb ? 'Roll back to this…' : 'Apply'}
 			</button>
@@ -862,9 +899,90 @@
 	{/if}
 </Drawer>
 
+<ConfirmDrawer
+	bind:open={applyOpen}
+	title="Apply release {applyDetail?.id ?? id}?"
+	confirmLabel="Apply {applyDetail?.id ?? id}"
+	{busy}
+	onconfirm={() => void confirmApply()}
+>
+	{#snippet body()}
+		<div class="apply-confirm" data-testid="apply-confirm">
+			{#if applyDetail}
+				<p>
+					Production will run <b class="mono">{applyDetail.id}</b>. The release is frozen; rolling back later
+					is its own preview and confirm.
+				</p>
+				<ul class="small">
+					<li class="mono">{applyDetail.id} · hash {applyDetail.hash}</li>
+					<li>
+						{draftCount} draft change{draftCount === 1 ? '' : 's'} go live
+						{#if applyDetail.upgrades?.length}
+							· {applyDetail.upgrades.length} template update{applyDetail.upgrades.length === 1 ? '' : 's'}
+						{/if}
+					</li>
+					{#if applyDetail.drafts?.length}
+						<li>
+							<ul class="apply-changes">
+								{#each applyDetail.drafts.slice(0, 8) as c (c.id)}
+									<li>{c.label}</li>
+								{/each}
+								{#if applyDetail.drafts.length > 8}
+									<li class="muted">plus {applyDetail.drafts.length - 8} more</li>
+								{/if}
+							</ul>
+						</li>
+					{/if}
+				</ul>
+				{#if boardChecklist?.mustFix.length}
+					<p class="err-text" data-testid="apply-blockers">
+						<b>
+							Blocked by {boardChecklist.mustFix.length} go-live item{boardChecklist.mustFix.length === 1
+								? ''
+								: 's'}:
+						</b>
+					</p>
+					<ul class="small">
+						{#each boardChecklist.mustFix as m (m.key)}
+							<li>{m.title} — {m.why}</li>
+						{/each}
+					</ul>
+				{:else if blockers > 0}
+					<p class="err-text" data-testid="apply-blockers">
+						<b>Blocked by {blockers} go-live item{blockers === 1 ? '' : 's'}.</b>
+					</p>
+				{:else}
+					<p class="small" data-testid="apply-ready">No go-live blockers.</p>
+				{/if}
+				{#if boardChecklist?.noticeable.length}
+					<p class="small warn-text" data-testid="apply-warnings">
+						<b>
+							{boardChecklist.noticeable.length} warning{boardChecklist.noticeable.length === 1 ? '' : 's'} (customers
+							would notice):
+						</b>
+					</p>
+					<ul class="small">
+						{#each boardChecklist.noticeable.slice(0, 5) as m (m.key)}
+							<li>{m.title}</li>
+						{/each}
+					</ul>
+				{/if}
+				<p class="muted small">Audited: one apply event, one per draft change it publishes.</p>
+			{/if}
+		</div>
+	{/snippet}
+</ConfirmDrawer>
+
 <style>
 	.j15-rolled {
 		margin-top: 4px;
+	}
+	.apply-changes {
+		margin: 4px 0 0;
+		padding-left: 18px;
+	}
+	.warn-text {
+		color: var(--warn);
 	}
 	.small {
 		font-size: 12px;

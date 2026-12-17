@@ -34,6 +34,8 @@
 	import { promptFor } from '$lib/live/chat/L2-prompts';
 	import L2Trail from '$lib/live/chat/L2Trail.svelte';
 	import TelegramShell from '$lib/live/chat/shells/TelegramShell.svelte';
+	import SurfacePreview from '$lib/surfaces/SurfacePreview.svelte';
+	import { applySurfaceEnvelopes, type SurfaceAction, type SurfaceState } from '$lib/surfaces/render';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import LookupNote from '$lib/support/ui/LookupNote.svelte';
 	import Card from '$lib/ui/Card.svelte';
@@ -129,6 +131,35 @@
 	const who = $derived(prof?.audience === 'staff' ? 'staff member' : 'customer');
 
 	const lines = $derived(chatLines(chat.messages, chat.outbox));
+	/** Web presence: the A2UI surfaces the agent showed in this conversation, reduced from the surface frames. */
+	const surfaces = $derived.by(() => {
+		const map: Record<string, SurfaceState> = {};
+		for (const m of chat.messages) {
+			if (m.kind === 'surface' && Array.isArray(m.surface)) applySurfaceEnvelopes(map, m.surface);
+		}
+		return Object.values(map);
+	});
+	let surfaceSending = $state(false);
+	/** A surface Button's click: the A2UI action goes to the staff chat route, validated against the stored surface. */
+	async function sendSurfaceAction(action: SurfaceAction) {
+		const conv = chat.conversation;
+		if (!conv || surfaceSending) return;
+		surfaceSending = true;
+		const payload = {
+			surfaceId: action.surfaceId,
+			name: action.name,
+			sourceComponentId: action.sourceComponentId,
+			context: action.context ?? {},
+			timestamp: new Date().toISOString(),
+			...(action.userMessage ? { userMessage: action.userMessage } : {}),
+		};
+		await guard(
+			() => api().sendChatMessage(conv.conversation_id, '', payload),
+			`Sent action ${action.name}.`,
+			'Action not sent',
+		);
+		surfaceSending = false;
+	}
 	/** The typed test customer's lookup result: the case's context resolves after the first message, so re-read as the
 	 *  conversation's cases and messages arrive. Only a miss is kept (the route sends `degraded` only then). */
 	let lookupMiss = $state<string[] | undefined>(undefined);
@@ -571,6 +602,18 @@
 				{/snippet}
 			</TelegramShell>
 		</div>
+		{#if surfaces.length}
+			<section class="chat-surfaces" aria-label="Surfaces" data-testid="chat-surfaces">
+				{#each surfaces as s (s.surfaceId)}
+					<SurfacePreview
+						components={s.components}
+						data={s.dataModel}
+						surfaceId={s.surfaceId}
+						onAction={sendSurfaceAction}
+					/>
+				{/each}
+			</section>
+		{/if}
 		<div class="chips quick" aria-label="Try a message">
 			{#each quick as q (q)}
 				<button
@@ -931,6 +974,11 @@
 		display: grid;
 		gap: 12px;
 		align-content: start;
+		min-width: 0;
+	}
+	.chat-surfaces {
+		display: grid;
+		gap: 10px;
 		min-width: 0;
 	}
 	.quick {

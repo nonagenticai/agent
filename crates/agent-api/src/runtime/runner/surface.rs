@@ -1,10 +1,12 @@
 //! `surface.show` (web presence): the built-in that gives the A2UI wire a producer.
 //!
 //! One authored, catalog-validated template ([`crate::interaction::surface_template`]) is rendered with the model's
-//! typed values and published on the conversation's own customer stream through
-//! [`crate::conversations::webchat_stream::published_surface`], which stores the surface before it ships the frame —
-//! so a reconnect replays it and an inbound action is validated against it. The model never writes markup and never
-//! chooses a URL: the template fixes the components, the slot schema fixes the values.
+//! typed values and published on the conversation's own stream through
+//! [`crate::conversations::webchat_stream::published_surface`] (a web chat customer stream) or
+//! [`crate::conversations::webchat_stream::published_staff_surface`] (the staff test chat), which stores the surface
+//! before it ships the frame — so a reconnect replays it and an inbound action is validated against it. A channel
+//! that cannot render a surface (Telegram, voice, an API caller) is refused with `unsupported_channel`. The model
+//! never writes markup and never chooses a URL: the template fixes the components, the slot schema fixes the values.
 use serde_json::{Map, Value, json};
 
 use super::Runner;
@@ -57,8 +59,10 @@ impl Runner {
             Err(Refusal::Template(m) | Refusal::Params(m)) => return failed("invalid_input", m),
         };
         let payload = template.payload(data);
-        // the conversation's own channel: a surface is a customer-stream frame, never a Telegram message
-        let cref = {
+        // The conversation's own channel: a surface is a stream frame for a channel that can render it — the public
+        // web chat customer stream or the staff test chat's own feed, never a Telegram message. The conversation row
+        // is the channel; an inbound customer ref on a channel that cannot render (e.g. Telegram) still refuses.
+        let (channel, ref_channel) = {
             let (mut tx, _) = match self.begin().await {
                 Ok(x) => x,
                 Err(e) => {
@@ -68,8 +72,23 @@ impl Runner {
                     );
                 }
             };
-            let cref = match store::customer_ref(&mut tx, &call.conversation_id).await {
-                Ok(c) => c,
+            let conv = match store::conversation(&mut tx, &call.conversation_id).await {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return failed(
+                        "unsupported_channel",
+                        "A surface is shown on a web chat or staff test chat conversation's own stream.",
+                    );
+                }
+                Err(e) => {
+                    return failed(
+                        "upstream_unavailable",
+                        format!("the conversation could not be read: {e}"),
+                    );
+                }
+            };
+            let ref_channel = match store::customer_ref(&mut tx, &call.conversation_id).await {
+                Ok(c) => c.map(|(cref, _)| cref.channel),
                 Err(e) => {
                     return failed(
                         "upstream_unavailable",
@@ -80,29 +99,45 @@ impl Runner {
             if let Err(e) = tx.commit().await {
                 return failed("upstream_unavailable", format!("{e:#}"));
             }
-            cref
+            (conv.channel, ref_channel)
         };
-        let Some((cref, _)) = cref.filter(|(c, _)| c.channel == CHANNEL) else {
+        let renderable = (channel == CHANNEL || channel == "staff")
+            && ref_channel
+                .as_deref()
+                .is_none_or(|c| c == CHANNEL || c == "staff");
+        if !renderable {
             return failed(
                 "unsupported_channel",
-                "A surface is shown on a web chat conversation's own stream.",
+                "A surface is shown on a web chat or staff test chat conversation's own stream.",
             );
-        };
+        }
         let scope = Scope {
             tenant: self.scope.tenant,
             job_id: job.id,
             job_key: job.key.clone(),
         };
-        webchat_stream::published_surface(
-            &self.st,
-            &scope,
-            &call.conversation_id,
-            &cref,
-            &template.key,
-            &payload,
-            "",
-        )
-        .await;
+        if channel == "staff" {
+            webchat_stream::published_staff_surface(
+                &self.st,
+                &scope,
+                &call.conversation_id,
+                &template.key,
+                &payload,
+                "",
+            )
+            .await;
+        } else {
+            webchat_stream::published_surface(
+                &self.st,
+                &scope,
+                &call.conversation_id,
+                &channel,
+                &template.key,
+                &payload,
+                "",
+            )
+            .await;
+        }
         let mut out = Map::new();
         out.insert("surface_id".into(), json!(template.key));
         out.insert("status".into(), json!("shown"));
