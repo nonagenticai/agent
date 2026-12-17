@@ -60,6 +60,21 @@ proposal calls the ordinary D54 handlers.
   --locked -- --test-threads=4`, fresh Postgres 19 + Redis) → **42 passed; 0 failed; 2638 filtered
   out** (48.5 s), both `ja_files_3` tests green. All ten `@verify` scenarios pass. Nothing pushed;
   awaiting the owner's push/preflight/PR decision.
+- 2026-12-18 Session 4: three read-only reviews over the assembled branch (core Rust, existing
+  handler diff, spec/web conformance) and fixes at `cbd4ab50` — case-insensitive fence
+  neutralisation; real `read_knowledge {kind?, query?}` (leaf-store search via `query_leaf_set`,
+  errors propagated); metering of null-content model answers; provider DNS/netguard moved out of
+  the transaction; answered/waived questions shown to the model and not re-asked; session-row
+  locks for turn ord and first-upload store creation; portfolio error propagation, savepoint grid
+  load, stale recommendations closed; retired templates excluded from classification; accept
+  role-check ordering and 404-before-503; `authoring` usage reported apart from staff chats; web
+  Accept gating, `journey_draft` Accept hidden, portfolio error Callout fixed, upload reload. Docs
+  reconciled (DESIGN §3, §5.1, §5.4, §5.7). One local compile: `authoring` filter **44 passed; 0
+  failed**; regression filters from the same binary **527 passed; 5 failed** — 4 `b3::sources`
+  were Docker `/dev/shm` exhaustion (pass 4/4 serially), 1 real
+  (`b4::migration_order` needed `285` in `B4_HIGH`, edited after the compile, verified in Session
+  5). Static gate, metadata, web checks green. Next: Session 5 — live browser acceptance on the
+  local platform stack (fake-LLM authoring script + Playwright spec). Nothing pushed.
 
 ## Decision notes
 

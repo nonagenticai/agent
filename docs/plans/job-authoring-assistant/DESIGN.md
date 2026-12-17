@@ -348,6 +348,47 @@ Redis: `cargo-guard.py test -p agent-api --test all authoring --locked -- --test
 green (rustfmt, ast-grep, sqlcheck 4261 prepared / 0 failed); `cargo metadata --locked` ok. All ten
 `@verify` scenarios pass. Nothing pushed; push/preflight/PR awaits the owner's decision.
 
+Session 4 (2026-12-18): three read-only reviews (core Rust, existing-handler diff, spec/web) over
+the assembled branch; fixes committed at `cbd4ab50`:
+- case-insensitive fence-marker neutralisation in engine + classify (`authoring/mod.rs::replace_ascii_ci`);
+- `read_knowledge {kind?, query?}` honours its args, searches the session leaf store via
+  `knowledge/stores.rs::query_leaf_set`, propagates DB errors (no `unwrap_or_default`);
+- provider resolution split (`AuthoringLlm::resolve_db` in the transaction, `PendingLlm::finish`
+  netguard/DNS after commit); a model response with usage but null content is metered before the
+  503 (`chat_raw` returns `Option<String>`);
+- answered/waived questions are sent to the model (`QUESTIONS IN THIS SESSION`) and never re-asked
+  (dedupe across all states); `claimed_complete` is sticky across rounds;
+- session row locked `FOR UPDATE` before allocating `ord` (admin turn + engine final write) and in
+  `ensure_leaf_store` (first-upload store-key race);
+- portfolio counters propagate errors, `grid::load_at` runs under a savepoint, stale open
+  recommendations are closed (`dismissed`) and reappearing ones reopened; retired templates are
+  excluded from the classifier catalogue/evidence;
+- accept checks the owning role for the proposal kind before the pack-listing prefetch, row lock
+  and open-question refusal; a knowledge-kind accept on an archived/missing job answers 404, not 503;
+- `tenantUsage` reports the `authoring` usage source apart (`sources[authoring]`), never inside
+  conversation totals or staff test chats;
+- web: Accept disabled while the proposal has open blocking questions (ids shown on the card),
+  `journey_draft` shows no Accept button, portfolio analysis errors render the Callout
+  (`guardOutcome`), a failed upload reloads the view, accept response type corrected.
+- `tests/b4/migration_order.rs`: `285` added to `B4_HIGH` (0285 alters 0064/0233's `usage_event`, so
+  in the simulated production order it applies after B4's migrations). **Edited after this
+  session's compile; verified by the Session 5 compile.**
+
+Session 4 command (one local compile, `cargo-guard.py`, fresh Postgres 19 + Redis, 2026-12-18):
+`cargo-guard.py test -p agent-api --test all authoring --locked -- --test-threads=4` →
+**44 passed; 0 failed; 2638 filtered out** (32.57 s; includes the new
+`waived_question_reaches_the_model_and_is_not_reasked` and
+`stale_recommendations_are_closed_by_the_next_analysis`).
+Regression filters from the same built binary (no second compile): `jobs::`, `release_target::`,
+`knowledge_kinds`, `design_antidrift`, `roles`, `b3::`, `migration_order`, `schema` →
+**527 passed; 5 failed**. Four `b3::sources::*` failed with
+`could not resize shared memory segment ... No space left on device` (Docker `/dev/shm` exhausted
+under 4-thread database churn); re-run serially from the same binary they passed (4/4 in 17 s). The
+fifth is `b4::migration_order::b4_applied_after_0122_and_fresh_order` (genuine: 285 was missing from
+`B4_HIGH`, fixed above, awaiting compile). Also green: static gate (fmt, ast-grep, sqlcheck 4268
+prepared / 0 failed), `cargo metadata --locked`, web `format:check` / `ci:verify` (0 errors) /
+`npm test` 454/454. Nothing pushed.
+
 ## 9. Out of scope
 
 Assistant writing job configuration without an admin accept; cross-tenant portfolio analysis; changing the
