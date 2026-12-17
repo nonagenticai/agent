@@ -1,5 +1,6 @@
-// Deep links into the staff Test chat (L2): carry the job and environment so a link from a job page always tests
-// the right job's design with the right phrasing. `env` is `test` (Draft) or `live` (Production).
+// Deep links into the staff Test chat (L2): carry the job and environment so a link from a job page, the draft
+// bar or a validation failure always tests the right job's design with the right phrasing.
+// `env` is `test` (Draft) or `live` (Production); the chat page maps `live` to its `prod` conversation env.
 
 export type ChatLinkEnv = 'test' | 'live';
 

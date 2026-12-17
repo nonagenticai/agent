@@ -720,6 +720,15 @@ const RAW_PAGES: PageDef[] = [
 			milestone: 'M4',
 			icon: 'tools',
 		},
+		{
+			id: 'J27',
+			title: 'Surface templates',
+			route: `${J}/surface-templates`,
+			section: 'Design',
+			area: 'ontology',
+			milestone: 'M4',
+			icon: 'template',
+		},
 	]),
 	...group('live', [
 		{
@@ -805,6 +814,7 @@ const NAV_ENTRIES: NavEntry[] = [
 	e('agent', 'build', 'T9', 'Knowledge'),
 	e('agent', 'build', 'J9', 'Rules & policies'),
 	e('agent', 'build', 'J6', 'Actions & systems'),
+	e('agent', 'build', 'J27', 'Surface templates'),
 	e('agent', 'test_release', 'L2', 'Test chat'),
 	e('agent', 'test_release', 'J17', 'Test suite'),
 	e('agent', 'test_release', 'J14', 'Releases'),
@@ -874,6 +884,8 @@ export const PAGE_IDS: string[] = [
 	'P21',
 	...Array.from({ length: 15 }, (_, i) => `T${i + 1}`),
 	...Array.from({ length: 26 }, (_, i) => `J${i + 1}`),
+	// J27 Surface templates (web presence A2UI authoring): the job's surface_template overlay rows.
+	'J27',
 	// L3 (demo data) left with the demo backends page.
 	'L1',
 	'L2',

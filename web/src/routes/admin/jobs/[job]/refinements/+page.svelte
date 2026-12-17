@@ -1,6 +1,6 @@
 <script lang="ts">
-	// J13 Base & refinements — folded into Releases (the template-updates tab); `+page.ts` redirects old bookmarks.
-	// Kept as a route so the page registry stays whole; the content lives in RefinementsPanel.
+	// J13 Base & refinements — the job's design workspace: base vs your refinements, draft changes, settings, languages,
+	// instructions and context spaces. Rendered directly from RefinementsPanel.
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import RefinementsPanel from './RefinementsPanel.svelte';
 </script>

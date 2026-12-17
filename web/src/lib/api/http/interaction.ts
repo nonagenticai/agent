@@ -4,9 +4,15 @@ import type { Api } from '../client';
 import { ApiError } from '../errors';
 import { seg, type Req } from '../http-client';
 import type { SseEvent } from '../sse';
-import type { Interaction, VoiceTurn, WebhookSecret } from '../types/interaction';
+import type { Interaction, SurfaceTemplate, VoiceTurn, WebhookSecret } from '../types/interaction';
 
-export type InteractionMethod = 'interact' | 'voiceTurn' | 'webhookSecret';
+export type InteractionMethod =
+	| 'interact'
+	| 'voiceTurn'
+	| 'webhookSecret'
+	| 'surfaceTemplates'
+	| 'saveSurfaceTemplate'
+	| 'deleteSurfaceTemplate';
 
 /** A file name for the recording, from its MIME type (the API reads the type; the name is for its logs). */
 export function audioFileName(type: string): string {
@@ -79,5 +85,12 @@ export function httpInteraction(req: Req): Pick<Api, InteractionMethod> {
 			return req.form<VoiceTurn>('POST', `/api/jobs/${seg(job)}/voice/turns`, fd);
 		},
 		webhookSecret: (job) => req<WebhookSecret>('GET', `/api/jobs/${seg(job)}/interactions/webhook-secret`),
+		surfaceTemplates: (job) => req<SurfaceTemplate[]>('GET', `/api/jobs/${seg(job)}/surface-templates`),
+		saveSurfaceTemplate: (job, key, template) =>
+			req<SurfaceTemplate>('PUT', `/api/jobs/${seg(job)}/surface-templates/${seg(key)}`, {
+				body: template,
+			}),
+		deleteSurfaceTemplate: (job, key) =>
+			req<void>('DELETE', `/api/jobs/${seg(job)}/surface-templates/${seg(key)}`),
 	};
 }
