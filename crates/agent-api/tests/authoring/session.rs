@@ -1137,8 +1137,12 @@ async fn ja_files_3_engine_document_fence_and_tool_injection() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        tool_text.contains("TOOL RESULT for create_job") && tool_text.contains("unknown tool"),
+        tool_text.contains("TOOL RESULT for unknown") && tool_text.contains("unknown tool"),
         "the model sees the unknown tool refused: {tool_text}"
+    );
+    assert!(
+        !tool_text.contains("TOOL RESULT for create_job"),
+        "the unknown tool is never echoed as a tool label: {tool_text}"
     );
     assert!(
         tool_text.contains("TOOL RESULT for read_selection"),
