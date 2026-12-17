@@ -251,10 +251,10 @@ pub fn parse_action(raw: Option<&Value>) -> Result<Option<SurfaceAction>, Action
             return Err(ActionError::Malformed);
         }
     }
-    if let Some(m) = object.get("userMessage").and_then(Value::as_str) {
-        if m.chars().count() > 500 || m.chars().any(char::is_control) {
-            return Err(ActionError::Malformed);
-        }
+    if let Some(m) = object.get("userMessage").and_then(Value::as_str)
+        && (m.chars().count() > 500 || m.chars().any(char::is_control))
+    {
+        return Err(ActionError::Malformed);
     }
     let Some(surface_id) = object.get("surfaceId").and_then(Value::as_str) else {
         return Err(ActionError::Malformed);

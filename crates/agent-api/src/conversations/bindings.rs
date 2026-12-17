@@ -223,13 +223,13 @@ pub fn check_settings(kind: &str, side: &str, settings: &Value) -> ApiResult<()>
             if let Some(i) = settings.get("identity") {
                 check_identity(i, settings)?;
             }
-            if let Some(c) = settings.get("csat_enabled") {
-                if !c.is_boolean() {
-                    return Err(invalid(
-                        "invalid_settings",
-                        "csat_enabled must be true or false",
-                    ));
-                }
+            if let Some(c) = settings.get("csat_enabled")
+                && !c.is_boolean()
+            {
+                return Err(invalid(
+                    "invalid_settings",
+                    "csat_enabled must be true or false",
+                ));
             }
         }
         ("telegram", _) => check_telegram_settings(settings)?,
