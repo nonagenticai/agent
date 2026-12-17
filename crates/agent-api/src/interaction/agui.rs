@@ -16,6 +16,7 @@ pub fn new_run_id() -> String {
 }
 
 /// Everything one run knows when its events are built. The defaults keep the pre-AG-UI callers' shape.
+#[derive(Default)]
 pub struct RunOutput<'a> {
     /// The answer text; absent when the turn produced no text.
     pub answer: Option<&'a str>,
@@ -37,23 +38,6 @@ pub struct RunOutput<'a> {
     pub status: Option<&'a str>,
     /// A real message or surface count for the state snapshot's cursor.
     pub cursor: Option<String>,
-}
-
-impl<'a> Default for RunOutput<'a> {
-    fn default() -> Self {
-        Self {
-            answer: None,
-            error: None,
-            conversation_id: None,
-            surfaces_before: &[],
-            surfaces_after: &[],
-            citations: &[],
-            attachments: &[],
-            state: None,
-            status: None,
-            cursor: None,
-        }
-    }
 }
 
 fn push_surfaces(events: &mut Vec<Value>, thread: &str, surfaces: &[Value]) {

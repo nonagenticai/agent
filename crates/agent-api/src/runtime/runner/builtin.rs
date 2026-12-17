@@ -271,10 +271,10 @@ pub async fn knowledge_with_locale(
         }
     }
     // a live turn's locale narrows tenant hits when the job serves several languages (platform and und hits stay)
-    if let Some(locale) = locale {
-        if let Err(e) = kinds::filter_hits_for_locale(st, tenant, job.id, locale, &mut hits).await {
-            tracing::warn!(job = %job.key, code = e.code(), "knowledge_locale_filter_failed");
-        }
+    if let Some(locale) = locale
+        && let Err(e) = kinds::filter_hits_for_locale(st, tenant, job.id, locale, &mut hits).await
+    {
+        tracing::warn!(job = %job.key, code = e.code(), "knowledge_locale_filter_failed");
     }
     // below the floor is no hit (see MIN_HIT_SCORE)
     above_floor(&mut hits, MIN_HIT_SCORE);
