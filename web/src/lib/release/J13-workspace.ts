@@ -2,6 +2,7 @@
 // Draft → Test → Publish path, where each unpublished change lives, and which table rows a draft change touches.
 import { hrefOf, pageById, routesOf } from '$lib/pages';
 import { jobPath } from '$lib/scope';
+import { chatHref } from '$lib/release/chat-link';
 import type { TemplatePin } from '$lib/api/types/core';
 import type { DraftChange, ReleaseConflict } from '$lib/api/types/release';
 
@@ -116,7 +117,7 @@ export function workspacePath(opts: {
 				? 'The test chat and test-env routes run the draft. Check the scenarios still pass.'
 				: 'The test chat runs the same design as Production.',
 			links: [
-				{ label: 'Test in test chat', href: '/chat' },
+				{ label: 'Test in test chat', href: chatHref(job, { env: 'test' }) },
 				{ label: 'Validation grid', href: jobPath(job, '/validation') },
 			],
 		},
@@ -126,9 +127,9 @@ export function workspacePath(opts: {
 			status: 'todo',
 			detail:
 				(publish.length
-					? `Approve a release: ${publish.join(' + ')}; apply makes it live.`
+					? `Approve release: ${publish.join(' + ')}; Go live makes it live.`
 					: 'Nothing new to publish.') + waiting,
-			links: [{ label: 'Review & publish', href: jobPath(job, '/release') }],
+			links: [{ label: 'Review release', href: jobPath(job, '/release') }],
 		},
 	];
 }

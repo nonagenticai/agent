@@ -1,4 +1,4 @@
-// J14 Review & publish (D54): where each part of the job's change stream sits in the publish pipeline
+// J14 Review release (D54): where each part of the job's change stream sits in the publish pipeline
 // Draft → Test → Cut & approve → Apply to Production → Live, and the one next step the tenant_admin should take.
 // Pure: the page reads the API, this module only derives. Approve (the cut) and apply are two steps with two audit
 // events (05 §4.2–4.3, K41); apply refuses with 409 release_not_ready while readiness gaps remain (K25, J3).
@@ -366,24 +366,24 @@ export function nextStep(input: PipelineInput): NextStep {
 			return {
 				action: 'test_and_cut',
 				title: `Fix ${plural(ev.regressions, 'regression')} before you publish`,
-				body: 'The latest test run found a scenario that Production answers correctly and the draft does not. Change or discard the draft change behind it, run the scenarios again, then Approve & release.',
+				body: 'The latest test run found a scenario that Production answers correctly and the draft does not. Change or discard the draft change behind it, run the scenarios again, then Approve release and Go live.',
 			};
 		if (ev?.state === 'tested')
 			return {
 				action: 'test_and_cut',
 				title: `Tested: publish ${plural(pending.length, 'change')}`,
-				body: 'Every change was tried on this draft without regressions. Approve & release cuts it and applies it in one step.',
+				body: 'Every change was tried on this draft without regressions. Approve release freezes the cut; Go live applies it to Production.',
 			};
 		if (ev)
 			return {
 				action: 'test_and_cut',
 				title: `Test ${plural(ev.counts.stale + ev.counts.not_tested, 'change')} before you publish`,
-				body: `${ev.counts.tested} tested, ${ev.counts.stale} stale, ${ev.counts.not_tested} not tested. Run the scenarios on the draft or try it in the test chat; then Approve & release.`,
+				body: `${ev.counts.tested} tested, ${ev.counts.stale} stale, ${ev.counts.not_tested} not tested. Run the scenarios on the draft or try it in the test chat; then Approve release and Go live.`,
 			};
 		return {
 			action: 'test_and_cut',
 			title: `Test, then publish ${plural(pending.length, 'change')}`,
-			body: 'Try the draft in the test chat. When it behaves, Approve & release cuts it and applies it in one step.',
+			body: 'Try the draft in the test chat. When it behaves, Approve release freezes the cut; Go live applies it to Production.',
 		};
 	}
 	if (input.status.base_changed || input.status.newer_pins.length)
@@ -391,7 +391,7 @@ export function nextStep(input: PipelineInput): NextStep {
 			action: 'cut',
 			title: 'A template change is waiting',
 			body: input.status.newer_pins.length
-				? 'A newer template tag is out. Tick it under “What the next release publishes” to adopt it in the next cut; any conflicts it raises with your refinements show up under Conflicts.'
+				? 'A newer template tag is out. Tick it under “What’s in this release” on the Changes tab to adopt it in the next cut; any conflicts it raises with your refinements show up under Conflicts.'
 				: 'The selection or the platform layers compile to a different bundle. Cut a release to take it in.',
 		};
 	return {

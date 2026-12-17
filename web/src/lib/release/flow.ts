@@ -27,7 +27,7 @@ export interface Check {
 	linkLabel?: string;
 }
 
-export const STEPS = ['Choose changes', 'Pass checks', 'Approve', 'Go live'] as const;
+export const STEPS = ['Review changes', 'Pass checks', 'Approve', 'Go live'] as const;
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
@@ -51,7 +51,7 @@ export function goLiveReason(i: FlowInput): string | null {
 	return i.waiting ? null : 'Needs approval by a release manager';
 }
 
-/** 0 Choose changes · 1 Pass checks · 2 Approve · 3 Go live. */
+/** 0 Review changes · 1 Pass checks · 2 Approve · 3 Go live. */
 export function currentStep(i: FlowInput): 0 | 1 | 2 | 3 {
 	if (!i.changes && !i.waiting) return 0;
 	if (checkReason(i)) return 1;

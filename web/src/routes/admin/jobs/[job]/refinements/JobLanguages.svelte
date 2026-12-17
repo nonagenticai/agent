@@ -3,7 +3,8 @@
 	// languages the agent accepts), the reply language and the knowledge coverage check. D54: saved to the draft;
 	// the Test environment (test chat) runs the draft, Production keeps the live list until a release publishes it.
 	import { onMount } from 'svelte';
-	import { api, guard } from '$lib/app.svelte';
+	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -124,7 +125,7 @@
 						{busy ? 'Saving…' : 'Save to draft'}
 					</button>
 					{#if dirty}<button type="button" class="btn sm" onclick={() => (picked = null)}>Cancel</button>{/if}
-					<a class="small" href="/chat">Test in test chat</a>
+					<a class="small" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 				</div>
 				<p class="muted small">
 					Not a region: data residency is a tenant setting, and country law becomes a jurisdiction pack later
