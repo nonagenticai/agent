@@ -14,9 +14,11 @@ use serde_json::{Value, json};
 use sqlx::{FromRow, Row};
 use uuid::Uuid;
 
+use crate::conversations::surface;
 use crate::conversations::webchat_sessions::WebChatAttribution;
 use crate::conveyor::ConveyorClient;
 use crate::error::ApiResult;
+use crate::interaction::a2ui::SurfaceSnapshot;
 use crate::state::AppState;
 
 /// How often the sweeper runs.
@@ -131,6 +133,57 @@ async fn export_group(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    // Stored A2UI surfaces (validated/live only, same caps as replay), per-message grounding citations and
+    // attachment references: extra export material only; the base meta fields stay unchanged.
+    let surfaces = surface::load_conn(&mut *tx, conversation)
+        .await
+        .map_err(|e| e.to_string())?;
+    let message_ids: Vec<Uuid> = messages.iter().map(|m| m.message_id).collect();
+    let mut citations: BTreeMap<Uuid, Value> = BTreeMap::new();
+    if !message_ids.is_empty() {
+        let rows = sqlx::query(
+            "SELECT message_id, sources FROM answer_grounding WHERE message_id = ANY($1)",
+        )
+        .bind(&message_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        for row in rows {
+            let message_id: Uuid = row.try_get("message_id").map_err(|e| e.to_string())?;
+            let sources: Value = row.try_get("sources").map_err(|e| e.to_string())?;
+            if sources.as_array().is_some_and(|items| !items.is_empty()) {
+                citations.insert(message_id, sources);
+            }
+        }
+    }
+    let mut attachments: BTreeMap<Uuid, Vec<Value>> = BTreeMap::new();
+    if !message_ids.is_empty() {
+        let rows = sqlx::query(
+            "SELECT id, message_id, media_type, display_name, byte_size, width, height \
+               FROM conversation_attachment \
+              WHERE message_id = ANY($1) AND deleted_at IS NULL \
+              ORDER BY created_at, id",
+        )
+        .bind(&message_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        for row in rows {
+            let message_id: Uuid = row.try_get("message_id").map_err(|e| e.to_string())?;
+            let width: Option<i32> = row.try_get("width").map_err(|e| e.to_string())?;
+            let height: Option<i32> = row.try_get("height").map_err(|e| e.to_string())?;
+            let reference = crate::attachments::AttachmentRef {
+                id: row.try_get("id").map_err(|e| e.to_string())?,
+                media_type: row.try_get("media_type").map_err(|e| e.to_string())?,
+                display_name: row.try_get("display_name").map_err(|e| e.to_string())?,
+                byte_size: row.try_get("byte_size").map_err(|e| e.to_string())?,
+                width,
+                height,
+            };
+            let value = serde_json::to_value(&reference).map_err(|e| e.to_string())?;
+            attachments.entry(message_id).or_default().push(value);
+        }
+    }
     tx.commit().await.map_err(|e| e.to_string())?;
     let (channel, customer_id, attribution) = match meta {
         Some(row) => {
@@ -181,6 +234,7 @@ async fn export_group(
     if let Some((origin, attribution)) = attribution.as_ref() {
         session_meta_mut(&mut export_meta, origin.as_deref(), attribution);
     }
+    surfaces_meta_mut(&mut export_meta, &surfaces);
     let upsert = json!({
         "external_id": conversation,
         "channel": channel,
@@ -198,15 +252,19 @@ async fn export_group(
     let turns: Vec<Value> = messages
         .iter()
         .map(|m| {
+            let meta = turn_meta(
+                m,
+                citations.get(&m.message_id),
+                attachments
+                    .get(&m.message_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            );
             json!({
                 "seq": m.seq,
                 "role": conveyor_role(&m.role),
                 "body": m.body,
-                "meta": {
-                    "agent_message_id": m.message_id.to_string(),
-                    "agent_role": m.role,
-                    "at_ms": m.at_ms,
-                },
+                "meta": meta,
             })
         })
         .collect();
@@ -220,6 +278,37 @@ async fn export_group(
         .await
         .map_err(|e| format!("import_turns: {e}"))?;
     Ok(())
+}
+
+/// Add the conversation's stored A2UI surfaces to an upsert's `meta` (`surfaces: [{surfaceId, operations}]`),
+/// only when any exist; the base meta keys are unchanged.
+fn surfaces_meta_mut(meta: &mut Value, surfaces: &[SurfaceSnapshot]) {
+    if surfaces.is_empty() {
+        return;
+    }
+    meta["surfaces"] = Value::Array(
+        surfaces
+            .iter()
+            .map(|s| json!({"surfaceId": s.surface_id, "operations": s.operations}))
+            .collect(),
+    );
+}
+
+/// One exported turn's `meta`: the base message fields plus, when present, the reply's grounding citations and
+/// the message's live attachment references. Existing fields keep their exact shape.
+fn turn_meta(m: &Claimed, citations: Option<&Value>, attachments: &[Value]) -> Value {
+    let mut meta = json!({
+        "agent_message_id": m.message_id.to_string(),
+        "agent_role": m.role,
+        "at_ms": m.at_ms,
+    });
+    if let Some(citations) = citations {
+        meta["citations"] = citations.clone();
+    }
+    if !attachments.is_empty() {
+        meta["attachments"] = Value::Array(attachments.to_vec());
+    }
+    meta
 }
 
 /// Add the web session's origin and attribution to a conversation upsert's `meta`. Only non-blank values
@@ -348,8 +437,13 @@ async fn mark_failed(
 
 #[cfg(test)]
 mod tests {
-    use super::{WebChatAttribution, select_export_token, session_meta_mut};
+    use super::{
+        Claimed, WebChatAttribution, select_export_token, session_meta_mut, surfaces_meta_mut,
+        turn_meta,
+    };
+    use crate::interaction::a2ui::SurfaceSnapshot;
     use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn per_tenant_token_map_selects_the_matching_tenant_and_never_legacy() {
@@ -408,5 +502,62 @@ mod tests {
         let mut bare = json!({"source": "agent"});
         session_meta_mut(&mut bare, Some("  "), &WebChatAttribution::default());
         assert_eq!(bare, json!({"source": "agent"}));
+    }
+
+    #[test]
+    fn conversation_meta_carries_stored_surfaces_only_when_present() {
+        let mut meta = json!({"source": "agent"});
+        surfaces_meta_mut(&mut meta, &[]);
+        assert_eq!(meta, json!({"source": "agent"}));
+        let surfaces = vec![SurfaceSnapshot {
+            surface_id: "contact_card".into(),
+            operations: vec![json!({"createSurface": {"surfaceId": "contact_card"}})],
+        }];
+        surfaces_meta_mut(&mut meta, &surfaces);
+        assert_eq!(meta["source"], "agent");
+        assert_eq!(meta["surfaces"][0]["surfaceId"], "contact_card");
+        assert_eq!(
+            meta["surfaces"][0]["operations"][0]["createSurface"]["surfaceId"],
+            "contact_card"
+        );
+    }
+
+    #[test]
+    fn turn_meta_adds_citations_and_attachments_and_keeps_the_base_fields() {
+        let m = Claimed {
+            tenant_id: Uuid::from_u128(1),
+            job_id: Uuid::from_u128(2),
+            conversation_id: "conv-1".into(),
+            message_id: Uuid::from_u128(3),
+            seq: 7,
+            role: "agent".into(),
+            body: "hello".into(),
+            at_ms: 1234,
+            conveyor_tenant_id: Uuid::from_u128(4),
+            claim: Uuid::from_u128(5),
+            attempts: 1,
+        };
+        let base = turn_meta(&m, None, &[]);
+        assert_eq!(
+            base,
+            json!({
+                "agent_message_id": m.message_id.to_string(),
+                "agent_role": "agent",
+                "at_ms": 1234,
+            })
+        );
+        let cites = json!([{"title": "Remote access troubleshooting"}]);
+        let attachments = vec![json!({
+            "id": Uuid::from_u128(9).to_string(),
+            "media_type": "image/png",
+            "display_name": "photo.png",
+            "byte_size": 128,
+        })];
+        let enriched = turn_meta(&m, Some(&cites), &attachments);
+        assert_eq!(enriched["agent_message_id"], base["agent_message_id"]);
+        assert_eq!(enriched["agent_role"], "agent");
+        assert_eq!(enriched["at_ms"], 1234);
+        assert_eq!(enriched["citations"], cites);
+        assert_eq!(enriched["attachments"][0]["display_name"], "photo.png");
     }
 }

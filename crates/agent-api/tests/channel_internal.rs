@@ -1505,13 +1505,20 @@ async fn conversation(edge: &axum::Router, visitor: &str) -> (String, String, St
     (session, wire, token, core)
 }
 
+/// A fresh ISO-8601 timestamp for a card action (the edge refuses stale/future/missing ones).
+fn action_ts() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
 /// A stored surface whose button declares `book_call`.
 async fn put_surface(c: &Ctx, conversation: &str) {
     let ops = json!([{"createSurface": {
-        "surfaceId": "card", "catalogId": "basic", "data": {},
+        "surfaceId": "card", "catalogId": agent_api::interaction::a2ui::CATALOG, "data": {},
         "components": [
             {"id": "root", "component": "Column", "children": ["btn"]},
-            {"id": "btn", "component": "Button", "action": {"event": {"name": "book_call"}}}
+            {"id": "btn", "component": "Button", "child": "label",
+             "action": {"event": {"name": "book_call"}}},
+            {"id": "label", "component": "Text", "text": "Book"}
         ]
     }}]);
     sqlx::query(
@@ -1589,7 +1596,8 @@ async fn web_presence_action_carries_its_context() {
                 "message_id": format!("m-{}", Uuid::new_v4()),
                 "conversation_id": wire, "token": token, "messages": [],
                 "action": {"surfaceId": "card", "name": "book_call",
-                           "sourceComponentId": "btn", "context": {"seats": 40}},
+                           "sourceComponentId": "btn", "context": {"seats": 40},
+                           "timestamp": action_ts()},
             }),
             Some(&session),
         ),
@@ -1624,7 +1632,7 @@ async fn web_presence_action_undeclared_is_refused() {
                 "widget_key": "wk_test", "visitor_id": "v-action-2",
                 "message_id": format!("m-{}", Uuid::new_v4()),
                 "conversation_id": wire, "token": token, "messages": [],
-                "action": {"surfaceId": "card", "name": "pay"},
+                "action": {"surfaceId": "card", "name": "pay", "timestamp": action_ts()},
             }),
             Some(&session),
         ),
@@ -1652,7 +1660,8 @@ async fn web_presence_action_oversized_is_refused() {
                 "message_id": format!("m-{}", Uuid::new_v4()),
                 "conversation_id": wire, "token": token, "messages": [],
                 "action": {"surfaceId": "card", "name": "book_call",
-                           "context": {"blob": "x".repeat(5000)}},
+                           "context": {"blob": "x".repeat(5000)},
+                           "timestamp": action_ts()},
             }),
             Some(&session),
         ),
@@ -1681,7 +1690,7 @@ async fn web_presence_action_foreign_surface() {
                 "widget_key": "wk_test", "visitor_id": "v-action-5",
                 "message_id": format!("m-{}", Uuid::new_v4()),
                 "conversation_id": wire_b, "token": token_b, "messages": [],
-                "action": {"surfaceId": "card", "name": "book_call"},
+                "action": {"surfaceId": "card", "name": "book_call", "timestamp": action_ts()},
             }),
             Some(&session_b),
         ),

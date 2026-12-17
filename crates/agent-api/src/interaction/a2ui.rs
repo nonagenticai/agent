@@ -13,10 +13,13 @@
 //!   name must be declared by a component on it, and a `sourceComponentId` must be one of its components.
 //!
 //! Nothing here talks to the database, the model or the hub; the caller composes those.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use super::surface_template::{MAX_COMPONENTS, validate_component_object};
 
 /// The Basic Catalog every surface in this estate is validated against.
 pub const CATALOG: &str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
@@ -26,6 +29,26 @@ pub const MAX_ID_CHARS: usize = 128;
 pub const MAX_NAME_CHARS: usize = 64;
 /// Largest serialised `context` accepted (the cap that keeps a card from becoming a text-injection channel).
 pub const MAX_CONTEXT_BYTES: usize = 4096;
+/// Longest string value inside an action `context` (anything longer is refused, never silently truncated).
+pub const MAX_CONTEXT_STRING_CHARS: usize = 512;
+/// Deepest nesting inside an action `context`.
+pub const MAX_CONTEXT_DEPTH: usize = 8;
+/// Most entries in one action-context object or array.
+pub const MAX_CONTEXT_ITEMS: usize = 64;
+/// Most keys a template's `action.event.context` may declare.
+pub const MAX_EVENT_CONTEXT_KEYS: usize = 32;
+/// Most cumulative envelopes one stored surface may hold (base plus patches).
+pub const MAX_OPERATIONS_PER_SURFACE: usize = 256;
+/// Largest serialised stored surface, matching the edge widget's frame cap.
+pub const MAX_SURFACE_BYTES: usize = 64 * 1024;
+/// Most components (including root) one stored surface may hold; same cap as a surface template.
+pub const MAX_COMPONENTS_PER_SURFACE: usize = MAX_COMPONENTS;
+/// Future clock skew accepted on an action timestamp.
+pub const ACTION_FUTURE_SKEW_SECS: i64 = 5 * 60;
+/// Oldest age accepted on an action timestamp.
+pub const ACTION_STALE_SECS: i64 = 15 * 60;
+/// Longest timestamp string accepted on the wire.
+pub const MAX_TIMESTAMP_CHARS: usize = 64;
 
 /// The cumulative envelopes of one surface, base first: what an AG-UI `ACTIVITY_SNAPSHOT` and a reconnect both send.
 #[derive(Clone, Debug, PartialEq)]
@@ -277,29 +300,23 @@ pub fn parse_action(raw: Option<&Value>) -> Result<Option<SurfaceAction>, Action
             Some(id.to_string())
         }
     };
-    let timestamp = match object.get("timestamp") {
-        None => None,
-        Some(v) => {
-            let Some(t) = v.as_str() else {
-                return Err(ActionError::Malformed);
-            };
-            if !bounded_id(t, MAX_ID_CHARS) {
-                return Err(ActionError::Malformed);
-            }
-            Some(t.to_string())
-        }
+    // A card action must carry a fresh ISO-8601 timestamp: the widget sets `new Date().toISOString()`, and a
+    // replayed or forged old action is refused with the same 400 `a2ui_action_malformed` the other bad shapes use.
+    let Some(timestamp) = object.get("timestamp").and_then(Value::as_str) else {
+        return Err(ActionError::Malformed);
     };
+    validate_timestamp(timestamp)?;
     let context = match object.get("context") {
         None => None,
         Some(v) => {
-            if !v.is_object() {
+            let Some(map) = v.as_object() else {
                 return Err(ActionError::Malformed);
-            }
+            };
             // Serialised size, not key count: the cap stops a card from becoming a text-injection channel.
             if v.to_string().len() > MAX_CONTEXT_BYTES {
                 return Err(ActionError::Malformed);
             }
-            Some(v.clone())
+            Some(Value::Object(sanitize_context_map(map, 0)?))
         }
     };
     Ok(Some(SurfaceAction {
@@ -307,7 +324,7 @@ pub fn parse_action(raw: Option<&Value>) -> Result<Option<SurfaceAction>, Action
         name: name.to_string(),
         source_component_id,
         context,
-        timestamp,
+        timestamp: Some(timestamp.to_string()),
     }))
 }
 
@@ -317,6 +334,71 @@ fn bounded_id(value: &str, max: usize) -> bool {
         && !value.chars().any(|c| c.is_control() || c == '\u{7f}')
 }
 
+/// Validate the action's ISO-8601 timestamp: parseable RFC 3339, not more than [`ACTION_FUTURE_SKEW_SECS`] in the
+/// future and not older than [`ACTION_STALE_SECS`]. The caller's clock is the server's UTC clock.
+fn validate_timestamp(raw: &str) -> Result<(), ActionError> {
+    if !bounded_id(raw, MAX_TIMESTAMP_CHARS) {
+        return Err(ActionError::Malformed);
+    }
+    let Ok(at) = DateTime::parse_from_rfc3339(raw) else {
+        return Err(ActionError::Malformed);
+    };
+    let at = at.with_timezone(&Utc);
+    let now = Utc::now();
+    if at > now + Duration::seconds(ACTION_FUTURE_SKEW_SECS)
+        || now - at > Duration::seconds(ACTION_STALE_SECS)
+    {
+        return Err(ActionError::Malformed);
+    }
+    Ok(())
+}
+
+/// Sanitise one action-context object: bounded keys/items, no control characters, nested values capped and card
+/// numbers redacted before the context becomes the model's action prompt. Unknown keys are checked later against
+/// the declaring component's `action.event.context` whitelist.
+fn sanitize_context_map(
+    map: &Map<String, Value>,
+    depth: usize,
+) -> Result<Map<String, Value>, ActionError> {
+    if depth > MAX_CONTEXT_DEPTH || map.len() > MAX_CONTEXT_ITEMS {
+        return Err(ActionError::Malformed);
+    }
+    let mut out = Map::new();
+    for (key, value) in map {
+        if !bounded_id(key, 64) {
+            return Err(ActionError::Malformed);
+        }
+        out.insert(key.clone(), sanitize_context_value(value, depth)?);
+    }
+    Ok(out)
+}
+
+fn sanitize_context_value(value: &Value, depth: usize) -> Result<Value, ActionError> {
+    if depth > MAX_CONTEXT_DEPTH {
+        return Err(ActionError::Malformed);
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(value.clone()),
+        Value::String(s) => {
+            if s.chars().count() > MAX_CONTEXT_STRING_CHARS || s.chars().any(char::is_control) {
+                return Err(ActionError::Malformed);
+            }
+            Ok(Value::String(crate::turn::redact::redact(s).text))
+        }
+        Value::Array(items) => {
+            if items.len() > MAX_CONTEXT_ITEMS {
+                return Err(ActionError::Malformed);
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(sanitize_context_value(item, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => Ok(Value::Object(sanitize_context_map(map, depth + 1)?)),
+    }
+}
+
 /// What a surface can send back: its component ids and the event names its components declare, with the
 /// components that declare each event (provenance for an action's `sourceComponentId`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -324,6 +406,8 @@ pub struct ActionTargets {
     pub components: HashSet<String>,
     pub events: HashSet<String>,
     pub event_sources: HashMap<String, HashSet<String>>,
+    /// Keys each event declares in its component `action.event.context` (the allowed action-context whitelist).
+    pub event_context_keys: HashMap<String, HashSet<String>>,
 }
 
 /// Walk a surface's envelopes and collect every component id and every `action.event.name`.
@@ -385,11 +469,26 @@ fn declare_component(targets: &mut ActionTargets, component: &serde_json::Map<St
                 .or_default()
                 .insert(id.to_string());
         }
+        if let Some(context) = event
+            .and_then(|e| e.get("context"))
+            .and_then(Value::as_object)
+        {
+            let declared = targets
+                .event_context_keys
+                .entry(name.to_string())
+                .or_default();
+            for key in context.keys() {
+                declared.insert(key.clone());
+            }
+        }
     }
 }
 
 /// The provenance rule: the surface belongs to this conversation, the name is declared by a component on it, and a
-/// `sourceComponentId` (when given) is one of its components.
+/// `sourceComponentId` (when given) is one of its components. When the declaring component declares an
+/// `action.event.context` map, the action's context keys are a conservative whitelist: an unexpected key is refused
+/// (`a2ui_action_malformed`), never passed to the model. A surface whose event declares no context map keeps the
+/// existing bounded-context behaviour (backward compatible with older stored surfaces and contact-card actions).
 pub fn validate_action(action: &SurfaceAction, operations: &[Value]) -> Result<(), ActionError> {
     let targets = declared_actions(operations);
     if !targets.events.contains(&action.name) {
@@ -403,6 +502,358 @@ pub fn validate_action(action: &SurfaceAction, operations: &[Value]) -> Result<(
             .is_some_and(|ids| ids.contains(component));
         if !declares {
             return Err(ActionError::UnknownAction);
+        }
+    }
+    if let Some(declared) = targets.event_context_keys.get(&action.name)
+        && let Some(context) = action.context.as_ref().and_then(Value::as_object)
+    {
+        for key in context.keys() {
+            if !declared.contains(key) {
+                return Err(ActionError::Malformed);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a stored surface's cumulative envelopes before replay, history or action validation.
+///
+/// The checks are the same limits the producer and the renderer share: an array of single-operation envelopes
+/// naming this surface, a `createSurface` base using the Basic Catalog, component shapes from the vendored
+/// catalog, at most [`MAX_COMPONENTS_PER_SURFACE`] components, the one-`root` reachable acyclic id graph, and the
+/// [`MAX_OPERATIONS_PER_SURFACE`] / [`MAX_SURFACE_BYTES`] caps. `deleteSurface` never appears in a stored live
+/// surface (its row is removed instead). The error names the surface and the reason, never the payload.
+pub fn validate_surface_operations(surface_id: &str, operations: &[Value]) -> Result<(), String> {
+    if !bounded_id(surface_id, MAX_ID_CHARS) {
+        return Err("a surface id is empty or too long".to_string());
+    }
+    if operations.is_empty() {
+        return Err(format!("surface {surface_id}: has no envelopes"));
+    }
+    if operations.len() > MAX_OPERATIONS_PER_SURFACE {
+        return Err(format!(
+            "surface {surface_id}: more than {MAX_OPERATIONS_PER_SURFACE} envelopes"
+        ));
+    }
+    if serde_json::to_string(operations)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+        > MAX_SURFACE_BYTES
+    {
+        return Err(format!(
+            "surface {surface_id}: larger than {MAX_SURFACE_BYTES} bytes"
+        ));
+    }
+
+    let mut components: BTreeMap<String, Value> = BTreeMap::new();
+    let mut created = false;
+    for entry in operations {
+        let Some(object) = entry.as_object() else {
+            return Err(format!("surface {surface_id}: an envelope is an object"));
+        };
+        let kinds: Vec<&str> = [
+            "createSurface",
+            "updateComponents",
+            "updateDataModel",
+            "deleteSurface",
+        ]
+        .into_iter()
+        .filter(|k| object.contains_key(*k))
+        .collect();
+        if kinds.len() != 1 {
+            return Err(format!(
+                "surface {surface_id}: an envelope names exactly one A2UI operation"
+            ));
+        }
+        for key in object.keys() {
+            if key != kinds[0] && key != "version" {
+                return Err(format!(
+                    "surface {surface_id}: unexpected envelope key {key}"
+                ));
+            }
+        }
+        if let Some(version) = object.get("version")
+            && version.as_str() != Some("1.0")
+        {
+            return Err(format!("surface {surface_id}: version must be \"1.0\""));
+        }
+        let payload = object
+            .get(kinds[0])
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("surface {surface_id}: {} is an object", kinds[0]))?;
+        let target = payload
+            .get("surfaceId")
+            .and_then(Value::as_str)
+            .filter(|id| *id == surface_id);
+        if target.is_none() {
+            return Err(format!(
+                "surface {surface_id}: an envelope names another surface"
+            ));
+        }
+        match kinds[0] {
+            "createSurface" => {
+                if payload.get("catalogId").and_then(Value::as_str) != Some(CATALOG) {
+                    return Err(format!(
+                        "surface {surface_id}: createSurface must use the Basic Catalog"
+                    ));
+                }
+                let raw = payload.get("components").ok_or_else(|| {
+                    format!("surface {surface_id}: createSurface needs components")
+                })?;
+                let mut fresh = BTreeMap::new();
+                collect_surface_components(raw, surface_id, &mut fresh)?;
+                if fresh.is_empty() {
+                    return Err(format!(
+                        "surface {surface_id}: createSurface declares no components"
+                    ));
+                }
+                if fresh.len() > MAX_COMPONENTS_PER_SURFACE {
+                    return Err(format!(
+                        "surface {surface_id}: more than {MAX_COMPONENTS_PER_SURFACE} components"
+                    ));
+                }
+                let data = payload.get("dataModel").or_else(|| payload.get("data"));
+                if let Some(data) = data
+                    && !data.is_object()
+                {
+                    return Err(format!("surface {surface_id}: dataModel is an object"));
+                }
+                components = fresh;
+                created = true;
+            }
+            "updateComponents" => {
+                if !created {
+                    return Err(format!(
+                        "surface {surface_id}: updateComponents before createSurface"
+                    ));
+                }
+                let raw = payload.get("components").ok_or_else(|| {
+                    format!("surface {surface_id}: updateComponents needs components")
+                })?;
+                let mut patch = BTreeMap::new();
+                collect_surface_components(raw, surface_id, &mut patch)?;
+                for (id, component) in patch {
+                    if !components.contains_key(&id)
+                        && components.len() >= MAX_COMPONENTS_PER_SURFACE
+                    {
+                        return Err(format!(
+                            "surface {surface_id}: more than {MAX_COMPONENTS_PER_SURFACE} components"
+                        ));
+                    }
+                    components.insert(id, component);
+                }
+            }
+            "updateDataModel" => {
+                if !created {
+                    return Err(format!(
+                        "surface {surface_id}: updateDataModel before createSurface"
+                    ));
+                }
+                let path = payload
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty());
+                if let Some(path) = path {
+                    if !path.starts_with('/')
+                        || path.chars().count() > 256
+                        || path.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "surface {surface_id}: updateDataModel path is a JSON pointer"
+                        ));
+                    }
+                } else if !(payload.get("data").is_some_and(Value::is_object)
+                    || payload.get("value").is_some_and(Value::is_object))
+                {
+                    return Err(format!(
+                        "surface {surface_id}: updateDataModel needs a path or data/value object"
+                    ));
+                }
+            }
+            "deleteSurface" => {
+                return Err(format!(
+                    "surface {surface_id}: a stored surface must not contain deleteSurface"
+                ));
+            }
+            _ => unreachable!("kinds was filtered from the fixed list"),
+        }
+    }
+    if !created {
+        return Err(format!("surface {surface_id}: has no createSurface base"));
+    }
+    validate_component_graph(surface_id, &components)
+}
+
+fn collect_surface_components(
+    raw: &Value,
+    surface_id: &str,
+    out: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    match raw {
+        Value::Array(items) => {
+            if items.len() > MAX_COMPONENTS_PER_SURFACE {
+                return Err(format!(
+                    "surface {surface_id}: more than {MAX_COMPONENTS_PER_SURFACE} components"
+                ));
+            }
+            for item in items {
+                let Some(object) = item.as_object() else {
+                    return Err(format!("surface {surface_id}: a component is an object"));
+                };
+                insert_surface_component(None, object, surface_id, out)?;
+            }
+        }
+        Value::Object(map) => {
+            if map.len() > MAX_COMPONENTS_PER_SURFACE {
+                return Err(format!(
+                    "surface {surface_id}: more than {MAX_COMPONENTS_PER_SURFACE} components"
+                ));
+            }
+            for (key, item) in map {
+                let Some(object) = item.as_object() else {
+                    return Err(format!("surface {surface_id}: a component is an object"));
+                };
+                insert_surface_component(Some(key), object, surface_id, out)?;
+            }
+        }
+        _ => {
+            return Err(format!("surface {surface_id}: components is a list or map"));
+        }
+    }
+    Ok(())
+}
+
+fn insert_surface_component(
+    key: Option<&str>,
+    object: &Map<String, Value>,
+    surface_id: &str,
+    out: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let declared = object.get("id").and_then(Value::as_str);
+    let id = match (key, declared) {
+        (Some(k), Some(d)) if k != d => {
+            return Err(format!(
+                "surface {surface_id}: component id {d} does not match its map key {k}"
+            ));
+        }
+        (Some(k), _) => k,
+        (None, Some(d)) => d,
+        (None, None) => {
+            return Err(format!("surface {surface_id}: a component needs an id"));
+        }
+    };
+    if !bounded_id(id, MAX_ID_CHARS) {
+        return Err(format!("surface {surface_id}: a component id is invalid"));
+    }
+    if out.contains_key(id) {
+        return Err(format!(
+            "surface {surface_id}: component id {id} is declared twice"
+        ));
+    }
+    validate_component_object(id, object).map_err(|e| format!("surface {surface_id}: {e}"))?;
+    out.insert(id.to_string(), Value::Object(object.clone()));
+    Ok(())
+}
+
+fn validate_component_graph(
+    surface_id: &str,
+    components: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    if !components.contains_key("root") {
+        return Err(format!("surface {surface_id}: has no root component"));
+    }
+    let mut referenced: HashSet<&str> = HashSet::new();
+    let mut refs: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, component) in components {
+        let Some(object) = component.as_object() else {
+            return Err(format!("surface {surface_id}: component {id} is an object"));
+        };
+        let mut outgoing: Vec<&str> = Vec::new();
+        for prop in ["child", "children", "trigger", "content"] {
+            let Some(value) = object.get(prop) else {
+                continue;
+            };
+            match value {
+                Value::String(target) => outgoing.push(target.as_str()),
+                Value::Array(items) => {
+                    for item in items {
+                        let Some(target) = item.as_str() else {
+                            return Err(format!(
+                                "surface {surface_id}: component {id}: {prop} names component ids"
+                            ));
+                        };
+                        outgoing.push(target);
+                    }
+                }
+                Value::Object(map) => {
+                    let Some(target) = map.get("componentId").and_then(Value::as_str) else {
+                        return Err(format!(
+                            "surface {surface_id}: component {id}: {prop} names component ids"
+                        ));
+                    };
+                    outgoing.push(target);
+                }
+                _ => {
+                    return Err(format!(
+                        "surface {surface_id}: component {id}: {prop} names component ids"
+                    ));
+                }
+            }
+        }
+        for target in &outgoing {
+            if !components.contains_key(*target) {
+                return Err(format!(
+                    "surface {surface_id}: component {id}: child {target} is not a component"
+                ));
+            }
+            referenced.insert(*target);
+        }
+        refs.insert(id.as_str(), outgoing);
+    }
+    if referenced.contains("root") {
+        return Err(format!(
+            "surface {surface_id}: root is referenced by another component"
+        ));
+    }
+    let roots: Vec<&str> = components
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !referenced.contains(*id))
+        .collect();
+    if roots.len() != 1 || roots[0] != "root" {
+        return Err(format!(
+            "surface {surface_id}: exactly one component is unreferenced and it is root"
+        ));
+    }
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut stack: Vec<(&str, usize)> = vec![("root", 0)];
+    state.insert("root", 1);
+    while let Some((id, next)) = stack.pop() {
+        let outgoing = refs.get(id).map(Vec::as_slice).unwrap_or_default();
+        if next >= outgoing.len() {
+            state.insert(id, 2);
+            continue;
+        }
+        stack.push((id, next + 1));
+        let child = outgoing[next];
+        match state.get(child).copied() {
+            Some(1) => {
+                return Err(format!(
+                    "surface {surface_id}: component {id}: child {child} makes a cycle"
+                ));
+            }
+            Some(2) => continue,
+            _ => {
+                state.insert(child, 1);
+                stack.push((child, 0));
+            }
+        }
+    }
+    for id in components.keys() {
+        if state.get(id.as_str()).copied() != Some(2) {
+            return Err(format!(
+                "surface {surface_id}: component {id} is unreachable from root"
+            ));
         }
     }
     Ok(())
@@ -521,32 +972,177 @@ mod tests {
         assert_eq!(acc.operations("t1", "card").unwrap().len(), 1);
     }
 
+    fn now_iso() -> String {
+        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
     #[test]
     fn action_parse_bounds() {
+        let ts = now_iso();
         assert_eq!(parse_action(None), Ok(None));
         assert_eq!(parse_action(Some(&Value::Null)), Ok(None));
         assert_eq!(parse_action(Some(&json!({}))), Err(ActionError::Malformed));
         assert_eq!(
-            parse_action(Some(&json!({"surfaceId": "card", "name": ""}))),
+            parse_action(Some(
+                &json!({"surfaceId": "card", "name": "", "timestamp": ts.as_str()})
+            )),
             Err(ActionError::Malformed)
         );
         assert_eq!(
-            parse_action(Some(&json!({"surfaceId": "card", "name": "go\u{0}"}))),
+            parse_action(Some(
+                &json!({"surfaceId": "card", "name": "go\u{0}", "timestamp": ts.as_str()})
+            )),
             Err(ActionError::Malformed)
         );
         let big = "x".repeat(MAX_CONTEXT_BYTES);
         assert_eq!(
             parse_action(Some(
-                &json!({"surfaceId": "card", "name": "go", "context": {"v": big}})
+                &json!({"surfaceId": "card", "name": "go", "timestamp": ts.as_str(), "context": {"v": big}})
             )),
             Err(ActionError::Malformed)
         );
         let ok = parse_action(Some(&json!({
-            "surfaceId": "card", "name": "go", "sourceComponentId": "btn", "context": {"seats": 40}
+            "surfaceId": "card", "name": "go", "sourceComponentId": "btn",
+            "context": {"seats": 40}, "timestamp": ts
         })));
         let action = ok.unwrap().unwrap();
         assert_eq!(action.name, "go");
         assert_eq!(action.source_component_id.as_deref(), Some("btn"));
+        assert_eq!(action.timestamp.as_deref(), Some(ts.as_str()));
+    }
+
+    #[test]
+    fn action_timestamp_must_be_fresh_iso8601() {
+        let missing = json!({"surfaceId": "card", "name": "go"});
+        assert_eq!(parse_action(Some(&missing)), Err(ActionError::Malformed));
+        let invalid = json!({"surfaceId": "card", "name": "go", "timestamp": "not-a-date"});
+        assert_eq!(parse_action(Some(&invalid)), Err(ActionError::Malformed));
+        let future = (Utc::now() + Duration::minutes(6)).to_rfc3339();
+        assert_eq!(
+            parse_action(Some(&json!({
+                "surfaceId": "card", "name": "go", "timestamp": future
+            }))),
+            Err(ActionError::Malformed)
+        );
+        let stale = (Utc::now() - Duration::minutes(16)).to_rfc3339();
+        assert_eq!(
+            parse_action(Some(&json!({
+                "surfaceId": "card", "name": "go", "timestamp": stale
+            }))),
+            Err(ActionError::Malformed)
+        );
+        let offset = (Utc::now() - Duration::minutes(1))
+            .with_timezone(&chrono::FixedOffset::east_opt(2 * 3600).unwrap())
+            .to_rfc3339();
+        assert!(
+            parse_action(Some(&json!({
+                "surfaceId": "card", "name": "go", "timestamp": offset
+            })))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn action_context_is_sanitised_and_redacted() {
+        let ts = now_iso();
+        let long = "x".repeat(MAX_CONTEXT_STRING_CHARS + 1);
+        assert_eq!(
+            parse_action(Some(&json!({
+                "surfaceId": "card", "name": "go", "timestamp": ts.as_str(),
+                "context": {"note": long}
+            }))),
+            Err(ActionError::Malformed)
+        );
+        assert_eq!(
+            parse_action(Some(&json!({
+                "surfaceId": "card", "name": "go", "timestamp": ts.as_str(),
+                "context": {"note": "line\nbreak"}
+            }))),
+            Err(ActionError::Malformed)
+        );
+        let action = parse_action(Some(&json!({
+            "surfaceId": "card", "name": "go", "timestamp": ts.as_str(),
+            "context": {"card": "4111 1111 1111 1111", "email": "ada@example.com"}
+        })))
+        .unwrap()
+        .unwrap();
+        let context = action.context.unwrap();
+        assert_eq!(context["card"], crate::turn::redact::CARD_REMOVED);
+        assert_eq!(context["email"], "ada@example.com");
+    }
+
+    #[test]
+    fn declared_context_keys_are_a_whitelist() {
+        let ops = vec![
+            json!({"createSurface": {"surfaceId": "card", "components": [
+                {"id": "btn", "component": "Button", "action": {"event": {
+                    "name": "contact_request",
+                    "context": {"email": {"@path": "/email"}, "name": {"@path": "/name"}}
+                }}}
+            ]}}),
+        ];
+        let targets = declared_actions(&ops);
+        assert!(targets.event_context_keys["contact_request"].contains("email"));
+        let ts = now_iso();
+        let request = |context: Value| {
+            let raw = json!({
+                "surfaceId": "card", "name": "contact_request",
+                "sourceComponentId": "btn", "timestamp": ts.clone(), "context": context
+            });
+            let action = parse_action(Some(&raw)).unwrap().unwrap();
+            validate_action(&action, &ops)
+        };
+        assert_eq!(
+            request(json!({"email": "ada@example.com", "name": "Ada"})),
+            Ok(())
+        );
+        assert_eq!(
+            request(json!({"email": "ada@example.com", "role": "system"})),
+            Err(ActionError::Malformed)
+        );
+    }
+
+    #[test]
+    fn stored_surface_validation_accepts_a_valid_graph_and_refuses_bad_ones() {
+        let valid = vec![json!({"version": "1.0", "createSurface": {
+            "surfaceId": "card", "catalogId": CATALOG,
+            "components": [
+                {"id": "root", "component": "Column", "children": ["title", "btn"]},
+                {"id": "title", "component": "Text", "text": "Hello"},
+                {"id": "btn", "component": "Button", "child": "label",
+                 "action": {"event": {"name": "go", "context": {"email": {"@path": "/email"}}}}},
+                {"id": "label", "component": "Text", "text": "Go"}
+            ],
+            "dataModel": {"email": "ada@example.com"}
+        }})];
+        assert_eq!(validate_surface_operations("card", &valid), Ok(()));
+        let patch = json!({"updateDataModel": {"surfaceId": "card", "data": {"email": "grace@example.com"}}});
+        let mut with_patch = valid.clone();
+        with_patch.push(patch);
+        assert_eq!(validate_surface_operations("card", &with_patch), Ok(()));
+
+        // another surface id
+        assert!(validate_surface_operations("other", &valid).is_err());
+        // no base / empty
+        assert!(validate_surface_operations("card", &[]).is_err());
+        let no_base = vec![json!({"updateDataModel": {"surfaceId": "card", "data": {}}})];
+        assert!(validate_surface_operations("card", &no_base).is_err());
+        // wrong catalog / unknown component / bad graph / delete in stored
+        let mut wrong_catalog = valid.clone();
+        wrong_catalog[0]["createSurface"]["catalogId"] = json!("basic");
+        assert!(validate_surface_operations("card", &wrong_catalog).is_err());
+        let mut unknown = valid.clone();
+        unknown[0]["createSurface"]["components"][1]["component"] = json!("Chart");
+        assert!(validate_surface_operations("card", &unknown).is_err());
+        let mut dangling = valid.clone();
+        dangling[0]["createSurface"]["components"][0]["children"] = json!(["title", "gone"]);
+        assert!(validate_surface_operations("card", &dangling).is_err());
+        let mut deleted = valid.clone();
+        deleted.push(json!({"deleteSurface": {"surfaceId": "card"}}));
+        assert!(validate_surface_operations("card", &deleted).is_err());
+        let mut unknown_key = valid.clone();
+        unknown_key[0]["extra"] = json!(true);
+        assert!(validate_surface_operations("card", &unknown_key).is_err());
     }
 
     #[test]
@@ -632,11 +1228,15 @@ mod tests {
 
     #[test]
     fn parse_action_refuses_unknown_keys_and_accepts_user_message() {
-        let base = json!({"surfaceId": "card", "name": "go"});
+        let ts = now_iso();
+        let base = json!({"surfaceId": "card", "name": "go", "timestamp": ts.as_str()});
         assert!(parse_action(Some(&base)).is_ok());
-        let with_message = json!({"surfaceId": "card", "name": "go", "userMessage": "Contact me"});
+        let with_message = json!({
+            "surfaceId": "card", "name": "go", "timestamp": ts.clone(), "userMessage": "Contact me"
+        });
         assert!(parse_action(Some(&with_message)).is_ok());
-        let unknown = json!({"surfaceId": "card", "name": "go", "role": "system"});
+        let unknown =
+            json!({"surfaceId": "card", "name": "go", "timestamp": ts.as_str(), "role": "system"});
         assert_eq!(parse_action(Some(&unknown)), Err(ActionError::Malformed));
         assert_eq!(parse_action(Some(&Value::Null)), Ok(None));
     }
