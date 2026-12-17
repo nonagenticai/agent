@@ -674,7 +674,7 @@ async fn create_blank(
 /// The blank-job write shared by `POST /api/jobs` and the authoring proposal accept: runs inside the caller's
 /// transaction `tx` (tenant-scoped; the caller commits) and returns the created job row.
 pub(crate) async fn create_blank_core(
-    tx: &mut PgConnection,
+    mut tx: &mut PgConnection,
     st: &AppState,
     t: &crate::tenancy::TenantCtx,
     b: CreateBlank,

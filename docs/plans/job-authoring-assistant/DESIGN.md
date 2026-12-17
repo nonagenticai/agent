@@ -292,18 +292,21 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Scenario | Test | Command | Result |
 |---|---|---|---|
-| ja-scope.1 | `crates/agent-api/tests/authoring/session.rs` | pending | pending |
-| ja-doubt.1 | `crates/agent-api/tests/authoring/session.rs` | pending | pending |
-| ja-doubt.2 | `crates/agent-api/tests/authoring/session.rs` | pending | pending |
-| ja-files.1 | `crates/agent-api/tests/authoring/files.rs` | pending | pending |
-| ja-files.2 | `crates/agent-api/tests/authoring/files.rs` | pending | pending |
-| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs` | pending | pending |
-| ja-reuse.1 | `crates/agent-api/tests/authoring/synthesis.rs` | pending | pending |
-| ja-write.1 | `crates/agent-api/tests/authoring/synthesis.rs` | pending | pending |
-| ja-portfolio.1 | `crates/agent-api/tests/authoring/portfolio.rs` | pending | pending |
-| ja-portfolio.2 | `crates/agent-api/tests/authoring/portfolio.rs` | pending | pending |
+| ja-scope.1 | `crates/agent-api/tests/authoring/session.rs` | written | compile pending (Session 2) |
+| ja-doubt.1 | `crates/agent-api/tests/authoring/session.rs` | written | compile pending (Session 2) |
+| ja-doubt.2 | `crates/agent-api/tests/authoring/session.rs` | written | compile pending (Session 2) |
+| ja-files.1 | `crates/agent-api/tests/authoring/files.rs` | written | compile pending (Session 2) |
+| ja-files.2 | `crates/agent-api/tests/authoring/files.rs` | written | compile pending (Session 2) |
+| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs` | written | compile pending (Session 2) |
+| ja-reuse.1 | `crates/agent-api/tests/authoring/synthesis.rs` | written | compile pending (Session 2) |
+| ja-write.1 | `crates/agent-api/tests/authoring/synthesis.rs` | written | compile pending (Session 2) |
+| ja-portfolio.1 | `crates/agent-api/tests/authoring/portfolio.rs` | written | compile pending (Session 2) |
+| ja-portfolio.2 | `crates/agent-api/tests/authoring/portfolio.rs` | written | compile pending (Session 2) |
 
-Plus: `web/tests/unit/{guard,coverage,page-titles}.test.ts`; `scripts/static/gate.sh`.
+Plus: `web/tests/unit/{guard,coverage,page-titles}.test.ts` (passed 454/454 in Session 1);
+`scripts/static/gate.sh` (rustfmt + ast-grep + sqlcheck 4229 prepared / 0 failed in Session 1).
+Session 1's one local compile stopped in the library at `routes/jobs.rs::create_blank_core` (E0596
+`&mut tx` reborrow); the one-line fix (`mut tx`) is committed unverified — Session 2 compiles.
 
 ## 9. Out of scope
 
