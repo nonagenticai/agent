@@ -6,7 +6,7 @@
 	import { page } from '$app/state';
 	import { app, selectJob } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { jobPath, switchJobPath } from '$lib/scope';
+	import { ALL_JOBS, JOBS_HREF, hasJobContext, jobPath, scopeSwitcherValue, switchJobPath } from '$lib/scope';
 	import { scopeForRoute } from '$lib/pages';
 	import Select from '$lib/ui/Select.svelte';
 	import { L } from '$lib/ui/labels';
@@ -18,20 +18,26 @@
 	}: { tenantLabel: string; onpickworkspace: () => void; onnavigate?: () => void } = $props();
 
 	const inAgent = $derived(scopeForRoute(page.route.id) === 'agent');
-	const ALL = '__all__';
+	// A workspace route whose job-dependent block reads app.job shows the active job here rather than "All jobs".
+	const jobContext = $derived(inAgent || hasJobContext(page.route.id));
+	const value = $derived(scopeSwitcherValue(jobContext, app.job, app.jobs));
 
 	function choose(key: string) {
 		onnavigate?.();
-		if (key === ALL) {
-			void goto('/admin/jobs');
+		if (key === ALL_JOBS) {
+			void goto(JOBS_HREF);
 			return;
 		}
 		const target = switchJobPath(page.url.pathname, key);
-		if (target) void goto(target);
-		else {
-			selectJob(key);
-			void goto(jobPath(key));
+		if (target) {
+			void goto(target);
+			return;
 		}
+		selectJob(key);
+		// A job-context workspace page reads app.job and remounts in place (root layout keyed on the job); a plain
+		// workspace route has no job page, so choosing an agent opens its home.
+		if (jobContext && !inAgent) return;
+		void goto(jobPath(key));
 	}
 </script>
 
@@ -62,10 +68,10 @@
 				class="input agent-pick"
 				ariaLabel={L.job}
 				testid="agent-switcher"
-				options={[ALL, ...app.jobs.map((j) => j.key)]}
+				options={[ALL_JOBS, ...app.jobs.map((j) => j.key)]}
 				labelOf={(k) =>
-					k === ALL ? `All ${L.jobs.toLowerCase()}` : (app.jobs.find((j) => j.key === k)?.label ?? k)}
-				value={inAgent ? app.job : ALL}
+					k === ALL_JOBS ? `All ${L.jobs.toLowerCase()}` : (app.jobs.find((j) => j.key === k)?.label ?? k)}
+				{value}
 				onchange={(v) => choose(v)}
 			/>
 		</label>

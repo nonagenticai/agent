@@ -11,7 +11,7 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFor, writeAttrs } from '$lib/auth/roles';
 	import { Latest, Resource } from '$lib/load.svelte';
-	import { jobPath } from '$lib/scope';
+	import { JOBS_HREF, jobHref, jobScope } from '$lib/scope';
 	import { fmt } from '$lib/format';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import Select from '$lib/ui/Select.svelte';
@@ -43,13 +43,15 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 	import MilestoneChip from '$lib/ui/MilestoneChip.svelte';
+	import JobScope from '$lib/ui/JobScope.svelte';
 	import SearchPreview from './SearchPreview.svelte';
 	import ModelCard from './ModelCard.svelte';
 	import UploadDocs from './UploadDocs.svelte';
 
 	const stores = new Resource<Paged<KnowledgeStore>>(() => api().knowledgeStores());
+	/** Kinds are job-scoped (`/api/jobs/{job}/knowledge-kinds`): with 0 jobs do not call the empty-job URL. */
 	const kinds = new Resource<KnowledgeKinds>(
-		() => api().knowledgeKinds(),
+		() => (app.job ? api().knowledgeKinds() : Promise.resolve({ rows: [], stores: [] } as KnowledgeKinds)),
 		(d) => d.rows.length === 0,
 	);
 	const now = Date.now();
@@ -81,7 +83,8 @@
 	/** Required gaps and stale stores: the agent answers worse today. Optional kinds without a store come after. */
 	const mustFix = $derived(fixes.filter((f) => f.row.required || f.state === 'stale'));
 	const niceToHave = $derived(fixes.filter((f) => !(f.row.required || f.state === 'stale')));
-	const jobLabel = $derived(app.jobs.find((j) => j.key === app.job)?.label ?? app.job);
+	const job = $derived(jobScope(app.jobs, app.job));
+	const jobLabel = $derived(job.empty ? 'Choose an agent/job' : job.label);
 	const stageLabel = (k: string) => STAGES.find(([s]) => s === k)?.[1] ?? k;
 
 	let sel = $state<KnowledgeStore | null>(null);
@@ -235,8 +238,8 @@
 
 	const selState = $derived(sel ? storeState(sel, now) : 'ok');
 	const selNeeded = $derived(sel ? neededBy(cov, sel.id) : []);
-	const kindsHref = $derived(jobPath(app.job, '/knowledge-kinds'));
-	const sourcesHref = $derived(jobPath(app.job, '/sources'));
+	const kindsHref = $derived(jobHref(app.job, '/knowledge-kinds'));
+	const sourcesHref = $derived(jobHref(app.job, '/sources'));
 	const regionText = $derived(sum.regions.map((r) => REGION_LABEL[r]).join(' + ') || 'not pinned');
 </script>
 
@@ -261,6 +264,10 @@
 
 <LiveNote what="Stores and documents are the data plane: uploads and deletions apply at once." />
 
+<div class="row job-scope-bar" data-testid="t7-job-scope">
+	<JobScope />
+</div>
+
 {#if stores.value.state === 'unavailable'}
 	<Unavailable reason={stores.value.reason} retry={stores.retry} />
 {:else}
@@ -271,7 +278,7 @@
 			<b>{sum.required} required kinds</b>
 			<span class="muted">
 				{sum.requiredCovered} covered{sum.gapKinds.length ? ` · ${sum.gapKinds.length} missing` : ''} ·
-				<a href={kindsHref}>{jobLabel}</a>
+				{#if job.empty}<a href={JOBS_HREF}>{jobLabel}</a>{:else}<a href={kindsHref}>{jobLabel}</a>{/if}
 			</span>
 		</li>
 		<li class="t7-hop">
@@ -324,8 +331,15 @@
 		title={`Coverage by journey stage · ${jobLabel}`}
 		sub="Each stage of the customer journey needs certain kinds of knowledge. A kind is covered when its store exists in strata_rag, holds documents and is fresh."
 	>
-		{#snippet actions()}<a class="btn sm" href={kindsHref}>Bind kinds to stores</a>{/snippet}
-		{#if kinds.value.state === 'unavailable'}
+		{#snippet actions()}{#if !job.empty}<a class="btn sm" href={kindsHref}>
+					Bind kinds to stores
+				</a>{/if}{/snippet}
+		{#if job.empty}
+			<div class="empty" data-testid="t7-choose-job">
+				Choose an agent/job to see its journey stages and knowledge gaps.
+				<a href={JOBS_HREF}>Open Jobs</a>
+			</div>
+		{:else if kinds.value.state === 'unavailable'}
 			<Unavailable reason={kinds.value.reason} retry={kinds.retry} />
 		{:else if kinds.value.state === 'loading'}
 			<p class="muted">Loading…</p>
