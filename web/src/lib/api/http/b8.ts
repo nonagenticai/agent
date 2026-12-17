@@ -79,6 +79,8 @@ export const B8_METHODS = [
 	'draftValidation',
 	'runDraftValidation',
 	'saveChatScenario',
+	'updateChatScenario',
+	'deleteChatScenario',
 	// J18 discovery
 	'discoveryState',
 	'uploadDiscoveryImport',
@@ -415,6 +417,21 @@ export function httpB8(req: Req, job: () => string): Pick<Api, B8Method> {
 					style: input.style,
 				}),
 			}),
+		updateChatScenario: (activity, id, patch) =>
+			req<R<'updateChatScenario'>>(
+				'PATCH',
+				`/api/jobs/${j()}/validation/scenarios/${seg(activity)}/${seg(id)}`,
+				{
+					body: defined({
+						phrasing: patch.phrasing,
+						expected: patch.expected,
+						style: patch.style,
+					}),
+				},
+			),
+		deleteChatScenario: async (activity, id) => {
+			await req<void>('DELETE', `/api/jobs/${j()}/validation/scenarios/${seg(activity)}/${seg(id)}`);
+		},
 		importValidationQuestions: (file) => {
 			const { blob, name } = partOf(file);
 			const form = new FormData();

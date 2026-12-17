@@ -5,9 +5,11 @@ import {
 	currentStep,
 	goLiveReason,
 	releaseTabOf,
+	STEPS,
 	type FlowInput,
 } from '../../src/lib/release/flow';
 import { REDIRECTS, redirectTarget } from '../../src/lib/redirects';
+import { chatHref } from '../../src/lib/release/chat-link';
 
 const base: FlowInput = {
 	changes: 2,
@@ -47,7 +49,8 @@ describe('Go live / Approve reasons', () => {
 });
 
 describe('steps strip', () => {
-	it('Choose changes → Pass checks → Approve → Go live', () => {
+	it('Review changes → Pass checks → Approve → Go live', () => {
+		expect(STEPS).toEqual(['Review changes', 'Pass checks', 'Approve', 'Go live']);
 		expect(currentStep(f({ changes: 0 }))).toBe(0);
 		expect(currentStep(f({ blockers: 1 }))).toBe(1);
 		expect(currentStep(f({ conflicts: 1 }))).toBe(1);
@@ -59,11 +62,9 @@ describe('steps strip', () => {
 });
 
 describe('bookmarked old URLs', () => {
-	it('/refinements redirects to the changes tab of Releases', () => {
-		expect(REDIRECTS['/admin/jobs/[job]/refinements']).toBe('/admin/jobs/[job]/release?tab=changes');
-		expect(redirectTarget('/admin/jobs/[job]/refinements', 'customer_care')).toBe(
-			'/admin/jobs/customer_care/release?tab=changes',
-		);
+	it('/refinements is a live route now (no redirect)', () => {
+		expect(REDIRECTS['/admin/jobs/[job]/refinements']).toBeUndefined();
+		expect(redirectTarget('/admin/jobs/[job]/refinements', 'customer_care')).toBeNull();
 		expect(redirectTarget('/admin/jobs/[job]/release', 'customer_care')).toBeNull();
 	});
 	it('#conflicts opens the changes tab with the conflicts expanded', () => {
@@ -78,15 +79,11 @@ describe('bookmarked old URLs', () => {
 	});
 });
 
-describe('the /refinements route', () => {
-	it('redirects (307) to the changes tab of the same job', async () => {
-		const { load } = await import('../../src/routes/admin/jobs/[job]/refinements/+page');
-		let thrown: { status?: number; location?: string } | undefined;
-		try {
-			load({ params: { job: 'customer_care' } });
-		} catch (e) {
-			thrown = e as { status?: number; location?: string };
-		}
-		expect(thrown).toMatchObject({ status: 307, location: '/admin/jobs/customer_care/release?tab=changes' });
+describe('chat deep links', () => {
+	it('carry the job, env and phrasing', () => {
+		expect(chatHref('customer_care')).toBe('/chat?job=customer_care&env=test');
+		expect(chatHref('customer care', { env: 'live', q: 'Where is my order?' })).toBe(
+			'/chat?job=customer+care&env=live&q=Where+is+my+order%3F',
+		);
 	});
 });

@@ -14,6 +14,7 @@ import type {
 	GateOptionRefinement,
 	GateQuestionInput,
 	ProcedureStep,
+	ProcedureVersionEdit,
 	ProcedureVersionInput,
 	RelationInput,
 } from '../types/ontology';
@@ -38,6 +39,7 @@ export const B5_METHODS = [
 	'procedures',
 	'procedureVersions',
 	'createProcedureVersion',
+	'updateProcedureVersion',
 	'approveProcedure',
 	'setProcedureStatus',
 	// J7 gates
@@ -117,10 +119,8 @@ const stepBody = (s: ProcedureStep) =>
 		max_per_case: s.max_per_case,
 	});
 
-const procedureBody = (i: ProcedureVersionInput) =>
+const procedureFields = (i: ProcedureVersionEdit) =>
 	defined({
-		name: i.name,
-		version: i.version,
 		context_space: i.context_space,
 		description: i.description,
 		steps: i.steps.map(stepBody),
@@ -128,6 +128,12 @@ const procedureBody = (i: ProcedureVersionInput) =>
 		tool_requirements: i.tool_requirements,
 		pddl_domain: i.pddl_domain,
 	});
+
+const procedureBody = (i: ProcedureVersionInput) => ({
+	name: i.name,
+	version: i.version,
+	...procedureFields(i),
+});
 
 const refinementBody = (r: GateOptionRefinement) =>
 	defined({ label: r.label, description: r.description, hidden: r.hidden });
@@ -208,6 +214,12 @@ export function httpB5(req: Req, job: () => string): Pick<Api, B5Method> {
 			req<R<'procedureVersions'>>('GET', `/api/jobs/${j()}/procedures/${seg(name)}`),
 		createProcedureVersion: (input) =>
 			req<R<'createProcedureVersion'>>('POST', `/api/jobs/${j()}/procedures`, { body: procedureBody(input) }),
+		updateProcedureVersion: (name, version, input) =>
+			req<R<'updateProcedureVersion'>>(
+				'PUT',
+				`/api/jobs/${j()}/procedures/${seg(name)}/versions/${seg(String(version))}`,
+				{ body: procedureFields(input) },
+			),
 		approveProcedure: (name, version) =>
 			req<R<'approveProcedure'>>(
 				'POST',

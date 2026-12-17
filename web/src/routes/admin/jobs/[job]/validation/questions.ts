@@ -2,6 +2,32 @@
 import { ApiError } from '$lib/api/errors';
 import type { ValidationQuestionPatch, ValidationRow } from '$lib/api/types/journey';
 
+/** The release cut a `?release=<id>` deep link selects: that release's cut, else the newest cut (first item). */
+export function cutForRelease<T extends { release: { id: string } }>(
+	cuts: T[],
+	releaseId: string | null | undefined,
+): T | undefined {
+	return cuts.find((c) => c.release.id === releaseId) ?? cuts[0];
+}
+
+/** The verdict counts the release cut shows: pass / rejected / pending, and how many rejections cite a citation. */
+export interface VerdictCounts {
+	pass: number;
+	rejected: number;
+	pending: number;
+	citationRejections: number;
+}
+
+export function verdictCounts(rows: Pick<ValidationRow, 'verdict' | 'reason'>[]): VerdictCounts {
+	return {
+		pass: rows.filter((r) => r.verdict === 'pass').length,
+		rejected: rows.filter((r) => r.verdict === 'rejected').length,
+		pending: rows.filter((r) => r.verdict === 'pending').length,
+		citationRejections: rows.filter((r) => r.reason === 'missing_citation' || r.reason === 'wrong_citation')
+			.length,
+	};
+}
+
 export type QuestionDraft = Required<ValidationQuestionPatch>;
 
 /** The editable fields of a row as the edit form starts. */

@@ -1,5 +1,5 @@
 <script lang="ts">
-	// J14 Release = "Review & publish" (D54) + J16 Conflicts as the `#conflicts` tab. Nothing a tenant changes is live
+	// J14 Release = "Review release" (D54) + J16 Conflicts as the `#conflicts` tab. Nothing a tenant changes is live
 	// on save: changes collect in the draft, are tried in the test chat, a cut (approveRelease) freezes them with any
 	// template upgrade into an immutable release, and apply makes it current in Production. Approve and apply are two
 	// steps with two audit events (05 §4.2–4.3, K41); apply refuses while readiness gaps remain (K25 → J3; Production
@@ -47,6 +47,7 @@
 		type ReleaseTab,
 	} from '$lib/release/flow';
 	import ReleaseFlow from '$lib/release/ReleaseFlow.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { pendingKindsLine, uncoveredChip } from '$lib/release/pending-kinds';
 	import RollbackPreviewJ14 from '$lib/release/RollbackPreviewJ14.svelte';
 	import { rollbackPreviewTitle } from '$lib/release/J15-detail';
@@ -60,7 +61,6 @@
 	import TechDetail from '$lib/ui/TechDetail.svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
-	import RefinementsPanel from '../refinements/RefinementsPanel.svelte';
 	import ConflictsPanel from './ConflictsPanel.svelte';
 	import SelectionEditor from './SelectionEditor.svelte';
 
@@ -333,6 +333,20 @@
 		}
 	}
 
+	/** Go live confirmation: apply shows what goes live, blockers and warnings, then asks. */
+	let applyTarget = $state<ReleaseRow | null>(null);
+	let applyOpen = $state(false);
+	function askApply(r: ReleaseRow) {
+		applyTarget = r;
+		applyOpen = true;
+	}
+	async function confirmApply() {
+		const r = applyTarget;
+		applyOpen = false;
+		applyTarget = null;
+		if (r && blockers === 0) await applyRow(r, false);
+	}
+
 	async function applyRow(r: Pick<ReleaseRow, 'id'>, rollback: boolean) {
 		if (busy) return;
 		busy = true;
@@ -462,6 +476,10 @@
 				? readiness.value.data.blocking.length
 				: 0,
 	);
+	const boardChecklist = $derived(board.value.state === 'ok' ? checklistOf(board.value.data) : null);
+	/** Deep link to the validation page on a release cut when one is named. */
+	const validationHref = (releaseId?: string | null) =>
+		jobPath(app.job, releaseId ? `/validation?release=${encodeURIComponent(releaseId)}` : '/validation');
 	const upgrades = $derived(status.value.state === 'ok' ? status.value.data.newer_pins : []);
 	const draftList = $derived(loaded(drafts) ?? []);
 	const changeCount = $derived(draftList.length + adopt.length);
@@ -510,7 +528,7 @@
 							? 'Every change has been tried'
 							: 'Nothing the test chat can try: the go-live checklist proves these changes'
 						: `${ev.counts.not_tested + ev.counts.stale} changes not tried on this draft`,
-			href: jobPath(app.job, '/validation'),
+			href: validationHref(rel.waiting?.id ?? rel.current?.id),
 			linkLabel: 'Run the test suite',
 		});
 		out.push({
@@ -694,12 +712,16 @@
 			goLiveReason={goLiveWhy}
 			goLiveLabel={rel.waiting ? releaseLabel(rel.waiting.id) : null}
 			onapprove={() => approve()}
-			ongolive={() => rel.waiting && applyRow(rel.waiting, false)}
+			ongolive={() => rel.waiting && askApply(rel.waiting)}
 		>
 			<Card
 				title="What's in this release"
 				sub="Every change saved to the draft, with what Production runs today. The test chat runs the draft."
 			>
+				<p class="muted small" data-testid="draft-included-note">
+					Every saved draft change is included in the next release. Discard is the only way to leave one out —
+					there is no per-change picker.
+				</p>
 				{#if pendingLine}
 					<p class="muted small" data-testid="pending-kinds">{pendingLine}</p>
 				{/if}
@@ -814,8 +836,8 @@
 				sub="Has each change been tried on the draft? The test environment runs the draft; Production keeps the live release until you go live."
 			>
 				{#snippet actions()}
-					<a class="btn sm" href="/chat">Test in test chat</a>
-					<a class="btn sm" href={jobPath(app.job, '/validation')}>Run the test suite</a>
+					<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
+					<a class="btn sm" href={validationHref(rel.waiting?.id ?? rel.current?.id)}>Run the test suite</a>
 				{/snippet}
 				{#if evidence}
 					{@const ev = evidence}
@@ -881,9 +903,10 @@
 									{#each ev.unexercised as d (d.id)}<li>{plain(d.label)}</li>{/each}
 								</ul>
 								<span class="small">
-									Try {ev.unexercised.length === 1 ? 'it' : 'them'} in the <a href="/chat">test chat</a>
+									Try {ev.unexercised.length === 1 ? 'it' : 'them'} in the
+									<a href={chatHref(app.job, { env: 'test' })}>test chat</a>
 									and save the conversation as a test case, or add a scenario in the
-									<a href={jobPath(app.job, '/validation')}>test suite</a>.
+									<a href={validationHref(rel.waiting?.id ?? rel.current?.id)}>test suite</a>.
 								</span>
 							</div>
 						{/if}
@@ -899,14 +922,22 @@
 							<tbody>
 								{#each tests as t (t.release)}
 									<tr>
-										<td>{releaseLabel(t.release)}</td>
+										<td>
+											<a
+												class="mono"
+												href={jobPath(app.job, `/release/${encodeURIComponent(t.release)}?tab=validation`)}
+												data-testid="release-test-link"
+											>
+												{releaseLabel(t.release)}
+											</a>
+										</td>
 										<td>{t.ran_at ? when(t.ran_at) : 'Not run yet'}</td>
 										<td>
 											{#if t.ran_at}
 												<Chip text="{t.pass} pass" variant="ok" />
 												{#if t.rejected}<Chip text="{t.rejected} rejected" variant="err" />{/if}
 												{#if t.pending}<Chip text="{t.pending} pending" variant="muted" />{/if}
-											{:else}<a href={jobPath(app.job, '/validation')}>Run the test suite</a>{/if}
+											{:else}<a href={validationHref(t.release)}>Run the test suite</a>{/if}
 										</td>
 									</tr>
 								{/each}
@@ -1107,7 +1138,7 @@
 														(blockers > 0
 															? `Fix ${blockers} go-live blocker${blockers === 1 ? '' : 's'}`
 															: undefined)}
-													onclick={() => applyRow(r, false)}
+													onclick={() => askApply(r)}
 												>
 													Go live
 												</button>
@@ -1115,8 +1146,8 @@
 												<button
 													class="btn sm"
 													type="button"
-													disabled={busy}
-													title="See what customers lose and get back, then confirm"
+													disabled={wa.disabled || busy}
+													title={wa.title ?? 'See what customers lose and get back, then confirm'}
 													data-testid="rollback-{r.id}"
 													onclick={() => openRollback(r.id)}
 												>
@@ -1240,8 +1271,12 @@
 		</Card>
 	</div>
 	<div class="j14-history">
-		<h2 class="j14-h">{L.refinements}</h2>
-		<RefinementsPanel embedded />
+		<Card
+			title="Base &amp; refinements"
+			sub="Refinements, instructions, job settings and context spaces are edited on the Design page."
+		>
+			<a class="btn sm" href={jobPath(app.job, '/refinements')}>Open Base &amp; refinements</a>
+		</Card>
 	</div>
 {/snippet}
 
@@ -1287,6 +1322,68 @@
 	onconfirm={confirmDiscard}
 />
 
+<ConfirmDrawer
+	bind:open={applyOpen}
+	title="Go live with {applyTarget ? releaseLabel(applyTarget.id) : 'this release'}?"
+	confirmLabel={applyTarget ? `Go live with ${releaseLabel(applyTarget.id)}` : 'Go live'}
+	{busy}
+	onconfirm={() => void confirmApply()}
+>
+	{#snippet body()}
+		<div data-testid="go-live-confirm">
+			{#if applyTarget}
+				<p>
+					Production will run <b class="mono">{applyTarget.id}</b>{#if rel.current}
+						in place of <span class="mono">{rel.current.id}</span>{/if}.
+				</p>
+				<ul class="small">
+					<li class="mono">{applyTarget.id} · hash {applyTarget.hash}</li>
+					<li>
+						{applyTarget.draft_count ?? 0} draft change{(applyTarget.draft_count ?? 0) === 1 ? '' : 's'} go live
+						{#if applyTarget.upgrades?.length}
+							· {applyTarget.upgrades.length} template update{applyTarget.upgrades.length === 1 ? '' : 's'}
+						{/if}
+					</li>
+				</ul>
+				{#if boardChecklist?.mustFix.length}
+					<p class="err-text" data-testid="go-live-blockers">
+						<b>
+							Blocked by {boardChecklist.mustFix.length} go-live item{boardChecklist.mustFix.length === 1
+								? ''
+								: 's'}:
+						</b>
+					</p>
+					<ul class="small">
+						{#each boardChecklist.mustFix as m (m.key)}
+							<li>{m.title} — {m.why}</li>
+						{/each}
+					</ul>
+				{:else if blockers > 0}
+					<p class="err-text" data-testid="go-live-blockers">
+						<b>Blocked by {blockers} go-live item{blockers === 1 ? '' : 's'}.</b>
+					</p>
+				{:else}
+					<p class="small" data-testid="go-live-ready">No go-live blockers.</p>
+				{/if}
+				{#if boardChecklist?.noticeable.length}
+					<p class="small warn-text" data-testid="go-live-warnings">
+						<b>
+							{boardChecklist.noticeable.length} warning{boardChecklist.noticeable.length === 1 ? '' : 's'}
+							(customers would notice):
+						</b>
+					</p>
+					<ul class="small">
+						{#each boardChecklist.noticeable.slice(0, 5) as m (m.key)}
+							<li>{m.title}</li>
+						{/each}
+					</ul>
+				{/if}
+				<p class="muted small">Audited: one apply event, one per draft change it publishes.</p>
+			{/if}
+		</div>
+	{/snippet}
+</ConfirmDrawer>
+
 <style>
 	.j14-editsel {
 		display: flex;
@@ -1296,6 +1393,12 @@
 	}
 	.small {
 		font-size: 12px;
+	}
+	.err-text {
+		color: var(--err);
+	}
+	.warn-text {
+		color: var(--warn);
 	}
 	.nowrap {
 		white-space: nowrap;

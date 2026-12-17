@@ -55,6 +55,12 @@
 	let busy = $state(false);
 	let confirmRollback = $state(false);
 	let creating = $state(false);
+	let editOpen = $state(false);
+	let editing = $state<ProcedureView | null>(null);
+	function openEdit(p: ProcedureView) {
+		editing = p;
+		editOpen = true;
+	}
 
 	function pick(rows: ProcedureView[]): ProcedureView {
 		const want = picked ?? version;
@@ -286,6 +292,22 @@
 							tenant version to change what this job does.
 						</p>
 					{/if}
+					{#if sel.origin === 'tenant' && (sel.status === 'DRAFT' || sel.status === 'CANARY')}
+						<div class="row pd-edit">
+							<button
+								type="button"
+								class="btn sm"
+								data-testid="edit-draft"
+								disabled={!canWrite || busy}
+								title={!canWrite
+									? writeHint('job_designer')
+									: 'Edit this draft version in place (saved to the draft)'}
+								onclick={() => openEdit(sel)}
+							>
+								Edit draft
+							</button>
+						</div>
+					{/if}
 					<div class="pd-next">
 						<span class="label">Next step</span>
 						<div class="row pd-links">
@@ -389,6 +411,17 @@
 			spaces={spaces.value.state === 'ok' ? spaces.value.data.items : []}
 			oncreated={() => versions.refresh()}
 		/>
+		<NewVersionDrawer
+			bind:open={editOpen}
+			from={editing ? `${editing.name}@${editing.version}` : ''}
+			edit={editing}
+			procedures={rows}
+			spaces={spaces.value.state === 'ok' ? spaces.value.data.items : []}
+			oncreated={async () => {
+				picked = editing?.version ?? null;
+				await versions.refresh();
+			}}
+		/>
 	{/snippet}
 </LoadState>
 
@@ -448,6 +481,9 @@
 		margin-top: 12px;
 		padding-top: 10px;
 		border-top: 1px solid var(--line-2);
+	}
+	.pd-edit {
+		margin-top: 8px;
 	}
 	.pd-p {
 		margin: 0 0 8px;

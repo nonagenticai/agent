@@ -198,7 +198,7 @@
 
 {#if !canWrite}
 	<Callout kind="info" title="Read only">
-		<span>You can view this source. Editing needs the tenant_admin role.</span>
+		<span>You can view this source. {writeHint('knowledge_manager')} to edit it.</span>
 	</Callout>
 {/if}
 <fieldset class="editor" disabled={!canWrite || saving}>

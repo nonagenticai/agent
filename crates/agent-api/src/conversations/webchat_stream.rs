@@ -198,24 +198,17 @@ pub async fn published_with_attachments(
     sse_hub::publish(st, &scope, s.job_id, conversation_id, EVENT, data).await;
 }
 
-/// Publish one A2UI 1.0 surface on a web chat conversation's customer stream: `{id, kind:"surface", text:"",
-/// surface:[…]}`. `payload` is the surface's cumulative envelope list (base first), which the client renders or
-/// replaces. The text is empty by design: the surface is data, never model-authored HTML.
-pub async fn published_surface(
+/// Store (or remove) the surface's cumulative envelopes before its frame ships. Shared by the customer stream and
+/// the staff test chat: a reconnect replays from this row, and an inbound action is validated against it. A storage
+/// failure is logged and never blocks the live frame — the visitor still sees the card, it just cannot be replayed
+/// or acted on.
+async fn store_surface(
     st: &AppState,
     s: &Scope,
     conversation_id: &str,
-    cref: &ConversationRef,
     surface_id: &str,
     payload: &serde_json::Value,
-    external_id: &str,
 ) {
-    if cref.channel != CHANNEL || !payload.is_array() || surface_id.is_empty() {
-        return;
-    }
-    // Persist first: a reconnect replays from this row, and an inbound action is validated against it. A storage
-    // failure is logged and never blocks the live frame — the visitor still sees the card, it just cannot be
-    // replayed or acted on.
     let deleted = payload
         .as_array()
         .is_some_and(|ops| ops.iter().any(|op| op.get("deleteSurface").is_some()));
@@ -227,6 +220,25 @@ pub async fn published_surface(
     if let Err(e) = stored {
         tracing::warn!(error = %e, "webchat_surface_store_failed");
     }
+}
+
+/// Publish one A2UI 1.0 surface on a web chat conversation's customer stream: `{id, kind:"surface", text:"",
+/// surface:[…]}`. `payload` is the surface's cumulative envelope list (base first), which the client renders or
+/// replaces. The text is empty by design: the surface is data, never model-authored HTML.
+pub async fn published_surface(
+    st: &AppState,
+    s: &Scope,
+    conversation_id: &str,
+    channel: &str,
+    surface_id: &str,
+    payload: &serde_json::Value,
+    external_id: &str,
+) {
+    if channel != CHANNEL || !payload.is_array() || surface_id.is_empty() {
+        return;
+    }
+    // Persist first: a reconnect replays from this row, and an inbound action is validated against it.
+    store_surface(st, s, conversation_id, surface_id, payload).await;
     let scope = match BusScope::new(s.tenant, s.job_key.clone(), Env::Prod) {
         Ok(scope) => scope,
         Err(e) => {
@@ -236,6 +248,33 @@ pub async fn published_surface(
     };
     let data = surface_frame(external_id, payload);
     sse_hub::publish(st, &scope, s.job_id, conversation_id, EVENT, data).await;
+}
+
+/// Publish one A2UI surface on the staff test chat's conversation stream (`routes::chat`, conversation channel
+/// `staff`): the same `{id, kind:"surface", text:"", surface:[…]}` frame shape as the customer stream, sent as the
+/// conversation feed's `message` event with a stable id (`srf_<surfaceId>`) so re-showing a template updates the
+/// same surface. Stored first, like [`published_surface`], so an inbound card action is validated against it.
+pub async fn published_staff_surface(
+    st: &AppState,
+    s: &Scope,
+    conversation_id: &str,
+    surface_id: &str,
+    payload: &serde_json::Value,
+    external_id: &str,
+) {
+    if !payload.is_array() || surface_id.is_empty() {
+        return;
+    }
+    store_surface(st, s, conversation_id, surface_id, payload).await;
+    let id = if external_id.is_empty() {
+        format!("srf_{surface_id}")
+    } else {
+        external_id.to_string()
+    };
+    let mut data = surface_frame(&id, payload);
+    data["conversation_id"] = json!(conversation_id);
+    data["at_ms"] = json!(super::now_ms());
+    super::staff::publish(st, s, conversation_id, "message", data).await;
 }
 
 /// The stream frame of one surface. Pure, so the wire shape is tested without a hub.

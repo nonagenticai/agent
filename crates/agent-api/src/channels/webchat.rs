@@ -130,6 +130,8 @@ const WIDGET_JS: &str = concat!(
     "\n",
     include_str!("webchat_stream_client.js"),
     "\n",
+    include_str!("webchat_surface.js"),
+    "\n",
     include_str!("webchat_widget.js")
 );
 /// Replaced in [`WIDGET_JS`] by the configured public URL (the widget's API base when its own `src` is unreadable).
@@ -1680,7 +1682,7 @@ async fn core_message(
         .as_ref()
         .and_then(|p| p.1.rsplit_once('~').map(|(core, _)| core))
         .unwrap_or(conversation_id.as_str());
-    if let Some(raw) = b.action.as_ref() {
+    if let Some(raw) = b.action.as_ref().filter(|v| !v.is_null()) {
         let action = match checked_action(
             core,
             raw,
@@ -1809,7 +1811,7 @@ async fn agui(
         .find(|m| m.role == "user")
         .map(|m| m.text.trim().to_string())
         .unwrap_or_default();
-    if let Some(raw) = b.action.as_ref() {
+    if let Some(raw) = b.action.as_ref().filter(|v| !v.is_null()) {
         let action = match checked_action(core, raw, &core_conv, scope).await {
             Ok(a) => a,
             Err(r) => return cors_opt(r, origin),
@@ -2340,9 +2342,16 @@ async fn events(
             .surfaces
             .into_iter()
             .filter(|s| !s.operations.is_empty())
+            .filter(|s| {
+                serde_json::Value::Array(s.operations.clone())
+                    .to_string()
+                    .len()
+                    <= MAX_SURFACE_BYTES
+            })
             .map(|s| {
+                let id = format!("srf_{}", s.surface_id);
                 Event::default().event("message").data(
-                    json!({"id": "", "kind": "surface", "text": "", "surface": s.operations})
+                    json!({"id": id, "kind": "surface", "text": "", "surface": s.operations})
                         .to_string(),
                 )
             })

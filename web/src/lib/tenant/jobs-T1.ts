@@ -98,9 +98,9 @@ export function nextStep(r: JobBoardRow): NextStep {
 	if (stage === 'ready')
 		return {
 			tone: 'info',
-			text: 'Readiness passes. Approve and release the first cut.',
+			text: 'Readiness passes. Approve the first release, then go live.',
 			href: jobPath(key, '/release'),
-			cta: 'Approve & release',
+			cta: 'Approve release',
 		};
 	if (stage === 'released')
 		return {

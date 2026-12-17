@@ -22,13 +22,34 @@ use crate::job_design::types::{EffGateQuestion, GateType};
 use crate::netguard::{self, Policy};
 use crate::providers::llm::ResolvedLlm;
 
-/// One Laya call's budget (`LAYA_TIMEOUT_MS`). Equals the point budget so the two cannot diverge: the
-/// client is built per call, so every call pays a fresh TLS handshake to the public host, and a cold call
-/// from an agent pod measured 1.2-1.5 s on 2026-12-03 (Cloudflare round trip) — the former 1.5 s bound
-/// timed out every turn and failed P1 closed (`gate_unavailable`). A warm connection answers in ~0.2 s.
-pub const LAYA_TIMEOUT: Duration = GATE_BUDGET;
-/// A whole gate point's budget (`GATE_BUDGET_SECS`), whatever the client's own timeout.
-pub const GATE_BUDGET: Duration = Duration::from_secs(3);
+/// The default gate-point budget when `GATE_BUDGET_SECS` is unset: 6 s. Laya answers in ~0.7 s p50 and
+/// ~3 s p95 from the cluster; a 3 s bound timed a gate point out on live turns (2026-12-17 stats) and a
+/// safety gate fails closed on a timeout (spurious handover).
+pub const GATE_BUDGET_DEFAULT_SECS: u64 = 6;
+/// Bounds of `GATE_BUDGET_SECS`.
+pub const GATE_BUDGET_MIN_SECS: u64 = 1;
+pub const GATE_BUDGET_MAX_SECS: u64 = 10;
+/// A whole gate point's budget, whatever the client's own timeout: `GATE_BUDGET_SECS` (1..=10, default 6),
+/// read once per process.
+pub fn gate_budget() -> Duration {
+    static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let secs = std::env::var("GATE_BUDGET_SECS")
+            .ok()
+            .and_then(|v| parse_gate_budget_secs(&v))
+            .unwrap_or(GATE_BUDGET_DEFAULT_SECS);
+        Duration::from_secs(secs)
+    })
+}
+
+/// Parse `GATE_BUDGET_SECS`: a whole number 1..=10; anything else is `None` (the caller warns and uses the
+/// default rather than refusing the boot over a tuning knob).
+pub fn parse_gate_budget_secs(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (GATE_BUDGET_MIN_SECS..=GATE_BUDGET_MAX_SECS).contains(n))
+}
 /// Laya's endpoint below the provider's base URL.
 pub const SYSTEMONE_PATH: &str = "/v1/systemone";
 
@@ -205,7 +226,7 @@ impl LayaClient {
             url,
             model: model.to_owned(),
             key,
-            timeout: LAYA_TIMEOUT,
+            timeout: gate_budget(),
         })
     }
 
@@ -220,13 +241,13 @@ impl LayaClient {
         let http = if r.provider_id.is_none() {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(GATE_BUDGET)
+                .timeout(gate_budget())
                 .build()
                 .map_err(|_| LayaError::Unreachable("the HTTP client could not be built".into()))?
         } else {
             let url = netguard::check_url(&target, policy, tenant)
                 .map_err(|e| LayaError::Unreachable(e.detail))?;
-            netguard::pinned_client(&url, policy, tenant, GATE_BUDGET)
+            netguard::pinned_client(&url, policy, tenant, gate_budget())
                 .await
                 .map_err(|e| LayaError::Unreachable(e.detail))?
         };
@@ -238,7 +259,7 @@ impl LayaClient {
         )
     }
 
-    /// The per-call timeout (default [`LAYA_TIMEOUT`]).
+    /// The per-call timeout (default [`gate_budget`]).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -387,4 +408,21 @@ pub fn decode(body: &[u8], questions: &[&EffGateQuestion]) -> Result<LayaReply, 
         input_tokens: tokens("input_tokens"),
         output_tokens: tokens("output_tokens"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_budget_env_parses_only_whole_seconds_in_range() {
+        assert_eq!(parse_gate_budget_secs("6"), Some(6));
+        assert_eq!(parse_gate_budget_secs(" 10 "), Some(10));
+        assert_eq!(parse_gate_budget_secs("1"), Some(1));
+        assert_eq!(parse_gate_budget_secs("0"), None);
+        assert_eq!(parse_gate_budget_secs("11"), None);
+        assert_eq!(parse_gate_budget_secs("2.5"), None);
+        assert_eq!(parse_gate_budget_secs("six"), None);
+        assert_eq!(parse_gate_budget_secs(""), None);
+    }
 }

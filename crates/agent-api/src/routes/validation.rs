@@ -21,6 +21,11 @@
 //! - `POST /api/jobs/{job}/validation/scenarios` (F-55) — `job_designer`: 201 `{id, activity, scenarios}`; appends one
 //!   test-chat exchange to the job's draft card of the activity (`add_scenarios`); 404 `activity_not_found`, 409
 //!   `activity_hidden`, 422 `invalid_scenario`.
+//! - `PATCH /api/jobs/{job}/validation/scenarios/{activity}/{id}` (F-55) — `job_designer`: 200
+//!   `{id, activity, scenarios}`; updates one job-added scenario (`update_scenario`); 404 `activity_not_found` /
+//!   `scenario_not_found`, 422 `invalid_scenario`.
+//! - `DELETE /api/jobs/{job}/validation/scenarios/{activity}/{id}` (F-55) — `job_designer`: 204; removes one
+//!   job-added scenario (`remove_scenario`); 404 `activity_not_found` / `scenario_not_found`.
 //! - `GET /api/jobs/{job}/releases/{id}/validation` — any member: the cut + its latest grid run (`grid`).
 //!
 //! Live data (D69): the grid and question writes are live data, and no write here is a LIVE design write — the F-55
@@ -43,9 +48,8 @@ use crate::journey::refine;
 use crate::page::paged;
 use crate::state::AppState;
 use crate::tenancy::{JobCtx, JobMember, JobRequires, role};
-use crate::validation::judge::{Limits, Outcome};
 use crate::validation::questions::{self, Fields};
-use crate::validation::{cuts, grid, judge};
+use crate::validation::{cuts, grid};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -59,6 +63,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/jobs/{job}/validation/scenarios",
             post(save_chat_scenario),
+        )
+        .route(
+            "/api/jobs/{job}/validation/scenarios/{activity}/{id}",
+            patch(update_chat_scenario).delete(delete_chat_scenario),
         )
         .route("/api/jobs/{job}/validation/questions", post(add_question))
         .route(
@@ -147,6 +155,88 @@ async fn save_chat_scenario(
     ))
 }
 
+/// `updateChatScenario` (F-55): edit one scenario the job added to the activity's draft card. The audit carries
+/// ids, changed field names and the count only, never the scenario's text.
+async fn update_chat_scenario(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, activity, id)): ApiPath<(String, String, String)>,
+    ApiJson(input): ApiJson<refine::ScenarioPatch>,
+) -> ApiResult<Json<Value>> {
+    let activity = activity.trim().to_owned();
+    let id = id.trim().to_owned();
+    let jr = job_ref(&j);
+    let mut tx = j.begin(&st.db).await?;
+    design::ensure_job(&mut tx, &st.design, &jr).await?;
+    let (count, fields) = refine::update_scenario(
+        &mut tx,
+        &st.design,
+        st.compiler.as_ref(),
+        &j,
+        &activity,
+        &id,
+        input,
+    )
+    .await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new(
+            "validation.scenario_update",
+            "job_activity",
+            activity.clone(),
+        )
+        .job(&j.job_key)
+        .detail("activity", activity.clone())
+        .detail("scenario", id.clone())
+        .detail("fields", fields)
+        .detail("scenarios", count),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(
+        json!({"id": id, "activity": activity, "scenarios": count}),
+    ))
+}
+
+/// `deleteChatScenario` (F-55): remove one scenario the job added to the activity's draft card.
+async fn delete_chat_scenario(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, activity, id)): ApiPath<(String, String, String)>,
+) -> ApiResult<StatusCode> {
+    let activity = activity.trim().to_owned();
+    let id = id.trim().to_owned();
+    let jr = job_ref(&j);
+    let mut tx = j.begin(&st.db).await?;
+    design::ensure_job(&mut tx, &st.design, &jr).await?;
+    let count = refine::remove_scenario(
+        &mut tx,
+        &st.design,
+        st.compiler.as_ref(),
+        &j,
+        &activity,
+        &id,
+    )
+    .await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new(
+            "validation.scenario_delete",
+            "job_activity",
+            activity.clone(),
+        )
+        .job(&j.job_key)
+        .detail("activity", activity.clone())
+        .detail("scenario", id.clone())
+        .detail("scenarios", count),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `runValidationCut`.
 async fn run_cut(
     JobRequires(j, _): JobRequires<role::ReleaseManager>,
@@ -163,8 +253,8 @@ async fn run_cut(
         ));
     }
     let grid_id: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO validation_grid_run (job_id, release_id, trigger, status, total, by, started_at) \
-         VALUES ($1, $2, 'manual', 'running', $3, $4, now()) \
+        "INSERT INTO validation_grid_run (job_id, release_id, trigger, status, total, by) \
+         VALUES ($1, $2, 'manual', 'queued', $3, $4) \
          ON CONFLICT (tenant_id, job_id, release_id) WHERE status IN ('queued', 'running') DO NOTHING \
          RETURNING id",
     )
@@ -175,57 +265,24 @@ async fn run_cut(
     .fetch_optional(&mut *tx)
     .await?;
     let grid_id = grid_id.ok_or_else(grid::grid_running)?;
-    tx.commit().await?;
-    let ctx = cuts::RunCtx {
-        tenant: j.t.tenant,
-        job: job_ref(&j),
-        release_id: rel.release_id.clone(),
-        by: j.t.caller.sub.clone(),
-    };
-    let questions = cuts::questions_of(&rows);
-    let graded: ApiResult<cuts::RunCounts> = async {
-        let (answerer, judge) = cuts::upstreams(&st, &ctx).await?;
-        let outcomes = judge::grade(&questions, answerer, judge, Limits::request()).await;
-        if !outcomes.iter().any(|o| matches!(o, Outcome::Graded(_))) {
-            return Err(ApiError::Unavailable(
-                "unavailable",
-                "The release's knowledge did not answer; try again shortly.".into(),
-                None,
-            ));
-        }
-        cuts::store(&st, &ctx, &questions, &outcomes).await
-    }
-    .await;
-    let mut tx = j.begin(&st.db).await?;
-    let (status, code, done) = match &graded {
-        Ok(c) => ("done", None, c.graded + c.failed),
-        Err(e) => ("failed", Some(e.code()), 0),
-    };
-    sqlx::query(
-        "UPDATE validation_grid_run SET status = $2, error_code = $3, done = $4, finished_at = now() \
-          WHERE id = $1",
-    )
-    .bind(grid_id)
-    .bind(status)
-    .bind(code)
-    .bind(i32::try_from(done).unwrap_or(i32::MAX))
-    .execute(&mut *tx)
-    .await?;
-    let counts = graded?;
     audit::record(
         &mut tx,
         &j.t.actor(),
         Event::new(
-            "validation.cut_run",
-            "validation_cut",
-            rel.release_id.clone(),
+            "validation.grid_queued",
+            "validation_grid_run",
+            grid_id.to_string(),
         )
         .job(&j.job_key)
-        .detail("questions", counts.total)
-        .detail("graded", counts.graded)
-        .detail("not_reached", counts.not_reached),
+        .detail("release", rel.release_id.clone())
+        .detail("status", "queued"),
     )
     .await?;
+    tx.commit().await?;
+    // Run the grid on its own task and answer at once: the request no longer holds the grading open across
+    // Cloudflare's cut (~100 s), and a dropped client connection cannot leave the row running without a worker.
+    grid::spawn(st.clone(), j.t.tenant, j.job_id, grid_id);
+    let mut tx = j.begin(&st.db).await?;
     let v = cuts::cut_json(&mut tx, j.job_id, &rel).await?;
     tx.commit().await?;
     Ok(Json(v))

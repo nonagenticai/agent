@@ -11,10 +11,11 @@
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import {
+		CHANNELS_HINT,
 		HANDOVER_POLICY_ROLES,
+		canEditChannels,
 		canEditHandoverPolicy,
 		canEditStaffTeam,
-		canWrite,
 		writeAnyAttrs,
 		writeAnyHint,
 	} from '$lib/auth/roles';
@@ -98,7 +99,7 @@
 	// D125 Staff team: who works this job's handovers. Empty = every conversation worker of the company. A
 	// tenant_admin or a support_manager edits it; it is live setting (not draft-gated): `PUT /api/jobs/{job}/staff`.
 	const mayEditStaff = $derived(canEditStaffTeam(session));
-	const mayReadBindings = $derived(canWrite(session, 'integrations_manager'));
+	const mayReadBindings = $derived(canEditChannels(session));
 	// D126.3: the staff side is one section: this team plus the job's worker-side channel bindings
 	const bindings = new Resource(
 		() => api().channelBindings(),
@@ -233,7 +234,13 @@
 	{#snippet actions()}
 		<a class="btn primary" href={WORKSPACE_HOME} data-testid="workspace-link">Open the workspace</a>
 		<a class="btn" href="{job}/conversations" data-testid="conversations-link">Conversations</a>
-		<a class="btn" href="{job}/channels" data-testid="channels-link">Channel bindings</a>
+		{#if mayReadBindings}
+			<a class="btn" href="{job}/channels" data-testid="channels-link">Channel bindings</a>
+		{:else}
+			<button class="btn" type="button" disabled title={CHANNELS_HINT} data-testid="channels-link">
+				Channel bindings
+			</button>
+		{/if}
 		<a class="btn" href="{job}/cases">All cases</a>
 	{/snippet}
 </PageHead>
@@ -616,37 +623,41 @@
 	</LoadState>
 
 	<h3>Staff channels</h3>
-	<LoadState resource={bindings}>
-		{#snippet children()}
-			{#if workerBindings.length === 0}
-				<p class="muted" data-testid="staff-bindings-empty">
-					No staff channel is bound: handovers go to the internal team above.
-				</p>
-			{:else}
-				<ul class="j21-team" data-testid="staff-bindings">
-					{#each workerBindings as b (b.id)}
-						<li data-binding={b.id}>
-							<span>
-								<b>{b.label}</b>
-								<span class="muted">{BINDING_KIND_LABEL[b.kind] ?? b.kind}</span>
-								<span class="chip {b.enabled ? 'ok' : 'muted'}">{b.enabled ? 'enabled' : 'disabled'}</span>
-								<span class="chip {b.verified ? 'ok' : 'warn'}">
-									{b.verified ? 'verified' : 'not verified'}
-								</span>
-							</span>
-							<a class="btn sm" href="{job}/channels" data-testid="staff-binding-edit">Edit</a>
-						</li>
-					{/each}
-				</ul>
-				{#if routedExternally}
-					<p class="muted small" data-testid="staff-routed-externally">
-						This job has an enabled staff channel: its handovers go to that tool, not to the internal team.
+	{#if !mayReadBindings}
+		<p class="muted small" data-testid="staff-bindings-role-note">{CHANNELS_HINT}</p>
+	{:else}
+		<LoadState resource={bindings}>
+			{#snippet children()}
+				{#if workerBindings.length === 0}
+					<p class="muted" data-testid="staff-bindings-empty">
+						No staff channel is bound: handovers go to the internal team above.
 					</p>
+				{:else}
+					<ul class="j21-team" data-testid="staff-bindings">
+						{#each workerBindings as b (b.id)}
+							<li data-binding={b.id}>
+								<span>
+									<b>{b.label}</b>
+									<span class="muted">{BINDING_KIND_LABEL[b.kind] ?? b.kind}</span>
+									<span class="chip {b.enabled ? 'ok' : 'muted'}">{b.enabled ? 'enabled' : 'disabled'}</span>
+									<span class="chip {b.verified ? 'ok' : 'warn'}">
+										{b.verified ? 'verified' : 'not verified'}
+									</span>
+								</span>
+								<a class="btn sm" href="{job}/channels" data-testid="staff-binding-edit">Edit</a>
+							</li>
+						{/each}
+					</ul>
+					{#if routedExternally}
+						<p class="muted small" data-testid="staff-routed-externally">
+							This job has an enabled staff channel: its handovers go to that tool, not to the internal team.
+						</p>
+					{/if}
 				{/if}
-			{/if}
-			<a class="btn" href="{job}/channels" data-testid="staff-channels-link">Manage staff channels</a>
-		{/snippet}
-	</LoadState>
+				<a class="btn" href="{job}/channels" data-testid="staff-channels-link">Manage staff channels</a>
+			{/snippet}
+		</LoadState>
+	{/if}
 </section>
 
 <style>
