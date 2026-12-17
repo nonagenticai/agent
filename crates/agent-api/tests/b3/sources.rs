@@ -474,6 +474,41 @@ async fn create_validations() {
 }
 
 #[tokio::test]
+async fn source_language_accepts_any_language_the_job_serves() {
+    let w = world().await;
+    // the 10-locale platform vocabulary (D59): RTL and non-Latin locales are ordinary job languages
+    sqlx::query(
+        "UPDATE jobs SET languages = ARRAY['en', 'ar', 'zh'] WHERE tenant_id = $1 AND key = $2",
+    )
+    .bind(w.tenant)
+    .bind(JOB)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let ar = w
+        .create(merged(w.website("Arabic"), json!({"language": "ar"})))
+        .await;
+    assert_eq!(ar["language"], "ar");
+    let zh = w
+        .create(merged(w.website("Chinese"), json!({"language": "zh"})))
+        .await;
+    assert_eq!(zh["language"], "zh");
+    // a language the job does not serve is still refused
+    let (s, b) = w
+        .call(
+            &w.km,
+            "POST",
+            "",
+            merged(w.website("German"), json!({"language": "de"})),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "language_not_served")
+    );
+}
+
+#[tokio::test]
 async fn create_seals_credentials_never_returns_them() {
     let w = world().await;
     let b = w
