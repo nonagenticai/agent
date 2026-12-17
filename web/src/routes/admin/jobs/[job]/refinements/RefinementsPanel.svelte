@@ -31,9 +31,6 @@
 	import JobLanguages from './JobLanguages.svelte';
 	import WorkspaceModel from './WorkspaceModel.svelte';
 
-	// `embedded`: shown as a tab of Releases, which already lists the draft changes and the conflicts.
-	let { embedded = false }: { embedded?: boolean } = $props();
-
 	const OBJECTS: [SideObject, string][] = [
 		['activity', 'Activities'],
 		['context_space', 'Context spaces'],
@@ -158,11 +155,9 @@
 	{steps}
 />
 
-{#if !embedded}
-	<DraftChanges {changes} {liveRelease} onchange={changed} />
+<DraftChanges {changes} {liveRelease} onchange={changed} />
 
-	<BaseConflicts conflicts={open} href={conflictsHref} onchange={changed} />
-{/if}
+<BaseConflicts conflicts={open} href={conflictsHref} onchange={changed} />
 
 <section class="br" aria-labelledby="br-h">
 	<h2 id="br-h">Base &amp; your refinements</h2>

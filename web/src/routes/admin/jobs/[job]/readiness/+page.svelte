@@ -12,7 +12,7 @@
 	import { page } from '$app/state';
 	import { api, app } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { canWrite, writeHint } from '$lib/auth/roles';
+	import { canWrite } from '$lib/auth/roles';
 	import { goto } from '$app/navigation';
 	import { Resource } from '$lib/load.svelte';
 	import { jobPath } from '$lib/scope';
@@ -53,7 +53,6 @@
 		untrack(() => board.refresh());
 	});
 	const writer = $derived(canWrite(session, 'job_designer'));
-	const releaser = $derived(canWrite(session, 'release_manager'));
 
 	// The passing-checks expander is a view the reader opened: keep it open across a refetch (a Refresh used to snap it
 	// shut because the native open attribute was re-initialised with the new board). Key it to the subject checked.
@@ -89,11 +88,6 @@
 		{@const also = c.firstFix ? alsoFixes(b, c.firstFix) : 0}
 		{@const tone = c.mustFix.length ? 'err' : c.noticeable.length ? 'warn' : 'ok'}
 		{@const noRelease = b.verdict === 'no_release'}
-		{@const prepareReason = !releaser
-			? writeHint('release_manager')
-			: c.mustFix.length
-				? `Fix the ${c.mustFix.length} ${c.mustFix.length === 1 ? 'item' : 'items'} above first.`
-				: null}
 
 		<section class="j3-hero {tone}" data-testid="readiness-verdict" aria-labelledby="j3-verdict">
 			<div class="j3-hero-text">
@@ -130,14 +124,17 @@
 					{@const href = c.firstFix.href}
 					<ActionButton primary onclick={() => goto(href)}>Fix first item</ActionButton>
 				{/if}
-				<ActionButton
-					primary={!c.mustFix.length}
-					disabledReason={prepareReason}
-					onclick={() => goto(jobPath(app.job, '/release'))}
-				>
+				<ActionButton primary={!c.mustFix.length} onclick={() => goto(jobPath(app.job, '/release'))}>
 					Go to Release
 				</ActionButton>
 				<button type="button" class="btn" onclick={() => board.refresh()}>Re-check</button>
+				{#if c.mustFix.length}
+					<span class="muted small j3-go-note" data-testid="go-to-release-note">
+						{c.mustFix.length}
+						{c.mustFix.length === 1 ? 'item' : 'items'} must be fixed before going live; you can still review the
+						release.
+					</span>
+				{/if}
 			</div>
 		</section>
 		<div
@@ -316,6 +313,10 @@
 		align-items: flex-start;
 		align-content: flex-start;
 		gap: 8px;
+	}
+	.j3-go-note {
+		flex-basis: 100%;
+		max-width: 52ch;
 	}
 	.j3-progress {
 		height: 8px;

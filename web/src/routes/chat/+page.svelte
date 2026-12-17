@@ -2,11 +2,11 @@
 	// L2 Test chat — the D54 TEST step. Nothing a tenant changes is live on save: it lands in the job's draft. Here a
 	// staff member talks to the agent as a test customer (the email they type), either to the DRAFT (unpublished changes, Test env and its
 	// test systems) or to LIVE (the published release, Production), reads how each reply was reached and where the
-	// other design would answer differently, and saves a good run as a test case that Review & publish (J14) shows
+	// other design would answer differently, and saves a good run as a test case that Review release (J14) shows
 	// as tested. Sends answer 202; the reply arrives on the live feed (K39), replayed by a fake timer.
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
-	import { api, app, guard } from '$lib/app.svelte';
+	import { api, app, guard, selectJob } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -19,10 +19,15 @@
 	let REFUSAL_TEXT = $state('');
 	// A failed read must not print an empty quote: the explainer says the sentence is unavailable instead.
 	let refusalUnavailable = $state(false);
-	void api()
-		.chatProfile()
-		.then((p) => (REFUSAL_TEXT = p.refusal_text))
-		.catch(() => (refusalUnavailable = true));
+	/** The polite unavailable reply is job-specific, so read it after a `?job=` deep link selects the job. */
+	async function loadRefusalText() {
+		refusalUnavailable = false;
+		try {
+			REFUSAL_TEXT = (await api().chatProfile()).refusal_text;
+		} catch {
+			refusalUnavailable = true;
+		}
+	}
 	import { FEED_LABEL } from '$lib/live/feed';
 	import { LiveChat } from '$lib/live/chat/session.svelte';
 	import { chatLines } from '$lib/live/chat/looks';
@@ -223,23 +228,33 @@
 		`/admin/jobs/${encodeURIComponent(app.job)}/cases/${encodeURIComponent(id)}`;
 	const releaseHref = $derived(`/admin/jobs/${encodeURIComponent(app.job)}/release`);
 
+	// The env (and so the design) is stamped at intake: switching it drops the conversation; the next send starts one.
+	let startedEnv: ChatEnv = 'test';
 	onMount(async () => {
+		// Deep links: ?job=<key>&env=test|live&q=<phrasing> (from job pages, validation and the draft bar) plus
+		// ?customer=<email> and the older ?say=<text> alias. They pick the job, the Draft/Live environment and
+		// prefill the first message so the link tests the right job's design with the right phrasing.
+		const q = new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
+		const wantedJob = q.get('job')?.trim();
+		if (wantedJob) selectJob(wantedJob);
+		const wantedEnv = q.get('env')?.trim().toLowerCase();
+		if (wantedEnv === 'live' || wantedEnv === 'prod') env = 'prod';
+		else if (wantedEnv === 'test' || wantedEnv === 'draft') env = 'test';
+		startedEnv = env;
+		const phrasing = (q.get('q') ?? q.get('say') ?? '').trim();
+		if (phrasing) text = phrasing.slice(0, 2000);
+		const wanted = q.get('customer')?.trim() ?? '';
+		customerEmail = wanted;
+		void loadRefusalText();
 		void job.refresh();
 		void draft.refresh();
 		void tests.refresh();
 		void journey.refresh();
 		void profile.refresh();
 		void languages.refresh();
-		// Deep links (L3 "Chat as X", design pages): ?customer=<email> sets who to test as, ?say=<text> prefills the
-		// first message. The target stays Draft.
-		const q = new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
-		const wanted = q.get('customer')?.trim() ?? '';
-		customerEmail = wanted;
-		const say = q.get('say')?.trim();
-		if (say) text = say.slice(0, 2000);
-		// Resume `?conversation=` or this tab's last one; a "Chat as X" deep link (?customer=) starts fresh.
+		// Resume `?conversation=` or this tab's last one; a deep link naming a job, env or customer starts fresh.
 		// Nothing is started on load: the first send creates the conversation (lazy start, no empty ones).
-		const resumed = await chat.resume(!wanted);
+		const resumed = await chat.resume(!(wantedJob || wantedEnv || wanted));
 		if (resumed) {
 			startedEnv = resumed.env;
 			env = resumed.env;
@@ -248,8 +263,6 @@
 	});
 	onDestroy(() => chat.destroy());
 
-	// The env (and so the design) is stamped at intake: switching it drops the conversation; the next send starts one.
-	let startedEnv: ChatEnv = 'test';
 	$effect(() => {
 		const e = env;
 		if (e === startedEnv) return;
@@ -284,7 +297,7 @@
 		const ok = await guard(
 			async () =>
 				(id = (await api().saveTestCase({ conversation_id: conv.conversation_id, title: name })).id),
-			() => `Saved as test case ${id} on the draft — Review & publish shows it as tested.`,
+			() => `Saved as test case ${id} on the draft — Review release shows it as tested.`,
 		);
 		saving = false;
 		if (ok) void tests.refresh();
@@ -313,7 +326,7 @@
 	sub="Try your unpublished changes before customers see them. Chat as a test customer (type their email) with the Draft or with Live, read how each reply was reached and where the two differ, then save a good run as a test case."
 >
 	{#snippet actions()}
-		<a class="btn" href={releaseHref}>Review &amp; publish</a>
+		<a class="btn" href={releaseHref}>Review release</a>
 	{/snippet}
 </PageHead>
 
@@ -609,7 +622,7 @@
 					>
 						Save test case
 					</button>
-					<a class="btn sm" href={releaseHref}>Review &amp; publish</a>
+					<a class="btn sm" href={releaseHref}>Review release</a>
 				</div>
 			{/if}
 			<div class="cn-row">
@@ -721,7 +734,7 @@
 	>
 		<p class="muted">
 			Adds the exchange to the draft's test scenarios on the activity: J17 runs it against Live and against
-			the draft, and Review &amp; publish shows it as tested once a run passes.
+			the draft, and Review release shows it as tested once a run passes.
 		</p>
 		<div class="field">
 			<label class="label" for="scenario-activity">Activity</label>

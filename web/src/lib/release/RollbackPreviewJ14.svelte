@@ -51,7 +51,7 @@
 			async () => (res = await api().applyRelease(id)),
 			() =>
 				p.direction === 'rollback'
-					? `Rolled back to ${id}. ${plural(res?.rolled_back ?? 0, 'published change')} undone; restore them to the draft from Review & publish if you want them back.`
+					? `Rolled back to ${id}. ${plural(res?.rolled_back ?? 0, 'published change')} undone; restore them to the draft from Review release if you want them back.`
 					: `${id} is live again.${res?.reapplied ? ` ${plural(res.reapplied, 'change')} back in Production.` : ''}`,
 			p.direction === 'rollback' ? 'Not rolled back' : 'Not applied',
 		);
