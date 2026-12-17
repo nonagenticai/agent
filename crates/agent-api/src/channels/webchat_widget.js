@@ -133,7 +133,8 @@
             identified: s.identified === true,
             name: null,
             signIn: typeof s.signIn === "string" && s.signIn.length <= 2048 ? s.signIn : null,
-            needSignIn: s.needSignIn === true
+            needSignIn: s.needSignIn === true,
+            surfaces: {}
           };
         }
       }
@@ -154,7 +155,8 @@
       identified: false,
       name: null,
       signIn: null,
-      needSignIn: false
+      needSignIn: false,
+      surfaces: {}
     };
   }
 
@@ -188,6 +190,7 @@
     if (typeof d.greeting === "string" && d.greeting.trim()) out.greeting = d.greeting.trim().slice(0, 280);
     var c = typeof d.colour === "string" ? d.colour : d.color;
     if (typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c)) out.colour = c;
+    if (typeof d.disclosure === "string" && d.disclosure.trim()) out.disclosure = d.disclosure.trim().slice(0, 280);
     if (Array.isArray(d.suggestions)) {
       var s = [];
       for (var i = 0; i < d.suggestions.length && s.length < 4; i++) {
@@ -207,7 +210,7 @@
       /* the customer's name is kept in memory only, never in sessionStorage */
       var stored = {};
       for (var k in state) {
-        if (Object.prototype.hasOwnProperty.call(state, k) && k !== "name") stored[k] = state[k];
+        if (Object.prototype.hasOwnProperty.call(state, k) && k !== "name" && k !== "surfaces") stored[k] = state[k];
       }
       window.sessionStorage.setItem(STORE, JSON.stringify(stored));
     } catch (e) {
@@ -280,7 +283,34 @@
     ".thumb{padding:0;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;overflow:hidden;line-height:0}.thumb img{display:block;max-width:160px;max-height:160px;object-fit:cover}" +
     ".thumb.wait{min-width:96px;min-height:64px;line-height:1.2;font-size:12px;color:var(--muted);padding:8px}" +
     ".filechip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);padding:6px 10px;font-size:13px;cursor:pointer}" +
-    ".sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}";
+    ".disclosure{padding:8px 14px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}" +
+    ".disclosure[hidden]{display:none}" +
+    ".surface{max-width:92%;align-self:flex-start}" +
+    ".a2ui-card{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--bg);display:flex;flex-direction:column;gap:8px;box-shadow:0 1px 3px rgba(0,0,0,.06)}" +
+    ".a2ui-col{display:flex;flex-direction:column;gap:6px}" +
+    ".a2ui-row{display:flex;flex-direction:row;flex-wrap:wrap;gap:8px;align-items:center}" +
+    ".a2ui-text{white-space:pre-wrap;overflow-wrap:anywhere}" +
+    ".a2ui-caption{font-size:12px;color:var(--muted)}" +
+    ".a2ui-btn{font:inherit;font-weight:600;font-size:14px;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--them);color:var(--fg);cursor:pointer}" +
+    ".a2ui-btn.a2ui-primary{background:var(--accent);color:var(--accent-fg);border-color:transparent}" +
+    ".a2ui-btn.a2ui-borderless{background:transparent;border-color:transparent;color:var(--accent)}" +
+    ".a2ui-btn:disabled{opacity:.5;cursor:default}" +
+    ".a2ui-btn .a2ui-text{font-weight:inherit}" +
+    ".a2ui-img{max-width:100%;border-radius:8px;display:block}" +
+    ".a2ui-icon{font-size:16px;line-height:1}" +
+    ".a2ui-divider{border-top:1px solid var(--line);margin:4px 0}" +
+    ".a2ui-divider-v{border-top:0;border-left:1px solid var(--line);align-self:stretch;min-height:1em}" +
+    ".a2ui-field{display:flex;flex-direction:column;gap:4px;font-size:13px}" +
+    ".a2ui-label{font-size:12.5px;color:var(--muted);font-weight:600}" +
+    ".a2ui-input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:14px}" +
+    ".a2ui-check{display:flex;align-items:center;gap:6px;font-size:13.5px}" +
+    ".a2ui-choice{display:flex;flex-direction:column;gap:4px}" +
+    ".a2ui-slider{width:100%}" +
+    ".a2ui-tabs{display:flex;flex-direction:column;gap:6px}" +
+    ".a2ui-tabbar{display:flex;gap:6px;flex-wrap:wrap}" +
+    ".a2ui-tab{font:inherit;font-size:13px;padding:5px 9px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--fg);cursor:pointer}" +
+    ".a2ui-tab[aria-selected=\"true\"]{background:var(--accent);color:var(--accent-fg);border-color:transparent}" +
+    ".a2ui-tabbody{display:flex;flex-direction:column;gap:6px}"
 
   function el(tag, cls, attrs) {
     var n = document.createElement(tag);
@@ -341,6 +371,9 @@
   closeBtn.textContent = "×";
   head.appendChild(title);
   head.appendChild(closeBtn);
+  var disclosure = el("div", "disclosure");
+  disclosure.hidden = true;
+  var SURF = typeof globalThis !== "undefined" ? globalThis.NonAgenticWebchatSurface : null;
 
   /* The list is rebuilt on every render, so it is not live itself; `live` announces each new message once. */
   var list = el("div", "list", { role: "log", "aria-live": "off", "aria-label": "Messages", tabindex: "0" });
@@ -397,6 +430,7 @@
   form.appendChild(sendBtn);
 
   panel.appendChild(head);
+  panel.appendChild(disclosure);
   panel.appendChild(list);
   panel.appendChild(signBox);
   panel.appendChild(tsBox);
@@ -826,10 +860,32 @@
     return lum > 0.4 ? "#0d1020" : "#ffffff";
   }
 
+  var LOCALE = (function () {
+    var l = (document.documentElement && document.documentElement.getAttribute("lang")) || script.getAttribute("data-lang") || "en";
+    return String(l).toLowerCase().split("-")[0];
+  })();
+  var DISCLOSURES = {
+    en: "You are chatting with an AI assistant. Ask for a person at any time.",
+    nl: "U chat met een AI-assistent. Vraag op elk moment om een medewerker.",
+    de: "Sie chatten mit einem KI-Assistenten. Sie können jederzeit nach einer Person fragen.",
+    fr: "Vous dialoguez avec un assistant IA. Demandez une personne à tout moment.",
+    es: "Estás hablando con un asistente de IA. Pide una persona en cualquier momento.",
+    pl: "Rozmawiasz z asystentem AI. W każdej chwili możesz poprosić o osobę.",
+    ar: "أنت تتحدث مع مساعد ذكاء اصطناعي. اطلب التحدث مع شخص في أي وقت.",
+    he: "אתה משוחח עם עוזר בינה מלאכותית. אפשר לבקש אדם בכל רגע.",
+    zh: "您正在与 AI 助手对话。您可以随时要求转接人工。",
+    ru: "Вы общаетесь с ИИ-ассистентом. В любой момент можно попросить сотрудника."
+  };
   function applyDisplay() {
     var d = state.display || {};
     title.textContent = d.title || "Chat with us";
     panel.setAttribute("aria-label", d.title || "Chat with us");
+    panel.setAttribute("lang", LOCALE);
+    var rtl = LOCALE === "ar" || LOCALE === "he";
+    root.setAttribute("dir", rtl ? "rtl" : "ltr");
+    var disc = typeof d.disclosure === "string" && d.disclosure.trim() ? d.disclosure.trim() : DISCLOSURES[LOCALE] || DISCLOSURES.en;
+    disclosure.textContent = disc;
+    disclosure.hidden = !disc;
     if (d.colour) {
       var fg = onColour(d.colour);
       root.style.setProperty("--accent", d.colour);
@@ -888,6 +944,22 @@
       list.appendChild(b);
       if (refs.length) b.appendChild(filesBox(refs, m.role));
       if (m.role === "assistant" && m.citations && m.citations.length) list.appendChild(sourcesBox(m.citations));
+    }
+    if (SURF && state.surfaces) {
+      for (var sid in state.surfaces) {
+        if (Object.prototype.hasOwnProperty.call(state.surfaces, sid)) {
+          var sbox = el("div", "surface");
+          sbox.setAttribute("data-surface-id", sid);
+          list.appendChild(sbox);
+          try {
+            SURF.render(document, sbox, sid, state.surfaces[sid], {
+              onAction: handleSurfaceAction
+            });
+          } catch (e) {
+            /* a malformed surface never breaks the chat */
+          }
+        }
+      }
     }
     var last = state.messages[state.messages.length - 1];
     if (last && last.csat && state.csat) list.appendChild(csatButtons());
@@ -1108,9 +1180,16 @@
     } catch (err) {
       d = null;
     }
+    if (d && d.kind === "surface" && Array.isArray(d.surface)) {
+      if (SURF && SURF.applyEnvelopes(state.surfaces, d.surface)) {
+        save();
+        render();
+      }
+      return;
+    }
     var files = d ? cleanRefs(d.attachments) : [];
     if (!d || typeof d.text !== "string" || (!d.text && !files.length)) return;
-    if (typeof d.id === "string") {
+    if (typeof d.id === "string" && d.id) {
       if (seen[d.id]) return;
       seen[d.id] = true;
     }
@@ -1310,6 +1389,7 @@
     state.conv = null;
     state.token = null;
     state.messages = [];
+    state.surfaces = {};
     state.pending = null;
     state.identified = false;
     state.name = null;
@@ -1647,6 +1727,112 @@
     if (!failure) drainQueued();
   }
 
+  /* One POST of a rendered card's action; the edge validates it against this conversation's stored surface and
+     runs the turn with the action's typed context (A2UI 1.0). */
+  async function postAction(action, id, retried) {
+    var f = await ensureSession();
+    if (f) return { failure: f };
+    var res;
+    try {
+      res = await fetch(API, {
+        method: "POST",
+        mode: "cors",
+        credentials: "omit",
+        headers: { "content-type": "application/json", authorization: "Bearer " + state.session },
+        body: JSON.stringify({
+          widget_key: key,
+          visitor_id: state.visitor,
+          messages: [],
+          stream: true,
+          conversation_id: state.conv || undefined,
+          token: state.token || undefined,
+          message_id: id,
+          action: action
+        })
+      });
+    } catch (e) {
+      return { failure: { code: "network", status: 0 } };
+    }
+    if (res.status === 401 && !retried) {
+      state.session = null;
+      state.conv = null;
+      state.token = null;
+      closeEvents();
+      save();
+      return postAction(action, id, true);
+    }
+    return { res: res };
+  }
+
+  function handleSurfaceAction(ev) {
+    if (!ev || typeof ev.name !== "string" || !ev.name) return;
+    if (busy) return;
+    var action = {
+      surfaceId: ev.surfaceId,
+      name: ev.name,
+      sourceComponentId: ev.sourceComponentId,
+      context: ev.context && typeof ev.context === "object" ? ev.context : {},
+      timestamp: new Date().toISOString()
+    };
+    if (typeof ev.userMessage === "string" && ev.userMessage) action.userMessage = ev.userMessage;
+    var id = messageId();
+    setStatus("");
+    setBusy(true);
+    (async function () {
+      var answerText = "";
+      var citations = [];
+      var csat = false;
+      var failure = null;
+      var duplicate = false;
+      var handled = false;
+      var sent = await postAction(action, id, false);
+      try {
+        var res = sent.res;
+        if (sent.failure) {
+          failure = sent.failure;
+        } else if (!res.ok) {
+          failure = await failureOf(res);
+        } else if ((res.headers.get("content-type") || "").indexOf("application/json") === 0) {
+          var r = await res.json();
+          if (r && r.conversation_id && r.token) {
+            state.conv = r.conversation_id;
+            state.token = r.token;
+          }
+          if (r && typeof r.text === "string" && r.text) answerText = r.text;
+          if (r && Array.isArray(r.citations)) citations = r.citations;
+          csat = !!(r && r.kind === "csat_request");
+          duplicate = !!(r && r.status === "duplicate");
+          handled = true;
+        } else {
+          var outcome = await readStream(res, function (delta) {
+            answerText += delta;
+            scrollDown();
+          });
+          if (outcome.error) failure = { code: outcome.error, status: 200 };
+          else if (Array.isArray(outcome.citations)) citations = outcome.citations;
+        }
+      } catch (e) {
+        failure = { code: "network", status: 0 };
+      }
+      setBusy(false);
+      save();
+      if (failure) {
+        setStatus(messageFor(failure.code, failure.status));
+        if (!transient(failure)) render();
+        /* keep the card: an action failure is shown as a status line, never as a fake answer */
+        if (failure.code === "unknown_surface_action" || failure.code === "a2ui_action_malformed") {
+          state.surfaces = {};
+          render();
+        }
+        return;
+      }
+      if (answerText) receive(answerText, csat, undefined, undefined, citations);
+      else render();
+      if (duplicate) resume();
+      else openEvents();
+    })();
+  }
+
   // ---- events ---------------------------------------------------------------------------------------------------
   launcher.addEventListener("click", function () {
     setOpen(panel.hidden);
@@ -1679,14 +1865,66 @@
     send();
   });
 
-  /* The host's own object (it may hold `identity`) gains `reset`. */
+  /* The host's own object (it may hold `identity`) gains `reset` and the open/close controls; any host element
+     with `[data-open-chat]` or the legacy `.cb-open` class opens the chat. */
+  var hostHandlers = {};
+  function emitHost(name) {
+    var fns = hostHandlers[name];
+    if (!fns) return;
+    for (var i = 0; i < fns.length; i++) {
+      try {
+        fns[i]();
+      } catch (e) {
+        /* a host callback never breaks the widget */
+      }
+    }
+  }
   try {
     var cfg = window.nonagenticChat;
     if (!cfg || typeof cfg !== "object") cfg = window.nonagenticChat = {};
     cfg.reset = reset;
+    cfg.open = function () {
+      setOpen(true);
+    };
+    cfg.close = function () {
+      setOpen(false);
+    };
+    cfg.toggle = function () {
+      setOpen(panel.hidden);
+    };
+    cfg.on = function (name, fn) {
+      if (typeof name !== "string" || typeof fn !== "function") return;
+      if (!hostHandlers[name]) hostHandlers[name] = [];
+      hostHandlers[name].push(fn);
+    };
+    cfg.off = function (name, fn) {
+      var fns = hostHandlers[name];
+      if (!fns) return;
+      hostHandlers[name] = fns.filter(function (f) {
+        return f !== fn;
+      });
+    };
   } catch (e) {
-    /* a frozen host object: the widget still works without reset */
+    /* a frozen host object: the widget still works without the host API */
   }
+  document.addEventListener(
+    "click",
+    function (e) {
+      var t = e.target;
+      if (!t || typeof t.closest !== "function") return;
+      var opener = t.closest("[data-open-chat], .cb-open");
+      if (!opener) return;
+      e.preventDefault();
+      setOpen(true);
+    },
+    false
+  );
+  var origSetOpen = setOpen;
+  setOpen = function (open, quiet) {
+    var before = panel.hidden;
+    origSetOpen(open, quiet);
+    if (before !== panel.hidden) emitHost(panel.hidden ? "close" : "open");
+  };
 
   function mount() {
     document.body.appendChild(host);
