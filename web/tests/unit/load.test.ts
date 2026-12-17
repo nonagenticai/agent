@@ -44,7 +44,9 @@ describe('guard()', () => {
 			throw new ApiError(403, 'forbidden', 'forbidden', { missing_role: 'job_designer' });
 		}, 'Saved.');
 		expect(ok).toBe(false);
-		expect(toastState.msg).toBe('Needs the Job designer role. Ask a tenant admin for it.');
+		expect(toastState.msg).toBe(
+			'Needs the Job designer role. Ask a tenant admin to grant you the Job designer role.',
+		);
 	});
 	it('resolves false on an unreachable API and on other errors', async () => {
 		expect(

@@ -6,7 +6,7 @@
 	import '$lib/phone-stack.css';
 	import { onMount, tick } from 'svelte';
 	import { page } from '$app/state';
-	import { api, guardOutcome } from '$lib/app.svelte';
+	import { api, app, guardOutcome } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFn, isSuperAdmin, writeAttrs, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -40,8 +40,11 @@
 		CUT_LABEL,
 		ROLE_LABEL,
 		cutLink,
+		initialSelection,
 		perCall,
 		procedureCheck,
+		roleConfigKind,
+		roleConfigText,
 		stepsUsing,
 		type CutLink,
 	} from '$lib/ontology/toolsetsJ8';
@@ -50,11 +53,17 @@
 	import MatrixJ8 from './MatrixJ8.svelte';
 	import FunnelJ8 from './FunnelJ8.svelte';
 
-	const job = $derived(page.params.job ?? 'customer_care_agent');
+	const job = $derived(page.params.job || app.job);
 	const jobBase = $derived(`/admin/jobs/${encodeURIComponent(job)}`);
 	let env = $state<string>('prod');
 	let role = $state<AgentRoleKey>('procedure');
-	let activity = $state('support:start_return');
+	let activity = $state('');
+	const roleOrder = (r: AgentRoleKey) =>
+		r === 'assistant'
+			? 'Assistant settings'
+			: r === 'procedure'
+				? 'Procedure toolset'
+				: `View ${ROLE_LABEL[r].toLowerCase()}`;
 	let widenError = $state<string | null>(null);
 	let busy = $state(false);
 	/** D54: draft keys of unpublished narrowings (`narrow:role:activity:op`). */
@@ -73,9 +82,21 @@
 	onMount(async () => {
 		await res.refresh();
 		const v = res.value;
-		if (v.state === 'ok' && !v.data.meta.activities.some((a) => a.key === activity))
-			activity = v.data.meta.activities[0]?.key ?? '';
+		if (v.state === 'ok') {
+			const next = initialSelection(v.data.meta, role, activity);
+			role = next.role;
+			activity = next.activity;
+		}
 	});
+
+	async function focusRole(r: AgentRoleKey) {
+		role = r;
+		widenError = null;
+		await tick();
+		const el = document.getElementById('j8-detail');
+		if (el && typeof el.scrollIntoView === 'function')
+			el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+	}
 
 	let lastEnv = 'prod';
 	$effect(() => {
@@ -179,6 +200,65 @@
 		{@const ts = ov.toolsets.find((t) => t.role === role && t.activity === activity)}
 		{@const procTs = ov.toolsets.find((t) => t.role === 'procedure' && t.activity === activity)}
 		{@const procs = ov.procedures.filter((p) => p.activity === activity)}
+
+		<Card
+			title="Agent roles in this job"
+			sub="Four agent runtime roles act on a case. Only the assistant is job-configurable; the other three come from the platform template."
+			cls="flush"
+		>
+			<ul class="j8-roles" data-testid="j8-role-summary">
+				{#each meta.roles as r (r.role)}
+					<li class="j8-rs" class:on={role === r.role} data-role={r.role}>
+						<div class="j8-rs-h">
+							<b>{ROLE_LABEL[r.role]}</b>
+							<Chip
+								text={r.enabled ? 'on' : 'off'}
+								variant={r.enabled ? 'ok' : 'muted'}
+								title={r.enabled_job && r.enabled_platform
+									? 'On for this job and on the platform'
+									: !r.enabled_platform
+										? 'Off on the platform'
+										: 'Off for this job'}
+							/>
+							<Chip text={roleConfigText(r)} variant={roleConfigKind(r) === 'job' ? 'accent' : 'muted'} />
+							{#if role === r.role}<span class="cell-sub">viewing</span>{/if}
+						</div>
+						<p class="j8-rs-note">{r.note}</p>
+						{#if roleConfigKind(r) === 'job'}
+							<p class="j8-rs-cfg" data-testid="j8-role-config-{r.role}">
+								For this job: {r.enabled_job ? 'on' : 'off'} · max tool calls {r.max_tool_calls ??
+									`default (${MAX_TOOL_CALLS})`} · turn budget {r.turn_budget_s ?? 'default (60)'} s ·
+								{r.case_per_thread ? 'one case per thread' : 'one case per conversation'} · prompt
+								{r.system_prompt ? 'custom' : 'default'}
+							</p>
+						{:else}
+							<p class="j8-rs-cfg">
+								{roleConfigText(r)}{#if !r.enabled_platform}{' '}· off on the platform{/if}
+							</p>
+						{/if}
+						<div class="j8-rs-a">
+							<button
+								type="button"
+								class="btn sm"
+								data-testid="j8-open-role-{r.role}"
+								onclick={() => focusRole(r.role)}
+							>
+								{roleOrder(r.role)}
+							</button>
+						</div>
+					</li>
+				{/each}
+			</ul>
+			<p class="j8-explainer" data-testid="j8-role-explainer">
+				<b>Assistant</b> is the only role with per-job settings: on/off, max tool calls per turn, turn budget,
+				prompt and case handling. <b>Procedure</b> tool grants come from each activity’s expected operations;
+				<b>Qualifier</b> and <b>Post-gate</b> grants are set by the platform template. Tool grants for every
+				role can be narrowed per activity below, and operations are routed on
+				<a href="{jobBase}/operations">Operations &amp; routes</a>. {#if !sa}Agent role grants are set by the
+					platform; in your tenant you can narrow per activity, change assistant settings and route
+					operations.{/if}
+			</p>
+		</Card>
 
 		<Card
 			title="Who can call what, per activity"
@@ -332,6 +412,12 @@
 				<Callout kind="info" title="{roleRow.label} is disabled on the platform">
 					The role is defined so its grants can be reviewed, but no agent runs with it: nothing below is
 					callable until the platform enables it.
+				</Callout>
+			{:else if roleRow && !roleRow.configurable}
+				<Callout kind="info" title="{roleRow.label} is platform-derived">
+					Only the assistant has per-job settings. {roleRow.label} follows the platform template
+					{#if roleRow.role === 'procedure'}(its grants are the activity’s expected operations){/if}; in your
+					tenant you can narrow its grants per activity below.
 				</Callout>
 			{/if}
 			{#if act?.hidden}
@@ -553,11 +639,16 @@
 					</tbody>
 				</table>
 			</div>
-			<p class="j8-foot">
-				Adding a tool is never a tenant change: a role grant or an activity's expected operations change only
-				in the template{#if sa}
-					(<a href="/platform/agent-roles">Agent roles</a>,
-					<a href="/platform/operations">Operations catalogue</a>){/if}, and reach this job through a release.
+			<p class="j8-foot" data-testid="j8-foot">
+				{#if sa}
+					Adding a tool is never a tenant change: a role grant or an activity's expected operations change
+					only in the template (<a href="/platform/agent-roles">Agent roles</a>,
+					<a href="/platform/operations">Operations catalogue</a>), and reach this job through a release.
+				{:else}
+					Adding a tool is never a tenant change. Agent role grants are set by the platform; in your tenant
+					you can narrow per activity, change assistant settings and route operations. Changes reach this job
+					through a release.
+				{/if}
 				{#if !canWrite}{writeHint('job_designer')} to narrow or restore.{/if}
 			</p>
 		</Card>
@@ -565,6 +656,52 @@
 </LoadState>
 
 <style>
+	.j8-roles {
+		list-style: none;
+		margin: 0;
+		padding: 12px 14px;
+		display: grid;
+		gap: 8px;
+		grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+	}
+	.j8-rs {
+		display: grid;
+		gap: 4px;
+		align-content: start;
+		padding: 10px 12px;
+		border: 1px solid var(--line-2);
+		border-radius: 8px;
+		background: var(--panel);
+		min-width: 0;
+	}
+	.j8-rs.on {
+		border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+		background: color-mix(in srgb, var(--accent) 5%, var(--panel));
+	}
+	.j8-rs-h {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px 8px;
+		align-items: center;
+	}
+	.j8-rs-note,
+	.j8-rs-cfg {
+		margin: 0;
+		font-size: 12px;
+		color: var(--muted);
+	}
+	.j8-rs-cfg {
+		color: var(--fg);
+	}
+	.j8-rs-a {
+		margin-top: 4px;
+	}
+	.j8-explainer {
+		margin: 10px 0;
+		padding: 0 14px;
+		font-size: 12.5px;
+		color: var(--muted);
+	}
 	.j8-role {
 		display: flex;
 		flex-wrap: wrap;

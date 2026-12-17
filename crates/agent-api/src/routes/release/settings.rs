@@ -58,11 +58,20 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The platform languages a job may serve, in the fixture's order (`LANGUAGE_LABEL`, `types/core.ts`).
-pub const LANGUAGES: [(&str, &str); 4] = [
+/// ISO 639-1 codes; the vocabulary matches the 10 locales the public webchat widget ships. `ar` and `he`
+/// are right-to-left and are supported in display (the widget sets `dir="rtl"`). Keep the order stable:
+/// existing entries stay first and new locales are appended.
+pub const LANGUAGES: [(&str, &str); 10] = [
     ("nl", "Dutch"),
     ("en", "English"),
     ("fr", "French"),
     ("de", "German"),
+    ("es", "Spanish"),
+    ("pl", "Polish"),
+    ("ar", "Arabic"),
+    ("he", "Hebrew"),
+    ("zh", "Chinese"),
+    ("ru", "Russian"),
 ];
 
 /// The longest setting value, in UTF-16 code units (fixture `v.length > 2000`).
@@ -543,6 +552,28 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn all_ten_platform_locales_are_accepted() {
+        let all: Vec<&str> = LANGUAGES.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            all,
+            ["nl", "en", "fr", "de", "es", "pl", "ar", "he", "zh", "ru"]
+        );
+        assert_eq!(
+            normalise_languages(langs(&all)).unwrap(),
+            all.iter().map(|l| l.to_string()).collect::<Vec<_>>()
+        );
+        // trimmed, lower-cased input of a newly added locale
+        assert_eq!(
+            normalise_languages(langs(&[" AR ", "zh"])).unwrap(),
+            langs(&["ar", "zh"])
+        );
+        assert!(matches!(
+            normalise_languages(langs(&["xx"])),
+            Err(ApiError::Unprocessable("unknown_language", _))
+        ));
     }
 
     #[test]
