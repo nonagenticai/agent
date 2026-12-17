@@ -361,6 +361,7 @@ export const ROUTES = {
 	procedures: ['GET /api/jobs/{job}/procedures'],
 	procedureVersions: ['GET /api/jobs/{job}/procedures/{name}'],
 	createProcedureVersion: ['POST /api/jobs/{job}/procedures'],
+	updateProcedureVersion: ['PUT /api/jobs/{job}/procedures/{name}/versions/{v}'],
 	approveProcedure: ['POST /api/jobs/{job}/procedures/{name}/versions/{v}/approve'],
 	setProcedureStatus: ['POST /api/jobs/{job}/procedures/{name}/versions/{v}/status'],
 	jobGates: ['GET /api/jobs/{job}/gates'],

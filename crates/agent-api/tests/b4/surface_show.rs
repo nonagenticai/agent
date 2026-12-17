@@ -68,7 +68,7 @@ async fn world(test: &str) -> (Fx, String, String) {
     let conv = format!("conv-{case}");
     sqlx::query(
         "INSERT INTO conversation (tenant_id, job_id, conversation_id, env, channel, customer_id) \
-         VALUES ($1, $2, $3, 'test', 'staff', 'C-1')",
+         VALUES ($1, $2, $3, 'test', 'web_chat', 'C-1')",
     )
     .bind(t)
     .bind(j)
@@ -254,6 +254,58 @@ async fn a_conversation_that_is_not_a_web_chat_is_refused() {
     assert_eq!(res.outcome_code.as_deref(), Some("unsupported_channel"));
     assert!(stored(&fx, &conv, "licence_estimate").await.is_none());
     assert!(rx.try_recv().is_err(), "nothing was published");
+}
+
+/// A staff test chat (`conversation.channel = 'staff'`, no customer channel ref) can render a surface too: the frame
+/// lands on its own conversation feed as a `message` event with the same `kind:"surface"` shape and a stable id.
+#[tokio::test]
+async fn a_staff_test_chat_surface_is_published_on_the_test_chat_feed() {
+    let (fx, conv, msg) = world("surface-show-staff").await;
+    sqlx::query(
+        "UPDATE conversation SET channel = 'staff' \
+          WHERE tenant_id = $1 AND job_id = $2 AND conversation_id = $3",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(&conv)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "DELETE FROM channel_conversation_refs \
+          WHERE tenant_id = $1 AND job_id = $2 AND conversation_id = $3",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(&conv)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    let (rn, mut rx) = runner(&fx);
+    let res = rn
+        .handle(&call(
+            &fx,
+            &conv,
+            &msg,
+            json!({"template": "licence_estimate", "params": {"seats": 40}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Ok, "{res:?}");
+    assert!(stored(&fx, &conv, "licence_estimate").await.is_some());
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a frame is published")
+        .expect("the hub is live");
+    assert_eq!(frame.event, "message");
+    assert_eq!(frame.conversation_id.as_deref(), Some(conv.as_str()));
+    assert_eq!(frame.data["id"], "srf_licence_estimate");
+    assert_eq!(frame.data["kind"], "surface");
+    assert_eq!(frame.data["conversation_id"], json!(conv));
+    assert_eq!(
+        frame.data["surface"][0]["createSurface"]["surfaceId"],
+        "licence_estimate"
+    );
 }
 
 /// The assistant's tool offer carries the job's templates, so the model can choose one and fill its slots.

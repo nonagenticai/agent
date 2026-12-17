@@ -781,6 +781,12 @@ async fn chat_conversation(
     let attachments =
         super::attachment_settings::for_conversation(&mut tx, &id, &conv.channel).await?;
     tx.commit().await?;
+    // A2UI surfaces the conversation has stored, so a reload of the staff test chat paints the cards again.
+    let surfaces: Vec<Value> = super::surface::load(&st, j.t.tenant, j.job_id, &id)
+        .await?
+        .into_iter()
+        .map(|s| json!({"surfaceId": s.surface_id, "operations": s.operations}))
+        .collect();
     Ok(Json(json!({
         "conversation": {
             "attachments": attachments,
@@ -803,6 +809,7 @@ async fn chat_conversation(
         "initiator_sub": conv.initiator_sub,
         "case_ids": case_ids,
         "csat_request": csat_request,
+        "surfaces": surfaces,
     })))
 }
 
