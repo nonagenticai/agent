@@ -13,8 +13,10 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeAttrs, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
+	import { JOBS_HREF, jobHref, jobScope } from '$lib/scope';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
+	import JobScope from '$lib/ui/JobScope.svelte';
 	import LiveNote from '$lib/release/LiveNote.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Card from '$lib/ui/Card.svelte';
@@ -44,7 +46,10 @@
 
 	const systems = new Resource<Paged<ConnectorInstance>>(() => api().connectorInstances());
 	const catalogue = new Resource<Paged<SystemCatalogueRow>>(() => api().systemCatalogue());
-	const ops = new Resource<JobOperations>(() => api().jobOperations());
+	/** Job fit is job-scoped (`/api/jobs/{job}/operations`): with 0 jobs do not call the empty-job URL. */
+	const ops = new Resource<JobOperations | null>(() =>
+		app.job ? api().jobOperations() : Promise.resolve(null),
+	);
 	onMount(() => {
 		void systems.refresh();
 		void catalogue.refresh();
@@ -56,8 +61,9 @@
 	const opsData = $derived(dataOf(ops));
 	const instances = $derived(dataOf(systems)?.items ?? []);
 	const catalogueRows = $derived(dataOf(catalogue)?.items ?? []);
-	const jobLabel = $derived(app.jobs.find((j) => j.key === app.job)?.label ?? app.job);
-	const routesHref = $derived(`/admin/jobs/${encodeURIComponent(app.job)}/operations`);
+	const job = $derived(jobScope(app.jobs, app.job));
+	const jobLabel = $derived(job.empty ? 'Choose an agent/job' : job.label);
+	const routesHref = $derived(jobHref(app.job, '/operations'));
 	const sysHref = (id: string) => `/admin/connections/systems/${encodeURIComponent(id)}`;
 
 	const fits = $derived<EnvFit[]>(opsData ? [jobFit(opsData, 'prod'), jobFit(opsData, 'test')] : []);
@@ -230,6 +236,10 @@
 	what="Adding a system or storing its credential applies at once (test and production systems are separate); the routes that use a system ride the release."
 />
 
+<div class="row job-scope-bar" data-testid="t10-job-scope">
+	<JobScope />
+</div>
+
 <ol class="t10-model" aria-label="How a system serves a job">
 	<li>
 		<b>Connector template</b>
@@ -254,65 +264,71 @@
 	sub="Every operation the job requires, resolved per environment to the system it is routed to. Ready = routed to a healthy, non-stub system with a green contract test (or served by the agent itself)."
 >
 	{#snippet actions()}
-		<a class="btn sm" href={routesHref}>Change routes</a>
+		{#if !job.empty}<a class="btn sm" href={routesHref}>Change routes</a>{/if}
 	{/snippet}
-	<LoadState resource={ops} empty="This job expects no operations.">
-		{#snippet children(_d)}
-			<div class="t10-lanes" data-testid="job-fit">
-				{#each fits as f (f.env)}
-					{@const bl = blockers(f)}
-					{@const ready = f.required.ok === f.required.total}
-					<section class="t10-lane" data-testid="fit-{f.env}" aria-label="{ENV_TEXT[f.env][0]} readiness">
-						<header>
-							<div>
-								<h3>{ENV_TEXT[f.env][0]}</h3>
-								<span class="muted">{ENV_TEXT[f.env][1]}</span>
-							</div>
-							<Chip text={ready ? 'job can act' : 'blocked'} variant={ready ? 'ok' : 'err'} />
-						</header>
-						<p class="t10-big">
-							<b>{f.required.ok}</b><span>/ {f.required.total}</span>
-							<em>required operations ready</em>
-						</p>
-						<div class="t10-bar" role="img" aria-label="{f.required.ok} of {f.required.total} ready">
-							{#each SEGMENTS as s (s)}
-								{#if f.required[s]}<i class="seg-{s}" style:flex-grow={f.required[s]}></i>{/if}
-							{/each}
-						</div>
-						<ul class="t10-legend">
-							{#each SEGMENTS as s (s)}
-								{#if f.required[s]}<li><i class="seg-{s}"></i>{f.required[s]} {FIT_TEXT[s]}</li>{/if}
-							{/each}
-							<li class="muted">· optional {f.optional.served}/{f.optional.total} served</li>
-						</ul>
-						{#if bl.length === 0}
-							<p class="t10-clear">Nothing blocks the job here.</p>
-						{:else}
-							<ul class="t10-blockers">
-								{#each bl.slice(0, 6) as p (p.pair)}
-									<li>
-										<span class="mono">{p.pair}</span>
-										<Chip
-											text={p.fit === 'missing' && p.rows.every((r) => r.fit !== 'missing' || r.suggested)
-												? 'not routed'
-												: p.fit === 'missing'
-													? 'no system'
-													: FIT_TEXT[p.fit]}
-											variant={FIT_VARIANT[p.fit]}
-										/>
-										<span class="t10-why">{why(p)}</span>
-									</li>
+	{#if job.empty}
+		<div class="empty" data-testid="t10-choose-job">
+			Choose an agent/job to check which connected systems let it act. <a href={JOBS_HREF}>Open Jobs</a>
+		</div>
+	{:else}
+		<LoadState resource={ops} empty="This job expects no operations.">
+			{#snippet children(_d)}
+				<div class="t10-lanes" data-testid="job-fit">
+					{#each fits as f (f.env)}
+						{@const bl = blockers(f)}
+						{@const ready = f.required.ok === f.required.total}
+						<section class="t10-lane" data-testid="fit-{f.env}" aria-label="{ENV_TEXT[f.env][0]} readiness">
+							<header>
+								<div>
+									<h3>{ENV_TEXT[f.env][0]}</h3>
+									<span class="muted">{ENV_TEXT[f.env][1]}</span>
+								</div>
+								<Chip text={ready ? 'job can act' : 'blocked'} variant={ready ? 'ok' : 'err'} />
+							</header>
+							<p class="t10-big">
+								<b>{f.required.ok}</b><span>/ {f.required.total}</span>
+								<em>required operations ready</em>
+							</p>
+							<div class="t10-bar" role="img" aria-label="{f.required.ok} of {f.required.total} ready">
+								{#each SEGMENTS as s (s)}
+									{#if f.required[s]}<i class="seg-{s}" style:flex-grow={f.required[s]}></i>{/if}
 								{/each}
-								{#if bl.length > 6}<li class="muted">
-										+ {bl.length - 6} more on Operations &amp; routes
-									</li>{/if}
+							</div>
+							<ul class="t10-legend">
+								{#each SEGMENTS as s (s)}
+									{#if f.required[s]}<li><i class="seg-{s}"></i>{f.required[s]} {FIT_TEXT[s]}</li>{/if}
+								{/each}
+								<li class="muted">· optional {f.optional.served}/{f.optional.total} served</li>
 							</ul>
-						{/if}
-					</section>
-				{/each}
-			</div>
-		{/snippet}
-	</LoadState>
+							{#if bl.length === 0}
+								<p class="t10-clear">Nothing blocks the job here.</p>
+							{:else}
+								<ul class="t10-blockers">
+									{#each bl.slice(0, 6) as p (p.pair)}
+										<li>
+											<span class="mono">{p.pair}</span>
+											<Chip
+												text={p.fit === 'missing' && p.rows.every((r) => r.fit !== 'missing' || r.suggested)
+													? 'not routed'
+													: p.fit === 'missing'
+														? 'no system'
+														: FIT_TEXT[p.fit]}
+												variant={FIT_VARIANT[p.fit]}
+											/>
+											<span class="t10-why">{why(p)}</span>
+										</li>
+									{/each}
+									{#if bl.length > 6}<li class="muted">
+											+ {bl.length - 6} more on Operations &amp; routes
+										</li>{/if}
+								</ul>
+							{/if}
+						</section>
+					{/each}
+				</div>
+			{/snippet}
+		</LoadState>
+	{/if}
 </Card>
 
 <LoadState resource={systems} empty="No systems yet. Connect one from the catalogue below.">
@@ -392,10 +408,16 @@
 								{/if}
 								<div class="t10-serves">
 									<span class="t10-serves-h">
-										Serves for {jobLabel}{#if served.length}: <b>{req.length}</b> required ·
-											{opt.length} optional{/if}
+										{#if job.empty}
+											Serves for an agent/job
+										{:else}
+											Serves for {jobLabel}{#if served.length}: <b>{req.length}</b> required ·
+												{opt.length} optional{/if}
+										{/if}
 									</span>
-									{#if served.length === 0}
+									{#if job.empty}
+										<span class="muted">Choose an agent/job above to see what this system serves.</span>
+									{:else if served.length === 0}
 										<span class="muted">No operation of this job is routed here.</span>
 									{:else}
 										<span class="t10-ops">
@@ -423,7 +445,9 @@
 
 <Card
 	title="Connect another system"
-	sub="Templates you can connect, ranked by how many of the required operations of {jobLabel} they implement. Drafts may serve test routes only."
+	sub={job.empty
+		? 'Templates you can connect. Choose an agent/job above to rank them by its required operations. Drafts may serve test routes only.'
+		: `Templates you can connect, ranked by how many of the required operations of ${jobLabel} they implement. Drafts may serve test routes only.`}
 	cls="flush"
 >
 	<LoadState resource={catalogue} empty="No templates available.">

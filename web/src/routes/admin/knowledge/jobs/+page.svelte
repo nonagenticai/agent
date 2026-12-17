@@ -18,7 +18,7 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFor, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
-	import { jobPath } from '$lib/scope';
+	import { jobHref, jobScope } from '$lib/scope';
 	import { fmt, sentence } from '$lib/format';
 	import type { Paged } from '$lib/api/types/core';
 	import type {
@@ -49,6 +49,7 @@
 		took,
 	} from '$lib/tenant/ingest-T8';
 	import PageHead from '$lib/ui/PageHead.svelte';
+	import JobScope from '$lib/ui/JobScope.svelte';
 	import LiveNote from '$lib/release/LiveNote.svelte';
 	import Freshness from '$lib/ui/Freshness.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
@@ -254,6 +255,8 @@
 		if (poll) clearTimeout(poll);
 		if (deletePoll) clearTimeout(deletePoll);
 	});
+	const job = $derived(jobScope(app.jobs, app.job));
+	const sourcesHref = $derived(jobHref(app.job, '/sources'));
 	const curStore = $derived(cur ? storeKey(cur.store_id) : '');
 	const retryTitle = (j: IngestJob, ready: boolean) =>
 		!canWrite
@@ -272,11 +275,17 @@
 	{#snippet actions()}
 		<Freshness resource={jobs} />
 		<a class="btn" href="/admin/knowledge/stores">Stores</a>
-		<a class="btn" href={jobPath(app.job, '/sources')}>Sources</a>
+		<a class="btn" href={sourcesHref}>
+			{job.empty ? 'Choose an agent/job' : `Sources for ${job.label}`}
+		</a>
 	{/snippet}
 </PageHead>
 
 <LiveNote what="Ingest jobs are the data plane: retries, cancellations and deletions apply at once." />
+
+<div class="row job-scope-bar" data-testid="t8-job-scope">
+	<JobScope />
+</div>
 
 {#if missing}
 	<Callout kind="gap" title="Job not found">
@@ -458,8 +467,7 @@
 				<div>
 					<dt>From</dt>
 					<dd>
-						{#if cur.source_id}<a href={jobPath(app.job, '/sources')}>source {cur.source_id}</a>{:else}direct
-							upload{/if}
+						{#if cur.source_id}<a href={sourcesHref}>source {cur.source_id}</a>{:else}direct upload{/if}
 					</dd>
 				</div>
 				<div>

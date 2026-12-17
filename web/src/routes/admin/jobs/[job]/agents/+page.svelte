@@ -290,7 +290,7 @@
 					</p>
 					<span class="j23-env-links">
 						<a class="btn sm" href="/chat">Test in test chat</a>
-						<a class="btn sm" href={jobPath(app.job, '/release')}>Review &amp; publish</a>
+						<a class="btn sm" href={jobPath(app.job, '/release')}>Review release</a>
 					</span>
 				</section>
 			</div>
