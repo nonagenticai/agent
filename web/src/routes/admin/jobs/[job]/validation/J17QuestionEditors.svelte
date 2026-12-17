@@ -9,14 +9,18 @@
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { changedFields, draftOf, draftProblem, importProblem, type QuestionDraft } from './questions';
+	import ActivityPicker from './ActivityPicker.svelte';
+	import type { ActivityChoice } from './scenarios';
 
 	let {
 		editing = $bindable(null),
 		importOpen = $bindable(false),
+		activities = [],
 		onchange,
 	}: {
 		editing?: ValidationRow | null;
 		importOpen?: boolean;
+		activities?: ActivityChoice[];
 		onchange: () => void | Promise<void>;
 	} = $props();
 
@@ -99,9 +103,7 @@
 				bind:value={to.reference}
 			/>
 		</div>
-		<div class="field">
-			<label for="vq-e-a">Activity</label><input id="vq-e-a" class="input mono" bind:value={to.activity} />
-		</div>
+		<ActivityPicker id="vq-e-a" bind:value={to.activity} {activities} />
 		{#if problem}<p class="note err-text" role="alert" data-testid="edit-problem">{problem}</p>{/if}
 		<p class="note">
 			Applies to the current and approved cuts; earlier cuts keep the text they were graded on.

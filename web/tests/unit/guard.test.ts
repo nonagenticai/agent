@@ -227,9 +227,11 @@ describe('live-client guard', () => {
 		expect(
 			Object.keys(httpB4Journey((() => Promise.resolve(undefined)) as never, () => 'job')).sort(),
 		).toEqual([
+			'deleteTestCase',
 			'draftHandoverProposal',
 			'handoverFeedback',
 			'handoverPolicy',
+			'renameTestCase',
 			'saveHandoverPolicy',
 			'saveTenantCalendar',
 			'saveTestCase',
@@ -248,6 +250,8 @@ describe('live-client guard', () => {
 			submitCsat: ['POST /api/jobs/{job}/conversations/{id}/csat'],
 			testCases: ['GET /api/jobs/{job}/test-cases'],
 			saveTestCase: ['POST /api/jobs/{job}/test-cases'],
+			renameTestCase: ['PATCH /api/jobs/{job}/test-cases/{id}'],
+			deleteTestCase: ['DELETE /api/jobs/{job}/test-cases/{id}'],
 		});
 		// the proposal draft is live since B8 T7 (the `activity` draft kind): nothing of the handover page is pending
 		expect(ROUTES).toHaveProperty('draftHandoverProposal', [

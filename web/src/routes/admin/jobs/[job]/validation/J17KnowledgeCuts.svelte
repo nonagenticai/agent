@@ -17,15 +17,22 @@
 	import Select from '$lib/ui/Select.svelte';
 	import { journeyUi, when } from '$lib/journey/format';
 	import J17QuestionEditors from './J17QuestionEditors.svelte';
+	import ActivityPicker from './ActivityPicker.svelte';
+	import { verdictCounts } from './questions';
+	import { activityChoices, defaultActivityKey } from './scenarios';
 
 	const res = new Resource(() => api().validationCuts());
+	const journeyRes = new Resource(() => api().jobJourney());
 	let active = $state('');
 	onMount(async () => {
+		void journeyRes.refresh();
 		await res.refresh();
 		const v = res.value;
 		if (v.state === 'ok') active = v.data.items[0]!.release.id;
 	});
 	const base = $derived(`/admin/jobs/${app.job}`);
+	const journeyActivities = $derived(journeyRes.value.state === 'ok' ? journeyRes.value.data.activities : []);
+	const choices = $derived(activityChoices(journeyActivities));
 
 	const REASON: Record<Exclude<RejectReason, null>, string> = {
 		missing_citation: 'missing citation',
@@ -52,10 +59,10 @@
 
 	let rejecting = $state('');
 	let reason = $state<Exclude<RejectReason, null>>('missing_citation');
-	async function verdict(cut: string, row: string, v: 'pass' | 'rejected') {
+	async function verdict(cut: string, row: string, v: 'pass' | 'rejected' | 'pending') {
 		const ok = await guard(
 			() => api().setValidationVerdict(cut, row, v, v === 'rejected' ? reason : null),
-			v === 'pass' ? 'Marked pass.' : `Rejected: ${REASON[reason]}.`,
+			v === 'pass' ? 'Marked pass.' : v === 'rejected' ? `Rejected: ${REASON[reason]}.` : 'Marked pending.',
 		);
 		if (ok) {
 			rejecting = '';
@@ -67,7 +74,11 @@
 	let q = $state('');
 	let exp = $state('');
 	let ref = $state('');
-	let actv = $state('orientation:ask_policy_question');
+	let actv = $state('');
+	function openAdd() {
+		if (!actv.trim()) actv = defaultActivityKey(journeyActivities);
+		addOpen = true;
+	}
 	async function addQuestion() {
 		if (
 			await guard(
@@ -76,7 +87,7 @@
 			)
 		) {
 			addOpen = false;
-			q = exp = ref = '';
+			q = exp = ref = actv = '';
 			await res.refresh();
 		}
 	}
@@ -97,7 +108,6 @@
 			await res.refresh();
 		}
 	}
-	const count = (c: ValidationCut, v: string) => c.rows.filter((r) => r.verdict === v).length;
 </script>
 
 <section class="kq" aria-labelledby="kq-h">
@@ -106,7 +116,9 @@
 			<h2 id="kq-h">Knowledge answers per release</h2>
 			<p class="muted kq-sub">
 				Each release cut answers the same knowledge questions your SMEs signed off. A reply is rejected when
-				its citation is missing or wrong (post-gate F2), or the answer is incorrect.
+				its citation is missing or wrong (post-gate F2), or the answer is incorrect. This release knowledge
+				grid is advisory: grading a cut never blocks approving or applying a release. The release detail’s
+				Validation tab shows the same grid read-only; set verdicts, edit questions and import CSVs here.
 			</p>
 		</div>
 		<div class="row">
@@ -118,19 +130,14 @@
 			>
 				Import CSV
 			</button>
-			<button
-				class="btn"
-				type="button"
-				{...writeAttrs(session, 'job_designer')}
-				onclick={() => (addOpen = true)}
-			>
+			<button class="btn" type="button" {...writeAttrs(session, 'job_designer')} onclick={openAdd}>
 				Add question
 			</button>
 		</div>
 	</div>
 
 	<LiveNote
-		what="Validation questions, gradings and verdicts are test data: they measure a cut, they do not change it."
+		what="Validation questions, gradings and verdicts are test data: they measure a cut, they do not change it. A release manager can set a human verdict — pass, rejected with a reason, or pending — on any graded row."
 	/>
 
 	<LoadState resource={res}>
@@ -141,6 +148,7 @@
 		{/snippet}
 		{#snippet children(page)}
 			{@const cut = page.items.find((c) => c.release.id === active) ?? page.items[0]!}
+			{@const counts = verdictCounts(cut.rows)}
 			<Tabs
 				items={page.items.map(
 					(c) => [c.release.id, `${c.release.id} · ${STATE[c.state]}`] as [string, string],
@@ -150,14 +158,17 @@
 			/>
 			<div class="stack top">
 				<div class="grid g4">
-					<Kpi label="Pass" value={String(count(cut, 'pass'))} note="of {cut.rows.length} questions" />
+					<Kpi label="Pass" value={String(counts.pass)} note="of {cut.rows.length} questions" />
 					<Kpi
 						label="Rejected"
-						value={String(count(cut, 'rejected'))}
-						note="{cut.rows.filter((r) => r.reason === 'missing_citation' || r.reason === 'wrong_citation')
-							.length} for citations"
+						value={String(counts.rejected)}
+						note="{counts.citationRejections} for citations"
 					/>
-					<Kpi label="Not graded" value={String(count(cut, 'pending'))} />
+					<Kpi
+						label="Pending"
+						value={String(counts.pending)}
+						note="not graded yet or awaiting a human verdict"
+					/>
 					<Kpi
 						label="Last run"
 						value={cut.ran_at ? when(cut.ran_at).slice(5) : null}
@@ -165,7 +176,11 @@
 						unavailable={cut.ran_at ? '' : 'never run on this cut'}
 					/>
 				</div>
-				<Card cls="flush" title="Cut {cut.release.id}" sub="bundle {cut.release.hash}">
+				<Card
+					cls="flush"
+					title="Cut {cut.release.id}"
+					sub="bundle {cut.release.hash} · advisory: does not block approving or applying a release"
+				>
 					{#snippet actions()}
 						<button
 							class="btn primary"
@@ -229,12 +244,16 @@
 															? 'err'
 															: 'muted'}"
 												>
-													{r.verdict}
+													{r.verdict === 'pending' ? 'pending' : r.verdict}
 												</span>
 												{#if r.reason}<div class="cell-sub err-text">{REASON[r.reason]}</div>{/if}
-												{#if r.judged_by}<div class="cell-sub">
-														by {r.judged_by === 'judge' ? 'LLM judge' : r.judged_by}
-													</div>{/if}
+												{#if r.judged_by === 'judge'}
+													<div class="cell-sub">set by LLM judge</div>
+												{:else if r.judged_by}
+													<div class="cell-sub">human verdict · {r.judged_by}</div>
+												{:else}
+													<div class="cell-sub">no verdict yet</div>
+												{/if}
 											</td>
 											<td>
 												<div class="row nowrap q-actions" data-testid="question-actions-{r.id}">
@@ -270,48 +289,65 @@
 													{/if}
 												</div>
 												{#if r.response}
-													{#if rejecting === r.id}
-														<div class="stack tight">
-															<Select
-																class="input"
-																ariaLabel="Reject reason"
-																bind:value={reason}
-																options={Object.keys(REASON) as Exclude<RejectReason, null>[]}
-																labelOf={(k) => REASON[k]}
-															/>
-															<div class="row">
+													<div class="verdict-box" data-testid="verdict-actions-{r.id}">
+														{#if rejecting === r.id}
+															<div class="stack tight">
+																<Select
+																	class="input"
+																	ariaLabel="Reject reason"
+																	bind:value={reason}
+																	options={Object.keys(REASON) as Exclude<RejectReason, null>[]}
+																	labelOf={(k) => REASON[k]}
+																/>
+																<div class="row">
+																	<button
+																		class="btn sm danger"
+																		type="button"
+																		{...writeAttrs(session, 'release_manager')}
+																		onclick={() => verdict(cut.release.id, r.id, 'rejected')}
+																	>
+																		Reject
+																	</button>
+																	<button class="btn sm" type="button" onclick={() => (rejecting = '')}>
+																		Cancel
+																	</button>
+																</div>
+															</div>
+														{:else}
+															<div class="cell-sub">Human verdict</div>
+															{#if !canWrite(session, 'release_manager')}
+																<div class="cell-sub">{writeHint('release_manager')}</div>
+															{/if}
+															<div class="row nowrap">
 																<button
-																	class="btn sm danger"
+																	class="btn sm"
 																	type="button"
-																	onclick={() => verdict(cut.release.id, r.id, 'rejected')}
+																	{...writeAttrs(session, 'release_manager')}
+																	onclick={() => verdict(cut.release.id, r.id, 'pass')}
 																>
-																	Reject
+																	Pass
 																</button>
-																<button class="btn sm" type="button" onclick={() => (rejecting = '')}>
-																	Cancel
+																<button
+																	class="btn sm"
+																	type="button"
+																	{...writeAttrs(session, 'release_manager')}
+																	onclick={() => (rejecting = r.id)}
+																>
+																	Reject…
+																</button>
+																<button
+																	class="btn sm"
+																	type="button"
+																	{...writeAttrs(session, 'release_manager')}
+																	onclick={() => verdict(cut.release.id, r.id, 'pending')}
+																>
+																	Pending
 																</button>
 															</div>
-														</div>
-													{:else}
-														<div class="row nowrap">
-															<button
-																class="btn sm"
-																type="button"
-																{...writeAttrs(session, 'release_manager')}
-																onclick={() => verdict(cut.release.id, r.id, 'pass')}
-															>
-																Pass
-															</button>
-															<button
-																class="btn sm"
-																type="button"
-																{...writeAttrs(session, 'release_manager')}
-																onclick={() => (rejecting = r.id)}
-															>
-																Reject…
-															</button>
-														</div>
-													{/if}
+														{/if}
+													</div>
+												{:else}
+													<div class="cell-sub">Run on cut before a verdict can be set.</div>
 												{/if}
 											</td>
 										</tr>
@@ -326,7 +362,7 @@
 	</LoadState>
 </section>
 
-<J17QuestionEditors bind:editing bind:importOpen onchange={() => res.refresh()} />
+<J17QuestionEditors bind:editing bind:importOpen activities={choices} onchange={() => res.refresh()} />
 
 <Drawer bind:open={addOpen} title="Add validation question">
 	<div class="stack">
@@ -343,9 +379,7 @@
 				bind:value={ref}
 			/>
 		</div>
-		<div class="field">
-			<label for="va">Activity</label><input id="va" class="input mono" bind:value={actv} />
-		</div>
+		<ActivityPicker id="va" bind:value={actv} activities={choices} />
 		<p class="note">Added to the current and approved cuts; earlier cuts keep their graded set.</p>
 		<div class="row">
 			<button
@@ -403,6 +437,10 @@
 	}
 	.q-actions {
 		margin-bottom: 6px;
+	}
+	.verdict-box {
+		border-top: 1px solid var(--line-2);
+		padding-top: 6px;
 	}
 	.nowrap {
 		flex-wrap: nowrap;

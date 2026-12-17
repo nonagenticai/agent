@@ -964,6 +964,239 @@ pub async fn add_scenario(
     Ok((id, count))
 }
 
+// ---- F-55: editing and removing a scenario saved from the test chat ------------------------------------------------
+
+/// The body of `PATCH /api/jobs/{job}/validation/scenarios/{activity}/{id}` (F-55): edit one scenario the job
+/// added to the activity's draft card. An absent field keeps its value; at least one must be given.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ScenarioPatch {
+    pub phrasing: Option<String>,
+    pub expected: Option<String>,
+    pub style: Option<String>,
+}
+
+/// The tenant's card row a scenario write lands on, plus its base (template activities) or extension state.
+struct CardTarget<'a> {
+    key: &'a str,
+    row: Option<&'a Row>,
+    extension: bool,
+    target: Option<&'a BaseActivity>,
+}
+
+fn scenario_not_found(activity: &str, id: &str) -> ApiError {
+    ApiError::Missing(
+        "scenario_not_found",
+        format!("No scenario {id} added to {activity}."),
+    )
+}
+
+/// Remove the job's own scenario `id` from `additions`; false when none has that id (platform scenarios are never
+/// stored in `add_scenarios`, so a platform id is simply not found).
+fn without_scenario(additions: &mut Vec<CardScenario>, id: &str) -> bool {
+    let before = additions.len();
+    additions.retain(|s| s.id != id);
+    additions.len() != before
+}
+
+fn parse_style(raw: Option<&str>) -> ApiResult<ScenarioStyle> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("plain") => Ok(ScenarioStyle::Plain),
+        Some("indirect") => Ok(ScenarioStyle::Indirect),
+        Some("nl") => Ok(ScenarioStyle::Nl),
+        Some(other) => Err(invalid_scenario(format!(
+            "A style is plain, indirect or nl (not “{other}”)."
+        ))),
+    }
+}
+
+/// Write the job's `add_scenarios` list back onto the activity's draft card (a tracked draft write, D54). An empty
+/// list drops the field (and the card when nothing else is left), so the activity reverts cleanly to the template's
+/// card. The whole list is validated as the `use_case_card` kind's `scenarios`.
+async fn write_additions(
+    c: &mut PgConnection,
+    reg: &Registry,
+    j: &JobCtx,
+    t: CardTarget<'_>,
+    additions: &[CardScenario],
+    what: String,
+) -> ApiResult<()> {
+    let mut set = Map::new();
+    let mut unset: Vec<String> = Vec::new();
+    if additions.is_empty() {
+        unset.push(ADD_SCENARIOS.to_owned());
+    } else {
+        let value = serde_json::to_value(additions).map_err(|e| {
+            ApiError::Internal(anyhow::anyhow!("a card's scenarios do not serialise: {e}"))
+        })?;
+        if let Err(errors) =
+            validate_fields(Kind::UseCaseCard, &json!({"scenarios": value.clone()}))
+        {
+            return Err(invalid_scenario(format!(
+                "The scenario is not valid: {}",
+                first_error(&errors)
+            )));
+        }
+        set.insert(ADD_SCENARIOS.to_owned(), value);
+    }
+    match (t.extension, t.target) {
+        (true, _) => {
+            let mut item = t.row.map_or_else(Map::new, |r| r.item.clone());
+            apply_card(&mut item, set, &unset);
+            write_activity_row(
+                c,
+                reg,
+                j,
+                t.key,
+                what,
+                ActivityWrite::Extension {
+                    item: Value::Object(item),
+                },
+                None,
+            )
+            .await?;
+        }
+        (false, Some(target)) => {
+            let mut item = t.row.map_or_else(|| only_key(t.key), |r| r.item.clone());
+            apply_card(&mut item, set, &unset);
+            let hash = base_hash(ACTIVITY, &target.item)?;
+            let w = sparse(item, hash);
+            let choice = matches!(w, ActivityWrite::Remove).then_some("reverted");
+            write_activity_row(c, reg, j, t.key, what, w, choice).await?;
+        }
+        (false, None) => return Err(activity_not_found(t.key)),
+    }
+    Ok(())
+}
+
+/// `DELETE /api/jobs/{job}/validation/scenarios/{activity}/{id}` (F-55): remove one scenario the job added to the
+/// activity's draft card (`card.add_scenarios`). Platform scenarios are never in `add_scenarios`, so a platform id
+/// is 404 `scenario_not_found`. Refusals: 404 `activity_not_found` / `scenario_not_found`. Returns how many
+/// scenarios the job still adds to the activity.
+pub async fn remove_scenario(
+    c: &mut PgConnection,
+    reg: &Registry,
+    compiler: &dyn TemplateCompiler,
+    j: &JobCtx,
+    activity: &str,
+    id: &str,
+) -> ApiResult<usize> {
+    let key = activity.trim();
+    let id = id.trim();
+    let st = load(c, reg, compiler, j).await?;
+    let row = st.rows.get(key);
+    let extension = row.is_some_and(|r| r.kind == EXTENSION);
+    let target = st.bases.activity(key);
+    if !extension {
+        if target.is_none() {
+            return Err(activity_not_found(key));
+        }
+        if row.is_some_and(|r| r.kind == TOMBSTONE) {
+            return Err(scenario_not_found(key, id));
+        }
+    }
+    let mut additions = additions_of(row.map(|r| &r.item));
+    if !without_scenario(&mut additions, id) {
+        return Err(scenario_not_found(key, id));
+    }
+    let count = additions.len();
+    let what = format!("deleted scenario {id} on {key}");
+    write_additions(
+        c,
+        reg,
+        j,
+        CardTarget {
+            key,
+            row,
+            extension,
+            target,
+        },
+        &additions,
+        what,
+    )
+    .await?;
+    Ok(count)
+}
+
+/// `PATCH /api/jobs/{job}/validation/scenarios/{activity}/{id}` (F-55): update one scenario the job added to the
+/// activity's draft card (`card.add_scenarios`). Returns `(count, changed fields)`. Refusals: 404
+/// `activity_not_found` / `scenario_not_found`; 422 `invalid_scenario` (nothing to change, empty text, unknown
+/// style, or a value the `use_case_card` kind refuses).
+pub async fn update_scenario(
+    c: &mut PgConnection,
+    reg: &Registry,
+    compiler: &dyn TemplateCompiler,
+    j: &JobCtx,
+    activity: &str,
+    id: &str,
+    patch: ScenarioPatch,
+) -> ApiResult<(usize, Vec<&'static str>)> {
+    let key = activity.trim();
+    let id = id.trim();
+    let st = load(c, reg, compiler, j).await?;
+    let row = st.rows.get(key);
+    let extension = row.is_some_and(|r| r.kind == EXTENSION);
+    let target = st.bases.activity(key);
+    if !extension {
+        if target.is_none() {
+            return Err(activity_not_found(key));
+        }
+        if row.is_some_and(|r| r.kind == TOMBSTONE) {
+            return Err(scenario_not_found(key, id));
+        }
+    }
+    let mut additions = additions_of(row.map(|r| &r.item));
+    let Some(idx) = additions.iter().position(|x| x.id == id) else {
+        return Err(scenario_not_found(key, id));
+    };
+    let mut changed: Vec<&'static str> = Vec::new();
+    if let Some(p) = patch.phrasing {
+        let p = p.trim();
+        if p.is_empty() {
+            return Err(invalid_scenario(
+                "A scenario needs the customer's message and what a correct reply does.",
+            ));
+        }
+        additions[idx].phrasing = p.to_owned();
+        changed.push("phrasing");
+    }
+    if let Some(e) = patch.expected {
+        let e = e.trim();
+        if e.is_empty() {
+            return Err(invalid_scenario(
+                "A scenario needs the customer's message and what a correct reply does.",
+            ));
+        }
+        additions[idx].expected = e.to_owned();
+        changed.push("expected");
+    }
+    if let Some(style) = patch.style {
+        additions[idx].style = parse_style(Some(style.as_str()))?;
+        changed.push("style");
+    }
+    if changed.is_empty() {
+        return Err(invalid_scenario(
+            "Nothing to change: give phrasing, expected or style.",
+        ));
+    }
+    let count = additions.len();
+    let what = format!("updated scenario {id} on {key}");
+    write_additions(
+        c,
+        reg,
+        j,
+        CardTarget {
+            key,
+            row,
+            extension,
+            target,
+        },
+        &additions,
+        what,
+    )
+    .await?;
+    Ok((count, changed))
+}
+
 // ---- B4's draftHandoverProposal (D64) -----------------------------------------------------------------------------------
 
 fn proposal_text<'p>(proposal: &'p Value, field: &str) -> Option<&'p str> {
@@ -1156,6 +1389,32 @@ mod tests {
             next_chat_id(&[sc("chat-1"), sc("chat-2")], &[sc("chat-3")]),
             "chat-4"
         );
+    }
+
+    #[test]
+    fn removing_an_addition_drops_only_that_id_and_frees_its_slot() {
+        let sc = |id: &str| CardScenario {
+            id: id.to_owned(),
+            style: ScenarioStyle::Plain,
+            phrasing: "p".into(),
+            expected: "e".into(),
+            place: None,
+            cites: Vec::new(),
+        };
+        let mut xs = vec![sc("chat-1"), sc("chat-2")];
+        assert!(!without_scenario(&mut xs, "chat-9"));
+        assert!(!without_scenario(&mut xs, "s1"));
+        assert_eq!(xs.len(), 2);
+        assert!(without_scenario(&mut xs, "chat-2"));
+        assert_eq!(
+            xs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["chat-1"]
+        );
+        // after the last addition is removed the next saved scenario may reuse the freed id
+        assert_eq!(next_chat_id(&xs, &[]), "chat-2");
+        assert!(without_scenario(&mut xs, "chat-1"));
+        assert!(xs.is_empty());
+        assert!(!without_scenario(&mut xs, "chat-1"));
     }
 
     #[test]

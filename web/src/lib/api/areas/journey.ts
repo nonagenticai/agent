@@ -23,6 +23,7 @@ import type {
 	ThemeKey,
 	DraftValidation,
 	ChatScenarioInput,
+	ChatScenarioPatch,
 	ChatScenarioSaved,
 	ValidationCut,
 	ValidationVerdict,
@@ -304,6 +305,13 @@ export type JourneyApi = {
 	 *  draft card of the activity (201 `{id, activity, scenarios}`); 404 `activity_not_found`, 409 `activity_hidden`,
 	 *  422 `invalid_scenario`. J17's compiled list shows it at the next read. */
 	saveChatScenario(input: ChatScenarioInput): Promise<ChatScenarioSaved>;
+	/** `PATCH /api/jobs/{job}/validation/scenarios/{activity}/{id}` — F-55: edit one scenario the job added to the
+	 *  activity's draft card (`{id, activity, scenarios}`); 404 `activity_not_found` / `scenario_not_found`, 422
+	 *  `invalid_scenario`. Platform scenarios are read-only (404 `scenario_not_found`). */
+	updateChatScenario(activity: string, id: string, patch: ChatScenarioPatch): Promise<ChatScenarioSaved>;
+	/** `DELETE /api/jobs/{job}/validation/scenarios/{activity}/{id}` — F-55: remove one scenario the job added to the
+	 *  activity's draft card (204); 404 `activity_not_found` / `scenario_not_found`. Platform scenarios stay. */
+	deleteChatScenario(activity: string, id: string): Promise<void>;
 
 	// ---- J18 discovery ----
 	/** `GET /api/jobs/{job}/discovery` — imports, coverage, clusters, shadow mode, tenant generator runs. */

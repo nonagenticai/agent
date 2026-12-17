@@ -12,7 +12,7 @@
 
 <PageHead
 	id="J17"
-	sub="Test the draft before you publish it. Every scenario — an example of how a customer asks for a journey activity — runs against the draft on the Test environment and is compared with what Production answers today. A regression is a scenario that passes live and fails on the draft."
+	sub="Test the draft before you publish it. Two separate checks live here: the draft scenario test (scenarios run on the Test environment; gates Approve on Release) and the per-release knowledge grid (advisory; never blocks approving or applying a release). A regression is a scenario that passes live and fails on the draft."
 />
 
 <DraftBar page="J17" {tick} />
