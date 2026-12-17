@@ -152,6 +152,8 @@ pub enum SectionKind {
     Caller,
     /// A caller's task ([`SystemMessage::with_task`]).
     Task,
+    /// The reply-language instruction ([`SystemMessage::with_locale`]).
+    Locale,
     /// The retrieved passages.
     Passages,
 }
@@ -203,6 +205,33 @@ impl SystemMessage {
                 kind: SectionKind::Task,
                 marker: format!("[task {key}]"),
                 text: text.trim().to_owned(),
+            },
+        );
+        self
+    }
+
+    /// Add the explicit reply-language instruction as `[locale]` (after the task, before the passages) when a locale
+    /// is given: `Reply in <language name>.` The locale is a validated primary language tag; blank/absent adds
+    /// nothing, so every existing prompt stays byte for byte the same.
+    pub fn with_locale(mut self, locale: Option<&str>) -> Self {
+        let Some(locale) = locale.map(str::trim).filter(|l| !l.is_empty()) else {
+            return self;
+        };
+        let at = self
+            .sections
+            .iter()
+            .position(|s| s.kind == SectionKind::Passages)
+            .unwrap_or(self.sections.len());
+        self.sections.insert(
+            at,
+            Section {
+                kind: SectionKind::Locale,
+                marker: "[locale]".to_owned(),
+                text: format!(
+                    "Reply in {} ({}).",
+                    crate::knowledge::kinds::language_name(locale),
+                    locale
+                ),
             },
         );
         self
@@ -1022,5 +1051,58 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn with_locale_adds_an_explicit_reply_language_instruction() {
+        let base = SystemMessage::default().with_task("answer", "Answer.");
+        let de = base.clone().with_locale(Some("de"));
+        assert_eq!(
+            de.content(),
+            "[task answer]\nAnswer.\n\n[locale]\nReply in German (de)."
+        );
+        assert!(
+            de.sections.iter().any(|s| s.kind == SectionKind::Locale),
+            "locale is its own section"
+        );
+        assert!(de.layers().is_empty(), "locale is not a job layer");
+        // absent or blank adds nothing, so existing prompts are byte-for-byte unchanged
+        assert_eq!(base.clone().with_locale(None).content(), base.content());
+        assert_eq!(
+            base.clone().with_locale(Some("  ")).content(),
+            base.content()
+        );
+        let passages = [Passage {
+            cite: "1".into(),
+            text: "Facts.".into(),
+        }];
+        let with_passages = base.with_locale(Some("nl"));
+        assert!(
+            with_passages
+                .sections
+                .iter()
+                .position(|s| s.kind == SectionKind::Locale)
+                .is_some()
+        );
+        let with_real_passages = base_with_passages(&passages).with_locale(Some("nl"));
+        let kinds: Vec<SectionKind> = with_real_passages.sections.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                SectionKind::Task,
+                SectionKind::Locale,
+                SectionKind::Passages
+            ]
+        );
+    }
+
+    fn base_with_passages(passages: &[Passage]) -> SystemMessage {
+        let mut m = SystemMessage::default().with_task("answer", "Answer.");
+        m.sections.push(Section {
+            kind: SectionKind::Passages,
+            marker: "[passages]".into(),
+            text: passages[0].text.clone(),
+        });
+        m
     }
 }
