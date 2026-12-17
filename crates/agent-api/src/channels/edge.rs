@@ -1263,7 +1263,7 @@ mod tests {
     #[test]
     fn the_webchat_timeout_chain_defaults_are_ordered() {
         let backend: Arc<dyn InteractionBackend> = Arc::new(crate::interaction::Unconfigured);
-        let st = EdgeState::new(Arc::new(Registry::default()), backend);
+        let st = EdgeState::new(Registry::default(), backend);
         assert_eq!(st.answer_deadline, DEFAULT_ANSWER_DEADLINE);
         assert_eq!(DEFAULT_ANSWER_DEADLINE, Duration::from_secs(120));
         assert!(
