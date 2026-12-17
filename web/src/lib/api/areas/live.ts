@@ -44,6 +44,16 @@ export type LiveApi = ConsoleApi & {
 	 */
 	saveTestCase(input: { conversation_id: string; title: string }): Promise<TestCase>;
 	/**
+	 * `PATCH /api/jobs/{job}/test-cases/{id}` `{title}` (job_designer) — rename a saved test case (200 `TestCase`);
+	 * 404 `test_case_not_found`, 422 `title_required` / `title_too_long`.
+	 */
+	renameTestCase(id: string, title: string): Promise<TestCase>;
+	/**
+	 * `DELETE /api/jobs/{job}/test-cases/{id}` (job_designer) — remove a saved test case (204); 404
+	 * `test_case_not_found`. The test conversation stays.
+	 */
+	deleteTestCase(id: string): Promise<void>;
+	/**
 	 * `POST /api/jobs/{job}/conversations/{id}/csat` `{case_id, rating}` (any member; B4 T16b, F-13) — the
 	 * customer's 1–5 rating of a resolved case, once. Answers the conversation's latest request (`csat_request`).
 	 * 404 `conversation_not_found` / `csat_not_requested`, 409 `csat_answered` / `csat_expired`, 422 `invalid_rating`.

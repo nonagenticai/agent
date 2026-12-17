@@ -23,7 +23,9 @@ export type B4JourneyMethod =
 	| 'submitCsat'
 	// T18: saved test cases (D54 TEST step)
 	| 'testCases'
-	| 'saveTestCase';
+	| 'saveTestCase'
+	| 'renameTestCase'
+	| 'deleteTestCase';
 
 /** A list answer as a page: `[…]` or `{items, next}`. */
 function pageOf<T>(raw: unknown): Paged<T> {
@@ -73,5 +75,10 @@ export function httpB4Journey(req: Req, job: () => string): Pick<Api, B4JourneyM
 			req<TestCase>('POST', `/api/jobs/${j()}/test-cases`, {
 				body: { conversation_id: input.conversation_id, title: input.title },
 			}),
+		renameTestCase: (id, title) =>
+			req<TestCase>('PATCH', `/api/jobs/${j()}/test-cases/${seg(id)}`, { body: { title } }),
+		deleteTestCase: async (id) => {
+			await req<void>('DELETE', `/api/jobs/${j()}/test-cases/${seg(id)}`);
+		},
 	};
 }
