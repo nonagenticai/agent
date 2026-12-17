@@ -139,6 +139,10 @@ export const ROUTES = {
 	interact: ['POST /api/jobs/{job}/interactions'],
 	voiceTurn: ['POST /api/jobs/{job}/voice/turns'],
 	webhookSecret: ['GET /api/jobs/{job}/interactions/webhook-secret'],
+	// ---- surface templates (web presence A2UI authoring)
+	surfaceTemplates: ['GET /api/jobs/{job}/surface-templates'],
+	saveSurfaceTemplate: ['PUT /api/jobs/{job}/surface-templates/{key}'],
+	deleteSurfaceTemplate: ['DELETE /api/jobs/{job}/surface-templates/{key}'],
 	// ---- B2 drafts + releases (plan §4, 37 methods; `http/b2.ts`)
 	releaseTarget: ['GET /api/jobs/{job}/target'],
 	saveReleaseTarget: ['PUT /api/jobs/{job}/target'],

@@ -7,9 +7,9 @@ import { PAGES, PAGE_IDS, routesOf } from '../../src/lib/pages';
 const fileOf = (route: string) => `src/routes${route}/+page.svelte`;
 
 describe('page registry covers spec 14 §2', () => {
-	it('has exactly the 61 page ids of spec 14 §2 (L3, demo data, is gone) plus T14 (Company, D124), T15 (Identity procedures, A3), L4 (Talk to a job), L5 (Support) and P21 (Industries), each once', () => {
+	it('has exactly the 61 page ids of spec 14 §2 (L3, demo data, is gone) plus T14 (Company, D124), T15 (Identity procedures, A3), L4 (Talk to a job), L5 (Support), P21 (Industries) and J27 (Surface templates), each once', () => {
 		const ids = PAGES.map((p) => p.id);
-		expect(PAGE_IDS).toHaveLength(66);
+		expect(PAGE_IDS).toHaveLength(67);
 		expect(new Set(ids).size).toBe(ids.length);
 		expect([...ids].sort()).toEqual([...PAGE_IDS].sort());
 	});
