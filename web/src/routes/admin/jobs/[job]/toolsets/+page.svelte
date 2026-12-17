@@ -593,7 +593,7 @@
 			{#snippet actions()}
 				<a class="btn sm" href="{jobBase}/refinements">Refinements</a>
 				<a class="btn sm" href="/chat">Test in test chat</a>
-				<a class="btn sm" href="{jobBase}/release">Review &amp; publish</a>
+				<a class="btn sm" href="{jobBase}/release">Review release</a>
 			{/snippet}
 			<div class="tbl-wrap ph-stack">
 				<table class="tbl dense">

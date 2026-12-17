@@ -10,9 +10,11 @@
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFn, writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
+	import { JOBS_HREF, jobHref, jobScope } from '$lib/scope';
 	import type { PlatformExclusion } from '$lib/api/types/tenant';
 	import type { PlatformPack } from '$lib/api/types/ontology';
 	import PageHead from '$lib/ui/PageHead.svelte';
+	import JobScope from '$lib/ui/JobScope.svelte';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Freshness from '$lib/ui/Freshness.svelte';
 	import Card from '$lib/ui/Card.svelte';
@@ -34,6 +36,8 @@
 	const refresh = () => Promise.all([res.refresh(), packs.refresh()]);
 	onMount(() => void refresh());
 	const canWrite = $derived(canWriteFn(session, 'knowledge_manager'));
+	const job = $derived(jobScope(app.jobs, app.job));
+	const kindsHref = $derived(jobHref(app.job, '/knowledge-kinds'));
 
 	/** The listing grouped by family, newest version first within a key. */
 	const families = $derived.by(() => {
@@ -98,10 +102,19 @@
 	{/snippet}
 </PageHead>
 
+<div class="row job-scope-bar" data-testid="pk-job-scope">
+	<JobScope />
+</div>
+
 <Callout kind="info" title="Changes here are live on save">
 	An exclusion applies to every job of this tenant at once — it is not a draft change and needs no release. To
-	leave one pack out of one job only, hide it on
-	<a href="/admin/jobs/{app.job}/knowledge-kinds">that job's Knowledge kinds page</a>.
+	leave one pack out of one job only,
+	{#if job.empty}
+		first <a href={JOBS_HREF}>choose or create an agent/job</a>, then hide it on that job's Knowledge kinds
+		page.
+	{:else}
+		hide it on <a href={kindsHref}>{job.label}'s Knowledge kinds page</a>.
+	{/if}
 </Callout>
 
 <div class="pk-grid">

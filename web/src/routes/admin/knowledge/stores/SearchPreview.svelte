@@ -5,6 +5,7 @@
 	// can be promoted to a golden question on the eval page.
 	import { onMount } from 'svelte';
 	import { api, app } from '$lib/app.svelte';
+	import { JOBS_HREF, jobScope } from '$lib/scope';
 	import { fmt, pages } from '$lib/format';
 	import type { KnowledgeHit, KnowledgeQueryResult, KnowledgeStore } from '$lib/api/types/tenant';
 	import { errText } from '$lib/tenant/ui';
@@ -27,8 +28,15 @@
 	let kinds = $state<KnowledgeKindRow[] | null>(null);
 	let kindKey = $state('');
 	let kindsErr = $state('');
+	const job = $derived(jobScope(app.jobs, app.job));
+	const jobLabel = $derived(job.empty ? '' : job.label);
 	async function loadKinds() {
 		if (kinds) return;
+		if (job.empty) {
+			kinds = [];
+			kindsErr = '';
+			return;
+		}
 		kindsErr = '';
 		try {
 			kinds = (await api().knowledgeKinds()).rows;
@@ -52,6 +60,7 @@
 	let running = $state(false);
 
 	async function search() {
+		if (scope === 'kind' && (!app.job || !kindKey)) return;
 		running = true;
 		queryErr = '';
 		result = null;
@@ -123,39 +132,45 @@
 			/>
 		</div>
 		{#if scope === 'kind'}
-			<label class="field">
-				<span class="label">Kind of {app.job}</span>
-				<!-- empty value used to read "Loading kinds…" / "Kinds failed to load" / "Pick a kind…" -->
-				<Select
-					class="input"
-					ariaLabel="Knowledge kind"
-					options={(kinds ?? []).map((k) => `${k.stage}|${k.kind}`)}
-					labelOf={(id) => {
-						const k = kinds?.find((x) => `${x.stage}|${x.kind}` === id);
-						return k
-							? `${k.stage} · ${k.kind}${k.packs?.length ? ` (+${k.packs.length} pack${k.packs.length === 1 ? '' : 's'})` : ''}`
-							: id;
-					}}
-					bind:value={kindKey}
-					required
-				/>
-				{#if kindsErr}
-					<span class="err small" role="alert">
-						{kindsErr}
-						<button
-							class="btn sm"
-							type="button"
-							onclick={() => {
-								kinds = null;
-								kindsErr = '';
-								void loadKinds();
-							}}
-						>
-							Retry
-						</button>
-					</span>
-				{/if}
-			</label>
+			{#if job.empty}
+				<div class="empty" data-testid="sp-choose-job">
+					Choose an agent/job to search a knowledge kind — <a href={JOBS_HREF}>Open Jobs</a>
+				</div>
+			{:else}
+				<label class="field">
+					<span class="label">Kind of {jobLabel}</span>
+					<!-- empty value used to read "Loading kinds…" / "Kinds failed to load" / "Pick a kind…" -->
+					<Select
+						class="input"
+						ariaLabel="Knowledge kind"
+						options={(kinds ?? []).map((k) => `${k.stage}|${k.kind}`)}
+						labelOf={(id) => {
+							const k = kinds?.find((x) => `${x.stage}|${x.kind}` === id);
+							return k
+								? `${k.stage} · ${k.kind}${k.packs?.length ? ` (+${k.packs.length} pack${k.packs.length === 1 ? '' : 's'})` : ''}`
+								: id;
+						}}
+						bind:value={kindKey}
+						required
+					/>
+					{#if kindsErr}
+						<span class="err small" role="alert">
+							{kindsErr}
+							<button
+								class="btn sm"
+								type="button"
+								onclick={() => {
+									kinds = null;
+									kindsErr = '';
+									void loadKinds();
+								}}
+							>
+								Retry
+							</button>
+						</span>
+					{/if}
+				</label>
+			{/if}
 		{:else if needRoot}
 			<label class="field">
 				<span class="label">Store tree</span>
@@ -220,7 +235,10 @@
 		<button
 			class="btn primary"
 			type="submit"
-			disabled={running || !q.trim() || (scope === 'tree' && needRoot && !root)}
+			disabled={running ||
+				!q.trim() ||
+				(scope === 'tree' && needRoot && !root) ||
+				(scope === 'kind' && (job.empty || !kindKey))}
 		>
 			{running ? 'Searching…' : 'Search'}
 		</button>

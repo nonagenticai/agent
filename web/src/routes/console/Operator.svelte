@@ -400,7 +400,7 @@
 					<p class="l1-draftnote">
 						This staff test chat runs the job's <b>draft</b>{draft
 							? ` (${draft.count} unpublished change${draft.count === 1 ? '' : 's'})`
-							: ''}, not the live release. <a href={releaseHref}>Review &amp; publish</a>
+							: ''}, not the live release. <a href={releaseHref}>Review release</a>
 					</p>
 				{/if}
 
