@@ -1,1 +1,416 @@
-//! Slice S2 tests: ja-files.1, ja-files.2.
+//! Slice S2 tests: ja-files.1, ja-files.2 (DESIGN.md §6).
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use agent_api::connectors::transport::Transport;
+use agent_api::netguard::Policy;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::common;
+use crate::common::strata_fake::{self, lock};
+use crate::common::{insert_tenant, insert_user, person, send};
+
+const BOUNDARY: &str = "ja-files-boundary-1";
+
+type Field<'a> = (&'a str, Option<&'a str>, Vec<u8>);
+
+fn form(fields: &[Field<'_>]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for (name, file, data) in fields {
+        b.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+        match file {
+            Some(f) => b.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            ),
+            None => b.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+            ),
+        }
+        b.extend_from_slice(data);
+        b.extend_from_slice(b"\r\n");
+    }
+    b.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    b
+}
+
+fn file<'a>(name: &'a str, data: &[u8]) -> Field<'a> {
+    ("file", Some(name), data.to_vec())
+}
+
+fn upload_req(uri: &str, token: &str, fields: &[Field<'_>]) -> Request<Body> {
+    Request::post(uri)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(form(fields)))
+        .unwrap()
+}
+
+async fn insert_session(
+    e: &common::TestEnv,
+    tenant: Uuid,
+    created_by: &str,
+    leaf_store_id: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO authoring_session (tenant_id, id, created_by, title, scope, leaf_store_id) \
+         VALUES ($1, $2, $3, 'files', 'create', $4)",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(created_by)
+    .bind(leaf_store_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    id
+}
+
+/// A `knowledge_store` leaf of `tenant` (bound when `strata_store_id` is set); its id.
+async fn insert_leaf(
+    e: &common::TestEnv,
+    tenant: Uuid,
+    key: &str,
+    strata_store_id: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO knowledge_store (tenant_id, id, key, label, parent_id, kind, strata_store_id, region, \
+                                     updated_by) \
+         VALUES ($1, $2, $3, $3, NULL, 'leaf', $4, 'eu', 'test')",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(key)
+    .bind(strata_store_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    id
+}
+
+/// The provider keyring environment (the provider secret is sealed with `p1`).
+fn with_keys(vars: &mut HashMap<String, String>) {
+    let key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    vars.insert(
+        "PROVIDER_SECRET_KEYS".to_string(),
+        format!(r#"{{"p1":"{key}"}}"#),
+    );
+    vars.insert("PROVIDER_SECRET_KEY_CURRENT".to_string(), "p1".to_string());
+}
+
+struct LlmFake {
+    calls: AtomicUsize,
+}
+
+async fn llm_chat(State(f): State<Arc<LlmFake>>, Json(_body): Json<Value>) -> Json<Value> {
+    f.calls.fetch_add(1, Ordering::SeqCst);
+    let content = json!({
+        "reply": "ok", "tool_calls": [], "questions": [], "complete": false
+    })
+    .to_string();
+    Json(json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+    }))
+}
+
+async fn llm_models() -> Json<Value> {
+    Json(json!({"data": [{"id": "gpt-4.1"}]}))
+}
+
+/// ja-files.1: a .pptx chat upload is accepted, creates a strata_ingest job for the session's leaf
+/// store (fake strata captures the multipart POST), and the existing 7-type knowledge upload route
+/// still refuses .pptx with 415 `unsupported_type`.
+#[tokio::test]
+async fn ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses() {
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| fake.env(&[tenant], v)).await;
+    insert_tenant(&e.owner, tenant, &format!("Files 1 {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+
+    let strata_store_id = Uuid::new_v4();
+    let store_id = insert_leaf(&e, tenant, "authoring_files", Some(strata_store_id)).await;
+    let session_id = insert_session(&e, tenant, &sub, Some(store_id)).await;
+
+    let req = upload_req(
+        &format!("/api/authoring/sessions/{session_id}/attachments"),
+        &admin,
+        &[file("deck.pptx", b"PK\x03\x04fake deck")],
+    );
+    let (s, b) = send(&e.app, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let arts = b["artifacts"].as_array().expect("artifacts array");
+    assert_eq!(arts.len(), 1, "{b}");
+    let a = &arts[0];
+    assert_eq!(a["file_name"], json!("deck.pptx"));
+    assert_eq!(a["ext"], json!("pptx"));
+    assert_eq!(a["state"], json!("ingesting"));
+    assert_eq!(a["leaf_store_id"], json!(store_id));
+    let job_id = a["strata_ingest_job_id"]
+        .as_str()
+        .expect("strata ingest job id set")
+        .to_string();
+    assert!(Uuid::parse_str(&job_id).is_ok(), "{job_id}");
+    let artifact_id: Uuid = a["id"].as_str().unwrap().parse().unwrap();
+
+    // the row was persisted as ingesting with the ingest job id
+    let (state, db_job, db_leaf): (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT state, strata_ingest_job_id, leaf_store_id FROM authoring_artifact \
+          WHERE session_id = $1 AND id = $2",
+    )
+    .bind(session_id)
+    .bind(artifact_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "ingesting");
+    assert_eq!(db_job.unwrap().to_string(), job_id);
+    assert_eq!(db_leaf, Some(store_id));
+
+    // the fake strata_ingest captured exactly one multipart POST /api/ingest/jobs: fake store id,
+    // authoring_artifact source id, language options and one file part
+    let calls: Vec<_> = fake
+        .ingest_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/ingest/jobs")
+        .collect();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0]
+            .content_type
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("multipart/form-data"),
+        "{:?}",
+        calls[0].content_type
+    );
+    let parts = {
+        let g = lock(&fake.ingest);
+        g.forms
+            .iter()
+            .find(|(t, _)| *t == tenant)
+            .map(|(_, p)| p.clone())
+            .expect("recorded multipart form")
+    };
+    let field = |n: &str| {
+        parts
+            .iter()
+            .find(|p| p.name == n && p.file_name.is_none())
+            .map(|p| p.value.clone())
+    };
+    let sid_str = strata_store_id.to_string();
+    assert_eq!(field("store_id").as_deref(), Some(sid_str.as_str()));
+    assert_eq!(
+        field("source_id"),
+        Some(format!("authoring_artifact:{artifact_id}"))
+    );
+    let options: Value =
+        serde_json::from_str(&field("options").expect("options field sent")).unwrap();
+    assert_eq!(options["language"], json!("en"));
+    let files: Vec<_> = parts.iter().filter(|p| p.name == "file").collect();
+    assert_eq!(files.len(), 1, "{parts:?}");
+    assert_eq!(files[0].file_name.as_deref(), Some("deck.pptx"));
+    {
+        let g = lock(&fake.ingest);
+        let job = g
+            .jobs
+            .iter()
+            .find(|(t, _)| *t == tenant)
+            .map(|(_, j)| j.clone())
+            .expect("strata_ingest job created");
+        assert_eq!(job["id"], json!(job_id));
+        assert_eq!(job["store_id"], json!(strata_store_id));
+    }
+
+    // the existing 7-type knowledge upload route still refuses .pptx
+    let req = upload_req(
+        &format!("/api/knowledge/stores/{store_id}/upload"),
+        &admin,
+        &[file("deck.pptx", b"PK\x03\x04fake deck")],
+    );
+    let (s, b) = send(&e.app, req).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{b}");
+    assert_eq!(b["error"]["code"], json!("unsupported_type"));
+    assert_eq!(
+        fake.ingest_requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/api/ingest/jobs")
+            .count(),
+        1,
+        "the refused existing-route upload created no ingest job"
+    );
+}
+
+/// ja-files.2: an .mp3 chat upload is recorded `queued` with no strata_ingest call; the assistant
+/// turn (tenant `generator` provider bound to a fake OpenAI-compatible server) says the file is
+/// queued and names it.
+#[tokio::test]
+async fn ja_files_2_mp3_queued_not_ingested() {
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        fake.env(&[tenant], v);
+        with_keys(v);
+    })
+    .await;
+    insert_tenant(&e.owner, tenant, &format!("Files 2 {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+
+    // fake OpenAI-compatible generator model
+    let llm = Arc::new(LlmFake {
+        calls: AtomicUsize::new(0),
+    });
+    let llm_app = Router::new()
+        .route("/v1/chat/completions", post(llm_chat))
+        .route("/v1/models", get(llm_models))
+        .with_state(llm.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, llm_app).await.unwrap() });
+
+    // the API with the test-only loopback netguard policy (the fake provider is on 127.0.0.1)
+    let mut st = e.state.clone();
+    let mut cfg = (*st.cfg).clone();
+    cfg.connector_policy.allow_loopback = true;
+    st.cfg = Arc::new(cfg);
+    st.connectors = Transport::new(Policy {
+        allow_loopback: true,
+        private_targets: vec![],
+    });
+    let app = agent_api::router(st);
+
+    // bind the tenant's generator provider (tenant_byo) to the fake model
+    let (s, p) = send(
+        &app,
+        common::json(
+            "POST",
+            "/api/providers",
+            Some(&admin),
+            json!({
+                "name": "Fake Gen",
+                "kind": "openai",
+                "base_url": format!("http://{addr}/v1"),
+                "models": ["gpt-4.1"],
+                "secret": "sk-good-1",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create provider: {p}");
+    let pid: Uuid = p["id"].as_str().expect("provider id").parse().unwrap();
+    let (s, b) = send(
+        &app,
+        common::json(
+            "PUT",
+            "/api/providers/uses/generator",
+            Some(&admin),
+            json!({"provider_id": pid, "model": "gpt-4.1"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "bind generator: {b}");
+
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+
+    // upload the .mp3: 202, artifact queued, zero strata requests
+    let req = upload_req(
+        &format!("/api/authoring/sessions/{session_id}/attachments"),
+        &admin,
+        &[file("clip.mp3", b"ID3fake audio")],
+    );
+    let (s, b) = send(&app, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let arts = b["artifacts"].as_array().expect("artifacts array");
+    assert_eq!(arts.len(), 1, "{b}");
+    let a = &arts[0];
+    assert_eq!(a["file_name"], json!("clip.mp3"));
+    assert_eq!(a["ext"], json!("mp3"));
+    assert_eq!(a["state"], json!("queued"));
+    assert!(a["strata_ingest_job_id"].is_null(), "{a}");
+    assert!(a["leaf_store_id"].is_null(), "{a}");
+    let artifact_id: Uuid = a["id"].as_str().unwrap().parse().unwrap();
+    let (state, db_job): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT state, strata_ingest_job_id FROM authoring_artifact WHERE id = $1")
+            .bind(artifact_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(state, "queued");
+    assert!(db_job.is_none());
+    assert!(
+        fake.ingest_requests().is_empty(),
+        "media upload made no ingest request: {:?}",
+        fake.ingest_requests()
+    );
+    assert!(
+        fake.rag_requests().is_empty(),
+        "media upload made no rag request: {:?}",
+        fake.rag_requests()
+    );
+
+    // one chat turn: the assistant reply says the file is queued and names it
+    let (s, b) = send(
+        &app,
+        common::json(
+            "POST",
+            &format!("/api/authoring/sessions/{session_id}/messages"),
+            Some(&admin),
+            json!({
+                "text": "Please analyse the attached recording.",
+                "attachments": [artifact_id],
+                "stream": false,
+            }),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "message: {s}: {b}");
+    // the assistant reply is persisted on its turn: it says the file is queued and names it
+    let turn: Option<String> = sqlx::query_scalar(
+        "SELECT text FROM authoring_turn WHERE session_id = $1 AND role = 'assistant' \
+          ORDER BY ord DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(&e.owner)
+    .await
+    .unwrap();
+    let turn = turn.expect("an assistant turn was stored");
+    assert!(turn.to_ascii_lowercase().contains("queued"), "{turn}");
+    assert!(turn.contains("clip.mp3"), "{turn}");
+    assert!(
+        llm.calls.load(Ordering::SeqCst) >= 1,
+        "the assistant called the tenant generator provider"
+    );
+    assert!(
+        fake.ingest_requests()
+            .iter()
+            .all(|r| !(r.method == "POST" && r.path == "/api/ingest/jobs")),
+        "no ingest job was ever created for the media file"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM authoring_artifact WHERE id = $1")
+        .bind(artifact_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(state, "queued", "the artifact stays queued after the turn");
+}

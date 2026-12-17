@@ -549,15 +549,15 @@ enum CreateBody {
 /// D128: a job built straight on the platform's base/industry/department layers.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateBlank {
-    key: String,
-    label: String,
-    industry: String,
-    departments: Vec<String>,
-    region: Option<String>,
-    audience: Option<String>,
-    profile: Option<String>,
-    languages: Option<Vec<String>>,
+pub(crate) struct CreateBlank {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) industry: String,
+    pub(crate) departments: Vec<String>,
+    pub(crate) region: Option<String>,
+    pub(crate) audience: Option<String>,
+    pub(crate) profile: Option<String>,
+    pub(crate) languages: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -662,6 +662,23 @@ async fn create_blank(
     st: AppState,
     b: CreateBlank,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let on_bus = bus_up(&st).await;
+    let mut tx = t.begin(&st.db).await?;
+    let row = create_blank_core(&mut tx, &st, &t, b).await?;
+    let v = jobs::summary(&mut tx, &row, on_bus).await?;
+    tx.commit().await?;
+    crate::runtime::scopes::changed(&st, t.tenant).await;
+    Ok((StatusCode::CREATED, Json(v)))
+}
+
+/// The blank-job write shared by `POST /api/jobs` and the authoring proposal accept: runs inside the caller's
+/// transaction `tx` (tenant-scoped; the caller commits) and returns the created job row.
+pub(crate) async fn create_blank_core(
+    tx: &mut PgConnection,
+    st: &AppState,
+    t: &crate::tenancy::TenantCtx,
+    b: CreateBlank,
+) -> ApiResult<JobRow> {
     if !valid_key(&b.key) {
         return Err(ApiError::Unprocessable(
             "invalid_job_key",
@@ -677,8 +694,6 @@ async fn create_blank(
             "a job needs an industry".into(),
         ));
     }
-    let on_bus = bus_up(&st).await;
-    let mut tx = t.begin(&st.db).await?;
     let (company, company_region): (String, Option<String>) =
         sqlx::query_as("SELECT industry, region FROM tenants WHERE id = $1")
             .bind(t.tenant)
@@ -753,10 +768,7 @@ async fn create_blank(
     .execute(&mut *tx)
     .await?;
     jobs::on_job_created(&mut tx, &row, &actor, &st.design, Some(sel)).await?;
-    let v = jobs::summary(&mut tx, &row, on_bus).await?;
-    tx.commit().await?;
-    crate::runtime::scopes::changed(&st, t.tenant).await;
-    Ok((StatusCode::CREATED, Json(v)))
+    Ok(row)
 }
 
 /// `GET /api/job-templates` (D123.2): every tagged job template with the company's recommendation, recommended first.

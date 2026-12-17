@@ -6,7 +6,16 @@ import type { Session } from './auth/session.svelte';
 
 /** The areas of the product a page belongs to. */
 export type Area =
-	'runtime' | 'tenant' | 'platform' | 'model' | 'connectors' | 'release' | 'journey' | 'ontology' | 'live';
+	| 'runtime'
+	| 'tenant'
+	| 'platform'
+	| 'model'
+	| 'connectors'
+	| 'release'
+	| 'journey'
+	| 'ontology'
+	| 'live'
+	| 'authoring';
 
 export type NavGroup = 'platform' | 'tenant' | 'job' | 'live';
 /** Where a page sits in the redesigned shell: one scope per sidebar. `dev` is the super-admin-only tools. */
@@ -331,6 +340,15 @@ const RAW_PAGES: PageDef[] = [
 			area: 'tenant',
 			milestone: 'M1',
 			icon: 'tenant',
+		},
+		{
+			id: 'admin-assistant',
+			title: 'Job authoring assistant',
+			route: '/admin/assistant',
+			section: 'Tenant',
+			area: 'authoring',
+			milestone: 'M4',
+			icon: 'bot',
 		},
 		{
 			id: 'T15',
@@ -823,6 +841,7 @@ const NAV_ENTRIES: NavEntry[] = [
 	e('agent', 'advanced', 'J21', 'Channel bindings', `${J}/channels`),
 	e('workspace', undefined, 'T2', 'Home'),
 	e('workspace', undefined, 'T14', 'Company'),
+	e('workspace', undefined, 'admin-assistant', 'Assistant'),
 	e('workspace', undefined, 'T1', 'Agents'),
 	e('workspace', undefined, 'L5', 'Support'),
 	e('workspace', undefined, 'T7', 'Knowledge library'),
@@ -878,6 +897,8 @@ export const PAGE_IDS: string[] = [
 	'L2',
 	'L4',
 	'L5',
+	// Job Authoring Assistant (docs/plans/job-authoring-assistant/DESIGN.md): tenant workspace page.
+	'admin-assistant',
 ];
 
 export function pageById(id: string): PageDef | undefined {

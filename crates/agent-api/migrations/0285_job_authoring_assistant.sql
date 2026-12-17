@@ -127,7 +127,8 @@ CREATE TABLE IF NOT EXISTS authoring_proposal (
     state           text NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'accepted', 'dismissed')),
     accepted_by     text,
     accepted_at     timestamptz,
-    ledger_id       uuid,
+    -- design draft ledger row id (`draft_ledger.id`)
+    ledger_id       bigint,
     created_at      timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT authoring_proposal_session FOREIGN KEY (tenant_id, session_id)
         REFERENCES authoring_session (tenant_id, id) ON DELETE CASCADE,

@@ -564,6 +564,16 @@ export const ROUTES = {
 	answerMcpTask: ['POST /api/jobs/{job}/mcp-tasks/{task_id}/answers'],
 	cancelMcpTask: ['POST /api/jobs/{job}/mcp-tasks/{task_id}/cancel'],
 	mcpTools: ['GET /api/jobs/{job}/mcp-tools'],
+	// ---- Job Authoring Assistant (`http/authoring.ts`; DESIGN.md §5.5). Session-scoped, no job in the path.
+	listAuthoringSessions: ['GET /api/authoring/sessions'],
+	createAuthoringSession: ['POST /api/authoring/sessions'],
+	getAuthoringSession: ['GET /api/authoring/sessions/{id}'],
+	sendAuthoringMessage: ['POST /api/authoring/sessions/{id}/messages'],
+	uploadAuthoringAttachments: ['POST /api/authoring/sessions/{id}/attachments'], // multipart
+	listAuthoringQuestions: ['GET /api/authoring/sessions/{id}/questions'],
+	answerAuthoringQuestion: ['POST /api/authoring/sessions/{id}/questions/{q}/answer'],
+	acceptAuthoringProposal: ['POST /api/authoring/proposals/{id}/accept'],
+	analyseAuthoringPortfolio: ['POST /api/authoring/portfolio/analyse'],
 } as const satisfies Partial<Record<keyof Api, readonly string[]>>;
 
 /** A method served by the real API. */

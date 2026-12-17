@@ -119,7 +119,8 @@ pub struct AuthoringProposal {
     pub state: String,
     pub accepted_by: Option<String>,
     pub accepted_at: Option<DateTime<Utc>>,
-    pub ledger_id: Option<Uuid>,
+    /// The `draft_ledger.id` row the accepted write produced (`None` for a created job).
+    pub ledger_id: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
 

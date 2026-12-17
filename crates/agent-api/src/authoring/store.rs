@@ -433,7 +433,7 @@ pub async fn mark_proposal_accepted(
     c: &mut PgConnection,
     id: Uuid,
     by: &str,
-    ledger_id: Option<Uuid>,
+    ledger_id: Option<i64>,
 ) -> ApiResult<AuthoringProposal> {
     Ok(sqlx::query_as::<_, AuthoringProposal>(
         "UPDATE authoring_proposal SET state = 'accepted', accepted_by = $2, accepted_at = now(), ledger_id = $3 \

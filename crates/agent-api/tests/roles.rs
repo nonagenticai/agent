@@ -19,6 +19,29 @@ use uuid::Uuid;
 
 /// §R.1 for the B1 methods: (verb, path, role). Every other non-GET route is super_admin-only or listed below.
 const R1_B1: &[(&str, &str, &str)] = &[
+    // 0285 Job Authoring Assistant: the tenant_admin's authoring chat, uploads, answers, accept, portfolio
+    ("POST", "/api/authoring/sessions", "tenant_admin"),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/messages",
+        "tenant_admin",
+    ),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/attachments",
+        "tenant_admin",
+    ),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/questions/{q}/answer",
+        "tenant_admin",
+    ),
+    (
+        "POST",
+        "/api/authoring/proposals/{id}/accept",
+        "tenant_admin",
+    ),
+    ("POST", "/api/authoring/portfolio/analyse", "tenant_admin"),
     ("POST", "/api/jobs/{job}/upgrade-request", "tenant_admin"),
     ("POST", "/api/jobs/{job}/repoint", "tenant_admin"),
     ("POST", "/api/jobs/{job}/archive", "tenant_admin"),
