@@ -28,20 +28,33 @@ proposal calls the ordinary D54 handlers.
   `lane/job-authoring-assistant`, local only). S0: docs, migration 0285, `authoring/types.rs`,
   `authoring/store.rs`, `authoring/llm.rs` (tenant generator provider client), prompt contract,
   route/test skeleton and registrations. Slices S1–S6 implemented in parallel in one shared
-  worktree (10 scenario tests written; web area `admin/assistant` wired; web `format:check`,
-  `ci:verify` 0 errors, `npm test` 454/454 passed). Static gate passed (fmt, ast-grep, sqlcheck
-  4229 prepared / 0 failed).
-- Session 1's one local compile failed in the library with one error:
-  `routes/jobs.rs::create_blank_core` E0596 (`&mut tx` reborrow in the S4 core refactor). Fixed
-  `tx: &mut PgConnection` → `mut tx: &mut PgConnection`, committed **unverified**.
-- Session 2: run the one compile (`cargo-guard.py test -p agent-api --test all authoring --locked`
-  against fresh Postgres 19 + Redis) and fix what surfaces; review notes still to address:
-  classify LLM calls unmetered; `create_job` accept does not apply selection `areas`/channel;
-  `ja-doubt.1`/`ja-doubt.2` should assert the proposal reports the open/waived question;
-  `ja-files.2` should pin the queued reason text; `ja-files.3` should assert delimiter placement
-  and no non-passage evidence from the document; first inline upload on a new session returns
-  409 `store_not_bound` until `store_ensure` binds; accept route is gated `tenant_admin` (stricter
-  than "owning handler's role" — tenant_admin implies it).
+  worktree (web area `admin/assistant` wired; web `format:check`, `ci:verify` 0 errors, `npm test`
+  454/454 passed). Static gate passed (fmt, ast-grep, sqlcheck 4229 prepared / 0 failed). Its one
+  local compile stopped in the library at `routes/jobs.rs::create_blank_core` (E0596 `&mut tx`
+  reborrow); fixed with `mut tx`.
+- 2026-12-18 Session 2: review follow-ups landed — classification calls metered (and every engine
+  round metered per call via `chat_raw`, before answer parsing); proposals carry derived
+  `open_question_ids`/`waived_question_ids`; `create_job` accept applies the full selection incl.
+  `areas`/`dimensions.channel` through `save_target_core` (one ledger row, summary `draft_rev`
+  refreshed); accept route is `ANY_OF` with an early role check (`missing_role: tenant_admin` for an
+  observer) and per-kind owning role; first inline upload binds the leaf store synchronously
+  (`authoring/ingest.rs::bind_leaf_store`, 503 on strata failure, no 409 on a fresh session);
+  `draft_proposal` takes the admin-preferred `(industry, department)` from `draft_job_proposal`
+  args; fences neutralise document-supplied markers in both engine and classify; `suggest_config`
+  removed from the advertised tools; prompt appends only the identity rule. Tests tightened:
+  doubt accept-guard (409 `open_questions`, 200 after waive), proposal-level question state,
+  admin-pick, first-upload bind + strata failure, ja-scope.1 parsed candidates, engine-path
+  ja-files.3 injection test, queued-reason text, per-kind role gate; `tests/roles.rs` `ANY_OF`
+  entry; web proposal type gains the derived question arrays.
+  **Session 2's one local compile succeeded** (library + `all` test binary, fresh Postgres 19 +
+  Redis): `authoring` filter **40 passed, 2 failed, 2638 filtered out**. Both failures are
+  test-assertion mismatches, not implementation defects:
+  `classify.rs:352` expects `"never instructions"` across a line break in the prompt;
+  `session.rs:1139` expects `"TOOL RESULT for create_job"` where the engine now correctly labels an
+  unknown tool `"TOOL RESULT for unknown"`. Details and fixes in DESIGN.md §8. Nothing else red.
+  Web checks re-run green (454/454); static gate green (sqlcheck 4261 prepared / 0 failed).
+- Session 3: fix those two test assertions only (no production change), re-run static gate, spend
+  the session's one compile on the same command; expect 42/42. Then report for the push/PR decision.
 
 ## Decision notes
 

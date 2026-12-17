@@ -292,21 +292,33 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Scenario | Test | Command | Result |
 |---|---|---|---|
-| ja-scope.1 | `crates/agent-api/tests/authoring/session.rs` | written | compile pending (Session 2) |
-| ja-doubt.1 | `crates/agent-api/tests/authoring/session.rs` | written | compile pending (Session 2) |
-| ja-doubt.2 | `crates/agent-api/tests/authoring/session.rs` | written | compile pending (Session 2) |
-| ja-files.1 | `crates/agent-api/tests/authoring/files.rs` | written | compile pending (Session 2) |
-| ja-files.2 | `crates/agent-api/tests/authoring/files.rs` | written | compile pending (Session 2) |
-| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs` | written | compile pending (Session 2) |
-| ja-reuse.1 | `crates/agent-api/tests/authoring/synthesis.rs` | written | compile pending (Session 2) |
-| ja-write.1 | `crates/agent-api/tests/authoring/synthesis.rs` | written | compile pending (Session 2) |
-| ja-portfolio.1 | `crates/agent-api/tests/authoring/portfolio.rs` | written | compile pending (Session 2) |
-| ja-portfolio.2 | `crates/agent-api/tests/authoring/portfolio.rs` | written | compile pending (Session 2) |
+| ja-scope.1 | `crates/agent-api/tests/authoring/session.rs` | Session 2 compile (below) | passed |
+| ja-doubt.1 | `crates/agent-api/tests/authoring/session.rs` | Session 2 compile | passed |
+| ja-doubt.2 | `crates/agent-api/tests/authoring/session.rs` | Session 2 compile | passed |
+| ja-files.1 | `crates/agent-api/tests/authoring/files.rs` | Session 2 compile | passed |
+| ja-files.2 | `crates/agent-api/tests/authoring/files.rs` | Session 2 compile | passed |
+| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs`, `session.rs` | Session 2 compile | **failed (2 tests, test-only assertions)** — see below |
+| ja-reuse.1 | `crates/agent-api/tests/authoring/synthesis.rs` | Session 2 compile | passed |
+| ja-write.1 | `crates/agent-api/tests/authoring/synthesis.rs` | Session 2 compile | passed |
+| ja-portfolio.1 | `crates/agent-api/tests/authoring/portfolio.rs` | Session 2 compile | passed |
+| ja-portfolio.2 | `crates/agent-api/tests/authoring/portfolio.rs` | Session 2 compile | passed |
 
-Plus: `web/tests/unit/{guard,coverage,page-titles}.test.ts` (passed 454/454 in Session 1);
-`scripts/static/gate.sh` (rustfmt + ast-grep + sqlcheck 4229 prepared / 0 failed in Session 1).
-Session 1's one local compile stopped in the library at `routes/jobs.rs::create_blank_core` (E0596
-`&mut tx` reborrow); the one-line fix (`mut tx`) is committed unverified — Session 2 compiles.
+Session 2 command (one local compile, `cargo-guard.py`, fresh Postgres 19 + Redis, 2026-12-18):
+`cargo-guard.py test -p agent-api --test all authoring --locked -- --test-threads=4` →
+library and test binary compiled; `40 passed; 2 failed; 2638 filtered out` (27.1 s).
+
+The two failures are test-assertion mismatches, no implementation defect:
+- `authoring::classify::ja_files_3_document_instructions_are_not_followed`
+  (`tests/authoring/classify.rs:352`): asserts the system prompt contains `"never instructions"` but the
+  prompt wraps it as `"never\n  instructions"`; fix: assert on whitespace-normalised prompt or the two
+  words separately.
+- `authoring::session::ja_files_3_engine_document_fence_and_tool_injection`
+  (`tests/authoring/session.rs:1139`): expects `"TOOL RESULT for create_job"`; the engine now labels an
+  unknown tool `"TOOL RESULT for unknown"` (hardening) and returns `{"error":"refused","reason":"unknown tool"}`.
+  Fix: assert `"TOOL RESULT for unknown"` + `"unknown tool"` and that `"TOOL RESULT for create_job"` is absent.
+
+Also green in Session 2: `web` `format:check`, `ci:verify` (0 errors/0 warnings), `npm test` 454/454;
+`scripts/static/gate.sh` rustfmt + ast-grep + sqlcheck (4261 prepared / 0 failed).
 
 ## 9. Out of scope
 
