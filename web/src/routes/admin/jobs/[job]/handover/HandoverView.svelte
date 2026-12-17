@@ -3,14 +3,21 @@
 	// waits for a person. This page is the overview: the queue with its SLA state, the metrics, and the job's SLA
 	// policy and business hours. Working a case (take, assign, reply, resolve, feedback) happens in the staff
 	// workspace: a row opens `/support/{job}/c/{conversation_id}`. The SLA policy is job configuration, so it follows
-	// D54: saved to the draft, tried in the test chat, live with the next release. Support manager role; without it the
-	// editor shows disabled with the note. Times are local (`stamp`); the zone is named once, in the header.
+	// D54: saved to the draft, tried in the test chat, live with the next release. Tenant admin or support manager
+	// role; without it the editor shows disabled with the note. Times are local (`stamp`); the zone is named once, in the header.
 	import { onDestroy, onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { writeHint, canWrite, writeAttrs, canEditStaffTeam } from '$lib/auth/roles';
+	import {
+		HANDOVER_POLICY_ROLES,
+		canEditHandoverPolicy,
+		canEditStaffTeam,
+		canWrite,
+		writeAnyAttrs,
+		writeAnyHint,
+	} from '$lib/auth/roles';
 	import { ApiError } from '$lib/api/errors';
 	import type { JobRoutingMode, JobStaff } from '$lib/api/types/tenant';
 	import { BINDING_KIND_LABEL } from '$lib/api/types/conversations';
@@ -85,8 +92,8 @@
 	onDestroy(() => {
 		if (queueSoon) clearTimeout(queueSoon);
 	});
-	/** §R.1 Support manager: the handover/SLA policy. */
-	const manager = $derived(canWrite(session, 'support_manager'));
+	/** D88 + D125: tenant_admin or support_manager saves the handover/SLA policy. */
+	const manager = $derived(canEditHandoverPolicy(session));
 
 	// D125 Staff team: who works this job's handovers. Empty = every conversation worker of the company. A
 	// tenant_admin or a support_manager edits it; it is live setting (not draft-gated): `PUT /api/jobs/{job}/staff`.
@@ -216,7 +223,7 @@
 		}
 	}
 	const POLICY_REASON =
-		'The SLA policy is job configuration: a Support manager saves it to the draft; it is tested and published with a release (D54).';
+		'The SLA policy is job configuration: a Tenant admin or Support manager saves it to the draft; it is tested and published with a release (D54).';
 </script>
 
 <PageHead
@@ -447,7 +454,7 @@
 											min="1"
 											aria-label="Draft first response minutes, {pr}"
 											bind:value={edit[pr].first_response_min}
-											{...writeAttrs(session, 'support_manager')}
+											{...writeAnyAttrs(session, HANDOVER_POLICY_ROLES)}
 										/>
 									</td>
 									<td>
@@ -457,7 +464,7 @@
 											min="1"
 											aria-label="Draft resolve minutes, {pr}"
 											bind:value={edit[pr].resolve_min}
-											{...writeAttrs(session, 'support_manager')}
+											{...writeAnyAttrs(session, HANDOVER_POLICY_ROLES)}
 										/>
 									</td>
 								{/if}
@@ -471,7 +478,7 @@
 				<HoursEditor
 					bind:value={editHours}
 					live={p.hours.live}
-					attrs={writeAttrs(session, 'support_manager')}
+					attrs={writeAnyAttrs(session, HANDOVER_POLICY_ROLES)}
 					error={manager ? hoursErr : null}
 				/>
 			{/if}
@@ -481,7 +488,7 @@
 					type="button"
 					data-testid="save-policy"
 					disabled={!manager || !!editError || !!hoursErr}
-					title={!manager ? writeHint('support_manager') : (editError ?? hoursErr ?? undefined)}
+					title={!manager ? writeAnyHint(HANDOVER_POLICY_ROLES) : (editError ?? hoursErr ?? undefined)}
 					onclick={savePolicy}
 				>
 					Save policy to draft
@@ -494,8 +501,8 @@
 	</LoadState>
 </section>
 
-<section class="j21-staff" data-testid="staff-team">
-	<h2>Staff side</h2>
+<section class="j21-staff" id="team-routing" data-testid="staff-team">
+	<h2>Team &amp; routing</h2>
 	<p class="muted" data-testid="staff-side-note">
 		An enabled staff channel routes this job's handovers to that tool instead of the internal team.
 	</p>
@@ -508,8 +515,7 @@
 		{#snippet children()}
 			{#if !mayEditStaff}
 				<p class="muted small" data-testid="staff-disabled-reason">
-					{writeHint('tenant_admin')} or {writeHint('support_manager').replace('Needs the ', '')} to change the
-					team.
+					{writeAnyHint(HANDOVER_POLICY_ROLES)} to change the team.
 				</p>
 			{/if}
 			{#if members.length === 0}
@@ -672,6 +678,7 @@
 	.j21-feedback,
 	.j21-staff {
 		margin-top: 24px;
+		scroll-margin-top: 70px;
 	}
 	.j21-team {
 		list-style: none;

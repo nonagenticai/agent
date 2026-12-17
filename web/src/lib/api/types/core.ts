@@ -57,11 +57,44 @@ export const ROLE_LABEL: Record<Role, string> = {
 	support_agent: 'Support agent',
 	operator: 'Operator',
 };
-/** One row of `GET /api/roles`. */
+/** One row of `GET /api/roles`. `implies` lists the roles this one also grants (e.g. tenant_admin also grants the
+ * four configuration roles; support_manager also does support_agent work). */
 export interface RoleInfo {
 	key: Role;
 	label: string;
 	description: string;
+	implies?: Role[];
+}
+
+/**
+ * Capability implications mirrored from agent-api `Role::implies` (auth.rs): holding the key also grants the listed
+ * roles. Used as a fallback when a catalog row does not carry `implies` (older responses, tests).
+ */
+export const ROLE_IMPLIES: Partial<Record<Role, Role[]>> = {
+	tenant_admin: ['job_designer', 'release_manager', 'knowledge_manager', 'integrations_manager'],
+	support_manager: ['support_agent'],
+};
+
+/** Implied roles a member holds without listing them explicitly (from the catalog, else [`ROLE_IMPLIES`]). */
+export function impliedRoles(roles: readonly Role[], catalog: readonly RoleInfo[] = []): Role[] {
+	const out = new Set<Role>();
+	for (const r of roles) {
+		const imp = catalog.find((c) => c.key === r)?.implies ?? ROLE_IMPLIES[r] ?? [];
+		for (const i of imp) if (!roles.includes(i)) out.add(i);
+	}
+	return sortRoles([...out]);
+}
+
+/** Explicit roles plus everything they imply (for holders and effective-role display). */
+export function rolesWithImplied(roles: readonly Role[], catalog: readonly RoleInfo[] = []): Role[] {
+	return sortRoles([...new Set([...roles, ...impliedRoles(roles, catalog)])]);
+}
+
+/** Roles that imply `role` (the reverse of [`ROLE_IMPLIES`]). */
+export function impliedBy(role: Role, catalog: readonly RoleInfo[] = []): Role[] {
+	return ROLE_KEYS.filter(
+		(k) => k !== role && (catalog.find((c) => c.key === k)?.implies ?? ROLE_IMPLIES[k] ?? []).includes(role),
+	);
 }
 /** D79 view-as: the caller narrowed their own roles until `expires_at` (server-side row, survives reloads). */
 export interface ViewAs {
