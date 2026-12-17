@@ -524,7 +524,7 @@ async fn a_surface_that_cannot_be_stored_is_not_published() {
     let mut st = fx.d.e.state.clone();
     st.db = fx.rt.clone();
     st.redis = None;
-    let rx = st.events.subscribe();
+    let mut rx = st.events.subscribe();
     let scope = agent_api::interaction::Scope {
         tenant: fx.d.f.tenant,
         job_id: fx.d.f.job.job_id,
@@ -549,7 +549,6 @@ async fn a_surface_that_cannot_be_stored_is_not_published() {
     )
     .await;
     assert!(result.is_err(), "the store failure is returned");
-    let mut rx = rx;
     assert!(rx.try_recv().is_err(), "nothing was published");
 }
 

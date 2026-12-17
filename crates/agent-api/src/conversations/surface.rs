@@ -154,7 +154,7 @@ pub async fn upsert(
 ) -> ApiResult<()> {
     let operations = checked_operations(surface_id, operations)?;
     let mut tx = store::begin_job(&st.db, tenant, job_id).await?;
-    write_snapshot(&mut *tx, conversation_id, surface_id, &operations).await?;
+    write_snapshot(&mut tx, conversation_id, surface_id, &operations).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -194,7 +194,7 @@ pub async fn apply(
         SurfaceUpdate::Snapshot(operations) => {
             validate_surface_operations(surface_id, &operations)
                 .map_err(|e| ApiError::Unprocessable("invalid_surface", e))?;
-            write_snapshot(&mut *tx, conversation_id, surface_id, &operations).await?;
+            write_snapshot(&mut tx, conversation_id, surface_id, &operations).await?;
             Value::Array(operations)
         }
         SurfaceUpdate::Deleted => {
@@ -224,7 +224,7 @@ pub async fn load(
     conversation_id: &str,
 ) -> ApiResult<Vec<SurfaceSnapshot>> {
     let mut tx = store::begin_job(&st.db, tenant, job_id).await?;
-    let surfaces = load_conn(&mut *tx, conversation_id).await?;
+    let surfaces = load_conn(&mut tx, conversation_id).await?;
     tx.commit().await?;
     Ok(surfaces)
 }

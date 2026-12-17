@@ -135,7 +135,7 @@ async fn export_group(
     .map_err(|e| e.to_string())?;
     // Stored A2UI surfaces (validated/live only, same caps as replay), per-message grounding citations and
     // attachment references: extra export material only; the base meta fields stay unchanged.
-    let surfaces = surface::load_conn(&mut *tx, conversation)
+    let surfaces = surface::load_conn(&mut tx, conversation)
         .await
         .map_err(|e| e.to_string())?;
     let message_ids: Vec<Uuid> = messages.iter().map(|m| m.message_id).collect();
@@ -257,8 +257,7 @@ async fn export_group(
                 citations.get(&m.message_id),
                 attachments
                     .get(&m.message_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
+                    .map_or(&[][..], Vec::as_slice),
             );
             json!({
                 "seq": m.seq,

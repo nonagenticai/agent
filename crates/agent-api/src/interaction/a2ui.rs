@@ -535,11 +535,8 @@ pub fn validate_surface_operations(surface_id: &str, operations: &[Value]) -> Re
             "surface {surface_id}: more than {MAX_OPERATIONS_PER_SURFACE} envelopes"
         ));
     }
-    if serde_json::to_string(operations)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX)
-        > MAX_SURFACE_BYTES
-    {
+    let bytes = serde_json::to_string(operations).map_or(usize::MAX, |s| s.len());
+    if bytes > MAX_SURFACE_BYTES {
         return Err(format!(
             "surface {surface_id}: larger than {MAX_SURFACE_BYTES} bytes"
         ));
@@ -581,11 +578,7 @@ pub fn validate_surface_operations(surface_id: &str, operations: &[Value]) -> Re
             .get(kinds[0])
             .and_then(Value::as_object)
             .ok_or_else(|| format!("surface {surface_id}: {} is an object", kinds[0]))?;
-        let target = payload
-            .get("surfaceId")
-            .and_then(Value::as_str)
-            .filter(|id| *id == surface_id);
-        if target.is_none() {
+        if payload.get("surfaceId").and_then(Value::as_str) != Some(surface_id) {
             return Err(format!(
                 "surface {surface_id}: an envelope names another surface"
             ));
@@ -653,17 +646,17 @@ pub fn validate_surface_operations(surface_id: &str, operations: &[Value]) -> Re
                     .get("path")
                     .and_then(Value::as_str)
                     .filter(|p| !p.is_empty());
-                if let Some(path) = path {
-                    if !path.starts_with('/')
+                if let Some(path) = path
+                    && (!path.starts_with('/')
                         || path.chars().count() > 256
-                        || path.chars().any(char::is_control)
-                    {
-                        return Err(format!(
-                            "surface {surface_id}: updateDataModel path is a JSON pointer"
-                        ));
-                    }
-                } else if !(payload.get("data").is_some_and(Value::is_object)
-                    || payload.get("value").is_some_and(Value::is_object))
+                        || path.chars().any(char::is_control))
+                {
+                    return Err(format!(
+                        "surface {surface_id}: updateDataModel path is a JSON pointer"
+                    ));
+                } else if path.is_none()
+                    && !(payload.get("data").is_some_and(Value::is_object)
+                        || payload.get("value").is_some_and(Value::is_object))
                 {
                     return Err(format!(
                         "surface {surface_id}: updateDataModel needs a path or data/value object"
