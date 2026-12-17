@@ -48,9 +48,8 @@ use crate::journey::refine;
 use crate::page::paged;
 use crate::state::AppState;
 use crate::tenancy::{JobCtx, JobMember, JobRequires, role};
-use crate::validation::judge::{Limits, Outcome};
 use crate::validation::questions::{self, Fields};
-use crate::validation::{cuts, grid, judge};
+use crate::validation::{cuts, grid};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -254,8 +253,8 @@ async fn run_cut(
         ));
     }
     let grid_id: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO validation_grid_run (job_id, release_id, trigger, status, total, by, started_at) \
-         VALUES ($1, $2, 'manual', 'running', $3, $4, now()) \
+        "INSERT INTO validation_grid_run (job_id, release_id, trigger, status, total, by) \
+         VALUES ($1, $2, 'manual', 'queued', $3, $4) \
          ON CONFLICT (tenant_id, job_id, release_id) WHERE status IN ('queued', 'running') DO NOTHING \
          RETURNING id",
     )
@@ -266,57 +265,24 @@ async fn run_cut(
     .fetch_optional(&mut *tx)
     .await?;
     let grid_id = grid_id.ok_or_else(grid::grid_running)?;
-    tx.commit().await?;
-    let ctx = cuts::RunCtx {
-        tenant: j.t.tenant,
-        job: job_ref(&j),
-        release_id: rel.release_id.clone(),
-        by: j.t.caller.sub.clone(),
-    };
-    let questions = cuts::questions_of(&rows);
-    let graded: ApiResult<cuts::RunCounts> = async {
-        let (answerer, judge) = cuts::upstreams(&st, &ctx).await?;
-        let outcomes = judge::grade(&questions, answerer, judge, Limits::request()).await;
-        if !outcomes.iter().any(|o| matches!(o, Outcome::Graded(_))) {
-            return Err(ApiError::Unavailable(
-                "unavailable",
-                "The release's knowledge did not answer; try again shortly.".into(),
-                None,
-            ));
-        }
-        cuts::store(&st, &ctx, &questions, &outcomes).await
-    }
-    .await;
-    let mut tx = j.begin(&st.db).await?;
-    let (status, code, done) = match &graded {
-        Ok(c) => ("done", None, c.graded + c.failed),
-        Err(e) => ("failed", Some(e.code()), 0),
-    };
-    sqlx::query(
-        "UPDATE validation_grid_run SET status = $2, error_code = $3, done = $4, finished_at = now() \
-          WHERE id = $1",
-    )
-    .bind(grid_id)
-    .bind(status)
-    .bind(code)
-    .bind(i32::try_from(done).unwrap_or(i32::MAX))
-    .execute(&mut *tx)
-    .await?;
-    let counts = graded?;
     audit::record(
         &mut tx,
         &j.t.actor(),
         Event::new(
-            "validation.cut_run",
-            "validation_cut",
-            rel.release_id.clone(),
+            "validation.grid_queued",
+            "validation_grid_run",
+            grid_id.to_string(),
         )
         .job(&j.job_key)
-        .detail("questions", counts.total)
-        .detail("graded", counts.graded)
-        .detail("not_reached", counts.not_reached),
+        .detail("release", rel.release_id.clone())
+        .detail("status", "queued"),
     )
     .await?;
+    tx.commit().await?;
+    // Run the grid on its own task and answer at once: the request no longer holds the grading open across
+    // Cloudflare's cut (~100 s), and a dropped client connection cannot leave the row running without a worker.
+    grid::spawn(st.clone(), j.t.tenant, j.job_id, grid_id);
+    let mut tx = j.begin(&st.db).await?;
     let v = cuts::cut_json(&mut tx, j.job_id, &rel).await?;
     tx.commit().await?;
     Ok(Json(v))
