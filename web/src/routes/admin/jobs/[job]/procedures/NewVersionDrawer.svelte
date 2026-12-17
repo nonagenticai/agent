@@ -32,16 +32,20 @@
 	let {
 		open = $bindable(),
 		from,
+		edit = null,
 		procedures,
 		spaces,
 		oncreated,
 	}: {
 		open: boolean;
 		from: string;
+		/** An existing tenant DRAFT/CANARY version to edit in place instead of creating a new one. */
+		edit?: ProcedureView | null;
 		procedures: ProcedureView[];
 		spaces: ContextSpace[];
 		oncreated: () => Promise<void>;
 	} = $props();
+	const editing = $derived(!!edit);
 
 	type StepDraft = {
 		phase: number;
@@ -100,9 +104,11 @@
 	// A fresh form each time the drawer opens; later prop changes (a refresh) must not wipe the edits.
 	$effect(() => {
 		if (!open) return;
+		const current = edit;
 		untrack(() => {
 			form = blank();
-			if (from) copyFrom(from);
+			if (current) fillFrom(current);
+			else if (from) copyFrom(from);
 			start = JSON.stringify(form);
 			error = null;
 			api()
@@ -114,13 +120,11 @@
 		});
 	});
 
-	function copyFrom(key: string) {
-		form.from = key;
-		const p = procedures.find((x) => `${x.name}@${x.version}` === key);
-		if (!p) return;
-		const versions = procedures.filter((x) => x.name === p.name).map((x) => x.version);
+	/** Fill the form with an existing version's exact name/version and body (edit mode). */
+	function fillFrom(p: ProcedureView) {
+		form.from = `${p.name}@${p.version}`;
 		form.name = p.name;
-		form.version = String(nextVersion(versions));
+		form.version = String(p.version);
 		form.context_space = p.context_space;
 		form.description = p.description;
 		form.steps = p.steps.map((s) => ({
@@ -138,6 +142,16 @@
 		form.success = toDraft(p.success_criteria);
 		form.tools = [...(p.tool_requirements ?? [])];
 		form.pddl = p.pddl_domain ?? '';
+	}
+
+	function copyFrom(key: string) {
+		form.from = key;
+		const p = procedures.find((x) => `${x.name}@${x.version}` === key);
+		if (!p) return;
+		const versions = procedures.filter((x) => x.name === p.name).map((x) => x.version);
+		fillFrom(p);
+		form.from = key;
+		form.version = String(nextVersion(versions));
 	}
 	function addTool() {
 		const t = toolPick.trim();
@@ -215,52 +229,66 @@
 			return (error = `A PDDL domain is at most ${MAX_PDDL_BYTES / 1024} KiB.`);
 		saving = true;
 		try {
-			const d = await api().createProcedureVersion({
-				name: form.name.trim(),
-				version: Number(form.version.trim()),
+			const body = {
 				context_space: form.context_space,
 				description: form.description,
 				steps,
 				success_criteria: success,
 				tool_requirements: form.tools,
 				pddl_domain: form.pddl.trim() ? form.pddl : null,
-			});
+			};
+			const d = edit
+				? await api().updateProcedureVersion(edit.name, edit.version, body)
+				: await api().createProcedureVersion({
+						name: form.name.trim(),
+						version: Number(form.version.trim()),
+						...body,
+					});
 			toast(
-				`Saved to draft: ${d.name}@${d.version}. Test it in the test chat; it goes live only with a release.`,
+				edit
+					? `Saved ${d.name}@${d.version} to draft. Test it in the test chat; it goes live only with a release.`
+					: `Saved to draft: ${d.name}@${d.version}. Test it in the test chat; it goes live only with a release.`,
 			);
 			start = JSON.stringify(form);
 			open = false;
 			await oncreated();
 			goto(`/admin/jobs/${app.job}/procedures/${d.name}?v=${d.version}`);
 		} catch (err) {
-			error = explain(err, 'create procedure versions');
+			error = explain(err, edit ? 'edit procedure versions' : 'create procedure versions');
 		} finally {
 			saving = false;
 		}
 	}
 </script>
 
-<Drawer bind:open title="New procedure version" wide {dirty}>
+<Drawer bind:open title={editing ? 'Edit procedure version' : 'New procedure version'} wide {dirty}>
 	<form class="stack" novalidate onsubmit={submit}>
 		<p class="muted">
-			Creates a tenant DRAFT. Move it to CANARY for review, then a Release manager publishes it: it then
-			shadows the base version of the same procedure.
+			{#if editing}
+				Edits {edit?.name}@{edit?.version} in place (saved to the draft; only DRAFT or CANARY versions can be edited).
+				Test it in the test chat; it goes live only with a release.
+			{:else}
+				Creates a tenant DRAFT. Move it to CANARY for review, then a Release manager publishes it: it then
+				shadows the base version of the same procedure.
+			{/if}
 		</p>
-		<div class="field">
-			<label for="nv-from">Start from</label>
-			<!-- Blank = start empty (the old empty "Empty procedure" option). -->
-			<Select
-				id="nv-from"
-				class="input"
-				value={form.from}
-				options={procedures.map((p) => `${p.name}@${p.version}`)}
-				labelOf={(k) => {
-					const p = procedures.find((x) => `${x.name}@${x.version}` === k);
-					return p ? `${p.name}@${p.version} (${p.status}, ${p.origin})` : k;
-				}}
-				onchange={(v) => copyFrom(v)}
-			/>
-		</div>
+		{#if !editing}
+			<div class="field">
+				<label for="nv-from">Start from</label>
+				<!-- Blank = start empty (the old empty "Empty procedure" option). -->
+				<Select
+					id="nv-from"
+					class="input"
+					value={form.from}
+					options={procedures.map((p) => `${p.name}@${p.version}`)}
+					labelOf={(k) => {
+						const p = procedures.find((x) => `${x.name}@${x.version}` === k);
+						return p ? `${p.name}@${p.version} (${p.status}, ${p.origin})` : k;
+					}}
+					onchange={(v) => copyFrom(v)}
+				/>
+			</div>
+		{/if}
 		<div class="form-grid">
 			<div class="field">
 				<label for="nv-space">Context space</label>
@@ -275,7 +303,13 @@
 			</div>
 			<div class="field">
 				<label for="nv-name">Name</label>
-				<input id="nv-name" class="input mono" bind:value={form.name} placeholder="return" />
+				<input
+					id="nv-name"
+					class="input mono"
+					bind:value={form.name}
+					placeholder="return"
+					disabled={editing}
+				/>
 			</div>
 			<div class="field">
 				<label for="nv-version">Version</label>
@@ -285,6 +319,7 @@
 					bind:value={form.version}
 					placeholder="3"
 					inputmode="numeric"
+					disabled={editing}
 				/>
 			</div>
 			<div class="field">
@@ -491,7 +526,9 @@
 			{/if}
 		{/if}
 		{#if error}
-			<div class="callout err" role="alert"><strong>Not created</strong><span>{error}</span></div>
+			<div class="callout err" role="alert">
+				<strong>{editing ? 'Not saved' : 'Not created'}</strong><span>{error}</span>
+			</div>
 		{/if}
 		<div class="row">
 			<button
@@ -500,7 +537,7 @@
 				{...writeAttrs(session, 'job_designer')}
 				disabled={saving || writeAttrs(session, 'job_designer').disabled}
 			>
-				{saving ? 'Creating…' : 'Create DRAFT'}
+				{saving ? (editing ? 'Saving…' : 'Creating…') : editing ? 'Save changes' : 'Create DRAFT'}
 			</button>
 			<button type="button" class="btn" onclick={() => (open = false)}>Cancel</button>
 		</div>

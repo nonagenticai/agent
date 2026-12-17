@@ -18,7 +18,7 @@
 	import { journeyUi, when } from '$lib/journey/format';
 	import J17QuestionEditors from './J17QuestionEditors.svelte';
 	import ActivityPicker from './ActivityPicker.svelte';
-	import { verdictCounts } from './questions';
+	import { cutForRelease, verdictCounts } from './questions';
 	import { activityChoices, defaultActivityKey } from './scenarios';
 
 	const res = new Resource(() => api().validationCuts());
@@ -28,7 +28,11 @@
 		void journeyRes.refresh();
 		await res.refresh();
 		const v = res.value;
-		if (v.state === 'ok') active = v.data.items[0]!.release.id;
+		if (v.state === 'ok') {
+			const wanted =
+				typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('release');
+			active = cutForRelease(v.data.items, wanted)?.release.id ?? '';
+		}
 	});
 	const base = $derived(`/admin/jobs/${app.job}`);
 	const journeyActivities = $derived(journeyRes.value.state === 'ok' ? journeyRes.value.data.activities : []);

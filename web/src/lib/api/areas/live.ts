@@ -4,6 +4,7 @@ import type { Paged } from '$lib/api/types/core';
 import type {
 	BusBacklog,
 	ChatEnv,
+	ChatSurfaceAction,
 	Conversation,
 	ConversationStart,
 	ChatProfile,
@@ -25,9 +26,10 @@ export type LiveApi = ConsoleApi & {
 	/**
 	 * `POST /api/jobs/{job}/conversations/{id}/messages` (edge) — ≤20 s then **202**; the reply arrives on
 	 * `GET …/conversations/{id}/events`. Gate 2 runs at the inbox drain: a refused turn still gets 202 and the
-	 * reply is the polite unavailable text (K35, K39).
+	 * reply is the polite unavailable text (K35, K39). With `action` (web presence) it is a surface Button's click,
+	 * validated against the conversation's stored surface; 422 `a2ui_action_malformed` / `unknown_surface_action`.
 	 */
-	sendChatMessage(id: string, text: string): Promise<MessageAccepted>;
+	sendChatMessage(id: string, text: string, action?: ChatSurfaceAction): Promise<MessageAccepted>;
 	/**
 	 * `GET /api/jobs/{job}/events` (admin SSE) — U1 stand-in: the entries published after `after_ms`, oldest first,
 	 * plus the agents' consumer-group metrics. Op envelopes carry ids + outcome codes only (K50).

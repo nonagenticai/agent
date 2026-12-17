@@ -98,8 +98,47 @@ export function toChatEvent(raw: unknown, conversationId?: string): ChatEvent | 
 	return e;
 }
 
-/** The chat message a conversation SSE frame carries (`message`, or the legacy `chat`); null for other frames. */
+function surfaceIdOf(envelopes: unknown[]): string {
+	for (const entry of envelopes) {
+		if (!entry || typeof entry !== 'object') continue;
+		const e = entry as Record<string, unknown>;
+		for (const key of ['createSurface', 'updateComponents', 'updateDataModel', 'deleteSurface']) {
+			const payload = e[key];
+			if (payload && typeof payload === 'object') {
+				const id = (payload as Record<string, unknown>).surfaceId;
+				if (typeof id === 'string' && id) return id;
+			}
+		}
+	}
+	return '';
+}
+
+/**
+ * Web presence: the A2UI surface a conversation frame carries (`kind:"surface"` with a cumulative `surface` envelope
+ * list); null for a text message or any other frame. The frame's stable id (`srf_<surfaceId>`) updates one surface.
+ */
+export function surfaceEventOf(f: ConversationFrame, conversationId?: string): ChatEvent | null {
+	if (f.event !== 'message' && f.event !== 'chat' && f.event !== 'surface') return null;
+	if (!f.data || typeof f.data !== 'object') return null;
+	const r = f.data as Record<string, unknown>;
+	if (r.kind !== 'surface' || !Array.isArray(r.surface)) return null;
+	const rawId = typeof r.id === 'string' ? r.id : typeof r.message_id === 'string' ? r.message_id : '';
+	const surfaceId = surfaceIdOf(r.surface);
+	return {
+		conversation_id: String(r.conversation_id ?? conversationId ?? ''),
+		message_id: rawId || (surfaceId ? `srf_${surfaceId}` : 'srf_surface'),
+		role: 'system',
+		text: '',
+		at_ms: typeof r.at_ms === 'number' ? r.at_ms : Date.now(),
+		kind: 'surface',
+		surface: r.surface,
+	};
+}
+
+/** The chat event a conversation SSE frame carries (`message`/`chat`, a surface frame); null for other frames. */
 export function chatEventOf(f: ConversationFrame, conversationId?: string): ChatEvent | null {
+	const surface = surfaceEventOf(f, conversationId);
+	if (surface) return surface;
 	if (f.event !== 'message' && f.event !== 'chat') return null;
 	return toChatEvent(f.data, conversationId);
 }
@@ -119,6 +158,7 @@ export function toConversation(raw: Record<string, unknown>, id: string): Conver
 		channel: 'staff',
 		initiator_sub: String(raw.initiator_sub ?? ''),
 		case_ids: Array.isArray(raw.case_ids) ? raw.case_ids.map(String) : [],
+		surfaces: Array.isArray(raw.surfaces) ? ((raw.surfaces as Conversation['surfaces']) ?? []) : [],
 		messages,
 	} as Conversation;
 }
@@ -221,9 +261,9 @@ export function httpB4(req: Req, job: () => string): Pick<Api, B4Method> {
 				await req<Record<string, unknown>>('GET', `/api/jobs/${j()}/conversations/${seg(id)}`),
 				id,
 			),
-		sendChatMessage: (id, text) =>
+		sendChatMessage: (id, text, action) =>
 			req<MessageAccepted>('POST', `/api/jobs/${j()}/conversations/${seg(id)}/messages`, {
-				body: { text },
+				body: action ? { text, action } : { text },
 			}),
 		// ---- T12 cases: `all` filters are sent as absent
 		cases: async (f = {}) =>

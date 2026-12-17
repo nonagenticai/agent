@@ -42,11 +42,12 @@ export interface ChatLine {
 
 /** The server log followed by the outbox's pending bubbles, in the order the customer sees them. */
 export function chatLines(chat: ChatEvent[], pending: Pending[]): ChatLine[] {
+	const visible = chat.filter((m) => m.kind !== 'surface');
 	let lastAgent = -1;
-	chat.forEach((m, i) => {
+	visible.forEach((m, i) => {
 		if (m.role === 'agent') lastAgent = i;
 	});
-	const stored: ChatLine[] = chat.map((m, i) => ({
+	const stored: ChatLine[] = visible.map((m, i) => ({
 		key: `${m.conversation_id}|${m.message_id}|${m.role}`,
 		role: m.role,
 		text: m.text,
