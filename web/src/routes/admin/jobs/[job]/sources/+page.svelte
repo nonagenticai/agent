@@ -35,6 +35,7 @@
 		storeFeeds,
 		type KindFeed,
 	} from '$lib/tenant/sources-T9';
+	import { chatHref } from '$lib/release/chat-link';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import LiveNote from '$lib/release/LiveNote.svelte';
 	import Freshness from '$lib/ui/Freshness.svelte';
@@ -130,7 +131,7 @@
 </PageHead>
 
 <LiveNote
-	what="Sources, column mappings and documents are the data plane: ingestion writes data, not agent design."
+	what="Sources, column mappings and documents are the data plane: an ingest run writes data live without a release; the ontology and kind bindings they fill are design (draft → test chat → release)."
 />
 
 <!-- The chain this page is about, with live counts; every step links to the page that owns it. -->
@@ -324,7 +325,7 @@
 				<li>
 					<strong>The mapping points into the job's ontology</strong> (template objects plus your refinements,
 					<a href={jobPath(app.job, '/ontology')}>Ontology</a>). Ontology changes are design: saved to draft,
-					tried in the <a href="/chat">test chat</a>, live once you
+					tried in the <a href={chatHref(app.job, { env: 'test' })}>test chat</a>, live once you
 					<a href={jobPath(app.job, '/release')}>publish</a>; a mapped attribute that disappears blocks the
 					next re-sync until you remap it.
 				</li>

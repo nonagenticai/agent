@@ -8,6 +8,7 @@
 	import { writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
 	import { jobPath } from '$lib/scope';
+	import { chatHref } from '$lib/release/chat-link';
 	import type { ConflictBoard, ConflictCard } from '$lib/api/types/release';
 	import {
 		CONFLICT_ACTION,
@@ -133,7 +134,7 @@
 				{#if b.draft_count}
 					The draft holds {b.draft_count} unpublished change{b.draft_count === 1 ? '' : 's'}.
 				{/if}
-				<a href={jobPath(app.job, '/release')}>Review &amp; publish</a> ·
+				<a href={jobPath(app.job, '/release')}>Review release</a> ·
 				<a href={jobPath(app.job, '/refinements')}>All your refinements</a>
 			</p>
 		</div>
@@ -326,10 +327,10 @@
 										applied.
 										{c.draft.in_release
 											? `It ships when ${c.draft.in_release} is applied.`
-											: 'Cut a release on Review & publish to include it.'}
+											: 'Approve a release on Release to include it.'}
 									</span>
 									<span class="cf-decided-act">
-										<a class="btn sm" href="/chat">Test in test chat</a>
+										<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 										{#if c.draft.id}
 											<button
 												class="btn sm"
