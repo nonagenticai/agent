@@ -28,7 +28,9 @@
 			n: 'N3',
 			label: 'Role grants',
 			owner: 'template',
-			text: 'what each role may call; you can only remove',
+			text: superAdmin
+				? 'what each role may call; you can only remove'
+				: 'set by the platform; in your tenant you can only remove',
 			href: superAdmin ? '/platform/agent-roles' : null,
 			here: true,
 		},
