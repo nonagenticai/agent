@@ -9,6 +9,7 @@
 pub mod classify;
 pub mod engine;
 pub mod ingest;
+pub mod llm;
 pub mod portfolio;
 pub mod prompts;
 pub mod session;
