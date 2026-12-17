@@ -448,6 +448,16 @@ pub async fn mark_proposal_accepted(
     .await?)
 }
 
+/// Attach the job a `create_job` proposal created (before marking it accepted).
+pub async fn set_proposal_job(c: &mut PgConnection, id: Uuid, job_id: Uuid) -> ApiResult<()> {
+    sqlx::query("UPDATE authoring_proposal SET job_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(job_id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
 // ----- portfolio recommendations -----
 
 pub async fn list_recommendations(c: &mut PgConnection) -> ApiResult<Vec<AuthoringRecommendation>> {
