@@ -199,6 +199,11 @@ pub async fn upstreams(
 ) -> ApiResult<(Arc<dyn Answerer>, Arc<dyn Judge>)> {
     let mut tx = begin_job(&st.db, ctx.tenant, ctx.job.id).await?;
     let kinds = KnowledgeAnswerer::kinds_of(&mut tx, st, &ctx.job, &ctx.release_id).await?;
+    let language: String = sqlx::query_scalar("SELECT languages[1] FROM jobs WHERE id = $1")
+        .bind(ctx.job.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or_default();
     let of = DesignOf::Release(ctx.release_id.clone());
     let resolved = match llm::resolve(&mut tx, st, ctx.tenant, &ctx.job, Use::Gates, &of).await {
         Ok(r) => r,
@@ -221,6 +226,7 @@ pub async fn upstreams(
             job: ctx.job.clone(),
             release_id: ctx.release_id.clone(),
             kinds,
+            language: (!language.is_empty()).then_some(language),
         }),
         judge,
     ))
