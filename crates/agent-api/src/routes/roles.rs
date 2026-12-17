@@ -17,7 +17,15 @@ pub fn catalog_json() -> Value {
     Value::Array(
         Role::ALL
             .into_iter()
-            .map(|r| json!({"key": r.key(), "label": r.label(), "description": r.description()}))
+            .map(|r| {
+                let implies: Vec<&'static str> = r.implies().iter().map(|i| i.key()).collect();
+                json!({
+                    "key": r.key(),
+                    "label": r.label(),
+                    "description": r.description(),
+                    "implies": implies,
+                })
+            })
             .collect(),
     )
 }

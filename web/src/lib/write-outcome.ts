@@ -5,7 +5,7 @@
 // stored it). An uncertain write is never resubmitted automatically: the form re-reads the resource and compares
 // it with what it sent (`reconcile`). Pure functions only, so they are unit tested directly.
 import { ApiError } from './api/errors';
-import { ROLE_LABEL, type Role } from './api/types/core';
+import { ROLE_LABEL, sortRoles, type Role } from './api/types/core';
 
 export type WriteKind = 'ok' | 'rejected' | 'uncertain';
 export type WriteOutcome =
@@ -144,8 +144,24 @@ export function fieldFault<F extends string>(
 	return { field, code: e.code, message: e.message };
 }
 
-/** The text of a 403: the role the API named (D88 `missing_role`), else the server's message. */
+/** The §R.1 roles a 403 says would have been accepted (`details.allowed_roles`, else `missing_role`). */
+export function allowedRoles(e: ApiError): Role[] {
+	const raw = e.details.allowed_roles;
+	if (Array.isArray(raw)) {
+		const roles = raw.filter((r): r is Role => typeof r === 'string' && r in ROLE_LABEL);
+		if (roles.length) return sortRoles(roles);
+	}
+	return e.missingRole && e.missingRole in ROLE_LABEL ? [e.missingRole as Role] : [];
+}
+
+/** The text of a 403: the role(s) the API named (D88 `missing_role` / `allowed_roles`), else the server's message. */
 export function forbiddenText(e: ApiError): string {
-	const label = e.missingRole && ROLE_LABEL[e.missingRole as Role];
-	return label ? `Needs the ${label} role.` : e.message || 'Not allowed.';
+	const roles = allowedRoles(e);
+	if (roles.length) {
+		const labels = roles.map((r) => ROLE_LABEL[r]);
+		const named =
+			labels.length > 1 ? `${labels.slice(0, -1).join(', ')} or ${labels[labels.length - 1]}` : labels[0];
+		return `Needs the ${named} role.`;
+	}
+	return e.message || 'Not allowed.';
 }

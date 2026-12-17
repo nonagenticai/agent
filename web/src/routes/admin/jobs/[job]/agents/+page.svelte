@@ -7,7 +7,7 @@
 	import { page } from '$app/state';
 	import { api, app, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { writeAttrs } from '$lib/auth/roles';
+	import { isSuperAdmin, writeAttrs } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
 	import { setQuery } from '$lib/query';
 	import { jobPath } from '$lib/scope';
@@ -43,6 +43,7 @@
 	import MilestoneChip from '$lib/ui/MilestoneChip.svelte';
 	import AgentFlow from './AgentFlow.svelte';
 
+	const sa = $derived(isSuperAdmin(session));
 	const agents = new Resource(async () => {
 		const [page, fleet] = await Promise.all([
 			api().busAgents(),
@@ -213,10 +214,20 @@
 		<!-- 3. The message path: steps, roles, agents -->
 		<Card title="The message path">
 			<p class="j23-lead">
-				A customer message passes left to right. Every step is done by agents running as one
-				<a href="/platform/agent-roles">agent role</a> — the role decides which operations they may call. Click
-				an agent for its instances, config and what to do.
+				A customer message passes left to right. Every step is done by agents running as one {#if sa}<a
+						href="/platform/agent-roles"
+					>
+						agent role
+					</a>{:else}agent role{/if} — the role decides which operations they may call. Click an agent for its instances,
+				config and what to do.
 			</p>
+			{#if !sa}
+				<p class="j23-lead" data-testid="agent-roles-explainer">
+					Agent role grants are set by the platform; in your tenant you can
+					<a href={jobPath(app.job, '/toolsets')}>narrow tool grants per activity</a>, change assistant
+					settings and <a href={jobPath(app.job, '/operations')}>route operations</a>.
+				</p>
+			{/if}
 			<AgentFlow {items} {fleet} onpick={pick} />
 		</Card>
 
@@ -540,7 +551,15 @@
 					Operation calls
 				</a>{/if}
 			{#if sel.model_routes.length}<a class="btn sm" href="/admin/providers">Providers</a>{/if}
-			<a class="btn sm" href="/platform/agent-roles">Agent roles</a>
+			{#if sa}
+				<a class="btn sm" href="/platform/agent-roles">Agent roles</a>
+			{:else}
+				<span class="cell-sub" data-testid="agent-roles-platform-note">
+					Agent role grants are set by the platform; in your tenant you can narrow tool grants per activity,
+					change assistant settings and route operations on
+					<a href={jobPath(app.job, '/toolsets')}>Toolsets</a>.
+				</span>
+			{/if}
 		</div>
 	{/if}
 </Drawer>

@@ -149,6 +149,7 @@
 <PageHead id="J1" sub="Where this agent stands, what needs you, and what it is doing right now.">
 	{#snippet actions()}
 		<Freshness resource={overview} />
+		<a class="btn" href="{href('/handover')}#team-routing">Team &amp; routing</a>
 		<a class="btn" href="/chat">Try in test chat</a>
 		<a class="btn primary" href="/console">Open live console</a>
 	{/snippet}
