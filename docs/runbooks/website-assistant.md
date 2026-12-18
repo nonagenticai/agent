@@ -65,8 +65,8 @@ What the assistant should do for each visitor intent:
   raisemytickets.com and merqi.nl expose only the three CRM tools (`crm_capture_lead`,
   `crm_add_note`, `crm_link_contact_company`).
 - **Early access (nonagentic.ai only)** — a visitor asking for early access to
-  CommonPractice gives an email and an explicit yes, then the assistant calls
-  `early_access_request` with `product="commonpractice"`; the MCP server files it with
+  CommonPractice gives their name, email and an explicit yes, then the assistant
+  calls `early_access_request` with `product="commonpractice"`; the MCP server files it with
   the intake's authenticated chat route (`mcp-early-access` Keycloak client,
   `EARLY_ACCESS_PRODUCTS=commonpractice`). Never claim it was filed without tool
   success; do not offer it for other products.
