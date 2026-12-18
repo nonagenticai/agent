@@ -73,8 +73,24 @@ proposal calls the ordinary D54 handlers.
   failed**; regression filters from the same binary **527 passed; 5 failed** — 4 `b3::sources`
   were Docker `/dev/shm` exhaustion (pass 4/4 serially), 1 real
   (`b4::migration_order` needed `285` in `B4_HIGH`, edited after the compile, verified in Session
-  5). Static gate, metadata, web checks green. Next: Session 5 — live browser acceptance on the
-  local platform stack (fake-LLM authoring script + Playwright spec). Nothing pushed.
+  5). Static gate, metadata, web checks green.
+- 2026-12-18 Session 5 — live browser acceptance on the local platform stack. One local compile
+  (`cargo-guard.py build --locked -p agent-api --bins --tests`, 4m38s) → frozen
+  `target/local/bins-ja-47c43a3d` (`SOURCE_SHA=47c43a3d`); `migration_order` from the fresh test
+  binary **15 passed; 0 failed** (the `B4_HIGH` `285` fix is verified). Fake LLM gained deterministic
+  authoring engine + classify branches (`scripts/local/kc-fake-llm.mjs`, existing branches
+  unchanged); `scripts/local/ps-lib.mjs::customerChat` sends the R-03 `message_id` (stale harness
+  helper — the smoke was failing `invalid_message_id` on main before this). New Playwright spec
+  `web/tests/e2e/authoring.spec.ts` (+ `fixtures/authoring/shop.txt`): tenant admin creates a
+  session, attaches a document, sends a natural request, sees classification + blocking question,
+  waives it, drafts and accepts the `Create job` proposal (job `customer_service` created with a
+  ledger id, in `GET /api/jobs`), runs Portfolio analysis. Run on `web-e2e.sh` (PORT_BASE 200):
+  **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (0 console errors, portfolio returned
+  `combine` + `low_volume_duplicate`). Re-run on the same `--reuse` journey answers 409
+  `job_exists` (same department job key) — correct behaviour, use a fresh journey. Web
+  `format:check` / `ci:verify` (0 errors) / `npm test` 454/454 green. Pre-existing main failure
+  noted, not ours: `rule-authoring.spec.ts` strict-mode locator (combobox + listbox share the
+  label). Nothing pushed; push/preflight/PR awaits the owner's approval.
 
 ## Decision notes
 

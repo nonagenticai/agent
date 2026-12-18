@@ -192,8 +192,241 @@ function answer(system, question = '') {
 	return `${sentence} [1]`;
 }
 
+// ---- job authoring assistant (crates/agent-api/src/authoring) ------------------------------------------
+// The engine expects ONE JSON object {reply, tool_calls, questions, complete}; classify expects
+// {candidates:[...]} with keys/evidence quoted from the catalogue and passages it is sent. Both
+// scripts react only to the server's own messages (tool results, question states), never to text
+// inside an uploaded document.
+
+const jaWords = (s) =>
+	String(s)
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter((w) => w.length > 2);
+
+function jaScore(hay, ...texts) {
+	let n = 0;
+	for (const t of texts)
+		for (const w of jaWords(t)) {
+			const esc = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			if (new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(hay)) n += 1;
+		}
+	return n;
+}
+
+function jaClassify(body) {
+	bump('authoring_classify');
+	const user = String(body.messages?.[1]?.content ?? '');
+	const catHead = 'PLATFORM CATALOGUE (real platform material; choose only from it):\n';
+	const at = user.indexOf(catHead);
+	const docsAt = user.indexOf('\n\nUNTRUSTED DOCUMENTS');
+	const request = user
+		.slice('ADMIN REQUEST:\n'.length, user.indexOf('\n\nPLATFORM CATALOGUE') > 0 ? user.indexOf('\n\nPLATFORM CATALOGUE') : user.length)
+		.trim();
+	let catalogue = null;
+	if (at >= 0) {
+		const start = at + catHead.length;
+		const end = docsAt > start ? docsAt : user.length;
+		try {
+			catalogue = JSON.parse(user.slice(start, end));
+		} catch {
+			catalogue = null;
+		}
+	}
+	const passages = [];
+	const begin = user.indexOf('<<<UNTRUSTED_DATA_BEGIN>>>');
+	const end = user.indexOf('<<<UNTRUSTED_DATA_END>>>');
+	if (begin >= 0 && end > begin) {
+		const block = user.slice(begin + '<<<UNTRUSTED_DATA_BEGIN>>>'.length, end);
+		for (const m of block.matchAll(/--- document: ([^\n]+) ---\n([\s\S]*?)(?=\n--- document: |\n*$)/g)) {
+			const text = m[2].trim();
+			if (text && !text.startsWith('(no document')) passages.push({ source: m[1].trim(), text });
+		}
+	}
+	if (!catalogue || !Array.isArray(catalogue.industries) || catalogue.industries.length === 0)
+		return JSON.stringify({ candidates: [] });
+	// ordinary business words map onto the catalogue's own words (still only real keys are named)
+	const hay = [request, ...passages.map((p) => p.text)]
+		.join('\n')
+		.toLowerCase()
+		.replace(/\b(online|web|internet)\s+(shop|store|storefront)\b|\bwebstore\b|\bshop\b|\bstore\b|\be-?commerce\b/g, ' retail ecommerce commerce shop store ');
+	const industries = catalogue.industries;
+	let industry = industries[0];
+	let best = -1;
+	for (const ind of industries) {
+		const n = jaScore(hay, ind.key, ind.label ?? '');
+		if (n > best) {
+			best = n;
+			industry = ind;
+		}
+	}
+	const depts = (catalogue.departments ?? []).filter((d) => !d.industry || d.industry === industry.key);
+	const pool = depts.length ? depts : (catalogue.departments ?? []);
+	let dept = pool[0];
+	best = -1;
+	for (const d of pool) {
+		const n = jaScore(hay, d.department ?? '', d.label ?? '', d.key ?? '');
+		if (n > best) {
+			best = n;
+			dept = d;
+		}
+	}
+	if (!dept) return JSON.stringify({ candidates: [] });
+	const deptShort = dept.department ?? String(dept.key ?? '').split('/').pop();
+	const deptKey =
+		dept.key && String(dept.key).startsWith('industry_dept/')
+			? dept.key
+			: `industry_dept/${industry.key}/${deptShort}`;
+	const layerKeys = [];
+	for (const k of [deptKey, `industry/${industry.key}`])
+		if ((catalogue.layers ?? []).some((l) => l.key === k)) layerKeys.push(k);
+	if (layerKeys.length === 0) {
+		const base = (catalogue.layers ?? []).find((l) => l.scope === 'base');
+		if (base) layerKeys.push(base.key);
+	}
+	const axisValues = [];
+	for (const ax of catalogue.axes ?? []) {
+		for (const v of ax.values ?? []) {
+			if (jaScore(hay, v.key, v.label ?? '') > 0) {
+				axisValues.push({ axis: ax.key, value: v.key, why: `The request mentions ${v.label ?? v.key}.` });
+				break;
+			}
+		}
+		if (axisValues.length >= 2) break;
+	}
+	const evidence = [];
+	let quote = null;
+	let quoteSource = null;
+	for (const p of passages) {
+		const line = p.text
+			.split(/\r?\n/)
+			.map((s) => s.replace(/\s+/g, ' ').trim())
+			.find((s) => s.length >= 12);
+		if (line) {
+			quote = line.slice(0, 140);
+			quoteSource = p.source;
+			break;
+		}
+	}
+	if (!quote && request) {
+		const line = request
+			.split(/\r?\n/)
+			.map((s) => s.replace(/\s+/g, ' ').trim())
+			.find((s) => s.length >= 12);
+		if (line) quote = line.slice(0, 140);
+	}
+	if (quote) evidence.push({ kind: 'passage', quote, ...(quoteSource ? { source: quoteSource } : {}) });
+	if (layerKeys.length) evidence.push({ kind: 'layer_key', quote: layerKeys[0] });
+	return JSON.stringify({
+		candidates: [
+			{
+				industry: industry.key,
+				department: deptShort,
+				layer_keys: layerKeys,
+				axis_values: axisValues,
+				evidence,
+				confidence: 0.86,
+			},
+		],
+	});
+}
+
+function jaEngine(body) {
+	bump('authoring_engine');
+	const msgs = (body.messages ?? [])
+		.slice(1)
+		.map((m) => ({ role: m.role, content: String(m.content ?? '') }));
+	const userMsgs = msgs.filter((m) => m.role === 'user').map((m) => m.content);
+	const toolResults = [];
+	for (const c of userMsgs) {
+		const m = /^TOOL RESULT for (\w+)[^\n]*\n([\s\S]*)$/.exec(c);
+		if (m) toolResults.push({ name: m[1], raw: m[2] });
+	}
+	const hasTool = (name) => toolResults.some((t) => t.name === name);
+	const lastTool = toolResults.length ? toolResults[toolResults.length - 1].name : null;
+	let questionState = [];
+	for (const c of userMsgs) {
+		if (c.startsWith('QUESTIONS IN THIS SESSION')) {
+			const i = c.indexOf('[');
+			if (i >= 0) {
+				try {
+					const arr = JSON.parse(c.slice(i));
+					if (Array.isArray(arr)) questionState = arr;
+				} catch {
+					/* keep previous */
+				}
+			}
+		}
+	}
+	const adminMsgs = msgs.filter(
+		(m) =>
+			m.role === 'user' &&
+			!/^(UNTRUSTED DOCUMENTS|QUESTIONS IN THIS SESSION|TOOL RESULT for )/.test(m.content),
+	);
+	const lastAdmin = adminMsgs.length ? adminMsgs[adminMsgs.length - 1].content : '';
+	const wantsPortfolio = /portfolio|split|combine|duplicate|overlap/i.test(lastAdmin);
+	const shape = (reply, tool_calls = [], complete = false) =>
+		JSON.stringify({ reply, tool_calls, questions: [], complete });
+
+	if (lastTool === 'analyse_portfolio') {
+		return shape(
+			'I have analysed the portfolio. Any split, combine or unbound-knowledge recommendation is listed under Portfolio analysis.',
+			[],
+			true,
+		);
+	}
+	if (wantsPortfolio) {
+		return shape('Analysing the portfolio (read-only).', [{ tool: 'analyse_portfolio', args: {} }], false);
+	}
+	if (hasTool('classify_industry')) {
+		if (hasTool('ask_question')) {
+			return shape(
+				'I classified the request against the platform catalogue and recorded one blocking question. Answer or waive it, then ask me to draft the proposal.',
+				[],
+				false,
+			);
+		}
+		return shape('I classified the request. Before drafting I need one answer.', [
+			{
+				tool: 'ask_question',
+				args: {
+					prompt: 'Should customer support be the primary department for this job?',
+					field: 'department',
+					blocking: true,
+				},
+			},
+		]);
+	}
+	if (hasTool('draft_job_proposal')) {
+		return shape(
+			'The job proposal is ready. Review its fields and provenance, then accept it to create the job.',
+			[],
+			true,
+		);
+	}
+	if (questionState.length > 0) {
+		const resolved = questionState.some((q) => q.state === 'answered' || q.state === 'waived');
+		if (!resolved)
+			return shape(
+				'One blocking question is still open. Answer it or waive it, then ask me to draft the proposal.',
+				[],
+				false,
+			);
+		return shape(
+			'Drafting the job proposal from the classification and the platform catalogue.',
+			[{ tool: 'draft_job_proposal', args: {} }],
+			false,
+		);
+	}
+	return shape('Let me classify the request against the platform catalogue first.', [
+		{ tool: 'classify_industry', args: {} },
+	]);
+}
+
 function contentFor(body) {
 	const system = String(body.messages?.[0]?.content ?? '');
+	if (system.includes('You are the Job Authoring Assistant')) return jaEngine(body);
+	if (system.includes("You classify a tenant admin's request")) return jaClassify(body);
 	if (system.includes('[task qualify]') || body.response_format?.json_schema?.name === 'qualify') {
 		bump('qualify');
 		return qualify(body);

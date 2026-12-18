@@ -389,6 +389,36 @@ fifth is `b4::migration_order::b4_applied_after_0122_and_fresh_order` (genuine: 
 prepared / 0 failed), `cargo metadata --locked`, web `format:check` / `ci:verify` (0 errors) /
 `npm test` 454/454. Nothing pushed.
 
+Session 5 (2026-12-18) — live browser acceptance on the real local platform stack (nothing pushed):
+- One local compile: `cargo-guard.py build --locked -p agent-api --bins --tests` (4m 38s, exit 0);
+  the five binaries copied to frozen `target/local/bins-ja-47c43a3d` (`SOURCE_SHA=47c43a3d`).
+  From the freshly built `all` test binary, `migration_order` → **15 passed; 0 failed**
+  (`b4::migration_order::b4_applied_after_0122_and_fresh_order` green), confirming the `B4_HIGH` fix.
+- Fake LLM (`scripts/local/kc-fake-llm.mjs`): deterministic authoring engine branch (JSON
+  `{reply, tool_calls, questions, complete}`: classify → blocking `ask_question` → after
+  answer/waive `draft_job_proposal` → complete; `analyse_portfolio` on a portfolio request) and a
+  classify branch that answers only with real keys/evidence parsed from the sent catalogue and
+  passages; `/__calls` counts `authoring_engine` / `authoring_classify`. Existing branches unchanged.
+- `scripts/local/ps-lib.mjs`: `customerChat` now sends the R-03 `message_id` agent-api requires
+  (stale harness helper; the smoke had been failing `invalid_message_id` on main, unrelated to the
+  authoring branch).
+- New Playwright spec `web/tests/e2e/authoring.spec.ts` (+ `fixtures/authoring/shop.txt`) on
+  `scripts/local/web-e2e.sh` (PORT_BASE 200): tenant admin signs in, creates a session, attaches
+  the `.txt`, sends a natural request, classification + blocking question shown, waives it, asks
+  for the draft, accepts the `Create job` proposal (job `customer_service` created, ledger id
+  written, present in `GET /api/jobs`), runs Portfolio analysis. Provider setup binds the tenant
+  `generator` use to the fake LLM with an inference-router bundle token minted from the fake
+  licences admin (the stack's fake LLM enforces bundle tokens).
+- Run: `PS_DB_SUFFIX=_e2e PORT_BASE=200 scripts/local/web-e2e.sh --bin <frozen> 'e2e/authoring\.spec\.ts$' --project=desktop`
+  → **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (2.3 s browser, 0 console errors);
+  portfolio analysis returned two real recommendations (`combine`, `low_volume_duplicate` over the
+  smoke job and the accepted job). Re-run note: the spec creates job key `customer_service` from
+  the department default, so a second run on the same `--reuse` journey answers 409 `job_exists`
+  (correct product behaviour) — run it on a fresh journey. A full-suite accidental run also hit
+  `rule-authoring.spec.ts` (strict-mode locator: combobox + listbox share the label) — untouched
+  by this branch, pre-existing on main. Web `format:check`, `ci:verify` (0 errors), `npm test`
+  454/454 green.
+
 ## 9. Out of scope
 
 Assistant writing job configuration without an admin accept; cross-tenant portfolio analysis; changing the
