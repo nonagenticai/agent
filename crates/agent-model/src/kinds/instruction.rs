@@ -125,6 +125,8 @@ pub struct InstructionSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     pub text: String,
+    /// The language of a variant section: the row's `language` field, or the `language=<tag>` of the
+    /// `job/<j>/language=<tag>` layer that owns the row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// The channel `c` of a `job/<j>/channel=<c>` layer's section: it belongs to that channel's view only.
@@ -147,7 +149,8 @@ impl InstructionSection {
     }
 }
 
-/// One folded slot: its sections in fold order (channel sections included) and their texts joined by a blank line.
+/// One folded slot: its sections in fold order (channel and language sections included) and their texts joined by a
+/// blank line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoldedInstruction {
     /// The slot.
@@ -157,21 +160,84 @@ pub struct FoldedInstruction {
     /// The channels whose own layer replaced or hid the slot: their view drops the channel-agnostic sections.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channel_replaces: Vec<String>,
+    /// The primary language tags whose own layer replaced or hid the neutral sections: their view drops the neutral
+    /// sections (a language variant replaces the template's base text for that language only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub language_replaces: Vec<String>,
 }
 
 impl FoldedInstruction {
     /// The sections a turn on `channel` sees: the channel-agnostic ones (unless that channel's layer replaced or hid
     /// the slot), then that channel's own. `None`: the channel-agnostic sections only.
     pub fn view(&self, channel: Option<&str>) -> Vec<&InstructionSection> {
-        let replaced = channel.is_some_and(|c| self.channel_replaces.iter().any(|r| r == c));
-        self.sections
+        self.view_localized(channel, None)
+    }
+
+    /// [`Self::view`] narrowed to `locale`: when the slot has language variants, the language-tagged sections for the
+    /// requested primary language (or the `en` variant when the locale has none, or the neutral sections when no
+    /// variant exists). A language whose layer replaced or hid the slot keeps only its own sections. With no locale
+    /// or no language-tagged sections the view is exactly [`Self::view`].
+    pub fn view_localized(
+        &self,
+        channel: Option<&str>,
+        locale: Option<&str>,
+    ) -> Vec<&InstructionSection> {
+        let channel_replaced =
+            channel.is_some_and(|c| self.channel_replaces.iter().any(|r| r == c));
+        let channel_view: Vec<&InstructionSection> = self
+            .sections
             .iter()
             .filter(|s| match s.channel.as_deref() {
-                None => !replaced,
+                None => !channel_replaced,
                 Some(c) => Some(c) == channel,
             })
-            .collect()
+            .collect();
+        let Some(locale) = locale.map(str::trim).filter(|l| !l.is_empty()) else {
+            return channel_view;
+        };
+        if !channel_view.iter().any(|s| s.language.is_some()) {
+            return channel_view;
+        }
+        let view_for = |lang: &str| -> Vec<&InstructionSection> {
+            let replaced = self
+                .language_replaces
+                .iter()
+                .any(|r| primary_language(r) == lang);
+            channel_view
+                .iter()
+                .copied()
+                .filter(|s| match s.language.as_deref() {
+                    None => !replaced,
+                    Some(l) => primary_language(l) == lang,
+                })
+                .collect()
+        };
+        let wanted = primary_language(locale);
+        let requested = view_for(&wanted);
+        let wanted_replaced = self
+            .language_replaces
+            .iter()
+            .any(|r| primary_language(r) == wanted);
+        if requested.iter().any(|s| s.language.is_some()) || wanted_replaced {
+            return requested;
+        }
+        if wanted != "en" {
+            let english = view_for("en");
+            if english.iter().any(|s| s.language.is_some()) {
+                return english;
+            }
+        }
+        requested
     }
+}
+
+/// The primary language tag of a BCP-47-ish tag (`nl-BE` -> `nl`, lower-case).
+pub fn primary_language(tag: &str) -> String {
+    tag.trim()
+        .split(|c| c == '-' || c == '_')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 /// The channel `c` of a `job/<j>/channel=<c>` layer label.
@@ -183,10 +249,20 @@ fn channel_of(layer: &str) -> Option<String> {
         .map(|(_, value)| value)
 }
 
+/// The language `<tag>` of a `job/<j>/language=<tag>` layer label.
+fn language_of(layer: &str) -> Option<String> {
+    LayerKey::parse_label(layer)
+        .ok()
+        .and_then(|k| k.dimension)
+        .filter(|(dim, _)| dim == "language")
+        .map(|(_, value)| value)
+}
+
 #[derive(Debug, Default)]
 struct SlotState {
     sections: Vec<InstructionSection>,
     replaced: Vec<String>,
+    language_replaces: Vec<String>,
 }
 
 /// The per-slot fold (module docs).
@@ -199,18 +275,25 @@ impl InstructionFold {
     /// Apply an `add` / `patch` of `slot` from `layer` (pinned at `tag`).
     pub fn set(&mut self, layer: &str, tag: Option<&str>, slot: &str, f: &InstructionFields) {
         let channel = channel_of(layer);
+        let layer_language = language_of(layer);
         let state = self.slots.entry(slot.to_owned()).or_default();
         if f.mode == Mode::Replace {
-            match &channel {
-                None => *state = SlotState::default(),
-                Some(c) => hide_for(state, c),
+            if let Some(lang) = &layer_language {
+                // A language-variant layer replaces the slot for its language only: the
+                // neutral (base) sections stay for every other language's view.
+                hide_for_language(state, lang);
+            } else {
+                match &channel {
+                    None => *state = SlotState::default(),
+                    Some(c) => hide_for(state, c),
+                }
             }
         }
         state.sections.push(InstructionSection {
             layer: layer.to_owned(),
             tag: tag.map(str::to_owned),
             text: f.text.trim().to_owned(),
-            language: f.language.clone(),
+            language: layer_language.or_else(|| f.language.clone()),
             channel,
         });
     }
@@ -223,14 +306,19 @@ impl InstructionFold {
     /// A tombstone from `layer`: a channel layer hides the slot for its channel only; any other layer removes it
     /// ([`Self::remove`]).
     pub fn remove_at(&mut self, layer: &str, slot: &str) {
-        match channel_of(layer) {
-            None => self.remove(slot),
-            Some(c) => {
-                if let Some(state) = self.slots.get_mut(slot) {
-                    hide_for(state, &c);
-                }
+        if let Some(c) = channel_of(layer) {
+            if let Some(state) = self.slots.get_mut(slot) {
+                hide_for(state, &c);
             }
+            return;
         }
+        if let Some(lang) = language_of(layer) {
+            if let Some(state) = self.slots.get_mut(slot) {
+                hide_for_language(state, &lang);
+            }
+            return;
+        }
+        self.remove(slot);
     }
 
     /// The folded slots in [`SLOTS`] order.
@@ -238,7 +326,11 @@ impl InstructionFold {
         SLOTS
             .iter()
             .filter_map(|slot| {
-                let SlotState { sections, replaced } = self.slots.remove(*slot)?;
+                let SlotState {
+                    sections,
+                    replaced,
+                    language_replaces,
+                } = self.slots.remove(*slot)?;
                 if sections.is_empty() {
                     return None;
                 }
@@ -252,6 +344,7 @@ impl InstructionFold {
                     text,
                     sections,
                     channel_replaces: replaced,
+                    language_replaces,
                 })
             })
             .collect()
@@ -264,6 +357,24 @@ fn hide_for(state: &mut SlotState, c: &str) {
     state.sections.retain(|s| s.channel.as_deref() != Some(c));
     if !state.replaced.iter().any(|r| r == c) {
         state.replaced.push(c.to_owned());
+    }
+}
+
+/// Language `lang`'s view of `state` drops the neutral sections (they stay for every other language's view) and
+/// `lang`'s own sections so far; other languages' sections stay in place.
+fn hide_for_language(state: &mut SlotState, lang: &str) {
+    let primary = primary_language(lang);
+    state.sections.retain(|s| {
+        !s.language
+            .as_deref()
+            .is_some_and(|l| primary_language(l) == primary)
+    });
+    if !state
+        .language_replaces
+        .iter()
+        .any(|r| primary_language(r) == primary)
+    {
+        state.language_replaces.push(primary);
     }
 }
 
@@ -430,6 +541,150 @@ mod tests {
         g.set("base", None, "tone", &fields("Kind.", Mode::Replace));
         g.remove_at("job/x", "tone");
         assert!(g.finish().is_empty());
+    }
+
+    #[test]
+    fn a_language_layer_varies_a_slot_per_locale_with_en_fallback() {
+        let views = |set: &[FoldedInstruction], slot: &str, locale: Option<&str>| -> Vec<String> {
+            set.iter()
+                .find(|i| i.key == slot)
+                .map(|i| {
+                    i.view_localized(None, locale)
+                        .iter()
+                        .map(|s| s.text.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut f = InstructionFold::default();
+        f.set(
+            "base",
+            None,
+            "identity",
+            &fields("English base.", Mode::Replace),
+        );
+        f.set(
+            "job/coach",
+            None,
+            "identity",
+            &fields("Coach.", Mode::Append),
+        );
+        f.set(
+            "job/coach/language=en",
+            None,
+            "identity",
+            &fields("English coach.", Mode::Replace),
+        );
+        f.set(
+            "job/coach/language=nl",
+            None,
+            "identity",
+            &fields("Nederlandse coach.", Mode::Replace),
+        );
+        f.set(
+            "job/coach/language=nl-BE",
+            None,
+            "identity",
+            &fields("Belgische coach.", Mode::Replace),
+        );
+        let set = f.finish();
+        // no locale: every section, unchanged from before language variants existed
+        assert_eq!(
+            views(&set, "identity", None),
+            [
+                "English base.",
+                "Coach.",
+                "English coach.",
+                "Nederlandse coach."
+            ]
+        );
+        // nl: the nl variant replaces the neutral text for nl only
+        assert_eq!(views(&set, "identity", Some("nl")), ["Nederlandse coach."]);
+        // a region tag resolves by its primary language, and the later layer replaced the earlier one
+        assert_eq!(views(&set, "identity", Some("nl-BE")), ["Belgische coach."]);
+        // en: its own variant replaced the neutral text
+        assert_eq!(views(&set, "identity", Some("en")), ["English coach."]);
+        // a locale with no variant falls back to en's variant
+        assert_eq!(views(&set, "identity", Some("fr")), ["English coach."]);
+        let identity = set.iter().find(|i| i.key == "identity").unwrap();
+        assert_eq!(identity.language_replaces, ["en", "nl"]);
+        assert_eq!(
+            identity.sections[3].language.as_deref(),
+            Some("nl"),
+            "the layer's language tag lands on the section"
+        );
+    }
+
+    #[test]
+    fn a_language_tombstone_hides_the_slot_for_that_language_only() {
+        let views = |set: &[FoldedInstruction], locale: Option<&str>| -> Vec<String> {
+            set.iter()
+                .find(|i| i.key == "format")
+                .map(|i| {
+                    i.view_localized(None, locale)
+                        .iter()
+                        .map(|s| s.text.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut f = InstructionFold::default();
+        f.set(
+            "job/coach",
+            None,
+            "format",
+            &fields("Short.", Mode::Replace),
+        );
+        f.set(
+            "job/coach/language=en",
+            None,
+            "format",
+            &fields("Short EN.", Mode::Replace),
+        );
+        f.set(
+            "job/coach/language=nl",
+            None,
+            "format",
+            &fields("Kort.", Mode::Replace),
+        );
+        f.remove_at("job/coach/language=nl", "format");
+        let set = f.finish();
+        assert_eq!(views(&set, Some("en")), ["Short EN."]);
+        assert!(views(&set, Some("nl")).is_empty());
+        assert_eq!(views(&set, Some("fr")), ["Short EN."]);
+        assert_eq!(views(&set, None), ["Short.", "Short EN.", "Kort."]);
+    }
+
+    #[test]
+    fn no_language_sections_keeps_the_view_identical_for_any_locale() {
+        let mut f = InstructionFold::default();
+        f.set("job/coach", None, "tone", &fields("Warm.", Mode::Replace));
+        f.set(
+            "job/coach/language=nl",
+            None,
+            "policy",
+            &fields("Beleid.", Mode::Replace),
+        );
+        let set = f.finish();
+        let tone = set.iter().find(|i| i.key == "tone").unwrap();
+        assert_eq!(
+            tone.view_localized(None, Some("nl"))
+                .iter()
+                .map(|s| s.text.clone())
+                .collect::<Vec<_>>(),
+            ["Warm."]
+        );
+        // a slot with variants but no neutral text and no requested variant -> en, then neutral-only
+        let policy = set.iter().find(|i| i.key == "policy").unwrap();
+        assert!(policy.view_localized(None, Some("fr")).is_empty());
+        assert_eq!(
+            policy
+                .view_localized(None, Some("nl"))
+                .iter()
+                .map(|s| s.text.clone())
+                .collect::<Vec<_>>(),
+            ["Beleid."]
+        );
     }
 
     #[test]

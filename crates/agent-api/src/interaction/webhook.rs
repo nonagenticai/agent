@@ -189,6 +189,7 @@ pub fn encode_request(r: &InteractionRequest, created_at: Option<&str>) -> Value
         "instructions": r.instructions,
         "input": input,
         "metadata": r.metadata,
+        "locale": r.locale,
         "created_at": created_at,
     })
 }
@@ -203,6 +204,8 @@ struct StoredRequest {
     input: Vec<StoredMessage>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    locale: Option<String>,
     created_at: Option<String>,
 }
 
@@ -254,6 +257,7 @@ pub fn decode_request(
         caller_instructions: false,
         input,
         metadata: s.metadata,
+        locale: s.locale,
     };
     Some((req, s.created_at))
 }

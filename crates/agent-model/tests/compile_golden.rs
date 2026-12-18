@@ -309,6 +309,69 @@ fn with_dimensions(channel: &[&str], region: Option<&str>) -> Selection {
 }
 
 #[test]
+fn language_dimension_layers_fold_without_being_selected() {
+    let layers = [
+        layer("L0", "base"),
+        layer("L1", "industry/retail"),
+        layer("L2", CS),
+        layer("L3", "job/x"),
+        layer("L4", "job/x/language=nl"),
+        layer("L5", "job/x/language=en"),
+    ];
+    let rows = [
+        row(
+            "r1",
+            "L3",
+            Kind::Instruction,
+            "identity",
+            Op::Add,
+            json!({"text": "English base."}),
+        ),
+        row(
+            "r2",
+            "L4",
+            Kind::Instruction,
+            "identity",
+            Op::Add,
+            json!({"text": "Nederlandse coach.", "language": "nl", "mode": "replace"}),
+        ),
+        row(
+            "r3",
+            "L5",
+            Kind::Instruction,
+            "identity",
+            Op::Add,
+            json!({"text": "English coach.", "language": "en", "mode": "replace"}),
+        ),
+    ];
+    // No selection names a `language` dimension, yet every job language layer folds.
+    let c = ok(run(&layers, &rows, &retail(), Some("x")));
+    assert!(c.effective.layers.contains(&"job/x/language=nl".to_owned()));
+    assert!(c.effective.layers.contains(&"job/x/language=en".to_owned()));
+    let identity = c
+        .catalogue
+        .instructions
+        .iter()
+        .find(|i| i.key == "identity")
+        .expect("identity instruction folded");
+    let texts = |locale: Option<&str>| -> Vec<String> {
+        identity
+            .view_localized(None, locale)
+            .iter()
+            .map(|s| s.text.clone())
+            .collect()
+    };
+    assert_eq!(texts(Some("nl")), ["Nederlandse coach."]);
+    assert_eq!(texts(Some("nl-BE")), ["Nederlandse coach."]);
+    assert_eq!(texts(Some("en")), ["English coach."]);
+    assert_eq!(texts(Some("fr")), ["English coach."]);
+    assert_eq!(
+        texts(None),
+        ["English base.", "Nederlandse coach.", "English coach."]
+    );
+}
+
+#[test]
 fn channel_multi_value_applies_each_layer() {
     let (layers, rows) = channel_world();
     let c = ok(run(
