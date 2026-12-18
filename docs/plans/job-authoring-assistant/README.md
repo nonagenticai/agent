@@ -4,7 +4,11 @@ Tenant-admin chat assistant that analyses a request plus uploaded files, classif
 department with evidence, synthesises a job proposal from platform material, records doubts as
 blocking questions, and recommends split/combine for existing jobs. Non-writing: accepting a
 proposal calls the ordinary D54 handlers (accepting a `journey_draft` starts the existing tenant
-generator run).
+generator run). Scope limit of "fully configure a whole job/agent": a `create_job` accept applies
+only the selection (profile, industry, departments, areas, channel, region); knowledge kinds are
+only drafted as review-scope proposals (max 3); `journey_draft` is only for existing jobs;
+procedures, gates, toolsets, channel bindings and direct business-axis value configuration remain
+manual.
 
 ## Documents
 
@@ -26,7 +30,8 @@ generator run).
 Migrations: 0287 (job authoring assistant, S0), 0288 (Session 8 hardening), 0289 (Session 10:
 proposal `result`, `authoring_session.turn_token`, wider `target_kind`). The family is 0287 + 0288 +
 0289; check `git fetch origin main` before push and renumber if origin/main took any of those numbers.
-Push-time state (Session 12): main's latest is `0286`; open PRs #161 and #162 add `0287_*`, #167 adds
+Push-time state (Session 13): `origin/main` is `c98f2589` (0 behind), main's latest migration is `0286`;
+open PRs #161 and #162 add `0287_*`, #167 adds
 `0289_*`. If any of those numbers are taken on main at push, renumber the three lane migrations to the
 next free consecutive numbers preserving order and update: migration file headers (lines 1–11 of each
 file), `B4_HIGH` (array length 22 and values `287, 288, 289`) + comments in
@@ -36,12 +41,16 @@ file), `B4_HIGH` (array length 22 and values `287, 288, 289`) + comments in
 `crates/agent-api/tests/{roles.rs,b4/usage.rs,common/classes.rs}`, and current-state references in
 DESIGN/README. `0287` bytes were edited in Session 1 (local only, `ledger_id uuid → bigint`) and its
 header renamed `0285 → 0287` at the Session 6 merge; `0288` and `0289` have single-add history. No
-production or pre-prod DB has applied 0287–0289.
+production or pre-prod DB has applied 0287–0289. 0288 upgrade caveat: besides its unique prompt index,
+its new CHECK constraints on `authoring_question.answered_by` / `authoring_proposal.accepted_by`
+(non-blank, ≤256) also fail on a DB that already ran 0287 and holds empty/over-long values; fresh DBs
+and a `0286 → 0289` upgrade are fine (verified in Session 13 on a scratch Postgres 19: fresh apply of all
+186 migrations passed, and the `0001..0286` then `0287`/`0288`/`0289` upgrade path passed).
 
 ## Delivery state
 
-Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkout
-(`~/Movies/nonagenticai/agent/target/local/`, shared cargo target); the worktree has no `target/`.
+Frozen bin dirs named `target/local/bins-ja-*` below live in the main checkout's shared cargo target dir
+(`target/local/`); the worktree has no `target/`.
 
 - 2026-12-17 Session 1: worktree `.worktrees/job-authoring-assistant` (branch
   `lane/job-authoring-assistant`, local only). S0: docs, migration 0287, `authoring/types.rs`,
@@ -228,10 +237,11 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   load, re-run individually on the same stack **2 passed (37.0 s)** (Session 9 baseline 51/0/12). At
   Session 11's end the 3 post-compile test fixes were uncompiled/unrun and the full authoring filter was
   not yet re-verified; Session 12 (below) closed both.
-- 2026-12-18 Session 12 (compiled code `a7c01e8d`, HEAD `33e634a8` on `lane/job-authoring-assistant`,
+- 2026-12-18 Session 12 (code HEAD `33e634a8`, compiled at `a7c01e8d`, final HEAD after its docs commit
+  `4b56b485` on `lane/job-authoring-assistant`,
   local only; `origin/main` `c98f2589`, 0 behind; `git merge-tree origin/main HEAD` clean; nothing
-  pushed, no PR opened): commits `a7c01e8d` (pre-PR hardening, 17 files) and `33e634a8` (Select revert);
-  docs commit follows. Rust: answer provenance server-enforced in `answer_question` (normalised answer
+  pushed, no PR opened): commits `a7c01e8d` (pre-PR hardening, 17 files), `33e634a8` (Select revert) and
+  `4b56b485` (Session 12 docs commit). Rust: answer provenance server-enforced in `answer_question` (normalised answer
   must occur as a whole-word phrase in the normalised current admin message; refusal leaves the question
   row unchanged; `AUTHORING_SYSTEM.md` states it); `review_pair` loads `SelectionOptions` and iterates
   the job's selection departments to the first `valid_pair` (fallback keeps 422 `invalid_candidate`);
@@ -276,15 +286,95 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   work). Migrations remain `0287`–`0289` at `a7c01e8d`; `0287` bytes were edited in Session 1 (local
   only) and renamed `0285 → 0287` at the Session 6 merge before any shared/prod DB applied them; no
   production or pre-prod DB has applied 0287–0289. The e2e stack was stopped and its containers
-  removed; nothing pushed. **NEXT (Session 13)**: push → preflight (one bounded conclusion read) →
-  open the lane PR: `git status` clean; `git fetch origin main` + merge if moved (keep
-  `web/tests/unit/coverage.test.ts` both sides as in Session 6); renumber migrations only if taken (see
-  the migration note above and the full touch-list in DESIGN §8 Session 12); re-run
-  `scripts/static/gate.sh` + `cargo metadata --locked --format-version 1`;
+  removed; nothing pushed. Session 13 (below) was the fix/audit wave instead of the push; the push
+  checklist moved to Session 14.
+- 2026-12-18 Session 13 (compiled at `c59ac796`, HEAD before the docs commit `71121924` on
+  `lane/job-authoring-assistant`, local only, nothing pushed; starting HEAD `4b56b485`, `origin/main`
+  `c98f2589`, 0 behind, merge-tree clean; frozen `target/local/bins-ja-c59ac796`, `SOURCE_SHA=c59ac796`,
+  5 bins + `all-tests`): commits `c59ac796` (Session 13 pre-PR fixes, 23 files; the session's one local
+  compile was at this code tree) and `71121924` (test-only fixture fix after the compile; crates diff
+  `c59ac796 → 71121924` is the single test file `crates/agent-api/tests/authoring/synthesis.rs`).
+  Rust fixes (`c59ac796`): `authoring/llm.rs` the `PendingLlm` field named `internal` renamed
+  `is_internal` (clears the `scripts/ci/no-private-refs.sh` hard rule on a dotted `internal` field
+  access; no allowlist change);
+  `routes/generator_drive.rs` restored the `is_slug` bound (`job_key` ≤ 41) on `start` and
+  `start_tenant_run_tx` (422 `invalid_input`, no 500 from `generator_run_keys_check`);
+  `routes/authoring/files.rs::ensure_leaf_store` atomic candidate allocation (`INSERT ... ON CONFLICT
+  (tenant_id, key) DO NOTHING RETURNING id`) across 8/16/32 hex candidates; `authoring/engine.rs`
+  turn-lease `touch_turn` refreshed before EACH tool call (not once per batch) and `persist_question`
+  marks the prompt seen only after commit; `authoring/synthesis.rs` `journey_draft` description excludes
+  passage/artifact evidence (stored evidence unchanged) and `tenant_data` knowledge kinds require a
+  session leaf (packs alone no longer draft them); `routes/authoring/synthesis.rs` job-derived pair only
+  in review scope (create scope with only `{"job":...}` → 422 `invalid_candidate`) and create-scope
+  dedupe returns the matching open `create_job` (not any selection/first open; else 409
+  `proposal_unchanged`); `authoring/session.rs` rejects NUL bytes in title/message/answer (422
+  `invalid_title` / `invalid_message` / `invalid_answer`); `authoring/portfolio.rs` module doc updated
+  (evidence errors propagate, never degrade to 0); clippy `-D warnings` predicted fixes. Tests: new
+  `synthesis.rs` tests `knowledge_kind_tenant_data_with_pinnable_pack_still_requires_session_leaf`,
+  `journey_draft_description_excludes_document_passages`,
+  `draft_proposal_route_create_job_dedupe_returns_create_job_not_selection`,
+  `create_scope_job_only_pick_is_invalid_candidate_and_drafts_nothing`;
+  `tests/b8/generator_drive.rs::tenant_run_rejects_a_job_key_longer_than_41_chars`;
+  `tests/roles.rs` member GET assertions tightened (`session.id`, questions array);
+  `tests/authoring/files.rs` exact 200; `tests/authoring/session.rs::session_and_message_validation_errors`
+  extended with NUL title/message 422 assertions. Web: `eval.spec.ts` deterministic root-store selection
+  via `Api.as('admin')`; `ACCEPT_ANY_ROLES` helper (`authoring-view.ts`) + assistant page callout title
+  "Limited access" vs "Read only"; usage KPI label "Conversation tokens"; `authoring.spec.ts` header
+  comment reworded (no customer lookup ids; the admin's own job key names the job for review);
+  transcript `role="log"` `aria-live="polite"` `aria-relevant="additions text"`
+  `aria-label="Conversation"`; `types/authoring.ts` job comment fixed; queued-media tooltip/comment
+  metadata-only wording; proposals card sub wording (ordinary handler or generator run for a journey
+  draft); `selectSession` keeps tenant-wide portfolio `recs`/`recError` and chips moved to per-session
+  `chipsBy`. `71121924` fixed the new `tenant_data` pack test fixture ordering (`knowledge_pack` row had
+  been inserted before the layer declared `stage_knowledge_kind`, `pack_kind_undeclared`; now inlines
+  `job_on_newest_template_with_kind` steps with the pack row between the kind row and the layer tag);
+  this edit post-dates the compile and is UNCOMPILED/UNRUN locally. Validation: static gate baseline at
+  `4b56b485` sqlcheck 4471 prepared / 0 failed / 31 allowlisted; after the fix wave at `c59ac796`
+  **4473 prepared / 0 failed / 31 allowlisted**, 1 parameter-type warning (354 non-literal, 45 DDL
+  skipped); `cargo metadata --locked` ok; static gate passed again after `71121924` and after fmt;
+  `scripts/ci/no-private-refs.sh` exit 0 (was exit 1 on `authoring/llm.rs:95` before the rename);
+  betterleaks 1.10.1 directory scan: no leaks found. Web CI-parity at HEAD: `format:check` ok, `lint` ok,
+  `ci:verify` 1159 files 0 errors/0 warnings, `npm test` 113 files / 523 passed, `build` ok,
+  `npm audit --omit=dev --audit-level=high`: 0 vulnerabilities. One local compile
+  (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0, 3m55s, only benign linker note
+  `__eh_frame section too large`). From the frozen `all-tests` on fresh Postgres 19 (`--shm-size=1g`) +
+  Redis: `authoring --test-threads=4` **139 passed, 1 failed, 2648 filtered out (52.57 s)** — the 1
+  failure was the new `tenant_data` pack fixture ordering fixed at `71121924` post-compile
+  (uncompiled/unrun); the filter matches 140 tests (109 authoring-module + 27 pre-existing at
+  `a7c01e8d` = 136; Session 13 adds 4 new tests). Regression filters `roles` 29, `migration_order` 15,
+  `schema` 107, `design_antidrift` 3, `jobs::` 31, `b4::usage` 7, `release_target::` 11,
+  `knowledge_kinds` 35, `frappe_people_ops` 5 → **243 passed, 0 failed**; `b8::generator_drive` **31
+  passed, 0 failed** (includes the new long-key test). Total tests in the binary: 2788. Live e2e on the
+  frozen bins, fresh journey: **SMOKE PASSED 7/7**; `web/tests/e2e/authoring.spec.ts:76` (line moved
+  from 75 by the header comment) **1 passed (3.5 s)**, 0 console errors, exit 0; then e2e stack down +
+  reset + fresh boot, full `--project=desktop` run: **51 passed, 0 failed, 12 skipped (2.6 m)**, exit 0.
+  Migration DB verification (scratch Postgres 19): fresh apply of all 186 migrations
+  (`psql --single-transaction` per file) passed; upgrade path `0001..0286` then `0287`, `0288`, `0289`
+  passed; `agent_tenant_tables()` = 0282 list (148) + exact six authoring tables (154); RLS smoke as
+  `agent_app` shows tenant isolation; all six tables RLS + `tenant_isolation` policy + `agent_app`
+  grants; `usage_event_source_check` has 7 sources incl. `authoring`; `B4_HIGH` `[i64; 22]` with 287,
+  288, 289. Audit wave (8 read-only agents) found no blockers; remaining documented deviations/notes in
+  DESIGN §8 Session 13/§9 and §5.2/§5.5/§5.6 (scope limit; extended 0288 upgrade caveat; document
+  passages are classification/evidence, not field extraction; suggestions informational except
+  selection/`knowledge_kind` accept, axis suggestions have no accept path; assistant may draft from the
+  top candidate when the admin has not picked; portfolio `split` = ≥2 departments and ≥2 distinct
+  activity stage prefixes; `ja-files.3` is prompt-level defence; member-readable `GET` session lazily
+  refreshes artifacts; raw strata ingest error text in `authoring_artifact.error`; session view/turn
+  text/attachment list has no pagination cap, model replay capped at 40 turns / 60k chars; review pick
+  `{job}` unknown/archived → 422 `invalid_candidate`; archived jobs 404 for tenant generator runs,
+  department trimmed; `send_message` persists admin turn before provider resolution; `review_pair`
+  proposes a selection chaining current departments). Migrations remain `0287`–`0289`; nothing pushed.
+  **NEXT (Session 14)**: push → preflight (one bounded conclusion read) → open the lane PR: `git status`
+  clean at HEAD (before docs commit `71121924`; compiled `c59ac796`; frozen
+  `target/local/bins-ja-c59ac796`); `git fetch origin main` (expected `c98f2589`) + merge if moved (keep
+  `web/tests/unit/coverage.test.ts` both sides as in Session 6); renumber migrations only if taken (open
+  PRs #161/#162 add `0287_*`, #167 adds `0289_*`; see the migration note above and the full touch-list
+  in DESIGN §8 Session 12); note the `71121924` fixture fix is uncompiled/unrun locally — preflight is
+  the compile/lint verdict; re-run `scripts/static/gate.sh` + `cargo metadata --locked --format-version 1`;
   `git push -u origin lane/job-authoring-assistant`; `gh workflow run preflight.yml --ref
   lane/job-authoring-assistant` and read the conclusion once (bounded ≤10 min; first clippy run on
   this branch); open ONE non-draft PR (no `Closes #N` — no GitHub issue exists for this lane) pasting
-  the PR body from the Session 12 handoff.
+  the PR body from the Session 13 handoff.
 
 ## Decision notes
 
@@ -295,3 +385,7 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
 - 2026-12-18 (Session 12) — answer provenance enforced server-side (`answer_question` records only an
   answer present in the admin's message); proposal evidence capped at 30 entries; `review_pair` skips
   unusable departments; migrations still 0287–0289 at compiled code `a7c01e8d`; nothing pushed.
+- 2026-12-18 (Session 13) — pre-PR fix wave at `c59ac796` (23 files) + test-only fixture fix at
+  `71121924` (post-compile, uncompiled/unrun); audit wave (8 read-only agents) found no blockers;
+  migrations remain 0287–0289 (DB fresh/upgrade verification passed on scratch Postgres 19); compiled at
+  `c59ac796`, frozen `bins-ja-c59ac796`; nothing pushed — push moves to Session 14.
