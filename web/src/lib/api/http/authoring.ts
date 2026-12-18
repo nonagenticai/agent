@@ -14,6 +14,7 @@ export const AUTHORING_METHODS = [
 	'createAuthoringSession',
 	'getAuthoringSession',
 	'sendAuthoringMessage',
+	'draftAuthoringProposal',
 	'uploadAuthoringAttachments',
 	'listAuthoringQuestions',
 	'answerAuthoringQuestion',
@@ -69,6 +70,10 @@ export function httpAuthoring(req: Req): Pick<Api, AuthoringMethod> {
 			if (!done) throw new ApiError(502, 'stream_incomplete', 'The reply stream ended before it finished.');
 			return done;
 		},
+		draftAuthoringProposal: (sessionId, input) =>
+			req<R<'draftAuthoringProposal'>>('POST', `/api/authoring/sessions/${seg(sessionId)}/proposals`, {
+				body: { industry: input.industry, department: input.department },
+			}),
 		uploadAuthoringAttachments: (id, files) => {
 			const form = new FormData();
 			for (const file of files) form.append('file', file, file.name);

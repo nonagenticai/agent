@@ -722,18 +722,20 @@ describe('Job Authoring Assistant methods', () => {
 		expect(Object.keys(httpAuthoring((() => Promise.resolve(undefined)) as never)).sort()).toEqual(
 			[...AUTHORING_METHODS].sort(),
 		);
-		expect(AUTHORING_METHODS.length).toBe(9);
+		expect(AUTHORING_METHODS.length).toBe(10);
 		expect(ROUTES).toMatchObject({
 			listAuthoringSessions: ['GET /api/authoring/sessions'],
 			createAuthoringSession: ['POST /api/authoring/sessions'],
 			getAuthoringSession: ['GET /api/authoring/sessions/{id}'],
 			sendAuthoringMessage: ['POST /api/authoring/sessions/{id}/messages'],
+			draftAuthoringProposal: ['POST /api/authoring/sessions/{id}/proposals'],
 			uploadAuthoringAttachments: ['POST /api/authoring/sessions/{id}/attachments'],
 			listAuthoringQuestions: ['GET /api/authoring/sessions/{id}/questions'],
 			answerAuthoringQuestion: ['POST /api/authoring/sessions/{id}/questions/{q}/answer'],
 			acceptAuthoringProposal: ['POST /api/authoring/proposals/{id}/accept'],
 			analyseAuthoringPortfolio: ['POST /api/authoring/portfolio/analyse'],
 		});
+		expect(isRouted('POST', '/api/authoring/sessions/s1/proposals')).toBe(true);
 		expect(isRouted('POST', '/api/authoring/sessions/s1/questions/q1/answer')).toBe(true);
 		expect(isRouted('GET', '/api/authoring/sessions/s1/attachments')).toBe(false);
 	});

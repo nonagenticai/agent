@@ -33,10 +33,10 @@ const B4_LOW: [i64; 6] = [62, 64, 65, 66, 68, 69];
 /// 0064's (B4), so 0233 runs after it.
 /// 0253 (the daily usage rollup) creates triggers on 0064's `usage_event` and backfills from it, so it runs after it.
 /// 0287 (job authoring assistant) widens `usage_event_source_check` on 0233's `usage_event`, so it runs after
-/// 0064 and 0233 too.
-const B4_HIGH: [i64; 20] = [
+/// 0064 and 0233 too. 0288 (authoring hardening) alters 0287's authoring tables, so it travels with 0287.
+const B4_HIGH: [i64; 21] = [
     123, 128, 129, 131, 137, 154, 179, 181, 182, 183, 184, 196, 200, 205, 221, 223, 233, 236, 253,
-    287,
+    287, 288,
 ];
 
 fn is_b4(v: i64) -> bool {

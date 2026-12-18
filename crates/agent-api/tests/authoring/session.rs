@@ -524,10 +524,29 @@ async fn ja_scope_1_ranked_candidates_with_evidence_and_no_write() {
         "the authoring request includes stored artifact passages and file names"
     );
 
-    // Session view reports the artifacts and the assistant turn.
+    // Session view reports the artifacts and the assistant turn. With no proposal yet the session
+    // is not complete (complete requires at least one proposal and no open blocking question).
     assert_eq!(view["artifacts"].as_array().map(|a| a.len()), Some(2));
     assert_eq!(view["turns"].as_array().map(|t| t.len()), Some(2));
-    assert_eq!(view["complete"], json!(true));
+    assert_eq!(view["complete"], json!(false), "{view}");
+    // The structured classification candidates are persisted on the assistant turn for the UI
+    // candidate cards and pick control (not only inside the truncated tool-result note).
+    let turn_candidates = view["turns"][1]["candidates"]
+        .as_array()
+        .expect("assistant turn candidates array");
+    assert_eq!(turn_candidates.len(), 2, "{turn_candidates:?}");
+    assert_eq!(
+        turn_candidates[0]["department"],
+        json!("customer_service"),
+        "{turn_candidates:?}"
+    );
+    assert!(
+        turn_candidates[0]["layer_keys"]
+            .as_array()
+            .is_some_and(|ks| ks.iter().any(|k| k == &json!("industry/retail"))),
+        "candidate carries its layer keys: {:?}",
+        turn_candidates[0]
+    );
 
     // Metering: one authoring usage_event per engine round, tokens summed on the assistant turn,
     // and the provider snapshot recorded on the session on the first turn.
@@ -1179,7 +1198,7 @@ async fn waived_question_reaches_the_model_and_is_not_reasked() {
         }),
         json!({
             "reply": "Continuing without it.",
-            "tool_calls": [],
+            "tool_calls": [{"tool": "draft_job_proposal", "args": {}}],
             "questions": [{"field": "department", "prompt": prompt, "blocking": true}],
             "complete": false
         }),
@@ -1394,5 +1413,355 @@ async fn engine_tool_result_echoing_a_document_is_fenced() {
     assert!(
         tr.contains("<<<untrusted-documents") && tr.contains("<<<untrusted-data-END>>>"),
         "the document's other fence markers were neutralised: {tr}"
+    );
+}
+
+/// A super_admin platform layer row (the layer head exists in the platform fixture).
+async fn add_platform_row(w: &World, layer_key: &str, kind: &str, key: &str, fields: Value) {
+    let sa = common::super_admin();
+    let id: String = sqlx::query_scalar("SELECT id::text FROM layer WHERE key = $1")
+        .bind(layer_key)
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap_or_else(|e| panic!("layer {layer_key}: {e}"));
+    let (s, b) = common::send(
+        &w.app,
+        common::json(
+            "POST",
+            &format!("/api/layers/{id}/rows"),
+            Some(&sa),
+            json!({"kind": kind, "key": key, "op": "add", "fields": fields}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "add row {kind} {key}: {b}");
+}
+
+/// An admin message without text is accepted when it carries attachments: the admin shared files and
+/// the engine tells the model so; blank text without attachments stays 422 `empty_message`.
+#[tokio::test]
+async fn attachment_only_message_is_accepted() {
+    let engine = vec![json!({
+        "reply": "Thanks, I see the file.",
+        "tool_calls": [],
+        "questions": [],
+        "complete": false
+    })];
+    let w = world(engine, vec![]).await;
+    let id = w.create_session("Files only", "create").await;
+    let artifact = w
+        .insert_artifact(
+            &id,
+            "shop.txt",
+            "txt",
+            json!([{"text": "We sell home goods."}]),
+        )
+        .await;
+    let (s, b) = w.send_message(&id, "   ", vec![artifact]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["turn"]["role"], json!("assistant"));
+    let admin_turn = b["session"]["turns"]
+        .as_array()
+        .expect("turns")
+        .iter()
+        .find(|t| t["role"] == json!("admin"))
+        .expect("admin turn");
+    assert_eq!(admin_turn["text"], json!(""), "{admin_turn}");
+    let seen = w.fake.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|r| r["messages"]
+            .to_string()
+            .contains("shared files without a text message")),
+        "the model is told the files arrived without text"
+    );
+
+    let (s, b) = w.send_message(&id, "   ", vec![]).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("empty_message"));
+}
+
+/// One running turn per session: a turn already in progress answers 409 `turn_in_progress`, and the
+/// slot is released when a turn finishes.
+#[tokio::test]
+async fn concurrent_turn_is_refused_and_slot_is_released() {
+    let engine = vec![json!({
+        "reply": "Hi.",
+        "tool_calls": [],
+        "questions": [],
+        "complete": false
+    })];
+    let w = world(engine, vec![]).await;
+    let id = w.create_session("Busy", "create").await;
+    let sid = Uuid::parse_str(&id).expect("session uuid");
+    sqlx::query("UPDATE authoring_session SET turn_started_at = now() WHERE id = $1")
+        .bind(sid)
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+    let (s, b) = w.send_message(&id, "hello", vec![]).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("turn_in_progress"));
+    sqlx::query("UPDATE authoring_session SET turn_started_at = NULL WHERE id = $1")
+        .bind(sid)
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+    let (s, b) = w.send_message(&id, "hello", vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let started: Option<String> =
+        sqlx::query_scalar("SELECT turn_started_at::text FROM authoring_session WHERE id = $1")
+            .bind(sid)
+            .fetch_one(&w.e.owner)
+            .await
+            .unwrap();
+    assert!(
+        started.is_none(),
+        "the turn slot is released after the turn"
+    );
+}
+
+/// The server enforces at most six structured tool calls per admin turn: the seventh is refused
+/// and never executed.
+#[tokio::test]
+async fn tool_call_budget_caps_a_turn_at_six() {
+    let seven: Vec<Value> = (0..7)
+        .map(|_| json!({"tool": "read_profile", "args": {}}))
+        .collect();
+    let engine = vec![
+        json!({
+            "reply": "",
+            "tool_calls": seven,
+            "questions": [],
+            "complete": false
+        }),
+        json!({
+            "reply": "Done.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": false
+        }),
+    ];
+    let w = world(engine, vec![]).await;
+    let id = w.create_session("Tool cap", "create").await;
+    let (s, b) = w.send_message(&id, "read many", vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let calls = b["turn"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    assert_eq!(calls.len(), 7, "{calls:?}");
+    assert_eq!(
+        calls.iter().filter(|c| c["status"] == json!("ok")).count(),
+        6,
+        "{calls:?}"
+    );
+    let refused = calls
+        .iter()
+        .find(|c| c["status"] == json!("refused"))
+        .expect("the seventh call is refused");
+    assert!(
+        refused["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("budget"),
+        "{refused}"
+    );
+}
+
+/// The server enforces at most six new questions per admin turn.
+#[tokio::test]
+async fn question_budget_caps_a_turn_at_six() {
+    let seven: Vec<Value> = (1..=7)
+        .map(|i| json!({"field": "department", "prompt": format!("Question {i}?"), "blocking": false}))
+        .collect();
+    let engine = vec![json!({
+        "reply": "Recorded.",
+        "tool_calls": [],
+        "questions": seven,
+        "complete": false
+    })];
+    let w = world(engine, vec![]).await;
+    let id = w.create_session("Question cap", "create").await;
+    let (s, b) = w.send_message(&id, "ask away", vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let questions = b["session"]["questions"]
+        .as_array()
+        .expect("questions array");
+    assert_eq!(questions.len(), 6, "{questions:?}");
+    assert!(
+        !questions
+            .iter()
+            .any(|q| q["prompt"] == json!("Question 7?")),
+        "the seventh question is not recorded: {questions:?}"
+    );
+}
+
+/// A blocking question open at the end of the turn always appends the "Not complete" guard to the
+/// reply, even when the model did not claim `complete: true` in its JSON.
+#[tokio::test]
+async fn completion_guard_appends_when_a_blocking_question_is_open() {
+    let engine = vec![json!({
+        "reply": "All set — your configuration is ready.",
+        "tool_calls": [],
+        "questions": [{"field": "department", "prompt": "Which department?", "blocking": true}],
+        "complete": false
+    })];
+    let w = world(engine, vec![]).await;
+    let id = w.create_session("Guard", "create").await;
+    let (s, b) = w.send_message(&id, "make it", vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let text = b["turn"]["text"].as_str().unwrap_or_default().to_string();
+    assert!(
+        text.contains("Not complete"),
+        "the guard is appended regardless of the model's complete flag: {text}"
+    );
+    assert!(text.contains("Which department?"), "{text}");
+}
+
+/// `read_knowledge {kind}` filters by the parsed `stage|kind` in `layer_row.key`, excludes other
+/// kinds, and returns the real `stage` and `kind` fields (not the row kind literal).
+#[tokio::test]
+async fn read_knowledge_filters_by_parsed_kind_and_returns_stage_kind() {
+    let engine = vec![
+        json!({
+            "reply": "",
+            "tool_calls": [{"tool": "read_knowledge", "args": {"kind": "policy.returns"}}],
+            "questions": [],
+            "complete": false
+        }),
+        json!({
+            "reply": "Read the platform policies.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": false
+        }),
+    ];
+    let w = world(engine, vec![]).await;
+    add_platform_row(
+        &w,
+        "base",
+        "stage_knowledge_kind",
+        "support|policy.returns",
+        json!({"label": "Returns policy", "required": true}),
+    )
+    .await;
+    add_platform_row(
+        &w,
+        "base",
+        "stage_knowledge_kind",
+        "support|policy.other",
+        json!({"label": "Other policy", "required": false}),
+    )
+    .await;
+    let id = w.create_session("Knowledge filter", "create").await;
+    let (s, b) = w
+        .send_message(&id, "What policy kinds exist?", vec![])
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let calls = b["turn"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    let record = calls
+        .iter()
+        .find(|c| c["tool"] == json!("read_knowledge"))
+        .expect("read_knowledge tool record");
+    assert_eq!(record["status"], json!("ok"), "{record}");
+    let parsed: Value = serde_json::from_str(record["note"].as_str().unwrap_or("null"))
+        .expect("read_knowledge note is JSON");
+    let kinds = parsed["knowledge_kinds"]
+        .as_array()
+        .expect("knowledge_kinds array");
+    assert!(
+        kinds.iter().any(|k| {
+            k["stage"] == json!("support")
+                && k["kind"] == json!("policy.returns")
+                && k["key"] == json!("support|policy.returns")
+        }),
+        "the kind filter returns the real stage/kind: {parsed}"
+    );
+    assert!(
+        !kinds.iter().any(|k| k["kind"] == json!("policy.other")),
+        "a different kind is filtered out: {parsed}"
+    );
+}
+
+/// Review-scope sessions draft proposals for existing jobs: without a `job` key the draft tool is
+/// refused; with a job key the selection proposal targets that job (selection + knowledge_kind).
+#[tokio::test]
+async fn review_scope_drafts_existing_job_proposals_and_requires_job_key() {
+    let engine = vec![
+        json!({
+            "reply": "",
+            "tool_calls": [{"tool": "draft_job_proposal", "args": {}}],
+            "questions": [],
+            "complete": false
+        }),
+        json!({
+            "reply": "Tell me which job to review.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": false
+        }),
+        json!({
+            "reply": "",
+            "tool_calls": [{
+                "tool": "draft_job_proposal",
+                "args": {"job": "review_shop", "industry": "retail", "department": "customer_service"}
+            }],
+            "questions": [],
+            "complete": false
+        }),
+        json!({
+            "reply": "Drafted the change proposals.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": false
+        }),
+    ];
+    let w = world(engine, vec![]).await;
+    let job_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO jobs (tenant_id, id, key, label, pins, created_by, languages) \
+         VALUES ($1, $2, 'review_shop', 'Review shop', '[]'::jsonb, 'test', '{en}')",
+    )
+    .bind(w.tenant)
+    .bind(job_id)
+    .execute(&w.e.owner)
+    .await
+    .expect("insert the job to review");
+    let id = w.create_session("Review", "review").await;
+    let (s, b) = w.send_message(&id, "review my shop job", vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let calls = b["turn"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    let refused = calls
+        .iter()
+        .find(|c| c["tool"] == json!("draft_job_proposal"))
+        .expect("draft tool record");
+    assert_eq!(refused["status"], json!("refused"), "{refused}");
+    assert!(
+        refused["note"].as_str().unwrap_or_default().contains("job"),
+        "the refusal names the missing job key: {refused}"
+    );
+
+    let (s, b) = w.send_message(&id, "the shop job", vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let proposals = b["session"]["proposals"]
+        .as_array()
+        .expect("proposals array");
+    let selection = proposals
+        .iter()
+        .find(|p| p["kind"] == json!("selection"))
+        .expect("selection proposal for the existing job");
+    assert_eq!(selection["job_id"], json!(job_id), "{selection}");
+    assert_eq!(
+        selection["payload"]["selection"]["industry"],
+        json!("retail"),
+        "{selection}"
+    );
+    assert_eq!(
+        selection["payload"]["selection"]["departments"],
+        json!(["industry_dept/retail/customer_service"]),
+        "{selection}"
     );
 }

@@ -578,6 +578,7 @@ export const ROUTES = {
 	createAuthoringSession: ['POST /api/authoring/sessions'],
 	getAuthoringSession: ['GET /api/authoring/sessions/{id}'],
 	sendAuthoringMessage: ['POST /api/authoring/sessions/{id}/messages'],
+	draftAuthoringProposal: ['POST /api/authoring/sessions/{id}/proposals'],
 	uploadAuthoringAttachments: ['POST /api/authoring/sessions/{id}/attachments'], // multipart
 	listAuthoringQuestions: ['GET /api/authoring/sessions/{id}/questions'],
 	answerAuthoringQuestion: ['POST /api/authoring/sessions/{id}/questions/{q}/answer'],

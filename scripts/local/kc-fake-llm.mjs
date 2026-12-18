@@ -347,10 +347,12 @@ function jaEngine(body) {
 	let questionState = [];
 	for (const c of userMsgs) {
 		if (c.startsWith('QUESTIONS IN THIS SESSION')) {
+			// the JSON list may sit bare or inside the server's tool_result fence
 			const i = c.indexOf('[');
-			if (i >= 0) {
+			const j = c.lastIndexOf(']');
+			if (i >= 0 && j > i) {
 				try {
-					const arr = JSON.parse(c.slice(i));
+					const arr = JSON.parse(c.slice(i, j + 1));
 					if (Array.isArray(arr)) questionState = arr;
 				} catch {
 					/* keep previous */

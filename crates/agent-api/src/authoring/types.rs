@@ -58,6 +58,9 @@ pub struct AuthoringTurn {
     pub text: String,
     pub attachments: Vec<Uuid>,
     pub tool_calls: Value,
+    /// Structured classification candidates produced in this turn (`classify_industry`), for the
+    /// admin's candidate cards and pick control; `[]` on admin turns and turns without classification.
+    pub candidates: Value,
     pub tokens_in: i32,
     pub tokens_out: i32,
     pub provider: Option<String>,
@@ -205,7 +208,7 @@ pub struct SessionView {
     pub questions: Vec<AuthoringQuestion>,
     pub artifacts: Vec<AuthoringArtifact>,
     pub proposals: Vec<AuthoringProposal>,
-    /// False while any blocking question is `asked` (the proposal is not complete).
+    /// True exactly when at least one proposal exists and no blocking question is `asked`.
     pub complete: bool,
     pub open_question_ids: Vec<Uuid>,
     pub waived_question_ids: Vec<Uuid>,
@@ -230,6 +233,16 @@ pub struct SendMessage {
     pub attachments: Vec<Uuid>,
     #[serde(default)]
     pub stream: bool,
+}
+
+/// `POST /api/authoring/sessions/{id}/proposals` body: the admin picked one classification
+/// candidate; synthesis drafts the proposal for that exact `(industry, department)` pair without
+/// calling the classifier again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftProposalRequest {
+    pub industry: String,
+    pub department: String,
 }
 
 /// `POST /api/authoring/sessions/{id}/questions/{q}/answer`. `{waive: true}` records the doubt as

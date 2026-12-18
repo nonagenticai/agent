@@ -8,11 +8,16 @@ import type { SseEvent } from '../../src/lib/api/sse';
 import {
 	QUEUED_NOTICE,
 	artifactVariant,
+	candidatesOfTurn,
 	confidenceText,
 	evidencePairs,
+	latestCandidates,
+	proposalDetail,
 	proposalKindLabel,
+	proposalTarget,
 	proposalVariant,
 	questionVariant,
+	recommendationJobs,
 	recommendationKindLabel,
 	scopeLabel,
 	selectionOf,
@@ -78,16 +83,18 @@ describe('httpAuthoring', () => {
 		await c.createAuthoringSession({ title: 'Returns desk', scope: 'review' });
 		await c.getAuthoringSession('s 1');
 		await c.sendAuthoringMessage('s1', { text: 'Sell returns', attachments: ['a1'], stream: false });
+		await c.draftAuthoringProposal('s1', { industry: 'retail', department: 'customer_service' });
 		await c.uploadAuthoringAttachments('s1', files);
 		await c.listAuthoringQuestions('s1');
 		await c.acceptAuthoringProposal('p1');
 		await c.analyseAuthoringPortfolio();
-		expect(paths.calls).toHaveLength(8);
+		expect(paths.calls).toHaveLength(9);
 		expect(paths.calls.map((x) => `${x.verb} ${x.path}`)).toEqual([
 			'GET /api/authoring/sessions',
 			'POST /api/authoring/sessions',
 			'GET /api/authoring/sessions/s%201',
 			'POST /api/authoring/sessions/s1/messages',
+			'POST /api/authoring/sessions/s1/proposals',
 			'POST /api/authoring/sessions/s1/attachments',
 			'GET /api/authoring/sessions/s1/questions',
 			'POST /api/authoring/proposals/p1/accept',
@@ -97,7 +104,10 @@ describe('httpAuthoring', () => {
 		expect(paths.calls[3]!.opts).toEqual({
 			body: { text: 'Sell returns', attachments: ['a1'], stream: false },
 		});
-		const uploaded = paths.calls[4]!.form!;
+		expect(paths.calls[4]!.opts).toEqual({
+			body: { industry: 'retail', department: 'customer_service' },
+		});
+		const uploaded = paths.calls[5]!.form!;
 		expect(uploaded.getAll('file').map((f) => (f as File).name)).toEqual(['notes.pdf', 'call.mp3']);
 	});
 
@@ -163,7 +173,157 @@ describe('authoring proposal payload helpers', () => {
 			['count', '2'],
 			['nested', '{"x":1}'],
 		]);
+		expect(evidencePairs({ jobs: [{ id: 'j1', key: 'k', label: 'L' }], count: 1 })).toEqual([['count', '1']]);
 		expect(evidencePairs(null)).toEqual([]);
+	});
+
+	it('reads classification candidates from a turn safely and picks the latest assistant candidates', () => {
+		const turn = {
+			candidates: [
+				{
+					industry: 'retail',
+					department: 'customer_service',
+					layer_keys: ['industry_dept/retail/customer_service', 3],
+					axis_values: [{ axis: 'channel', value: 'chat', why: 'mentioned' }, { axis: 4 }],
+					evidence: [{ kind: 'passage', quote: 'we sell shoes', source: 'shop.txt' }, null],
+					confidence: 0.86,
+					prior_match: true,
+				},
+				{ industry: 'retail' },
+				'bad',
+			],
+		};
+		expect(candidatesOfTurn(turn)).toEqual([
+			{
+				industry: 'retail',
+				department: 'customer_service',
+				layer_keys: ['industry_dept/retail/customer_service'],
+				axis_values: [{ axis: 'channel', value: 'chat', why: 'mentioned' }],
+				evidence: [{ kind: 'passage', quote: 'we sell shoes', source: 'shop.txt' }],
+				confidence: 0.86,
+				prior_match: true,
+			},
+		]);
+		expect(candidatesOfTurn(null)).toEqual([]);
+		expect(candidatesOfTurn({ candidates: ['nope'] as never })).toEqual([]);
+		const later = {
+			ord: 4,
+			role: 'assistant',
+			candidates: [
+				{
+					industry: 'retail',
+					department: 'returns',
+					layer_keys: [],
+					axis_values: [],
+					evidence: [],
+					confidence: 0.4,
+					prior_match: false,
+				},
+			],
+		};
+		expect(
+			latestCandidates([
+				{ ord: 1, role: 'assistant', candidates: turn.candidates as never },
+				{ ord: 2, role: 'admin', candidates: turn.candidates as never },
+				{ ord: 3, role: 'assistant', candidates: [] },
+				later,
+			]),
+		).toEqual(later.candidates);
+		// A later successful classification that returned zero candidates supersedes older candidates.
+		expect(
+			latestCandidates([
+				{ ord: 1, role: 'assistant', candidates: turn.candidates as never },
+				{
+					ord: 2,
+					role: 'assistant',
+					candidates: [],
+					tool_calls: [{ tool: 'classify_industry', status: 'ok' }],
+				},
+			]),
+		).toEqual([]);
+		// A failed classification does not hide the older candidates.
+		expect(
+			latestCandidates([
+				{ ord: 1, role: 'assistant', candidates: turn.candidates as never },
+				{
+					ord: 2,
+					role: 'assistant',
+					candidates: [],
+					tool_calls: [{ tool: 'classify_industry', status: 'error' }],
+				},
+			]),
+		).toEqual(candidatesOfTurn(turn));
+		expect(latestCandidates([])).toEqual([]);
+		expect(latestCandidates(null)).toEqual([]);
+	});
+
+	it('builds proposal target/detail lines and recommendation job chips from the payload safely', () => {
+		expect(
+			proposalTarget({
+				area: 'jobs',
+				page: 'J1',
+				target_kind: '',
+				job_id: null,
+				payload: {},
+			}),
+		).toBe('jobs · J1');
+		expect(
+			proposalTarget({
+				area: '',
+				page: '',
+				target_kind: 'selection',
+				job_id: 'uuid-1',
+				payload: {},
+			}),
+		).toBe('selection · job uuid-1');
+		expect(
+			proposalTarget({
+				area: 'jobs',
+				page: 'J14',
+				target_kind: 'selection',
+				job_id: 'uuid-1',
+				payload: { job_key: 'care' },
+			}),
+		).toBe('jobs · J14 · selection · job care');
+		expect(
+			proposalDetail({
+				kind: 'selection',
+				payload: {
+					selection: { industry: 'retail', departments: ['industry_dept/retail/customer_service'] },
+				},
+			}),
+		).toBe('Selection: retail · industry_dept/retail/customer_service');
+		expect(
+			proposalDetail({
+				kind: 'create_job',
+				payload: {
+					selection: { industry: 'retail', departments: ['industry_dept/retail/customer_service'] },
+				},
+			}),
+		).toBe('Selection: retail · industry_dept/retail/customer_service');
+		expect(proposalDetail({ kind: 'knowledge_kind', payload: { stage: 'support', kind: 'faq' } })).toBe(
+			'Knowledge kind: support · faq',
+		);
+		expect(proposalDetail({ kind: 'create_job', payload: {} })).toBe('');
+		expect(
+			recommendationJobs({
+				job_ids: ['j1', 'j2'],
+				evidence: {
+					jobs: [
+						{ id: 'j1', key: 'care', label: 'Care desk' },
+						{ id: 'j2', key: 'returns', label: '' },
+					],
+				},
+			}),
+		).toEqual([
+			{ id: 'j1', key: 'care', label: 'Care desk' },
+			{ id: 'j2', key: 'returns', label: '' },
+		]);
+		expect(recommendationJobs({ job_ids: ['j1', 'j2'], evidence: {} })).toEqual([
+			{ id: 'j1', key: 'j1', label: '' },
+			{ id: 'j2', key: 'j2', label: '' },
+		]);
+		expect(recommendationJobs({ job_ids: [], evidence: { jobs: 'bad' } })).toEqual([]);
 	});
 
 	it('labels variants, sources and values for the page', () => {

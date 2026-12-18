@@ -41,6 +41,11 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/authoring/proposals/{id}/accept",
         "tenant_admin",
     ),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/proposals",
+        "tenant_admin",
+    ),
     ("POST", "/api/authoring/portfolio/analyse", "tenant_admin"),
     ("POST", "/api/jobs/{job}/upgrade-request", "tenant_admin"),
     ("POST", "/api/jobs/{job}/repoint", "tenant_admin"),

@@ -79,7 +79,7 @@ async fn send_message(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<types::SendMessage>,
 ) -> ApiResult<Response> {
-    let text = session::validate_message(&body.text)?;
+    let text = session::validate_message(&body.text, !body.attachments.is_empty())?;
     let mut tx = t.begin(&st.db).await?;
     store::get_session(&mut tx, id).await?;
     for attachment in &body.attachments {
@@ -90,13 +90,27 @@ async fn send_message(
             ));
         }
     }
-    session::persist_admin_turn(&mut tx, id, &text, &body.attachments).await?;
+    // One running turn per session: a second concurrent POST is refused (409 `turn_in_progress`)
+    // instead of running a parallel engine loop over the same history.
+    if !store::begin_turn(&mut tx, id).await? {
+        return Err(ApiError::Conflict(
+            "turn_in_progress",
+            "Another turn is already running for this session.".into(),
+        ));
+    }
+    let admin_turn = session::persist_admin_turn(&mut tx, id, &text, &body.attachments).await?;
     store::touch_session(&mut tx, id).await?;
     tx.commit().await?;
 
     // Lazy artifact refresh before the turn (best effort; strata unreachable keeps stored rows).
     let _ = crate::authoring::ingest::refresh_session_artifacts(&st.db, &st, t.tenant, id).await;
-    let assistant = engine::run_turn(&st.db, &st, &t, id).await?;
+    let run = engine::run_turn(&st.db, &st, &t, id, admin_turn.id, &text).await;
+    // Release the turn slot whatever the engine returned (the model loop never holds a transaction).
+    if let Ok(mut ctx) = t.begin(&st.db).await {
+        let _ = store::clear_turn(&mut ctx, id).await;
+        let _ = ctx.commit().await;
+    }
+    let assistant = run?;
 
     let mut tx = t.begin(&st.db).await?;
     let view = session::view(&mut tx, id).await?;

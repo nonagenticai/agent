@@ -56,33 +56,231 @@ const SHARED_ACTIVITIES: [(&str, &str, &str); 4] = [
     ("support:track_delivery", "Track delivery", "delivery"),
 ];
 
+/// One tenant `activity` overlay extension row (owner pool, not the design track).
+async fn add_activity_overlay(
+    e: &common::TestEnv,
+    t: Uuid,
+    job: Uuid,
+    key: &str,
+    stage: &str,
+    label: &str,
+    object: &str,
+) {
+    let item = json!({
+        "key": key,
+        "stage": stage,
+        "actor": "customer",
+        "label": label,
+        "trigger": "",
+        "also_in_stages": [],
+        "objects": [{
+            "object": object,
+            "role": "subject",
+            "fields": [],
+            "required_inputs": []
+        }],
+        "operations": []
+    });
+    sqlx::query(
+        "INSERT INTO job_overlay_row (tenant_id, job_id, object, key, kind, item, updated_by) \
+         VALUES ($1, $2, 'activity', $3, 'extension', $4, 'test')",
+    )
+    .bind(t)
+    .bind(job)
+    .bind(key)
+    .bind(&item)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+}
+
 /// Give `job` the shared activity extension rows and objects (owner pool, not the design track: the test seeds
 /// the portfolio it analyses).
 async fn add_activity_overlays(e: &common::TestEnv, t: Uuid, job: Uuid) {
     for (key, label, object) in SHARED_ACTIVITIES {
-        let item = json!({
-            "key": key,
-            "stage": "support",
-            "actor": "customer",
-            "label": label,
-            "trigger": "",
-            "also_in_stages": [],
-            "objects": [{
-                "object": object,
-                "role": "subject",
-                "fields": [],
-                "required_inputs": []
-            }],
-            "operations": []
-        });
+        add_activity_overlay(e, t, job, key, "support", label, object).await;
+    }
+}
+
+/// Run the portfolio analysis as the tenant_admin and return the response body.
+async fn analyse(e: &common::TestEnv, t: Uuid) -> Value {
+    let admin = person("u-admin", &[]);
+    let (s, body) = send(
+        &e.app,
+        in_tenant(
+            json(
+                "POST",
+                "/api/authoring/portfolio/analyse",
+                Some(&admin),
+                json!({}),
+            ),
+            t,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    body
+}
+
+/// Replace a job's draft selection with the given departments of the platform industry.
+async fn set_selection(e: &common::TestEnv, t: Uuid, job: Uuid, departments: &[&str]) {
+    let selection = json!({
+        "profile": platform::PROFILE,
+        "industry": platform::INDUSTRY,
+        "departments": departments,
+    });
+    let n =
+        sqlx::query("UPDATE job_target SET selection = $3 WHERE tenant_id = $1 AND job_id = $2")
+            .bind(t)
+            .bind(job)
+            .bind(&selection)
+            .execute(&e.owner)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(n, 1, "job_target row exists for {job}");
+}
+
+/// One `job_knowledge_kind` row (owner pool).
+#[allow(clippy::too_many_arguments)]
+async fn add_kind(
+    e: &common::TestEnv,
+    t: Uuid,
+    job: Uuid,
+    stage: &str,
+    kind: &str,
+    required: bool,
+    tenant_data: bool,
+    store_path: Option<&str>,
+    packs: &[&str],
+) {
+    let packs: Vec<String> = packs.iter().map(|p| (*p).to_owned()).collect();
+    sqlx::query(
+        "INSERT INTO job_knowledge_kind \
+            (tenant_id, job_id, stage, kind, required, tenant_data, description, origin, store_path, packs, \
+             packs_source, updated_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'test kind', 'tenant', $7, $8, 'binding', 'test') \
+         ON CONFLICT (tenant_id, job_id, stage, kind) DO UPDATE \
+            SET required = EXCLUDED.required, tenant_data = EXCLUDED.tenant_data, \
+                store_path = EXCLUDED.store_path, packs = EXCLUDED.packs",
+    )
+    .bind(t)
+    .bind(job)
+    .bind(stage)
+    .bind(kind)
+    .bind(required)
+    .bind(tenant_data)
+    .bind(store_path)
+    .bind(packs)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+}
+
+/// One `knowledge_store` row (owner pool); `kind` is `group` or `leaf`.
+async fn add_store(
+    e: &common::TestEnv,
+    t: Uuid,
+    key: &str,
+    kind: &str,
+    parent: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO knowledge_store (tenant_id, id, key, label, parent_id, kind, region, updated_by) \
+         VALUES ($1, $2, $3, $3, $4, $5, 'eu', 'test')",
+    )
+    .bind(t)
+    .bind(id)
+    .bind(key)
+    .bind(parent)
+    .bind(kind)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    id
+}
+
+/// One `platform_pack` cache row (owner pool).
+#[allow(clippy::too_many_arguments)]
+async fn add_pack(
+    e: &common::TestEnv,
+    t: Uuid,
+    key: &str,
+    version: i32,
+    listed: bool,
+    unreadable: bool,
+    state: Option<&str>,
+    excluded_by: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO platform_pack \
+            (tenant_id, pack_key, version, root_id, listed, unreadable_at, state, excluded_by) \
+         VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() ELSE NULL END, $7, $8)",
+    )
+    .bind(t)
+    .bind(key)
+    .bind(version)
+    .bind(Uuid::new_v4())
+    .bind(listed)
+    .bind(unreadable)
+    .bind(state)
+    .bind(excluded_by)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+}
+
+/// One cached leaf of pack `key@version` (`platform_pack_leaf`, PK-7).
+async fn add_pack_leaf(e: &common::TestEnv, t: Uuid, key: &str, version: i32) {
+    sqlx::query(
+        "INSERT INTO platform_pack_leaf (tenant_id, pack_key, version, leaf_id, path) \
+         VALUES ($1, $2, $3, $4, ARRAY['root', 'leaf'])",
+    )
+    .bind(t)
+    .bind(key)
+    .bind(version)
+    .bind(Uuid::new_v4())
+    .execute(&e.owner)
+    .await
+    .unwrap();
+}
+
+/// A direct upload into `store` in `language` with one readable (error-free) file, so
+/// `coverage::leaf_languages` counts the leaf as fed.
+async fn add_upload(e: &common::TestEnv, t: Uuid, store: Uuid, language: &str) {
+    sqlx::query(
+        "INSERT INTO knowledge_upload (tenant_id, id, store_id, language, files, created_by) \
+         VALUES ($1, $2, $3, $4, $5, 'test')",
+    )
+    .bind(t)
+    .bind(Uuid::new_v4())
+    .bind(store)
+    .bind(language)
+    .bind(json!([{
+        "name": "doc.md",
+        "bytes": 1,
+        "content_type": "text/markdown",
+        "ingest_job_id": null,
+        "error": null
+    }]))
+    .execute(&e.owner)
+    .await
+    .unwrap();
+}
+
+/// `count` runtime cases for `job`, numbered from `start`.
+async fn add_cases(e: &common::TestEnv, t: Uuid, job: Uuid, start: usize, count: usize) {
+    for i in 0..count {
+        let n = start + i + 1;
         sqlx::query(
-            "INSERT INTO job_overlay_row (tenant_id, job_id, object, key, kind, item, updated_by) \
-             VALUES ($1, $2, 'activity', $3, 'extension', $4, 'test')",
+            "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env) \
+             VALUES ($1, $2, $3, $4, 'web_chat', 'test')",
         )
         .bind(t)
         .bind(job)
-        .bind(key)
-        .bind(&item)
+        .bind(format!("CS-{n}"))
+        .bind(format!("conv-{n}"))
         .execute(&e.owner)
         .await
         .unwrap();
@@ -156,6 +354,31 @@ async fn ja_portfolio_1_overlapping_jobs_combine_recommendation() {
         ids.contains(&job_a.to_string()) && ids.contains(&job_b.to_string()),
         "combine names both jobs: {rec}"
     );
+    let mut canonical = vec![job_a, job_b];
+    canonical.sort();
+    let expected_ids: Vec<String> = canonical.iter().map(|id| id.to_string()).collect();
+    assert_eq!(
+        ids, expected_ids,
+        "job_ids are canonical UUID ascending: {rec}"
+    );
+    let jobs_ev = rec["evidence"]["jobs"]
+        .as_array()
+        .expect("evidence.jobs array");
+    assert_eq!(jobs_ev.len(), 2, "{rec}");
+    for (i, id) in canonical.iter().enumerate() {
+        let (key, label) = if *id == job_a {
+            ("job_a", "Job A")
+        } else {
+            ("job_b", "Job B")
+        };
+        assert_eq!(
+            jobs_ev[i]["id"].as_str(),
+            Some(expected_ids[i].as_str()),
+            "{rec}"
+        );
+        assert_eq!(jobs_ev[i]["key"].as_str(), Some(key), "{rec}");
+        assert_eq!(jobs_ev[i]["label"].as_str(), Some(label), "{rec}");
+    }
     let shared = rec["evidence"]["shared_activities"]
         .as_array()
         .expect("evidence.shared_activities array");
@@ -274,4 +497,413 @@ async fn stale_recommendations_are_closed_by_the_next_analysis() {
     .await
     .unwrap();
     assert_eq!(open, 0, "the stale row was closed");
+}
+
+/// A job selecting two departments with activities in at least two distinct `stage:` groups yields a split
+/// recommendation; one department never does.
+#[tokio::test]
+async fn split_recommendation_for_two_departments_and_two_stage_groups() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job = create_job(&e, t, "job_split", "Job Split").await;
+    add_activity_overlay(
+        &e,
+        t,
+        job,
+        "support:order_status",
+        "support",
+        "Order status",
+        "order",
+    )
+    .await;
+    add_activity_overlay(
+        &e,
+        t,
+        job,
+        "billing:take_payment",
+        "billing",
+        "Take payment",
+        "case",
+    )
+    .await;
+
+    // Default selection: one department, even with two stage groups: no split.
+    let one_dept = analyse(&e, t).await;
+    assert!(
+        !one_dept["recommendations"]
+            .as_array()
+            .expect("recommendations array")
+            .iter()
+            .any(|r| r["kind"] == "split"),
+        "one department never splits: {one_dept}"
+    );
+
+    set_selection(
+        &e,
+        t,
+        job,
+        &[platform::DEPARTMENT_LAYER, "industry_dept/retail/billing"],
+    )
+    .await;
+    let two_depts = analyse(&e, t).await;
+    let splits: Vec<&Value> = two_depts["recommendations"]
+        .as_array()
+        .expect("recommendations array")
+        .iter()
+        .filter(|r| r["kind"] == "split" && r["job_ids"] == json!([job.to_string()]))
+        .collect();
+    assert_eq!(splits.len(), 1, "{two_depts}");
+    let rec = splits[0];
+    let stages: Vec<&str> = rec["evidence"]["stages"]
+        .as_array()
+        .expect("evidence.stages array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(stages, vec!["billing", "support"], "{rec}");
+    assert_eq!(
+        rec["evidence"]["jobs"],
+        json!([{"id": job.to_string(), "key": "job_split", "label": "Job Split"}]),
+        "{rec}"
+    );
+}
+
+/// `unbound_knowledge` mirrors knowledge readiness: a required kind resolves through an existing tenant leaf
+/// store (fed with a readable upload for `tenant_data`), or (unless `tenant_data`) a pinned pack with live
+/// leaves; a `*|<kind>` row resolves it by the same rule. Stale store paths, unfed `tenant_data` leaves and
+/// unpublishable/unreadable/leaf-less packs are flagged.
+#[tokio::test]
+async fn unbound_knowledge_mirrors_readiness() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+
+    // The tenant's store tree: a fed leaf `faq` (one readable upload) and an unfed leaf.
+    let faq = add_store(&e, t, "faq", "leaf", None).await;
+    add_upload(&e, t, faq, "en").await;
+    let _unfed = add_store(&e, t, "faq_unfed", "leaf", None).await;
+    // The pack cache: `care_pack` is live (published, readable, with a cached leaf);
+    // `draft_pack` is unpublishable; `bad_pack` is unreadable; `empty_pack` is published but has
+    // no leaves.
+    add_pack(&e, t, "care_pack", 1, true, false, Some("published"), None).await;
+    add_pack_leaf(&e, t, "care_pack", 1).await;
+    add_pack(&e, t, "draft_pack", 1, true, false, Some("draft"), None).await;
+    add_pack(&e, t, "bad_pack", 1, true, true, Some("published"), None).await;
+    add_pack(&e, t, "empty_pack", 1, true, false, Some("published"), None).await;
+
+    // Job A: every required kind's binding fails to resolve.
+    let job_a = create_job(&e, t, "job_unbound", "Job Unbound").await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "policy.returns",
+        true,
+        false,
+        None,
+        &[],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "policy.stale",
+        true,
+        false,
+        Some("faq/gone"),
+        &[],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "policy.draft",
+        true,
+        false,
+        None,
+        &["draft_pack@1"],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "policy.unreadable",
+        true,
+        false,
+        None,
+        &["bad_pack@1"],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "policy.empty_pack",
+        true,
+        false,
+        None,
+        &["empty_pack@1"],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "tenant_pack_only",
+        true,
+        true,
+        None,
+        &["care_pack@1"],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "tenant_unfed",
+        true,
+        true,
+        Some("faq_unfed"),
+        &[],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_a,
+        "support",
+        "optional.unbound",
+        false,
+        false,
+        None,
+        &[],
+    )
+    .await;
+
+    // Job B: every required kind resolves (own leaf, live pack, tenant leaf, wildcard leaf).
+    let job_b = create_job(&e, t, "job_bound", "Job Bound").await;
+    add_kind(
+        &e,
+        t,
+        job_b,
+        "support",
+        "store_bound",
+        true,
+        false,
+        Some("faq"),
+        &[],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_b,
+        "support",
+        "store_unfed_allowed",
+        true,
+        false,
+        Some("faq_unfed"),
+        &[],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_b,
+        "support",
+        "pack_bound",
+        true,
+        false,
+        None,
+        &["care_pack@1"],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_b,
+        "support",
+        "tenant_store",
+        true,
+        true,
+        Some("faq"),
+        &[],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_b,
+        "support",
+        "wildcard_bound",
+        true,
+        false,
+        None,
+        &[],
+    )
+    .await;
+    add_kind(
+        &e,
+        t,
+        job_b,
+        "*",
+        "wildcard_bound",
+        false,
+        false,
+        Some("faq"),
+        &[],
+    )
+    .await;
+
+    let body = analyse(&e, t).await;
+    let recs = body["recommendations"]
+        .as_array()
+        .expect("recommendations array");
+    let for_a: Vec<&Value> = recs
+        .iter()
+        .filter(|r| r["kind"] == "unbound_knowledge" && r["job_ids"] == json!([job_a.to_string()]))
+        .collect();
+    let for_b: Vec<&Value> = recs
+        .iter()
+        .filter(|r| r["kind"] == "unbound_knowledge" && r["job_ids"] == json!([job_b.to_string()]))
+        .collect();
+    assert_eq!(for_a.len(), 1, "{body}");
+    assert!(
+        for_b.is_empty(),
+        "every bound kind of job_b resolves: {body}"
+    );
+    let rec = for_a[0];
+    let mut missing: Vec<(String, String)> = rec["evidence"]["missing"]
+        .as_array()
+        .expect("evidence.missing array")
+        .iter()
+        .map(|m| {
+            (
+                m["stage"].as_str().unwrap_or_default().to_owned(),
+                m["kind"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    missing.sort();
+    let mut expected: Vec<(String, String)> = [
+        ("support", "policy.returns"),
+        ("support", "policy.stale"),
+        ("support", "policy.draft"),
+        ("support", "policy.unreadable"),
+        ("support", "policy.empty_pack"),
+        ("support", "tenant_pack_only"),
+        ("support", "tenant_unfed"),
+    ]
+    .into_iter()
+    .map(|(s, k)| (s.to_owned(), k.to_owned()))
+    .collect();
+    expected.sort();
+    assert_eq!(missing, expected, "{rec}");
+    assert_eq!(
+        rec["evidence"]["jobs"],
+        json!([{"id": job_a.to_string(), "key": "job_unbound", "label": "Job Unbound"}]),
+        "{rec}"
+    );
+}
+
+/// Two similar jobs where one has at most 1/3 the other's case volume produce `low_volume_duplicate` with
+/// low/high evidence ordered by volume, while the stored `job_ids` key stays canonical across volume swaps.
+#[tokio::test]
+async fn low_volume_duplicate_and_canonical_key_stability() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job_a = create_job(&e, t, "job_a", "Job A").await;
+    let job_b = create_job(&e, t, "job_b", "Job B").await;
+    add_activity_overlays(&e, t, job_a).await;
+    add_activity_overlays(&e, t, job_b).await;
+
+    add_cases(&e, t, job_a, 0, 1).await;
+    add_cases(&e, t, job_b, 0, 4).await;
+
+    let mut canonical = vec![job_a, job_b];
+    canonical.sort();
+    let canonical_ids: Vec<String> = canonical.iter().map(|id| id.to_string()).collect();
+    let canonical_json = json!(canonical_ids);
+
+    let first = analyse(&e, t).await;
+    let recs: Vec<&Value> = first["recommendations"]
+        .as_array()
+        .expect("recommendations array")
+        .iter()
+        .filter(|r| r["kind"] == "low_volume_duplicate")
+        .collect();
+    assert_eq!(recs.len(), 1, "{first}");
+    let rec = recs[0];
+    assert_eq!(rec["job_ids"], canonical_json, "{rec}");
+    assert_eq!(rec["evidence"]["low_job"].as_str(), Some("job_a"), "{rec}");
+    assert_eq!(rec["evidence"]["high_job"].as_str(), Some("job_b"), "{rec}");
+    assert_eq!(rec["evidence"]["low_volume"].as_i64(), Some(1), "{rec}");
+    assert_eq!(rec["evidence"]["high_volume"].as_i64(), Some(4), "{rec}");
+    let jobs_ev = rec["evidence"]["jobs"]
+        .as_array()
+        .expect("evidence.jobs array");
+    assert_eq!(jobs_ev.len(), 2, "{rec}");
+    for (i, id) in canonical_ids.iter().enumerate() {
+        assert_eq!(jobs_ev[i]["id"].as_str(), Some(id.as_str()), "{rec}");
+    }
+    let first_id = rec["id"].as_str().expect("row id").to_owned();
+
+    // Swap the volumes: job_b is now the low-volume twin. The canonical job_ids key must not
+    // change, so the same stored recommendation row is updated.
+    sqlx::query("DELETE FROM agent_case WHERE tenant_id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    add_cases(&e, t, job_a, 0, 4).await;
+    add_cases(&e, t, job_b, 0, 1).await;
+
+    let second = analyse(&e, t).await;
+    let recs2: Vec<&Value> = second["recommendations"]
+        .as_array()
+        .expect("recommendations array")
+        .iter()
+        .filter(|r| r["kind"] == "low_volume_duplicate")
+        .collect();
+    assert_eq!(recs2.len(), 1, "{second}");
+    let rec2 = recs2[0];
+    assert_eq!(
+        rec2["id"].as_str(),
+        Some(first_id.as_str()),
+        "same stored row across the swap: {rec2}"
+    );
+    assert_eq!(rec2["job_ids"], canonical_json, "{rec2}");
+    assert_eq!(
+        rec2["evidence"]["low_job"].as_str(),
+        Some("job_b"),
+        "{rec2}"
+    );
+    assert_eq!(
+        rec2["evidence"]["high_job"].as_str(),
+        Some("job_a"),
+        "{rec2}"
+    );
+    assert_eq!(rec2["evidence"]["low_volume"].as_i64(), Some(1), "{rec2}");
+    assert_eq!(rec2["evidence"]["high_volume"].as_i64(), Some(4), "{rec2}");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authoring_recommendation \
+          WHERE tenant_id = $1 AND kind = 'low_volume_duplicate'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored, 1,
+        "one canonical recommendation row across volume swaps"
+    );
 }

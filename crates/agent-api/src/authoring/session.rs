@@ -58,14 +58,19 @@ pub fn validate_create(body: CreateSession) -> ApiResult<NewSession> {
     Ok(NewSession { title, scope })
 }
 
-/// Validate an admin chat message: trimmed, non-empty, at most [`MAX_MESSAGE`] characters.
-pub fn validate_message(text: &str) -> ApiResult<String> {
+/// Validate an admin chat message: trimmed, at most [`MAX_MESSAGE`] characters. A message with
+/// attachments may omit its text (the files are the message); a message without attachments needs
+/// non-blank text (`422 empty_message`).
+pub fn validate_message(text: &str, has_attachments: bool) -> ApiResult<String> {
     let text = text.trim();
     if text.is_empty() {
-        return Err(ApiError::Unprocessable(
-            "empty_message",
-            "Message text is required.".into(),
-        ));
+        if !has_attachments {
+            return Err(ApiError::Unprocessable(
+                "empty_message",
+                "Message text is required.".into(),
+            ));
+        }
+        return Ok(String::new());
     }
     if text.chars().count() > MAX_MESSAGE {
         return Err(ApiError::Unprocessable(
@@ -118,6 +123,7 @@ pub async fn persist_admin_turn(
     store::lock_session_for_turn(&mut *c, session_id).await?;
     let ord = store::next_turn_ord(&mut *c, session_id).await?;
     let no_calls = json!([]);
+    let no_candidates = json!([]);
     store::insert_turn(
         c,
         session_id,
@@ -126,6 +132,7 @@ pub async fn persist_admin_turn(
         text,
         attachments,
         &no_calls,
+        &no_candidates,
         0,
         0,
         None,
@@ -135,8 +142,9 @@ pub async fn persist_admin_turn(
     .await
 }
 
-/// Assemble the full [`SessionView`]. `complete` is true exactly when no blocking question is `asked`;
-/// `open_question_ids` are the open blocking question ids and `waived_question_ids` the waived ones.
+/// Assemble the full [`SessionView`]. `complete` is true exactly when at least one proposal exists
+/// and no blocking question is `asked`; `open_question_ids` are the open blocking question ids and
+/// `waived_question_ids` the waived ones.
 pub async fn view(c: &mut PgConnection, session_id: Uuid) -> ApiResult<SessionView> {
     let session = store::get_session(&mut *c, session_id).await?;
     let turns = store::list_turns(&mut *c, session_id).await?;
@@ -145,7 +153,7 @@ pub async fn view(c: &mut PgConnection, session_id: Uuid) -> ApiResult<SessionVi
     let proposals = store::list_proposals(&mut *c, session_id).await?;
     let open_question_ids = store::open_blocking_question_ids(&mut *c, session_id).await?;
     let waived_question_ids = store::waived_question_ids(&mut *c, session_id).await?;
-    let complete = open_question_ids.is_empty();
+    let complete = !proposals.is_empty() && open_question_ids.is_empty();
     Ok(SessionView {
         session,
         turns,

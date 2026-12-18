@@ -11,6 +11,8 @@ import type {
 	AuthoringSession,
 	AuthoringSessionsResponse,
 	CreateAuthoringSession,
+	DraftAuthoringProposalInput,
+	DraftAuthoringProposalResponse,
 	SendAuthoringMessageInput,
 	SendAuthoringMessageResponse,
 	SessionView,
@@ -32,6 +34,15 @@ export type AuthoringApi = {
 	 * event carrying the same object. 422 for blank text.
 	 */
 	sendAuthoringMessage(id: string, input: SendAuthoringMessageInput): Promise<SendAuthoringMessageResponse>;
+	/**
+	 * `POST /api/authoring/sessions/{id}/proposals` `{industry, department}` (tenant_admin) — drafts a `create_job`
+	 * proposal from the chosen classification candidate (deterministic platform-material synthesis). Answers the
+	 * stored proposal and the refreshed session view.
+	 */
+	draftAuthoringProposal(
+		sessionId: string,
+		input: DraftAuthoringProposalInput,
+	): Promise<DraftAuthoringProposalResponse>;
 	/**
 	 * `POST /api/authoring/sessions/{id}/attachments` multipart `file` (tenant_admin, one or more files of the 28
 	 * ingestible types) — uploads become artifacts: inline documents are ingested into the session's leaf store,

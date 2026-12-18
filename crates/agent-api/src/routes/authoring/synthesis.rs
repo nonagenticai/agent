@@ -18,18 +18,67 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::auth::Role;
-use crate::authoring::store;
-use crate::error::{ApiError, ApiPath, ApiResult};
+use crate::authoring::{store, types};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::routes::knowledge_kinds::{
     BindInput, bind_core, parse_bind_input, prefetch_pack_listing,
 };
 use crate::routes::release::target::save_target_core;
 use crate::state::AppState;
 use crate::strata::rag::PlatformPack;
-use crate::tenancy::{JobCtx, Member, TenantCtx};
+use crate::tenancy::{JobCtx, Member, Requires, TenantCtx, role};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/authoring/proposals/{id}/accept", post(accept))
+    Router::new()
+        .route("/api/authoring/proposals/{id}/accept", post(accept))
+        .route(
+            "/api/authoring/sessions/{id}/proposals",
+            post(draft_proposal_route),
+        )
+}
+
+/// `POST /api/authoring/sessions/{id}/proposals` (tenant_admin): draft a `create_job` proposal for
+/// the admin-picked `(industry, department)` candidate without calling the classifier again.
+/// Returns `{"proposal": AuthoringProposal, "session": SessionView}`.
+async fn draft_proposal_route(
+    Requires(t, _): Requires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<types::DraftProposalRequest>,
+) -> ApiResult<Json<Value>> {
+    let industry = body.industry.trim();
+    let department = body.department.trim();
+    if industry.is_empty() || department.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "invalid_candidate",
+            "industry and department are required.".into(),
+        ));
+    }
+    let (session, artifacts) = {
+        let mut tx = t.begin(&st.db).await?;
+        let session = store::get_session(&mut tx, id).await?;
+        let artifacts = store::list_artifacts(&mut tx, id).await?;
+        tx.commit().await?;
+        (session, artifacts)
+    };
+    let proposals = crate::authoring::synthesis::draft_proposal(
+        &st.db,
+        &st,
+        &t,
+        &session,
+        "",
+        &artifacts,
+        Some((industry, department)),
+        None,
+    )
+    .await?;
+    let proposal = proposals.into_iter().next().ok_or_else(|| {
+        ApiError::Internal(anyhow::anyhow!("proposal synthesis returned no proposal"))
+    })?;
+    let mut tx = t.begin(&st.db).await?;
+    let view = crate::authoring::session::view(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"proposal": proposal, "session": view})))
 }
 
 fn unacceptable(message: impl Into<String>) -> ApiError {
@@ -216,16 +265,23 @@ fn blank_from_payload(
 }
 
 /// `POST /api/authoring/proposals/{id}/accept` (DESIGN.md §5.5). Any member is admitted here and the role is
-/// checked before the proposal is read (`ANY_OF` in tests/roles.rs): an observer is refused `missing_role:
-/// tenant_admin`; the owning handler's role is then enforced per kind below (a tenant_admin implies all, D127).
-/// Blocking questions block acceptance (`409 open_questions`).
+/// checked before the proposal is read (`ANY_OF` in tests/roles.rs). The route-level any-of precheck is kept
+/// before the lookup so an observer (holding none of the three accepting roles) is refused before any read with
+/// the §R.1 key `tenant_admin` (pinned by tests/roles.rs). Once the proposal kind is read, the match below enforces
+/// the owning role — `create_job` → tenant_admin, `selection` → release_manager, `knowledge_kind` → job_designer —
+/// and its error names that owning role (a tenant_admin implies all, D127). Blocking questions block acceptance
+/// (`409 open_questions`).
 async fn accept(
     Member(t): Member,
     State(st): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    // role check BEFORE any lookup or strata call: one of the three accepting roles, else the §R.1 key
-    if t.require(Role::ReleaseManager).is_err() && t.require(Role::JobDesigner).is_err() {
+    // role check BEFORE any lookup or strata call: a caller with none of the three accepting roles is refused with
+    // the route's §R.1 key; the owning role for the proposal's kind is checked once the kind is read below.
+    if t.require(Role::ReleaseManager).is_err()
+        && t.require(Role::JobDesigner).is_err()
+        && t.require(Role::TenantAdmin).is_err()
+    {
         return Err(crate::tenancy::missing_role(Role::TenantAdmin));
     }
     // The owning role for this proposal's kind, checked BEFORE the pack-listing prefetch (an

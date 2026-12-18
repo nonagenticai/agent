@@ -167,7 +167,7 @@
 		onblur={blur}
 	/>
 	{#if open && shown.length > 0}
-		<ul id={listId} role="listbox" class="menu" aria-label={ariaLabel}>
+		<ul id={listId} role="listbox" class="menu" aria-label={ariaLabel ? `${ariaLabel} options` : undefined}>
 			{#each shown as o, i (String(keyOf(o) ?? i))}
 				<!-- `mousedown` + preventDefault, so the input does not blur (and revert) before the click lands. -->
 				<li

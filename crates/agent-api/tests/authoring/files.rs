@@ -616,3 +616,60 @@ async fn ja_files_first_inline_upload_strata_bind_failure_is_503_no_artifact() {
             .unwrap();
     assert_eq!(strata_store_id, None, "the failed bind persisted nothing");
 }
+
+/// The chat upload route refuses an extension strata_ingest cannot read with 415
+/// `unsupported_type` and writes no artifact row (the negative side of the 21/7/28 split).
+#[tokio::test]
+async fn chat_upload_refuses_a_disallowed_extension_415() {
+    let e = common::env().await;
+    let tenant = Uuid::new_v4();
+    insert_tenant(&e.owner, tenant, &format!("Files 415 {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+    let req = upload_req(
+        &format!("/api/authoring/sessions/{session_id}/attachments"),
+        &admin,
+        &[file("malware.exe", b"MZ")],
+    );
+    let (s, b) = send(&e.app, req).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{b}");
+    assert_eq!(b["error"]["code"], json!("unsupported_type"), "{b}");
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_artifact WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "a refused upload writes no artifact row");
+}
+
+/// The chat upload allowlist is exactly 21 inline document/image types + 7 queued media types =
+/// strata_ingest's 28 ingestible extensions.
+#[test]
+fn file_type_split_is_twenty_one_inline_seven_queued_of_twenty_eight() {
+    use agent_api::authoring::ingest::{is_inline, is_media};
+    let exts = [
+        "pdf", "docx", "pptx", "xlsx", "epub", "odt", "html", "htm", "txt", "md", "markdown",
+        "csv", "json", "xml", "png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp", "mp3", "wav",
+        "flac", "ogg", "m4a", "mp4", "webm",
+    ];
+    assert_eq!(exts.len(), 28);
+    let (mut inline, mut queued) = (0, 0);
+    for e in exts {
+        assert!(
+            agent_api::knowledge::runs::ingestible(&format!("x.{e}")),
+            "{e} is ingestible"
+        );
+        if is_media(e) {
+            queued += 1;
+            assert!(!is_inline(e), "{e} is not inline");
+        } else {
+            inline += 1;
+            assert!(is_inline(e), "{e} is inline");
+        }
+    }
+    assert_eq!((inline, queued), (21, 7));
+    assert!(!agent_api::knowledge::runs::ingestible("x.exe"));
+}

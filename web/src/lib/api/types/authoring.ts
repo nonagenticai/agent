@@ -42,6 +42,8 @@ export interface AuthoringTurn {
 	text: string;
 	attachments: string[];
 	tool_calls: unknown[];
+	/** Ranked industry/department candidates from a `classify_industry` turn (empty on other turns). */
+	candidates: AuthoringCandidate[];
 	tokens_in: number;
 	tokens_out: number;
 	provider: string | null;
@@ -126,6 +128,25 @@ export interface AuthoringEvidence {
 	source?: string | null;
 }
 
+/** One fired business-model axis value for a classification candidate. */
+export interface AuthoringAxisValue {
+	axis: string;
+	value: string;
+	why?: string | null;
+}
+
+/** A ranked industry/department classification candidate (mirrors `authoring::types::Candidate`). */
+export interface AuthoringCandidate {
+	industry: string;
+	department: string;
+	layer_keys: string[];
+	axis_values: AuthoringAxisValue[];
+	evidence: AuthoringEvidence[];
+	confidence: number;
+	/** True when the candidate agrees with the tenant's company-profile industry. */
+	prior_match: boolean;
+}
+
 /** One suggested job-configuration value, with its provenance (`authoring_proposal.payload.suggestions`). */
 export interface AuthoringSuggestion {
 	field: string;
@@ -135,6 +156,18 @@ export interface AuthoringSuggestion {
 	confidence: number;
 }
 
+/** `POST /api/authoring/sessions/{id}/proposals` body. */
+export interface DraftAuthoringProposalInput {
+	industry: string;
+	department: string;
+}
+
+/** `POST /api/authoring/sessions/{id}/proposals` answer: the stored proposal and the refreshed session view. */
+export interface DraftAuthoringProposalResponse {
+	proposal: AuthoringProposal;
+	session: SessionView;
+}
+
 /** `GET /api/authoring/sessions/{id}` payload. */
 export interface SessionView {
 	session: AuthoringSession;
@@ -142,7 +175,10 @@ export interface SessionView {
 	questions: AuthoringQuestion[];
 	artifacts: AuthoringArtifact[];
 	proposals: AuthoringProposal[];
-	/** False while any blocking question is `asked` (the proposal is not complete). */
+	/**
+	 * True only when at least one proposal exists and no blocking question is `asked`
+	 * (a session without a proposal yet is not complete).
+	 */
 	complete: boolean;
 	open_question_ids: string[];
 	waived_question_ids: string[];

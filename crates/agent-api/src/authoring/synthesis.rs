@@ -15,7 +15,9 @@ use uuid::Uuid;
 use super::store;
 use super::types::*;
 use crate::error::{ApiError, ApiResult};
-use crate::knowledge::kinds;
+use crate::knowledge::{kinds, stores};
+use crate::platform::db::profiles::{self as db_profiles, ProfileEntry};
+use crate::platform::db::vocab::{self as db_vocab, AxisRuleRow};
 use crate::platform::templates::{self, TemplatePin};
 use crate::release::bundle::SelectionOptions;
 use crate::release::compile::db_options;
@@ -175,6 +177,7 @@ fn chosen_pair(
 
 /// Evidence for an admin-picked industry/department the classifier did not return.
 fn preferred_evidence(industry: &str, department: &str) -> Vec<Evidence> {
+    let leaf = department.rsplit('/').next().unwrap_or(department);
     vec![
         Evidence {
             kind: "layer_key".into(),
@@ -188,7 +191,7 @@ fn preferred_evidence(industry: &str, department: &str) -> Vec<Evidence> {
         },
         Evidence {
             kind: "request".into(),
-            quote: format!("admin picked industry={industry} department={department}"),
+            quote: format!("admin picked industry={industry} department={leaf}"),
             source: None,
         },
     ]
@@ -212,10 +215,21 @@ async fn choose_candidate(
             "No industry and department of the platform matches this company.".into(),
         )
     };
-    // The admin's pick wins: matching a classifier candidate keeps that candidate's evidence; a
-    // preference the classifier did not return (or could not be classified) is validated against
-    // the platform options directly and carries admin-pick evidence.
+    // The admin's pick wins: a valid platform pair is chosen directly, without calling the classifier at all,
+    // and carries admin-pick evidence (`preferred_evidence`). An invalid preference falls through to the
+    // classifier and profile fallback as before.
     let preferred = preferred.map(|(industry, department)| normalize_pair(industry, department));
+    if let Some((pref_industry, pref_department)) = &preferred
+        && let Some(chosen) = chosen_pair(
+            options,
+            profile,
+            pref_industry,
+            pref_department,
+            preferred_evidence(pref_industry, pref_department),
+        )
+    {
+        return Ok(chosen);
+    }
     match super::classify::classify(
         db,
         st,
@@ -350,8 +364,10 @@ fn pick_profile(
 }
 
 /// The department's required knowledge kinds and template pack pins, folded from the newest tagged hierarchy layers
-/// (`base`, `industry/<i>`, the department, and its `base_dept/<a>` archetype when it extends one) with the same
-/// `knowledge::kinds::template_seeds` fold a job's kinds are materialised from.
+/// (`base`, `industry/<i>`, its `base_dept/<a>` archetype when it extends one, and the department — the compile's
+/// fold order), with the same `knowledge::kinds::template_seeds` fold a job's kinds are materialised from. A
+/// selected region's sub-layer (`…/region/<r>`) rides its parent family's tag and is applied by the fold (D111);
+/// it is never a pin of its own.
 async fn department_knowledge(
     c: &mut PgConnection,
     industry: &str,
@@ -365,19 +381,17 @@ async fn department_knowledge(
             .fetch_optional(&mut *c)
             .await?
             .and_then(|r| r.0);
-    let mut families = vec![
-        "base".to_string(),
-        format!("industry/{industry}"),
-        department.to_string(),
-    ];
+    // the compile's fold order: base → industry → the archetype's base_dept layer → the department
+    let mut family_keys = vec!["base".to_string(), format!("industry/{industry}")];
     if let Some(a) = extends.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
         let family = format!("base_dept/{a}");
-        if !families.contains(&family) {
-            families.push(family);
+        if !family_keys.contains(&family) {
+            family_keys.push(family);
         }
     }
+    family_keys.push(department.to_string());
     let mut pins: Vec<TemplatePin> = Vec::new();
-    for family in families {
+    for family in family_keys {
         if let Some(version) = latest.get(&family) {
             pins.push(TemplatePin {
                 layer: family,
@@ -427,40 +441,23 @@ fn suggestion(
     }
 }
 
-/// Draft a `create_job` proposal for `session` from the platform's own material (deterministic; no LLM call).
-///
-/// The candidate comes from slice S3's classifier, falling back to the tenant profile (industry + its first valid
-/// department) when classification has no candidate or the tenant has no usable generator provider. When the
-/// admin supplied a `preferred` `(industry, department)` pick, that pair is chosen instead whenever it is a valid
-/// platform option (keeping the matching classifier candidate's evidence). Every suggestion is marked
-/// `platform_default` or `tenant_evidence`; the proposal is stored open with `job_id` NULL.
-pub async fn draft_proposal(
-    db: &PgPool,
-    st: &AppState,
-    t: &TenantCtx,
-    session: &AuthoringSession,
-    request: &str,
-    artifacts: &[AuthoringArtifact],
-    preferred: Option<(&str, &str)>,
-) -> ApiResult<AuthoringProposal> {
-    // 1. the company profile and the platform's selection options (short read transaction)
-    let (profile, options) = {
-        let mut tx = t.begin(db).await?;
-        let profile = read_profile(&mut tx, t.tenant).await?;
-        let options = db_options(&mut tx).await?;
-        tx.commit().await?;
-        (profile, options)
-    };
-    // 2. the industry/department candidate (classify may call the tenant provider; no transaction open)
-    let chosen = choose_candidate(
-        db, st, t, session.id, request, artifacts, preferred, &options, &profile,
-    )
-    .await?;
-    let artifact_evidence = super::ingest::evidence_from_artifacts(artifacts);
-    // 3. platform material + proposal insert (no network inside the transaction)
-    let mut tx = t.begin(db).await?;
-    let tpl = template_default(&mut tx, &chosen.industry, &chosen.department).await?;
-    let profile_opt = pick_profile(&options, &chosen.industry, Some(&tpl.selection));
+/// The create-style defaults for the chosen industry/department: the template default's profile when the platform
+/// still offers it, the template's areas filtered to the department's valid options, its channel filtered to the
+/// channel vocabulary, and the region from the tenant profile (when valid) else the template default.
+struct PairDefaults {
+    profile: Option<String>,
+    areas: Vec<String>,
+    channel: Vec<String>,
+    region: Option<String>,
+}
+
+fn pair_defaults(
+    options: &SelectionOptions,
+    profile: &TenantProfile,
+    chosen: &Chosen,
+    tpl: &TemplateDefault,
+) -> PairDefaults {
+    let profile_opt = pick_profile(options, &chosen.industry, Some(&tpl.selection));
     let areas: Vec<String> = tpl
         .selection
         .areas
@@ -515,23 +512,89 @@ pub async fn draft_proposal(
                 .any(|v| v.key.as_str() == *r)
         })
         .map(str::to_string);
-    let region_from_tenant = tenant_region.is_some();
-    let region = tenant_region.or(template_region);
-    let selection = Selection {
-        profile: profile_opt.clone(),
-        industry: chosen.industry.clone(),
-        departments: vec![chosen.department.clone()],
-        areas: areas.clone(),
-        dimensions: SelectionDimensions {
-            channel: channel.clone(),
-        },
-        region: region.clone(),
-    };
-    let seeds =
-        department_knowledge(&mut tx, &chosen.industry, &chosen.department, &selection).await?;
-    let packs = pinnable_packs(&mut tx).await?;
-    let waived = store::waived_question_ids(&mut tx, session.id).await?;
+    PairDefaults {
+        profile: profile_opt,
+        areas,
+        channel,
+        region: tenant_region.or(template_region),
+    }
+}
 
+/// Deterministic business-model axis suggestions from the platform's published profiles and axis rules: the profile
+/// entry matching the selection's profile key (else the chosen industry's profile); every axis in that profile's
+/// selection becomes an `axis.<axis>` suggestion, with each fired rule's evidence (`Condition::eval`).
+fn axis_suggestions(
+    profiles: &[ProfileEntry],
+    rules: &[AxisRuleRow],
+    selection_profile: Option<&str>,
+    industry: &str,
+) -> Vec<Suggestion> {
+    let entry = selection_profile
+        .and_then(|key| profiles.iter().find(|p| p.key == key))
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.fields.industry.as_deref() == Some(industry))
+        });
+    let Some(entry) = entry else {
+        return Vec::new();
+    };
+    let axis_profile = entry.fields.axis_profile();
+    let mut fired: Vec<Evidence> = Vec::new();
+    for rule in rules {
+        let Ok(condition) =
+            serde_json::from_value::<agent_model::axis::Condition>(rule.condition.clone())
+        else {
+            continue;
+        };
+        if condition.eval(&axis_profile) {
+            fired.push(Evidence {
+                kind: "axis_rule".into(),
+                quote: format!(
+                    "{} ({}): {}",
+                    rule.key,
+                    rule.layer_key,
+                    condition.describe()
+                ),
+                source: Some("axis_rule".into()),
+            });
+        }
+    }
+    let mut out = Vec::new();
+    for (axis, values) in &entry.fields.selection {
+        let mut ev = vec![Evidence {
+            kind: "profile".into(),
+            quote: entry.key.clone(),
+            source: Some(entry.layer_key.clone()),
+        }];
+        ev.extend(fired.iter().cloned());
+        out.push(suggestion(
+            format!("axis.{axis}"),
+            json!(values.clone()),
+            SOURCE_PLATFORM_DEFAULT,
+            ev,
+            0.8,
+        ));
+    }
+    out
+}
+
+/// The full suggestion list of a selection proposal (shared by the create and existing-job paths): the selection
+/// fields with their provenance, the department's knowledge kinds with their template pack pins, the tenant's
+/// pinnable platform packs, and the axis-rule suggestions. `added_department` adds the
+/// `selection.departments.added` suggestion for an existing job the chosen department is newly proposed to.
+#[allow(clippy::too_many_arguments)]
+fn selection_suggestions(
+    chosen: &Chosen,
+    profile: &TenantProfile,
+    tpl: &TemplateDefault,
+    artifact_evidence: &[Evidence],
+    selection: &Selection,
+    seeds: &[kinds::KindSeed],
+    packs: &[(String, i32)],
+    axis_suggestions: Vec<Suggestion>,
+    added_department: bool,
+) -> Vec<Suggestion> {
     let template_ev = tpl.template.as_ref().map(|tag| Evidence {
         kind: "template_tag".into(),
         quote: tag.clone(),
@@ -546,12 +609,17 @@ pub async fn draft_proposal(
         })
         || chosen.from_profile_industry
         || chosen.from_profile_department;
+    let ind_source = if has_tenant_evidence {
+        SOURCE_TENANT_EVIDENCE
+    } else {
+        SOURCE_PLATFORM_DEFAULT
+    };
 
     let mut suggestions: Vec<Suggestion> = Vec::new();
 
-    // selection fields
+    // selection.profile
     let mut profile_ev: Vec<Evidence> = Vec::new();
-    if let Some(p) = &profile_opt {
+    if let Some(p) = &selection.profile {
         profile_ev.push(Evidence {
             kind: "profile".into(),
             quote: p.clone(),
@@ -563,12 +631,17 @@ pub async fn draft_proposal(
     }
     suggestions.push(suggestion(
         "selection.profile".into(),
-        json!(profile_opt.clone()),
+        json!(selection.profile.clone()),
         SOURCE_PLATFORM_DEFAULT,
         profile_ev,
-        if profile_opt.is_some() { 0.9 } else { 0.5 },
+        if selection.profile.is_some() {
+            0.9
+        } else {
+            0.5
+        },
     ));
 
+    // selection.industry
     let mut ind_ev = vec![Evidence {
         kind: "layer_key".into(),
         quote: format!("industry/{}", chosen.industry),
@@ -586,11 +659,6 @@ pub async fn draft_proposal(
             ind_ev.push(e.clone());
         }
     }
-    let ind_source = if has_tenant_evidence {
-        SOURCE_TENANT_EVIDENCE
-    } else {
-        SOURCE_PLATFORM_DEFAULT
-    };
     suggestions.push(suggestion(
         "selection.industry".into(),
         json!(chosen.industry.clone()),
@@ -599,6 +667,7 @@ pub async fn draft_proposal(
         0.9,
     ));
 
+    // selection.departments (+ the newly added department for an existing job)
     let mut dept_ev = vec![Evidence {
         kind: "layer_key".into(),
         quote: chosen.department.clone(),
@@ -618,14 +687,24 @@ pub async fn draft_proposal(
     }
     suggestions.push(suggestion(
         "selection.departments".into(),
-        json!([chosen.department.clone()]),
+        json!(selection.departments.clone()),
         ind_source,
-        dept_ev,
+        dept_ev.clone(),
         0.9,
     ));
+    if added_department {
+        suggestions.push(suggestion(
+            "selection.departments.added".into(),
+            json!(chosen.department.clone()),
+            ind_source,
+            dept_ev,
+            0.9,
+        ));
+    }
 
+    // selection.areas
     let mut areas_ev: Vec<Evidence> = template_ev.iter().cloned().collect();
-    for a in &areas {
+    for a in &selection.areas {
         areas_ev.push(Evidence {
             kind: "option".into(),
             quote: a.clone(),
@@ -634,14 +713,15 @@ pub async fn draft_proposal(
     }
     suggestions.push(suggestion(
         "selection.areas".into(),
-        json!(areas.clone()),
+        json!(selection.areas.clone()),
         SOURCE_PLATFORM_DEFAULT,
         areas_ev,
         0.8,
     ));
 
+    // selection.dimensions.channel
     let mut channel_ev: Vec<Evidence> = template_ev.iter().cloned().collect();
-    for ch in &channel {
+    for ch in &selection.dimensions.channel {
         channel_ev.push(Evidence {
             kind: "option".into(),
             quote: ch.clone(),
@@ -650,12 +730,17 @@ pub async fn draft_proposal(
     }
     suggestions.push(suggestion(
         "selection.dimensions.channel".into(),
-        json!(channel.clone()),
+        json!(selection.dimensions.channel.clone()),
         SOURCE_PLATFORM_DEFAULT,
         channel_ev,
         0.8,
     ));
 
+    // selection.region
+    let region_from_tenant = selection
+        .region
+        .as_deref()
+        .is_some_and(|r| profile.region.as_deref().map(str::trim) == Some(r));
     let region_ev: Vec<Evidence> = if region_from_tenant {
         vec![Evidence {
             kind: "tenant_profile".into(),
@@ -667,7 +752,7 @@ pub async fn draft_proposal(
     };
     suggestions.push(suggestion(
         "selection.region".into(),
-        json!(region.clone()),
+        json!(selection.region.clone()),
         if region_from_tenant {
             SOURCE_TENANT_EVIDENCE
         } else {
@@ -677,6 +762,7 @@ pub async fn draft_proposal(
         0.8,
     ));
 
+    // selection.languages
     suggestions.push(suggestion(
         "selection.languages".into(),
         json!(profile.languages.clone()),
@@ -690,7 +776,7 @@ pub async fn draft_proposal(
     ));
 
     // department knowledge kinds (the template fold) with their template pack pins
-    for seed in &seeds {
+    for seed in seeds {
         let mut ev = vec![Evidence {
             kind: "knowledge_kind".into(),
             quote: format!("{}|{}", seed.stage, seed.kind),
@@ -722,7 +808,7 @@ pub async fn draft_proposal(
         let pin = format!("{key}@{version}");
         suggestions.push(suggestion(
             format!("platform_pack.{pin}"),
-            json!({"key": key.clone(), "version": version, "pin": pin.clone()}),
+            json!({"key": key.to_string(), "version": *version, "pin": pin.clone()}),
             SOURCE_PLATFORM_DEFAULT,
             vec![Evidence {
                 kind: "platform_pack".into(),
@@ -733,25 +819,374 @@ pub async fn draft_proposal(
         ));
     }
 
-    let selection_json =
-        serde_json::to_value(&selection).map_err(|e| ApiError::Internal(e.into()))?;
-    let payload = json!({
-        "selection": selection_json,
-        "suggestions": suggestions,
-        "waived_question_ids": waived,
-    });
-    let proposal = store::insert_proposal(
-        &mut tx,
-        session.id,
-        None,
-        "create_job",
-        "jobs",
-        "J1",
-        "",
-        &payload,
+    suggestions.extend(axis_suggestions);
+    suggestions
+}
+
+/// Whether an existing job's knowledge-kind row needs a binding proposal for `seed`: a missing row, a required kind
+/// without the store (or packs) that satisfies it, or any unbound row a template pack pin can fill.
+fn seed_needs_binding(seed: &kinds::KindSeed, row: Option<&kinds::KindRow>) -> bool {
+    match row {
+        None => true,
+        Some(row) => {
+            let unbound = row.store_path.is_none() && row.packs.is_empty();
+            (seed.required
+                && row.store_path.is_none()
+                && (seed.tenant_data || row.packs.is_empty()))
+                || (unbound && !seed.packs.is_empty())
+        }
+    }
+}
+
+/// Draft a proposal for `session` from the platform's own material (deterministic; no LLM call).
+///
+/// The candidate comes from slice S3's classifier, falling back to the tenant profile (industry + its first valid
+/// department) when classification has no candidate or the tenant has no usable generator provider. When the
+/// admin supplied a `preferred` `(industry, department)` pick that is a valid platform option, that pair is chosen
+/// directly (admin-pick evidence) and the classifier is not called at all.
+///
+/// `target_job: None` drafts one `create_job` proposal (stored open with `job_id` NULL). `target_job: Some(key)`
+/// drafts a `selection` proposal for that active tenant job (proposed selection, current selection, suggestions)
+/// followed by up to three `knowledge_kind` proposals for knowledge kinds of the proposed selection that are not
+/// bound yet. Every suggestion is marked `platform_default` or `tenant_evidence`.
+#[allow(clippy::too_many_arguments)]
+pub async fn draft_proposal(
+    db: &PgPool,
+    st: &AppState,
+    t: &TenantCtx,
+    session: &AuthoringSession,
+    request: &str,
+    artifacts: &[AuthoringArtifact],
+    preferred: Option<(&str, &str)>,
+    target_job: Option<&str>,
+) -> ApiResult<Vec<AuthoringProposal>> {
+    // 1. the company profile and the platform's selection options (short read transaction)
+    let (profile, options) = {
+        let mut tx = t.begin(db).await?;
+        let profile = read_profile(&mut tx, t.tenant).await?;
+        let options = db_options(&mut tx).await?;
+        tx.commit().await?;
+        (profile, options)
+    };
+    // 1b. an existing job, when named (short tenant-scoped read; before any classifier call)
+    let target: Option<(Uuid, String, String)> = match target_job {
+        Some(key) => {
+            let mut tx = t.begin(db).await?;
+            let row: Option<(Uuid, String, String)> = sqlx::query_as(
+                "SELECT id, key, label FROM jobs WHERE key = $1 AND status <> 'archived'",
+            )
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let (id, key, label) = row.ok_or_else(|| {
+                ApiError::Unprocessable("unknown_job", "No active job with that key.".into())
+            })?;
+            Some((id, key, label))
+        }
+        None => None,
+    };
+    // 2. the industry/department candidate (classify may call the tenant provider; no transaction open)
+    let chosen = choose_candidate(
+        db, st, t, session.id, request, artifacts, preferred, &options, &profile,
     )
     .await?;
+    let artifact_evidence = super::ingest::evidence_from_artifacts(artifacts);
+    // 3. platform material + proposal insert(s) (no network inside the transaction)
+    let mut tx = t.begin(db).await?;
+    let tpl = template_default(&mut tx, &chosen.industry, &chosen.department).await?;
+    let defaults = pair_defaults(&options, &profile, &chosen, &tpl);
+    let create_selection = Selection {
+        profile: defaults.profile.clone(),
+        industry: chosen.industry.clone(),
+        departments: vec![chosen.department.clone()],
+        areas: defaults.areas.clone(),
+        dimensions: SelectionDimensions {
+            channel: defaults.channel.clone(),
+        },
+        region: defaults.region.clone(),
+    };
+    let profiles = db_profiles::profiles(&mut tx).await?;
+    let rules = db_vocab::axis_rules(&mut tx).await?;
+    let packs = pinnable_packs(&mut tx).await?;
+    let waived = store::waived_question_ids(&mut tx, session.id).await?;
+
+    let proposals: Vec<AuthoringProposal> = match target {
+        None => {
+            let seeds = department_knowledge(
+                &mut tx,
+                &chosen.industry,
+                &chosen.department,
+                &create_selection,
+            )
+            .await?;
+            let axis = axis_suggestions(
+                &profiles,
+                &rules,
+                create_selection.profile.as_deref(),
+                &chosen.industry,
+            );
+            let suggestions = selection_suggestions(
+                &chosen,
+                &profile,
+                &tpl,
+                &artifact_evidence,
+                &create_selection,
+                &seeds,
+                &packs,
+                axis,
+                false,
+            );
+            let selection_json = serde_json::to_value(&create_selection)
+                .map_err(|e| ApiError::Internal(e.into()))?;
+            let payload = json!({
+                "selection": selection_json,
+                "suggestions": suggestions,
+                "waived_question_ids": waived.clone(),
+            });
+            let proposal = store::insert_proposal(
+                &mut tx,
+                session.id,
+                None,
+                "create_job",
+                "jobs",
+                "J1",
+                "",
+                &payload,
+            )
+            .await?;
+            vec![proposal]
+        }
+        Some((job_id, job_key, job_label)) => {
+            let raw: Option<Option<Value>> =
+                sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
+                    .bind(job_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let current = match raw.flatten() {
+                Some(v) => crate::design::read::selection_of_value(&v)
+                    .map_err(|e| ApiError::Internal(e.into()))?,
+                None => Selection::default(),
+            };
+            let same_industry = current.industry == chosen.industry;
+            let selection = if same_industry {
+                let profile_opt = current
+                    .profile
+                    .clone()
+                    .filter(|p| {
+                        options
+                            .profiles
+                            .iter()
+                            .any(|x| x.key.as_str() == p.as_str())
+                    })
+                    .or_else(|| defaults.profile.clone());
+                let mut departments: Vec<String> = Vec::new();
+                for d in current
+                    .departments
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(chosen.department.clone()))
+                {
+                    if !departments.contains(&d) {
+                        departments.push(d);
+                    }
+                }
+                let valid_areas: Vec<String> = current
+                    .areas
+                    .iter()
+                    .filter(|a| {
+                        options.areas.iter().any(|o| {
+                            o.key.as_str() == a.as_str()
+                                && o.industry_dept
+                                    .as_deref()
+                                    .is_some_and(|d| departments.iter().any(|pd| pd == d))
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                let areas = if valid_areas.is_empty() {
+                    defaults.areas.clone()
+                } else {
+                    valid_areas
+                };
+                let valid_channel: Vec<String> = current
+                    .dimensions
+                    .channel
+                    .iter()
+                    .filter(|ch| {
+                        options
+                            .dimensions
+                            .channel
+                            .values
+                            .iter()
+                            .any(|v| v.key.as_str() == ch.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                let channel = if valid_channel.is_empty() {
+                    defaults.channel.clone()
+                } else {
+                    valid_channel
+                };
+                let region = current
+                    .region
+                    .clone()
+                    .filter(|r| {
+                        options
+                            .dimensions
+                            .region
+                            .values
+                            .iter()
+                            .any(|v| v.key.as_str() == r.as_str())
+                    })
+                    .or_else(|| defaults.region.clone());
+                Selection {
+                    profile: profile_opt,
+                    industry: chosen.industry.clone(),
+                    departments,
+                    areas,
+                    dimensions: SelectionDimensions { channel },
+                    region,
+                }
+            } else {
+                create_selection.clone()
+            };
+            let department_added = !current.departments.contains(&chosen.department);
+            let seeds =
+                department_knowledge(&mut tx, &chosen.industry, &chosen.department, &selection)
+                    .await?;
+            let axis = axis_suggestions(
+                &profiles,
+                &rules,
+                selection.profile.as_deref(),
+                &chosen.industry,
+            );
+            let suggestions = selection_suggestions(
+                &chosen,
+                &profile,
+                &tpl,
+                &artifact_evidence,
+                &selection,
+                &seeds,
+                &packs,
+                axis,
+                department_added,
+            );
+            let selection_json =
+                serde_json::to_value(&selection).map_err(|e| ApiError::Internal(e.into()))?;
+            let current_json =
+                serde_json::to_value(&current).map_err(|e| ApiError::Internal(e.into()))?;
+            let payload = json!({
+                "selection": selection_json,
+                "suggestions": suggestions,
+                "waived_question_ids": waived.clone(),
+                "job_key": job_key.clone(),
+                "job_label": job_label.clone(),
+                "current_selection": current_json,
+            });
+            let selection_proposal = store::insert_proposal(
+                &mut tx,
+                session.id,
+                Some(job_id),
+                "selection",
+                "release",
+                "J14",
+                "selection",
+                &payload,
+            )
+            .await?;
+            let mut out = vec![selection_proposal];
+
+            // the session's leaf store path (for tenant-data kinds); None until the session has an uploaded file
+            let leaf_path: Option<String> = match session.leaf_store_id {
+                Some(id) => {
+                    let all = stores::all(&mut tx).await?;
+                    let path = stores::path_of(&all, id).join("/");
+                    if path.is_empty() { None } else { Some(path) }
+                }
+                None => None,
+            };
+            let rows = kinds::rows(&mut tx, job_id).await?;
+            let mut kind_proposals = 0usize;
+            for seed in &seeds {
+                if kind_proposals >= 3 {
+                    break;
+                }
+                if seed.tenant_data && leaf_path.is_none() {
+                    continue;
+                }
+                let row = rows
+                    .iter()
+                    .find(|r| r.stage == seed.stage && r.kind == seed.kind);
+                if !seed_needs_binding(seed, row) {
+                    continue;
+                }
+                let mut ev = vec![Evidence {
+                    kind: "knowledge_kind".into(),
+                    quote: format!("{}|{}", seed.stage, seed.kind),
+                    source: Some("template_fold".into()),
+                }];
+                for pin in &seed.packs {
+                    ev.push(Evidence {
+                        kind: "platform_pack".into(),
+                        quote: pin.clone(),
+                        source: Some("template_pack".into()),
+                    });
+                }
+                let store_value = if seed.tenant_data {
+                    json!(leaf_path.clone())
+                } else {
+                    Value::Null
+                };
+                let kind_suggestion = suggestion(
+                    format!("knowledge_kind.{}.{}", seed.stage, seed.kind),
+                    json!({
+                        "stage": seed.stage.clone(),
+                        "kind": seed.kind.clone(),
+                        "required": seed.required,
+                        "tenant_data": seed.tenant_data,
+                        "packs": seed.packs.clone(),
+                        "store": store_value,
+                        "description": seed.description.clone(),
+                    }),
+                    SOURCE_PLATFORM_DEFAULT,
+                    ev,
+                    if seed.required { 0.9 } else { 0.7 },
+                );
+                let mut payload = json!({
+                    "stage": seed.stage.clone(),
+                    "kind": seed.kind.clone(),
+                    "suggestions": [kind_suggestion],
+                    "waived_question_ids": waived.clone(),
+                    "job_key": job_key.clone(),
+                    "job_label": job_label.clone(),
+                });
+                if !seed.packs.is_empty() {
+                    payload["packs"] = json!(seed.packs.clone());
+                }
+                if seed.tenant_data
+                    && let Some(path) = &leaf_path
+                {
+                    payload["store"] = json!(path.clone());
+                }
+                let proposal = store::insert_proposal(
+                    &mut tx,
+                    session.id,
+                    Some(job_id),
+                    "knowledge_kind",
+                    "knowledge",
+                    "J10",
+                    &format!("{}|{}", seed.stage, seed.kind),
+                    &payload,
+                )
+                .await?;
+                out.push(proposal);
+                kind_proposals += 1;
+            }
+            out
+        }
+    };
     store::touch_session(&mut tx, session.id).await?;
     tx.commit().await?;
-    Ok(proposal)
+    Ok(proposals)
 }

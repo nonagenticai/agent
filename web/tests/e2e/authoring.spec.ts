@@ -1,10 +1,10 @@
 // Job Authoring Assistant (docs/plans/job-authoring-assistant/DESIGN.md) local acceptance on the REAL
 // platform stack (scripts/local/web-e2e.sh): the tenant admin signs in, opens /admin/assistant, creates a
-// session, attaches a document, sends a natural request, sees the classification and the blocking
-// question, waives it, asks for the job proposal, accepts it (the job is created through the ordinary
-// handler) and runs the read-only portfolio analysis. Nothing in the browser is mocked; the model is
-// the fake LLM's deterministic authoring script (scripts/local/kc-fake-llm.mjs). No ids are typed
-// by the admin (owner KYC ruling 2026-10-26).
+// session, attaches a document, sends a natural request, sees the classification candidate card and the
+// blocking question, picks the candidate to draft the job proposal, waives the question, accepts the
+// proposal (the job is created through the ordinary handler) and runs the read-only portfolio analysis.
+// Nothing in the browser is mocked; the model is the fake LLM's deterministic authoring script
+// (scripts/local/kc-fake-llm.mjs). No ids are typed by the admin (owner KYC ruling 2026-10-26).
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
@@ -127,6 +127,10 @@ test.describe('job authoring assistant', () => {
 			(t: any) => t.tool === 'classify_industry' && t.status === 'ok',
 		);
 		expect(classifyRecord, 'classification ran').toBeTruthy();
+		expect(
+			(assistantTurn?.candidates ?? []).length,
+			'classification candidates persisted on the assistant turn',
+		).toBeGreaterThan(0);
 		const qId = first.session?.questions?.[0]?.id as string;
 		expect(qId, 'blocking question recorded').toBeTruthy();
 		expect(first.session?.complete, 'session not complete while a blocking question is open').toBe(false);
@@ -137,6 +141,26 @@ test.describe('job authoring assistant', () => {
 			'Should customer support be the primary department for this job?',
 		);
 		await expect(page.getByText('Not complete: 1 blocking question still open.')).toBeVisible();
+
+		// ---- the classification candidate card renders and its pick drafts the job proposal
+		const candidates = page.getByTestId('authoring-candidates');
+		await expect(candidates).toBeVisible();
+		await expect(candidates).toContainText('retail / customer_service');
+		await expect(candidates).toContainText('industry_dept/retail/customer_service');
+		const drafted = ok(
+			await viaUi(page, 'POST', new RegExp(`^/api/authoring/sessions/${sessionId}/proposals$`), () =>
+				candidates
+					.getByRole('button', { name: /^Use candidate / })
+					.first()
+					.click(),
+			),
+			'draft proposal from candidate',
+		);
+		const proposal = drafted.proposal;
+		expect(proposal, 'create_job proposal drafted').toBeTruthy();
+		expect(proposal.kind, 'proposal kind').toBe('create_job');
+		expect(proposal.state, 'proposal open').toBe('open');
+		await expect(page.getByTestId('authoring-proposals')).toContainText('Create job');
 
 		// ---- waive the blocking question in the UI
 		const waived = ok(
@@ -150,24 +174,7 @@ test.describe('job authoring assistant', () => {
 		);
 		expect(waived.question?.state, 'question waived').toBe('waived');
 		await expect(page.getByTestId('authoring-questions')).toContainText('waived');
-
-		// ---- ask the assistant to draft the job proposal
-		await page.getByLabel('Message', { exact: true }).fill('Please draft the job proposal now.');
-		const second = ok(
-			await viaUi(page, 'POST', new RegExp(`^/api/authoring/sessions/${sessionId}/messages$`), () =>
-				page.getByRole('button', { name: 'Send', exact: true }).click(),
-			),
-			'send draft request',
-		);
-		expect(
-			(second.turn?.tool_calls ?? []).map((t: any) => t.tool),
-			'draft tool used',
-		).toContain('draft_job_proposal');
-		const proposal = (second.session?.proposals ?? []).find((p: any) => p.kind === 'create_job');
-		expect(proposal, 'create_job proposal drafted').toBeTruthy();
-		expect(proposal.state, 'proposal open').toBe('open');
-		expect(proposal.open_question_ids ?? [], 'no open blocking question on the proposal').toEqual([]);
-		await expect(page.getByTestId('authoring-proposals')).toContainText('Create job');
+		await expect(page.getByText('Not complete: 1 blocking question still open.')).toHaveCount(0);
 
 		// ---- accept the proposal in the UI: the job is created through the ordinary handler
 		const accepted = ok(

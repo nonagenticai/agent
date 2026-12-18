@@ -14,8 +14,10 @@
 //!   `job_overlay_row` rows of object `activity` (extension/override add the activity key and any
 //!   `objects` it names; tombstone hides it). Objects are canonical keys (`journey::model::object_key`,
 //!   e.g. `case` for `case{return}`), plus the grid's `model_objects`.
-//! - knowledge kinds: `job_knowledge_kind` (required kinds with no store and no packs are
-//!   `unbound_knowledge`, mirroring the readiness notion that nothing resolves the kind).
+//! - knowledge kinds: `job_knowledge_kind` through the readiness leaf-set machinery
+//!   (`kinds::leaf_set` + `coverage::leaf_languages`): a required kind is unbound when neither its
+//!   own row nor a `*|<kind>` wildcard row resolves it — a tenant leaf that exists (and is fed for
+//!   `tenant_data` kinds), or, unless `tenant_data`, a pinned pack with live leaves.
 //! - best-effort evidence: case volume (`agent_case`), gate questions, toolset narrowings,
 //!   procedure versions, channel bindings (`connector_bindings`); a count query that fails
 //!   degrades to 0.
@@ -30,9 +32,12 @@ use uuid::Uuid;
 use super::store;
 use super::types::AuthoringRecommendation;
 use crate::design::read::selection_of_value;
+use crate::design::{DesignOf, JobRef};
 use crate::error::ApiResult;
 use crate::journey::grid;
 use crate::journey::model::object_key;
+use crate::knowledge::coverage::leaf_languages;
+use crate::knowledge::kinds::leaf_set;
 use crate::platform::templates::TemplatePin;
 use crate::state::AppState;
 use crate::tenancy::begin_scoped;
@@ -54,7 +59,7 @@ struct JobFacts {
     departments: BTreeSet<String>,
     activities: BTreeSet<String>,
     objects: BTreeSet<String>,
-    /// Required kinds with neither a tenant store nor a platform pack (`stage`, `kind`).
+    /// Required kinds that resolve nothing (`stage`, `kind`), mirroring knowledge readiness.
     unbound: Vec<(String, String)>,
     volume: i64,
     gates: i64,
@@ -66,8 +71,28 @@ struct JobFacts {
 /// A recommendation before it is upserted into `authoring_recommendation`.
 struct NewRec {
     kind: &'static str,
+    /// Canonical order (UUID ascending) so the UNIQUE (tenant_id, kind, job_ids) key and the
+    /// stale-recommendation comparison are order-stable.
     job_ids: Vec<Uuid>,
     evidence: Value,
+}
+
+impl NewRec {
+    fn new(kind: &'static str, mut job_ids: Vec<Uuid>, evidence: Value) -> Self {
+        job_ids.sort();
+        Self {
+            kind,
+            job_ids,
+            evidence,
+        }
+    }
+}
+
+/// The `jobs` evidence array (`{id, key, label}`) in the same canonical order as `job_ids`.
+fn job_refs(jobs: &[&JobFacts]) -> Vec<Value> {
+    jobs.iter()
+        .map(|j| json!({"id": j.id, "key": j.key, "label": j.label}))
+        .collect()
 }
 
 fn jaccard(a: usize, b: usize, shared: usize) -> f32 {
@@ -80,7 +105,13 @@ fn jaccard(a: usize, b: usize, shared: usize) -> f32 {
 }
 
 /// Gather one job's selection, effective activities/objects, knowledge gaps and evidence counters.
-async fn gather(c: &mut PgConnection, id: Uuid, key: String, label: String) -> ApiResult<JobFacts> {
+async fn gather(
+    c: &mut PgConnection,
+    st: &AppState,
+    id: Uuid,
+    key: String,
+    label: String,
+) -> ApiResult<JobFacts> {
     // Selection: job_target.selection (NULL/missing/unreadable -> empty selection).
     let selection: Selection = match sqlx::query_scalar::<_, Option<Value>>(
         "SELECT selection FROM job_target WHERE job_id = $1",
@@ -191,22 +222,88 @@ async fn gather(c: &mut PgConnection, id: Uuid, key: String, label: String) -> A
         }
     }
 
-    // Required kinds nothing resolves: no tenant store bound and no platform pack pinned (tenant_data
-    // kinds need their own store regardless of packs), unless a `*|<kind>` wildcard row resolves it.
-    let unbound: Vec<(String, String)> = sqlx::query_as(
-        "SELECT k.stage, k.kind FROM job_knowledge_kind k \
-          WHERE k.job_id = $1 AND k.required AND k.store_path IS NULL \
-            AND (k.tenant_data OR k.packs IS NULL OR cardinality(k.packs) = 0) \
-            AND NOT EXISTS ( \
-                SELECT 1 FROM job_knowledge_kind w \
-                 WHERE w.job_id = k.job_id AND w.stage = '*' AND w.kind = k.kind \
-                   AND (w.store_path IS NOT NULL \
-                        OR (NOT k.tenant_data AND cardinality(w.packs) > 0))) \
-          ORDER BY k.stage, k.kind",
+    // Required kinds nothing resolves: mirror knowledge readiness through the real leaf-set
+    // machinery. A binding's tenant leaf resolves when it is an existing leaf store, and is
+    // `tenant_fed` when `coverage::leaf_languages` reports documents; its packs resolve when at
+    // least one pinned pack has live leaves (`PackLeaves::live`). `tenant_data` kinds need the
+    // fed tenant leaf; other kinds resolve on the leaf or a live pack. The kind's own stage row
+    // and a `*|<kind>` wildcard row are each tried; a binding whose leaf-set read fails resolves
+    // nothing instead of failing the analysis.
+    let kind_rows: Vec<(String, String, bool, bool)> = sqlx::query_as(
+        "SELECT stage, kind, required, tenant_data \
+           FROM job_knowledge_kind WHERE job_id = $1 ORDER BY stage, kind",
     )
     .bind(id)
     .fetch_all(&mut *c)
     .await?;
+    let job = JobRef {
+        id,
+        key: key.clone(),
+    };
+    let mut unbound: Vec<(String, String)> = Vec::new();
+    for (stage, kind, required, tenant_data) in &kind_rows {
+        if !*required {
+            continue;
+        }
+        let mut tenant = false;
+        let mut tenant_fed = false;
+        let mut packs = false;
+        let mut stages: Vec<&str> = vec![stage.as_str()];
+        if stage != "*" && kind_rows.iter().any(|(s, k, _, _)| s == "*" && k == kind) {
+            stages.push("*");
+        }
+        for binding_stage in stages {
+            // A failed statement inside leaf_set aborts the transaction; isolate it in a
+            // savepoint so that an unusable/stale binding resolves nothing.
+            sqlx::query("SAVEPOINT portfolio_kind_binding")
+                .execute(&mut *c)
+                .await?;
+            let binding = leaf_set(
+                &mut *c,
+                &st.design,
+                &job,
+                binding_stage,
+                kind,
+                &DesignOf::Draft,
+            )
+            .await;
+            let binding = match binding {
+                Ok(ls) => {
+                    sqlx::query("RELEASE SAVEPOINT portfolio_kind_binding")
+                        .execute(&mut *c)
+                        .await?;
+                    Some(ls)
+                }
+                Err(_) => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT portfolio_kind_binding")
+                        .execute(&mut *c)
+                        .await?;
+                    sqlx::query("RELEASE SAVEPOINT portfolio_kind_binding")
+                        .execute(&mut *c)
+                        .await?;
+                    None
+                }
+            };
+            let Some(ls) = binding else {
+                continue;
+            };
+            packs |= ls.packs.iter().any(|p| p.live());
+            if let Some(leaf) = ls.tenant_store {
+                tenant = true;
+                if !leaf_languages(&mut *c, leaf).await?.is_empty() {
+                    tenant_fed = true;
+                }
+            }
+        }
+        let resolvable = if *tenant_data {
+            tenant && tenant_fed
+        } else {
+            tenant || packs
+        };
+        if !resolvable {
+            unbound.push((stage.clone(), kind.clone()));
+        }
+    }
 
     // Evidence counters. Errors propagate: Postgres aborts the whole transaction on any failed
     // statement, so "degrade to 0" would silently poison the later recommendation upsert.
@@ -258,7 +355,6 @@ pub async fn analyse(
     st: &AppState,
     tenant: Uuid,
 ) -> ApiResult<Vec<AuthoringRecommendation>> {
-    let _ = st; // analysis is pure DB reads + the recommendation upsert; no compile or network
     let mut tx = begin_scoped(db, tenant).await?;
 
     let job_rows: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -269,7 +365,7 @@ pub async fn analyse(
 
     let mut jobs: Vec<JobFacts> = Vec::with_capacity(job_rows.len());
     for (id, key, label) in job_rows {
-        jobs.push(gather(&mut tx, id, key, label).await?);
+        jobs.push(gather(&mut tx, st, id, key, label).await?);
     }
 
     let mut recs: Vec<NewRec> = Vec::new();
@@ -283,10 +379,12 @@ pub async fn analyse(
                 .intersection(&b.departments)
                 .cloned()
                 .collect();
-            let same_industry = !a.industry.is_empty() && a.industry == b.industry;
-            if shared_departments.is_empty() && !same_industry {
+            // DESIGN §5.2(e): overlapping departments + shared activities/objects. Disjoint
+            // departments never combine (the old same-industry fallback is gone).
+            if shared_departments.is_empty() {
                 continue;
             }
+            let same_industry = !a.industry.is_empty() && a.industry == b.industry;
             let shared_activities: Vec<String> =
                 a.activities.intersection(&b.activities).cloned().collect();
             let shared_objects: Vec<String> = a.objects.intersection(&b.objects).cloned().collect();
@@ -297,16 +395,23 @@ pub async fn analyse(
             );
             let object_overlap = jaccard(a.objects.len(), b.objects.len(), shared_objects.len());
             let min_activities = a.activities.len().min(b.activities.len());
-            let similar = (shared_activities.len() >= COMBINE_MIN_SHARED
-                && activity_overlap >= COMBINE_MIN_OVERLAP)
-                || (min_activities >= IDENTICAL_MIN && shared_activities.len() == min_activities);
+            let objects_ok =
+                !shared_objects.is_empty() || (a.objects.is_empty() && b.objects.is_empty());
+            let similar = objects_ok
+                && ((shared_activities.len() >= COMBINE_MIN_SHARED
+                    && activity_overlap >= COMBINE_MIN_OVERLAP)
+                    || (min_activities >= IDENTICAL_MIN
+                        && shared_activities.len() == min_activities));
             if !similar {
                 continue;
             }
-            recs.push(NewRec {
-                kind: "combine",
-                job_ids: vec![a.id, b.id],
-                evidence: json!({
+            // Canonical pair order (UUID ascending) for stored job_ids and the jobs evidence.
+            let (first, second) = if a.id <= b.id { (a, b) } else { (b, a) };
+            let jobs_evidence = job_refs(&[first, second]);
+            recs.push(NewRec::new(
+                "combine",
+                vec![first.id, second.id],
+                json!({
                     "shared_departments": &shared_departments,
                     "shared_activities": &shared_activities,
                     "shared_objects": &shared_objects,
@@ -317,15 +422,17 @@ pub async fn analyse(
                     "narrowings": [a.narrowings, b.narrowings],
                     "procedures": [a.procedures, b.procedures],
                     "bindings": [a.bindings, b.bindings],
+                    "jobs": &jobs_evidence,
                 }),
-            });
-            // Similar jobs where one carries a much lower case volume.
+            ));
+            // Similar jobs where one carries a much lower case volume. low/high follow volume for
+            // the evidence; the stored job_ids stay canonical (ascending).
             let (low, high) = if a.volume <= b.volume { (a, b) } else { (b, a) };
             if high.volume > 0 && low.volume.saturating_mul(LOW_VOLUME_RATIO) <= high.volume {
-                recs.push(NewRec {
-                    kind: "low_volume_duplicate",
-                    job_ids: vec![low.id, high.id],
-                    evidence: json!({
+                recs.push(NewRec::new(
+                    "low_volume_duplicate",
+                    vec![first.id, second.id],
+                    json!({
                         "shared_departments": &shared_departments,
                         "shared_activities": &shared_activities,
                         "shared_objects": &shared_objects,
@@ -339,8 +446,9 @@ pub async fn analyse(
                             "{} has {} cases against {}'s {} with the same department and overlapping activities",
                             low.key, low.volume, high.key, high.volume
                         ),
+                        "jobs": &jobs_evidence,
                     }),
-                });
+                ));
             }
         }
     }
@@ -357,10 +465,10 @@ pub async fn analyse(
         if a.departments.len() >= 2 && stages.len() >= 2 {
             let stage_count = stages.len();
             let stage_list: Vec<&str> = stages.into_iter().collect();
-            recs.push(NewRec {
-                kind: "split",
-                job_ids: vec![a.id],
-                evidence: json!({
+            recs.push(NewRec::new(
+                "split",
+                vec![a.id],
+                json!({
                     "departments": &a.departments,
                     "stages": &stage_list,
                     "reason": format!(
@@ -369,8 +477,9 @@ pub async fn analyse(
                         a.departments.len(),
                         stage_count
                     ),
+                    "jobs": job_refs(&[a]),
                 }),
-            });
+            ));
         }
         if let Some((stage, kind)) = a.unbound.first() {
             let missing: Vec<Value> = a
@@ -378,16 +487,17 @@ pub async fn analyse(
                 .iter()
                 .map(|(s, k)| json!({"stage": s, "kind": k}))
                 .collect();
-            recs.push(NewRec {
-                kind: "unbound_knowledge",
-                job_ids: vec![a.id],
-                evidence: json!({
+            recs.push(NewRec::new(
+                "unbound_knowledge",
+                vec![a.id],
+                json!({
                     "stage": stage,
                     "kind": kind,
                     "missing": missing,
                     "job": a.label,
+                    "jobs": job_refs(&[a]),
                 }),
-            });
+            ));
         }
     }
 

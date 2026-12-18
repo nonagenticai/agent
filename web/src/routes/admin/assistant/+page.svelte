@@ -21,7 +21,9 @@
 		AuthoringRecommendation,
 		AuthoringSession,
 		AuthoringSessionsResponse,
+		AuthoringCandidate,
 		CreateAuthoringSession,
+		DraftAuthoringProposalResponse,
 		SendAuthoringMessageResponse,
 		SessionView,
 	} from '$lib/api/types/authoring';
@@ -35,14 +37,19 @@
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import KeyValues from '$lib/ui/KeyValues.svelte';
 	import Icon from '$lib/ui/Icon.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import {
 		QUEUED_NOTICE,
 		artifactVariant,
 		confidenceText,
 		evidencePairs,
+		latestCandidates,
+		proposalDetail,
 		proposalKindLabel,
+		proposalTarget,
 		proposalVariant,
 		questionVariant,
+		recommendationJobs,
 		recommendationKindLabel,
 		recommendationVariant,
 		scopeLabel,
@@ -52,6 +59,8 @@
 		valueText,
 		waivedIdsOf,
 	} from './authoring-view';
+
+	const SCOPES: ('create' | 'review')[] = ['create', 'review'];
 
 	type UploadChip = {
 		key: string;
@@ -91,6 +100,7 @@
 	let answers = $state<Record<string, string>>({});
 	let busyQuestion = $state<string | null>(null);
 	let busyProposal = $state<string | null>(null);
+	let picking = $state<string | null>(null);
 	let recs = $state<AuthoringRecommendation[] | null>(null);
 	let analysing = $state(false);
 	let recError = $state<string | null>(null);
@@ -106,6 +116,7 @@
 	const questions = $derived(view?.questions ?? []);
 	const artifacts = $derived(view?.artifacts ?? []);
 	const proposals = $derived(view?.proposals ?? []);
+	const candidates = $derived(latestCandidates(view?.turns ?? []));
 
 	const readyIds = $derived(chips.flatMap((c) => (c.state === 'ready' && c.artifact ? [c.artifact.id] : [])));
 	const uploading = $derived(chips.some((c) => c.state === 'uploading'));
@@ -301,6 +312,28 @@
 		busyQuestion = null;
 	}
 
+	async function pickCandidate(c: AuthoringCandidate, key: string) {
+		const id = selectedId;
+		if (!id || !canAdmin || picking !== null) return;
+		picking = key;
+		const box: { v: DraftAuthoringProposalResponse | null } = { v: null };
+		const ok = await guard(
+			async () => {
+				box.v = await api().draftAuthoringProposal(id, {
+					industry: c.industry,
+					department: c.department,
+				});
+			},
+			'Proposal drafted.',
+			'Not drafted',
+		);
+		if (ok && box.v) {
+			if (selectedId === id) view = box.v.session;
+			void sessions.refresh();
+		}
+		picking = null;
+	}
+
 	async function acceptProposal(p: AuthoringProposal) {
 		const id = selectedId;
 		if (!id || !canAdmin || busyProposal) return;
@@ -359,17 +392,21 @@
 					type="text"
 					bind:value={newTitle}
 					placeholder="e.g. Returns desk agent"
-					maxlength="120"
+					maxlength="200"
 					disabled={!canAdmin || creating}
 				/>
 			</label>
-			<label class="field">
-				<span class="label">Scope</span>
-				<select class="input" bind:value={newScope} disabled={!canAdmin || creating}>
-					<option value="create">Create a new job</option>
-					<option value="review">Review existing jobs</option>
-				</select>
-			</label>
+			<div class="field">
+				<label class="label" for="session-scope">Scope</label>
+				<Select
+					id="session-scope"
+					class="input"
+					options={SCOPES}
+					labelOf={(s) => (s === 'create' ? 'Create a new job' : 'Review existing jobs')}
+					bind:value={newScope}
+					disabled={!canAdmin || creating}
+				/>
+			</div>
 			<button class="btn primary" type="submit" disabled={!canAdmin || creating} title={adminHint}>
 				{creating ? 'Creating…' : 'New session'}
 			</button>
@@ -432,10 +469,12 @@
 			>
 				{#snippet actions()}
 					<Chip text={scopeLabel(scope)} variant={scope === 'review' ? 'work' : 'accent'} />
-					{#if isComplete}
+					{#if openCount > 0}
+						<Chip text={`${openCount} open question${openCount === 1 ? '' : 's'}`} variant="warn" />
+					{:else if isComplete}
 						<Chip text="complete" variant="ok" />
 					{:else}
-						<Chip text={`${openCount} open question${openCount === 1 ? '' : 's'}`} variant="warn" />
+						<Chip text="no proposal yet" variant="muted" />
 					{/if}
 					{#if viewLoading}<span class="muted small">Refreshing…</span>{/if}
 				{/snippet}
@@ -451,7 +490,7 @@
 							<article class="turn" class:mine data-role={t.role}>
 								<header>
 									<strong>{mine ? 'You' : 'Assistant'}</strong>
-									<time>{when(t.created_at)}</time>
+									<time datetime={t.created_at}>{when(t.created_at)}</time>
 									{#if t.provider || t.model}
 										<span class="muted mono">{[t.provider, t.model].filter(Boolean).join(' · ')}</span>
 									{/if}
@@ -467,6 +506,68 @@
 						{/each}
 					{/if}
 				</div>
+
+				{#if candidates.length}
+					<section class="candidates" data-testid="authoring-candidates">
+						<h3 class="sub-h">Classification candidates</h3>
+						<ul class="list-plain">
+							{#each candidates as c, ci (`${c.industry}/${c.department}/${ci}`)}
+								{@const ck = `${c.industry}/${c.department}/${ci}`}
+								<li class="cand">
+									<div class="cand-head">
+										<strong class="mono">{c.industry} / {c.department}</strong>
+										<span class="muted small">{confidenceText(c.confidence)}</span>
+										{#if c.prior_match}
+											<Chip text="matches company profile" variant="ok" />
+										{:else}
+											<Chip
+												text="differs from company profile"
+												variant="warn"
+												title="The tenant's company profile names another industry"
+											/>
+										{/if}
+										<button
+											class="btn sm primary use-cand"
+											type="button"
+											aria-label={`Use candidate ${c.industry} / ${c.department}`}
+											disabled={!canAdmin || picking !== null || sending}
+											title={adminHint}
+											onclick={() => void pickCandidate(c, ck)}
+										>
+											{picking === ck ? 'Drafting…' : 'Use this candidate'}
+										</button>
+									</div>
+									{#if c.layer_keys.length}
+										<div class="cand-row">
+											<span class="muted small">Layers:</span>
+											<span class="mono small">{c.layer_keys.join(', ')}</span>
+										</div>
+									{/if}
+									{#if c.axis_values.length}
+										<ul class="axis-list">
+											{#each c.axis_values as a, ai (ai)}
+												<li>
+													<span class="mono">{a.axis}</span> = <span class="mono">{a.value}</span>
+													{#if a.why}<span class="muted small"> — {a.why}</span>{/if}
+												</li>
+											{/each}
+										</ul>
+									{/if}
+									{#if c.evidence.length}
+										<ul class="evidence">
+											{#each c.evidence as ev, ei (ei)}
+												<li>
+													<span class="mono">{ev.kind}</span>
+													{ev.quote}{#if ev.source}<span class="muted"> ({ev.source})</span>{/if}
+												</li>
+											{/each}
+										</ul>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/if}
 
 				{#if artifacts.length || hasQueued}
 					<div class="artifacts" data-testid="authoring-artifacts">
@@ -601,6 +702,7 @@
 												<input
 													class="input"
 													type="text"
+													aria-label={`Answer ${q.field || 'question'}: ${q.prompt}`}
 													value={answers[q.id] ?? ''}
 													disabled={!canAdmin || busyQuestion === q.id}
 													placeholder="Your answer"
@@ -646,7 +748,7 @@
 							{/each}
 						</ul>
 					{/if}
-					{#if !isComplete}
+					{#if openCount > 0}
 						<p class="muted small note-line">
 							Not complete: {openCount} blocking question{openCount === 1 ? '' : 's'} still open.
 							{view.open_question_ids.length ? ` Open: ${view.open_question_ids.join(', ')}` : ''}
@@ -671,6 +773,8 @@
 								{@const sug = suggestionsOf(p.payload)}
 								{@const wa = waivedIdsOf(p.payload, p)}
 								{@const sel = selectionOf(p.payload)}
+								{@const target = proposalTarget(p)}
+								{@const detail = proposalDetail(p)}
 								{@const openQ = p.open_question_ids ?? []}
 								{@const acceptable =
 									p.kind === 'create_job' || p.kind === 'selection' || p.kind === 'knowledge_kind'}
@@ -694,9 +798,12 @@
 											<span class="muted small">Draft only — not accepted here.</span>
 										{/if}
 									</div>
-									<div class="muted small mono prop-target">
-										{p.area} · {p.page} · {p.target_kind}{p.job_id ? ` · job ${p.job_id}` : ''}
-									</div>
+									{#if target}
+										<div class="muted small mono prop-target">{target}</div>
+									{/if}
+									{#if detail}
+										<div class="muted small prop-detail">{detail}</div>
+									{/if}
 									{#if p.accepted_by || p.ledger_id}
 										<div class="muted small">
 											Accepted{p.accepted_by ? ` by ${p.accepted_by}` : ''}{p.accepted_at
@@ -785,6 +892,7 @@
 			{:else}
 				<ul class="list-plain" data-testid="authoring-recommendations">
 					{#each recs as r (r.id)}
+						{@const jobs = recommendationJobs(r)}
 						<li class="rec">
 							<div class="rec-head">
 								<Chip text={recommendationKindLabel(r.kind)} variant={recommendationVariant(r.kind)} />
@@ -793,8 +901,8 @@
 							</div>
 							<div class="rec-ids">
 								<span class="muted small">Jobs:</span>
-								{#each r.job_ids as j (j)}
-									<span class="chip">{j}</span>
+								{#each jobs as j (j.id)}
+									<span class="chip" title={j.label || undefined}>{j.key}</span>
 								{:else}
 									<span class="muted small">—</span>
 								{/each}
@@ -899,7 +1007,16 @@
 		margin-top: 12px;
 	}
 	.pick {
-		display: none;
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+		white-space: nowrap;
+		border: 0;
+		opacity: 0;
 	}
 	.comp-foot {
 		gap: 8px;
@@ -946,6 +1063,40 @@
 		place-items: center;
 		padding: 3px;
 		border-radius: 50%;
+	}
+	.candidates {
+		border-top: 1px solid var(--line-2);
+		margin-top: 10px;
+		padding-top: 6px;
+	}
+	.cand {
+		display: grid;
+		gap: 5px;
+		padding: 6px 0;
+		border-bottom: 1px solid var(--line-2);
+	}
+	.cand:last-child {
+		border-bottom: 0;
+	}
+	.cand-head {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+	.cand-row {
+		display: flex;
+		align-items: baseline;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+	.use-cand {
+		margin-left: auto;
+	}
+	.axis-list {
+		margin: 0;
+		padding-left: 18px;
+		font-size: 12px;
 	}
 	.artifacts {
 		border-top: 1px solid var(--line-2);
@@ -999,6 +1150,9 @@
 		margin-left: auto;
 	}
 	.prop-target {
+		overflow-wrap: anywhere;
+	}
+	.prop-detail {
 		overflow-wrap: anywhere;
 	}
 	.suggestions {

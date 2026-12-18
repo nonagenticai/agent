@@ -1,7 +1,14 @@
 // Presentation helpers for the Job Authoring Assistant page (`/admin/assistant`): labels and chip variants for the
 // authoring rows, and the safe reading of a proposal's loose JSON payload (`suggestions`, `selection`,
 // `waived_question_ids`). Pure — no network or Svelte state — so they are unit-tested directly.
-import type { AuthoringEvidence, AuthoringProposal, AuthoringSuggestion } from '$lib/api/types/authoring';
+import type {
+	AuthoringAxisValue,
+	AuthoringCandidate,
+	AuthoringEvidence,
+	AuthoringProposal,
+	AuthoringRecommendation,
+	AuthoringSuggestion,
+} from '$lib/api/types/authoring';
 
 /** Chip colour variants (`Chip.svelte`). */
 type Variant = 'ok' | 'warn' | 'err' | 'muted' | 'accent' | 'cust' | 'work' | 'tool' | 'dead';
@@ -119,10 +126,147 @@ export function selectionOf(payload: Record<string, unknown> | null | undefined)
 	return payload && 'selection' in payload && payload.selection != null ? payload.selection : null;
 }
 
-/** `evidence` as key/value pairs for the recommendation card. */
+/** `evidence` as key/value pairs for the recommendation card (the `jobs` list renders as job chips, not JSON). */
 export function evidencePairs(evidence: Record<string, unknown> | null | undefined): [string, string][] {
 	if (!evidence || typeof evidence !== 'object') return [];
-	return Object.entries(evidence).map(([k, v]) => [k.replace(/_/g, ' '), valueText(v)]);
+	return Object.entries(evidence)
+		.filter(([k]) => k !== 'jobs')
+		.map(([k, v]) => [k.replace(/_/g, ' '), valueText(v)]);
+}
+
+const axisValuesOf = (raw: unknown): AuthoringAxisValue[] => {
+	if (!Array.isArray(raw)) return [];
+	return raw.flatMap((item): AuthoringAxisValue[] => {
+		if (!item || typeof item !== 'object') return [];
+		const a = item as Partial<AuthoringAxisValue>;
+		if (typeof a.axis !== 'string' || typeof a.value !== 'string') return [];
+		return [{ axis: a.axis, value: a.value, why: typeof a.why === 'string' ? a.why : null }];
+	});
+};
+
+/** The classification candidates of one turn, read safely (an absent or malformed list is empty). */
+export function candidatesOfTurn(turn: { candidates?: unknown } | null | undefined): AuthoringCandidate[] {
+	const raw = turn?.candidates;
+	if (!Array.isArray(raw)) return [];
+	return raw.flatMap((item): AuthoringCandidate[] => {
+		if (!item || typeof item !== 'object') return [];
+		const c = item as Partial<AuthoringCandidate>;
+		if (typeof c.industry !== 'string' || typeof c.department !== 'string') return [];
+		return [
+			{
+				industry: c.industry,
+				department: c.department,
+				layer_keys: Array.isArray(c.layer_keys)
+					? c.layer_keys.filter((x): x is string => typeof x === 'string')
+					: [],
+				axis_values: axisValuesOf(c.axis_values),
+				evidence: evidenceOf(c.evidence),
+				confidence: typeof c.confidence === 'number' ? c.confidence : 0,
+				prior_match: c.prior_match === true,
+			},
+		];
+	});
+}
+
+/** True when the turn ran `classify_industry` successfully (even if it returned zero candidates). */
+function ranClassification(turn: { tool_calls?: unknown }): boolean {
+	if (!Array.isArray(turn.tool_calls)) return false;
+	return turn.tool_calls.some((item) => {
+		if (!item || typeof item !== 'object') return false;
+		const c = item as Record<string, unknown>;
+		return c.tool === 'classify_industry' && c.status === 'ok';
+	});
+}
+
+/** The candidates on the latest assistant turn that carries any (empty when none did). */
+export function latestCandidates(
+	turns: { role?: unknown; ord?: unknown; candidates?: unknown; tool_calls?: unknown }[] | null | undefined,
+): AuthoringCandidate[] {
+	if (!Array.isArray(turns)) return [];
+	const ordOf = (t: { ord?: unknown }) => (typeof t.ord === 'number' && Number.isFinite(t.ord) ? t.ord : 0);
+	const ordered = [...turns].sort((a, b) => ordOf(a) - ordOf(b));
+	for (let i = ordered.length - 1; i >= 0; i--) {
+		const t = ordered[i]!;
+		if (t.role !== 'assistant') continue;
+		const found = candidatesOfTurn(t);
+		if (found.length) return found;
+		// A later successful classification with zero valid candidates supersedes older candidates.
+		if (ranClassification(t)) return [];
+	}
+	return [];
+}
+
+/** The proposal's target line: non-empty parts joined, naming the job by key when the payload carries one. */
+export function proposalTarget(
+	p: Pick<AuthoringProposal, 'area' | 'page' | 'target_kind' | 'job_id' | 'payload'>,
+): string {
+	const parts = [p.area, p.page, p.target_kind].filter(
+		(x): x is string => typeof x === 'string' && x.trim() !== '',
+	);
+	const rawKey = p.payload && typeof p.payload.job_key === 'string' ? p.payload.job_key.trim() : '';
+	if (rawKey) parts.push(`job ${rawKey}`);
+	else if (p.job_id) parts.push(`job ${p.job_id}`);
+	return parts.join(' · ');
+}
+
+/** A short readable detail for selection, create-job and knowledge-kind proposals (empty for other kinds). */
+export function proposalDetail(p: Pick<AuthoringProposal, 'kind' | 'payload'>): string {
+	if (p.kind === 'selection' || p.kind === 'create_job') {
+		const sel = selectionOf(p.payload);
+		if (sel && typeof sel === 'object') {
+			const s = sel as Record<string, unknown>;
+			const parts: string[] = [];
+			if (typeof s.industry === 'string' && s.industry.trim()) parts.push(s.industry.trim());
+			if (Array.isArray(s.departments)) {
+				const depts = s.departments.filter((d): d is string => typeof d === 'string' && d.trim() !== '');
+				if (depts.length) parts.push(depts.join(', '));
+			}
+			if (parts.length) return `Selection: ${parts.join(' · ')}`;
+		}
+		return p.kind === 'selection' ? 'Selection' : '';
+	}
+	if (p.kind === 'knowledge_kind') {
+		const payload = (p.payload ?? {}) as Record<string, unknown>;
+		const stage = typeof payload.stage === 'string' ? payload.stage.trim() : '';
+		const kind = typeof payload.kind === 'string' ? payload.kind.trim() : '';
+		const target = [stage, kind].filter(Boolean).join(' · ');
+		return target ? `Knowledge kind: ${target}` : 'Knowledge kind';
+	}
+	return '';
+}
+
+/** One job named by a recommendation's evidence (`jobs: [{id, key, label}]`), else its raw id. */
+export interface RecommendationJob {
+	id: string;
+	key: string;
+	label: string;
+}
+
+/** The recommendation's jobs: evidence `jobs` in order when present, else its raw `job_ids`. */
+export function recommendationJobs(
+	rec: Pick<AuthoringRecommendation, 'job_ids' | 'evidence'>,
+): RecommendationJob[] {
+	const raw = rec.evidence && Array.isArray(rec.evidence.jobs) ? rec.evidence.jobs : [];
+	const parsed = raw.flatMap((item): RecommendationJob[] => {
+		if (!item || typeof item !== 'object') return [];
+		const o = item as Record<string, unknown>;
+		if (typeof o.id !== 'string' || !o.id) return [];
+		return [
+			{
+				id: o.id,
+				key: typeof o.key === 'string' && o.key ? o.key : o.id,
+				label: typeof o.label === 'string' ? o.label : '',
+			},
+		];
+	});
+	if (parsed.length) return parsed;
+	return (rec.job_ids ?? [])
+		.filter((id): id is string => typeof id === 'string')
+		.map((id) => ({
+			id,
+			key: id,
+			label: '',
+		}));
 }
 
 /** `0.82` → `82%`. */

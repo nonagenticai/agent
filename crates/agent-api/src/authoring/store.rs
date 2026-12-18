@@ -122,6 +122,29 @@ pub async fn lock_session_for_turn(c: &mut PgConnection, session_id: Uuid) -> Ap
     Ok(())
 }
 
+/// Claim the session's single running turn slot. Returns false when another turn is already running
+/// (a claim older than five minutes is considered abandoned and taken over). Released by
+/// [`clear_turn`] when the turn ends, whether it succeeded or failed.
+pub async fn begin_turn(c: &mut PgConnection, session_id: Uuid) -> ApiResult<bool> {
+    let n = sqlx::query(
+        "UPDATE authoring_session SET turn_started_at = now() \
+          WHERE id = $1 AND (turn_started_at IS NULL OR turn_started_at < now() - interval '5 minutes')",
+    )
+    .bind(session_id)
+    .execute(c)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+pub async fn clear_turn(c: &mut PgConnection, session_id: Uuid) -> ApiResult<()> {
+    sqlx::query("UPDATE authoring_session SET turn_started_at = NULL WHERE id = $1")
+        .bind(session_id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
 pub async fn next_turn_ord(c: &mut PgConnection, session_id: Uuid) -> ApiResult<i32> {
     let ord: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(ord), 0) + 1 FROM authoring_turn WHERE session_id = $1",
@@ -141,6 +164,7 @@ pub async fn insert_turn(
     text: &str,
     attachments: &[Uuid],
     tool_calls: &Value,
+    candidates: &Value,
     tokens_in: i32,
     tokens_out: i32,
     provider: Option<&str>,
@@ -149,9 +173,9 @@ pub async fn insert_turn(
 ) -> ApiResult<AuthoringTurn> {
     Ok(sqlx::query_as::<_, AuthoringTurn>(
         "INSERT INTO authoring_turn \
-         (session_id, ord, role, text, attachments, tool_calls, tokens_in, tokens_out, provider, model, funding) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-         RETURNING id, tenant_id, session_id, ord, role, text, attachments, tool_calls, tokens_in, tokens_out, \
+         (session_id, ord, role, text, attachments, tool_calls, candidates, tokens_in, tokens_out, provider, model, funding) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+         RETURNING id, tenant_id, session_id, ord, role, text, attachments, tool_calls, candidates, tokens_in, tokens_out, \
                    provider, model, funding, created_at",
     )
     .bind(session_id)
@@ -160,6 +184,7 @@ pub async fn insert_turn(
     .bind(text)
     .bind(attachments)
     .bind(tool_calls)
+    .bind(candidates)
     .bind(tokens_in)
     .bind(tokens_out)
     .bind(provider)
@@ -171,7 +196,7 @@ pub async fn insert_turn(
 
 pub async fn list_turns(c: &mut PgConnection, session_id: Uuid) -> ApiResult<Vec<AuthoringTurn>> {
     Ok(sqlx::query_as::<_, AuthoringTurn>(
-        "SELECT id, tenant_id, session_id, ord, role, text, attachments, tool_calls, tokens_in, tokens_out, \
+        "SELECT id, tenant_id, session_id, ord, role, text, attachments, tool_calls, candidates, tokens_in, tokens_out, \
                 provider, model, funding, created_at \
          FROM authoring_turn WHERE session_id = $1 ORDER BY ord, id",
     )
@@ -189,8 +214,11 @@ pub async fn insert_question(
     prompt: &str,
     blocking: bool,
 ) -> ApiResult<AuthoringQuestion> {
-    Ok(sqlx::query_as::<_, AuthoringQuestion>(
+    // The unique (tenant, session, md5(prompt)) index makes a repeated prompt idempotent: return the
+    // existing row unchanged instead of inserting a second doubt.
+    let inserted: Option<AuthoringQuestion> = sqlx::query_as::<_, AuthoringQuestion>(
         "INSERT INTO authoring_question (session_id, field, prompt, blocking) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT DO NOTHING \
          RETURNING id, tenant_id, session_id, field, prompt, blocking, state, answer, answered_by, answered_at, \
                    created_at",
     )
@@ -198,8 +226,21 @@ pub async fn insert_question(
     .bind(field)
     .bind(prompt)
     .bind(blocking)
-    .fetch_one(c)
-    .await?)
+    .fetch_optional(&mut *c)
+    .await?;
+    if let Some(q) = inserted {
+        return Ok(q);
+    }
+    sqlx::query_as::<_, AuthoringQuestion>(
+        "SELECT id, tenant_id, session_id, field, prompt, blocking, state, answer, answered_by, answered_at, \
+                created_at \
+         FROM authoring_question WHERE session_id = $1 AND prompt = $2 ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(prompt)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(question_not_found)
 }
 
 pub async fn list_questions(
@@ -253,9 +294,11 @@ pub async fn resolve_question(
     } else {
         Some(answer.unwrap_or_default().trim())
     };
-    Ok(sqlx::query_as::<_, AuthoringQuestion>(
+    // Conditional update: of two concurrent resolutions (answer vs waive) only the first one
+    // changes the asked row; the loser reads the winner's final row back.
+    let updated: Option<AuthoringQuestion> = sqlx::query_as::<_, AuthoringQuestion>(
         "UPDATE authoring_question SET state = $3, answer = $4, answered_by = $5, answered_at = now() \
-         WHERE session_id = $1 AND id = $2 \
+         WHERE session_id = $1 AND id = $2 AND state = 'asked' \
          RETURNING id, tenant_id, session_id, field, prompt, blocking, state, answer, answered_by, answered_at, \
                    created_at",
     )
@@ -264,8 +307,12 @@ pub async fn resolve_question(
     .bind(state)
     .bind(text)
     .bind(by)
-    .fetch_one(c)
-    .await?)
+    .fetch_optional(&mut *c)
+    .await?;
+    match updated {
+        Some(q) => Ok(q),
+        None => get_question(&mut *c, session_id, qid).await,
+    }
 }
 
 pub async fn open_blocking_question_ids(
