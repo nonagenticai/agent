@@ -156,6 +156,7 @@ async fn count(e: &common::TestEnv, sql: &'static str, tenant: Uuid) -> i64 {
 /// writes nothing, and the model's answer is sanitised to candidates/evidence drawn from the real
 /// catalogue and the passages sent.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // guard is dropped before the first await below
 async fn ja_files_3_document_instructions_are_not_followed() {
     let (url, port, fake) = fake_llm().await;
     let tenant = Uuid::now_v7();

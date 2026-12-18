@@ -354,7 +354,7 @@ async fn ja_portfolio_1_overlapping_jobs_combine_recommendation() {
         ids.contains(&job_a.to_string()) && ids.contains(&job_b.to_string()),
         "combine names both jobs: {rec}"
     );
-    let mut canonical = vec![job_a, job_b];
+    let mut canonical = [job_a, job_b];
     canonical.sort();
     let expected_ids: Vec<String> = canonical.iter().map(|id| id.to_string()).collect();
     assert_eq!(
@@ -834,7 +834,7 @@ async fn low_volume_duplicate_and_canonical_key_stability() {
     add_cases(&e, t, job_a, 0, 1).await;
     add_cases(&e, t, job_b, 0, 4).await;
 
-    let mut canonical = vec![job_a, job_b];
+    let mut canonical = [job_a, job_b];
     canonical.sort();
     let canonical_ids: Vec<String> = canonical.iter().map(|id| id.to_string()).collect();
     let canonical_json = json!(canonical_ids);

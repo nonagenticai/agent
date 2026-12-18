@@ -965,7 +965,7 @@ async fn inline_upload_records_knowledge_upload_for_coverage() {
 
     // knowledge coverage sees the leaf as fed in the upload language
     let mut conn = ctx.e.owner.acquire().await.unwrap();
-    let langs = coverage::leaf_languages(&mut *conn, ctx.store_id)
+    let langs = coverage::leaf_languages(&mut conn, ctx.store_id)
         .await
         .unwrap();
     assert_eq!(
@@ -973,7 +973,7 @@ async fn inline_upload_records_knowledge_upload_for_coverage() {
         std::collections::BTreeSet::from(["nl".to_string()]),
         "leaf_languages reads the authoring upload"
     );
-    let docs = coverage::upload_docs(&mut *conn).await.unwrap();
+    let docs = coverage::upload_docs(&mut conn).await.unwrap();
     assert!(
         docs.iter()
             .any(|d| d.store_id == ctx.store_id && d.language == "nl"),
@@ -1005,7 +1005,7 @@ async fn failed_ingest_updates_knowledge_upload_error_and_coverage() {
     {
         let mut conn = ctx.e.owner.acquire().await.unwrap();
         assert!(
-            !coverage::leaf_languages(&mut *conn, ctx.store_id)
+            !coverage::leaf_languages(&mut conn, ctx.store_id)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1030,13 +1030,13 @@ async fn failed_ingest_updates_knowledge_upload_error_and_coverage() {
     );
     let mut conn = ctx.e.owner.acquire().await.unwrap();
     assert!(
-        coverage::leaf_languages(&mut *conn, ctx.store_id)
+        coverage::leaf_languages(&mut conn, ctx.store_id)
             .await
             .unwrap()
             .is_empty(),
         "a failed upload no longer feeds the leaf"
     );
-    let docs = coverage::upload_docs(&mut *conn).await.unwrap();
+    let docs = coverage::upload_docs(&mut conn).await.unwrap();
     assert!(
         docs.iter().all(|d| d.store_id != ctx.store_id),
         "upload_docs excludes the failed file: {docs:?}"
@@ -1218,7 +1218,7 @@ async fn lazy_refresh_running_job_stays_ingesting() {
     assert!(files[0].get("error").is_none_or(Value::is_null), "{files}");
     let mut conn = ctx.e.owner.acquire().await.unwrap();
     assert!(
-        !coverage::leaf_languages(&mut *conn, ctx.store_id)
+        !coverage::leaf_languages(&mut conn, ctx.store_id)
             .await
             .unwrap()
             .is_empty()
@@ -1257,7 +1257,7 @@ async fn ingest_job_not_found_marks_artifact_failed() {
     );
     let mut conn = ctx.e.owner.acquire().await.unwrap();
     assert!(
-        coverage::leaf_languages(&mut *conn, ctx.store_id)
+        coverage::leaf_languages(&mut conn, ctx.store_id)
             .await
             .unwrap()
             .is_empty()
