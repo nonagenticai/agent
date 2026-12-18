@@ -1126,7 +1126,7 @@ async fn read_knowledge(
         .await?;
         // Pinnable platform packs only (the same filter synthesis uses): listed, readable, not
         // excluded and classified published.
-        let cache = crate::knowledge::kinds::cached_packs(&mut *tx).await?;
+        let cache = crate::knowledge::kinds::cached_packs(&mut tx).await?;
         let mut pinnable: Vec<(String, i32)> = cache
             .into_iter()
             .filter(|p| {
@@ -1166,7 +1166,7 @@ async fn read_knowledge(
         let leaf = {
             let mut tx = t.begin(db).await?;
             let sid = match session.leaf_store_id {
-                Some(id) => crate::knowledge::stores::by_id(&mut *tx, id, false)
+                Some(id) => crate::knowledge::stores::by_id(&mut tx, id, false)
                     .await?
                     .and_then(|row| row.strata()),
                 None => None,

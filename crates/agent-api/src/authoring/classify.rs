@@ -167,17 +167,17 @@ async fn gather(
     tenant: Uuid,
 ) -> ApiResult<(PlatformCatalogue, AuthoringLlm)> {
     let mut tx = tenancy::begin_scoped(db, tenant).await?;
-    let options = crate::release::compile::db_options(&mut *tx).await?;
-    let layers = db_layers::layers(&mut *tx).await?;
-    let axes = vocab::axes(&mut *tx).await?;
-    let axis_values = vocab::axis_values(&mut *tx, None).await?;
-    let rules = vocab::axis_rules(&mut *tx).await?;
+    let options = crate::release::compile::db_options(&mut tx).await?;
+    let layers = db_layers::layers(&mut tx).await?;
+    let axes = vocab::axes(&mut tx).await?;
+    let axis_values = vocab::axis_values(&mut tx, None).await?;
+    let rules = vocab::axis_rules(&mut tx).await?;
     // Retired tagged templates are not offered or accepted as evidence (synthesis filters them too).
     let retired: Vec<(String, i32)> =
         sqlx::query_as("SELECT layer, version FROM job_template_tag WHERE retired_at IS NOT NULL")
             .fetch_all(&mut *tx)
             .await?;
-    let templates: Vec<JobTemplateTag> = templates::job_templates(&mut *tx)
+    let templates: Vec<JobTemplateTag> = templates::job_templates(&mut tx)
         .await?
         .into_iter()
         .filter(|t| {
@@ -203,7 +203,7 @@ async fn gather(
         },
         None => TenantPrior::default(),
     };
-    let pending = AuthoringLlm::resolve_db(&mut *tx, st, tenant).await?;
+    let pending = AuthoringLlm::resolve_db(&mut tx, st, tenant).await?;
     tx.commit().await?;
     // Netguard/DNS runs after the commit: no pool connection is held across it.
     let llm = pending.finish(st, tenant).await?;
@@ -582,32 +582,26 @@ fn sanitise(
                         });
                     }
                 }
-                "layer_key" => {
-                    if cand_layers.allowed.contains(quote) {
-                        evidence.push(Evidence {
-                            kind: "layer_key".into(),
-                            quote: quote.to_owned(),
-                            source: model_source,
-                        });
-                    }
+                "layer_key" if cand_layers.allowed.contains(quote) => {
+                    evidence.push(Evidence {
+                        kind: "layer_key".into(),
+                        quote: quote.to_owned(),
+                        source: model_source,
+                    });
                 }
-                "axis_value" => {
-                    if valid_axis_quote(cat, quote) {
-                        evidence.push(Evidence {
-                            kind: "axis_value".into(),
-                            quote: quote.to_owned(),
-                            source: model_source,
-                        });
-                    }
+                "axis_value" if valid_axis_quote(cat, quote) => {
+                    evidence.push(Evidence {
+                        kind: "axis_value".into(),
+                        quote: quote.to_owned(),
+                        source: model_source,
+                    });
                 }
-                "template_tag" => {
-                    if valid_template_quote(quote, template_refs) {
-                        evidence.push(Evidence {
-                            kind: "template_tag".into(),
-                            quote: quote.to_owned(),
-                            source: model_source,
-                        });
-                    }
+                "template_tag" if valid_template_quote(quote, template_refs) => {
+                    evidence.push(Evidence {
+                        kind: "template_tag".into(),
+                        quote: quote.to_owned(),
+                        source: model_source,
+                    });
                 }
                 _ => {}
             }

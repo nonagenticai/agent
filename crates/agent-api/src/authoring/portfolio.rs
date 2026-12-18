@@ -537,7 +537,7 @@ pub async fn analyse(
         }
     }
 
-    let out = store::list_recommendations(&mut *tx).await?;
+    let out = store::list_recommendations(&mut tx).await?;
     tx.commit().await?;
     Ok(out)
 }
