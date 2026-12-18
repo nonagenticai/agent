@@ -707,10 +707,17 @@ async fn tenant_router(
 
 /// The inference-router lane of `tenant` under its own licence `token`.
 fn router_resolved(ip: &InternalProvidersConfig, tenant: Uuid, token: &AppToken) -> ResolvedLlm {
+    // `INTERNAL_LLM_MODEL_OVERRIDES`: a tenant may ask the same router lane for a different model
+    // (e.g. the coaching tenant -> `tier-flash`) while every other tenant keeps INTERNAL_LLM_MODEL.
+    let model = ip
+        .llm_model_overrides
+        .get(&tenant)
+        .cloned()
+        .unwrap_or_else(|| ip.llm_model.clone());
     ResolvedLlm {
         provider_id: None,
         base_url: ip.llm_url.clone(),
-        model: ip.llm_model.clone(),
+        model,
         kind: Kind::Openai,
         funding: "local_gpu",
         key: Some(LlmKey(token.expose().to_string())),
@@ -1170,6 +1177,7 @@ mod tests {
             pgx_url: None,
             llm_url: "http://vllm.example.com:8001/v1".into(),
             llm_model: "local-llm".into(),
+            llm_model_overrides: std::collections::BTreeMap::new(),
             llm_key: Some("svc-key".into()),
             mlx_text_url: None,
             mlx_media_url: None,
@@ -1178,6 +1186,22 @@ mod tests {
             laya_key: laya_key.map(String::from),
             service_actor_id: Some(SERVICE_ACTOR),
         }
+    }
+
+    #[test]
+    fn a_tenant_override_changes_only_that_tenants_router_model() {
+        let tenant = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut cfg = ip(None);
+        cfg.llm_model_overrides
+            .insert(tenant, "tier-flash".to_owned());
+        let tok = AppToken::new("x".repeat(43));
+        let r = router_resolved(&cfg, tenant, &tok);
+        assert_eq!(r.model, "tier-flash");
+        assert_eq!(r.base_url, cfg.llm_url);
+        assert!(r.internal() || r.provider_id.is_none());
+        let r2 = router_resolved(&cfg, other, &tok);
+        assert_eq!(r2.model, "local-llm");
     }
 
     #[test]
