@@ -1917,6 +1917,16 @@ async fn knowledge_kind_tenant_data_proposal_needs_leaf_store_and_accept_binds_k
 async fn knowledge_kind_tenant_data_with_pinnable_pack_still_requires_session_leaf() {
     let e = common::env().await;
     let tenant = Uuid::now_v7();
+    // Mirror job_on_newest_template_with_kind, with the pack row between the kind row and the
+    // layer tag (a knowledge_pack may only name a kind the layer already declares).
+    add_row(
+        &e,
+        DEPARTMENT_LAYER,
+        "stage_knowledge_kind",
+        "support|policy.tenant_pack_rule",
+        json!({"label": "Returns policy", "required": true, "tenant_data": true}),
+    )
+    .await;
     add_row(
         &e,
         DEPARTMENT_LAYER,
@@ -1925,14 +1935,18 @@ async fn knowledge_kind_tenant_data_with_pinnable_pack_still_requires_session_le
         json!({"version": 1}),
     )
     .await;
-    let f = job_on_newest_template_with_kind(
+    tag(&e, DEPARTMENT_LAYER).await;
+    add_row(
         &e,
-        tenant,
-        "support|policy.tenant_pack_rule",
-        json!({"label": "Returns policy", "required": true, "tenant_data": true}),
+        common::platform::JOB_LAYER,
+        "job_setting",
         "s4_tenant_data_pack_bump",
+        json!({"label": "Bump"}),
     )
     .await;
+    tag(&e, common::platform::JOB_LAYER).await;
+    let template = design_contract::latest_template(&e).await;
+    let f = design_contract::new_job_for_on(&e, tenant, template).await;
     insert_user(&e.owner, "u-jd", tenant, "job_designer").await;
     clear_kind_binding(&e, f.job.job_id, "support", "policy.tenant_pack_rule").await;
     let t = tenant_ctx(tenant, "u-jd");
