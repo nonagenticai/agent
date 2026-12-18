@@ -833,7 +833,7 @@ mod tests {
         let refused =
             external_mail_probe_refusal(&mail, &real).expect("real mailbox must be refused");
         assert_eq!(refused.outcome, "not_run");
-        assert_eq!(refused.code.as_deref(), Some("probe_email_not_reserved"));
+        assert_eq!(refused.code, Some("probe_email_not_reserved"));
         let missing: Map<String, Value> = Map::new();
         assert!(external_mail_probe_refusal(&mail, &missing).is_some());
         let probe: Map<String, Value> =
