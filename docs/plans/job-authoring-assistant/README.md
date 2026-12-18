@@ -14,7 +14,7 @@ proposal calls the ordinary D54 handlers.
 
 | Slice | Scope |
 |---|---|
-| S0 | Contract wave: docs, migration 0287, shared types/store, route + test skeleton, registrations |
+| S0 | Contract wave: docs, migrations 0287 + 0288, shared types/store, route + test skeleton, registrations |
 | S1 | Sessions, chat turns, questions/waive, bounded tool loop, metering |
 | S2 | Chat file upload: 21 inline doc/image types, 7 media types queued, lazy passages |
 | S3 | Industry/department classification with layer keys, axis values and evidence |
@@ -23,6 +23,9 @@ proposal calls the ordinary D54 handlers.
 | S6 | Web `admin/assistant` area + API wiring + guard/coverage/page-title tests |
 
 ## Delivery state
+
+Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkout
+(`~/Movies/nonagenticai/agent/target/local/`, shared cargo target); the worktree has no `target/`.
 
 - 2026-12-17 Session 1: worktree `.worktrees/job-authoring-assistant` (branch
   `lane/job-authoring-assistant`, local only). S0: docs, migration 0287, `authoring/types.rs`,
@@ -121,7 +124,7 @@ proposal calls the ordinary D54 handlers.
   fresh bins on a fresh journey: **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (0 console
   errors). Web unchanged since Session 6 (517/517). Nothing pushed; push/preflight/PR awaits the
   owner's approval.
-- 2026-12-18 Session 8 (`33a6cbff`, local only): blockers and pre-existing issues researched, owner decisions
+- 2026-12-18 Session 8 (code at `33a6cbff`, follow-up check/Select/web edits at `a9f7481b`, local only): blockers and pre-existing issues researched, owner decisions
   taken (full spec alignment; structured candidate cards + pick; sessions stay Member-readable for knowledge
   review; fix the pre-existing Select.svelte root cause here). Spec alignment: existing-job `selection` +
   `knowledge_kind` proposals (review scope), deterministic axis-rule suggestions, region sub-layers, candidate
@@ -139,6 +142,18 @@ proposal calls the ordinary D54 handlers.
   verification); regression filters **235 passed, 0 failed** (incl. `migration_order` for 0287+0288); live
   fresh-journey e2e **SMOKE PASSED 7/7**, `authoring.spec.ts` 1 passed, `rule-authoring.spec.ts` 1 passed;
   web `format:check` / `ci:verify` (1159 files, 0 errors/0 warnings) / `npm test` **519/519**. Nothing pushed.
+
+- 2026-12-18 Session 9 (`a910116f`, local only): pre-existing issues fixed — `authoring` added to the web
+  `UsageSource` type and `FundingLanes` null-turns label; testcontainers fallback now Postgres 19 and
+  `compose.local.yml` shm 1g (test Postgres run with `--shm-size=1g`); unregistered
+  `tests/frappe_people_ops.rs` registered and green (5 tests); e2e suite fixes (eval picks the journey
+  tree when the authoring session store is a second root; `viewAsOnly` waits for the role catalog; fresh
+  e2e DB reset). Validation at `a910116f`: static gate 4308 prepared / 0 failed; web 519/519; one
+  compile → frozen `target/local/bins-ja-a910116f`; `authoring` 63 passed; `frappe_people_ops` 5
+  passed; **full Rust suite 2707 passed, 0 failed, 3 ignored** (2013 s); live fresh-journey full desktop
+  e2e **SMOKE PASSED 7/7, 51 passed, 0 failed, 12 skipped**. Migrations stay 0287/0288. Nothing pushed.
+  This lane also carries the pre-existing main fixes (`Select.svelte`, `rule-authoring.spec.ts`,
+  `ps-lib.mjs`, `stack.ts`, `eval.spec.ts`, Postgres 19 test image).
 
 ## Decision notes
 

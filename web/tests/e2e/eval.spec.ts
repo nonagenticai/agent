@@ -59,6 +59,16 @@ const scored = (n: number) => new RegExp(`of ${n * MODES} scored \\(${n} questio
 async function openEval(page: Page) {
 	await signIn(page, 'admin', '/admin/knowledge/eval');
 	await expect(page.getByTestId('ev-questions')).toContainText(SET[0]!.query);
+	// With more than one store tree (the authoring assistant's session store is a second root once
+	// authoring.spec.ts has run in the shared journey) the eval asks which tree to evaluate.
+	const tree = page.getByRole('combobox', { name: 'Store tree to evaluate' });
+	if (await tree.count()) {
+		await tree.click();
+		await page
+			.getByRole('option', { name: /ps-shipping/ })
+			.first()
+			.click();
+	}
 }
 
 test('eval: verdict and per-question ranks; a text-only question is added and scored', async ({ page }) => {

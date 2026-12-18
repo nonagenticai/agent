@@ -45,7 +45,7 @@ assistant is unsure** and gets **advice when existing jobs overlap**.
 | LLM providers | `providers/llm.rs` (`Use::Generator`, `resolve`, `send_with_transient_retry`); tenant BYO generator provider (D89); `usage::emit` (D56) sources: turn, staff_test, generator, discovery, validation, gate (+ `authoring` from 0287) |
 | Auth | `tenancy.rs` `Member` / `Requires<R>` / `TenantAdmin` (implies JobDesigner, ReleaseManager, KnowledgeManager, IntegrationsManager); RLS `app.current_tenant` |
 | SSE | `sse_hub.rs`, `interaction/routes.rs`; web `web/src/lib/api/http-client.ts` `req.stream` |
-| Web wiring | `web/src/lib/pages.ts` + `web/tests/unit/{guard,coverage,page-titles}.test.ts`; `web/src/lib/api/{routes,areas,types,http,live-client}.ts`; `web/AREAS.md` |
+| Web wiring | `web/src/lib/pages.ts` + `web/tests/unit/{guard,coverage,page-titles}.test.ts`; `web/src/lib/api/http/routes.ts`, `web/src/lib/api/{areas,types,http,live-client}`; `web/AREAS.md` |
 
 ### Corrections to the first design draft (2026-12-17, measured against the tree)
 
@@ -341,10 +341,10 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Criterion | Evidence |
 |---|---|
-| Independent | New area + new tables (0287); the only existing-handler output change is `sources[authoring]` in the tenant usage report (kept out of conversation/staff-chat totals). |
+| Independent | New area + new tables (0287 + 0288); the only existing-handler output change is `sources[authoring]` in the tenant usage report (kept out of conversation/staff-chat totals). |
 | Negotiable | Draft open questions resolved as §5.7 decisions; file split and autonomy are adjustable without redesign. |
 | Valuable | Removes the taxonomy prerequisite from tenant onboarding; owner's stated problem. |
-| Estimable | Reuses provider resolution, generator prompt contract, D54 handlers, SSE; new surface is 6 tables, 9 routes, 1 web area. |
+| Estimable | Reuses provider resolution, generator prompt contract, D54 handlers, SSE; new surface is 6 tables, 10 routes, 1 web area. |
 | Small | Slices S1–S6, each independently verifiable. |
 | Testable | Ten `@verify` scenarios above, each with a route or unit test. |
 
@@ -352,16 +352,16 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Scenario | Test (`crates/agent-api/tests/authoring/`) | Command | Result |
 |---|---|---|---|
-| ja-scope.1 | `session.rs::ja_scope_1_ranked_candidates_with_evidence_and_no_write` | Session 7 `all-tests authoring` (final HEAD `2389441f`) | passed |
-| ja-doubt.1 | `session.rs::ja_doubt_1_blocking_question_prevents_complete` | Session 7 `all-tests authoring` | passed |
-| ja-doubt.2 | `session.rs::ja_doubt_2_waive_is_recorded` | Session 7 `all-tests authoring` | passed |
-| ja-files.1 | `files.rs::ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses` | Session 7 `all-tests authoring` | passed |
-| ja-files.2 | `files.rs::ja_files_2_mp3_queued_not_ingested` | Session 7 `all-tests authoring` | passed |
-| ja-files.3 | `classify.rs::ja_files_3_document_instructions_are_not_followed`, `session.rs::ja_files_3_engine_document_fence_and_tool_injection` | Session 7 `all-tests authoring` | passed |
-| ja-reuse.1 | `synthesis.rs::ja_reuse_1_platform_material_from_department` | Session 7 `all-tests authoring` | passed |
-| ja-write.1 | `synthesis.rs::ja_write_1_accept_selection_writes_once_audited`, `synthesis.rs::ja_write_create_job_accept_applies_full_selection` | Session 7 `all-tests authoring` | passed |
-| ja-portfolio.1 | `portfolio.rs::ja_portfolio_1_overlapping_jobs_combine_recommendation` | Session 7 `all-tests authoring` | passed |
-| ja-portfolio.2 | `portfolio.rs::ja_portfolio_2_analysis_is_read_only` | Session 7 `all-tests authoring` | passed |
+| ja-scope.1 | `session.rs::ja_scope_1_ranked_candidates_with_evidence_and_no_write` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-doubt.1 | `session.rs::ja_doubt_1_blocking_question_prevents_complete` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-doubt.2 | `session.rs::ja_doubt_2_waive_is_recorded` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-files.1 | `files.rs::ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-files.2 | `files.rs::ja_files_2_mp3_queued_not_ingested` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-files.3 | `classify.rs::ja_files_3_document_instructions_are_not_followed`, `session.rs::ja_files_3_engine_document_fence_and_tool_injection` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-reuse.1 | `synthesis.rs::ja_reuse_1_platform_material_from_department` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-write.1 | `synthesis.rs::ja_write_1_accept_selection_writes_once_audited`, `synthesis.rs::ja_write_create_job_accept_applies_full_selection` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-portfolio.1 | `portfolio.rs::ja_portfolio_1_overlapping_jobs_combine_recommendation` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-portfolio.2 | `portfolio.rs::ja_portfolio_2_analysis_is_read_only` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
 
 Session 6 command (one local compile at merged HEAD `fdd3e90b`: `cargo-guard.py build --locked -p agent-api
 --bins --tests`, exit 0; frozen `target/local/bins-ja-fdd3e90b` with `SOURCE_SHA=fdd3e90b` and `all-tests`;
@@ -502,12 +502,13 @@ merged HEAD `fdd3e90b` (nothing pushed):
   fence; new test `engine_tool_result_echoing_a_document_is_fenced` in
   `tests/authoring/session.rs`. Static gate re-run green; the frozen bins/live spec above predate
   this Rust edit and are superseded by Session 7's (`bins-ja-2389441f`, 45/45, live run green).
-  Minor audit notes recorded, not changed: no negative 415 test for a disallowed
-  extension/21-7-28 split; full turn history re-sent every round (bounded per message); two
-  concurrent POSTs can race on "latest admin message"; recommendation key uses ordered job ids;
-  `GET` session/list remain tenant-member readable per §5.5.
+  Audit notes from Session 6: the negative 415 test (`tests/authoring/files.rs:623`), the
+  latest-admin-message race (turn id/text passed in + 409 `turn_in_progress`) and the canonical
+  recommendation key were fixed in Session 8; `GET` session/list remain tenant-member readable per
+  §5.5 (owner decision). Still unchanged: full turn history is re-sent every round (bounded per
+  message).
 
-Session 7 (2026-12-18, final HEAD `2389441f`, local only) — verified the Session 6 fence edit:
+Session 7 (2026-12-18, HEAD at Session 7 `2389441f`, local only) — verified the Session 6 fence edit:
 - `git fetch origin main`: still `c98f2589`, 0 behind; no re-merge needed.
 - Static gate on HEAD (fresh sqlcheck Postgres 19, own container): rustfmt, ast-grep, sqlcheck
   **4275 prepared, 0 failed, 31 allowlisted** (1 parameter-type warning); `cargo metadata --locked` ok.
@@ -530,6 +531,13 @@ Session 8 (2026-12-18, code commit `33a6cbff`, local only) — blockers and pre-
 - Portfolio: canonical sorted `job_ids`, `evidence.jobs` `{id,key,label}`, combine requires overlapping departments + shared activities/objects, `unbound_knowledge` uses readiness `kinds::leaf_set` + `coverage::leaf_languages` (leaf exists; fed for `tenant_data`; live pack leaves), tests for split / unbound / low-volume / key stability.
 - Web: candidate cards + **Use this candidate** pick (`POST /api/authoring/sessions/{id}/proposals {industry, department}` -> `{proposal, session}`); complete/no-proposal chips; scope `Select`; unique question answer names; `<time datetime>`; accessible file input; recommendation job keys; `Select.svelte` listbox aria-label `Select options` and `rule-authoring.spec.ts` revert expectation `lte` -> `at most` (pre-existing main failures from #114 fixed in this lane).
 - Validation at `33a6cbff`: static gate green (rustfmt, ast-grep, sqlcheck **4308 prepared / 0 failed / 31 allowlisted**); one local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0, 4m25s) -> frozen `target/local/bins-ja-33a6cbf` (`SOURCE_SHA=33a6cbff`, five bins + `all-tests`). From the frozen test binary: `authoring` **63 tests: 62 passed, 1 failed** — the failure `authoring::portfolio::low_volume_duplicate_and_canonical_key_stability` was a test-fixture SQL bug (`agent_case` insert missing `draft_rev`, violating `agent_case_env_design_check`), fixed in the test source **after** the compile (`draft_rev = 0`) and awaiting Session 9 verification; all other new tests (candidate persistence, attachments-only, 409 turn_in_progress, tool/question caps, completion guard, read_knowledge, review scope, existing-job proposals, axis/region, unbound readiness, role gates, 415/counts) passed. Regression filters `roles`, `migration_order`, `schema`, `design_antidrift`, `jobs::`, `b4::usage`, `release_target::`, `knowledge_kinds`: **235 passed; 0 failed** (the 0287+0288 fresh/production orders validated). Live e2e on the fresh bins, fresh journey (`web-e2e.sh --bin target/local/bins-ja-33a6cbf 'e2e/(authoring|rule-authoring)\.spec\.ts$' --project=desktop`): **SMOKE PASSED 7/7**, `authoring.spec.ts` 1 passed, `rule-authoring.spec.ts` 1 passed. Web `format:check`, `ci:verify` (1159 files, 0 errors/0 warnings), `npm test` **519/519**. Nothing pushed; push/preflight/PR awaits owner approval.
+
+Session 9 (2026-12-18, code commit `a910116f`, local only) — blockers and pre-existing issues resolved; full local validation:
+- Web usage gap fixed: `UsageSource.key` gains `'authoring'`; `FundingLanes.svelte` shows `tenant usage · no turns` for non-generator null-turns sources.
+- Test harness: testcontainers fallback tag `postgres:18-alpine` → `19-alpine` (`tests/common/mod.rs`, comment in `tests/b3/sources.rs`); `compose.local.yml` shm_size 1g; Session 9's own test Postgres ran with `--shm-size=1g` (b3::sources green in the full suite).
+- `tests/frappe_people_ops.rs` registered in `tests/all.rs` (formatted); its 5 tests pass in the full suite.
+- Full desktop e2e exposed two suite interactions: (1) the authoring session's leaf store is a second root store tree, so `eval.spec.ts` `openEval` now picks the journey's `ps-shipping` tree when the selector is shown; (2) `stack.ts::viewAsOnly` now waits for the role checkboxes (GET /api/roles) before unchecking — without that the view-as PUT sent all roles. Repeated journeys into the same e2e DB also accumulated cross-tenant connector instances (P17 duplicate key), cleared by `platform-stack.sh reset`; on a fresh DB the suite is green.
+- Validation at `a910116f`: `origin/main` `c98f2589` (0 behind). Static gate rustfmt + ast-grep + sqlcheck **4308 prepared / 0 failed / 31 allowlisted** (own fresh Postgres 19, 1g shm); `cargo metadata --locked` ok. Web `format:check`, `ci:verify` (0 errors/0 warnings), `npm test` **519/519**. One local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0, 1m13s) → frozen `target/local/bins-ja-a910116f` (`SOURCE_SHA=a910116f`, five bins + `all-tests`). From the frozen binary (fresh Postgres 19 `--shm-size=1g` + Redis): `authoring --test-threads=4` **63 passed, 0 failed**; `frappe_people_ops` **5 passed**; **full suite `all-tests --test-threads=4` → 2707 passed; 0 failed; 3 ignored** (2013 s). Live e2e on the frozen bins, fresh journey + reset DB (`web-e2e.sh --bin .../bins-ja-a910116f --project=desktop`): **SMOKE PASSED 7/7**, **51 passed, 0 failed, 12 skipped** (2.5 m; incl. `authoring.spec.ts`, `rule-authoring.spec.ts`, `eval.spec.ts`, `b1-live.spec.ts`, `viewports.spec.ts`). The `eval.spec.ts` / `stack.ts` edits are test-only and post-date the compile; they were validated in that live run. Migrations stay 0287/0288 (renumber only on rebase if another 0287 merged first). Nothing pushed; push/preflight/PR awaits owner approval.
 
 ## 9. Out of scope
 
