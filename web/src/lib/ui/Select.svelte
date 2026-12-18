@@ -167,12 +167,9 @@
 		onblur={blur}
 	/>
 	{#if open && shown.length > 0}
-		<ul
-			id={listId}
-			role="listbox"
-			class="menu"
-			aria-label={ariaLabel ? `${ariaLabel} options` : 'Select options'}
-		>
+		<!-- Static name: a listbox label containing the input's label duplicates the combobox's
+		     accessible name (strict-mode getByLabel(ariaLabel) matches both). -->
+		<ul id={listId} role="listbox" class="menu" aria-label="Select options">
 			{#each shown as o, i (String(keyOf(o) ?? i))}
 				<!-- `mousedown` + preventDefault, so the input does not blur (and revert) before the click lands. -->
 				<li
