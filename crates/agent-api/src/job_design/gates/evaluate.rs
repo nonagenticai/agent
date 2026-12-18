@@ -17,7 +17,7 @@ use agent_model::kinds::catalog::SideEffect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::laya::{GATE_BUDGET, LayaAnswer, LayaClient, LayaError, LayaReply};
+use super::laya::{LayaAnswer, LayaClient, LayaError, LayaReply, gate_budget};
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
     AnswerProbability, EffGateQuestion, GateAction, GateDecision, GateEvalAnswer, GateFail,
@@ -395,7 +395,7 @@ impl PointResult {
     }
 }
 
-/// Ask `questions` (all at one gate point) about `state`: one Laya call within [`GATE_BUDGET`], no call when nothing
+/// Ask `questions` (all at one gate point) about `state`: one Laya call within [`gate_budget`], no call when nothing
 /// is asked or `client` is `None` (unbound).
 pub async fn evaluate(
     client: Option<&LayaClient>,
@@ -409,7 +409,7 @@ pub async fn evaluate(
         return PointResult::unbound(questions);
     };
     let started = Instant::now();
-    let reply = match tokio::time::timeout(GATE_BUDGET, client.ask(state, questions)).await {
+    let reply = match tokio::time::timeout(gate_budget(), client.ask(state, questions)).await {
         Ok(r) => r,
         Err(_) => Err(LayaError::Timeout),
     };

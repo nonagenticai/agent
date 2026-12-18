@@ -14,7 +14,7 @@ proposal calls the ordinary D54 handlers.
 
 | Slice | Scope |
 |---|---|
-| S0 | Contract wave: docs, migration 0285, shared types/store, route + test skeleton, registrations |
+| S0 | Contract wave: docs, migration 0287, shared types/store, route + test skeleton, registrations |
 | S1 | Sessions, chat turns, questions/waive, bounded tool loop, metering |
 | S2 | Chat file upload: 21 inline doc/image types, 7 media types queued, lazy passages |
 | S3 | Industry/department classification with layer keys, axis values and evidence |
@@ -25,7 +25,7 @@ proposal calls the ordinary D54 handlers.
 ## Delivery state
 
 - 2026-12-17 Session 1: worktree `.worktrees/job-authoring-assistant` (branch
-  `lane/job-authoring-assistant`, local only). S0: docs, migration 0285, `authoring/types.rs`,
+  `lane/job-authoring-assistant`, local only). S0: docs, migration 0287, `authoring/types.rs`,
   `authoring/store.rs`, `authoring/llm.rs` (tenant generator provider client), prompt contract,
   route/test skeleton and registrations. Slices S1–S6 implemented in parallel in one shared
   worktree (web area `admin/assistant` wired; web `format:check`, `ci:verify` 0 errors, `npm test`

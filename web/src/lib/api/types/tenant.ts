@@ -376,6 +376,9 @@ export interface InviteAccepted {
 	status: 'invite_sent';
 	sub: Sub;
 	email: string;
+	/** True when this call created the identity and seated it at once; false when the address already had a portal
+	 *  account, so a pending invite holds the role until it is accepted. */
+	seated?: boolean;
 }
 
 // ---- B1b member invites (F-01) -------------------------------------------------------------------------------

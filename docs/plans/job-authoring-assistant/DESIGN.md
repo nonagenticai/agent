@@ -42,7 +42,7 @@ assistant is unsure** and gets **advice when existing jobs overlap**.
 | Generator (P18) | `generator/{llm.rs,prompts.rs,drive.rs,package.rs}`; `migrations/0171_generator.sql`; tenant runs need `job_id` + job draft; prompts end with `generator/prompts/_contract.md` (KYC rule) |
 | Knowledge / packs | `knowledge/{kinds.rs,readiness.rs,stores.rs,runs.rs}`, `knowledge/packs/`, `routes/knowledge_kinds.rs`, `strata/{ingest.rs,rag.rs}`; `INGESTIBLE` = 28 extensions (`knowledge/runs.rs:64`) |
 | Upload routes | `routes/knowledge.rs` (`UPLOAD_TYPES` 7, 20 files, 50 MiB); conversation attachments 4 types (`attachments/validate.rs`) — both unchanged |
-| LLM providers | `providers/llm.rs` (`Use::Generator`, `resolve`, `send_with_transient_retry`); tenant BYO generator provider (D89); `usage::emit` (D56) sources: turn, staff_test, generator, discovery, validation, gate (+ `authoring` from 0285) |
+| LLM providers | `providers/llm.rs` (`Use::Generator`, `resolve`, `send_with_transient_retry`); tenant BYO generator provider (D89); `usage::emit` (D56) sources: turn, staff_test, generator, discovery, validation, gate (+ `authoring` from 0287) |
 | Auth | `tenancy.rs` `Member` / `Requires<R>` / `TenantAdmin` (implies JobDesigner, ReleaseManager, KnowledgeManager, IntegrationsManager); RLS `app.current_tenant` |
 | SSE | `sse_hub.rs`, `interaction/routes.rs`; web `web/src/lib/api/http-client.ts` `req.stream` |
 | Web wiring | `web/src/lib/pages.ts` + `web/tests/unit/{guard,coverage,page-titles}.test.ts`; `web/src/lib/api/{routes,areas,types,http,live-client}.ts`; `web/AREAS.md` |
@@ -64,7 +64,7 @@ assistant is unsure** and gets **advice when existing jobs overlap**.
    Accepting a proposal calls existing handlers: create → `routes/jobs.rs` (`create_blank`/`create_in_tenant`
    core); selection → `PUT /api/jobs/{job}/target` core (`routes/release/target.rs`, page `J14`, kind
    `selection`); knowledge kind → `routes/knowledge_kinds.rs::bind` (`J10`, kind `knowledge`).
-6. **Usage source is constrained**: migration 0285 extends `usage_event_source_check` with `'authoring'` and
+6. **Usage source is constrained**: migration 0287 extends `usage_event_source_check` with `'authoring'` and
    `usage::emit::SOURCES` gains it; `use_` is `"authoring"`; provider resolution stays `Use::Generator`.
 7. **Job volume**: board `live` is `null`; portfolio volume is the tenant's own `agent_case` row count per
    job (a deterministic read inside the analysis transaction; the `agent_status`/`bus_admin::agents`
@@ -94,7 +94,7 @@ tenant admin (web UI, admin/assistant)
   │ chat turns (JSON or SSE); files uploaded as chat attachments
   ▼
 AuthoringSession — authoring_session / authoring_turn / authoring_question /
-                   authoring_artifact / authoring_proposal / authoring_recommendation (0285)
+                   authoring_artifact / authoring_proposal / authoring_recommendation (0287)
   ▼
 Authoring engine — bounded per-turn tool loop (new authoring/engine.rs; tenant generator provider)
   ▼
@@ -156,7 +156,7 @@ card, never an action.
   passages are refreshed lazily on read (`ingest::get`, `strata/rag.rs` document detail); no background worker.
 - The existing 7-type upload route and the attachment allowlist are unchanged.
 
-### 5.4 Data model (migration `0285_job_authoring_assistant.sql`)
+### 5.4 Data model (migration `0287_job_authoring_assistant.sql`)
 
 Six tenant-scoped tables, RLS `tenant_isolation`, full `agent_app` grants, listed in
 `agent_tenant_tables()` and `tests/common/classes.rs`:
@@ -300,7 +300,7 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Criterion | Evidence |
 |---|---|
-| Independent | New area + new tables (0285); no existing handler's behaviour changes. |
+| Independent | New area + new tables (0287); no existing handler's behaviour changes. |
 | Negotiable | Draft open questions resolved as §5.7 decisions; file split and autonomy are adjustable without redesign. |
 | Valuable | Removes the taxonomy prerequisite from tenant onboarding; owner's stated problem. |
 | Estimable | Reuses provider resolution, generator prompt contract, D54 handlers, SSE; new surface is 6 tables, 9 routes, 1 web area. |
@@ -370,7 +370,7 @@ the assembled branch; fixes committed at `cbd4ab50`:
 - web: Accept disabled while the proposal has open blocking questions (ids shown on the card),
   `journey_draft` shows no Accept button, portfolio analysis errors render the Callout
   (`guardOutcome`), a failed upload reloads the view, accept response type corrected.
-- `tests/b4/migration_order.rs`: `285` added to `B4_HIGH` (0285 alters 0064/0233's `usage_event`, so
+- `tests/b4/migration_order.rs`: `285` added to `B4_HIGH` (0287 alters 0064/0233's `usage_event`, so
   in the simulated production order it applies after B4's migrations). **Edited after this
   session's compile; verified by the Session 5 compile.**
 

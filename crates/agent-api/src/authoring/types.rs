@@ -1,7 +1,7 @@
 //! Job Authoring Assistant — shared wire and row types (docs/plans/job-authoring-assistant/DESIGN.md).
 //!
 //! These types are the contract between the authoring slices (S1–S6) and the web area
-//! (`web/src/lib/api/types/authoring.ts` mirrors them). Row structs map 1:1 to the 0285 tables.
+//! (`web/src/lib/api/types/authoring.ts` mirrors them). Row structs map 1:1 to the 0287 tables.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -4,6 +4,7 @@ import type { Paged } from '$lib/api/types/core';
 import type {
 	BusBacklog,
 	ChatEnv,
+	ChatSurfaceAction,
 	Conversation,
 	ConversationStart,
 	ChatProfile,
@@ -25,9 +26,10 @@ export type LiveApi = ConsoleApi & {
 	/**
 	 * `POST /api/jobs/{job}/conversations/{id}/messages` (edge) — ≤20 s then **202**; the reply arrives on
 	 * `GET …/conversations/{id}/events`. Gate 2 runs at the inbox drain: a refused turn still gets 202 and the
-	 * reply is the polite unavailable text (K35, K39).
+	 * reply is the polite unavailable text (K35, K39). With `action` (web presence) it is a surface Button's click,
+	 * validated against the conversation's stored surface; 422 `a2ui_action_malformed` / `unknown_surface_action`.
 	 */
-	sendChatMessage(id: string, text: string): Promise<MessageAccepted>;
+	sendChatMessage(id: string, text: string, action?: ChatSurfaceAction): Promise<MessageAccepted>;
 	/**
 	 * `GET /api/jobs/{job}/events` (admin SSE) — U1 stand-in: the entries published after `after_ms`, oldest first,
 	 * plus the agents' consumer-group metrics. Op envelopes carry ids + outcome codes only (K50).
@@ -43,6 +45,16 @@ export type LiveApi = ConsoleApi & {
 	 * current draft. 409 `not_a_test_conversation` for a Production chat; 422 `nothing_to_save` before a reply.
 	 */
 	saveTestCase(input: { conversation_id: string; title: string }): Promise<TestCase>;
+	/**
+	 * `PATCH /api/jobs/{job}/test-cases/{id}` `{title}` (job_designer) — rename a saved test case (200 `TestCase`);
+	 * 404 `test_case_not_found`, 422 `title_required` / `title_too_long`.
+	 */
+	renameTestCase(id: string, title: string): Promise<TestCase>;
+	/**
+	 * `DELETE /api/jobs/{job}/test-cases/{id}` (job_designer) — remove a saved test case (204); 404
+	 * `test_case_not_found`. The test conversation stays.
+	 */
+	deleteTestCase(id: string): Promise<void>;
 	/**
 	 * `POST /api/jobs/{job}/conversations/{id}/csat` `{case_id, rating}` (any member; B4 T16b, F-13) — the
 	 * customer's 1–5 rating of a resolved case, once. Answers the conversation's latest request (`csat_request`).

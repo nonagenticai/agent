@@ -275,7 +275,7 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("ucp_checkouts", Class::Protocol),
     ("ucp_orders", Class::Protocol),
     ("ucp_idempotency", Class::Protocol),
-    // 0285 (job authoring assistant): tenant-admin chat sessions, turns, doubts, artifacts,
+    // 0287 (job authoring assistant): tenant-admin chat sessions, turns, doubts, artifacts,
     // proposals and read-only portfolio recommendations
     ("authoring_session", Class::Tenant),
     ("authoring_turn", Class::Tenant),

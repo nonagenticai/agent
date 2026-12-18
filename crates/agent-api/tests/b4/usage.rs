@@ -206,7 +206,7 @@ async fn seed_mix(f: &Fx) {
     generator.source = "generator";
     generator.use_ = "generator";
     seed(db, generator).await;
-    // a job-less authoring assistant call (0285 `authoring`): tenant usage, never conversation usage
+    // a job-less authoring assistant call (0287 `authoring`): tenant usage, never conversation usage
     let mut authoring = turn(f.tenant, f.returns, "u-admin", "tenant_byo", 700);
     authoring.job = None;
     authoring.source = "authoring";

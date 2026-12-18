@@ -52,8 +52,8 @@ website widget (site origin + public widget key)
 | `https://raisemytickets.com` | `01a27d9d-ef20-7585-8e01-49964ab2d32d` | `01a27d9f-3981-77e5-ba7c-9d366641424e` | `01a27d9f-60c3-7413-b929-a4664e54bf92` | `01a27da4-08e9-7fde-a6ac-5ec3c9e17218` | `wk_6znamm5lnkfygawxf2gzwcx3` |
 | `https://merqi.nl` | `01a27da6-ec40-712e-be2a-6ed91563e543` | `01a27da7-9969-72bc-a05d-de939984754a` | `01a27da9-1b86-71be-a64b-4441298f63b3` | `01a27dab-7548-78c7-a141-00b35c765155` | `wk_zh7hsazkvaof456tv5egr2hu` |
 
-All three jobs currently run release **`cfg-2026-12-16.10`** (live-verified
-2026-12-16). The widget keys are public embed identifiers; no secret is recorded here.
+All three jobs currently run the release read from `GET /api/jobs/website_chat`
+per tenant (last measured `cfg-2026-12-17.2`, 2026-12-17). The widget keys are public embed identifiers; no secret is recorded here.
 
 **Edge and widget.** The widget is served at
 `https://chat.nonagentic.ai/webchat/widget.js`. Each site's binding admits its own
@@ -99,8 +99,8 @@ three Conveyor boards hold the attribution custom fields `origin`, `landing_page
 `industry/it_services`, the selected department (`industry_dept/it_services/…`) and
 the selected department's `base_dept` when it exists (`base_dept/rmt_web` for
 rmt_web, `base_dept/merqi_web` for merqi_web; none for website_assistant), plus the
-job layer. The job layers are `job/website_chat_agent@v12` (nonagentic.ai),
-`job/rmt_web_agent@v5` (raisemytickets.com) and `job/merqi_web_agent@v4` (merqi.nl);
+job layer. The job layers are `job/website_chat_agent@v14` (nonagentic.ai),
+`job/rmt_web_agent@v7` (raisemytickets.com) and `job/merqi_web_agent@v6` (merqi.nl);
 the selected department layers are `industry_dept/it_services/website_assistant@v19`,
 `industry_dept/it_services/rmt_web@v3` and `industry_dept/it_services/merqi_web@v3`.
 A job-layer tag stack composes every active (non-retired) department of its industry
@@ -120,7 +120,7 @@ tenant's Laya provider (`kind: laya`, model `laya-english` on all three). The GC
 rule override is live on all three tenants:
 
 ```json
-{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":null}
+{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}
 ```
 
 Safety gates `B1`, `B7`, `B8`, `B9`, `GEMERG`, `F3` and `F5` stay active.
@@ -206,9 +206,9 @@ Scenario: GCREDS fires only on an explicit yes with no confidence floor
 
 @verify=WSA-RELEASE.1
 Scenario: all three website tenants run the current release
-  Given release cfg-2026-12-16.10
+  Given the current release of the three website tenants
   When each website_chat job's current release and selection are read
-  Then all three report current release cfg-2026-12-16.10 with no selection error
+  Then all three report that release as current with no selection error
 ```
 
 ## Measured evidence (UTC, 2026-12-16)
@@ -224,8 +224,8 @@ Scenario: all three website tenants run the current release
 | WSA-ATTR.1 | Widget sends `page_url` and `referrer` on session create; migration `0283` stores normalised `landing_url`, `referrer_url`, `utm_source`, `utm_medium`, `utm_campaign`; runtime injects `origin`, `landing_page`, `referrer` and `utm_*` into `crm_capture_lead` from the first `web_chat_session` (declared inputs only, model values dropped) |
 | WSA-EXPORT.1 | Conversation export reads per-tenant bearer tokens from `CONVERSATION_EXPORT_CONVEYOR_TOKENS` (keyed by conveyor tenant UUID) and includes origin/landing_url/referrer_url/UTM keys in the Conveyor conversation meta |
 | WSA-SURFACE.1 | Live turn returned outcome `ok` with `contact_card`; earlier `unknown_template` was on a pre-.15 release |
-| WSA-GATE.1 | Live on all three tenants: `gates` use bound to a `laya` provider with model `laya-english`; GCREDS rule `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":null}` is live on all three; safety gates B1/B7/B8/B9/GEMERG/F3/F5 enabled |
-| WSA-RELEASE.1 | `GET /api/jobs/website_chat` reports current release `cfg-2026-12-16.10` on all three tenants, each with selection `industry=it_services`, profile `internal_it`, channel `chat`, areas `faq` + `handover`, and no selection error |
+| WSA-GATE.1 | Live on all three tenants: `gates` use bound to a `laya` provider with model `laya-english`; GCREDS rule `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}` is live on all three; safety gates B1/B7/B8/B9/GEMERG/F3/F5 enabled |
+| WSA-RELEASE.1 | `GET /api/jobs/website_chat` reports the current release (last measured `cfg-2026-12-17.2`) on all three tenants, each with selection `industry=it_services`, profile `internal_it`, channel `chat`, areas `faq` + `handover`, and no selection error |
 
 Supporting merge history is recorded in the agent, `nonagenticai_mcp_server`, conveyor
 and gitops repositories; the live facts above were read from the agent platform API

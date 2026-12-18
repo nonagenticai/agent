@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 /// §R.1 for the B1 methods: (verb, path, role). Every other non-GET route is super_admin-only or listed below.
 const R1_B1: &[(&str, &str, &str)] = &[
-    // 0285 Job Authoring Assistant: the tenant_admin's authoring chat, uploads, answers, accept, portfolio
+    // 0287 Job Authoring Assistant: the tenant_admin's authoring chat, uploads, answers, accept, portfolio
     ("POST", "/api/authoring/sessions", "tenant_admin"),
     (
         "POST",
@@ -559,8 +559,10 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ("PUT", "/api/jobs/{job}/staff", "support_manager"),
     // B4 T16a: saveTenantCalendar
     ("PUT", "/api/tenant/calendar", "support_manager"),
-    // B4 T18: saveTestCase (the demo writes are super_admin-only and listed nowhere)
+    // B4 T18: saveTestCase / renameTestCase / deleteTestCase (the demo writes are super_admin-only and listed nowhere)
     ("POST", "/api/jobs/{job}/test-cases", "job_designer"),
+    ("PATCH", "/api/jobs/{job}/test-cases/{id}", "job_designer"),
+    ("DELETE", "/api/jobs/{job}/test-cases/{id}", "job_designer"),
     // B5 T6 (J11): the ontology writes
     ("POST", "/api/jobs/{job}/ontology/entities", "job_designer"),
     (
@@ -584,9 +586,14 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/ontology/relations",
         "job_designer",
     ),
-    // B5 T7 (J12): createProcedureVersion, approveProcedure, setProcedureStatus (BY_BODY: → PUBLISHED is
-    // release_manager's; an observer is refused job_designer)
+    // B5 T7 (J12): createProcedureVersion, updateProcedureVersion, approveProcedure, setProcedureStatus (BY_BODY:
+    // → PUBLISHED is release_manager's; an observer is refused job_designer)
     ("POST", "/api/jobs/{job}/procedures", "job_designer"),
+    (
+        "PUT",
+        "/api/jobs/{job}/procedures/{name}/versions/{v}",
+        "job_designer",
+    ),
     (
         "POST",
         "/api/jobs/{job}/procedures/{name}/versions/{v}/approve",
@@ -753,10 +760,20 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/validation/draft/run",
         "job_designer",
     ),
-    // F-55: a test-chat exchange saved as a scenario on the job's draft card
+    // F-55: a test-chat exchange saved as a scenario on the job's draft card (add / edit / remove)
     (
         "POST",
         "/api/jobs/{job}/validation/scenarios",
+        "job_designer",
+    ),
+    (
+        "PATCH",
+        "/api/jobs/{job}/validation/scenarios/{activity}/{id}",
+        "job_designer",
+    ),
+    (
+        "DELETE",
+        "/api/jobs/{job}/validation/scenarios/{activity}/{id}",
         "job_designer",
     ),
 ];
@@ -835,6 +852,8 @@ const ANY_OF: &[(&str, &str)] = &[
     ("PUT", "/api/support/routing"),
     // D125: a job's staff team and routing, tenant_admin or support_manager
     ("PUT", "/api/jobs/{job}/staff"),
+    // D88 + D125: the handover SLA/hours policy, tenant_admin or support_manager
+    ("PUT", "/api/jobs/{job}/handover/policy"),
     // D126: a job's channel bindings, tenant_admin or integrations_manager (an observer is refused with
     // integrations_manager)
     ("POST", "/api/jobs/{job}/channel-bindings"),
@@ -1101,6 +1120,23 @@ async fn roles_check_rejects_unknown_and_duplicate() {
             .iter()
             .all(|r| !r["description"].as_str().unwrap().is_empty())
     );
+    assert_eq!(
+        b[0]["implies"],
+        json!([
+            "job_designer",
+            "release_manager",
+            "knowledge_manager",
+            "integrations_manager"
+        ])
+    );
+    let mgr = b
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "support_manager")
+        .unwrap();
+    assert_eq!(mgr["implies"], json!(["support_agent"]));
+    assert_eq!(b[1]["implies"], json!([]));
 }
 
 #[tokio::test]

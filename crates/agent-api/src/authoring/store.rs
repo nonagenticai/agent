@@ -1,4 +1,4 @@
-//! SQL helpers for the six `authoring_*` tables (0285). Every function runs on a connection that
+//! SQL helpers for the six `authoring_*` tables (0287). Every function runs on a connection that
 //! is already tenant-scoped (`TenantCtx::begin` → `app.current_tenant`; RLS enforces the tenant).
 use serde_json::Value;
 use sqlx::PgConnection;

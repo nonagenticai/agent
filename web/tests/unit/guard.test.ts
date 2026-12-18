@@ -229,9 +229,11 @@ describe('live-client guard', () => {
 		expect(
 			Object.keys(httpB4Journey((() => Promise.resolve(undefined)) as never, () => 'job')).sort(),
 		).toEqual([
+			'deleteTestCase',
 			'draftHandoverProposal',
 			'handoverFeedback',
 			'handoverPolicy',
+			'renameTestCase',
 			'saveHandoverPolicy',
 			'saveTenantCalendar',
 			'saveTestCase',
@@ -250,6 +252,8 @@ describe('live-client guard', () => {
 			submitCsat: ['POST /api/jobs/{job}/conversations/{id}/csat'],
 			testCases: ['GET /api/jobs/{job}/test-cases'],
 			saveTestCase: ['POST /api/jobs/{job}/test-cases'],
+			renameTestCase: ['PATCH /api/jobs/{job}/test-cases/{id}'],
+			deleteTestCase: ['DELETE /api/jobs/{job}/test-cases/{id}'],
 		});
 		// the proposal draft is live since B8 T7 (the `activity` draft kind): nothing of the handover page is pending
 		expect(ROUTES).toHaveProperty('draftHandoverProposal', [
@@ -258,12 +262,12 @@ describe('live-client guard', () => {
 		// /chat has nothing pending any more: its test cases and rating are live
 	});
 
-	it('pins the B5 T13 job design methods: J11 ontology, J12 procedures, J7 gates, J8 toolsets (31)', () => {
+	it('pins the B5 T13 job design methods: J11 ontology, J12 procedures, J7 gates, J8 toolsets (32)', () => {
 		// (4) pins httpB5's method set exactly. A method added to it without a line here fails.
 		expect(Object.keys(httpB5((() => Promise.resolve(undefined)) as never, () => 'job')).sort()).toEqual(
 			[...B5_METHODS].sort(),
 		);
-		expect(B5_METHODS.length).toBe(31);
+		expect(B5_METHODS.length).toBe(32);
 		// the route table of the B5 plan, as crates/agent-api/src/routes/job_design/*.rs serves it;
 		// saveContextSpaceRequired writes through B2's context-space PUT (R12) and reads the list back
 		expect(ROUTES).toMatchObject({
@@ -283,6 +287,7 @@ describe('live-client guard', () => {
 			procedures: ['GET /api/jobs/{job}/procedures'],
 			procedureVersions: ['GET /api/jobs/{job}/procedures/{name}'],
 			createProcedureVersion: ['POST /api/jobs/{job}/procedures'],
+			updateProcedureVersion: ['PUT /api/jobs/{job}/procedures/{name}/versions/{v}'],
 			approveProcedure: ['POST /api/jobs/{job}/procedures/{name}/versions/{v}/approve'],
 			setProcedureStatus: ['POST /api/jobs/{job}/procedures/{name}/versions/{v}/status'],
 			jobGates: ['GET /api/jobs/{job}/gates'],

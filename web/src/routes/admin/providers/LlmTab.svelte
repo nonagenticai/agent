@@ -378,8 +378,8 @@
 		<LiveNote
 			of="environment"
 			what={v.hosting === 'internal'
-				? 'The platform-managed providers are live for every job; which use a provider serves is saved to the draft (Agent uses).'
-				: 'Provider endpoint, models and token are live for every job; which use a provider serves is saved to the draft (Agent uses).'}
+				? 'Provider endpoints and keys are live for every job now. Use bindings save into the draft of each job (Agent uses) and reach Production when that job publishes a release.'
+				: 'Provider endpoints, models and tokens are live for every job now. Use bindings save into the draft of each job (Agent uses) and reach Production when that job publishes a release.'}
 		/>
 		<Card
 			cls="flush"
@@ -584,7 +584,7 @@
 	<div class="stack">
 		{#if !canWrite}
 			<Callout kind="info" title="Read only">
-				<span>Changing providers needs the tenant_admin role.</span>
+				<span>{writeHint('integrations_manager')} to change providers.</span>
 			</Callout>
 		{/if}
 		{#if managed}

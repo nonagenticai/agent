@@ -1,4 +1,4 @@
--- 0285 — Job Authoring Assistant (docs/plans/job-authoring-assistant/DESIGN.md).
+-- 0287 — Job Authoring Assistant (docs/plans/job-authoring-assistant/DESIGN.md).
 --
 -- Tenant-admin authoring chat: sessions, turns, open doubts (questions), chat artifacts,
 -- proposals and read-only portfolio recommendations. All tenant-scoped (Class Tenant):

@@ -744,6 +744,12 @@ async fn languages_validation_422s() {
             {"key": "en", "label": "English", "knowledge": "full"},
             {"key": "fr", "label": "French", "knowledge": "full"},
             {"key": "de", "label": "German", "knowledge": "full"},
+            {"key": "es", "label": "Spanish", "knowledge": "full"},
+            {"key": "pl", "label": "Polish", "knowledge": "full"},
+            {"key": "ar", "label": "Arabic", "knowledge": "full"},
+            {"key": "he", "label": "Hebrew", "knowledge": "full"},
+            {"key": "zh", "label": "Chinese", "knowledge": "full"},
+            {"key": "ru", "label": "Russian", "knowledge": "full"},
         ])
     );
 
@@ -785,6 +791,12 @@ async fn languages_validation_422s() {
     assert_eq!(s, StatusCode::OK, "{b}");
     let row = ledger_row(&e, &f, "languages").await.expect("draft row");
     assert_eq!(row.label, "Languages: + fr · − en");
+
+    // every one of the 10 webchat locales is accepted
+    let ten = json!(["en", "nl", "de", "fr", "es", "pl", "ar", "he", "zh", "ru"]);
+    let (s, b) = send(&e.app, put(ten.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["draft"], ten);
 
     // back to the live value: the draft row goes
     let (s, b) = send(&e.app, put(json!(["en"]))).await;

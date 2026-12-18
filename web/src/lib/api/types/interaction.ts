@@ -86,3 +86,29 @@ export interface WebhookSecret {
 	scheme: string;
 	signature_header: string;
 }
+
+/** The A2UI slot types `surface.show` validates against (agent-api `interaction/surface_template.rs`). */
+export type SurfaceSlotType = 'integer' | 'number' | 'boolean' | 'string' | 'enum';
+
+/** One typed slot of a surface template: what `surface.show` accepts and what a component may bind. */
+export interface SurfaceSlot {
+	type: SurfaceSlotType;
+	required?: boolean;
+	min?: number;
+	max?: number;
+	max_length?: number;
+	values?: string[];
+}
+
+/** One authored surface template: the stored item of the job's `surface_template` overlay rows. */
+export interface SurfaceTemplate {
+	/** `^[a-z][a-z0-9_]{0,63}$`; also the A2UI `surfaceId`. */
+	key: string;
+	/** One line the model reads when choosing a template. */
+	description: string;
+	/** Basic Catalog id; defaults to `SURFACE_CATALOG_ID`. */
+	catalog: string;
+	slots: Record<string, SurfaceSlot>;
+	/** Basic Catalog components, `root` included. */
+	components: unknown[];
+}

@@ -53,7 +53,7 @@ use crate::conversations::{iso, store};
 use crate::error::{ApiError, ApiJson, ApiResult};
 use crate::interaction::Scope;
 use crate::state::AppState;
-use crate::tenancy::{Member, missing_role};
+use crate::tenancy::{Member, missing_any_role};
 
 /// A member is online when seen on the support surface within this many seconds.
 pub const ONLINE_WITHIN_SECS: i32 = 600;
@@ -208,7 +208,7 @@ pub async fn put_routing(
     ApiJson(raw): ApiJson<Value>,
 ) -> ApiResult<Json<Routing>> {
     if !(t.effective.has(Role::TenantAdmin) || t.effective.has(Role::SupportManager)) {
-        return Err(missing_role(Role::SupportManager));
+        return Err(missing_any_role(&[Role::SupportManager, Role::TenantAdmin]));
     }
     let b: RoutingBody = serde_json::from_value(raw).map_err(|e| {
         ApiError::BadRequest(

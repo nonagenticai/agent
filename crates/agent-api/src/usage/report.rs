@@ -27,7 +27,7 @@ use crate::readmodel::tenant::{TenantRow, licence_status};
 pub const FUNDING: [&str; 3] = ["local_gpu", "platform_external", "tenant_byo"];
 /// The sources that are generator usage, not conversation usage (D56).
 const GENERATOR_SOURCES: [&str; 2] = ["generator", "discovery"];
-/// The job authoring assistant's own source (0285): tenant usage, but not conversation usage.
+/// The job authoring assistant's own source (0287): tenant usage, but not conversation usage.
 const AUTHORING_SOURCE: &str = "authoring";
 /// The furthest back the report reaches (`previous` is null beyond it).
 pub const LEDGER_DAYS: i64 = 90;

@@ -87,7 +87,10 @@ test('view as Support agent: design read-only, handover usable; Exit restores', 
 	await expect(page.getByTestId('take-next')).toHaveCount(0);
 	await expect(page.getByTestId('queue-roles-note')).toHaveCount(0);
 	await expect(page.getByTestId('save-policy')).toBeDisabled();
-	await expect(page.getByTestId('save-policy')).toHaveAttribute('title', 'Needs the Support manager role');
+	await expect(page.getByTestId('save-policy')).toHaveAttribute(
+		'title',
+		'Needs the Tenant admin or Support manager role',
+	);
 	await expect(banner).toContainText('Viewing as: Support agent');
 
 	// Exit: held roles back, banner gone, design writes enabled again.

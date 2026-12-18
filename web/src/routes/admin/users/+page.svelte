@@ -12,10 +12,17 @@
 	import { Resource } from '$lib/load.svelte';
 	import { isLastAdmin } from '$lib/tenants';
 	import type { Paged, Role, RoleInfo, TenantUser } from '$lib/api/types/core';
-	import { rolesText, sortRoles } from '$lib/api/types/core';
+	import {
+		ROLE_IMPLIES,
+		ROLE_LABEL,
+		impliedBy,
+		impliedRoles,
+		rolesText,
+		sortRoles,
+	} from '$lib/api/types/core';
 	import RoleSetEditor from '$lib/tenant/RoleSetEditor.svelte';
 	import InvitesPanel from '$lib/tenant/InvitesPanel.svelte';
-	import type { MemberActivity } from '$lib/api/types/tenant';
+	import type { InviteAccepted, MemberActivity } from '$lib/api/types/tenant';
 	import {
 		ago,
 		isQuiet,
@@ -78,10 +85,17 @@
 					Number(b.roles.includes('tenant_admin')) - Number(a.roles.includes('tenant_admin')) ||
 					b.roles.length - a.roles.length,
 			);
-	/** Active holders of `r`; `null` = observers (no role). */
+	const roleLabel = (k: Role) => catalog.find((c) => c.key === k)?.label ?? ROLE_LABEL[k] ?? k;
+	const roleImplies = (r: RoleInfo): Role[] => r.implies ?? ROLE_IMPLIES[r.key] ?? [];
+	const jobBase = $derived(app.job ? `/admin/jobs/${encodeURIComponent(app.job)}` : '/admin/jobs');
+	/** Active holders of `r`, including members who hold it through an implied role; `null` = observers. */
 	const holders = (r: Role | null) =>
 		list
-			.filter((u) => memberState(u) === 'active' && (r ? u.roles.includes(r) : u.roles.length === 0))
+			.filter(
+				(u) =>
+					memberState(u) === 'active' &&
+					(r ? u.roles.includes(r) || impliedRoles(u.roles, catalog).includes(r) : u.roles.length === 0),
+			)
 			.map((u) => u.display_name);
 	const initials = (name: string) =>
 		name
@@ -104,6 +118,7 @@
 	let editing = $state<string | null>(null);
 	let draftRoles = $state<Role[]>([]);
 	let lastInvite = $state<string | null>(null);
+	let lastInviteSeated = $state<boolean | null>(null);
 
 	async function run(action: () => Promise<unknown>, msg: string, fail: string): Promise<boolean> {
 		if (busy) return false;
@@ -118,14 +133,26 @@
 		const addr = email.trim();
 		const first = firstName.trim();
 		const last = lastName.trim();
-		if (!addr || !first || !last) return;
-		const ok = await run(
-			() => api().inviteUser({ email: addr, roles: inviteRoles, first_name: first, last_name: last }),
+		if (!addr || !first || !last || busy) return;
+		busy = true;
+		let sent: InviteAccepted | null = null;
+		const ok = await guard(
+			async () => {
+				sent = await api().inviteUser({
+					email: addr,
+					roles: inviteRoles,
+					first_name: first,
+					last_name: last,
+				});
+			},
 			`Invite sent to ${addr}.`,
 			'Invite not sent',
 		);
+		busy = false;
+		await refreshAll();
 		if (ok) {
 			lastInvite = addr;
+			lastInviteSeated = (sent as InviteAccepted | null)?.seated ?? null;
 			email = '';
 			firstName = '';
 			lastName = '';
@@ -200,12 +227,24 @@
 		<section class="t3-roles" aria-label="What each role can do">
 			{#each catalog as r (r.key)}
 				{@const names = holders(r.key)}
+				{@const also = roleImplies(r)}
+				{@const by = impliedBy(r.key, catalog)}
 				<article class="t3-role" class:admin={r.key === 'tenant_admin'} data-role={r.key}>
 					<header>
 						<span class="t3-role-name">{r.label}</span>
 						<span class="t3-count" aria-label={`${names.length} active`}>{names.length}</span>
 					</header>
 					<p class="t3-role-title">{r.description}</p>
+					{#if also.length}
+						<p class="t3-implies" data-testid="role-implies-{r.key}">
+							Also grants: {also.map(roleLabel).join(', ')}
+						</p>
+					{/if}
+					{#if by.length}
+						<p class="t3-implies muted" data-testid="role-implied-by-{r.key}">
+							Also granted by: {by.map(roleLabel).join(', ')}
+						</p>
+					{/if}
 					<p class="t3-holders">
 						{#if names.length}{names.join(', ')}{:else}<span class="muted">Nobody yet</span>{/if}
 					</p>
@@ -278,7 +317,7 @@
 						bind:value={lastName}
 					/>
 				</label>
-				<RoleSetEditor {catalog} bind:value={inviteRoles} name="invite" compact />
+				<RoleSetEditor {catalog} bind:value={inviteRoles} name="invite" />
 			</fieldset>
 			<div class="t3-actions">
 				<button
@@ -289,7 +328,11 @@
 				>
 					Send invite
 				</button>
-				{#if lastInvite}<span class="muted" role="status">202 · invite sent to {lastInvite}</span>{/if}
+				{#if lastInvite}<span class="muted" role="status" data-testid="invite-result">
+						202 · invite sent to {lastInvite}{#if lastInviteSeated === false}
+							— that address already had a portal account, so it was not seated yet: a pending invite holds
+							the role until they accept (or sign in with the verified e-mail).{/if}
+					</span>{/if}
 			</div>
 			<p class="cell-sub">
 				The link is valid for 7 days. Until it is used the member shows as <b>invited</b> and cannot sign in.
@@ -317,13 +360,7 @@
 						/>
 					</label>
 				</fieldset>
-				<RoleSetEditor
-					{catalog}
-					bind:value={subRoles}
-					name="add-by-sub"
-					disabled={!canWrite || busy}
-					compact
-				/>
+				<RoleSetEditor {catalog} bind:value={subRoles} name="add-by-sub" disabled={!canWrite || busy} />
 				<div class="t3-actions">
 					<button
 						class="btn"
@@ -339,6 +376,57 @@
 	</Card>
 </div>
 
+<Card
+	title="Role permissions"
+	sub="What each tenant role can do, and which roles it includes. Roles are additive: a member can hold several."
+>
+	<div class="tbl-wrap">
+		<table class="tbl dense" data-testid="role-matrix">
+			<thead>
+				<tr>
+					<th>Role</th><th>What it can do</th><th>Also grants</th><th>Also granted by</th>
+				</tr>
+			</thead>
+			<tbody>
+				{#each catalog as r (r.key)}
+					{@const also = roleImplies(r)}
+					{@const by = impliedBy(r.key, catalog)}
+					<tr data-role={r.key}>
+						<td><b>{r.label}</b></td>
+						<td>{r.description}</td>
+						<td>
+							{#if also.length}{also.map(roleLabel).join(', ')}{:else}<span class="muted">—</span>{/if}
+						</td>
+						<td>
+							{#if by.length}{by.map(roleLabel).join(', ')}{:else}<span class="muted">—</span>{/if}
+						</td>
+					</tr>
+				{/each}
+				<tr data-role="observer">
+					<td><b>Observer</b></td>
+					<td>
+						No role: reads every page, runs test chats and dry runs, gives answer feedback. Changes nothing.
+					</td>
+					<td><span class="muted">—</span></td>
+					<td><span class="muted">—</span></td>
+				</tr>
+			</tbody>
+		</table>
+	</div>
+	<p class="cell-sub t3-matrix-note" data-testid="role-matrix-note">
+		<b>Tenant roles</b> (this page) decide what people may change in your tenant. <b>Agent runtime roles</b> —
+		Assistant, Procedure, Qualifier and Post-gate — are set by the platform per job template and decide which
+		tools the agent's processes may call; {#if app.job}in your tenant you can narrow their grants per activity
+			on
+			<a href="{jobBase}/toolsets">Toolsets</a>, change assistant settings there and
+			<a href="{jobBase}/operations">route operations</a>. <b>Staff team</b> and routing are per job on
+			<a href="{jobBase}/handover#team-routing">Handover &amp; team</a>.{:else}open a job to narrow their
+			grants per activity, change assistant settings, route operations and manage its staff team and routing.{/if}
+		<b>Support manager</b> also does Support agent work; <b>Tenant admin</b> also grants Job designer, Release manager,
+		Knowledge manager and Integrations manager.
+	</p>
+</Card>
+
 <div class="t3-tabs">
 	<Seg
 		label="Members or invites"
@@ -353,7 +441,7 @@
 {#if tab === 'invites'}
 	<Card
 		title="Invites"
-		sub="Every invite sent from this workspace. An unused link expires after 7 days; Resend re-arms it, Revoke withdraws it and the seat with it."
+		sub="Every invite sent from this workspace. An unused link expires after 7 days; Resend re-arms it, Revoke withdraws it and the seat with it. An address that already has a portal account holds a pending invite until it accepts."
 	>
 		<InvitesPanel
 			load={(state, before) => api().tenantInvites({ state, before })}
@@ -404,6 +492,7 @@
 							{#each rows as u (u.sub)}
 								{@const st = memberState(u)}
 								{@const a = acts.get(u.sub)}
+								{@const also = impliedRoles(u.roles, catalog)}
 								<tr data-sub={u.sub} data-state={st} class:disabled={st === 'disabled'}>
 									<td class="t3-member">
 										<span class="t3-avatar" class:admin={u.roles.includes('tenant_admin')} aria-hidden="true">
@@ -427,7 +516,6 @@
 												disabled={busy}
 												locked={lastAdmin(u) ? ['tenant_admin'] : []}
 												lockedHint={LAST}
-												compact
 											/>
 											<div class="t3-edit-actions">
 												<button
@@ -447,6 +535,11 @@
 														variant={r === 'tenant_admin' ? 'accent' : 'muted'}
 													/>{:else}<Chip text="Observer" variant="muted" />{/each}
 											</span>
+											{#if also.length}
+												<span class="cell-sub t3-implied" data-testid="implied-roles-{u.sub}">
+													Also grants: {also.map(roleLabel).join(', ')}
+												</span>
+											{/if}
 											<button
 												class="btn sm t3-change"
 												type="button"
@@ -597,6 +690,20 @@
 		margin: 0;
 		color: var(--muted);
 		font-size: 13px;
+	}
+	.t3-implies {
+		margin: 0;
+		font-size: 12.5px;
+		color: var(--accent);
+	}
+	.t3-implies.muted,
+	.t3-implied {
+		color: var(--muted);
+		font-size: 12px;
+	}
+	.t3-matrix-note {
+		margin: 10px 0 0;
+		line-height: 1.5;
 	}
 	.t3-count {
 		grid-column: 2;

@@ -165,6 +165,8 @@ pub const TENANT: &[&str] = &[
     "tenant.support_auto_assign", // SW-7 (owner 2026-10-27: enabled; super_admin only)
     "tenant.suspend",           // B1
     "tenant.switch",            // B1
+    "test_case.delete",         // B4 T18 (deleteTestCase: conversation_id)
+    "test_case.rename",         // B4 T18 (renameTestCase: title_chars)
     "test_case.save",           // B4 T18 (saveTestCase: conversation_id, turns, draft_rev)
     "tool_policy.update",       // A2 (job tool_policy: op, set|cleared; design: draft seam)
     "user.add",                 // B1
@@ -189,8 +191,10 @@ pub const TENANT: &[&str] = &[
     "validation.question_import", // B8
     "validation.question_update", // B8
     "validation.scenario_add",  // spec 17 F-55 (ids and count only; never the scenario text)
-    "validation.verdict_set",   // B8
-    "web_chat_session.block",   // B13 (abuse: reason rate_limited|repeat_text, 1 h)
+    "validation.scenario_delete", // F-55 (ids and count only; never the scenario text)
+    "validation.scenario_update", // F-55 (changed field names, ids and count only; never the scenario text)
+    "validation.verdict_set",     // B8
+    "web_chat_session.block",     // B13 (abuse: reason rate_limited|repeat_text, 1 h)
     "web_chat_session.identified", // B7 known-customer web chat (sha256(sub) prefix only)
 ];
 

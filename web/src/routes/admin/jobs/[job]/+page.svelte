@@ -149,6 +149,7 @@
 <PageHead id="J1" sub="Where this agent stands, what needs you, and what it is doing right now.">
 	{#snippet actions()}
 		<Freshness resource={overview} />
+		<a class="btn" href="{href('/handover')}#team-routing">Team &amp; routing</a>
 		<a class="btn" href="/chat">Try in test chat</a>
 		<a class="btn primary" href="/console">Open live console</a>
 	{/snippet}
@@ -474,9 +475,9 @@
 								<Chip text="not live yet" variant="accent" />
 								{unreleased === 1 ? 'One design change was' : `${unreleased} design changes were`} saved after the
 								live release: draft (or approved, not yet applied). Customers see
-								{unreleased === 1 ? 'it' : 'them'} once published —
+								{unreleased === 1 ? 'it' : 'them'} once live —
 								<a href="/chat">test in test chat</a> ·
-								<a href={href('/release')}>review &amp; publish</a>.
+								<a href={href('/release')}>review release</a>.
 							</p>
 						{/if}
 						<ul class="list-plain j1-changes" data-testid="j1-changes">

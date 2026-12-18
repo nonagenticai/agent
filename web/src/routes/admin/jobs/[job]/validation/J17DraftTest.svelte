@@ -9,11 +9,12 @@
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeHint, canWrite } from '$lib/auth/roles';
-	import type { DraftValidation, ScenarioResult, TestScenario } from '$lib/api/types/journey';
+	import type { DraftValidation, ScenarioResult, ScenarioStyle, TestScenario } from '$lib/api/types/journey';
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import Kpi from '$lib/ui/Kpi.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import Select from '$lib/ui/Select.svelte';
 	import { hrefOf, pageById, routesOf } from '$lib/pages';
 	import { journeyUi, when } from '$lib/journey/format';
 	import {
@@ -24,6 +25,7 @@
 		publishVerdict,
 		type CellTone,
 	} from '$lib/journey/J17Validation';
+	import { tenantScenarioId, testChatHref } from './scenarios';
 
 	let { onchange }: { onchange?: () => void } = $props();
 
@@ -73,9 +75,76 @@
 
 	let open = $state(false);
 	let pick = $state<{ s: TestScenario; r: ScenarioResult | undefined } | null>(null);
+	let editing = $state(false);
+	let confirmingDelete = $state(false);
+	let busy = $state(false);
+	let editPhrasing = $state('');
+	let editExpected = $state('');
+	let editStyle = $state<ScenarioStyle>('plain');
+	const editProblem = $derived(
+		!editPhrasing.trim() || !editExpected.trim()
+			? 'The customer’s message and a correct reply are both required.'
+			: null,
+	);
+	const styleKeys = STYLES.map((x) => x.key);
+	const styleLabel = (k: ScenarioStyle) => STYLES.find((x) => x.key === k)?.label ?? k;
 	function show(s: TestScenario, r: ScenarioResult | undefined) {
 		pick = { s, r };
+		editing = false;
+		confirmingDelete = false;
+		busy = false;
 		open = true;
+	}
+	function beginEdit() {
+		if (!pick) return;
+		editPhrasing = pick.s.phrasing;
+		editExpected = pick.s.expected;
+		editStyle = pick.s.style;
+		confirmingDelete = false;
+		editing = true;
+	}
+	async function saveScenario() {
+		if (!pick || editProblem || busy) return;
+		const cardId = tenantScenarioId(pick.s);
+		if (!cardId) return;
+		const s = pick.s;
+		busy = true;
+		const ok = await guard(
+			() =>
+				api().updateChatScenario(s.activity, cardId, {
+					phrasing: editPhrasing.trim(),
+					expected: editExpected.trim(),
+					style: editStyle,
+				}),
+			'Scenario updated on the job’s draft.',
+			'Not saved',
+		);
+		busy = false;
+		if (ok) {
+			editing = false;
+			open = false;
+			await res.refresh();
+			onchange?.();
+		}
+	}
+	async function removeScenario() {
+		if (!pick || busy) return;
+		const cardId = tenantScenarioId(pick.s);
+		if (!cardId) return;
+		const s = pick.s;
+		busy = true;
+		const ok = await guard(
+			() => api().deleteChatScenario(s.activity, cardId),
+			'Scenario deleted from the job’s draft.',
+			'Not deleted',
+		);
+		busy = false;
+		if (ok) {
+			confirmingDelete = false;
+			open = false;
+			await res.refresh();
+			onchange?.();
+		}
 	}
 
 	const LEGEND: CellTone[] = ['regression', 'fixed', 'known', 'pass'];
@@ -103,6 +172,16 @@
 		{@const verdict = publishVerdict(v)}
 		{@const rows = matrixRows(v.scenarios)}
 
+		<div class="j17-section-head">
+			<h2>Draft scenario test</h2>
+			<p class="muted">
+				Scenarios exercise the draft design on the Test environment and are compared with Production. This
+				check gates Approve on Release: every unpublished change must be tried here or in a saved test case,
+				and a regression must be fixed before publishing. The knowledge grid below is a separate, advisory
+				check on each release cut and never blocks applying a release.
+			</p>
+		</div>
+
 		<!-- Where this page sits in the D54 lifecycle -->
 		<ol class="j17-flow" aria-label="Draft lifecycle">
 			<li class="done">
@@ -116,8 +195,8 @@
 				<span class="j17-det">this page · Test environment</span>
 			</li>
 			<li>
-				<a class="j17-step" href="{base}/release">3 · Publish</a>
-				<span class="j17-det">cut → approve → apply</span>
+				<a class="j17-step" href="{base}/release">3 · Release</a>
+				<span class="j17-det">Review release → Approve release → Go live</span>
 			</li>
 			<li>
 				<span class="j17-step">4 · Live</span>
@@ -157,8 +236,8 @@
 					{#if running}<span class="spinner" aria-hidden="true"></span> Running {v.scenarios.length}
 						scenarios…{:else}Run on draft{/if}
 				</button>
-				<a class="btn" href="/chat">Try it in test chat</a>
-				<a class="btn" href="{base}/release">Review &amp; publish</a>
+				<a class="btn" href={testChatHref(app.job)}>Try it in test chat</a>
+				<a class="btn" href="{base}/release">Review release</a>
 			</div>
 		</section>
 
@@ -343,64 +422,135 @@
 		{@const s = pick.s}
 		{@const r = pick.r}
 		{@const tone = cellTone(r)}
+		{@const cardId = tenantScenarioId(s)}
 		<div class="stack">
-			<div>
-				<div class="label">Customer says ({STYLES.find((x) => x.key === s.style)?.label})</div>
-				<blockquote class="j17-quote">“{s.phrasing}”</blockquote>
-			</div>
-			<div>
-				<div class="label">A correct reply</div>
-				<p class="j17-p">{s.expected}</p>
-			</div>
-			{#if r}
-				<div class="j17-cmp">
-					<div class="j17-side t-{r.live}">
-						<div class="label">Live · Production</div>
-						<span class="chip {r.live === 'pass' ? 'ok' : 'err'}">{r.live}</span>
-						<p class="j17-p">{r.reply_live}</p>
-					</div>
-					<div class="j17-side t-{r.draft}">
-						<div class="label">Draft · Test environment</div>
-						<span class="chip {r.draft === 'pass' ? 'ok' : 'err'}">{r.draft}</span>
-						<p class="j17-p">{r.reply_draft}</p>
-						{#if r.cited_draft.length}
-							<div class="chips">
-								{#each r.cited_draft as c (c)}<span class="chip ok mono">{c}</span>{/each}
-							</div>
-						{/if}
-					</div>
+			{#if editing && cardId}
+				<div class="label">Edit scenario on the job’s draft</div>
+				<div class="field">
+					<label for="j17-e-phrasing">Customer says</label>
+					<textarea id="j17-e-phrasing" class="input" rows="2" bind:value={editPhrasing}></textarea>
 				</div>
-				{#if r.draft === 'fail' || r.live === 'fail'}
-					<p class="j17-why"><b>Why it fails:</b> {s.fail_reason}</p>
+				<div class="field">
+					<label for="j17-e-expected">A correct reply</label>
+					<textarea id="j17-e-expected" class="input" rows="3" bind:value={editExpected}></textarea>
+				</div>
+				<div class="field">
+					<div class="label">Style</div>
+					<Select
+						class="input"
+						ariaLabel="Scenario style"
+						bind:value={editStyle}
+						options={styleKeys}
+						labelOf={styleLabel}
+					/>
+				</div>
+				{#if editProblem}
+					<p class="note err-text" role="alert" data-testid="scenario-edit-problem">{editProblem}</p>
 				{/if}
-				{#if r.cause}
-					{@const p = pageLink(r.cause.page)}
-					<div class="j17-cause tone-{tone === 'regression' ? 'err' : 'ok'}" data-testid="j17-cause">
-						<div class="label">
-							{tone === 'regression' ? 'Caused by draft change' : 'Fixed by draft change'}
+				<p class="note">Saved to the job’s draft (D54); it reaches Production with the next release.</p>
+				<div class="row">
+					<button class="btn primary" type="button" disabled={!!editProblem || busy} onclick={saveScenario}>
+						{busy ? 'Saving…' : 'Save scenario'}
+					</button>
+					<button class="btn" type="button" onclick={() => (editing = false)}>Cancel</button>
+				</div>
+			{:else}
+				<div class="chips">
+					{#if cardId}
+						<span class="chip ok">Added to this job’s draft</span>
+					{:else}
+						<span class="chip muted">Platform scenario (read-only)</span>
+					{/if}
+				</div>
+				<div>
+					<div class="label">Customer says ({STYLES.find((x) => x.key === s.style)?.label})</div>
+					<blockquote class="j17-quote">“{s.phrasing}”</blockquote>
+				</div>
+				<div>
+					<div class="label">A correct reply</div>
+					<p class="j17-p">{s.expected}</p>
+				</div>
+				{#if r}
+					<div class="j17-cmp">
+						<div class="j17-side t-{r.live}">
+							<div class="label">Live · Production</div>
+							<span class="chip {r.live === 'pass' ? 'ok' : 'err'}">{r.live}</span>
+							<p class="j17-p">{r.reply_live}</p>
 						</div>
-						<p class="j17-p">{r.cause.label}</p>
-						<div class="row">
-							{#if p.href}<a class="btn sm" href={p.href}>Open {p.title}</a>{/if}
-							<a class="btn sm" href="{base}/release">Discard or publish on Release</a>
+						<div class="j17-side t-{r.draft}">
+							<div class="label">Draft · Test environment</div>
+							<span class="chip {r.draft === 'pass' ? 'ok' : 'err'}">{r.draft}</span>
+							<p class="j17-p">{r.reply_draft}</p>
+							{#if r.cited_draft.length}
+								<div class="chips">
+									{#each r.cited_draft as c (c)}<span class="chip ok mono">{c}</span>{/each}
+								</div>
+							{/if}
 						</div>
 					</div>
-				{:else if tone === 'known'}
-					<p class="muted">
-						Fails on live too: not caused by the draft. Fix it in the knowledge store or rules.
-					</p>
+					{#if r.draft === 'fail' || r.live === 'fail'}
+						<p class="j17-why"><b>Why it fails:</b> {s.fail_reason}</p>
+					{/if}
+					{#if r.cause}
+						{@const p = pageLink(r.cause.page)}
+						<div class="j17-cause tone-{tone === 'regression' ? 'err' : 'ok'}" data-testid="j17-cause">
+							<div class="label">
+								{tone === 'regression' ? 'Caused by draft change' : 'Fixed by draft change'}
+							</div>
+							<p class="j17-p">{r.cause.label}</p>
+							<div class="row">
+								{#if p.href}<a class="btn sm" href={p.href}>Open {p.title}</a>{/if}
+								<a class="btn sm" href="{base}/release">Discard or publish on Release</a>
+							</div>
+						</div>
+					{:else if tone === 'known'}
+						<p class="muted">
+							Fails on live too: not caused by the draft. Fix it in the knowledge store or rules:
+							<a href="{base}/knowledge-kinds">Knowledge kinds</a>,
+							<a href="{base}/sources">Sources</a>, or
+							<a href="{base}/rules">Business rules</a>.
+						</p>
+					{/if}
+				{:else}
+					<p class="muted">Not run yet. Run on draft to see the reply.</p>
 				{/if}
-			{:else}
-				<p class="muted">Not run yet. Run on draft to see the reply.</p>
+				<div class="row">
+					<a class="btn" href={testChatHref(app.job, s.phrasing)}>Try this phrasing in test chat</a>
+					{#if cardId}
+						<button class="btn" type="button" onclick={beginEdit}>Edit scenario</button>
+						{#if confirmingDelete}
+							<button class="btn danger" type="button" disabled={busy} onclick={removeScenario}>
+								{busy ? 'Deleting…' : 'Confirm delete'}
+							</button>
+							<button class="btn" type="button" onclick={() => (confirmingDelete = false)}>Keep</button>
+						{:else}
+							<button class="btn danger" type="button" onclick={() => (confirmingDelete = true)}>
+								Delete scenario
+							</button>
+						{/if}
+					{/if}
+				</div>
 			{/if}
-			<div class="row">
-				<a class="btn" href="/chat">Try this phrasing in test chat</a>
-			</div>
 		</div>
 	{/if}
 </Drawer>
 
 <style>
+	.j17-section-head {
+		margin: 0 0 10px;
+	}
+	.j17-section-head h2 {
+		margin: 0 0 4px;
+		font-size: 17px;
+	}
+	.j17-section-head p {
+		margin: 0;
+		max-width: 80ch;
+		font-size: 13px;
+	}
+	.err-text {
+		color: var(--err);
+	}
 	/* lifecycle strip */
 	.j17-flow {
 		list-style: none;

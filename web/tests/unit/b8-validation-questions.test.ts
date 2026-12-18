@@ -6,6 +6,7 @@ import {
 	draftOf,
 	draftProblem,
 	importProblem,
+	verdictCounts,
 } from '../../src/routes/admin/jobs/[job]/validation/questions';
 
 describe('question helpers', () => {
@@ -34,5 +35,17 @@ describe('question helpers', () => {
 			/^Row 4 is not valid/,
 		);
 		expect(importProblem(new ApiError(422, 'missing_columns', 'needs columns'))).toBe('needs columns');
+	});
+	it('verdictCounts separates pass, rejected, pending and citation rejections', () => {
+		expect(
+			verdictCounts([
+				{ verdict: 'pass', reason: null },
+				{ verdict: 'rejected', reason: 'missing_citation' },
+				{ verdict: 'rejected', reason: 'wrong_citation' },
+				{ verdict: 'rejected', reason: 'incorrect' },
+				{ verdict: 'pending', reason: null },
+				{ verdict: 'pending', reason: null },
+			]),
+		).toEqual({ pass: 1, rejected: 3, pending: 2, citationRejections: 2 });
 	});
 });

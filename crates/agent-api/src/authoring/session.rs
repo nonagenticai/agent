@@ -8,15 +8,15 @@ use super::store;
 use super::types::*;
 use crate::error::{ApiError, ApiResult};
 
-/// Longest session title (0285 CHECK `char_length(title) <= 200`).
+/// Longest session title (0287 CHECK `char_length(title) <= 200`).
 pub const MAX_TITLE: usize = 200;
-/// Longest admin/assistant turn text (0285 CHECK `char_length(text) <= 20000`).
+/// Longest admin/assistant turn text (0287 CHECK `char_length(text) <= 20000`).
 pub const MAX_MESSAGE: usize = 20000;
-/// Longest question answer (0285 CHECK `char_length(answer) <= 4000`).
+/// Longest question answer (0287 CHECK `char_length(answer) <= 4000`).
 pub const MAX_ANSWER: usize = 4000;
-/// Longest question field (0285 CHECK `char_length(field) <= 200`).
+/// Longest question field (0287 CHECK `char_length(field) <= 200`).
 pub const MAX_FIELD: usize = 200;
-/// Longest question prompt (0285 CHECK `char_length(prompt) <= 2000`).
+/// Longest question prompt (0287 CHECK `char_length(prompt) <= 2000`).
 pub const MAX_PROMPT: usize = 2000;
 
 /// Truncate `s` to at most `max` characters (never splits a UTF-8 scalar).

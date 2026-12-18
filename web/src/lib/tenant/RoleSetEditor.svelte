@@ -2,8 +2,7 @@
 	// D88 role-set editor: one checkbox per §R.1 role from `GET /api/roles` (R.1 order), "Observer" when none is
 	// ticked. Used by the Members page (invite, add by ID, change roles) and the header "View as…" switcher, which
 	// passes `only` = the caller's held roles (view-as can only narrow).
-	import type { Role, RoleInfo } from '$lib/api/types/core';
-	import { sortRoles } from '$lib/api/types/core';
+	import { ROLE_LABEL, impliedRoles, sortRoles, type Role, type RoleInfo } from '$lib/api/types/core';
 
 	let {
 		catalog,
@@ -60,7 +59,14 @@
 				onchange={(e) => toggle(r.key, e.currentTarget.checked)}
 			/>
 			<span class="rse-text">
-				<b>{r.label}</b>{#if !compact}<span class="cell-sub">{r.description}</span>{/if}
+				<b>{r.label}</b>{#if !compact}<span class="cell-sub">
+						{r.description}
+					</span>{#if impliedRoles([r.key], catalog).length}
+						<span class="cell-sub rse-implies">
+							Also grants: {impliedRoles([r.key], catalog)
+								.map((k) => catalog.find((c) => c.key === k)?.label ?? ROLE_LABEL[k])
+								.join(', ')}
+						</span>{/if}{/if}
 			</span>
 		</label>
 	{/each}

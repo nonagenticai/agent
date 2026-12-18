@@ -23,7 +23,7 @@ Companion reading: [web chat customer identity](webchat-customer-identity.md),
 | Widget allowed origins | nonagentic.ai: `https://nonagentic.ai`, `http://localhost:5173`; raisemytickets.com: `https://raisemytickets.com`, `https://www.raisemytickets.com`; merqi.nl: `https://merqi.nl`, `https://www.merqi.nl` |
 | Edge public routes | `chat.nonagentic.ai` (below) |
 | Agent API | `https://agent.nonagentic.ai`, tenant-scoped by header `X-Active-Tenant-Id` |
-| Current release (all three) | `cfg-2026-12-16.10` |
+| Current release (all three) | read `GET /api/jobs/website_chat` per tenant (the last measured cut was `cfg-2026-12-17.2`) |
 | Legacy dev/demo agent tenant | `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` ("NonAgentic") — not public; old binding disabled |
 
 Each board has the custom fields `source`, `email`, `company_name`, `conversation`,
@@ -87,7 +87,7 @@ export meta carries the same values.
 ### Agent platform job design
 
 Changes follow draft → release cut → apply. All three tenants currently run
-`cfg-2026-12-16.10`.
+the release reported by `GET /api/jobs/website_chat` (last measured `cfg-2026-12-17.2`).
 
 - **Tool operations (MCP builtin):** tenant template `platform_mcp@3`, system
   `platform_mcp_prod`.
@@ -95,8 +95,8 @@ Changes follow draft → release cut → apply. All three tenants currently run
     `crm_link_contact_company`, `ebook_request`.
   - raisemytickets.com / merqi.nl (3): `crm_capture_lead`, `crm_add_note`,
     `crm_link_contact_company`.
-- **Job layers:** `job/website_chat_agent@v12` (nonagentic.ai),
-  `job/rmt_web_agent@v5` (raisemytickets.com), `job/merqi_web_agent@v4`
+- **Job layers:** `job/website_chat_agent@v14` (nonagentic.ai),
+  `job/rmt_web_agent@v7` (raisemytickets.com), `job/merqi_web_agent@v6`
   (merqi.nl). Selected departments: `industry_dept/it_services/website_assistant@v19`,
   `industry_dept/it_services/rmt_web@v3`,
   `industry_dept/it_services/merqi_web@v3`.
@@ -108,7 +108,20 @@ Changes follow draft → release cut → apply. All three tenants currently run
 - **Context spaces:** `site_actions` for commercial enquiries/contact replies;
   `handover` for explicit human or non-commercial support.
 - **Surface template overlay:** `contact_card`; key regex
-  `^[a-z][a-z0-9_]{0,63}$`.
+  `^[a-z][a-z0-9_]{0,63}$`. Its button action is `contact_request` with context
+  paths `{"name":{"@path":"/name"},"email":{"@path":"/email"},"company":{"@path":"/company"}}`;
+  the public widget renders the card (Card/Column/Text/Button, Basic Catalog subset) and posts
+  the action as the next turn. The instructions tell the model to show it once real details
+  are given and to capture the lead on the click.
+- **Widget surface, locale and disclosure:** `webchat_surface.js` is served concatenated into
+  `widget.js`; surfaces replay on connect with stable `srf_<surfaceId>` frame ids; the widget
+  reads `<html lang>`/`data-lang` for locale/RTL, renders an AI-assistant disclosure
+  (`display.disclosure` overrides), exposes `window.nonagenticChat.open()/close()/toggle()/on()`
+  and opens on `[data-open-chat]` / `.cb-open` clicks. The widget ships 10 locales —
+  `en, nl, de, fr, es, pl, ar, he, zh, ru` — and renders `ar`/`he` right-to-left; the platform
+  job-language vocabulary (`routes/release/settings.rs` `LANGUAGES`, web `LANGUAGE_LABEL`)
+  supports the same 10.
+- **Suggestions:** each binding's `display.suggestions` carries four opening questions.
 
 ### Provider binding (gates)
 
@@ -117,10 +130,10 @@ Changes follow draft → release cut → apply. All three tenants currently run
 - The GCREDS rule override is **live on all three tenants**:
 
   ```json
-  {"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":null}
+  {"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}
   ```
 
-  It fires only on `yes` and has no `unsure` fail-closed branch. Safety gates `B1`,
+  It fires only on `yes` when the yes/no margin is at least 0.6 (Laya answered `yes` on ordinary wording with a thin margin), and has no `unsure` fail-closed branch. Safety gates `B1`,
   `B7`, `B8`, `B9`, `GEMERG`, `F3` and `F5` stay active.
 
 ### MCP server (`nonagenticai_mcp_server`)
@@ -240,7 +253,7 @@ api /api/providers
 api /api/jobs/website_chat/channel-bindings
 ```
 
-Confirm the live state per tenant: current release **`cfg-2026-12-16.10`**, one
+Confirm the live state per tenant: the current release (`GET /api/jobs/website_chat`; last measured `cfg-2026-12-17.2`), one
 active `web_chat` prod binding with that site's widget key and allowed origins,
 `own-operations` adds the four operations on nonagentic.ai or the three CRM
 operations on raisemytickets.com / merqi.nl, the target selection is
@@ -272,7 +285,7 @@ provider bound with model `laya-english`.
    ```
 
    The expected current release for the three website tenants is
-   `cfg-2026-12-16.10` until a newer cut is applied.
+   read from `GET /api/jobs/website_chat` after the cut/apply (last measured `cfg-2026-12-17.2`).
 
 #### Resolving a queued handover item
 
@@ -325,7 +338,7 @@ must not be handed over.
 | Attribution fields missing on a lead | Widget did not send `page_url`/`referrer`, session had blank/foreign-origin landing URL, or the operation did not declare attribution inputs | Check the session row (`landing_url`, `referrer_url`, `utm_*`), the capture op declaration in `own-operations`, and the board's attribution custom fields |
 | Conversation not exported or exported to wrong tenant | Missing job in `conversation_export_target` or missing per-tenant token in `CONVERSATION_EXPORT_CONVEYOR_TOKENS` | Confirm the target mapping and JSON token map keyed by conveyor tenant UUID; restart agent-api |
 | Handover recorded no CRM card | Job not mapped in `conversation_export_target`, or MCP `crm_record_handover` failed | Check the mapping row, MCP logs and the target board for `source=website_chat_handover`; failures are logged and never block the customer turn |
-| GCREDS hands over ordinary sales wording | Rule override missing or gates provider unbound on that tenant | Check `GET /api/jobs/website_chat/gates` (GCREDS enabled, `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":null}`) and `GET /api/providers` (gates use bound to Laya `laya-english`) |
+| GCREDS hands over ordinary sales wording | Rule override missing or gates provider unbound on that tenant | Check `GET /api/jobs/website_chat/gates` (GCREDS enabled, `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}`) and `GET /api/providers` (gates use bound to Laya `laya-english`) |
 | `unknown_template` from `surface.show` | Template not in the release snapshot the job runs, or wrong key form | Use `contact_card`; hyphenated keys fail `valid_key`. `surface.show needs a template key` means the `template` input was missing |
 | Stale template version or sibling departments in a job's pins | Old contaminated tag stack or job pointer | Tag the job layer on the cleaned hierarchy stack and cut/apply with `adopt_pins` for the job layer; the adoption reconciles pins and apply updates `template_layer`/`template_version` |
 | HTTP 403 with Cloudflare code 1010 | Default script `User-Agent` | Retry with a browser `User-Agent` |
