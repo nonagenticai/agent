@@ -94,8 +94,9 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   waives it, drafts and accepts the `Create job` proposal (job `customer_service` created with a
   ledger id, in `GET /api/jobs`), runs Portfolio analysis. Run on `web-e2e.sh` (PORT_BASE 200):
   **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (0 console errors, portfolio returned
-  `combine` + `low_volume_duplicate`). Re-run on the same `--reuse` journey answers 409
-  `job_exists` (same department job key) — correct behaviour, use a fresh journey. Web
+  `combine` + `low_volume_duplicate`). Re-run on the same `--reuse` journey then answered 409
+  `job_exists`; since Session 10's `first_free_job_key` a re-run picks `customer_service_2`
+  instead — a fresh journey is still cleaner. Web
   `format:check` / `ci:verify` (0 errors) / `npm test` 454/454 green. Pre-existing main failure
   noted, not ours: `rule-authoring.spec.ts` strict-mode locator (combobox + listbox share the
   label). Nothing pushed; push/preflight/PR awaits the owner's approval.
@@ -162,8 +163,8 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   `a910116f` frozen bins. Migrations stay 0287/0288 at `a910116f` (Session 10 adds 0289). Nothing pushed.
   This lane also carries the pre-existing main fixes (`Select.svelte`, `rule-authoring.spec.ts`,
   `ps-lib.mjs`, `stack.ts`, `eval.spec.ts`, Postgres 19 test image).
-- 2026-12-18 Session 10 (local only, uncommitted working tree on `lane/job-authoring-assistant`; commit at
-  HEAD — see git log): E1 `answer_question` (tenth fixed tool: prior-turn doubts only, admin chat text
+- 2026-12-18 Session 10 (committed `25262ed3` on `lane/job-authoring-assistant`, local only):
+  E1 `answer_question` (tenth fixed tool: prior-turn doubts only, admin chat text
   required, never waives) and E2 `journey_draft` emission + accept (starts a tenant generator run in the
   accept transaction, stores `{run_id, job_key}` in the new `authoring_proposal.result`, returns
   `{proposal, run_id, job_key, run}`); migration `0289` (`result`, `authoring_session.turn_token`,
@@ -175,18 +176,48 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   web fixes (per-session isolation, per-kind accept roles, journey run link, tool-call details,
   auto-poll, read-only portfolio error path); fake LLM review/journey and "The answer is ..." branches;
   tests expanded (`tests/authoring/isolation.rs`, `tests/roles.rs`, E1/E2/security/limits/refresh/
-  provider/portfolio). Gates green at the uncommitted tree: static gate (rustfmt, ast-grep, sqlcheck
+  provider/portfolio). Gates green at the Session 10 tree: static gate (rustfmt, ast-grep, sqlcheck
   **4452 prepared / 0 failed / 31 allowlisted**), `cargo metadata --locked`, web `format:check`,
   `ci:verify` (1159 files, 0 errors / 0 warnings), `npm test` **113 files / 523 tests**. Session 10's one
   local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`) **FAILED** in the test
   target on one borrow error in `tests/authoring/session.rs` (`rows` moved before a format use); the
-  library compiled; the one-line fix landed after the compile and is **UNCOMPILED/UNRUN**. No frozen bins
-  in Session 10 (last frozen bins `target/local/bins-ja-a910116f`, Rust tree at `a910116f`, do not
-  include Session 10 changes); no live e2e. **NEXT (Session 11)**: commit at HEAD, compile once at the
-  Session 10 HEAD, fix anything further, run `authoring` + regression filters (`roles`,
-  `migration_order`, `schema`, `design_antidrift`, `jobs::`, `b4::usage`, `release_target::`,
-  `knowledge_kinds`, `frappe_people_ops`) and live e2e on a fresh journey with fresh bins, then ask for
-  push/preflight/PR.
+  library compiled; the one-line fix landed after the compile and was **UNCOMPILED/UNRUN** in Session 10.
+  No frozen bins in Session 10 (last frozen bins `target/local/bins-ja-a910116f`, Rust tree at
+  `a910116f`); no live e2e. Session 11 (below) compiled and validated this HEAD.
+- 2026-12-18 Session 11 (HEAD `e4b4fd07` on `lane/job-authoring-assistant`, local only; `origin/main`
+  `c98f2589`, 0 behind; nothing pushed): commits `74fe7822` (pre-compile fixes) and `e4b4fd07`
+  (test-fixture fixes after the compile). Rust: nullable `job_target.updated_at` baseline (`null`,
+  RFC3339 or `{"present":true,"at":null}`, `same_instant`, 409 `selection_changed`); `template_default`
+  / `template_default_pinned` propagate DB errors; open-proposal dedupe in `draft_proposal` (newly
+  inserted only, duplicates don't consume the 3-per-draft cap); turn-lease checks inside the synthesis
+  write tx and engine tool writes; `answer_question` refuses non-boolean `waive`; question ids in the
+  model's `QUESTIONS IN THIS SESSION`; `review_pair` iterates all departments; `create_job` accept
+  persists `{job_key, job_label}`; inline upload language validation; empty deduped review pick returns
+  the open `selection` proposal or 409 `proposal_unchanged`; migration `0289` SQL bytes unchanged.
+  Web: truthful queued-media notice, read-only banner, unique answer aria-label, honest attachment-chip
+  label, bounded ingest poll note, portfolio error clears stale recommendations, `selectSession` resets
+  busy flags, created-job link from persisted result. E3: fake strata serves `GET /api/documents/{id}`;
+  `authoring.spec.ts` asserts stored passages + passage evidence unconditionally and exercises the E1
+  chat-answer and E2 journey-draft steps. Validation at compiled code HEAD `74fe7822`: static gate
+  rustfmt + ast-grep + sqlcheck **4466 prepared / 0 failed / 31 allowlisted**, `cargo metadata --locked`
+  ok, web `format:check` / `ci:verify` (1159 files, 0 errors / 0 warnings) / `npm test` **113 files / 523
+  tests**. One local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0,
+  5m01s) → frozen `target/local/bins-ja-74fe7822` (`SOURCE_SHA=74fe7822`, 5 bins + `all-tests`). From
+  the frozen binary on fresh Postgres 19 + Redis: `authoring --test-threads=4` **130 passed, 3 failed,
+  0 ignored, 2647 filtered out** (117.03 s); the 3 failures were test-side fixtures fixed after the
+  compile in `e4b4fd07` (**uncompiled/unrun**): `read_knowledge_query_matches_like_metacharacters_literally`
+  (uppercase control key), `ja_write_existing_job_selection_proposal_and_accept` and
+  `selection_accept_refuses_stale_baseline` (NULL fixture `updated_at`). E1/E2 and the new Session 11
+  tests passed. Regression filters `roles` 29, `migration_order` 15, `schema` 107, `design_antidrift` 3,
+  `jobs::` 31, `b4::usage` 7, `release_target::` 11, `knowledge_kinds` 35, `frappe_people_ops` 5 →
+  **243 passed, 0 failed**. Live e2e on the frozen bins, fresh journey (e2e instance reset): **SMOKE
+  PASSED 7/7**, **authoring.spec.ts 1 passed (5.0 s)**, 0 console errors; full `--project=desktop` run
+  **49 passed, 2 failed, 12 skipped (9.1 m)** — the 2 were `viewports.spec.ts` chunk 1/6 and 4/6 under
+  load, re-run individually on the same stack **2 passed (37.0 s)** (Session 9 baseline 51/0/12). Honest
+  gaps: 3 test fixes post-compile unrun; full authoring 133/133 not yet verified; e2e stack stopped and
+  containers removed. **NEXT (Session 12)**: one compile at `e4b4fd07` (expect `authoring` 133/133) +
+  quick regression filters + optionally a fresh e2e (fresh frozen bins needed), then ask the owner for
+  push/preflight/PR (check migration number collisions and open PR conflicts at push time).
 
 ## Decision notes
 
