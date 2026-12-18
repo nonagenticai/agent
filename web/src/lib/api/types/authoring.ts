@@ -89,6 +89,17 @@ export interface AuthoringArtifact {
 	updated_at: string;
 }
 
+/** Persisted `authoring_proposal.result` fields the UI reads (other keys may be present). */
+export interface AuthoringProposalResult {
+	/** Started tenant generator run id (`journey_draft`). */
+	run_id?: number;
+	/** Job key the generator run belongs to (`journey_draft`) or the created job (`create_job`). */
+	job_key?: string;
+	/** Created job label (`create_job`). */
+	job_label?: string;
+	[key: string]: unknown;
+}
+
 /** One row of `authoring_proposal` — a configuration the admin may accept. */
 export interface AuthoringProposal {
 	id: string;
@@ -104,8 +115,11 @@ export interface AuthoringProposal {
 	/** Questions the admin waived (`state = 'waived'`, derived at read). */
 	waived_question_ids: string[];
 	payload: Record<string, unknown>;
-	/** What accepting the proposal produced (server default `{}`; `{run_id, job_key}` for an accepted `journey_draft`). */
-	result?: Record<string, unknown>;
+	/**
+	 * What accepting the proposal produced (server default `{}`): `{run_id, job_key}` for an accepted
+	 * `journey_draft`, `{job_key, job_label}` for an accepted `create_job`.
+	 */
+	result?: AuthoringProposalResult;
 	state: AuthoringProposalState | string;
 	accepted_by: string | null;
 	accepted_at: string | null;

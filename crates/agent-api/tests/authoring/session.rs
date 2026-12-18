@@ -2058,6 +2058,21 @@ async fn answer_question_tool_resolves_blocking_doubt_and_unblocks_accept() {
     let seen = w.fake.seen.lock().unwrap().clone();
     let engines = engine_requests(&seen);
     assert_eq!(engines.len(), 2, "two engine rounds");
+    let questions_msg = engines[0]["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .find(|c| c.contains("QUESTIONS IN THIS SESSION"))
+        .expect("the QUESTIONS IN THIS SESSION message");
+    assert!(
+        questions_msg.contains(&format!("\"id\":\"{qid}\"")),
+        "the asked question reaches the model with its uuid in `id`: {questions_msg}"
+    );
+    assert!(
+        questions_msg.contains("\"state\":\"asked\""),
+        "the question's state is asked on the wire: {questions_msg}"
+    );
     let round2 = engines[1]["messages"]
         .as_array()
         .expect("messages array")
@@ -2171,6 +2186,95 @@ async fn answer_question_tool_refuses_waive_and_keeps_question_asked() {
     assert_eq!(state, "asked");
     assert!(answer.is_none());
     assert_eq!(by, None);
+}
+
+/// E1 (security): a non-boolean `waive` (the string `"true"`) is refused like a waive request and
+/// never resolves the question — waiving is the admin's action in the Questions card.
+#[tokio::test]
+async fn answer_question_tool_refuses_string_waive_and_keeps_question_asked() {
+    let prompt = "Which department handles complaints?";
+    let w = world(vec![], vec![]).await;
+    let id = w.create_session("String waive doubt", "create").await;
+    let qid = insert_question_row(&w, &id, "department", prompt, true).await;
+    {
+        let mut engine = w.fake.engine.lock().unwrap();
+        engine.push_back(json!({
+            "reply": "",
+            "tool_calls": [{
+                "tool": "answer_question",
+                "args": {
+                    "question_id": qid.to_string(),
+                    "waive": "true",
+                    "answer": "skip it"
+                }
+            }],
+            "questions": [],
+            "complete": false
+        }));
+        engine.push_back(json!({
+            "reply": "Use the Waive button in the Questions card.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": false
+        }));
+    }
+    let (s, b) = w
+        .send_message(&id, "skip that question please", vec![])
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let question = b["session"]["questions"]
+        .as_array()
+        .expect("questions")
+        .iter()
+        .find(|q| q["id"] == json!(qid))
+        .expect("question in view")
+        .clone();
+    assert_eq!(question["state"], json!("asked"), "{question}");
+    assert!(question["answer"].is_null(), "{question}");
+    assert_eq!(
+        b["session"]["open_question_ids"],
+        json!([qid.to_string()]),
+        "{}",
+        b["session"]
+    );
+    let calls = b["turn"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    let call = calls
+        .iter()
+        .find(|c| c["tool"] == json!("answer_question"))
+        .expect("answer_question tool record");
+    assert_eq!(call["status"], json!("refused"), "{call}");
+    assert!(
+        call["note"].as_str().unwrap_or_default().contains("waive"),
+        "{call}"
+    );
+    let (state, answer, by): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT state, answer, answered_by FROM authoring_question WHERE id = $1")
+            .bind(qid)
+            .fetch_one(&w.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(state, "asked");
+    assert!(answer.is_none());
+    assert_eq!(by, None);
+
+    // the refusal envelope reaches the model on the next round
+    let seen = w.fake.seen.lock().unwrap().clone();
+    let engines = engine_requests(&seen);
+    assert_eq!(engines.len(), 2, "two engine rounds");
+    let round2 = engines[1]["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        round2.contains("TOOL RESULT for answer_question"),
+        "the refusal envelope reaches the model: {round2}"
+    );
+    assert!(round2.contains("refused"), "{round2}");
 }
 
 /// E1 (security): a question raised in the same turn cannot be answered by the model itself

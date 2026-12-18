@@ -13,6 +13,7 @@ import {
 	attachmentNamesOf,
 	candidatesOfTurn,
 	confidenceText,
+	createdJobOf,
 	evidencePairs,
 	journeyRunOf,
 	latestCandidates,
@@ -374,7 +375,9 @@ describe('authoring proposal payload helpers', () => {
 		expect(valueText(null)).toBe('null');
 		expect(confidenceText(0.825)).toBe('83%');
 		expect(confidenceText(Number.NaN)).toBe('0%');
-		expect(QUEUED_NOTICE).toContain('queued');
+		expect(QUEUED_NOTICE).toContain('recorded as queued');
+		expect(QUEUED_NOTICE).toContain('not kept or ingested yet');
+		expect(QUEUED_NOTICE).not.toContain('stored now');
 	});
 
 	it('maps each proposal kind to its owning accept role', () => {
@@ -427,6 +430,18 @@ describe('authoring proposal payload helpers', () => {
 		expect(attachmentNamesOf(null, [])).toEqual([]);
 		expect(attachmentNamesOf(['a1'], null)).toEqual(['file']);
 
+		expect(createdJobOf({ result: { job_key: 'care', job_label: 'Care desk' } })).toEqual({
+			key: 'care',
+			label: 'Care desk',
+		});
+		expect(createdJobOf({ result: { job_key: ' care ', job_label: '  ' } })).toEqual({
+			key: 'care',
+			label: '',
+		});
+		expect(createdJobOf({ result: {} })).toBeNull();
+		expect(createdJobOf({ result: { job_key: 7 } as never })).toBeNull();
+		expect(createdJobOf(null)).toBeNull();
+
 		expect(
 			journeyRunOf({
 				result: { run_id: 7, job_key: 'care' },
@@ -438,7 +453,7 @@ describe('authoring proposal payload helpers', () => {
 			runId: 7,
 		});
 		expect(journeyRunOf({ result: {}, payload: { job_key: 'care' } })).toBeNull();
-		expect(journeyRunOf({ result: { run_id: '7', job_key: 'care' }, payload: {} })).toBeNull();
+		expect(journeyRunOf({ result: { run_id: '7', job_key: 'care' } as never, payload: {} })).toBeNull();
 		expect(journeyRunOf({ result: { run_id: 7 }, payload: {} })).toBeNull();
 		expect(journeyRunOf(null)).toBeNull();
 

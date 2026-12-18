@@ -103,22 +103,23 @@ test.describe('job authoring assistant', () => {
 			'upload attachment',
 		);
 		expect(uploaded.artifacts?.[0]?.file_name, 'artifact name').toBe('shop.txt');
-		expect(['ingesting', 'stored'], 'artifact state').toContain(uploaded.artifacts?.[0]?.state);
+		// The upload route records the artifact `ingesting` before it returns; the job settles on a session read.
+		expect(uploaded.artifacts?.[0]?.state, 'artifact state after upload').toBe('ingesting');
 		await expect(page.getByTestId('authoring-artifacts')).toContainText('shop.txt');
 		await expect(page.getByTestId('authoring-artifacts')).toContainText(/ingesting|stored/);
-		// The local strata fake completes ingest jobs synchronously; a session read refreshes the artifact.
-		let uploadedArtifact: any = uploaded.artifacts?.[0];
-		for (let i = 0; i < 5 && uploadedArtifact?.state === 'ingesting'; i++) {
-			await new Promise((r) => setTimeout(r, 250));
+		const sessionArtifact = async (): Promise<any> => {
 			const view = ok(await admin.get(`/api/authoring/sessions/${sessionId}`), 'GET session view');
-			uploadedArtifact =
-				(view.artifacts ?? []).find((a: any) => a.file_name === 'shop.txt') ?? uploadedArtifact;
-		}
+			return (view.artifacts ?? []).find((a: any) => a.file_name === 'shop.txt');
+		};
+		await expect.poll(async () => (await sessionArtifact())?.state, { timeout: 15_000 }).toBe('stored');
+		const uploadedArtifact = await sessionArtifact();
 		expect(uploadedArtifact?.file_name, 'uploaded artifact present').toBe('shop.txt');
-		expect(['ingesting', 'stored'], 'artifact state after refresh').toContain(uploadedArtifact?.state);
-		if (uploadedArtifact?.state === 'stored') {
-			expect(uploadedArtifact.document_ids?.length, 'stored artifact document ids').toBeGreaterThan(0);
-		}
+		expect(uploadedArtifact?.document_ids?.length, 'stored artifact document ids').toBe(1);
+		expect(uploadedArtifact?.passages?.length, 'stored artifact passages').toBeGreaterThan(0);
+		expect(
+			uploadedArtifact?.passages?.[0]?.text,
+			'first passage carries the uploaded shop.txt text',
+		).toContain('Home & Hearth is an online shop selling home goods and gifts to customers across Europe.');
 
 		// ---- send the admin's natural request: classify -> blocking question
 		await page
@@ -149,15 +150,16 @@ test.describe('job authoring assistant', () => {
 		const candidate = assistantTurn?.candidates?.[0];
 		expect(candidate?.evidence?.length, 'classification candidate carries evidence').toBeGreaterThan(0);
 		const storedArtifact = (first.session?.artifacts ?? []).find((a: any) => a.file_name === 'shop.txt');
-		if (storedArtifact?.state === 'stored') {
-			expect(storedArtifact.document_ids?.length, 'stored artifact document ids').toBeGreaterThan(0);
-		}
-		if ((storedArtifact?.passages ?? []).length > 0) {
-			expect(
-				(candidate?.evidence ?? []).some((e: any) => e.kind === 'passage' && e.source === 'shop.txt'),
-				'candidate evidence quotes the uploaded shop.txt passage',
-			).toBe(true);
-		}
+		expect(storedArtifact?.state, 'artifact stored before classification').toBe('stored');
+		expect(storedArtifact?.document_ids?.length, 'stored artifact document ids').toBe(1);
+		expect(storedArtifact?.passages?.length, 'stored artifact passages').toBeGreaterThan(0);
+		const passageEvidence = (candidate?.evidence ?? []).find(
+			(e: any) => e.kind === 'passage' && e.source === 'shop.txt',
+		);
+		expect(passageEvidence, 'candidate evidence quotes the uploaded shop.txt passage').toBeTruthy();
+		expect(passageEvidence?.quote, 'candidate evidence quote is a real shop.txt line').toContain(
+			'Home & Hearth is an online shop selling home goods and gifts to customers across Europe.',
+		);
 		const qId = first.session?.questions?.[0]?.id as string;
 		expect(qId, 'blocking question recorded').toBeTruthy();
 		expect(first.session?.complete, 'session not complete while a blocking question is open').toBe(false);
@@ -359,7 +361,9 @@ test.describe('job authoring assistant', () => {
 		const reviewId = reviewSession.id as string;
 		await expect(page.getByTestId('authoring-sessions')).toContainText(reviewTitle);
 		await expect(page.getByTestId('authoring-state')).toContainText('Review jobs');
-		await page.getByLabel('Message', { exact: true }).fill(`Please review the journey for job ${newKey}.`);
+		await page
+			.getByLabel('Message', { exact: true })
+			.fill(`Please review the retail customer service journey for job ${newKey}.`);
 		const reviewed = ok(
 			await viaUi(page, 'POST', new RegExp(`^/api/authoring/sessions/${reviewId}/messages$`), () =>
 				page.getByRole('button', { name: 'Send', exact: true }).click(),
@@ -379,6 +383,10 @@ test.describe('job authoring assistant', () => {
 		expect(journeyProposal.page, 'journey proposal page').toBe('J4');
 		expect(journeyProposal.target_kind, 'journey proposal target kind').toBe('activity');
 		expect(journeyProposal.payload?.job_key, 'journey proposal names the job').toBe(newKey);
+		expect(
+			(journeyProposal.payload?.evidence ?? []).some((e: any) => e.kind === 'tenant_profile'),
+			'review draft comes from explicit classification, not the tenant profile fallback',
+		).toBe(false);
 		await expect(page.getByTestId('authoring-proposals')).toContainText('Journey draft');
 		const startJourney = page
 			.getByTestId('authoring-proposals')

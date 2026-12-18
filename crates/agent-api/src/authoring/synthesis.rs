@@ -325,16 +325,21 @@ async fn template_default(
     .fetch_all(&mut *c)
     .await?;
     for (layer, version) in tags {
-        if let Ok(res) = templates::resolve_template(&mut *c, &layer, version).await {
-            let sel = res.default_selection;
-            if sel.industry.as_str() == industry
-                && sel.departments.iter().any(|d| d.as_str() == department)
-            {
-                return Ok(TemplateDefault {
-                    selection: sel,
-                    template: Some(format!("{layer}@v{version}")),
-                });
+        match templates::resolve_template(&mut *c, &layer, version).await {
+            Ok(res) => {
+                let sel = res.default_selection;
+                if sel.industry.as_str() == industry
+                    && sel.departments.iter().any(|d| d.as_str() == department)
+                {
+                    return Ok(TemplateDefault {
+                        selection: sel,
+                        template: Some(format!("{layer}@v{version}")),
+                    });
+                }
             }
+            Err(ApiError::Missing("template_not_found", _))
+            | Err(ApiError::Conflict("template_not_tagged", _)) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(TemplateDefault {
@@ -356,17 +361,22 @@ async fn template_default_pinned(
     industry: &str,
     department: &str,
 ) -> ApiResult<TemplateDefault> {
-    if let (Some(layer), Some(version)) = (&job.template_layer, job.template_version)
-        && let Ok(res) = templates::resolve_template(&mut *c, layer, version).await
-    {
-        let sel = res.default_selection;
-        if sel.industry.as_str() == industry
-            && sel.departments.iter().any(|d| d.as_str() == department)
-        {
-            return Ok(TemplateDefault {
-                selection: sel,
-                template: Some(format!("{layer}@v{version}")),
-            });
+    if let (Some(layer), Some(version)) = (&job.template_layer, job.template_version) {
+        match templates::resolve_template(&mut *c, layer, version).await {
+            Ok(res) => {
+                let sel = res.default_selection;
+                if sel.industry.as_str() == industry
+                    && sel.departments.iter().any(|d| d.as_str() == department)
+                {
+                    return Ok(TemplateDefault {
+                        selection: sel,
+                        template: Some(format!("{layer}@v{version}")),
+                    });
+                }
+            }
+            Err(ApiError::Missing("template_not_found", _))
+            | Err(ApiError::Conflict("template_not_tagged", _)) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(TemplateDefault {
@@ -920,6 +930,52 @@ pub async fn draft_proposal(
     preferred: Option<(&str, &str)>,
     target_job: Option<&str>,
 ) -> ApiResult<Vec<AuthoringProposal>> {
+    draft_proposal_inner(
+        db, st, t, session, request, artifacts, preferred, target_job, None,
+    )
+    .await
+}
+
+/// Like [`draft_proposal`], but checks the session's turn lease inside the proposal-insert write
+/// transaction: a lease taken over since the caller claimed it is `409 turn_lost` and nothing is written.
+#[allow(clippy::too_many_arguments)]
+pub async fn draft_proposal_for_turn(
+    db: &PgPool,
+    st: &AppState,
+    t: &TenantCtx,
+    session: &AuthoringSession,
+    request: &str,
+    artifacts: &[AuthoringArtifact],
+    preferred: Option<(&str, &str)>,
+    target_job: Option<&str>,
+    turn_token: Uuid,
+) -> ApiResult<Vec<AuthoringProposal>> {
+    draft_proposal_inner(
+        db,
+        st,
+        t,
+        session,
+        request,
+        artifacts,
+        preferred,
+        target_job,
+        Some(turn_token),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn draft_proposal_inner(
+    db: &PgPool,
+    st: &AppState,
+    t: &TenantCtx,
+    session: &AuthoringSession,
+    request: &str,
+    artifacts: &[AuthoringArtifact],
+    preferred: Option<(&str, &str)>,
+    target_job: Option<&str>,
+    turn_token: Option<Uuid>,
+) -> ApiResult<Vec<AuthoringProposal>> {
     // 1. the company profile and the platform's selection options (short read transaction)
     let (profile, options) = {
         let mut tx = t.begin(db).await?;
@@ -967,6 +1023,9 @@ pub async fn draft_proposal(
     let artifact_evidence = super::ingest::evidence_from_artifacts(artifacts);
     // 3. platform material + proposal insert(s) (no network inside the transaction)
     let mut tx = t.begin(db).await?;
+    if let Some(token) = turn_token {
+        store::touch_turn(&mut tx, session.id, token).await?;
+    }
     let tpl = match &target {
         None => template_default(&mut tx, &chosen.industry, &chosen.department).await?,
         Some(job) => {
@@ -1024,32 +1083,57 @@ pub async fn draft_proposal(
                 "suggestions": suggestions,
                 "waived_question_ids": waived.clone(),
             });
-            let proposal = store::insert_proposal(
-                &mut tx,
-                session.id,
-                None,
-                "create_job",
-                "jobs",
-                "J1",
-                "",
-                &payload,
-            )
-            .await?;
-            vec![proposal]
+            let existing_open = store::list_proposals(&mut tx, session.id).await?;
+            let duplicate = existing_open.iter().any(|p| {
+                p.kind == "create_job"
+                    && p.state == "open"
+                    && p.payload.get("selection").is_some_and(|sel| {
+                        sel.get("industry").and_then(Value::as_str)
+                            == Some(chosen.industry.as_str())
+                            && sel
+                                .get("departments")
+                                .and_then(Value::as_array)
+                                .is_some_and(|ds| {
+                                    ds.iter()
+                                        .any(|d| d.as_str() == Some(chosen.department.as_str()))
+                                })
+                    })
+            });
+            if duplicate {
+                Vec::new()
+            } else {
+                let proposal = store::insert_proposal(
+                    &mut tx,
+                    session.id,
+                    None,
+                    "create_job",
+                    "jobs",
+                    "J1",
+                    "",
+                    &payload,
+                )
+                .await?;
+                vec![proposal]
+            }
         }
         Some(job) => {
             let job_id = job.id;
             let job_key = job.key.clone();
             let job_label = job.label.clone();
             let job_pins = job.pins.clone();
-            let raw: Option<(Option<Value>, chrono::DateTime<chrono::Utc>)> =
+            let raw: Option<(Option<Value>, Option<chrono::DateTime<chrono::Utc>>)> =
                 sqlx::query_as("SELECT selection, updated_at FROM job_target WHERE job_id = $1")
                     .bind(job_id)
                     .fetch_optional(&mut *tx)
                     .await?;
             let (raw_selection, expected_updated_at) = match raw {
-                Some((sel, at)) => (sel, Some(at.to_rfc3339_opts(SecondsFormat::AutoSi, true))),
-                None => (None, None),
+                Some((sel, Some(at))) => {
+                    (sel, json!(at.to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+                }
+                // a row exists but has never been written (created by the job-creation hook)
+                Some((sel, None)) => (sel, json!({"present": true, "at": null})),
+                // no row at draft time: a row appearing since is an intervening selection change
+                None => (None, Value::Null),
             };
             let current = match raw_selection {
                 Some(v) => crate::design::read::selection_of_value(&v)
@@ -1184,18 +1268,28 @@ pub async fn draft_proposal(
                 // RM1: the draft-time baseline the accept's optimistic check compares against
                 "expected_updated_at": expected_updated_at.clone(),
             });
-            let selection_proposal = store::insert_proposal(
-                &mut tx,
-                session.id,
-                Some(job_id),
-                "selection",
-                "release",
-                "J14",
-                "selection",
-                &payload,
-            )
-            .await?;
-            let mut out = vec![selection_proposal];
+            let existing_open = store::list_proposals(&mut tx, session.id).await?;
+            let mut out: Vec<AuthoringProposal> = Vec::new();
+            let duplicate_selection = existing_open.iter().any(|p| {
+                p.kind == "selection"
+                    && p.state == "open"
+                    && p.job_id == Some(job_id)
+                    && p.payload.get("selection") == Some(&selection_json)
+            });
+            if !duplicate_selection {
+                let selection_proposal = store::insert_proposal(
+                    &mut tx,
+                    session.id,
+                    Some(job_id),
+                    "selection",
+                    "release",
+                    "J14",
+                    "selection",
+                    &payload,
+                )
+                .await?;
+                out.push(selection_proposal);
+            }
 
             // the session's leaf store path (for tenant-data kinds); None until the session has an uploaded file
             // (or when its store is not a leaf of the tenant's tree)
@@ -1278,6 +1372,18 @@ pub async fn draft_proposal(
                 {
                     payload["store"] = json!(path.clone());
                 }
+                let target_kind = format!("{}|{}", seed.stage, seed.kind);
+                let duplicate = existing_open.iter().any(|p| {
+                    p.kind == "knowledge_kind"
+                        && p.state == "open"
+                        && p.job_id == Some(job_id)
+                        && p.target_kind == target_kind
+                });
+                if duplicate {
+                    // an open proposal for this kind already covers the slot; a duplicate does
+                    // not count against the per-draft cap on NEW proposals
+                    continue;
+                }
                 let proposal = store::insert_proposal(
                     &mut tx,
                     session.id,
@@ -1285,7 +1391,7 @@ pub async fn draft_proposal(
                     "knowledge_kind",
                     "knowledge",
                     "J10",
-                    &format!("{}|{}", seed.stage, seed.kind),
+                    &target_kind,
                     &payload,
                 )
                 .await?;

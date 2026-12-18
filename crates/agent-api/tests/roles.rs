@@ -1618,8 +1618,9 @@ async fn observer_reads_but_every_write_is_403_missing_role() {
 }
 
 /// Audit M4: the three authoring GET routes are member-readable (a plain tenant member with no roles reads
-/// them), while every authoring write stays tenant_admin-only (403 `forbidden` with `missing_role:
-/// tenant_admin`).
+/// them). An observer/no-role member is refused every authoring write with 403 `forbidden` and `missing_role:
+/// tenant_admin`; accept itself is per-kind (`release_manager` for selection, `job_designer` for
+/// knowledge_kind/journey_draft, `tenant_admin` implies all).
 #[tokio::test]
 async fn plain_member_reads_authoring_get_routes_and_is_403_on_authoring_writes() {
     let (e, _up, t) = setup().await;

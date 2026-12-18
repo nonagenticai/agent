@@ -177,6 +177,16 @@ async fn ensure_leaf_store(
     Ok(row)
 }
 
+/// The `knowledge_upload.language` check: `^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$` (same validation as
+/// `routes/knowledge.rs::valid_language`, which is private to that module).
+fn valid_language(l: &str) -> bool {
+    let mut parts = l.split('-');
+    let head = parts.next().unwrap_or_default();
+    (2..=3).contains(&head.len())
+        && head.bytes().all(|b| b.is_ascii_lowercase())
+        && parts.all(|p| (2..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// One multipart `file` part: file name, bytes and (when the client sent a valid one) content type.
 fn file_part(f: FilePart) -> reqwest::multipart::Part {
     let FilePart {
@@ -222,20 +232,18 @@ async fn upload(
     ApiPath(id): ApiPath<Uuid>,
     form: Result<Multipart, MultipartRejection>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    // The session must exist; the tenant's first language is the ingest default ("en" otherwise).
+    // The session must exist; the tenant's first language is the ingest default when valid ("en" otherwise).
     let language = {
         let mut tx = t.begin(&st.db).await?;
         store::get_session(&mut tx, id).await?;
-        let lang: String = sqlx::query_scalar("SELECT languages[1] FROM tenants WHERE id = $1")
-            .bind(t.tenant)
-            .fetch_one(&mut *tx)
-            .await?;
+        let lang: Option<String> =
+            sqlx::query_scalar("SELECT languages[1] FROM tenants WHERE id = $1")
+                .bind(t.tenant)
+                .fetch_one(&mut *tx)
+                .await?;
         tx.commit().await?;
-        if lang.trim().is_empty() {
-            "en".to_string()
-        } else {
-            lang
-        }
+        lang.filter(|l| valid_language(l))
+            .unwrap_or_else(|| "en".to_string())
     };
     let form = form.map_err(|_| {
         ApiError::BadRequest(

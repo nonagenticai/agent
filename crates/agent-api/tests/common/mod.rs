@@ -337,7 +337,7 @@ async fn start_container() -> (String, ContainerAsync<Postgres>) {
             }
         }
     }
-    panic!("could not start postgres 18 (is Docker running?): {last}");
+    panic!("could not start postgres 19 (is Docker running?): {last}");
 }
 
 async fn server() -> &'static Server {

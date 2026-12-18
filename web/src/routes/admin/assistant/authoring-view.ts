@@ -14,9 +14,9 @@ import type { Role } from '$lib/api/types/core';
 /** Chip colour variants (`Chip.svelte`). */
 type Variant = 'ok' | 'warn' | 'err' | 'muted' | 'accent' | 'cust' | 'work' | 'tool' | 'dead';
 
-/** What a queued media upload means (DESIGN.md §5.3): stored now, readable once a slot exists. */
+/** What a queued media upload means (DESIGN.md §5.3): recorded as queued, not stored; readable once a slot exists. */
 export const QUEUED_NOTICE =
-	'Audio and video files are stored now and recorded queued: they wait for an OCR, vision or transcribe slot before the assistant can read them.';
+	'Audio and video files are recorded as queued: they wait for an OCR, vision or transcribe slot before the assistant can read them, and the file bytes are not kept or ingested yet.';
 
 export const SCOPE_LABEL: Record<string, string> = { create: 'New job', review: 'Review jobs' };
 export const PROPOSAL_KIND_LABEL: Record<string, string> = {
@@ -330,6 +330,21 @@ export function toolStatusVariant(status: string): Variant {
 export interface JourneyRunRef {
 	jobKey: string;
 	runId: number;
+}
+
+/** The created job a `create_job` proposal records in `result` (`{job_key, job_label}`), or null. */
+export interface CreatedJobRef {
+	key: string;
+	label: string;
+}
+
+/** The `{job_key, job_label}` a `create_job` proposal persists in `result` (null when absent). */
+export function createdJobOf(p: Pick<AuthoringProposal, 'result'> | null | undefined): CreatedJobRef | null {
+	const result = p?.result && typeof p.result === 'object' ? (p.result as Record<string, unknown>) : {};
+	const key = typeof result.job_key === 'string' ? result.job_key.trim() : '';
+	if (!key) return null;
+	const label = typeof result.job_label === 'string' ? result.job_label.trim() : '';
+	return { key, label };
 }
 
 /** The `{run_id, job_key}` a `journey_draft` proposal records in `result` (null otherwise). */

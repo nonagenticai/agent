@@ -202,6 +202,7 @@ pub async fn run_turn(
             .iter()
             .map(|q| {
                 json!({
+                    "id": q.id,
                     "field": q.field,
                     "prompt": q.prompt,
                     "blocking": q.blocking,
@@ -310,6 +311,7 @@ pub async fn run_turn(
                     db,
                     t,
                     session_id,
+                    turn_token,
                     field,
                     prompt,
                     blocking,
@@ -371,6 +373,7 @@ pub async fn run_turn(
                 &mut seen_questions,
                 &mut question_budget,
                 &turn_start_questions,
+                turn_token,
             )
             .await;
             if tool == "classify_industry"
@@ -550,6 +553,7 @@ async fn persist_question(
     db: &PgPool,
     t: &TenantCtx,
     session_id: Uuid,
+    turn_token: Uuid,
     field: &str,
     prompt: &str,
     blocking: bool,
@@ -563,6 +567,7 @@ async fn persist_question(
     }
     let field = session::truncate_chars(field.trim(), session::MAX_FIELD);
     let mut tx = t.begin(db).await?;
+    store::touch_turn(&mut tx, session_id, turn_token).await?;
     let question = store::insert_question(&mut tx, session_id, &field, &prompt, blocking).await?;
     tx.commit().await?;
     Ok(Some(question))
@@ -622,6 +627,7 @@ async fn execute_tool(
     seen_questions: &mut HashSet<String>,
     question_budget: &mut usize,
     turn_start_questions: &HashSet<Uuid>,
+    turn_token: Uuid,
 ) -> (ToolCallRecord, Value) {
     if !TOOLS.contains(&tool) {
         return refused(tool, args, "unknown tool");
@@ -645,7 +651,17 @@ async fn execute_tool(
             }
             let field = obj.get("field").and_then(Value::as_str).unwrap_or("");
             let blocking = obj.get("blocking").and_then(Value::as_bool).unwrap_or(true);
-            match persist_question(db, t, session_id, field, prompt, blocking, seen_questions).await
+            match persist_question(
+                db,
+                t,
+                session_id,
+                turn_token,
+                field,
+                prompt,
+                blocking,
+                seen_questions,
+            )
+            .await
             {
                 Ok(Some(q)) => {
                     // A newly persisted question consumes the shared per-turn budget; a deduplicated
@@ -672,6 +688,7 @@ async fn execute_tool(
                 db,
                 t,
                 session_id,
+                turn_token,
                 user_text,
                 turn_start_questions,
                 obj,
@@ -765,8 +782,8 @@ async fn execute_tool(
                     "draft_job_proposal needs {\"job\": \"<job key>\"} in a review session",
                 );
             }
-            match crate::authoring::synthesis::draft_proposal(
-                &st.db, st, t, session, user_text, artifacts, preferred, target_job,
+            match crate::authoring::synthesis::draft_proposal_for_turn(
+                &st.db, st, t, session, user_text, artifacts, preferred, target_job, turn_token,
             )
             .await
             {
@@ -807,6 +824,7 @@ async fn answer_question(
     db: &PgPool,
     t: &TenantCtx,
     session_id: Uuid,
+    turn_token: Uuid,
     admin_text: &str,
     turn_start_questions: &HashSet<Uuid>,
     obj: &serde_json::Map<String, Value>,
@@ -816,12 +834,22 @@ async fn answer_question(
     if admin_text.trim().is_empty() {
         return refused(TOOL, args, "answer_question needs the admin's chat message");
     }
-    if obj.get("waive").and_then(Value::as_bool).unwrap_or(false) {
-        return refused(
-            TOOL,
-            args,
-            "answer_question only records an answer; the admin waives a doubt in the Questions card",
-        );
+    match obj.get("waive") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return refused(
+                TOOL,
+                args,
+                "answer_question only records an answer; the admin waives a doubt in the Questions card",
+            );
+        }
+        Some(_) => {
+            return refused(
+                TOOL,
+                args,
+                "answer_question waive must be true or absent; only answers are recorded here",
+            );
+        }
     }
     let qid_arg = obj.get("question_id").filter(|v| !v.is_null());
     let prompt_arg = obj
@@ -912,6 +940,9 @@ async fn answer_question(
             }
             Err(e) => return tool_error(TOOL, args, e),
         }
+    }
+    if let Err(e) = store::touch_turn(&mut tx, session_id, turn_token).await {
+        return tool_error(TOOL, args, e);
     }
     let question = match store::resolve_question(
         &mut tx,

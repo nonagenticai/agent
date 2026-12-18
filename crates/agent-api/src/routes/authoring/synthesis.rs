@@ -137,8 +137,8 @@ async fn review_pair(c: &mut PgConnection, job_key: &str) -> ApiResult<Option<(S
     };
     let Some((_, department)) = selection
         .departments
-        .first()
-        .and_then(|d| agent_model::compile::parse_department(d))
+        .iter()
+        .find_map(|d| agent_model::compile::parse_department(d))
     else {
         return Ok(None);
     };
@@ -212,7 +212,7 @@ async fn draft_route_inner(
         store::touch_turn(&mut htx, id, token).await?;
         htx.commit().await?;
     }
-    let proposals = crate::authoring::synthesis::draft_proposal(
+    let proposals = crate::authoring::synthesis::draft_proposal_for_turn(
         &st.db,
         st,
         t,
@@ -221,11 +221,56 @@ async fn draft_route_inner(
         &artifacts,
         Some((industry.as_str(), department.as_str())),
         job,
+        token,
     )
     .await?;
-    let proposal = proposals.into_iter().next().ok_or_else(|| {
-        ApiError::Internal(anyhow::anyhow!("proposal synthesis returned no proposal"))
-    })?;
+    // A review pick's response contract is the job's open `selection` proposal. With dedupe,
+    // synthesis returns only newly inserted proposals: the selection can be an open duplicate while a
+    // new `knowledge_kind` is inserted, or the list can be empty. Prefer the existing open selection
+    // for this job in either case.
+    let preferred_selection = if let Some(job_key) = job {
+        let mut tx = t.begin(&st.db).await?;
+        let open = store::list_proposals(&mut tx, id).await?;
+        tx.commit().await?;
+        let mut selections: Vec<types::AuthoringProposal> = open
+            .into_iter()
+            .filter(|p| p.state == "open" && p.kind == "selection")
+            .collect();
+        let hit = selections
+            .iter()
+            .position(|p| p.payload.get("job_key").and_then(Value::as_str) == Some(job_key));
+        hit.or_else(|| if selections.len() == 1 { Some(0) } else { None })
+            .map(|i| selections.swap_remove(i))
+    } else {
+        None
+    };
+    let proposal = match preferred_selection.or_else(|| proposals.into_iter().next()) {
+        Some(proposal) => proposal,
+        None => {
+            // Dedupe: an empty list means every proposal for this request is already open.
+            let mut tx = t.begin(&st.db).await?;
+            let mut open = store::list_proposals(&mut tx, id).await?;
+            tx.commit().await?;
+            open.retain(|p| p.state == "open");
+            if job.is_none() {
+                open.iter()
+                    .find(|p| p.kind == "selection")
+                    .or_else(|| open.first())
+                    .cloned()
+                    .ok_or_else(|| {
+                        ApiError::Conflict(
+                            "proposal_unchanged",
+                            "An open proposal already matches this request.".into(),
+                        )
+                    })?
+            } else {
+                return Err(ApiError::Conflict(
+                    "proposal_unchanged",
+                    "An open proposal already matches this request.".into(),
+                ));
+            }
+        }
+    };
     let mut tx = t.begin(&st.db).await?;
     let view = crate::authoring::session::view(&mut tx, id).await?;
     tx.commit().await?;
@@ -597,6 +642,29 @@ async fn accept(
                     }
                     None
                 }
+                // Drafted when a target row existed (possibly with a NULL updated_at): compare the
+                // row's current nullable timestamp against the draft-time baseline.
+                Some(Value::Object(o)) => {
+                    let current: Option<(Option<DateTime<Utc>>,)> =
+                        sqlx::query_as("SELECT updated_at FROM job_target WHERE job_id = $1")
+                            .bind(job_id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    let Some((current_at,)) = current else {
+                        return Err(ApiError::Conflict(
+                            "selection_changed",
+                            "Someone else changed the selection; reload and try again.".into(),
+                        ));
+                    };
+                    let expected_at = o.get("at").and_then(Value::as_str);
+                    if !crate::release::approve::same_instant(expected_at, current_at) {
+                        return Err(ApiError::Conflict(
+                            "selection_changed",
+                            "Someone else changed the selection; reload and try again.".into(),
+                        ));
+                    }
+                    expected_at.map(str::to_string)
+                }
                 _ => {
                     let stored_at: Option<(Option<DateTime<Utc>>,)> =
                         sqlx::query_as("SELECT updated_at FROM job_target WHERE job_id = $1")
@@ -770,7 +838,7 @@ async fn accept(
                 id,
                 &t.caller.sub,
                 saved.ledger_id,
-                &json!({}),
+                &json!({"job_key": row.key.clone(), "job_label": row.label.clone()}),
             )
             .await?;
             tx.commit().await?;

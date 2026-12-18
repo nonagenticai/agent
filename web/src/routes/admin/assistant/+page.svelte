@@ -10,7 +10,7 @@
 	import { ApiError } from '$lib/api/errors';
 	import { session } from '$lib/auth/session.svelte';
 	import { canTenantAdmin, canWriteAny, writeAnyHint, writeHint } from '$lib/auth/roles';
-	import type { JobSummary, Role } from '$lib/api/types/core';
+	import { ROLE_LABEL, type JobSummary, type Role } from '$lib/api/types/core';
 	import { PROVIDERS_LINK, tenantRunHref } from '$lib/journey/B8Generator';
 	import { Latest, Resource } from '$lib/load.svelte';
 	import { fmtBytes } from '$lib/tenant/retrieval';
@@ -49,6 +49,7 @@
 		artifactVariant,
 		attachmentNamesOf,
 		confidenceText,
+		createdJobOf,
 		evidencePairs,
 		journeyRunOf,
 		latestCandidates,
@@ -232,6 +233,8 @@
 	let ingestTimer: ReturnType<typeof setTimeout> | undefined;
 	let ingestPollCount = 0;
 	let ingestPollFor: string | null = null;
+	// once-only visible notice when the bounded poll gives up while artifacts are still ingesting
+	let ingestTimedOut = $state(false);
 
 	function stopIngestPoll() {
 		if (ingestTimer !== undefined) clearTimeout(ingestTimer);
@@ -244,12 +247,14 @@
 		const id = selectedId;
 		const waiting = id !== null && view !== null && view.artifacts.some((a) => a.state === 'ingesting');
 		if (!waiting) {
+			if (ingestTimedOut) ingestTimedOut = false;
 			stopIngestPoll();
 			return;
 		}
 		if (ingestPollFor !== id) {
 			stopIngestPoll();
 			ingestPollFor = id;
+			ingestTimedOut = false;
 		}
 		if (ingestTimer !== undefined || ingestPollCount >= INGEST_POLL_MAX) return;
 		ingestTimer = setTimeout(async () => {
@@ -260,7 +265,12 @@
 				return;
 			}
 			await reloadView(id, true);
-			if (selectedId === id) syncIngestPoll();
+			if (selectedId !== id) return;
+			if (ingestPollCount >= INGEST_POLL_MAX && view?.artifacts.some((a) => a.state === 'ingesting')) {
+				ingestTimedOut = true;
+				return;
+			}
+			syncIngestPoll();
 		}, INGEST_POLL_MS);
 	}
 
@@ -341,6 +351,10 @@
 		journeyRuns = {};
 		proposalErrors = {};
 		recError = null;
+		busyQuestion = null;
+		busyProposal = null;
+		picking = null;
+		ingestTimedOut = false;
 		stopIngestPoll();
 		return reloadView(id);
 	}
@@ -397,6 +411,8 @@
 		const id = selectedId;
 		if (!picked.length || !id || !canAdmin || uploading) return;
 		uploadNotice = '';
+		ingestTimedOut = false;
+		stopIngestPoll();
 		const mine: UploadChip[] = [];
 		for (const file of picked) {
 			chips.push({ key: crypto.randomUUID(), name: file.name, state: 'uploading' });
@@ -490,7 +506,7 @@
 		if (ok) answers = { ...answers, [q.id]: '' };
 		// Reload on success and failure: a failed answer may have opened/changed blocking questions.
 		if (selectedId === id) await reloadView(id);
-		busyQuestion = null;
+		if (busyQuestion === q.id) busyQuestion = null;
 	}
 
 	async function pickCandidate(c: AuthoringCandidate, key: string) {
@@ -514,7 +530,7 @@
 		} else if (selectedId === id) {
 			await reloadView(id);
 		}
-		picking = null;
+		if (picking === key) picking = null;
 	}
 
 	async function acceptProposal(p: AuthoringProposal) {
@@ -574,7 +590,7 @@
 				void sessions.refresh();
 			}
 		}
-		busyProposal = null;
+		if (busyProposal === p.id) busyProposal = null;
 	}
 
 	async function analysePortfolio() {
@@ -586,6 +602,7 @@
 			recs = r.recommendations ?? [];
 			toast('Portfolio analysed (read-only).');
 		} catch (e) {
+			recs = null;
 			recError = errText(e);
 		} finally {
 			analysing = false;
@@ -605,8 +622,12 @@
 {#if !canAdmin}
 	<Callout kind="info" title="Read only">
 		<span>
-			You can read the sessions, transcripts, questions and proposals. {writeHint('tenant_admin')} to create sessions,
-			send messages, upload files or accept proposals.
+			Reading sessions, transcripts, questions and proposals is open to tenant members. {writeHint(
+				'tenant_admin',
+			)}
+			to create sessions, send messages or upload files. Accepting a proposal needs the role that owns its kind
+			(selection: {ROLE_LABEL.release_manager}; knowledge kind and journey draft:
+			{ROLE_LABEL.job_designer}; create job: {ROLE_LABEL.tenant_admin}).
 		</span>
 	</Callout>
 {/if}
@@ -834,6 +855,11 @@
 								<span>{QUEUED_NOTICE}</span>
 							</Callout>
 						{/if}
+						{#if ingestTimedOut}
+							<Callout kind="info" title="Still ingesting">
+								<span>Still ingesting — this can take a few minutes. Use Refresh to check again.</span>
+							</Callout>
+						{/if}
 						{#if artifacts.length}
 							<ul class="list-plain">
 								{#each artifacts as a (a.id)}
@@ -896,9 +922,11 @@
 									<button
 										type="button"
 										class="att-x"
-										aria-label={`Remove ${c.name} from the next message`}
+										aria-label={`Hide ${c.name} from this message composer (it stays part of the session's files)`}
 										disabled={c.state === 'uploading'}
-										title={c.state === 'uploading' ? 'Wait for the upload to finish.' : undefined}
+										title={c.state === 'uploading'
+											? 'Wait for the upload to finish.'
+											: `Hide ${c.name} from this message composer (it stays part of the session's files)`}
 										onclick={() => dropChip(c.key)}
 									>
 										<Icon name="x" size={12} />
@@ -974,7 +1002,9 @@
 												<button
 													class="btn sm primary"
 													type="button"
-													aria-label={busyQuestion === q.id ? `Saving answer ${qLabel}` : `Answer ${qLabel}`}
+													aria-label={busyQuestion === q.id
+														? `Saving answer ${qLabel}`
+														: `Submit answer ${qLabel}`}
 													disabled={!canAdmin || qBusy || !(answers[q.id] ?? '').trim()}
 													title={adminHint}
 													onclick={() => void answerQuestion(q, false)}
@@ -1036,7 +1066,13 @@
 								{@const sug = suggestionsOf(p.payload)}
 								{@const wa = waivedIdsOf(p.payload, p)}
 								{@const sel = selectionOf(p.payload)}
-								{@const job = p.kind === 'create_job' ? (jobSummaries[p.id] ?? null) : null}
+								{@const savedJob = p.kind === 'create_job' ? createdJobOf(p) : null}
+								{@const summaryJob = p.kind === 'create_job' ? (jobSummaries[p.id] ?? null) : null}
+								{@const job = savedJob
+									? { key: savedJob.key, label: savedJob.label || summaryJob?.label || '' }
+									: summaryJob
+										? { key: summaryJob.key, label: summaryJob.label }
+										: null}
 								{@const target = job
 									? proposalTarget({ ...p, payload: { ...p.payload, job_key: job.key } })
 									: proposalTarget(p)}
@@ -1179,9 +1215,11 @@
 				</Callout>
 			{/if}
 			{#if recs === null}
-				<div class="empty">
-					Run the analysis to see split or combine recommendations for the tenant's jobs.
-				</div>
+				{#if !recError}
+					<div class="empty">
+						Run the analysis to see split or combine recommendations for the tenant's jobs.
+					</div>
+				{/if}
 			{:else if recs.length === 0}
 				<div class="empty">
 					No recommendations: the tenant's jobs do not overlap enough to split or combine.

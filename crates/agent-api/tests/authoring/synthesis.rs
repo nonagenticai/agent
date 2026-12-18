@@ -2666,6 +2666,156 @@ async fn draft_proposal_route_turn_lock_and_dedupe() {
     assert_eq!(rows_after, 1, "a busy session drafts nothing");
 }
 
+/// RM5 (direct call): draft_proposal dedupes open proposals for the same session/pair — a second
+/// create_job draft inserts no new row and returns no newly inserted proposal.
+#[tokio::test]
+async fn draft_proposal_dedupes_open_create_job_proposal() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    insert_tenant(&e.owner, tenant, &format!("S4 dedupe direct {tenant}")).await;
+    common::licence_active(&e.owner, tenant).await;
+    insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let session = insert_session_row(&e, tenant, "u-admin", "create", None).await;
+    let model = session_model(&e, tenant, session).await;
+    let t = tenant_ctx(tenant, "u-admin");
+    let first = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "Make a job",
+        &[],
+        Some(("retail", "customer_service")),
+        None,
+    )
+    .await
+    .expect("first create_job draft");
+    assert_eq!(
+        first.iter().filter(|p| p.kind == "create_job").count(),
+        1,
+        "one create_job proposal drafted"
+    );
+    let again = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "Make a job",
+        &[],
+        Some(("retail", "customer_service")),
+        None,
+    )
+    .await
+    .expect("second create_job draft");
+    assert!(
+        again.is_empty(),
+        "the second call returns no newly inserted proposals: {:?}",
+        again.iter().map(|p| p.kind.as_str()).collect::<Vec<_>>()
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_proposal WHERE session_id = $1")
+            .bind(session)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "exactly one open create_job proposal row");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authoring_proposal \
+          WHERE session_id = $1 AND kind = 'create_job' AND state = 'open'",
+    )
+    .bind(session)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(open, 1, "one open create_job proposal");
+}
+
+/// RM5 (direct call, existing job): a second draft for the same session/job inserts no duplicate
+/// open selection, knowledge_kind or journey_draft row and returns no newly inserted proposal.
+#[tokio::test]
+async fn draft_proposal_dedupes_open_existing_job_proposals() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = 'eu', languages = $3 WHERE id = $1",
+    )
+    .bind(f.tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let session = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+    let model = session_model(&e, f.tenant, session).await;
+    let t = tenant_ctx(f.tenant, "u-admin");
+    let first = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "Review the job",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("first existing-job draft");
+    assert!(
+        first.iter().any(|p| p.kind == "selection"),
+        "a selection proposal is drafted"
+    );
+    let snapshot: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT kind, target_kind, count(*) FROM authoring_proposal \
+          WHERE session_id = $1 AND state = 'open' \
+          GROUP BY kind, target_kind ORDER BY kind, target_kind",
+    )
+    .bind(session)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    let again = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "Review the job",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("second existing-job draft");
+    assert!(
+        again.is_empty(),
+        "the second call returns no newly inserted proposals: {:?}",
+        again.iter().map(|p| p.kind.as_str()).collect::<Vec<_>>()
+    );
+    let after: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT kind, target_kind, count(*) FROM authoring_proposal \
+          WHERE session_id = $1 AND state = 'open' \
+          GROUP BY kind, target_kind ORDER BY kind, target_kind",
+    )
+    .bind(session)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(after, snapshot, "no open proposal row is duplicated");
+    assert!(
+        snapshot.iter().all(|(_, _, n)| *n == 1),
+        "at most one open proposal per kind/target: {snapshot:?}"
+    );
+}
+
 /// G1: a review-scope session requires `job` (422 `job_required_for_review`) and targets it (selection,
 /// knowledge kinds, journey_draft — never create_job); a create-scope session ignores `job` and drafts
 /// create_job.
@@ -3041,6 +3191,118 @@ async fn selection_accept_refuses_stale_baseline() {
     assert_eq!(rev_after, rev_before, "no draft write on a refused accept");
     let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
         .bind(sp.id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(state, "open");
+}
+
+/// RM1 follow-up: a job_target row whose `updated_at` is NULL (present, never written) drafts a
+/// selection baseline `{"present": true, "at": null}` instead of crashing; accept succeeds 200 and
+/// saves the selection. Setting `updated_at` after a NULL-baseline draft is still refused 409
+/// `selection_changed`.
+#[tokio::test]
+async fn selection_accept_with_null_updated_at_baseline_succeeds_and_guards_change() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = 'eu', languages = $3 WHERE id = $1",
+    )
+    .bind(f.tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    // the job_target CHECK pairs updated_by/updated_at, so NULL both
+    sqlx::query("UPDATE job_target SET updated_at = NULL, updated_by = NULL WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let session = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+    let model = session_model(&e, f.tenant, session).await;
+    let t = tenant_ctx(f.tenant, "u-admin");
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted against a NULL updated_at baseline");
+    let sp = proposals
+        .iter()
+        .find(|p| p.kind == "selection")
+        .expect("selection proposal");
+    assert_eq!(
+        sp.payload["expected_updated_at"],
+        json!({"present": true, "at": null}),
+        "{}",
+        sp.payload
+    );
+    let proposed = sp.payload["selection"].clone();
+    let tok = person("u-admin", &[]);
+    let (s, b) = accept(&e, sp.id, &tok).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    let stored: Value = sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored, proposed,
+        "the accepted selection is saved to the job_target"
+    );
+
+    // a fresh NULL-baseline draft is refused 409 selection_changed once updated_at is set
+    sqlx::query("UPDATE job_target SET updated_at = NULL, updated_by = NULL WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let session2 = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+    let model2 = session_model(&e, f.tenant, session2).await;
+    let proposals2 = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model2,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("second draft against a NULL baseline");
+    let sp2 = proposals2
+        .iter()
+        .find(|p| p.kind == "selection")
+        .expect("second selection proposal");
+    assert_eq!(
+        sp2.payload["expected_updated_at"],
+        json!({"present": true, "at": null}),
+        "{}",
+        sp2.payload
+    );
+    sqlx::query(
+        "UPDATE job_target SET updated_at = now(), updated_by = 'someone_else' WHERE job_id = $1",
+    )
+    .bind(f.job.job_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = accept(&e, sp2.id, &tok).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("selection_changed"), "{b}");
+    let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
+        .bind(sp2.id)
         .fetch_one(&e.owner)
         .await
         .unwrap();
