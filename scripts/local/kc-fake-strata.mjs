@@ -80,28 +80,46 @@ createServer(async (req, res) => {
 		const store_id = field(text, 'store_id');
 		const source_id = field(text, 'source_id');
 		const out = [];
-		// index every text file part through the B8 fake's JSON ingest, so a search returns what was uploaded
+		// index every text file part through the B8 fake's JSON ingest, so a search returns what was uploaded;
+		// keep the document id B8 created for each file part (in order) for the ingest job's `document_ids`
 		const ctype = String(req.headers['content-type'] ?? '');
 		const boundary = /boundary=("?)([^";]+)\1/.exec(ctype)?.[2];
 		const parts = boundary ? text.split(`--${boundary}`) : [];
+		const docIds = [];
 		for (const part of parts) {
 			const head = /^\r?\n?Content-Disposition:[^\r\n]*name="file"[^\r\n]*filename="([^"]*)"/i.exec(part);
-			if (!head || !store_id) continue;
+			if (!head) continue;
+			let docId = null;
 			const bodyAt = part.indexOf('\r\n\r\n');
 			const content = Buffer.from(part.slice(bodyAt + 4).replace(/\r\n$/, ''), 'latin1').toString('utf8');
-			if (!content.trim() || content.includes('\u0000') || content.startsWith('%PDF')) continue;
-			await new Promise((ok) => {
-				const body = JSON.stringify({ text: content, source: head[1], title: head[1].replace(/\.[^.]+$/, ''), source_id: source_id ?? undefined });
-				const h = { ...req.headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) };
-				const u = request({ host: UP.hostname, port: UP.port, path: `/api/stores/${store_id}/documents`, method: 'POST', headers: h }, (r) => { r.resume(); r.on('end', ok); });
-				u.on('error', ok);
-				u.end(body);
-			});
+			if (store_id && content.trim() && !content.includes('\u0000') && !content.startsWith('%PDF')) {
+				docId = await new Promise((ok) => {
+					const body = JSON.stringify({ text: content, source: head[1], title: head[1].replace(/\.[^.]+$/, ''), source_id: source_id ?? undefined });
+					const h = { ...req.headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) };
+					const u = request({ host: UP.hostname, port: UP.port, path: `/api/stores/${store_id}/documents`, method: 'POST', headers: h }, (r) => {
+						const chunks = [];
+						r.on('data', (c) => chunks.push(c));
+						r.on('end', () => {
+							let id = null;
+							try {
+								const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+								if (typeof parsed?.document?.id === 'string' && /^[0-9a-f-]{36}$/i.test(parsed.document.id)) id = parsed.document.id;
+							} catch {
+								/* not JSON: fall back to a generated id */
+							}
+							ok(id);
+						});
+					});
+					u.on('error', () => ok(null));
+					u.end(body);
+				});
+			}
+			docIds.push(docId ?? randomUUID());
 		}
 		for (let i = 0; i < Math.max(files, 1); i++) {
 			const id = randomUUID();
 			const now = new Date().toISOString();
-			jobs.set(id, { id, store_id, status: 'completed', created_at: now, updated_at: now, document_ids: [randomUUID()], steps: [], meta: { source_id }, source: { kind: 'upload' }, _tenant: tenantOf(req) });
+			jobs.set(id, { id, store_id, status: 'completed', created_at: now, updated_at: now, document_ids: [docIds[i] ?? randomUUID()], steps: [], meta: { source_id }, source: { kind: 'upload' }, _tenant: tenantOf(req) });
 			out.push({ job_id: id, status: 'queued' });
 		}
 		return send(res, 202, { jobs: out });

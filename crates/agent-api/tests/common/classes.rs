@@ -275,6 +275,14 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("ucp_checkouts", Class::Protocol),
     ("ucp_orders", Class::Protocol),
     ("ucp_idempotency", Class::Protocol),
+    // 0287 (job authoring assistant): tenant-admin chat sessions, turns, doubts, artifacts,
+    // proposals and read-only portfolio recommendations
+    ("authoring_session", Class::Tenant),
+    ("authoring_turn", Class::Tenant),
+    ("authoring_question", Class::Tenant),
+    ("authoring_artifact", Class::Tenant),
+    ("authoring_proposal", Class::Tenant),
+    ("authoring_recommendation", Class::Tenant),
 ];
 
 /// The class of `table`, if listed.
