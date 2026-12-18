@@ -200,7 +200,49 @@ fn decide(
         v.stamped = false;
         return Some(v);
     }
+    if let Some(v) = external_mail_probe_refusal(op, &inst.env_map()) {
+        return Some(v);
+    }
     None
+}
+
+/// Ops that put a real message in front of a person (or file a real request) — a contract test
+/// must not target a real mailbox with them.
+fn sends_external_message(op: &ConnectorTemplateOp) -> bool {
+    op.object == "tool" && matches!(op.verb.as_str(), "ebook_request" | "early_access_request")
+}
+
+/// True for an address on an RFC 2606 reserved test domain.
+fn is_reserved_probe_email(email: &str) -> bool {
+    const RESERVED: [&str; 3] = ["example.com", "example.invalid", "example.test"];
+    let Some((_, domain)) = email.trim().rsplit_once('@') else {
+        return false;
+    };
+    let domain = domain.trim().to_ascii_lowercase();
+    RESERVED.contains(&domain.as_str())
+}
+
+/// Refuse an email-sending op whose `probe.email` is absent or a real mailbox (`not_run`).
+/// The check runs before any network call so a mis-set probe can never mail a stranger.
+fn external_mail_probe_refusal(
+    op: &ConnectorTemplateOp,
+    env_ids: &Map<String, Value>,
+) -> Option<Verdict> {
+    if !sends_external_message(op) {
+        return None;
+    }
+    let email = env_ids
+        .get("probe.email")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if is_reserved_probe_email(email) {
+        return None;
+    }
+    Some(Verdict::new(
+        "not_run",
+        Some("probe_email_not_reserved"),
+        "This op sends a real message or files a real request. Set env id \u{201c}probe.email\u{201d} to a reserved test domain (@example.com, @example.invalid or @example.test), then run again.",
+    ))
 }
 
 /// The canonical inputs of `op` from the instance env ids (`probe.<field>`); `Err` names the missing env id.
@@ -779,6 +821,28 @@ mod tests {
         );
         let got = probe_inputs(&write, &env).unwrap();
         assert!(got["subject"].as_str().unwrap().starts_with(TEST_TAG));
+    }
+
+    #[test]
+    fn email_sending_tools_need_a_reserved_probe_email() {
+        let mut mail = op(SideEffect::W, "/mcp", r#"{"email":"{{canonical.email}}"}"#);
+        mail.object = "tool".into();
+        mail.verb = "ebook_request".into();
+        let real: Map<String, Value> =
+            serde_json::from_value(json!({"probe.email": "someone@gmail.com"})).unwrap();
+        let refused =
+            external_mail_probe_refusal(&mail, &real).expect("real mailbox must be refused");
+        assert_eq!(refused.outcome, "not_run");
+        assert_eq!(refused.code.as_deref(), Some("probe_email_not_reserved"));
+        let missing: Map<String, Value> = Map::new();
+        assert!(external_mail_probe_refusal(&mail, &missing).is_some());
+        let probe: Map<String, Value> =
+            serde_json::from_value(json!({"probe.email": "contract-probe@example.com"})).unwrap();
+        assert!(external_mail_probe_refusal(&mail, &probe).is_none());
+        // A non-mail tool is unaffected by probe.email.
+        let mut lead = mail.clone();
+        lead.verb = "crm_capture_lead".into();
+        assert!(external_mail_probe_refusal(&lead, &real).is_none());
     }
 
     #[test]
