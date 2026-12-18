@@ -138,7 +138,8 @@ proposal names it as waived — never silently dropped.
 (`types::Suggestion`); accepting calls the ordinary D54 handler.
 
 (e) **Portfolio analysis: split or combine.** Read-only over the tenant's own non-archived jobs: selections,
-knowledge kinds, gates, toolsets, procedures, compiled activities/objects, channels, live volume. Signals:
+knowledge kinds, gates, toolsets, procedures, compiled activities/objects, channels, activity volume (the
+`agent_case` count per job; §3 correction 7). Signals:
 `combine` (overlapping departments + shared activities/objects), `split` (one job spanning distinct journeys),
 `unbound_knowledge` (required kind no store satisfies), `low_volume_duplicate`. Output is a recommendation
 card, never an action.
@@ -151,9 +152,10 @@ card, never an action.
   csv, json, xml, png, jpg, jpeg, tif, tiff, webp, bmp.
 - **7 media types recorded `queued`, no ingest job**: mp3, wav, flac, ogg, m4a, mp4, webm (audio/video need an
   OCR/vision/transcribe slot; scheduled GPU work is forbidden, D82). The assistant says so in the turn.
-- Inline uploads go to the session's tenant leaf store (`knowledge_store` leaf, bound via the existing outbox
-  `store_ensure`; unbound → 409 `store_not_bound`) through `strata/ingest.rs::create_multipart`. Status and
-  passages are refreshed lazily on read (`ingest::get`, `strata/rag.rs` document detail); no background worker.
+- Inline uploads go to the session's tenant leaf store (`knowledge_store` leaf); the first inline upload binds
+  the leaf synchronously (`authoring/ingest.rs::bind_leaf_store`; strata failure answers 503 and writes no
+  artifact) and the file is sent through `strata/ingest.rs::create_multipart`. Status and passages are refreshed
+  lazily on read (`ingest::get`, `strata/rag.rs` document detail); no background worker.
 - The existing 7-type upload route and the attachment allowlist are unchanged.
 
 ### 5.4 Data model (migration `0287_job_authoring_assistant.sql`)
@@ -300,7 +302,7 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Criterion | Evidence |
 |---|---|
-| Independent | New area + new tables (0287); no existing handler's behaviour changes. |
+| Independent | New area + new tables (0287); the only existing-handler output change is `sources[authoring]` in the tenant usage report (kept out of conversation/staff-chat totals). |
 | Negotiable | Draft open questions resolved as §5.7 decisions; file split and autonomy are adjustable without redesign. |
 | Valuable | Removes the taxonomy prerequisite from tenant onboarding; owner's stated problem. |
 | Estimable | Reuses provider resolution, generator prompt contract, D54 handlers, SSE; new surface is 6 tables, 9 routes, 1 web area. |
@@ -309,18 +311,25 @@ Scenario: the analysis is read-only across every job of the tenant
 
 ## 8. Definition of Done (one row per scenario; filled as evidence lands)
 
-| Scenario | Test | Command | Result |
+| Scenario | Test (`crates/agent-api/tests/authoring/`) | Command | Result |
 |---|---|---|---|
-| ja-scope.1 | `crates/agent-api/tests/authoring/session.rs` | Session 2 compile (below) | passed |
-| ja-doubt.1 | `crates/agent-api/tests/authoring/session.rs` | Session 2 compile | passed |
-| ja-doubt.2 | `crates/agent-api/tests/authoring/session.rs` | Session 2 compile | passed |
-| ja-files.1 | `crates/agent-api/tests/authoring/files.rs` | Session 2 compile | passed |
-| ja-files.2 | `crates/agent-api/tests/authoring/files.rs` | Session 2 compile | passed |
-| ja-files.3 | `crates/agent-api/tests/authoring/classify.rs`, `session.rs` | Session 3 compile | passed |
-| ja-reuse.1 | `crates/agent-api/tests/authoring/synthesis.rs` | Session 2 compile | passed |
-| ja-write.1 | `crates/agent-api/tests/authoring/synthesis.rs` | Session 2 compile | passed |
-| ja-portfolio.1 | `crates/agent-api/tests/authoring/portfolio.rs` | Session 2 compile | passed |
-| ja-portfolio.2 | `crates/agent-api/tests/authoring/portfolio.rs` | Session 2 compile | passed |
+| ja-scope.1 | `session.rs::ja_scope_1_ranked_candidates_with_evidence_and_no_write` | Session 6 `all-tests authoring` (merged HEAD `fdd3e90b`) | passed |
+| ja-doubt.1 | `session.rs::ja_doubt_1_blocking_question_prevents_complete` | Session 6 `all-tests authoring` | passed |
+| ja-doubt.2 | `session.rs::ja_doubt_2_waive_is_recorded` | Session 6 `all-tests authoring` | passed |
+| ja-files.1 | `files.rs::ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses` | Session 6 `all-tests authoring` | passed |
+| ja-files.2 | `files.rs::ja_files_2_mp3_queued_not_ingested` | Session 6 `all-tests authoring` | passed |
+| ja-files.3 | `classify.rs::ja_files_3_document_instructions_are_not_followed`, `session.rs::ja_files_3_engine_document_fence_and_tool_injection` | Session 6 `all-tests authoring` | passed |
+| ja-reuse.1 | `synthesis.rs::ja_reuse_1_platform_material_from_department` | Session 6 `all-tests authoring` | passed |
+| ja-write.1 | `synthesis.rs::ja_write_1_accept_selection_writes_once_audited`, `synthesis.rs::ja_write_create_job_accept_applies_full_selection` | Session 6 `all-tests authoring` | passed |
+| ja-portfolio.1 | `portfolio.rs::ja_portfolio_1_overlapping_jobs_combine_recommendation` | Session 6 `all-tests authoring` | passed |
+| ja-portfolio.2 | `portfolio.rs::ja_portfolio_2_analysis_is_read_only` | Session 6 `all-tests authoring` | passed |
+
+Session 6 command (one local compile at merged HEAD `fdd3e90b`: `cargo-guard.py build --locked -p agent-api
+--bins --tests`, exit 0; frozen `target/local/bins-ja-fdd3e90b` with `SOURCE_SHA=fdd3e90b` and `all-tests`;
+fresh Postgres 19 + Redis, `TEST_DATABASE_URL`/`REDIS_URL`):
+`all-tests authoring --test-threads=4` → **44 passed; 0 failed; 2642 filtered out** (33.8 s). All ten `@verify`
+scenarios pass on the merged tree (the test bodies last changed in Session 4, where the same filter was
+**44 passed; 0 failed**).
 
 Session 2 command (one local compile, `cargo-guard.py`, fresh Postgres 19 + Redis, 2026-12-18):
 `cargo-guard.py test -p agent-api --test all authoring --locked -- --test-threads=4` →
@@ -370,9 +379,10 @@ the assembled branch; fixes committed at `cbd4ab50`:
 - web: Accept disabled while the proposal has open blocking questions (ids shown on the card),
   `journey_draft` shows no Accept button, portfolio analysis errors render the Callout
   (`guardOutcome`), a failed upload reloads the view, accept response type corrected.
-- `tests/b4/migration_order.rs`: `285` added to `B4_HIGH` (0287 alters 0064/0233's `usage_event`, so
-  in the simulated production order it applies after B4's migrations). **Edited after this
-  session's compile; verified by the Session 5 compile.**
+- `tests/b4/migration_order.rs`: the authoring migration's version added to `B4_HIGH` (0287 — then
+  0285, renumbered on the Session 6 merge because main took 0285/0286 — alters 0064/0233's
+  `usage_event`, so in the simulated production order it applies after B4's migrations). **Edited
+  after this session's compile; verified by the Session 5 and Session 6 compiles.**
 
 Session 4 command (one local compile, `cargo-guard.py`, fresh Postgres 19 + Redis, 2026-12-18):
 `cargo-guard.py test -p agent-api --test all authoring --locked -- --test-threads=4` →
@@ -384,10 +394,11 @@ Regression filters from the same built binary (no second compile): `jobs::`, `re
 **527 passed; 5 failed**. Four `b3::sources::*` failed with
 `could not resize shared memory segment ... No space left on device` (Docker `/dev/shm` exhausted
 under 4-thread database churn); re-run serially from the same binary they passed (4/4 in 17 s). The
-fifth is `b4::migration_order::b4_applied_after_0122_and_fresh_order` (genuine: 285 was missing from
-`B4_HIGH`, fixed above, awaiting compile). Also green: static gate (fmt, ast-grep, sqlcheck 4268
+fifth is `b4::migration_order::b4_applied_after_0122_and_fresh_order` (genuine: the authoring
+migration version — then 0285, now 0287 — was missing from `B4_HIGH`; fixed above and verified by
+the Session 5 and Session 6 compiles). Also green: static gate (fmt, ast-grep, sqlcheck 4268
 prepared / 0 failed), `cargo metadata --locked`, web `format:check` / `ci:verify` (0 errors) /
-`npm test` 454/454. Nothing pushed.
+`npm test` 454/454 at that time (517/517 after merging main in Session 6). Nothing pushed.
 
 Session 5 (2026-12-18) — live browser acceptance on the real local platform stack (nothing pushed):
 - One local compile: `cargo-guard.py build --locked -p agent-api --bins --tests` (4m 38s, exit 0);
@@ -418,6 +429,43 @@ Session 5 (2026-12-18) — live browser acceptance on the real local platform st
   `rule-authoring.spec.ts` (strict-mode locator: combobox + listbox share the label) — untouched
   by this branch, pre-existing on main. Web `format:check`, `ci:verify` (0 errors), `npm test`
   454/454 green.
+
+Session 6 (2026-12-18) — merged `origin/main` (`c98f2589`) into the lane and re-validated at the
+merged HEAD `fdd3e90b` (nothing pushed):
+- Merge: one conflict resolved in `web/tests/unit/coverage.test.ts` (keep main's J27 Surface templates
+  page id and this lane's `admin-assistant`; `PAGE_IDS` is 68); auto-merged `pages.ts`,
+  `routes.ts`, `guard.test.ts`, `tests/roles.rs` kept both sides. Main took migration numbers 0285
+  (`test_case_delete`) and 0286 (`procedure_history_update`), so the authoring migration was
+  renumbered `0285_job_authoring_assistant.sql` → `0287_job_authoring_assistant.sql` and
+  `tests/b4/migration_order.rs` `B4_HIGH` now carries `287`.
+- One local compile: `cargo-guard.py build --locked -p agent-api --bins --tests` (exit 0, 6m18s);
+  frozen `target/local/bins-ja-fdd3e90b` (`SOURCE_SHA=fdd3e90b`; five bins + `all-tests`).
+- Tests from the frozen `all-tests` binary, fresh Postgres 19 + Redis on loopback:
+  `authoring` **44 passed; 0 failed** (2642 filtered out); regression filters **all green**:
+  `roles` 28, `migration_order` 15, `schema` 107, `design_antidrift` 3, `jobs::` 31, `b4::usage` 7,
+  `release_target::` 11, `knowledge_kinds` 34 (236 passed; 0 failed).
+- Live browser acceptance on the merged tree with the frozen bins, fresh journey
+  (`PS_DB_SUFFIX=_e2e PORT_BASE=200 scripts/local/web-e2e.sh --bin <frozen> 'e2e/authoring\.spec\.ts$' --project=desktop`):
+  **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (0 console errors). The spec was tightened:
+  the waiver response must carry `question.state`, the accept summary must carry `key` + `label`,
+  and the portfolio response must include `combine` (≥2 job ids, evidence) and
+  `low_volume_duplicate` — asserted on the API body and on the rendered cards (`Combine`,
+  `Low-volume duplicate`).
+- Gates: web `format:check`, `ci:verify` (1159 files, 0 errors/0 warnings), `npm test` **517/517**
+  (main's new tests + this lane's); static gate rustfmt + ast-grep + sqlcheck **4275 prepared,
+  0 failed, 31 allowlisted**; `cargo metadata --locked` ok.
+- Two read-only final audits (Rust/security; spec/DoD/web) — PASS-WITH-NOTES.
+  **One important finding fixed after this session's compile (uncompiled, awaits Session 7):**
+  tool results echo document passages/file names (`classify_industry` evidence, proposals,
+  `read_knowledge`), so `engine.rs::tool_result_message` now wraps every result in a
+  `<<<tool_result` / `tool_result>>>` fence and neutralises `tool_result`, `untrusted_documents`
+  and `untrusted_data_` in any casing inside the result; `AUTHORING_SYSTEM.md` documents the
+  fence; new test `engine_tool_result_echoing_a_document_is_fenced` in
+  `tests/authoring/session.rs`. Static gate re-run green; the frozen bins/live spec above predate
+  this Rust edit. Minor audit notes recorded, not changed: no negative 415 test for a disallowed
+  extension/21-7-28 split; full turn history re-sent every round (bounded per message); two
+  concurrent POSTs can race on "latest admin message"; recommendation key uses ordered job ids;
+  `GET` session/list remain tenant-member readable per §5.5.
 
 ## 9. Out of scope
 

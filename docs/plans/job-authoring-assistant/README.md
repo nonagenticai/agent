@@ -91,6 +91,24 @@ proposal calls the ordinary D54 handlers.
   `format:check` / `ci:verify` (0 errors) / `npm test` 454/454 green. Pre-existing main failure
   noted, not ours: `rule-authoring.spec.ts` strict-mode locator (combobox + listbox share the
   label). Nothing pushed; push/preflight/PR awaits the owner's approval.
+- 2026-12-18 Session 6 (local only, merged HEAD `fdd3e90b`): merged `origin/main` (`c98f2589`, 10
+  commits); resolved the single conflict in `web/tests/unit/coverage.test.ts` (both J27 Surface
+  templates and `admin-assistant`, `PAGE_IDS` 68); renumbered the authoring migration 0285 → 0287
+  because main took 0285 (`test_case_delete`) and 0286 (`procedure_history_update`), and updated
+  `B4_HIGH` to 287. One local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`,
+  exit 0) → frozen `target/local/bins-ja-fdd3e90b` (`SOURCE_SHA=fdd3e90b`, five bins + `all-tests`).
+  From the frozen test binary (fresh Postgres 19 + Redis): `authoring` **44 passed; 0 failed**;
+  regression filters `roles` 28, `migration_order` 15, `schema` 107, `design_antidrift` 3,
+  `jobs::` 31, `b4::usage` 7, `release_target::` 11, `knowledge_kinds` 34 — **236 passed, 0
+  failed**. Live acceptance on the merged tree with a fresh journey: smoke 7/7, `authoring.spec.ts`
+  1 passed (spec tightened: waiver/accept response fields + portfolio `combine`/`low_volume_duplicate`
+  kinds and rendered cards). Web `format:check` / `ci:verify` (0 errors) / `npm test` **517/517**;
+  static gate 4275 prepared / 0 failed / 31 allowlisted; `cargo metadata --locked` ok.
+  Two read-only final audits: PASS-WITH-NOTES. Their one important finding is fixed **after** the
+  compile (uncompiled; awaits Session 7): tool results now carry a `<<<tool_result`/`tool_result>>>`
+  fence with fence-marker neutralisation (`engine.rs::tool_result_message`, prompt note, new test
+  `engine_tool_result_echoing_a_document_is_fenced`); static gate re-run green. Minor notes recorded
+  in DESIGN §8. Nothing pushed; push/preflight/PR awaits the owner's approval.
 
 ## Decision notes
 

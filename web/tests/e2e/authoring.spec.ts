@@ -148,7 +148,7 @@ test.describe('job authoring assistant', () => {
 			),
 			'waive question',
 		);
-		expect(waived.question?.state ?? waived.state, 'question waived').toBe('waived');
+		expect(waived.question?.state, 'question waived').toBe('waived');
 		await expect(page.getByTestId('authoring-questions')).toContainText('waived');
 
 		// ---- ask the assistant to draft the job proposal
@@ -177,7 +177,8 @@ test.describe('job authoring assistant', () => {
 			'accept proposal',
 		);
 		expect(accepted.proposal?.state, 'proposal accepted').toBe('accepted');
-		expect(accepted.job?.id ?? accepted.job?.key, 'job summary returned').toBeTruthy();
+		expect(accepted.job?.key, 'job summary key returned').toBeTruthy();
+		expect(accepted.job?.label, 'job summary label returned').toBeTruthy();
 		expect(accepted.draft_ledger_id, 'ledger row written').toBeTruthy();
 		await expect(page.getByTestId('authoring-proposals')).toContainText('accepted');
 
@@ -200,11 +201,17 @@ test.describe('job authoring assistant', () => {
 			'analyse portfolio',
 		);
 		expect(Array.isArray(analysis.recommendations), 'recommendations list').toBe(true);
-		if (analysis.recommendations.length > 0) {
-			await expect(page.getByTestId('authoring-recommendations')).toBeVisible();
-		} else {
-			await expect(page.getByText('No recommendations:')).toBeVisible();
-		}
+		const kinds = (analysis.recommendations as any[]).map((r) => r.kind);
+		// The smoke job and the accepted job overlap on department/activities: both signals are deterministic.
+		expect(kinds, 'recommendation kinds').toEqual(
+			expect.arrayContaining(['combine', 'low_volume_duplicate']),
+		);
+		const combine = (analysis.recommendations as any[]).find((r) => r.kind === 'combine');
+		expect(combine?.job_ids?.length, 'combine names both jobs').toBeGreaterThanOrEqual(2);
+		expect(combine?.evidence, 'combine carries evidence').toBeTruthy();
+		await expect(page.getByTestId('authoring-recommendations')).toBeVisible();
+		await expect(page.getByTestId('authoring-recommendations')).toContainText('Combine');
+		await expect(page.getByTestId('authoring-recommendations')).toContainText('Low-volume duplicate');
 
 		expect(errors, 'browser console errors').toEqual([]);
 		expect(J().tenant, 'journey tenant still present').toBeTruthy();
