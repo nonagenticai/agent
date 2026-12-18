@@ -1,5 +1,5 @@
 //! Integration test harness, after care-bus-agents@45ee128 `crates/carebus-api/tests/common/mod.rs`: ONE
-//! Postgres 18 container per test binary (memory: rust-tests-one-container-per-binary), a fresh database per
+//! Postgres 19 container per test binary (memory: rust-tests-one-container-per-binary), a fresh database per
 //! test, migrated by `state::build` exactly as production does, served through the RLS runtime role `agent_app`.
 //! No seed data exists in the migrations: tests create the tenants and users they need through the owner pool.
 #![allow(dead_code)]
@@ -268,7 +268,7 @@ fn with_db_name(url: &str, name: &str) -> String {
     }
 }
 
-/// One server per test binary: `TEST_DATABASE_URL` when set, otherwise a single throwaway Postgres 18 from the
+/// One server per test binary: `TEST_DATABASE_URL` when set, otherwise a single throwaway Postgres 19 from the
 /// registry (`TEST_PG_REGISTRY`, default `library`). The container
 /// lives in a static, so it is removed by an `atexit` hook when the test process exits.
 struct Server {
@@ -301,7 +301,7 @@ async fn start_container() -> (String, ContainerAsync<Postgres>) {
     for attempt in 1..=3 {
         match Postgres::default()
             .with_name(&image)
-            .with_tag("18-alpine")
+            .with_tag("19-alpine")
             // Parallel migrations use PostgreSQL dynamic shared memory; Docker's default 64 MiB is too small
             // for the full B4 suite. This is a limit, allocated only as the server needs it.
             .with_shm_size(1024 * 1024 * 1024)

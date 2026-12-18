@@ -77,7 +77,7 @@
 							{s.label}{#if s.turns !== null}<span class="cell-sub">{fmt.n(s.turns)} turns</span>{:else}<span
 									class="cell-sub"
 								>
-									activity generator · no turns
+									{s.key === 'generator' ? 'activity generator · no turns' : 'tenant usage · no turns'}
 								</span>{/if}
 						</td>
 						<td class="r mono">{fmt.k(s.tokens)}</td>
