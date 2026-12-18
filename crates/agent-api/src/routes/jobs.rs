@@ -674,7 +674,7 @@ async fn create_blank(
 /// The blank-job write shared by `POST /api/jobs` and the authoring proposal accept: runs inside the caller's
 /// transaction `tx` (tenant-scoped; the caller commits) and returns the created job row.
 pub(crate) async fn create_blank_core(
-    mut tx: &mut PgConnection,
+    tx: &mut PgConnection,
     st: &AppState,
     t: &crate::tenancy::TenantCtx,
     b: CreateBlank,
@@ -713,18 +713,18 @@ pub(crate) async fn create_blank_core(
     templates::hierarchy_refusal(&sel)?;
     let mut families = vec!["base".to_string(), format!("industry/{industry}")];
     families.extend(b.departments.iter().cloned());
-    let pins = newest_pins(&mut tx, &families).await?;
+    let pins = newest_pins(&mut *tx, &families).await?;
     // an explicit region must be known; the company's region applies when the platform knows it (D124.3)
     match b.region {
         Some(r) => {
             sel.region = Some(r);
-            templates::region_refusal(&mut tx, &sel).await?;
+            templates::region_refusal(&mut *tx, &sel).await?;
         }
         None => {
             if let Some(r) = company_region {
                 let mut with = sel.clone();
                 with.region = Some(r);
-                match templates::region_refusal(&mut tx, &with).await {
+                match templates::region_refusal(&mut *tx, &with).await {
                     Ok(()) => sel = with,
                     Err(ApiError::Detailed { .. }) => {}
                     Err(e) => return Err(e),
@@ -732,10 +732,10 @@ pub(crate) async fn create_blank_core(
             }
         }
     }
-    sel.profile = Some(resolve_profile(&mut tx, &industry, b.profile.as_deref()).await?);
-    let languages = job_languages(&mut tx, t.tenant, b.languages).await?;
+    sel.profile = Some(resolve_profile(&mut *tx, &industry, b.profile.as_deref()).await?);
+    let languages = job_languages(&mut *tx, t.tenant, b.languages).await?;
     // D116: also pin what the departments compose on (base_dept/<d>), or the job's design never compiles
-    let pins = templates::complete_pins(&mut tx, pins, &sel).await?;
+    let pins = templates::complete_pins(&mut *tx, pins, &sel).await?;
     templates::template_refusal(&sel, &pins)?;
     let actor = t.actor();
     let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -767,7 +767,7 @@ pub(crate) async fn create_blank_core(
     .bind(&industry)
     .execute(&mut *tx)
     .await?;
-    jobs::on_job_created(&mut tx, &row, &actor, &st.design, Some(sel)).await?;
+    jobs::on_job_created(&mut *tx, &row, &actor, &st.design, Some(sel)).await?;
     Ok(row)
 }
 

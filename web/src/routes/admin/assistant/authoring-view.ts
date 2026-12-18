@@ -14,9 +14,9 @@ import type { Role } from '$lib/api/types/core';
 /** Chip colour variants (`Chip.svelte`). */
 type Variant = 'ok' | 'warn' | 'err' | 'muted' | 'accent' | 'cust' | 'work' | 'tool' | 'dead';
 
-/** What a queued media upload means (DESIGN.md §5.3): recorded as queued, not stored; readable once a slot exists. */
+/** What a queued media upload means (DESIGN.md §5.3): recorded as queued only — no bytes are kept and it is not readable yet. */
 export const QUEUED_NOTICE =
-	'Audio and video files are recorded as queued: they wait for an OCR, vision or transcribe slot before the assistant can read them, and the file bytes are not kept or ingested yet.';
+	'Audio and video files are recorded as queued only: their file bytes are not kept or ingested yet, and the assistant cannot read them.';
 
 export const SCOPE_LABEL: Record<string, string> = { create: 'New job', review: 'Review jobs' };
 export const PROPOSAL_KIND_LABEL: Record<string, string> = {

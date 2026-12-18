@@ -376,9 +376,23 @@ function jaAnswerFrom(text) {
 	return m[1].replace(/^[\s"'`]+/, '').replace(/[\s"'`.!?]+$/, '').trim();
 }
 
-/** The existing job named in the admin's message from a read_job result, else the first job. */
-function jaJobFromRead(data, adminText) {
-	const jobs = Array.isArray(data?.jobs) ? data.jobs : Array.isArray(data) ? data : [];
+/**
+ * The existing job named in the admin's message from a read_job result, else the first job.
+ * A tool result truncated at the server's character cap is not valid JSON: recover the job keys
+ * from the raw text (`"key":"..."` / `"key": "..."`) so a review still targets a real job.
+ */
+function jaJobFromRead(data, adminText, raw = '') {
+	let jobs = Array.isArray(data?.jobs) ? data.jobs : Array.isArray(data) ? data : [];
+	if (!jobs.length && raw) {
+		const text = String(raw);
+		const found = [];
+		const re = /"key"\s*:\s*"([^"]+)"/g;
+		let m;
+		while ((m = re.exec(text))) {
+			if (m[1].trim()) found.push({ key: m[1].trim() });
+		}
+		jobs = found;
+	}
 	if (!jobs.length) return null;
 	const lower = String(adminText ?? '').toLowerCase();
 	const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -503,7 +517,7 @@ function jaEngine(body) {
 			return shape(`I could not draft the job proposals (${why}).`, [], false);
 		}
 		if (readOk) {
-			const job = jaJobFromRead(readOk.data, lastAdmin);
+			const job = jaJobFromRead(readOk.data, lastAdmin, readOk.raw);
 			if (!job || typeof job.key !== 'string' || !job.key.trim()) {
 				return shape('I could not find an active job to review in this tenant.', [], false);
 			}
@@ -516,7 +530,11 @@ function jaEngine(body) {
 		if (failedTool('read_job')) {
 			return shape('I could not read the tenant jobs just now; please try again.', [], false);
 		}
-		return shape('Reading the tenant jobs.', [{ tool: 'read_job', args: {} }], false);
+		// Name the job in read_job when the admin's message does: the result stays under the server's
+		// character cap even with many tenant jobs.
+		const namedJob = /\bjob\s+([a-z][a-z0-9_]{1,62})\b/i.exec(lastAdmin);
+		const readArgs = namedJob ? { job: namedJob[1] } : {};
+		return shape('Reading the tenant jobs.', [{ tool: 'read_job', args: readArgs }], false);
 	}
 
 	if (okTool('classify_industry')) {

@@ -1,6 +1,7 @@
 // The `AuthoringApi` contract: the Job Authoring Assistant routes (docs/plans/job-authoring-assistant/DESIGN.md §5.5).
-// Reads are open to any tenant member; creating a session, messaging, uploading, answering, accepting and the
-// portfolio analysis need tenant_admin. Accepting a proposal writes through the ordinary job-configuration handler.
+// Reads are open to any tenant member; creating a session, messaging, uploading, answering and the portfolio
+// analysis need tenant_admin. Accepting a proposal needs the role that owns its kind (tenant_admin implies it) and
+// writes through the ordinary job-configuration handler.
 import type {
 	AcceptAuthoringProposalResponse,
 	AnswerAuthoringQuestionInput,

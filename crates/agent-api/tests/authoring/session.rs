@@ -2219,7 +2219,7 @@ async fn answer_question_tool_refuses_string_waive_and_keeps_question_asked() {
         }));
     }
     let (s, b) = w
-        .send_message(&id, "skip that question please", vec![])
+        .send_message(&id, "Please skip it, that question is not needed.", vec![])
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let question = b["session"]["questions"]
@@ -2297,7 +2297,13 @@ async fn answer_question_refuses_same_turn_questions_and_attachments_only_turns(
     ];
     let w = world(engine, vec![]).await;
     let id = w.create_session("Self answer", "create").await;
-    let (s, b) = w.send_message(&id, "we run an online shop", vec![]).await;
+    let (s, b) = w
+        .send_message(
+            &id,
+            "we run an online shop with a customer service team",
+            vec![],
+        )
+        .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let calls = b["turn"]["tool_calls"].as_array().expect("tool_calls");
     assert_eq!(calls.len(), 1, "{calls:?}");
@@ -2413,7 +2419,7 @@ async fn answer_question_tool_negatives_leave_rows_unchanged() {
             "complete": false
         }));
     }
-    let (s, b) = w.send_message(&id, "try these answers", vec![]).await;
+    let (s, b) = w.send_message(&id, "try these exact answers", vec![]).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let calls = b["turn"]["tool_calls"]
         .as_array()
@@ -2489,6 +2495,134 @@ async fn answer_question_tool_negatives_leave_rows_unchanged() {
             && round2.contains("question_id must be a valid uuid")
             && round2.contains("authoring_question_not_found"),
         "the refusal reasons reach the model: {round2}"
+    );
+}
+
+/// E1 (provenance): `answer_question` only records an answer the admin actually gave in the
+/// current chat message (under normalisation). A tool answer absent from the admin's message is
+/// refused, the question stays `asked` with no answer/answered_by/answered_at, and the still-open
+/// blocking question blocks the proposal's accept.
+#[tokio::test]
+async fn answer_question_requires_the_answer_to_come_from_the_admin_message() {
+    let prompt = "Which department handles refunds?";
+    let w = world(vec![], vec![candidate_answer()]).await;
+    let id = w.create_session("Answer provenance", "create").await;
+    let qid = insert_question_row(&w, &id, "department", prompt, true).await;
+    {
+        let mut engine = w.fake.engine.lock().unwrap();
+        engine.push_back(json!({
+            "reply": "",
+            "tool_calls": [
+                {"tool": "draft_job_proposal", "args": {}},
+                {
+                    "tool": "answer_question",
+                    "args": {
+                        "question_id": qid.to_string(),
+                        "answer": "Billing handles refunds."
+                    }
+                }
+            ],
+            "questions": [],
+            "complete": false
+        }));
+        engine.push_back(json!({
+            "reply": "I could not record that answer.",
+            "tool_calls": [],
+            "questions": [],
+            "complete": false
+        }));
+    }
+    let (s, b) = w
+        .send_message(&id, "Please look at the attached document.", vec![])
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let calls = b["turn"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    let call = calls
+        .iter()
+        .find(|c| c["tool"] == json!("answer_question"))
+        .expect("answer_question tool record");
+    assert_eq!(call["status"], json!("refused"), "{call}");
+    assert!(
+        call["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not in the admin's message"),
+        "the refusal names the admin's message: {call}"
+    );
+
+    let question = b["session"]["questions"]
+        .as_array()
+        .expect("questions")
+        .iter()
+        .find(|q| q["id"] == json!(qid))
+        .expect("question in view")
+        .clone();
+    assert_eq!(question["state"], json!("asked"), "{question}");
+    assert!(question["answer"].is_null(), "{question}");
+    assert!(question["answered_by"].is_null(), "{question}");
+    assert!(question["answered_at"].is_null(), "{question}");
+    assert_eq!(
+        b["session"]["open_question_ids"],
+        json!([qid.to_string()]),
+        "{}",
+        b["session"]
+    );
+    assert_eq!(b["session"]["complete"], json!(false), "{}", b["session"]);
+
+    let (state, answer, by, at): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) = sqlx::query_as(
+        "SELECT state, answer, answered_by, answered_at FROM authoring_question WHERE id = $1",
+    )
+    .bind(qid)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "asked");
+    assert!(answer.is_none(), "{answer:?}");
+    assert!(by.is_none(), "{by:?}");
+    assert!(at.is_none(), "{at:?}");
+
+    let proposal = &b["session"]["proposals"][0];
+    assert_eq!(
+        proposal["open_question_ids"],
+        json!([qid.to_string()]),
+        "the proposal still names the open blocking question: {proposal}"
+    );
+    let proposal_id = proposal["id"].as_str().expect("proposal id").to_string();
+    let (s, denied) = common::send(
+        &w.app,
+        common::json(
+            "POST",
+            &format!("/api/authoring/proposals/{proposal_id}/accept"),
+            Some(&w.admin),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error"]["code"], json!("open_questions"), "{denied}");
+
+    // The refusal envelope reaches the model in round 2.
+    let seen = w.fake.seen.lock().unwrap().clone();
+    let engines = engine_requests(&seen);
+    assert_eq!(engines.len(), 2, "two engine rounds");
+    let round2 = engines[1]["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        round2.contains("TOOL RESULT for answer_question") && round2.contains("refused"),
+        "the refusal envelope reaches the model: {round2}"
     );
 }
 

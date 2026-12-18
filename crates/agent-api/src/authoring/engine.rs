@@ -809,6 +809,16 @@ async fn execute_tool(
     }
 }
 
+/// Normalise text for answer-provenance comparison: lowercase, replace every non-alphanumeric
+/// character with a space, collapse whitespace and trim.
+fn normalize_provenance(text: &str) -> String {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `answer_question {question_id?, prompt?, answer?}`: record the admin's answer to one of this
 /// session's doubts from the admin's chat reply. The target is named by `question_id` (malformed →
 /// refused; another session's or an unknown id → `authoring_question_not_found`) or by its exact
@@ -940,6 +950,19 @@ async fn answer_question(
             }
             Err(e) => return tool_error(TOOL, args, e),
         }
+    }
+    // Provenance: the recorded answer must be the admin's own words from this turn's message.
+    // Checked after target/answer validation so the existing refusals keep their precedence.
+    let answer_text = answer.as_deref().unwrap_or("");
+    let norm_answer = normalize_provenance(answer_text);
+    let norm_admin = normalize_provenance(admin_text);
+    // Whole-word containment: "no" must not match inside "know".
+    if norm_answer.is_empty() || !format!(" {norm_admin} ").contains(&format!(" {norm_answer} ")) {
+        return refused(
+            TOOL,
+            args,
+            "the answer text is not in the admin's message; only record the admin's own words",
+        );
     }
     if let Err(e) = store::touch_turn(&mut tx, session_id, turn_token).await {
         return tool_error(TOOL, args, e);

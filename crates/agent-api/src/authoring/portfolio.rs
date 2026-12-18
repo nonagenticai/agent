@@ -371,9 +371,8 @@ pub async fn analyse(
     let mut recs: Vec<NewRec> = Vec::new();
 
     // ---- combine + low_volume_duplicate (pairs) ----
-    for i in 0..jobs.len() {
-        for j in (i + 1)..jobs.len() {
-            let (a, b) = (&jobs[i], &jobs[j]);
+    for (i, a) in jobs.iter().enumerate() {
+        for b in &jobs[i + 1..] {
             let shared_departments: Vec<String> = a
                 .departments
                 .intersection(&b.departments)

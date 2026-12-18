@@ -383,10 +383,9 @@ async fn ja_portfolio_1_overlapping_jobs_combine_recommendation() {
         .as_array()
         .expect("evidence.shared_activities array");
     assert!(!shared.is_empty(), "{rec}");
-    let shared_names: Vec<&str> = shared.iter().filter_map(Value::as_str).collect();
     for (key, _, _) in SHARED_ACTIVITIES {
         assert!(
-            shared_names.contains(&key),
+            shared.iter().filter_map(Value::as_str).any(|s| s == key),
             "expected shared activity {key} in {shared:?}"
         );
     }
@@ -982,7 +981,7 @@ async fn combine_uses_five_shared_and_jaccard_overlap_threshold() {
     let t = tenant(&e).await;
     let job_a = create_job(&e, t, "job_a", "Job A").await;
     let job_b = create_job(&e, t, "job_b", "Job B").await;
-    for &(key, label, object) in FIVE_SHARED.iter() {
+    for &(key, label, object) in &FIVE_SHARED {
         add_activity_overlay(&e, t, job_a, key, "support", label, object).await;
         add_activity_overlay(&e, t, job_b, key, "support", label, object).await;
     }
@@ -1108,7 +1107,7 @@ async fn disjoint_departments_never_combine() {
     let t = tenant(&e).await;
     let job_a = create_job(&e, t, "job_a", "Job A").await;
     let job_b = create_job(&e, t, "job_b", "Job B").await;
-    for &(key, label, object) in FIVE_SHARED.iter() {
+    for &(key, label, object) in &FIVE_SHARED {
         add_activity_overlay(&e, t, job_a, key, "support", label, object).await;
         add_activity_overlay(&e, t, job_b, key, "support", label, object).await;
     }

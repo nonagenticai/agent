@@ -105,7 +105,7 @@
 				label="LLM tokens"
 				value={fmt.k(r.totals.tokens)}
 				delta={delta(r.totals.tokens, r.previous?.tokens)}
-				note={`${fmt.n(r.totals.tokens)} tokens`}
+				note={`${fmt.n(r.totals.tokens)} conversation-turn tokens`}
 			/>
 			<Kpi
 				label="Tokens per turn"

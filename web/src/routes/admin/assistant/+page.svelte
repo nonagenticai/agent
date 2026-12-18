@@ -110,7 +110,9 @@
 	const sending = $derived(sendingId !== null);
 	let chips = $state<UploadChip[]>([]);
 	let uploadNotice = $state('');
-	let uploadsInFlight = $state(0);
+	// per-session in-flight uploads: switching sessions neither blocks the new composer nor loses the count
+	let uploadsBy = $state<Record<string, number>>({});
+	const uploadsInFlight = $derived(selectedId !== null ? (uploadsBy[selectedId] ?? 0) : 0);
 	let picker = $state<HTMLInputElement | null>(null);
 	let feedEl = $state<HTMLDivElement | null>(null);
 	let lastTurns = 0;
@@ -307,7 +309,7 @@
 		if (p.kind === 'journey_draft') {
 			return target ? `Start journey draft: ${target}` : 'Start journey draft';
 		}
-		const context = detail || target;
+		const context = [detail, target].filter(Boolean).join(' · ');
 		const kind = proposalKindLabel(p.kind);
 		return context ? `Accept ${kind}: ${context}` : `Accept ${kind}`;
 	}
@@ -350,6 +352,7 @@
 		jobSummaries = {};
 		journeyRuns = {};
 		proposalErrors = {};
+		recs = null;
 		recError = null;
 		busyQuestion = null;
 		busyProposal = null;
@@ -418,7 +421,7 @@
 			chips.push({ key: crypto.randomUUID(), name: file.name, state: 'uploading' });
 			mine.push(chips[chips.length - 1]!);
 		}
-		uploadsInFlight += 1;
+		uploadsBy = { ...uploadsBy, [id]: (uploadsBy[id] ?? 0) + 1 };
 		try {
 			const r = await api().uploadAuthoringAttachments(id, picked);
 			const byName = new Map(r.artifacts.map((a) => [a.file_name, a]));
@@ -444,10 +447,29 @@
 				chip.error = msg;
 			}
 			toast(`Not uploaded: ${msg}`, 'err');
-			// a mid-batch failure may still have stored earlier files: show what the server has
-			if (selectedId === id) await reloadView(id);
+			// a mid-batch failure may still have stored earlier files: show what the server has and
+			// mark the chips whose file the server did store as ready again
+			if (selectedId === id) {
+				await reloadView(id);
+				if (selectedId === id && view) {
+					const byName = new Map(view.artifacts.map((a) => [a.file_name, a]));
+					for (const chip of mine) {
+						const a = byName.get(chip.name);
+						if (a && chip.state === 'error') {
+							chip.artifact = a;
+							chip.name = a.file_name;
+							chip.state = 'ready';
+							chip.error = undefined;
+						}
+					}
+				}
+			}
 		} finally {
-			uploadsInFlight = Math.max(0, uploadsInFlight - 1);
+			const left = (uploadsBy[id] ?? 1) - 1;
+			const next = { ...uploadsBy };
+			if (left > 0) next[id] = left;
+			else delete next[id];
+			uploadsBy = next;
 		}
 	}
 
@@ -470,7 +492,7 @@
 				box.v = await api().sendAuthoringMessage(id, { text, attachments, stream: false });
 			},
 			'Message sent.',
-			'Not sent',
+			'Send failed',
 		);
 		if (ok) {
 			if (box.v) {
@@ -482,6 +504,11 @@
 			} else if (selectedId === id) {
 				await reloadView(id);
 			}
+			void sessions.refresh();
+		} else {
+			// The route stores the admin turn before resolving the provider, so a failed or uncertain send
+			// may still have persisted it: reload so the stored turn and any assistant error are visible.
+			if (selectedId === id) await reloadView(id);
 			void sessions.refresh();
 		}
 		const next = { ...sendingBy };
@@ -698,14 +725,16 @@
 				<div class="empty">Pick a session on the left or create one to start.</div>
 			</Card>
 		{:else if viewError}
-			<Callout kind="err" title="Could not load the session">
-				<span>
-					{viewError}
-					<button class="btn sm" type="button" onclick={() => void reloadView(selectedId)}>
-						Try again
-					</button>
-				</span>
-			</Callout>
+			<div role="alert">
+				<Callout kind="err" title="Could not load the session">
+					<span>
+						{viewError}
+						<button class="btn sm" type="button" onclick={() => void reloadView(selectedId)}>
+							Try again
+						</button>
+					</span>
+				</Callout>
+			</div>
 		{:else if !view}
 			{#if viewLoading}
 				<p class="muted" role="status">Loading session…</p>
@@ -1210,9 +1239,11 @@
 				</ActionButton>
 			{/snippet}
 			{#if recError}
-				<Callout kind="err" title="Analysis failed">
-					<span>{recError}</span>
-				</Callout>
+				<div role="alert">
+					<Callout kind="err" title="Analysis failed">
+						<span>{recError}</span>
+					</Callout>
+				</div>
 			{/if}
 			{#if recs === null}
 				{#if !recError}

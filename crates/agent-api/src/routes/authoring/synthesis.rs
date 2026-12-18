@@ -71,7 +71,8 @@ async fn draft_proposal_route(
         let (industry, department) = if industry.is_empty() && department.is_empty() {
             if let Some(job_key) = job_arg.as_deref() {
                 // A review pick may name only the job: the pair is the job's current selection.
-                match review_pair(&mut tx, job_key).await? {
+                let options = crate::release::compile::db_options(&mut tx).await?;
+                match review_pair(&mut tx, job_key, &options).await? {
                     Some(pair) => pair,
                     None => {
                         return Err(ApiError::Unprocessable(
@@ -120,8 +121,15 @@ async fn draft_proposal_route(
 }
 
 /// The `(industry, department)` pair of a job's current draft selection, for a review-scope pick
-/// that names only the job. `None` when the job is missing/archived or has no usable department.
-async fn review_pair(c: &mut PgConnection, job_key: &str) -> ApiResult<Option<(String, String)>> {
+/// that names only the job. Iterates the job's selected departments and returns the first whose
+/// `(industry, department)` is a platform option; when none is valid, falls back to the first
+/// parseable department so the caller's `invalid_candidate` refusal matches the old message.
+/// `None` when the job is missing/archived or has no parseable department.
+async fn review_pair(
+    c: &mut PgConnection,
+    job_key: &str,
+    options: &crate::release::bundle::SelectionOptions,
+) -> ApiResult<Option<(String, String)>> {
     let raw: Option<(Option<Value>,)> = sqlx::query_as(
         "SELECT t.selection FROM job_target t JOIN jobs j ON j.id = t.job_id \
           WHERE j.key = $1 AND j.status <> 'archived'",
@@ -135,14 +143,21 @@ async fn review_pair(c: &mut PgConnection, job_key: &str) -> ApiResult<Option<(S
     let Ok(selection) = crate::design::read::selection_of_value(&value) else {
         return Ok(None);
     };
-    let Some((_, department)) = selection
-        .departments
-        .iter()
-        .find_map(|d| agent_model::compile::parse_department(d))
-    else {
-        return Ok(None);
-    };
-    Ok(Some((selection.industry, department)))
+    let mut first_parsed: Option<(String, String)> = None;
+    for raw_department in &selection.departments {
+        let Some((_, department)) = agent_model::compile::parse_department(raw_department) else {
+            continue;
+        };
+        let (industry, key) =
+            crate::authoring::synthesis::normalize_pair(&selection.industry, &department);
+        if crate::authoring::synthesis::valid_pair(options, &industry, &key) {
+            return Ok(Some((selection.industry.clone(), department)));
+        }
+        if first_parsed.is_none() {
+            first_parsed = Some((selection.industry.clone(), department));
+        }
+    }
+    Ok(first_parsed)
 }
 
 #[allow(clippy::too_many_arguments)]

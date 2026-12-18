@@ -22,6 +22,8 @@ use crate::tenancy;
 
 /// Longest quote kept per passage in [`evidence_from_artifacts`].
 const QUOTE_CHARS: usize = 400;
+/// Most evidence entries kept from one session's artifacts in [`evidence_from_artifacts`].
+pub(crate) const MAX_PROPOSAL_EVIDENCE: usize = 30;
 /// Passages kept per artifact in `authoring_artifact.passages` (40 × 2000 chars keeps the column
 /// compact while preserving the document's opening context for classification).
 const MAX_PASSAGES: usize = 40;
@@ -51,14 +53,21 @@ pub fn is_inline(ext: &str) -> bool {
 
 /// Quoted passages from every artifact of a session, as classification evidence (`kind:
 /// "passage"`, quote truncated to ~400 chars, source = the artifact's file name). Empty passages
-/// and blank text are skipped.
+/// and blank text are skipped. Capped at [`MAX_PROPOSAL_EVIDENCE`] entries, taken round-robin
+/// across artifacts (every artifact's first passage before any artifact's second, ...) so one
+/// large upload cannot crowd out the others.
 pub fn evidence_from_artifacts(artifacts: &[AuthoringArtifact]) -> Vec<Evidence> {
-    let mut out = Vec::new();
+    let mut per_artifact: Vec<Vec<Evidence>> = Vec::with_capacity(artifacts.len());
     for a in artifacts {
+        let mut list = Vec::new();
         let Some(items) = a.passages.as_array() else {
+            per_artifact.push(list);
             continue;
         };
         for item in items {
+            if list.len() >= MAX_PROPOSAL_EVIDENCE {
+                break;
+            }
             let text = match item {
                 Value::String(s) => s.as_str(),
                 Value::Object(o) => match o.get("text").and_then(Value::as_str) {
@@ -72,12 +81,26 @@ pub fn evidence_from_artifacts(artifacts: &[AuthoringArtifact]) -> Vec<Evidence>
                 continue;
             }
             let quote: String = trimmed.chars().take(QUOTE_CHARS).collect();
-            out.push(Evidence {
+            list.push(Evidence {
                 kind: "passage".into(),
                 quote,
                 source: Some(a.file_name.clone()),
             });
         }
+        per_artifact.push(list);
+    }
+    let mut out = Vec::new();
+    let mut round = 0usize;
+    while out.len() < MAX_PROPOSAL_EVIDENCE && per_artifact.iter().any(|list| list.len() > round) {
+        for list in &per_artifact {
+            if out.len() >= MAX_PROPOSAL_EVIDENCE {
+                break;
+            }
+            if let Some(ev) = list.get(round) {
+                out.push(ev.clone());
+            }
+        }
+        round += 1;
     }
     out
 }

@@ -1118,9 +1118,9 @@ async fn draft_proposal_inner(
         }
         Some(job) => {
             let job_id = job.id;
-            let job_key = job.key.clone();
-            let job_label = job.label.clone();
-            let job_pins = job.pins.clone();
+            let job_key = job.key;
+            let job_label = job.label;
+            let job_pins = job.pins;
             let raw: Option<(Option<Value>, Option<chrono::DateTime<chrono::Utc>>)> =
                 sqlx::query_as("SELECT selection, updated_at FROM job_target WHERE job_id = $1")
                     .bind(job_id)
@@ -1221,7 +1221,7 @@ async fn draft_proposal_inner(
                     region,
                 }
             } else {
-                create_selection.clone()
+                create_selection
             };
             let department_added = !current.departments.contains(&chosen.department);
             let job_ref = crate::design::JobRef {

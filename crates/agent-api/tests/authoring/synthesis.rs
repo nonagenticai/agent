@@ -10,7 +10,7 @@ use agent_api::auth::{Caller, RoleSet, TenantStatus};
 use agent_api::authoring::store;
 use agent_api::authoring::synthesis::draft_proposal;
 use agent_api::authoring::types::{
-    AuthoringProposal, SOURCE_PLATFORM_DEFAULT, SOURCE_TENANT_EVIDENCE,
+    AuthoringArtifact, AuthoringProposal, SOURCE_PLATFORM_DEFAULT, SOURCE_TENANT_EVIDENCE,
 };
 use agent_api::tenancy::{TenantCtx, begin_scoped};
 use axum::Json;
@@ -2970,6 +2970,211 @@ async fn draft_proposal_route_review_scope_requires_job_and_targets_it() {
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["proposal"]["kind"], json!("create_job"), "{b}");
     assert!(b["proposal"]["job_id"].is_null(), "{b}");
+}
+
+/// G1 (review pair provenance): a review pick with only `{job}` iterates the job's selection
+/// departments in order and skips one that merely parses (`industry_dept/retail/retired_dept`) for
+/// the first valid platform pair (`industry_dept/retail/customer_service`): the route answers 200
+/// (not 422 `invalid_candidate`) and drafts the selection proposal for the valid department.
+#[tokio::test]
+async fn review_scope_review_pair_skips_an_unusable_department() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    let tok = person("u-admin", &[]);
+    let selection = json!({
+        "profile": "retail_ecommerce",
+        "industry": "retail",
+        "departments": [
+            "industry_dept/retail/retired_dept",
+            "industry_dept/retail/customer_service",
+        ],
+    });
+    sqlx::query("UPDATE job_target SET selection = $2 WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .bind(&selection)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&tok),
+            json!({"title": "review-pair", "scope": "review"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let review_id = b["id"].as_str().expect("session id").to_string();
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/authoring/sessions/{review_id}/proposals"),
+            Some(&tok),
+            json!({"job": f.job.job_key}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the unusable first department is skipped for the valid pair: {b}"
+    );
+    assert_eq!(b["proposal"]["kind"], json!("selection"), "{b}");
+    assert_eq!(b["proposal"]["job_id"], json!(f.job.job_id), "{b}");
+    let payload = &b["proposal"]["payload"];
+    let departments = payload["selection"]["departments"]
+        .as_array()
+        .expect("selection.departments");
+    assert!(
+        departments
+            .iter()
+            .any(|d| d.as_str() == Some(DEPARTMENT_LAYER)),
+        "{payload}"
+    );
+    let suggestions = payload["suggestions"].as_array().expect("suggestions");
+    let dept_suggestion = suggestions
+        .iter()
+        .find(|s| s["field"] == json!("selection.departments"))
+        .expect("selection.departments suggestion");
+    let evidence = dept_suggestion["evidence"]
+        .as_array()
+        .expect("selection.departments evidence");
+    assert!(
+        evidence
+            .iter()
+            .any(|ev| ev["kind"] == json!("layer_key") && ev["quote"] == json!(DEPARTMENT_LAYER)),
+        "the valid department is the chosen pair: {dept_suggestion}"
+    );
+    assert!(
+        evidence.iter().any(|ev| ev["kind"] == json!("request")
+            && ev["quote"] == json!("admin picked industry=retail department=customer_service")),
+        "the admin pick names the valid department, not the stale one: {dept_suggestion}"
+    );
+    assert!(
+        !evidence
+            .iter()
+            .any(|ev| ev["quote"] == json!("industry_dept/retail/retired_dept")),
+        "the stale department is never the chosen pair: {dept_suggestion}"
+    );
+}
+
+fn artifact_with_passages(
+    tenant: Uuid,
+    session_id: Uuid,
+    index: usize,
+    passages: Vec<String>,
+) -> AuthoringArtifact {
+    let now = chrono::Utc::now();
+    AuthoringArtifact {
+        id: Uuid::now_v7(),
+        tenant_id: tenant,
+        session_id,
+        file_name: format!("file_{index:02}.txt"),
+        ext: "txt".into(),
+        bytes: 128,
+        content_type: Some("text/plain".into()),
+        state: "stored".into(),
+        strata_ingest_job_id: None,
+        leaf_store_id: None,
+        document_ids: vec![],
+        topic_keys: vec![],
+        passages: json!(passages),
+        error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Proposal evidence: document passages are capped at 30 entries (`MAX_PROPOSAL_EVIDENCE`), taken
+/// round-robin across the session's artifacts so every artifact stays represented.
+#[tokio::test]
+async fn draft_proposal_evidence_is_capped() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    insert_tenant(&e.owner, tenant, &format!("S4 evidence cap {tenant}")).await;
+    common::licence_active(&e.owner, tenant).await;
+    insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let session = insert_session_row(&e, tenant, "u-admin", "create", None).await;
+    let model = session_model(&e, tenant, session).await;
+    let t = tenant_ctx(tenant, "u-admin");
+    let artifacts: Vec<AuthoringArtifact> = (0..2)
+        .map(|a| {
+            let passages: Vec<String> = (0..25).map(|p| format!("file {a} passage {p}")).collect();
+            artifact_with_passages(tenant, session, a, passages)
+        })
+        .collect();
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "",
+        &artifacts,
+        Some(("retail", "customer_service")),
+        None,
+    )
+    .await
+    .expect("a proposal is drafted");
+    let suggestions = proposals[0].payload["suggestions"]
+        .as_array()
+        .expect("suggestions");
+    let dept = suggestions
+        .iter()
+        .find(|s| s["field"] == json!("selection.departments"))
+        .expect("selection.departments suggestion");
+    let passages: Vec<&Value> = dept["evidence"]
+        .as_array()
+        .expect("evidence array")
+        .iter()
+        .filter(|ev| ev["kind"] == json!("passage"))
+        .collect();
+    assert!(
+        passages.len() <= 30,
+        "artifact evidence is capped at 30 entries: {}",
+        passages.len()
+    );
+    assert_eq!(
+        passages.len(),
+        30,
+        "50 available passages are capped at 30: {}",
+        passages.len()
+    );
+    let sources: Vec<&str> = passages
+        .iter()
+        .filter_map(|ev| ev["source"].as_str())
+        .collect();
+    assert!(
+        sources.contains(&"file_00.txt") && sources.contains(&"file_01.txt"),
+        "round-robin keeps passages from each artifact: {sources:?}"
+    );
+    assert_ne!(
+        sources[0], sources[1],
+        "round-robin interleaves artifacts: {sources:?}"
+    );
+    assert_eq!(
+        sources.iter().filter(|s| **s == "file_00.txt").count(),
+        15,
+        "15 passages from each of the 2 artifacts: {sources:?}"
+    );
+    assert_eq!(
+        sources.iter().filter(|s| **s == "file_01.txt").count(),
+        15,
+        "15 passages from each of the 2 artifacts: {sources:?}"
+    );
 }
 
 /// RM6: accept checks the proposal state and the session's open blocking questions BEFORE the pack
