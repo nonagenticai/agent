@@ -3786,7 +3786,7 @@ async fn read_knowledge_query_matches_like_metacharacters_literally() {
         &w,
         "base",
         "stage_knowledge_kind",
-        "support|policyXreturns",
+        "support|policyxreturns",
         json!({"label": "Other"}),
     )
     .await;
@@ -3814,7 +3814,7 @@ async fn read_knowledge_query_matches_like_metacharacters_literally() {
     assert!(
         !kinds
             .iter()
-            .any(|k| k["key"] == json!("support|policyXreturns")),
+            .any(|k| k["key"] == json!("support|policyxreturns")),
         "underscore is not a wildcard: {underscore}"
     );
 

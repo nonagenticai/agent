@@ -1507,6 +1507,14 @@ async fn ja_reuse_1_region_sublayer_knowledge_kind_folded() {
 async fn ja_write_existing_job_selection_proposal_and_accept() {
     let e = common::env().await;
     let f = design_contract::new_job(&e).await;
+    // the job_target fixture row starts with a NULL timestamp; give it a real baseline
+    sqlx::query(
+        "UPDATE job_target SET updated_at = now(), updated_by = 'fixture' WHERE job_id = $1",
+    )
+    .bind(f.job.job_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
     insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
     sqlx::query(
         "UPDATE tenants SET industry = 'retail', departments = $2, region = 'eu', languages = $3 WHERE id = $1",
@@ -3111,6 +3119,14 @@ async fn create_job_accept_chooses_distinct_free_keys() {
 async fn selection_accept_refuses_stale_baseline() {
     let e = common::env().await;
     let f = design_contract::new_job(&e).await;
+    // the job_target fixture row starts with a NULL timestamp; give it a real baseline
+    sqlx::query(
+        "UPDATE job_target SET updated_at = now(), updated_by = 'fixture' WHERE job_id = $1",
+    )
+    .bind(f.job.job_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
     insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
     sqlx::query(
         "UPDATE tenants SET industry = 'retail', departments = $2, region = 'eu', languages = $3 WHERE id = $1",
