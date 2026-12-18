@@ -234,7 +234,7 @@ impl FoldedInstruction {
 /// The primary language tag of a BCP-47-ish tag (`nl-BE` -> `nl`, lower-case).
 pub fn primary_language(tag: &str) -> String {
     tag.trim()
-        .split(|c| c == '-' || c == '_')
+        .split(['-', '_'])
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase()
