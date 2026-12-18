@@ -95,11 +95,12 @@ tenant admin (web UI, admin/assistant)
   │ chat turns (JSON or SSE); files uploaded as chat attachments
   ▼
 AuthoringSession — authoring_session / authoring_turn / authoring_question /
-                   authoring_artifact / authoring_proposal / authoring_recommendation (0287)
+                   authoring_artifact / authoring_proposal / authoring_recommendation (0287 + 0288 + 0289)
   ▼
 Authoring engine — bounded per-turn tool loop (new authoring/engine.rs; tenant generator provider)
   ▼
-Tools — each an existing read capability, never a job writer (the fixed nine-tool server set):
+Tools — each an existing read capability, never a job writer (the fixed ten-tool server set, `engine.rs::TOOLS`
+and `TOOL_CATALOGUE`):
   read_profile()                     → company profile
   read_selection {job?} / read_job {job?}
   read_artifacts()                   → the session's uploaded files and states
@@ -109,18 +110,29 @@ Tools — each an existing read capability, never a job writer (the fixed nine-t
                                        passages from the session's leaf store via
                                        knowledge/stores.rs::query_leaf_set
   ask_question(question)             → authoring_question (blocking while asked)
+  answer_question {question_id? | prompt?, answer}
+                                     → records the admin's answer to a doubt that existed before this
+                                       turn (prior-turn question ids only; a same-turn question,
+                                       an attachments-only turn and `waive: true` are refused; the
+                                       admin still waives in the Questions card). Validates like the
+                                       answer endpoint and returns
+                                       {question_id, field, prompt, blocking, state, answer};
+                                       unknown/foreign id → `authoring_question_not_found`.
   draft_job_proposal {industry?, department?, job?}
                                      → authoring_proposal with per-field suggestions/provenance
                                        (SelectionOptions + axis rules + templates + kinds/packs);
                                        with a job key: selection + knowledge_kind change proposals
+                                       and one journey_draft proposal
   analyse_portfolio()                → read-only recommendations
   Files are ingested by the chat upload route (POST …/attachments), not by a model tool.
   The classify_industry candidates are persisted structured on the assistant turn
   (`authoring_turn.candidates`) and rendered as candidate cards with a pick control
-  (`POST /api/authoring/sessions/{id}/proposals {industry, department}`); picking a candidate drafts the
+  (`POST /api/authoring/sessions/{id}/proposals {industry?, department?, job?}`); picking a candidate drafts the
   proposal directly without a second classifier call.
   ▼
-Acceptance calls the existing D54 handler (create job / selection target / knowledge-kind bind).
+Acceptance calls the existing D54 handler (create job / selection target / knowledge-kind bind); accepting a
+`journey_draft` calls the tenant generator run start (`routes/generator_drive.rs::start_tenant_run_tx`) in the
+accept transaction and stores `{run_id, job_key}` in `authoring_proposal.result`.
 ```
 
 ### 5.2 Capabilities
@@ -139,12 +151,26 @@ packs (`knowledge/kinds.rs`, `knowledge/readiness.rs`; region sub-layers ride th
 fold when `selection.region` matches). Synthesis merges platform defaults with tenant evidence and marks every
 field `platform_default` or `tenant_evidence`; axis rules emit `axis.<axis>` suggestions with `axis_rule`
 evidence. With a `job` target, synthesis emits a `selection` proposal and up to three `knowledge_kind`
-proposals for the job's unbound/required seeds; `review` sessions use that path.
+proposals for the job's unbound/required seeds; `review` sessions use that path. For an existing job it also
+appends one `journey_draft` proposal (`authoring/synthesis.rs::draft_proposal`): `job_id` set, target area
+`journey`, page `J4`, kind `activity`; payload `job_key`, `job_label`, `department` (only when it is in the
+job's current selection), `description` (≤4000 chars), `evidence`, `waived_question_ids`. It is skipped when
+the session already has an open `journey_draft` for the job. Accepting it (role `JobDesigner`,
+`routes/authoring/synthesis.rs`) calls `routes/generator_drive.rs::start_tenant_run_tx` inside the accept
+transaction (same validation as `POST /api/generator/runs` tenant scope; job keys checked with
+`routes::jobs::valid_key`; archived jobs answer 404), stores `{"run_id","job_key"}` in `authoring_proposal.result`,
+and answers `{proposal, run_id, job_key, run}`; any error rolls back and leaves the proposal open. The UI
+shows the "Start journey draft" Accept (open-question and role gated) and, after accept, the run id with a link
+to `/admin/jobs/<key>/discovery/runs/<run_id>`.
 
 (c) **Ask where it has doubt.** Doubt is a first-class, countable row (`authoring_question`, unique per
 session+prompt). `SessionView.complete` is true only when at least one proposal exists and no blocking question
 is `asked`; proposals carry derived `open_question_ids`/`waived_question_ids`; waiving records `waived` — never
 silently dropped. The final reply always appends the "Not complete" guard while a blocking question is open.
+The admin's chat reply may answer an open doubt through the model tool `answer_question`: it records the
+admin's answer only for a question raised before this turn, requires the admin's chat text, never waives
+(`waive: true` refused) and validates the answer like `session::validate_answer`. Waiving stays the admin
+endpoint / Questions card action.
 
 (d) **Suggest configurations.** Each suggestion carries value, platform default, evidence, confidence
 (`types::Suggestion`); accepting the proposal calls the ordinary D54 handler. Suggestions cover selection
@@ -167,39 +193,55 @@ action.
 - **21 document/image types ingested inline**: pdf, docx, pptx, xlsx, epub, odt, html, htm, txt, md, markdown,
   csv, json, xml, png, jpg, jpeg, tif, tiff, webp, bmp.
 - **7 media types recorded `queued`, no ingest job**: mp3, wav, flac, ogg, m4a, mp4, webm (audio/video need an
-  OCR/vision/transcribe slot; scheduled GPU work is forbidden, D82). The assistant says so in the turn.
+  OCR/vision/transcribe slot; scheduled GPU work is forbidden, D82). The assistant says so in the turn. A queued
+  row is a metadata-only terminal record: the bytes are not stored and there is no promotion path yet (deferred).
 - A message may be attachments-only (blank text with at least one attachment; blank text without one is 422
   `empty_message`); the engine tells the model files arrived without text. Disallowed extensions on the chat
-  route answer 415 `unsupported_type`.
+  route answer 415 `unsupported_type`. A batch upload is not atomic: when a later file fails, the files accepted
+  earlier in the same request persist.
 - Inline uploads go to the session's tenant leaf store (`knowledge_store` leaf); the first inline upload binds
   the leaf synchronously (`authoring/ingest.rs::bind_leaf_store`; strata failure answers 503 and writes no
-  artifact) and the file is sent through `strata/ingest.rs::create_multipart`. Status and passages are refreshed
-  lazily on read (`ingest::get`, `strata/rag.rs` document detail); no background worker.
+  artifact) and the file is sent through `strata/ingest.rs::create_multipart`. Each inline upload also inserts a
+  `knowledge_upload` row for the leaf store with the same file record shape as store uploads (a terminal failure
+  carries `error`, and the lazy refresh sets or clears it), so knowledge coverage/readiness, portfolio
+  `unbound_knowledge` and usage ingest-job counts see the leaf as fed. Status and passages are refreshed lazily
+  on read (`ingest::get`, `strata/rag.rs` document detail); no background worker. The refresh marks a stale
+  job-less `ingesting` row failed (older than 10 minutes) and a job reported 404 failed.
 - The existing 7-type upload route and the attachment allowlist are unchanged.
 
-### 5.4 Data model (migration `0287_job_authoring_assistant.sql` + `0288_job_authoring_assistant_hardening.sql`)
+### 5.4 Data model (migrations `0287_job_authoring_assistant.sql`, `0288_job_authoring_assistant_hardening.sql`, `0289_job_authoring_proposal_result.sql`)
+
+0287 and 0288 stay immutable (already applied locally); 0289 carries the Session 10 additions. 0287 redefines
+`agent_tenant_tables()`, so in production order it must run after `0282` (which defines the tenant-only
+version); `tests/b4/migration_order.rs` `B4_HIGH` now lists 22 entries including 287, 288 and 289.
 
 Six tenant-scoped tables, RLS `tenant_isolation`, full `agent_app` grants, listed in
 `agent_tenant_tables()` and `tests/common/classes.rs`:
 
 - `authoring_session` — tenant, `created_by`, title, scope `create|review`, `leaf_store_id`, provider snapshot,
-  `turn_started_at` (one running turn per session; a claim older than 5 minutes is taken over).
+  `turn_started_at` and `turn_token uuid` (one running turn per session; a claim older than 5 minutes is
+  taken over; the token identifies the lease holder so a stale holder can neither clear nor refresh another
+  turn's claim).
 - `authoring_turn` — the chat log: ord, role `admin|assistant`, text, attachments, tool_calls, `candidates`
   (structured `classify_industry` output), tokens, provider/model/funding. Token usage is metered through the
-  usage ledger (`source = 'authoring'`).
+  usage ledger (`source = 'authoring'`, `job_id` NULL).
 - `authoring_question` — one doubt: field, prompt, `blocking`, `state asked|answered|waived`, answer/by/at;
   unique `(tenant_id, session_id, md5(prompt))` so a doubt is never duplicated; `answered_by` non-blank/≤256.
 - `authoring_artifact` — an uploaded file: ext, bytes, state `ingesting|stored|queued|failed`,
   `strata_ingest_job_id`, leaf store, document ids, topic keys, passages, error.
 - `authoring_proposal` — proposal: job_id (nullable for `create_job`), kind `create_job|selection|knowledge_kind|journey_draft`,
-  target area/page/target_kind, payload jsonb (per-field provenance), state `open|accepted|dismissed`,
-  accepted_by/at (non-blank/≤256), ledger_id. Accept handles `create_job`, `selection` and `knowledge_kind`;
-  `journey_draft` is a stored draft only (accept answers 422 `proposal_not_acceptable`, the UI shows
-  no Accept button for it). `draft_job_proposal` produces `create_job` (no job) or, for an existing job key,
-  `selection` + `knowledge_kind` proposals; proposals, artifacts and sessions are indexed by job/leaf store.
+  target area/page/target_kind (0289 widens `target_kind` to ≤200 chars, enough for a `stage|kind` seed key up
+  to 193 chars), payload jsonb (per-field provenance), `result jsonb NOT NULL DEFAULT '{}'` (what accepting
+  produced; `{"run_id","job_key"}` for an accepted `journey_draft`), state `open|accepted|dismissed`,
+  accepted_by/at (non-blank/≤256), ledger_id. Accept handles `create_job`, `selection`, `knowledge_kind` and
+  `journey_draft` (which starts the tenant generator run and stores `result`). `authoring_proposal.state =
+  'dismissed'` and `authoring_recommendation.status = 'accepted'` are schema-permitted but are not reached by
+  any route yet (user dismissal / accepted-recommendation states are deferred). `draft_job_proposal` produces
+  `create_job` (no job) or, for an existing job key, `selection` + `knowledge_kind` + `journey_draft`
+  proposals; proposals, artifacts and sessions are indexed by job/leaf store.
 - `authoring_recommendation` — portfolio recommendation: kind, job_ids, evidence jsonb, status.
 
-`usage_event_source_check` gains `'authoring'`.
+`usage_event_source_check` gains `'authoring'` (0287).
 
 ### 5.5 API surface (unversioned)
 
@@ -209,7 +251,7 @@ POST   /api/authoring/sessions                              TenantAdmin
 GET    /api/authoring/sessions/{id}                         Member
 POST   /api/authoring/sessions/{id}/messages                TenantAdmin  {text, attachments[], stream} -> JSON | SSE (blank text ok with attachments; 409 turn_in_progress)
 POST   /api/authoring/sessions/{id}/attachments             TenantAdmin  multipart (the 28 ingestible types; other extensions 415)
-POST   /api/authoring/sessions/{id}/proposals               TenantAdmin  {industry, department} -> {proposal, session} (candidate pick, no classifier call)
+POST   /api/authoring/sessions/{id}/proposals               TenantAdmin  {industry?, department?, job?} -> {proposal, session} (candidate pick, no classifier call)
 GET    /api/authoring/sessions/{id}/questions               Member
 POST   /api/authoring/sessions/{id}/questions/{q}/answer    TenantAdmin  {answer} | {waive: true}
 POST   /api/authoring/proposals/{id}/accept                 owning handler's role (TenantAdmin implies it); owning-role error per kind
@@ -220,25 +262,58 @@ knowledge ingested for job configuration, and any tenant member may review them 
 give feedback to the tenant admin.
 ```
 
+`POST …/proposals` takes optional `industry`, `department` and `job`: either both of `industry`/`department`,
+or a `job` (required in `review` scope, 422 `job_required_for_review`); `{job}` alone derives the pair from the
+job's current selection. The pair is validated against the platform catalogue (422 `invalid_candidate`),
+artifacts are refreshed (best effort), an open `create_job` proposal for the same pair is returned instead of
+duplicated, the route claims the session's single turn slot (heartbeat before synthesis, clears its token
+afterwards) and returns `{proposal, session}`.
+
+`POST …/accept` checks the proposal state (`409 proposal_not_open`), the owning role per kind
+(`create_job` → `tenant_admin`; `selection` → `release_manager`; `knowledge_kind`/`journey_draft` →
+`job_designer`; `tenant_admin` implies all) and open blocking questions (`409 open_questions`) before the
+pack-listing prefetch. A `create_job` accept with no explicit key picks the first free key (`base`, `base_2`, …);
+a `selection` accept compares the payload's draft-time `expected_updated_at` against the live target row
+(explicit `null` refuses if a target row appeared since) and answers 409 `selection_changed` when stale; a
+`knowledge_kind` accept requires a store or packs (422 otherwise); a `journey_draft` accept answers
+`{proposal, run_id, job_key, run}` and stores `{"run_id","job_key"}` in `proposal.result`.
+
 Web: `web/src/routes/admin/assistant/`, `web/src/lib/api/areas/authoring.ts`,
 `web/src/lib/api/types/authoring.ts`, `web/src/lib/api/http/authoring.ts`, plus the registrations in §3.
 
 ### 5.6 Guardrails
 
 - Tenant's own `generator` provider (`Use::Generator`, `tenant_byo`), metered to that tenant
-  (`usage_event.source = 'authoring'`, `job_id` NULL before a job exists).
-- KYC never-ask-for-an-id rule inherited through the generator answer contract.
-- No assistant tool writes job configuration; accept calls the existing handler.
-- Server-enforced caps per admin turn: at most 6 structured tool calls (extras are `refused` records) and at
-  most 6 new questions; one running turn per session (a concurrent POST answers 409 `turn_in_progress`).
+  (`usage_event.source = 'authoring'`, `job_id` always NULL). `AuthoringLlm::resolve_db` resolves
+  platform-owned tenants via the generator's internal provider path. Only `409 generator_provider_missing`
+  falls back to the tenant profile; a 503 or malformed answer from a bound provider propagates.
+- The KYC never-ask-for-an-id rule is a literal copy of the generator contract sentence (`prompts::IDENTITY_RULE`),
+  appended once by `prompts::with_contract` (not inherited by the generator's schema).
+- No assistant tool writes job configuration; accept calls the existing handler (or, for `journey_draft`, the
+  tenant generator run start).
+- Server-enforced caps: per admin turn at most 6 structured tool calls (extras are `refused` records) and at
+  most 6 new questions (`ask_question` shares this budget); `MAX_NOTE_CHARS` = 8000; classify evidence ≤30
+  passages / 40k chars round-robin; the documents message lists ≤50 artifacts and evidence JSON ≤8000 chars;
+  history replay is bounded to ≤40 turns / 60k chars; pinnable-pack suggestions are capped at 50.
+- Turn lease: `store::begin_turn` returns a lease token; one running turn per session (a concurrent POST answers
+  409 `turn_in_progress`; a claim older than 5 min is taken over); `touch_turn` heartbeats the lease before each
+  model round, before each tool batch and inside the engine's final transaction (a stale holder answers 409
+  `turn_lost`); `clear_turn` is token-scoped. `POST …/proposals` claims the same turn slot, heartbeats before
+  synthesis and clears its own token.
+- `answer_question` limitations: prior-turn question ids only (a question raised in the same turn is refused),
+  admin chat text required (attachments-only turns refused), never waives (`waive: true` refused), validates
+  like `session::validate_answer` (≤4000 chars), unknown/foreign id → `authoring_question_not_found`.
 - Uploaded files are untrusted data: passages reach the model as data only; tool calls come only from the
-  model's structured reply against a fixed server-side tool enum, with runtime-owned fields dropped
-  (pattern `runtime/assistant/tools.rs::input_of`). Tool results, prior assistant replies and the persisted
-  questions list reach the model inside the server's `<<<tool_result`/`tool_result>>>` fence with markers
-  neutralised in any casing.
-- `read_knowledge` filters `stage_knowledge_kind` rows by the parsed `stage|kind` of `layer_row.key` (tombstones
-  and retired layers excluded; pinnable packs only). A valid admin-picked candidate short-circuits the
-  classifier. The KYC never-ask-for-ids rule is appended once by `prompts::with_contract`.
+  model's structured reply against the fixed server-side tool enum; tool args are read by name and recorded
+  verbatim (`ToolCallRecord.args`). `documents_message` neutralises all fence markers in files and evidence;
+  tool results, prior assistant replies and the persisted questions list reach the model inside the server's
+  `<<<tool_result`/`tool_result>>>` fence with markers neutralised in any casing.
+- `read_knowledge` filters `stage_knowledge_kind` rows by the knowledge kind parsed from `layer_row.key`
+  (`stage|kind`); there is no stage argument and LIKE metacharacters in `query` are escaped. Tombstoned rows
+  and retired layers are excluded; pinnable packs only. A valid admin-picked candidate short-circuits the
+  classifier. Existing-job proposals fold the job's own pinned template (`jobs.pins`) instead of the newest
+  tags; a `knowledge_kind` proposal with no actionable binding is not drafted, and accept requires a store or
+  packs (422 otherwise). Attachment/storage DB errors propagate as themselves (not 422).
 
 ### 5.7 Decision notes
 
@@ -253,16 +328,33 @@ Web: `web/src/routes/admin/assistant/`, `web/src/lib/api/areas/authoring.ts`,
   value, provenance `platform_default|tenant_evidence`, evidence and confidence); file ingestion
   happens on the upload route; `read_artifacts` is an extra read tool. `read_knowledge` now honours
   `kind`/`query` and searches the session leaf store via `query_leaf_set`, propagating DB errors.
-  `journey_draft` stays a schema kind but is draft-only (no accept handler; UI hides Accept). SSE
+  `journey_draft` stays a schema kind but is draft-only (no accept handler; UI hides Accept; superseded in
+  Session 10: `journey_draft` is now produced and acceptable, starting a tenant generator run). SSE
   `stream: true` returns one `turn` event after the turn completes (the page uses JSON). Portfolio
   volume is the `agent_case` count (see §3 correction 7). The `authoring` usage source is reported
-  apart in `GET /api/tenant/usage` (`sources[authoring]`), never in conversation totals or staff
-  test chats.
+  apart in `GET /api/tenant/usage` (`sources` array element with key `authoring`), never in conversation
+  totals or staff test chats.
 - 2026-12-18 (Session 8) — owner decisions: full spec alignment (existing-job `selection`/`knowledge_kind`
   proposals, real review scope, deterministic axis-rule suggestions, hardened portfolio signals); structured
   candidate cards with a pick control; sessions stay Member-readable for the knowledge-ingestion review
   rationale above; the pre-existing `Select.svelte` duplicate accessible name is fixed in this lane. Hardening
   lives in migration `0288` (0287 stays immutable because it was already applied locally).
+- 2026-12-18 (Session 10) — E1: the model gains `answer_question` (tenth fixed tool) so the admin's chat
+  reply can resolve a doubt that existed before the turn, with server safeguards (prior-turn question only,
+  admin chat text required, never waives, answer validated like the answer endpoint). E2: an existing-job
+  draft emits a `journey_draft` proposal whose accept (JobDesigner) starts a tenant generator run in the
+  accept transaction, stores `{"run_id","job_key"}` in the new `authoring_proposal.result` column and links
+  the UI to the run; migration `0289` adds `result`, `authoring_session.turn_token` and widens
+  `target_kind` to ≤200. Audit-wave fixes: token-scoped turn lease with heartbeats (`touch_turn`); job-pinned
+  templates for existing jobs; `expected_updated_at` on selection proposals (409 `selection_changed`);
+  free-key choice on `create_job` accept; knowledge_kind requires a store or packs; classifier fallback only
+  on 409 `generator_provider_missing`; pinnable-pack suggestions capped at 50; inline uploads write a
+  `knowledge_upload` row; refresh fails stale job-less rows; platform-tenant provider resolution; `LIKE`
+  metacharacter escaping; fence neutralisation in `documents_message`; prompt/context caps; `MAX_NOTE_CHARS`
+  8000; candidate-pick route pair validation/dedupe/optional `job`; accept state/open-question checks before
+  prefetch; DB errors no longer reported as 422. Deferred: queued-media promotion (bytes not stored),
+  proposal dismissal / accepted-recommendation states (schema-permitted, no route), atomic batch upload,
+  0288 unique index against pre-existing duplicate rows (fresh DBs fine).
 
 ## 6. Acceptance criteria (Gherkin, `@verify` per scenario)
 
@@ -341,7 +433,7 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Criterion | Evidence |
 |---|---|
-| Independent | New area + new tables (0287 + 0288); the only existing-handler output change is `sources[authoring]` in the tenant usage report (kept out of conversation/staff-chat totals). |
+| Independent | New area + new tables (migrations 0287 + 0288 + 0289); the only existing-handler output change is the `authoring` `sources` array element in the tenant usage report (kept out of conversation/staff-chat totals). |
 | Negotiable | Draft open questions resolved as §5.7 decisions; file split and autonomy are adjustable without redesign. |
 | Valuable | Removes the taxonomy prerequisite from tenant onboarding; owner's stated problem. |
 | Estimable | Reuses provider resolution, generator prompt contract, D54 handlers, SSE; new surface is 6 tables, 10 routes, 1 web area. |
@@ -352,16 +444,16 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Scenario | Test (`crates/agent-api/tests/authoring/`) | Command | Result |
 |---|---|---|---|
-| ja-scope.1 | `session.rs::ja_scope_1_ranked_candidates_with_evidence_and_no_write` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-doubt.1 | `session.rs::ja_doubt_1_blocking_question_prevents_complete` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-doubt.2 | `session.rs::ja_doubt_2_waive_is_recorded` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-files.1 | `files.rs::ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-files.2 | `files.rs::ja_files_2_mp3_queued_not_ingested` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-files.3 | `classify.rs::ja_files_3_document_instructions_are_not_followed`, `session.rs::ja_files_3_engine_document_fence_and_tool_injection` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-reuse.1 | `synthesis.rs::ja_reuse_1_platform_material_from_department` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-write.1 | `synthesis.rs::ja_write_1_accept_selection_writes_once_audited`, `synthesis.rs::ja_write_create_job_accept_applies_full_selection` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-portfolio.1 | `portfolio.rs::ja_portfolio_1_overlapping_jobs_combine_recommendation` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
-| ja-portfolio.2 | `portfolio.rs::ja_portfolio_2_analysis_is_read_only` | Session 9 `all-tests authoring` (HEAD `a910116f`) | passed |
+| ja-scope.1 | `session.rs::ja_scope_1_ranked_candidates_with_evidence_and_no_write` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-doubt.1 | `session.rs::ja_doubt_1_blocking_question_prevents_complete` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-doubt.2 | `session.rs::ja_doubt_2_waive_is_recorded` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-files.1 | `files.rs::ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-files.2 | `files.rs::ja_files_2_mp3_queued_not_ingested` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-files.3 | `classify.rs::ja_files_3_document_instructions_are_not_followed`, `session.rs::ja_files_3_engine_document_fence_and_tool_injection` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-reuse.1 | `synthesis.rs::ja_reuse_1_platform_material_from_department` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-write.1 | `synthesis.rs::ja_write_1_accept_selection_writes_once_audited`, `synthesis.rs::ja_write_create_job_accept_applies_full_selection` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-portfolio.1 | `portfolio.rs::ja_portfolio_1_overlapping_jobs_combine_recommendation` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
+| ja-portfolio.2 | `portfolio.rs::ja_portfolio_2_analysis_is_read_only` | Session 9 `all-tests authoring` (HEAD `a910116f`); Session 10 added tests, compile-pending at Session 11 (see Session 10 note) | passed |
 
 Session 6 command (one local compile at merged HEAD `fdd3e90b`: `cargo-guard.py build --locked -p agent-api
 --bins --tests`, exit 0; frozen `target/local/bins-ja-fdd3e90b` with `SOURCE_SHA=fdd3e90b` and `all-tests`;
@@ -405,7 +497,8 @@ the assembled branch; fixes committed at `cbd4ab50`:
   netguard/DNS after commit); a model response with usage but null content is metered before the
   503 (`chat_raw` returns `Option<String>`);
 - answered/waived questions are sent to the model (`QUESTIONS IN THIS SESSION`) and never re-asked
-  (dedupe across all states); `claimed_complete` is sticky across rounds;
+  (dedupe across all states); completeness is server-derived (`SessionView.complete` = at least one
+  proposal and no open blocking question) plus the open-blocking reply guard;
 - session row locked `FOR UPDATE` before allocating `ord` (admin turn + engine final write) and in
   `ensure_leaf_store` (first-upload store-key race);
 - portfolio counters propagate errors, `grid::load_at` runs under a savepoint, stale open
@@ -413,10 +506,11 @@ the assembled branch; fixes committed at `cbd4ab50`:
   excluded from the classifier catalogue/evidence;
 - accept checks the owning role for the proposal kind before the pack-listing prefetch, row lock
   and open-question refusal; a knowledge-kind accept on an archived/missing job answers 404, not 503;
-- `tenantUsage` reports the `authoring` usage source apart (`sources[authoring]`), never inside
-  conversation totals or staff test chats;
+- `tenantUsage` reports the `authoring` usage source apart (a `sources` array element with key
+  `authoring`, not a map key), never inside conversation totals or staff test chats;
 - web: Accept disabled while the proposal has open blocking questions (ids shown on the card),
-  `journey_draft` shows no Accept button, portfolio analysis errors render the Callout
+  `journey_draft` showed no Accept button (superseded in Session 10: it is acceptable and starts a
+  journey draft), portfolio analysis errors render the Callout
   (`guardOutcome`), a failed upload reloads the view, accept response type corrected.
 - `tests/b4/migration_order.rs`: the authoring migration's version added to `B4_HIGH` (0287 — then
   0285, renumbered on the Session 6 merge because main took 0285/0286 — alters 0064/0233's
@@ -505,8 +599,8 @@ merged HEAD `fdd3e90b` (nothing pushed):
   Audit notes from Session 6: the negative 415 test (`tests/authoring/files.rs:623`), the
   latest-admin-message race (turn id/text passed in + 409 `turn_in_progress`) and the canonical
   recommendation key were fixed in Session 8; `GET` session/list remain tenant-member readable per
-  §5.5 (owner decision). Still unchanged: full turn history is re-sent every round (bounded per
-  message).
+  §5.5 (owner decision). Turn history is re-sent every round within a bounded window (Session 10:
+  at most 40 turns / 60k chars, not unbounded).
 
 Session 7 (2026-12-18, HEAD at Session 7 `2389441f`, local only) — verified the Session 6 fence edit:
 - `git fetch origin main`: still `c98f2589`, 0 behind; no re-merge needed.
@@ -527,7 +621,7 @@ Session 7 (2026-12-18, HEAD at Session 7 `2389441f`, local only) — verified th
 
 Session 8 (2026-12-18, code commit `33a6cbff`, local only) — blockers and pre-existing issues researched and fixed; owner decisions in §5.7:
 - Spec alignment: `draft_job_proposal` takes an optional `job` key and emits a `selection` proposal plus up to three `knowledge_kind` proposals for an existing job (accept through `save_target_core` / `bind_core`); `review` scope uses that path; deterministic axis-rule suggestions (`profiles` + `axis_rules` + `Condition::eval`); region sub-layers fold with their parent family tag; `read_knowledge` parses `stage|kind` from `layer_row.key`, excludes tombstones/retired layers and offers pinnable packs only; the classifier is short-circuited for valid admin picks.
-- Engine hardening: structured candidates persisted on `authoring_turn.candidates`; 6 tool calls / 6 questions per turn cap; one running turn per session (409 `turn_in_progress`, 5-min stale takeover); just-persisted admin turn passed into the engine (no latest-admin race); conditional question resolution + unique `(session_id, md5(prompt))`; `complete` = at least one proposal and no open blocking question; completion guard always appended while a blocking question is open; persisted assistant text and questions fenced; prompt lists only the real nine tools; attachments-only messages accepted; 21/7/28 split + chat 415 pinned by tests. Migration `0288` carries the hardening (0287 restored immutable; `B4_HIGH` carries 287+288).
+- Engine hardening: structured candidates persisted on `authoring_turn.candidates`; 6 tool calls / 6 questions per turn cap; one running turn per session (409 `turn_in_progress`, 5-min stale takeover); just-persisted admin turn passed into the engine (no latest-admin race); conditional question resolution + unique `(session_id, md5(prompt))`; `complete` = at least one proposal and no open blocking question; completion guard always appended while a blocking question is open; persisted assistant text and questions fenced; prompt lists only the real tools (nine at the time; ten after Session 10); attachments-only messages accepted; 21/7/28 split + chat 415 pinned by tests. Migration `0288` carries the hardening (0287 restored immutable; `B4_HIGH` carries 287+288).
 - Portfolio: canonical sorted `job_ids`, `evidence.jobs` `{id,key,label}`, combine requires overlapping departments + shared activities/objects, `unbound_knowledge` uses readiness `kinds::leaf_set` + `coverage::leaf_languages` (leaf exists; fed for `tenant_data`; live pack leaves), tests for split / unbound / low-volume / key stability.
 - Web: candidate cards + **Use this candidate** pick (`POST /api/authoring/sessions/{id}/proposals {industry, department}` -> `{proposal, session}`); complete/no-proposal chips; scope `Select`; unique question answer names; `<time datetime>`; accessible file input; recommendation job keys; `Select.svelte` listbox aria-label `Select options` and `rule-authoring.spec.ts` revert expectation `lte` -> `at most` (pre-existing main failures from #114 fixed in this lane).
 - Validation at `33a6cbff`: static gate green (rustfmt, ast-grep, sqlcheck **4308 prepared / 0 failed / 31 allowlisted**); one local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0, 4m25s) -> frozen `target/local/bins-ja-33a6cbf` (`SOURCE_SHA=33a6cbff`, five bins + `all-tests`). From the frozen test binary: `authoring` **63 tests: 62 passed, 1 failed** — the failure `authoring::portfolio::low_volume_duplicate_and_canonical_key_stability` was a test-fixture SQL bug (`agent_case` insert missing `draft_rev`, violating `agent_case_env_design_check`), fixed in the test source **after** the compile (`draft_rev = 0`) and awaiting Session 9 verification; all other new tests (candidate persistence, attachments-only, 409 turn_in_progress, tool/question caps, completion guard, read_knowledge, review scope, existing-job proposals, axis/region, unbound readiness, role gates, 415/counts) passed. Regression filters `roles`, `migration_order`, `schema`, `design_antidrift`, `jobs::`, `b4::usage`, `release_target::`, `knowledge_kinds`: **235 passed; 0 failed** (the 0287+0288 fresh/production orders validated). Live e2e on the fresh bins, fresh journey (`web-e2e.sh --bin target/local/bins-ja-33a6cbf 'e2e/(authoring|rule-authoring)\.spec\.ts$' --project=desktop`): **SMOKE PASSED 7/7**, `authoring.spec.ts` 1 passed, `rule-authoring.spec.ts` 1 passed. Web `format:check`, `ci:verify` (1159 files, 0 errors/0 warnings), `npm test` **519/519**. Nothing pushed; push/preflight/PR awaits owner approval.
@@ -537,17 +631,33 @@ Session 9 (2026-12-18, code commit `a910116f`, local only) — blockers and pre-
 - Test harness: testcontainers fallback tag `postgres:18-alpine` → `19-alpine` (`tests/common/mod.rs`, comment in `tests/b3/sources.rs`); `compose.local.yml` shm_size 1g; Session 9's own test Postgres ran with `--shm-size=1g` (b3::sources green in the full suite).
 - `tests/frappe_people_ops.rs` registered in `tests/all.rs` (formatted); its 5 tests pass in the full suite.
 - Full desktop e2e exposed two suite interactions: (1) the authoring session's leaf store is a second root store tree, so `eval.spec.ts` `openEval` now picks the journey's `ps-shipping` tree when the selector is shown; (2) `stack.ts::viewAsOnly` now waits for the role checkboxes (GET /api/roles) before unchecking — without that the view-as PUT sent all roles. Repeated journeys into the same e2e DB also accumulated cross-tenant connector instances (P17 duplicate key), cleared by `platform-stack.sh reset`; on a fresh DB the suite is green.
-- Validation at `a910116f`: `origin/main` `c98f2589` (0 behind). Static gate rustfmt + ast-grep + sqlcheck **4308 prepared / 0 failed / 31 allowlisted** (own fresh Postgres 19, 1g shm); `cargo metadata --locked` ok. Web `format:check`, `ci:verify` (0 errors/0 warnings), `npm test` **519/519**. One local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0, 1m13s) → frozen `target/local/bins-ja-a910116f` (`SOURCE_SHA=a910116f`, five bins + `all-tests`). From the frozen binary (fresh Postgres 19 `--shm-size=1g` + Redis): `authoring --test-threads=4` **63 passed, 0 failed**; `frappe_people_ops` **5 passed**; **full suite `all-tests --test-threads=4` → 2707 passed; 0 failed; 3 ignored** (2013 s). Live e2e on the frozen bins, fresh journey + reset DB (`web-e2e.sh --bin .../bins-ja-a910116f --project=desktop`): **SMOKE PASSED 7/7**, **51 passed, 0 failed, 12 skipped** (2.5 m; incl. `authoring.spec.ts`, `rule-authoring.spec.ts`, `eval.spec.ts`, `b1-live.spec.ts`, `viewports.spec.ts`). The `eval.spec.ts` / `stack.ts` edits are test-only and post-date the compile; they were validated in that live run. Migrations stay 0287/0288 (renumber only on rebase if another 0287 merged first). Nothing pushed; push/preflight/PR awaits owner approval.
+- Validation at `a910116f`: `origin/main` `c98f2589` (0 behind). Static gate rustfmt + ast-grep + sqlcheck **4308 prepared / 0 failed / 31 allowlisted** (own fresh Postgres 19, 1g shm); `cargo metadata --locked` ok. Web `format:check`, `ci:verify` (0 errors/0 warnings), `npm test` **519/519**. One local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0, 1m13s) → frozen `target/local/bins-ja-a910116f` (`SOURCE_SHA=a910116f`, five bins + `all-tests`). From the frozen binary (fresh Postgres 19 `--shm-size=1g` + Redis): `authoring --test-threads=4` **63 passed, 0 failed**; `frappe_people_ops` **5 passed**; **full suite `all-tests --test-threads=4` → 2707 passed; 0 failed; 3 ignored** (2013 s). Live e2e on the frozen bins, fresh journey + reset DB (`web-e2e.sh --bin .../bins-ja-a910116f --project=desktop`): **SMOKE PASSED 7/7**, **51 passed, 0 failed, 12 skipped** (2.5 m; incl. `authoring.spec.ts`, `rule-authoring.spec.ts`, `eval.spec.ts`, `b1-live.spec.ts`, `viewports.spec.ts`). The `eval.spec.ts` / `stack.ts` edits are test-only and post-date the compile; they were validated in that live run (committed in `e6ce089b`; the Rust/server evidence and frozen bins are at `a910116f`). Migrations stay 0287/0288 at `a910116f` (Session 10 adds 0289; renumber only on rebase if another 0287/0288/0289 merged first). Nothing pushed; push/preflight/PR awaits owner approval.
+
+Session 10 (2026-12-18, local only, uncommitted working tree on `lane/job-authoring-assistant`; commit at HEAD — see git log) — E1/E2 plus the audit wave:
+- E1: model tool `answer_question` added (10 fixed tools in `authoring/engine.rs::TOOLS` + `TOOL_CATALOGUE` + `AUTHORING_SYSTEM.md`); resolves a doubt raised before the turn from the admin's chat text, refuses same-turn questions, attachments-only turns, `waive: true`, unknown/foreign ids (`authoring_question_not_found`) and invalid answers; returns `{question_id, field, prompt, blocking, state, answer}`; `ask_question` shares the 6-question per-turn budget.
+- E2: `authoring/synthesis.rs::draft_proposal` appends one `journey_draft` proposal for an existing job; accept (`routes/authoring/synthesis.rs`, JobDesigner) calls `routes/generator_drive.rs::start_tenant_run_tx` inside the accept transaction, stores `{"run_id","job_key"}` in `authoring_proposal.result`, returns `{proposal, run_id, job_key, run}`; errors roll back and leave the proposal open. UI Accept ("Start journey draft"), role/open-question gating, run id + `/admin/jobs/<key>/discovery/runs/<run_id>` link.
+- Migration `0289_job_authoring_proposal_result.sql`: `authoring_proposal.result jsonb NOT NULL DEFAULT '{}'`, `authoring_session.turn_token uuid`, `authoring_proposal_target_kind_check` widened to ≤200; `B4_HIGH` is 22 entries (0287+0288+0289; 0287 must run after 0282 because it redefines `agent_tenant_tables()`).
+- Turn lease: `store::begin_turn -> ApiResult<Option<Uuid>>`; token-scoped `clear_turn`; `touch_turn` heartbeats (409 `turn_lost`) before each model round, before each tool batch and in the engine's final transaction; `POST …/proposals` claims the same slot, heartbeats before synthesis and clears its token.
+- Audit-wave fixes: existing-job proposals fold the job's own `jobs.pins`; selection payload stores draft-time `expected_updated_at` (explicit null refuses if a target row appeared since) → 409 `selection_changed`; `create_job` accept picks the first free key (`base`, `base_2`, …) when the payload has no key; `knowledge_kind` proposals with no actionable binding are not drafted and accept requires store or packs (422); classifier fallback only on 409 `generator_provider_missing` (503 propagates); pinnable-pack suggestions capped at 50; inline uploads insert a `knowledge_upload` row for the leaf store (failed refresh sets the file `error`, stored clears it); refresh fails stale job-less ingesting rows (>10 min) and 404 jobs; `AuthoringLlm::resolve_db` resolves platform-owned tenants via the generator's internal provider path; `read_knowledge` escapes LIKE metacharacters; `documents_message` neutralises all fence markers in files and evidence; prompt caps (classify ≤30 passages / 40k chars round-robin; documents message ≤50 artifacts, evidence JSON ≤8000 chars; history replay ≤40 turns / 60k chars); `MAX_NOTE_CHARS` 8000; `draft_proposal_route` validates the pair (422 `invalid_candidate`), refreshes artifacts, dedupes an open `create_job` for the same pair and accepts optional `industry`/`department` (`job` required in review scope; `{job}` alone derives the pair); accept checks state and open questions before the pack-listing prefetch; attachment DB errors no longer masquerade as 422.
+- Web: per-session send/draft/chips isolation, disabled-state fixes, per-kind accept role gating, unique aria-labels, upload in-flight counter, tool-call details, attachment names in transcript, ingest auto-poll, local accept response apply, created job key/label link, journey run link, review scope hides the candidate pick, picked state derived from open proposals, read-only portfolio error path, `isEmptyUsage` counts sources with tokens. Fake LLM: review-scope journey branch, "The answer is ..." chat-answer branch, failure-aware tool-result parsing, zero-score classifier returns `[]`.
+- Tests: `tests/authoring/isolation.rs` (tenant-isolation, attachment-ownership, portfolio-isolation), `tests/roles.rs` member-read checks, E1/E2/security/limits/refresh/provider/portfolio tests across `session.rs`, `classify.rs`, `files.rs`, `portfolio.rs`, `synthesis.rs`.
+- Validation state (exact): static gate passed at the uncommitted tree (rustfmt, ast-grep, sqlcheck **4452 prepared / 0 failed / 31 allowlisted**); `cargo metadata --locked` ok; web `format:check`, `ci:verify` (1159 files, 0 errors/0 warnings), `npm test` **113 files / 523 tests passed**. Session 10's one local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`) **FAILED** in the test target on one borrow error in a new test (`tests/authoring/session.rs`: `rows` moved before a format use); the library compiled (the error is reported only from test `all`). The one-line fix (`for ... in &rows`, `state.as_str()`) landed AFTER the compile and is **UNCOMPILED/UNRUN**. No frozen bins were produced in Session 10; the last frozen bins are still `target/local/bins-ja-a910116f` (Rust tree at `a910116f`), which do **not** include Session 10 changes. No live e2e was run for Session 10.
+- Session 11 must: commit/compile at the Session 10 HEAD (one local compile: `cargo-guard.py build --locked -p agent-api --bins --tests`), fix anything further, run the `authoring` filter and the regression filters (`roles`, `migration_order`, `schema`, `design_antidrift`, `jobs::`, `b4::usage`, `release_target::`, `knowledge_kinds`, `frappe_people_ops`), run live e2e on a fresh journey with fresh frozen bins (`scripts/local/web-e2e.sh`), then ask for push/preflight/PR.
+- Deferred/known notes: queued-media promotion (bytes not stored); proposal `dismissed` / recommendation `accepted` states (schema-permitted, no route); batch upload atomicity; 0288 unique index against pre-existing duplicate rows (fresh DBs fine); full turn history bounded window (40 turns / 60k chars) instead of unbounded; `send_message` persists the admin turn before provider resolution.
 
 ## 9. Out of scope
 
 Assistant writing job configuration without an admin accept; cross-tenant portfolio analysis; changing the
 existing 7-type knowledge upload route or the conversation-attachment allowlist; platform-side template
-authoring; cluster/infra changes; new knowledge content authoring. Follow-up noted: after a proposal creates a
-job, a later turn may start the existing tenant generator run.
+authoring; cluster/infra changes; new knowledge content authoring. Deferred within the feature: queued-media
+promotion (queued files store metadata only, no bytes); user dismissal of proposals and
+accepted-recommendation states (schema-permitted `authoring_proposal.state='dismissed'`,
+`authoring_recommendation.status='accepted'`, no route yet); atomic batch upload (earlier files persist when a
+later one fails); 0288 unique-index behaviour against pre-existing duplicate rows (fresh DBs are fine).
 
 ## 10. Verification
 
-- Local compile (one per session): `~/.claude/scripts/cargo-guard.py test -p agent-api --test all authoring --locked -- --test-threads=4` against fresh Dockerized Postgres 19 + Redis (`TEST_DATABASE_URL`, `REDIS_URL`).
+- Local compile (one per session): `~/.claude/scripts/cargo-guard.py build --locked -p agent-api --bins --tests` against fresh Dockerized Postgres 19 + Redis (`TEST_DATABASE_URL`, `REDIS_URL`), then run `all-tests authoring` and the regression filters from the built binary. Session 10's one compile failed in the test target on a test borrow error; the post-compile fix was not compiled — Session 11 owns the compile at the Session 10 HEAD.
+- Live acceptance: `scripts/local/web-e2e.sh --bin <frozen bins-ja-*> --project=desktop` on a fresh journey (SMOKE + authoring spec); Session 10 produced no frozen bins and ran no live e2e. Frozen bins are only produced by a successful compile; the last are `bins-ja-a910116f`.
 - Non-compiling gates: `cargo fmt --all -- --check`, `scripts/static/gate.sh` (ast-grep + sqlcheck), `cargo metadata --locked --format-version 1`, web `format:check` / `ci:verify` / `test`.
-- No push, no preflight/CI in this delivery phase (owner instruction).
+- No push, no preflight/CI in this delivery phase (owner instruction); push/preflight/PR is asked for only after Session 11's compile, tests and live e2e are green.

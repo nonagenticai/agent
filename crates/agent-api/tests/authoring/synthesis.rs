@@ -76,6 +76,207 @@ fn tenant_ctx(tenant: Uuid, sub: &str) -> TenantCtx {
     )
 }
 
+/// Scope the provider keyring (`p1`) and allow the loopback fake LLM as a private target of `tenant`.
+fn configure_provider_env(
+    vars: &mut std::collections::HashMap<String, String>,
+    tenant: Uuid,
+    port: u16,
+) {
+    let key = base64::engine::general_purpose::STANDARD.encode([5u8; 32]);
+    vars.insert(
+        "PROVIDER_SECRET_KEYS".to_string(),
+        format!(r#"{{"p1":"{key}"}}"#),
+    );
+    vars.insert("PROVIDER_SECRET_KEY_CURRENT".to_string(), "p1".to_string());
+    vars.insert(
+        "CONNECTOR_PRIVATE_TARGETS".to_string(),
+        json!([{"host": "127.0.0.1", "port": port, "scheme": "http", "tenants": [tenant]}])
+            .to_string(),
+    );
+}
+
+/// Bind the tenant's `generator` use to a new provider at `base_url`, acting as `sub`
+/// (an integrations_manager).
+async fn bind_generator_provider(e: &TestEnv, sub: &str, base_url: &str) -> Uuid {
+    let tok = person(sub, &[]);
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/providers",
+            Some(&tok),
+            json!({
+                "name": format!("Fake {sub}"),
+                "kind": "openai",
+                "base_url": base_url,
+                "models": ["gpt-test"],
+                "secret": "sk-test",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create provider: {b}");
+    let provider: Uuid = b["id"]
+        .as_str()
+        .expect("provider id")
+        .parse()
+        .expect("provider uuid");
+    let (s, b) = send(
+        &e.app,
+        req(
+            "PUT",
+            "/api/providers/uses/generator",
+            Some(&tok),
+            json!({"provider_id": provider, "model": "gpt-test"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "bind generator use: {b}");
+    provider
+}
+
+/// One `knowledge_store` leaf of `tenant`; its id.
+async fn insert_leaf(e: &TestEnv, tenant: Uuid, key: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO knowledge_store (tenant_id, id, key, label, parent_id, kind, region, updated_by) \
+         VALUES ($1, $2, $3, $3, NULL, 'leaf', 'eu', 'test')",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(key)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    id
+}
+
+/// One `authoring_session` row (owner pool); its id.
+async fn insert_session_row(
+    e: &TestEnv,
+    tenant: Uuid,
+    created_by: &str,
+    scope: &str,
+    leaf_store_id: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO authoring_session (tenant_id, id, created_by, title, scope, leaf_store_id) \
+         VALUES ($1, $2, $3, 'test', $4, $5)",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(created_by)
+    .bind(scope)
+    .bind(leaf_store_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    id
+}
+
+/// One `authoring_proposal` row (owner pool); its id.
+#[allow(clippy::too_many_arguments)]
+async fn insert_proposal_row(
+    e: &TestEnv,
+    tenant: Uuid,
+    session: Uuid,
+    job_id: Option<Uuid>,
+    kind: &str,
+    area: &str,
+    page: &str,
+    target_kind: &str,
+    payload: &Value,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO authoring_proposal \
+            (tenant_id, session_id, job_id, kind, area, page, target_kind, payload) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+    )
+    .bind(tenant)
+    .bind(session)
+    .bind(job_id)
+    .bind(kind)
+    .bind(area)
+    .bind(page)
+    .bind(target_kind)
+    .bind(payload)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap()
+}
+
+async fn accept(e: &TestEnv, proposal: Uuid, token: &str) -> (StatusCode, Value) {
+    send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/authoring/proposals/{proposal}/accept"),
+            Some(token),
+            json!({}),
+        ),
+    )
+    .await
+}
+
+/// Add one `stage_knowledge_kind` row on the department layer, bump the department tag and the job layer tag
+/// so the newest template pins it, then create a contract job on that newest template.
+async fn job_on_newest_template_with_kind(
+    e: &TestEnv,
+    tenant: Uuid,
+    kind_key: &str,
+    fields: Value,
+    bump_key: &str,
+) -> design_contract::ContractJob {
+    add_row(
+        e,
+        DEPARTMENT_LAYER,
+        "stage_knowledge_kind",
+        kind_key,
+        fields,
+    )
+    .await;
+    tag(e, DEPARTMENT_LAYER).await;
+    add_row(
+        e,
+        common::platform::JOB_LAYER,
+        "job_setting",
+        bump_key,
+        json!({"label": "Bump"}),
+    )
+    .await;
+    tag(e, common::platform::JOB_LAYER).await;
+    let template = design_contract::latest_template(e).await;
+    design_contract::new_job_for_on(e, tenant, template).await
+}
+
+/// Clear the job's knowledge-kind binding so the kind is unbound (a template-sourced pack pin or the
+/// fixture store a contract job bound).
+async fn clear_kind_binding(e: &TestEnv, job_id: Uuid, stage: &str, kind: &str) {
+    sqlx::query(
+        "UPDATE job_knowledge_kind SET store_path = NULL, packs = '{}' \
+          WHERE job_id = $1 AND stage = $2 AND kind = $3",
+    )
+    .bind(job_id)
+    .bind(stage)
+    .bind(kind)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+}
+
+/// A minimal valid chat-completions answer for the journey accept tests (the run start never calls the
+/// model; the provider only needs to resolve and netguard-check).
+async fn journey_completions() -> Json<Value> {
+    Json(json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": "{}"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    }))
+}
+
 /// ja-reuse.1: platform material for the chosen department is read from the layer tree and pack cache, not
 /// invented; every suggestion is marked platform default or tenant evidence; nothing is written to the job tables.
 ///
@@ -1354,9 +1555,12 @@ async fn ja_write_existing_job_selection_proposal_and_accept() {
     .await
     .expect("existing-job proposals are drafted");
     assert_eq!(
-        proposals.len(),
-        1,
-        "the offering has no knowledge kinds to bind"
+        proposals
+            .iter()
+            .map(|p| p.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["selection", "journey_draft"],
+        "the offering has no knowledge kinds to bind; journey_draft is appended after selection"
     );
     let sp = &proposals[0];
     assert_eq!(sp.kind, "selection");
@@ -1365,6 +1569,7 @@ async fn ja_write_existing_job_selection_proposal_and_accept() {
     assert_eq!(sp.target_kind, "selection");
     assert_eq!(sp.job_id, Some(f.job.job_id));
     assert_eq!(sp.state, "open");
+    assert_eq!(sp.result, json!({}), "result is empty until accepted");
 
     let job_label: String = sqlx::query_scalar("SELECT label FROM jobs WHERE id = $1")
         .bind(f.job.job_id)
@@ -1390,6 +1595,20 @@ async fn ja_write_existing_job_selection_proposal_and_accept() {
         "{proposed}"
     );
     assert_eq!(current["region"], Value::Null, "{current}");
+    // RM1: the draft-time baseline is the stored job_target.updated_at as an RFC3339 instant
+    let stored_updated_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM job_target WHERE job_id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    let baseline = payload["expected_updated_at"]
+        .as_str()
+        .expect("selection payload carries the draft-time baseline");
+    let parsed = chrono::DateTime::parse_from_rfc3339(baseline)
+        .expect("RFC3339 baseline")
+        .with_timezone(&chrono::Utc);
+    assert_eq!(parsed, stored_updated_at, "{baseline}");
     let suggestions = payload["suggestions"]
         .as_array()
         .expect("suggestions array");
@@ -1400,12 +1619,45 @@ async fn ja_write_existing_job_selection_proposal_and_accept() {
         "{suggestions:?}"
     );
 
+    // E2: the journey_draft proposal names the job, its current department leaf and a bounded description
+    let jp = &proposals[1];
+    assert_eq!(jp.kind, "journey_draft");
+    assert_eq!(jp.area, "journey");
+    assert_eq!(jp.page, "J4");
+    assert_eq!(jp.target_kind, "activity");
+    assert_eq!(jp.job_id, Some(f.job.job_id));
+    assert_eq!(jp.state, "open");
+    assert_eq!(
+        jp.payload["job_key"],
+        json!(f.job.job_key),
+        "{}",
+        jp.payload
+    );
+    assert_eq!(jp.payload["job_label"], json!(job_label), "{}", jp.payload);
+    assert_eq!(
+        jp.payload["department"],
+        json!("customer_service"),
+        "the chosen department is already in the job's selection: {}",
+        jp.payload
+    );
+    let desc = jp.payload["description"]
+        .as_str()
+        .expect("journey description");
+    assert!(!desc.is_empty(), "{}", jp.payload);
+    assert!(desc.chars().count() <= 4000, "{desc}");
+    assert!(
+        desc.contains("admin picked industry=retail department=customer_service"),
+        "the request/evidence summary is included: {desc}"
+    );
+    assert!(jp.payload["evidence"].is_array(), "{}", jp.payload);
+
     // The proposed selection is acceptable through the ordinary D54 accept route.
     let tok = person("u-admin", &[]);
     let accept_uri = format!("/api/authoring/proposals/{}/accept", sp.id);
     let (s, b) = send(&e.app, req("POST", &accept_uri, Some(&tok), json!({}))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["proposal"]["result"], json!({}), "{b}");
     let stored: Value = sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
         .bind(f.job.job_id)
         .fetch_one(&e.owner)
@@ -1417,13 +1669,11 @@ async fn ja_write_existing_job_selection_proposal_and_accept() {
     );
 }
 
-/// Existing-job knowledge-kind proposals: a required seed of the proposed selection whose job row is
-/// unbound yields a `knowledge_kind` proposal with an accept-compatible payload (`stage`, `kind`, no
-/// `packs`/`store` keys when there are none) and a suggestion describing the kind.
+/// RM8: a required seed with no packs and not `tenant_data` has no actionable binding, so no
+/// `knowledge_kind` proposal is drafted for it (the draft still carries selection + journey_draft).
 #[tokio::test]
-async fn ja_write_existing_job_knowledge_kind_proposal_for_unbound_required_seed() {
+async fn ja_write_existing_job_unactionable_knowledge_seed_is_not_proposed() {
     let e = common::env().await;
-
     add_row(
         &e,
         DEPARTMENT_LAYER,
@@ -1433,7 +1683,6 @@ async fn ja_write_existing_job_knowledge_kind_proposal_for_unbound_required_seed
     )
     .await;
     tag(&e, DEPARTMENT_LAYER).await;
-    // Bump the job template so its pins carry the department's newest tag (the seed).
     add_row(
         &e,
         common::platform::JOB_LAYER,
@@ -1444,60 +1693,16 @@ async fn ja_write_existing_job_knowledge_kind_proposal_for_unbound_required_seed
     .await;
     tag(&e, common::platform::JOB_LAYER).await;
 
-    let tenant = Uuid::new_v4();
-    insert_tenant(&e.owner, tenant, &format!("S4 kinds {tenant}")).await;
-    insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
-    common::licence_active(&e.owner, tenant).await;
-    sqlx::query(
-        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
-    )
-    .bind(tenant)
-    .bind(vec![DEPARTMENT_LAYER.to_string()])
-    .bind(vec!["en".to_string()])
-    .execute(&e.owner)
-    .await
-    .unwrap();
+    let tenant = Uuid::now_v7();
+    let template = design_contract::latest_template(&e).await;
+    let f = design_contract::new_job_for_on(&e, tenant, template).await;
+    // the contract job bound its required kinds (fixture store); clear the binding so it is unbound
+    clear_kind_binding(&e, f.job.job_id, "support", "policy.returns").await;
 
-    let job_key = "support_job";
-    let template = format!(
-        "{}@v{}",
-        common::platform::JOB_LAYER,
-        common::platform::VERSION + 1
-    );
-    let mut create = req(
-        "POST",
-        "/api/jobs",
-        Some(&super_admin()),
-        json!({"template": template, "key": job_key, "label": "Support job"}),
-    );
-    create
-        .headers_mut()
-        .insert("x-active-tenant-id", tenant.to_string().parse().unwrap());
-    let (s, b) = send(&e.app, create).await;
-    assert_eq!(s, StatusCode::CREATED, "{b}");
-    let job_id: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE tenant_id = $1 AND key = $2")
-        .bind(tenant)
-        .bind(job_key)
-        .fetch_one(&e.owner)
-        .await
-        .unwrap();
-    let (store_path, packs, required): (Option<String>, Vec<String>, bool) = sqlx::query_as(
-        "SELECT store_path, packs, required FROM job_knowledge_kind \
-          WHERE job_id = $1 AND stage = 'support' AND kind = 'policy.returns'",
-    )
-    .bind(job_id)
-    .fetch_one(&e.owner)
-    .await
-    .unwrap();
-    assert!(store_path.is_none(), "{store_path:?}");
-    assert!(packs.is_empty(), "{packs:?}");
-    assert!(required, "the seed is required");
-
-    let session = {
+    let session = insert_session_row(&e, tenant, "u-admin", "review", None).await;
+    let session_model = {
         let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
-        let s = store::insert_session(&mut tx, "u-admin", "s4 kinds", "review")
-            .await
-            .unwrap();
+        let s = store::get_session(&mut tx, session).await.unwrap();
         tx.commit().await.unwrap();
         s
     };
@@ -1506,21 +1711,97 @@ async fn ja_write_existing_job_knowledge_kind_proposal_for_unbound_required_seed
         &e.state.db,
         &e.state,
         &t,
-        &session,
-        "",
+        &session_model,
+        "update returns policy",
         &[],
         Some(("retail", "customer_service")),
-        Some(job_key),
+        Some(f.job.job_key.as_str()),
     )
     .await
     .expect("existing-job proposals are drafted");
-    assert!(
-        proposals.len() >= 2,
-        "the selection and knowledge proposals: {}",
-        proposals.len()
-    );
     assert_eq!(proposals[0].kind, "selection");
-    let kp = proposals[1..]
+    assert_eq!(proposals.last().unwrap().kind, "journey_draft");
+    assert!(
+        proposals.iter().all(|p| p.kind != "knowledge_kind"),
+        "a seed with no packs and not tenant_data is not actionable: {:?}",
+        proposals
+            .iter()
+            .map(|p| (&p.kind, &p.target_kind))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// RM8 tenant_data rules: a tenant_data seed is drafted (with `store`) only when the session has a
+/// bindable leaf store; accepting that proposal binds the kind (store_path + draft_ledger row + accepted
+/// result `{}`).
+#[tokio::test]
+async fn knowledge_kind_tenant_data_proposal_needs_leaf_store_and_accept_binds_kind() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    let f = job_on_newest_template_with_kind(
+        &e,
+        tenant,
+        "support|policy.returns",
+        json!({"label": "Returns policy", "required": true, "tenant_data": true}),
+        "s4_tenant_data_bump",
+    )
+    .await;
+    insert_user(&e.owner, "u-jd", tenant, "job_designer").await;
+    clear_kind_binding(&e, f.job.job_id, "support", "policy.returns").await;
+    let t = tenant_ctx(tenant, "u-jd");
+
+    // without a session leaf store: not drafted
+    let no_leaf_session = insert_session_row(&e, tenant, "u-jd", "review", None).await;
+    let no_leaf_model = {
+        let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
+        let s = store::get_session(&mut tx, no_leaf_session).await.unwrap();
+        tx.commit().await.unwrap();
+        s
+    };
+    let empty = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &no_leaf_model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted");
+    assert!(
+        empty.iter().all(|p| p.kind != "knowledge_kind"),
+        "no leaf store: tenant_data has no actionable store: {:?}",
+        empty
+            .iter()
+            .map(|p| (&p.kind, &p.target_kind))
+            .collect::<Vec<_>>()
+    );
+
+    // with a leaf store: drafted with store = leaf path
+    let leaf = insert_leaf(&e, tenant, "support").await;
+    let session = insert_session_row(&e, tenant, "u-jd", "review", Some(leaf)).await;
+    let session_model = {
+        let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
+        let s = store::get_session(&mut tx, session).await.unwrap();
+        tx.commit().await.unwrap();
+        s
+    };
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &session_model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted");
+    assert_eq!(proposals[0].kind, "selection");
+    let kp = proposals
         .iter()
         .find(|p| p.kind == "knowledge_kind" && p.target_kind == "support|policy.returns")
         .unwrap_or_else(|| {
@@ -1532,60 +1813,636 @@ async fn ja_write_existing_job_knowledge_kind_proposal_for_unbound_required_seed
                     .collect::<Vec<_>>()
             )
         });
-    assert_eq!(kp.job_id, Some(job_id));
+    assert_eq!(kp.job_id, Some(f.job.job_id));
     assert_eq!(kp.area, "knowledge");
     assert_eq!(kp.page, "J10");
-    let payload = &kp.payload;
-    assert_eq!(payload["stage"], json!("support"), "{payload}");
-    assert_eq!(payload["kind"], json!("policy.returns"), "{payload}");
-    assert!(
-        payload.get("packs").is_none(),
-        "no template packs to pin: {payload}"
+    assert_eq!(kp.payload["stage"], json!("support"), "{}", kp.payload);
+    assert_eq!(
+        kp.payload["kind"],
+        json!("policy.returns"),
+        "{}",
+        kp.payload
     );
-    assert!(payload.get("store").is_none(), "not tenant data: {payload}");
-    assert_eq!(payload["job_key"], json!(job_key), "{payload}");
-    assert_eq!(payload["job_label"], json!("Support job"), "{payload}");
-    assert_eq!(payload["waived_question_ids"], json!([]), "{payload}");
-    let suggestions = payload["suggestions"].as_array().expect("kind suggestions");
+    assert_eq!(kp.payload["store"], json!("support"), "{}", kp.payload);
+    assert!(
+        kp.payload.get("packs").is_none(),
+        "no template packs to pin: {}",
+        kp.payload
+    );
+    assert_eq!(
+        kp.payload["job_key"],
+        json!(f.job.job_key),
+        "{}",
+        kp.payload
+    );
+    assert_eq!(
+        kp.payload["waived_question_ids"],
+        json!([]),
+        "{}",
+        kp.payload
+    );
+    let suggestions = kp.payload["suggestions"]
+        .as_array()
+        .expect("kind suggestions");
     assert_eq!(suggestions.len(), 1, "{suggestions:?}");
     assert_eq!(
         suggestions[0]["field"],
         json!("knowledge_kind.support.policy.returns")
     );
     assert_eq!(suggestions[0]["value"]["required"], json!(true));
-    assert_eq!(suggestions[0]["value"]["stage"], json!("support"));
+
+    // accept binds the kind
+    let ledger_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    let jd = person("u-jd", &[]);
+    let (s, b) = accept(&e, kp.id, &jd).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["proposal"]["accepted_by"], json!("u-jd"), "{b}");
+    assert_eq!(b["proposal"]["result"], json!({}), "{b}");
+    let ledger_id = b["draft_ledger_id"].as_i64().expect("draft_ledger_id");
+    assert_eq!(b["proposal"]["ledger_id"], json!(ledger_id), "{b}");
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT store_path FROM job_knowledge_kind \
+          WHERE job_id = $1 AND stage = 'support' AND kind = 'policy.returns'",
+    )
+    .bind(f.job.job_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some("support"),
+        "the accepted proposal bound the kind"
+    );
+    let ledger_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(f.job.job_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(ledger_after, ledger_before + 1, "one design ledger row");
+    let (l_kind, l_area, l_page): (String, String, String) =
+        sqlx::query_as("SELECT kind, area, page FROM draft_ledger WHERE id = $1")
+            .bind(ledger_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        (l_kind.as_str(), l_area.as_str(), l_page.as_str()),
+        ("knowledge", "knowledge", "J10")
+    );
+    // double accept refused
+    let (s, b) = accept(&e, kp.id, &jd).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("proposal_not_open"), "{b}");
 }
 
-/// A `journey_draft` proposal cannot be accepted: 422 `proposal_not_acceptable`.
+/// M9: at most three knowledge_kind proposals are drafted per job, in (stage, kind) order, each
+/// carrying its template pack pins.
 #[tokio::test]
-async fn ja_write_journey_draft_proposal_is_not_acceptable() {
+async fn knowledge_kind_proposals_are_capped_at_three() {
     let e = common::env().await;
-    let tenant = Uuid::new_v4();
-    insert_tenant(&e.owner, tenant, &format!("S4 journey {tenant}")).await;
+    let tenant = Uuid::now_v7();
+    for kind in ["a", "b", "c", "d", "e"] {
+        let key = format!("support|policy.{kind}");
+        add_row(
+            &e,
+            DEPARTMENT_LAYER,
+            "stage_knowledge_kind",
+            &key,
+            json!({"label": format!("Policy {kind}"), "required": true}),
+        )
+        .await;
+        add_row(
+            &e,
+            DEPARTMENT_LAYER,
+            "knowledge_pack",
+            &format!("{key}|care_pack"),
+            json!({"version": 1}),
+        )
+        .await;
+    }
+    tag(&e, DEPARTMENT_LAYER).await;
+    add_row(
+        &e,
+        common::platform::JOB_LAYER,
+        "job_setting",
+        "s4_kind_cap_bump",
+        json!({"label": "Bump"}),
+    )
+    .await;
+    tag(&e, common::platform::JOB_LAYER).await;
+    let template = design_contract::latest_template(&e).await;
+    let f = design_contract::new_job_for_on(&e, tenant, template).await;
+    sqlx::query("UPDATE job_knowledge_kind SET store_path = NULL, packs = '{}' WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let session = insert_session_row(&e, tenant, "u-admin", "review", None).await;
+    let session_model = {
+        let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
+        let s = store::get_session(&mut tx, session).await.unwrap();
+        tx.commit().await.unwrap();
+        s
+    };
+    let t = tenant_ctx(tenant, "u-admin");
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &session_model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted");
+    let kinds: Vec<&str> = proposals
+        .iter()
+        .filter(|p| p.kind == "knowledge_kind")
+        .map(|p| p.target_kind.as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["support|policy.a", "support|policy.b", "support|policy.c"],
+        "capped at three in (stage, kind) order"
+    );
+    let kp = proposals
+        .iter()
+        .find(|p| p.kind == "knowledge_kind")
+        .expect("a knowledge_kind proposal");
+    assert_eq!(kp.payload["packs"], json!(["care_pack@1"]));
+}
+
+/// Journey accept test fixture.
+struct JourneyFixture {
+    e: TestEnv,
+    tenant: Uuid,
+    job_id: Uuid,
+    job_key: String,
+    job_label: String,
+    jd: String,
+    release: String,
+    observer: String,
+    provider: Option<Uuid>,
+}
+
+/// A tenant with a contract job and the accept-role members; when `with_provider` a fake loopback
+/// generator provider is bound to the tenant's `generator` use.
+async fn journey_fixture(with_provider: bool) -> JourneyFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/chat/completions", post(journey_completions));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tenant = Uuid::now_v7();
+    let e = common::env_with(|vars| configure_provider_env(vars, tenant, addr.port())).await;
+    let job = design_contract::new_job_for_on(
+        &e,
+        tenant,
+        (
+            common::platform::JOB_LAYER.to_owned(),
+            common::platform::VERSION,
+        ),
+    )
+    .await;
     insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
-    let session_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO authoring_session (tenant_id, created_by, title, scope) \
-         VALUES ($1, 'u-admin', 's4 journey', 'create') RETURNING id",
+    insert_user(&e.owner, "u-jd", tenant, "job_designer").await;
+    insert_user(&e.owner, "u-release", tenant, "release_manager").await;
+    insert_user(&e.owner, "u-plain", tenant, "tenant_user").await;
+    insert_user(&e.owner, "u-im", tenant, "integrations_manager").await;
+    let provider = if with_provider {
+        Some(bind_generator_provider(&e, "u-im", &format!("http://{addr}/v1")).await)
+    } else {
+        None
+    };
+    let job_label: String = sqlx::query_scalar("SELECT label FROM jobs WHERE id = $1")
+        .bind(job.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    JourneyFixture {
+        e,
+        tenant,
+        job_id: job.job.job_id,
+        job_key: job.job.job_key,
+        job_label,
+        jd: person("u-jd", &[]),
+        release: person("u-release", &[]),
+        observer: person("u-plain", &[]),
+        provider,
+    }
+}
+
+/// E2: accepting a journey_draft proposal starts a tenant generator run (scope tenant, tenant_byo,
+/// provider snapshot, steps/stages, audit generator.start) and no design draft_ledger write; the
+/// proposal records the run id in result. Role gates: release_manager lacks job_designer, an observer
+/// is refused before the read; a second accept is refused proposal_not_open with one run.
+#[tokio::test]
+async fn journey_draft_accept_starts_tenant_generator_run() {
+    let fx = journey_fixture(true).await;
+    assert!(fx.provider.is_some());
+    let session = insert_session_row(&fx.e, fx.tenant, "u-admin", "review", None).await;
+    let payload = json!({
+        "job_key": fx.job_key,
+        "job_label": fx.job_label,
+        "department": "customer_service",
+        "description": "Refine the customer service journey",
+    });
+    let proposal = insert_proposal_row(
+        &fx.e,
+        fx.tenant,
+        session,
+        Some(fx.job_id),
+        "journey_draft",
+        "journey",
+        "J4",
+        "activity",
+        &payload,
     )
-    .bind(tenant)
-    .fetch_one(&e.owner)
+    .await;
+
+    // role gates
+    let (s, b) = accept(&fx.e, proposal, &fx.release).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["error"]["code"], json!("forbidden"), "{b}");
+    assert_eq!(b["error"]["missing_role"], json!("job_designer"), "{b}");
+    let (s, b) = accept(&fx.e, proposal, &fx.observer).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["error"]["code"], json!("forbidden"), "{b}");
+    assert_eq!(b["error"]["missing_role"], json!("tenant_admin"), "{b}");
+    let still_open: String =
+        sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&fx.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(still_open, "open");
+
+    let ledger_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(fx.job_id)
+            .fetch_one(&fx.e.owner)
+            .await
+            .unwrap();
+    let rev_before: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+        .bind(fx.job_id)
+        .fetch_one(&fx.e.owner)
+        .await
+        .unwrap();
+
+    let (s, b) = accept(&fx.e, proposal, &fx.jd).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["proposal"]["accepted_by"], json!("u-jd"), "{b}");
+    assert!(b["proposal"]["ledger_id"].is_null(), "{b}");
+    let run_id = b["run_id"].as_i64().expect("run_id");
+    assert_eq!(
+        b["proposal"]["result"],
+        json!({"run_id": run_id, "job_key": fx.job_key}),
+        "{b}"
+    );
+    assert_eq!(b["run"]["id"], json!(run_id), "{b}");
+    assert_eq!(b["run"]["scope"], json!("tenant"), "{b}");
+    assert_eq!(b["run"]["job"], json!(fx.job_key), "{b}");
+    assert_eq!(b["run"]["industry"], json!("retail"), "{b}");
+    assert_eq!(b["run"]["department"], json!("customer_service"), "{b}");
+    assert_eq!(b["run"]["status"], json!("running"), "{b}");
+    assert_eq!(b["run"]["current_step"], json!("journey"), "{b}");
+    let steps = b["run"]["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 6, "{steps:?}");
+    assert_eq!(steps[0]["key"], json!("input"));
+    assert_eq!(steps[0]["status"], json!("done"));
+    assert_eq!(steps[1]["key"], json!("journey"));
+    assert_eq!(steps[1]["status"], json!("current"));
+    assert!(
+        steps[2..].iter().all(|st| st["status"] == json!("todo")),
+        "{steps:?}"
+    );
+
+    let (
+        scope,
+        job_id,
+        job_key,
+        funding,
+        provider,
+        status,
+        current_step,
+        description,
+        started_by,
+    ): (
+        String,
+        Option<Uuid>,
+        String,
+        String,
+        Value,
+        String,
+        String,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT scope, job_id, job_key, funding, provider, status, current_step, description, started_by \
+           FROM generator_run WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&fx.e.owner)
     .await
     .unwrap();
-    let proposal_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO authoring_proposal \
-            (tenant_id, session_id, job_id, kind, area, page, target_kind, payload) \
-         VALUES ($1, $2, NULL, 'journey_draft', 'journeys', 'J5', '', '{}') RETURNING id",
+    assert_eq!(scope, "tenant");
+    assert_eq!(job_id, Some(fx.job_id));
+    assert_eq!(job_key, fx.job_key);
+    assert_eq!(funding, "tenant_byo");
+    assert_eq!(
+        provider["provider_id"],
+        json!(fx.provider.unwrap().to_string()),
+        "{provider}"
+    );
+    assert_eq!(provider["model"], json!("gpt-test"), "{provider}");
+    assert_eq!(provider["funding"], json!("tenant_byo"), "{provider}");
+    assert!(
+        provider.get("key").is_none() && provider.get("token").is_none(),
+        "never a key: {provider}"
+    );
+    assert_eq!(status, "running");
+    assert_eq!(current_step, "journey");
+    assert_eq!(description, "Refine the customer service journey");
+    assert_eq!(started_by, "u-jd");
+
+    let step_rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT step, status FROM generator_step WHERE run_id = $1 ORDER BY ord")
+            .bind(run_id)
+            .fetch_all(&fx.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(step_rows.len(), 6);
+    assert_eq!(step_rows[0], ("input".to_string(), "done".to_string()));
+    assert_eq!(step_rows[1], ("journey".to_string(), "current".to_string()));
+
+    let audit_details: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_event \
+          WHERE tenant_id = $1 AND action = 'generator.start' AND job = $2 \
+          ORDER BY id DESC LIMIT 1",
     )
-    .bind(tenant)
-    .bind(session_id)
-    .fetch_one(&e.owner)
+    .bind(fx.tenant)
+    .bind(&fx.job_key)
+    .fetch_one(&fx.e.owner)
     .await
     .unwrap();
-    let tok = person("u-admin", &[]);
-    let uri = format!("/api/authoring/proposals/{proposal_id}/accept");
-    let (s, b) = send(&e.app, req("POST", &uri, Some(&tok), json!({}))).await;
+    assert_eq!(audit_details["run"], json!(run_id), "{audit_details}");
+    assert_eq!(
+        audit_details["result"]["scope"],
+        json!("tenant"),
+        "{audit_details}"
+    );
+    assert_eq!(
+        audit_details["result"]["department"],
+        json!("customer_service"),
+        "{audit_details}"
+    );
+
+    // no design write from the accept
+    let ledger_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
+            .bind(fx.job_id)
+            .fetch_one(&fx.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        ledger_after, ledger_before,
+        "journey accept writes no draft_ledger"
+    );
+    let rev_after: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+        .bind(fx.job_id)
+        .fetch_one(&fx.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        rev_after, rev_before,
+        "journey accept leaves draft_rev unchanged"
+    );
+
+    // double accept refused and exactly one run
+    let (s, b) = accept(&fx.e, proposal, &fx.jd).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("proposal_not_open"), "{b}");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM generator_run WHERE tenant_id = $1")
+        .bind(fx.tenant)
+        .fetch_one(&fx.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(runs, 1, "exactly one generator run");
+
+    // a tenant_admin holds every role (D127) and may also accept a journey_draft
+    let admin = person("u-admin", &[]);
+    let second = insert_proposal_row(
+        &fx.e,
+        fx.tenant,
+        session,
+        Some(fx.job_id),
+        "journey_draft",
+        "journey",
+        "J4",
+        "activity",
+        &payload,
+    )
+    .await;
+    let (s, b) = accept(&fx.e, second, &admin).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["proposal"]["accepted_by"], json!("u-admin"), "{b}");
+}
+
+/// E2: without a bound tenant generator provider the accept is 409 `generator_provider_missing`;
+/// the transaction rolls back: proposal stays open, no run and no generator.start audit row.
+#[tokio::test]
+async fn journey_draft_accept_without_generator_provider_keeps_proposal_open() {
+    let fx = journey_fixture(false).await;
+    let session = insert_session_row(&fx.e, fx.tenant, "u-admin", "review", None).await;
+    let payload = json!({
+        "job_key": fx.job_key,
+        "job_label": fx.job_label,
+        "department": "customer_service",
+        "description": "x",
+    });
+    let proposal = insert_proposal_row(
+        &fx.e,
+        fx.tenant,
+        session,
+        Some(fx.job_id),
+        "journey_draft",
+        "journey",
+        "J4",
+        "activity",
+        &payload,
+    )
+    .await;
+    let (s, b) = accept(&fx.e, proposal, &fx.jd).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(
+        b["error"]["code"],
+        json!("generator_provider_missing"),
+        "{b}"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
+        .bind(proposal)
+        .fetch_one(&fx.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(state, "open", "a failed accept keeps the proposal open");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM generator_run WHERE tenant_id = $1")
+        .bind(fx.tenant)
+        .fetch_one(&fx.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0, "no run was written");
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE tenant_id = $1 AND action = 'generator.start'",
+    )
+    .bind(fx.tenant)
+    .fetch_one(&fx.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(audits, 0, "no generator.start audit row");
+}
+
+/// E2: a journey_draft accept needs a job: NULL job_id is 422 `proposal_missing_job`; an archived
+/// job is 404 `job_not_found`.
+#[tokio::test]
+async fn journey_draft_accept_requires_an_active_job() {
+    let fx = journey_fixture(false).await;
+    let session = insert_session_row(&fx.e, fx.tenant, "u-admin", "review", None).await;
+    let no_job = insert_proposal_row(
+        &fx.e,
+        fx.tenant,
+        session,
+        None,
+        "journey_draft",
+        "journey",
+        "J4",
+        "activity",
+        &json!({"description": "x"}),
+    )
+    .await;
+    let (s, b) = accept(&fx.e, no_job, &fx.jd).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    assert_eq!(b["error"]["code"], json!("proposal_not_acceptable"), "{b}");
+    assert_eq!(b["error"]["code"], json!("proposal_missing_job"), "{b}");
+
+    sqlx::query("UPDATE jobs SET status = 'archived', archived_at = now() WHERE id = $1")
+        .bind(fx.job_id)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    let archived = insert_proposal_row(
+        &fx.e,
+        fx.tenant,
+        session,
+        Some(fx.job_id),
+        "journey_draft",
+        "journey",
+        "J4",
+        "activity",
+        &json!({"department": "customer_service", "description": "x"}),
+    )
+    .await;
+    let (s, b) = accept(&fx.e, archived, &fx.jd).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(b["error"]["code"], json!("job_not_found"), "{b}");
+}
+
+/// E2: draft_proposal(existing job) emits one journey_draft (after selection); a second draft for the
+/// same session/job does not duplicate the open journey_draft; accepting it starts a tenant run.
+#[tokio::test]
+async fn draft_proposal_existing_job_emits_journey_draft_and_accept_starts_run() {
+    let fx = journey_fixture(true).await;
+    let session = insert_session_row(&fx.e, fx.tenant, "u-admin", "review", None).await;
+    let session_model = {
+        let mut tx = begin_scoped(&fx.e.state.db, fx.tenant).await.unwrap();
+        let s = store::get_session(&mut tx, session).await.unwrap();
+        tx.commit().await.unwrap();
+        s
+    };
+    let t = tenant_ctx(fx.tenant, "u-admin");
+    let proposals = draft_proposal(
+        &fx.e.state.db,
+        &fx.e.state,
+        &t,
+        &session_model,
+        "Refine journey for returns",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(fx.job_key.as_str()),
+    )
+    .await
+    .expect("existing-job proposals are drafted");
+    assert_eq!(proposals[0].kind, "selection");
+    let jp = proposals
+        .iter()
+        .find(|p| p.kind == "journey_draft")
+        .expect("a journey_draft proposal is drafted");
+    assert_eq!(jp.job_id, Some(fx.job_id));
+    assert_eq!(jp.area, "journey");
+    assert_eq!(jp.page, "J4");
+    assert_eq!(jp.target_kind, "activity");
+    assert_eq!(jp.payload["job_key"], json!(fx.job_key), "{}", jp.payload);
+    assert_eq!(
+        jp.payload["department"],
+        json!("customer_service"),
+        "{}",
+        jp.payload
+    );
+    let desc = jp.payload["description"].as_str().expect("description");
+    assert!(desc.starts_with("Refine journey for returns"), "{desc}");
+    assert!(desc.contains("admin picked"), "{desc}");
+    assert!(desc.chars().count() <= 4000, "{desc}");
+
+    // a second draft reuses the open journey_draft (no duplicate row)
+    let again = draft_proposal(
+        &fx.e.state.db,
+        &fx.e.state,
+        &t,
+        &session_model,
+        "Again",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(fx.job_key.as_str()),
+    )
+    .await
+    .expect("second draft");
+    assert!(
+        again.iter().all(|p| p.kind != "journey_draft"),
+        "an existing open journey_draft is not duplicated: {:?}",
+        again.iter().map(|p| p.kind.as_str()).collect::<Vec<_>>()
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authoring_proposal \
+          WHERE session_id = $1 AND job_id = $2 AND kind = 'journey_draft'",
+    )
+    .bind(session)
+    .bind(fx.job_id)
+    .fetch_one(&fx.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "one journey_draft row");
+
+    let (s, b) = accept(&fx.e, jp.id, &fx.jd).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["state"], json!("accepted"), "{b}");
+    assert_eq!(b["run"]["job"], json!(fx.job_key), "{b}");
+    let run_id = b["run_id"].as_i64().expect("run id");
+    assert_eq!(b["proposal"]["result"]["run_id"], json!(run_id));
+    let job_on_run: Option<Uuid> =
+        sqlx::query_scalar("SELECT job_id FROM generator_run WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(&fx.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(job_on_run, Some(fx.job_id));
 }
 
 /// `POST /api/authoring/sessions/{id}/proposals`: blank candidate -> 422 `invalid_candidate`; a valid
@@ -1633,6 +2490,25 @@ async fn draft_proposal_route_requires_candidate_and_returns_proposal() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error"]["code"], json!("invalid_candidate"), "{b}");
 
+    // RL6: a well-formed but unknown pair is refused invalid_candidate (never falls through)
+    for (industry, department) in [
+        ("bogus", "customer_service"),
+        ("retail", "not_a_department"),
+    ] {
+        let (s, b) = send(
+            &e.app,
+            req(
+                "POST",
+                &uri,
+                Some(&tok),
+                json!({"industry": industry, "department": department}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert_eq!(b["error"]["code"], json!("invalid_candidate"), "{b}");
+    }
+
     let (s, b) = send(
         &e.app,
         req(
@@ -1657,4 +2533,970 @@ async fn draft_proposal_route_requires_candidate_and_returns_proposal() {
         Some(1),
         "{b}"
     );
+}
+
+/// Create one more retail department through the platform's super_admin routes (head + a row + tag), so
+/// it is a real selection option.
+async fn add_retail_department(e: &TestEnv, department: &str, label: &str) {
+    let (s, b) = sa(
+        e,
+        "POST",
+        "/api/layers",
+        json!({
+            "scope": "industry_dept",
+            "industry": "retail",
+            "department": department,
+            "label": label,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create department layer: {b}");
+    let layer_id = b["id"].as_str().expect("layer id").to_string();
+    let (s, b) = sa(
+        e,
+        "POST",
+        &format!("/api/layers/{layer_id}/rows"),
+        json!({
+            "kind": "job_setting",
+            "key": "department_default",
+            "op": "add",
+            "fields": {"label": format!("{label} default")},
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    tag(e, &format!("industry_dept/retail/{department}")).await;
+}
+
+async fn session_model(
+    e: &TestEnv,
+    tenant: Uuid,
+    session: Uuid,
+) -> agent_api::authoring::types::AuthoringSession {
+    let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
+    let s = store::get_session(&mut tx, session).await.unwrap();
+    tx.commit().await.unwrap();
+    s
+}
+
+/// RM5: POST .../proposals takes the session turn slot (409 `turn_in_progress` when busy, released
+/// afterwards) and returns the existing open `create_job` proposal for the same pair instead of rows of
+/// duplicates.
+#[tokio::test]
+async fn draft_proposal_route_turn_lock_and_dedupe() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    insert_tenant(&e.owner, tenant, &format!("S4 dedupe {tenant}")).await;
+    common::licence_active(&e.owner, tenant).await;
+    insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let tok = person("u-admin", &[]);
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&tok),
+            json!({"title": "dedupe", "scope": "create"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let session_id: Uuid = b["id"].as_str().unwrap().parse().unwrap();
+    let uri = format!("/api/authoring/sessions/{session_id}/proposals");
+    let body = json!({"industry": "retail", "department": "customer_service"});
+
+    let (s, b) = send(&e.app, req("POST", &uri, Some(&tok), body.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let first = b["proposal"]["id"].as_str().unwrap().to_string();
+    assert_eq!(b["proposal"]["kind"], json!("create_job"), "{b}");
+
+    let (s, b) = send(&e.app, req("POST", &uri, Some(&tok), body.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["proposal"]["id"],
+        json!(first),
+        "a repeat pick returns the same open proposal: {b}"
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_proposal WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "one proposal row, no duplicate");
+
+    let (started, token): (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) =
+        sqlx::query_as("SELECT turn_started_at, turn_token FROM authoring_session WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(
+        started.is_none() && token.is_none(),
+        "the turn slot is released after the request"
+    );
+
+    // a busy turn refuses the draft route with 409 turn_in_progress
+    sqlx::query(
+        "UPDATE authoring_session SET turn_started_at = now(), turn_token = $2 WHERE id = $1",
+    )
+    .bind(session_id)
+    .bind(Uuid::now_v7())
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = send(&e.app, req("POST", &uri, Some(&tok), body.clone())).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("turn_in_progress"), "{b}");
+    let rows_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_proposal WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(rows_after, 1, "a busy session drafts nothing");
+}
+
+/// G1: a review-scope session requires `job` (422 `job_required_for_review`) and targets it (selection,
+/// knowledge kinds, journey_draft — never create_job); a create-scope session ignores `job` and drafts
+/// create_job.
+#[tokio::test]
+async fn draft_proposal_route_review_scope_requires_job_and_targets_it() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    let tok = person("u-admin", &[]);
+
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&tok),
+            json!({"title": "review", "scope": "review"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let review_id = b["id"].as_str().expect("session id").to_string();
+    let review_uri = format!("/api/authoring/sessions/{review_id}/proposals");
+
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &review_uri,
+            Some(&tok),
+            json!({"industry": "retail", "department": "customer_service"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("job_required_for_review"), "{b}");
+
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &review_uri,
+            Some(&tok),
+            json!({"industry": "retail", "department": "customer_service", "job": "no_such_job"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("unknown_job"), "{b}");
+
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &review_uri,
+            Some(&tok),
+            json!({
+                "industry": "retail",
+                "department": "customer_service",
+                "job": f.job.job_key,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["kind"], json!("selection"), "{b}");
+    assert_eq!(b["proposal"]["job_id"], json!(f.job.job_id), "{b}");
+    let kinds: Vec<&str> = b["session"]["proposals"]
+        .as_array()
+        .expect("proposals")
+        .iter()
+        .map(|p| p["kind"].as_str().unwrap_or(""))
+        .collect();
+    assert!(kinds.contains(&"selection"), "{kinds:?}");
+    assert!(kinds.contains(&"journey_draft"), "{kinds:?}");
+    assert!(
+        !kinds.contains(&"create_job"),
+        "a review pick never drafts create_job: {kinds:?}"
+    );
+    assert!(
+        b["session"]["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["job_id"] == json!(f.job.job_id)),
+        "{b}"
+    );
+
+    // a review pick may name only the job: the pair is derived from the job's current selection
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&tok),
+            json!({"title": "review-only-job", "scope": "review"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let review_only = b["id"].as_str().expect("session id").to_string();
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/authoring/sessions/{review_only}/proposals"),
+            Some(&tok),
+            json!({"job": f.job.job_key}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["kind"], json!("selection"), "{b}");
+    assert_eq!(b["proposal"]["job_id"], json!(f.job.job_id), "{b}");
+
+    // create scope ignores `job` and drafts create_job
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&tok),
+            json!({"title": "create", "scope": "create"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let create_id = b["id"].as_str().expect("session id").to_string();
+    let create_uri = format!("/api/authoring/sessions/{create_id}/proposals");
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &create_uri,
+            Some(&tok),
+            json!({
+                "industry": "retail",
+                "department": "customer_service",
+                "job": f.job.job_key,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["proposal"]["kind"], json!("create_job"), "{b}");
+    assert!(b["proposal"]["job_id"].is_null(), "{b}");
+}
+
+/// RM6: accept checks the proposal state and the session's open blocking questions BEFORE the pack
+/// listing prefetch: an open question refuses 409 `open_questions` (no strata call), a closed proposal
+/// refuses 409 `proposal_not_open` first.
+#[tokio::test]
+async fn accept_checks_state_and_questions_before_pack_listing() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    insert_user(&e.owner, "u-jd", f.tenant, "job_designer").await;
+    let jd = person("u-jd", &[]);
+    let session = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+
+    let open = insert_proposal_row(
+        &e,
+        f.tenant,
+        session,
+        Some(f.job.job_id),
+        "knowledge_kind",
+        "knowledge",
+        "J10",
+        "support|policy.returns",
+        &json!({"stage": "support", "kind": "policy.returns", "packs": ["care_pack@1"]}),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO authoring_question (tenant_id, session_id, field, prompt, blocking) \
+         VALUES ($1, $2, 'doubt', 'Is the pack right?', true)",
+    )
+    .bind(f.tenant)
+    .bind(session)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = accept(&e, open, &jd).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("open_questions"), "{b}");
+    assert!(
+        b["error"]["question_ids"]
+            .as_array()
+            .is_some_and(|q| q.len() == 1),
+        "{b}"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
+        .bind(open)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(state, "open");
+
+    let closed = insert_proposal_row(
+        &e,
+        f.tenant,
+        session,
+        Some(f.job.job_id),
+        "knowledge_kind",
+        "knowledge",
+        "J10",
+        "support|policy.returns",
+        &json!({"stage": "support", "kind": "policy.returns", "packs": ["care_pack@1"]}),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE authoring_proposal SET state = 'accepted', accepted_by = 'u-jd', accepted_at = now() \
+          WHERE id = $1",
+    )
+    .bind(closed)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = accept(&e, closed, &jd).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("proposal_not_open"), "{b}");
+}
+
+/// RM7: two create_job proposals for the same department and no explicit key get the first and second
+/// free keys (`customer_service`, `customer_service_2`), both accepted.
+#[tokio::test]
+async fn create_job_accept_chooses_distinct_free_keys() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    insert_tenant(&e.owner, tenant, &format!("S4 keys {tenant}")).await;
+    common::licence_active(&e.owner, tenant).await;
+    insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let session = insert_session_row(&e, tenant, "u-admin", "create", None).await;
+    let selection = json!({
+        "profile": "retail_ecommerce",
+        "industry": "retail",
+        "departments": [DEPARTMENT_LAYER],
+        "areas": ["order-support"],
+        "dimensions": {"channel": ["chat"]},
+        "region": null,
+    });
+    let payload = json!({"selection": selection, "label": "Customer service agent"});
+    let first = insert_proposal_row(
+        &e,
+        tenant,
+        session,
+        None,
+        "create_job",
+        "jobs",
+        "J1",
+        "",
+        &payload,
+    )
+    .await;
+    let second = insert_proposal_row(
+        &e,
+        tenant,
+        session,
+        None,
+        "create_job",
+        "jobs",
+        "J1",
+        "",
+        &payload,
+    )
+    .await;
+    let tok = person("u-admin", &[]);
+    let (s, b) = accept(&e, first, &tok).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["job"]["key"], json!("customer_service"), "{b}");
+    let (s, b) = accept(&e, second, &tok).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["job"]["key"], json!("customer_service_2"), "{b}");
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 2);
+}
+
+/// RM1: a selection proposal accepts against the draft-time `expected_updated_at` baseline; an
+/// intervening job_target edit is refused 409 `selection_changed` and never overwritten.
+#[tokio::test]
+async fn selection_accept_refuses_stale_baseline() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = 'eu', languages = $3 WHERE id = $1",
+    )
+    .bind(f.tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let session = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+    let model = session_model(&e, f.tenant, session).await;
+    let t = tenant_ctx(f.tenant, "u-admin");
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted");
+    let sp = proposals
+        .iter()
+        .find(|p| p.kind == "selection")
+        .expect("selection proposal");
+    assert!(
+        sp.payload["expected_updated_at"].is_string(),
+        "{}",
+        sp.payload
+    );
+
+    // an intervening edit after the draft
+    let changed = json!({
+        "profile": "retail_ecommerce",
+        "industry": "retail",
+        "departments": [DEPARTMENT_LAYER],
+        "areas": ["order-support"],
+        "dimensions": {"channel": ["chat"]},
+        "region": "us",
+    });
+    sqlx::query(
+        "UPDATE job_target SET selection = $2, updated_by = 'someone_else', \
+                updated_at = updated_at + interval '1 second' \
+          WHERE job_id = $1",
+    )
+    .bind(f.job.job_id)
+    .bind(&changed)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let rev_before: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    let tok = person("u-admin", &[]);
+    let (s, b) = accept(&e, sp.id, &tok).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("selection_changed"), "{b}");
+    let stored: Value = sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored, changed,
+        "the stale proposal did not overwrite the edit"
+    );
+    let rev_after: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(rev_after, rev_before, "no draft write on a refused accept");
+    let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
+        .bind(sp.id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(state, "open");
+}
+
+/// M7/M9: an existing job adds a second department of the same industry: the selection keeps the
+/// current department and adds the picked one, with the `selection.departments.added` suggestion and its
+/// provenance; the journey_draft carries an empty department because the job does not select it yet.
+#[tokio::test]
+async fn existing_job_same_industry_add_department_proposal() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    add_retail_department(&e, "billing", "Billing").await;
+    let session = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+    let model = session_model(&e, f.tenant, session).await;
+    let t = tenant_ctx(f.tenant, "u-admin");
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "Add billing",
+        &[],
+        Some(("retail", "billing")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted");
+    assert_eq!(proposals[0].kind, "selection");
+    let sel = &proposals[0].payload;
+    assert_eq!(
+        sel["selection"]["departments"],
+        json!([DEPARTMENT_LAYER, "industry_dept/retail/billing"]),
+        "{sel}"
+    );
+    assert_eq!(
+        sel["current_selection"]["departments"],
+        json!([DEPARTMENT_LAYER]),
+        "{sel}"
+    );
+    let suggestions = sel["suggestions"].as_array().expect("suggestions");
+    let added = suggestions
+        .iter()
+        .find(|s| s["field"] == json!("selection.departments.added"))
+        .expect("selection.departments.added suggestion");
+    assert_eq!(
+        added["value"],
+        json!("industry_dept/retail/billing"),
+        "{added}"
+    );
+    assert_eq!(added["source"], json!(SOURCE_TENANT_EVIDENCE), "{added}");
+    assert!(
+        added["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["quote"] == json!("industry_dept/retail/billing")),
+        "{added}"
+    );
+    let jp = proposals
+        .iter()
+        .find(|p| p.kind == "journey_draft")
+        .expect("journey_draft");
+    assert_eq!(
+        jp.payload["department"],
+        json!(""),
+        "billing is not in the job's current selection yet: {}",
+        jp.payload
+    );
+}
+
+/// RH2: an existing job's knowledge kinds fold from its OWN pinned template version, never the newest
+/// platform tags: a kind added by department v2 is not proposed for a job pinned to v1; a job pinned to
+/// the newest template (which includes v2) gets the proposal once unbound.
+#[tokio::test]
+async fn existing_job_pins_its_own_template_version_for_knowledge_kinds() {
+    let e = common::env().await;
+    common::platform::offering(&e).await;
+    let tenant_v1 = Uuid::now_v7();
+    let f_v1 =
+        design_contract::new_job_for_on(&e, tenant_v1, (common::platform::JOB_LAYER.to_owned(), 1))
+            .await;
+    let pins_v1: Value = sqlx::query_scalar("SELECT pins FROM jobs WHERE id = $1")
+        .bind(f_v1.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert!(
+        pins_v1
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["layer"] == json!(DEPARTMENT_LAYER) && p["version"] == json!(1)),
+        "the v1 job pins the department at v1: {pins_v1}"
+    );
+
+    // department v2 adds a required knowledge kind with a pack pin
+    add_row(
+        &e,
+        DEPARTMENT_LAYER,
+        "stage_knowledge_kind",
+        "support|policy.returns",
+        json!({"label": "Returns policy", "required": true}),
+    )
+    .await;
+    add_row(
+        &e,
+        DEPARTMENT_LAYER,
+        "knowledge_pack",
+        "support|policy.returns|care_pack",
+        json!({"version": 1}),
+    )
+    .await;
+    tag(&e, DEPARTMENT_LAYER).await;
+
+    let session_v1 = insert_session_row(&e, tenant_v1, "u-admin", "review", None).await;
+    let model_v1 = session_model(&e, tenant_v1, session_v1).await;
+    let t_v1 = tenant_ctx(tenant_v1, "u-admin");
+    let proposals_v1 = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t_v1,
+        &model_v1,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f_v1.job.job_key.as_str()),
+    )
+    .await
+    .expect("v1 job proposals are drafted");
+    assert_eq!(proposals_v1[0].kind, "selection");
+    assert!(
+        proposals_v1.iter().all(|p| p.kind != "knowledge_kind"),
+        "a kind added by department v2 is not proposed for a job pinned to v1: {:?}",
+        proposals_v1
+            .iter()
+            .map(|p| (&p.kind, &p.target_kind))
+            .collect::<Vec<_>>()
+    );
+
+    // a job pinned to the newest template (department v2) does get the proposal once unbound
+    add_row(
+        &e,
+        common::platform::JOB_LAYER,
+        "job_setting",
+        "rh2_bump",
+        json!({"label": "Bump"}),
+    )
+    .await;
+    tag(&e, common::platform::JOB_LAYER).await;
+    let tenant_v2 = Uuid::now_v7();
+    let template = design_contract::latest_template(&e).await;
+    let f_v2 = design_contract::new_job_for_on(&e, tenant_v2, template).await;
+    clear_kind_binding(&e, f_v2.job.job_id, "support", "policy.returns").await;
+    let session_v2 = insert_session_row(&e, tenant_v2, "u-admin", "review", None).await;
+    let model_v2 = session_model(&e, tenant_v2, session_v2).await;
+    let t_v2 = tenant_ctx(tenant_v2, "u-admin");
+    let proposals_v2 = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t_v2,
+        &model_v2,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f_v2.job.job_key.as_str()),
+    )
+    .await
+    .expect("v2 job proposals are drafted");
+    let kp = proposals_v2
+        .iter()
+        .find(|p| p.kind == "knowledge_kind")
+        .expect("a v2-pinned job gets the knowledge kind proposal");
+    assert_eq!(kp.target_kind, "support|policy.returns");
+    assert_eq!(kp.payload["packs"], json!(["care_pack@1"]));
+}
+
+/// H3: an archived job is 422 `unknown_job` as a draft target and 404 `job_not_found` on selection and
+/// knowledge_kind accept.
+#[tokio::test]
+async fn archived_job_is_refused_by_draft_and_accept() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    insert_user(&e.owner, "u-jd", f.tenant, "job_designer").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(f.tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let session = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+    let model = session_model(&e, f.tenant, session).await;
+    let t = tenant_ctx(f.tenant, "u-admin");
+    sqlx::query("UPDATE jobs SET status = 'archived', archived_at = now() WHERE id = $1")
+        .bind(f.job.job_id)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let err = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect_err("archived job refused");
+    assert_eq!(err.code(), "unknown_job");
+    assert_eq!(err.status_and_code().0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let selection = insert_proposal_row(
+        &e,
+        f.tenant,
+        session,
+        Some(f.job.job_id),
+        "selection",
+        "release",
+        "J14",
+        "selection",
+        &json!({"selection": {"industry": "retail", "departments": [DEPARTMENT_LAYER]}}),
+    )
+    .await;
+    let admin = person("u-admin", &[]);
+    let (s, b) = accept(&e, selection, &admin).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(b["error"]["code"], json!("job_not_found"), "{b}");
+
+    let knowledge = insert_proposal_row(
+        &e,
+        f.tenant,
+        session,
+        Some(f.job.job_id),
+        "knowledge_kind",
+        "knowledge",
+        "J10",
+        "support|policy.returns",
+        &json!({"stage": "support", "kind": "policy.returns", "store": "support"}),
+    )
+    .await;
+    let jd = person("u-jd", &[]);
+    let (s, b) = accept(&e, knowledge, &jd).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(b["error"]["code"], json!("job_not_found"), "{b}");
+}
+
+/// H6: unknown proposal id 404; NULL job_id 422 `proposal_missing_job`; malformed knowledge_kind
+/// payloads 422 `proposal_not_acceptable` and leave the proposal open.
+#[tokio::test]
+async fn knowledge_accept_malformed_payloads_and_missing_job() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    insert_user(&e.owner, "u-jd", f.tenant, "job_designer").await;
+    let admin = person("u-admin", &[]);
+    let jd = person("u-jd", &[]);
+    let session = insert_session_row(&e, f.tenant, "u-jd", "review", None).await;
+
+    let (s, b) = accept(&e, Uuid::new_v4(), &admin).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(
+        b["error"]["code"],
+        json!("authoring_proposal_not_found"),
+        "{b}"
+    );
+
+    let selection = insert_proposal_row(
+        &e,
+        f.tenant,
+        session,
+        None,
+        "selection",
+        "release",
+        "J14",
+        "selection",
+        &json!({"selection": {"industry": "retail", "departments": [DEPARTMENT_LAYER]}}),
+    )
+    .await;
+    let (s, b) = accept(&e, selection, &admin).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("proposal_missing_job"), "{b}");
+    let knowledge = insert_proposal_row(
+        &e,
+        f.tenant,
+        session,
+        None,
+        "knowledge_kind",
+        "knowledge",
+        "J10",
+        "support|policy.returns",
+        &json!({"stage": "support", "kind": "policy.returns", "store": "support"}),
+    )
+    .await;
+    let (s, b) = accept(&e, knowledge, &jd).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("proposal_missing_job"), "{b}");
+
+    for payload in [
+        json!({"kind": "policy.returns", "store": "support"}),
+        json!({"stage": "support", "store": "support"}),
+        json!({"stage": "support", "kind": "policy.returns", "packs": "care_pack@1"}),
+        json!({"stage": "support", "kind": "policy.returns", "store": 42}),
+        json!({"stage": "support", "kind": "policy.returns"}),
+        json!({"stage": "support", "kind": "policy.returns", "packs": []}),
+        json!({"stage": "support", "kind": "policy.returns", "packs": [123]}),
+    ] {
+        let id = insert_proposal_row(
+            &e,
+            f.tenant,
+            session,
+            Some(f.job.job_id),
+            "knowledge_kind",
+            "knowledge",
+            "J10",
+            "support|policy.returns",
+            &payload,
+        )
+        .await;
+        let (s, b) = accept(&e, id, &jd).await;
+        assert_eq!(
+            s,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "payload {payload}: {b}"
+        );
+        assert_eq!(
+            b["error"]["code"],
+            json!("proposal_not_acceptable"),
+            "payload {payload}: {b}"
+        );
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
+                .bind(id)
+                .fetch_one(&e.owner)
+                .await
+                .unwrap();
+        assert_eq!(state, "open", "payload {payload}");
+    }
+}
+
+/// RL8: the platform-pack suggestions of a selection proposal are ranked by (key, version) and capped
+/// at 50, like `read_knowledge`.
+#[tokio::test]
+async fn selection_pack_suggestions_are_capped_at_fifty() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    insert_tenant(&e.owner, tenant, &format!("S4 packs {tenant}")).await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    for n in 0..55 {
+        let key = format!("pack_{n:02}");
+        sqlx::query(
+            "INSERT INTO platform_pack \
+                (tenant_id, pack_key, version, root_id, published_at, listed, state) \
+             VALUES ($1, $2, 1, $3, now(), true, 'published')",
+        )
+        .bind(tenant)
+        .bind(&key)
+        .bind(Uuid::new_v4())
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+    let session = insert_session_row(&e, tenant, "u-admin", "create", None).await;
+    let model = session_model(&e, tenant, session).await;
+    let t = tenant_ctx(tenant, "u-admin");
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        None,
+    )
+    .await
+    .expect("a proposal is drafted");
+    let suggestions = proposals[0].payload["suggestions"]
+        .as_array()
+        .expect("suggestions");
+    let packs: Vec<&str> = suggestions
+        .iter()
+        .filter_map(|s| s["field"].as_str())
+        .filter(|f| f.starts_with("platform_pack."))
+        .collect();
+    assert_eq!(packs.len(), 50, "pack suggestions are capped at fifty");
+    assert_eq!(packs.first(), Some(&"platform_pack.pack_00@1"));
+    assert_eq!(packs.last(), Some(&"platform_pack.pack_49@1"));
+}
+
+/// L3: a classifier 503 from a bound provider propagates instead of silently falling back to the
+/// tenant profile; nothing is drafted.
+async fn unavailable_completions() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": "down"})),
+    )
+}
+
+#[tokio::test]
+async fn classifier_unavailable_propagates_instead_of_profile_fallback() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/chat/completions", post(unavailable_completions));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tenant = Uuid::now_v7();
+    let e = common::env_with(|vars| configure_provider_env(vars, tenant, addr.port())).await;
+    insert_tenant(&e.owner, tenant, &format!("S4 l3 {tenant}")).await;
+    insert_user(&e.owner, "u-im", tenant, "integrations_manager").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    bind_generator_provider(&e, "u-im", &format!("http://{addr}/v1")).await;
+    let session = insert_session_row(&e, tenant, "u-im", "create", None).await;
+    let model = session_model(&e, tenant, session).await;
+    let t = tenant_ctx(tenant, "u-im");
+    let err = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "We run a retail customer service desk",
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect_err("the classifier's 503 propagates instead of profile fallback");
+    assert_eq!(err.code(), "unavailable");
+    assert_eq!(err.status_and_code().0, StatusCode::SERVICE_UNAVAILABLE);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_proposal WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "nothing was drafted");
 }

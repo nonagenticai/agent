@@ -28,6 +28,12 @@ use crate::usage::emit::{UsageEvent, emit};
 const CLASSIFY_PROMPT: &str = include_str!("prompts/classify.md");
 const MAX_PASSAGES_PER_ARTIFACT: usize = 3;
 const MAX_PASSAGE_CHARS: usize = 1500;
+/// Global cap on the number of document passages sent to the model in one classify call (across
+/// all uploaded artifacts; spread round-robin so one huge artifact cannot crowd out the others).
+const MAX_CLASSIFY_PASSAGES: usize = 30;
+/// Global cap (characters) on the total document passage text sent to the model in one classify
+/// call (across all uploaded artifacts).
+const MAX_CLASSIFY_PASSAGE_CHARS: usize = 40_000;
 const MAX_CANDIDATES: usize = 5;
 const EVIDENCE_KINDS: [&str; 4] = ["passage", "layer_key", "axis_value", "template_tag"];
 
@@ -377,24 +383,57 @@ fn user_message(text: &str, catalogue: &Value, passages: &[Passage]) -> String {
     s
 }
 
-/// Up to three passages per artifact, each truncated to [`MAX_PASSAGE_CHARS`] characters.
+/// Up to three passages per artifact, each truncated to [`MAX_PASSAGE_CHARS`] characters, then
+/// interleaved round-robin across artifacts (every artifact's first passage before any artifact's
+/// second, ...) up to the global [`MAX_CLASSIFY_PASSAGES`] count and
+/// [`MAX_CLASSIFY_PASSAGE_CHARS`] character budget. Deterministic; keeps the per-passage truncation.
 fn passages_of(artifacts: &[AuthoringArtifact]) -> Vec<Passage> {
-    let mut out = Vec::new();
+    let mut per_artifact: Vec<Vec<Passage>> = Vec::with_capacity(artifacts.len());
     for artifact in artifacts {
         let mut texts = Vec::new();
         collect_passages(&artifact.passages, &mut texts);
+        let mut list = Vec::new();
         for text in texts.into_iter().take(MAX_PASSAGES_PER_ARTIFACT) {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let text = if trimmed.chars().count() > MAX_PASSAGE_CHARS {
+            let text: String = if trimmed.chars().count() > MAX_PASSAGE_CHARS {
                 trimmed.chars().take(MAX_PASSAGE_CHARS).collect()
             } else {
                 trimmed.to_owned()
             };
-            out.push(Passage {
+            list.push(Passage {
                 source: artifact.file_name.clone(),
+                text,
+            });
+        }
+        per_artifact.push(list);
+    }
+    let mut out = Vec::new();
+    let mut total_chars = 0usize;
+    'rounds: for round in 0..MAX_PASSAGES_PER_ARTIFACT {
+        for list in &per_artifact {
+            if out.len() >= MAX_CLASSIFY_PASSAGES {
+                break 'rounds;
+            }
+            let Some(p) = list.get(round) else {
+                continue;
+            };
+            let remaining = MAX_CLASSIFY_PASSAGE_CHARS.saturating_sub(total_chars);
+            if remaining == 0 {
+                break 'rounds;
+            }
+            let len = p.text.chars().count();
+            let take = len.min(remaining);
+            let text: String = if take < len {
+                p.text.chars().take(take).collect()
+            } else {
+                p.text.clone()
+            };
+            total_chars += take;
+            out.push(Passage {
+                source: p.source.clone(),
                 text,
             });
         }

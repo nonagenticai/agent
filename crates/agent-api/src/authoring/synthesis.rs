@@ -7,7 +7,7 @@
 //! every suggestion marked `platform_default` or `tenant_evidence`. The assistant never writes job configuration:
 //! accepting a proposal calls the ordinary D54 handlers (see `routes/authoring/synthesis.rs`).
 use agent_model::compile::{Selection, SelectionDimensions};
-use axum::http::StatusCode;
+use chrono::SecondsFormat;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -72,7 +72,7 @@ fn normalize_department(industry: &str, raw: &str) -> String {
     }
 }
 
-fn valid_pair(options: &SelectionOptions, industry: &str, department: &str) -> bool {
+pub(crate) fn valid_pair(options: &SelectionOptions, industry: &str, department: &str) -> bool {
     options
         .industries
         .iter()
@@ -135,18 +135,15 @@ fn profile_fallback(options: &SelectionOptions, profile: &TenantProfile) -> Opti
     })
 }
 
+/// Whether a classifier error means "the tenant has no usable generator provider" so synthesis falls back
+/// to the tenant profile. Only `409 generator_provider_missing` qualifies: an unavailable (503) or malformed
+/// answer from a bound provider propagates rather than silently switching to the profile.
 fn is_fallback_error(e: &ApiError) -> bool {
-    match e {
-        ApiError::Conflict(..) | ApiError::Unavailable(..) => true,
-        ApiError::Detailed { status, .. } => {
-            *status == StatusCode::CONFLICT || *status == StatusCode::SERVICE_UNAVAILABLE
-        }
-        _ => false,
-    }
+    e.code() == "generator_provider_missing"
 }
 
 /// The normalised `(industry, department layer key)` of a raw industry/department pair.
-fn normalize_pair(industry: &str, department: &str) -> (String, String) {
+pub(crate) fn normalize_pair(industry: &str, department: &str) -> (String, String) {
     let industry = normalize_industry(industry);
     let department = normalize_department(&industry, department);
     (industry, department)
@@ -301,6 +298,16 @@ struct TemplateDefault {
     template: Option<String>,
 }
 
+/// The active tenant job a draft targets (`target_job`), with its own pinned template stack.
+struct TargetJob {
+    id: Uuid,
+    key: String,
+    label: String,
+    pins: Vec<TemplatePin>,
+    template_layer: Option<String>,
+    template_version: Option<i32>,
+}
+
 /// Resolve the newest tagged template whose default selection has the chosen industry and department; absent one,
 /// a selection holding only the pair (the options still supply profile/region).
 async fn template_default(
@@ -340,6 +347,38 @@ async fn template_default(
     })
 }
 
+/// The defaults an existing job's own pinned template offers (RH2): its template pointer when it has
+/// one and that pinned template names the chosen pair, else the pair itself with no template tag. Later
+/// tags of the template never leak into a job pinned to an older version.
+async fn template_default_pinned(
+    c: &mut PgConnection,
+    job: &TargetJob,
+    industry: &str,
+    department: &str,
+) -> ApiResult<TemplateDefault> {
+    if let (Some(layer), Some(version)) = (&job.template_layer, job.template_version)
+        && let Ok(res) = templates::resolve_template(&mut *c, layer, version).await
+    {
+        let sel = res.default_selection;
+        if sel.industry.as_str() == industry
+            && sel.departments.iter().any(|d| d.as_str() == department)
+        {
+            return Ok(TemplateDefault {
+                selection: sel,
+                template: Some(format!("{layer}@v{version}")),
+            });
+        }
+    }
+    Ok(TemplateDefault {
+        selection: Selection {
+            industry: industry.to_string(),
+            departments: vec![department.to_string()],
+            ..Selection::default()
+        },
+        template: None,
+    })
+}
+
 /// The business profile the proposal starts with: the template default's when the platform still offers it, else
 /// the first profile of the industry, else the first industry-less profile.
 fn pick_profile(
@@ -363,18 +402,28 @@ fn pick_profile(
         .map(|p| p.key.clone())
 }
 
-/// The department's required knowledge kinds and template pack pins, folded from the newest tagged hierarchy layers
+/// The department's required knowledge kinds and template pack pins, folded from the pinned hierarchy layers
 /// (`base`, `industry/<i>`, its `base_dept/<a>` archetype when it extends one, and the department — the compile's
 /// fold order), with the same `knowledge::kinds::template_seeds` fold a job's kinds are materialised from. A
 /// selected region's sub-layer (`…/region/<r>`) rides its parent family's tag and is applied by the fold (D111);
 /// it is never a pin of its own.
+///
+/// `job_pins: Some` is an existing job's own `jobs.pins` (RH2): the job's pinned versions win for every family it
+/// pins, so a kind added by a later platform tag is never proposed for a job pinned to an older version. A family
+/// the job does not pin (e.g. a department newly added to its selection) completes from the newest tag, exactly as
+/// the accept's `complete_pins` will pin it.
 async fn department_knowledge(
     c: &mut PgConnection,
     industry: &str,
     department: &str,
     selection: &Selection,
+    job: Option<&crate::design::JobRef>,
+    job_pins: Option<&[TemplatePin]>,
 ) -> ApiResult<Vec<kinds::KindSeed>> {
     let latest = templates::latest_tags(&mut *c).await?;
+    let pinned: std::collections::HashMap<&str, i32> = job_pins
+        .map(|pins| pins.iter().map(|p| (p.layer.as_str(), p.version)).collect())
+        .unwrap_or_default();
     let extends: Option<String> =
         sqlx::query_as::<_, (Option<String>,)>("SELECT extends FROM layer WHERE key = $1")
             .bind(department)
@@ -392,17 +441,24 @@ async fn department_knowledge(
     family_keys.push(department.to_string());
     let mut pins: Vec<TemplatePin> = Vec::new();
     for family in family_keys {
-        if let Some(version) = latest.get(&family) {
+        let version = match job_pins {
+            Some(_) => pinned
+                .get(family.as_str())
+                .copied()
+                .or_else(|| latest.get(&family).copied()),
+            None => latest.get(&family).copied(),
+        };
+        if let Some(version) = version {
             pins.push(TemplatePin {
                 layer: family,
-                version: *version,
+                version,
             });
         }
     }
     if pins.is_empty() {
         return Ok(Vec::new());
     }
-    let mut seeds = kinds::template_seeds(&mut *c, &pins, Some(selection), None).await?;
+    let mut seeds = kinds::template_seeds(&mut *c, &pins, Some(selection), job).await?;
     seeds.sort_by(|a, b| {
         (a.stage.as_str(), a.kind.as_str()).cmp(&(b.stage.as_str(), b.kind.as_str()))
     });
@@ -410,10 +466,11 @@ async fn department_knowledge(
 }
 
 /// The tenant's pinnable platform packs from the local cache: listed, readable, not excluded, classified
-/// `published`. No strata call is made; a cold cache yields none.
+/// `published`, ranked by (key, version) and capped at 50 like `read_knowledge` (RL8: payloads stay bounded).
+/// No strata call is made; a cold cache yields none.
 async fn pinnable_packs(c: &mut PgConnection) -> ApiResult<Vec<(String, i32)>> {
     let cache = kinds::cached_packs(&mut *c).await?;
-    Ok(cache
+    let mut packs: Vec<(String, i32)> = cache
         .into_iter()
         .filter(|p| {
             p.listed
@@ -422,7 +479,10 @@ async fn pinnable_packs(c: &mut PgConnection) -> ApiResult<Vec<(String, i32)>> {
                 && p.state.as_deref() == Some("published")
         })
         .map(|p| (p.pack_key, p.version))
-        .collect())
+        .collect();
+    packs.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
+    packs.truncate(50);
+    Ok(packs)
 }
 
 fn suggestion(
@@ -869,20 +929,33 @@ pub async fn draft_proposal(
         (profile, options)
     };
     // 1b. an existing job, when named (short tenant-scoped read; before any classifier call)
-    let target: Option<(Uuid, String, String)> = match target_job {
+    let target: Option<TargetJob> = match target_job {
         Some(key) => {
             let mut tx = t.begin(db).await?;
-            let row: Option<(Uuid, String, String)> = sqlx::query_as(
-                "SELECT id, key, label FROM jobs WHERE key = $1 AND status <> 'archived'",
-            )
-            .bind(key)
-            .fetch_optional(&mut *tx)
-            .await?;
+            let row: Option<(Uuid, String, String, Value, Option<String>, Option<i32>)> =
+                sqlx::query_as(
+                    "SELECT id, key, label, pins, template_layer, template_version \
+                       FROM jobs WHERE key = $1 AND status <> 'archived'",
+                )
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
             tx.commit().await?;
-            let (id, key, label) = row.ok_or_else(|| {
-                ApiError::Unprocessable("unknown_job", "No active job with that key.".into())
+            let (id, key, label, pins_raw, template_layer, template_version) =
+                row.ok_or_else(|| {
+                    ApiError::Unprocessable("unknown_job", "No active job with that key.".into())
+                })?;
+            let pins: Vec<TemplatePin> = serde_json::from_value(pins_raw).map_err(|e| {
+                ApiError::Internal(anyhow::anyhow!("jobs.pins of {key} is unreadable: {e}"))
             })?;
-            Some((id, key, label))
+            Some(TargetJob {
+                id,
+                key,
+                label,
+                pins,
+                template_layer,
+                template_version,
+            })
         }
         None => None,
     };
@@ -894,7 +967,12 @@ pub async fn draft_proposal(
     let artifact_evidence = super::ingest::evidence_from_artifacts(artifacts);
     // 3. platform material + proposal insert(s) (no network inside the transaction)
     let mut tx = t.begin(db).await?;
-    let tpl = template_default(&mut tx, &chosen.industry, &chosen.department).await?;
+    let tpl = match &target {
+        None => template_default(&mut tx, &chosen.industry, &chosen.department).await?,
+        Some(job) => {
+            template_default_pinned(&mut tx, job, &chosen.industry, &chosen.department).await?
+        }
+    };
     let defaults = pair_defaults(&options, &profile, &chosen, &tpl);
     let create_selection = Selection {
         profile: defaults.profile.clone(),
@@ -918,6 +996,8 @@ pub async fn draft_proposal(
                 &chosen.industry,
                 &chosen.department,
                 &create_selection,
+                None,
+                None,
             )
             .await?;
             let axis = axis_suggestions(
@@ -957,13 +1037,21 @@ pub async fn draft_proposal(
             .await?;
             vec![proposal]
         }
-        Some((job_id, job_key, job_label)) => {
-            let raw: Option<Option<Value>> =
-                sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
+        Some(job) => {
+            let job_id = job.id;
+            let job_key = job.key.clone();
+            let job_label = job.label.clone();
+            let job_pins = job.pins.clone();
+            let raw: Option<(Option<Value>, chrono::DateTime<chrono::Utc>)> =
+                sqlx::query_as("SELECT selection, updated_at FROM job_target WHERE job_id = $1")
                     .bind(job_id)
                     .fetch_optional(&mut *tx)
                     .await?;
-            let current = match raw.flatten() {
+            let (raw_selection, expected_updated_at) = match raw {
+                Some((sel, at)) => (sel, Some(at.to_rfc3339_opts(SecondsFormat::AutoSi, true))),
+                None => (None, None),
+            };
+            let current = match raw_selection {
                 Some(v) => crate::design::read::selection_of_value(&v)
                     .map_err(|e| ApiError::Internal(e.into()))?,
                 None => Selection::default(),
@@ -1052,9 +1140,19 @@ pub async fn draft_proposal(
                 create_selection.clone()
             };
             let department_added = !current.departments.contains(&chosen.department);
-            let seeds =
-                department_knowledge(&mut tx, &chosen.industry, &chosen.department, &selection)
-                    .await?;
+            let job_ref = crate::design::JobRef {
+                id: job_id,
+                key: job_key.clone(),
+            };
+            let seeds = department_knowledge(
+                &mut tx,
+                &chosen.industry,
+                &chosen.department,
+                &selection,
+                Some(&job_ref),
+                Some(&job_pins),
+            )
+            .await?;
             let axis = axis_suggestions(
                 &profiles,
                 &rules,
@@ -1083,6 +1181,8 @@ pub async fn draft_proposal(
                 "job_key": job_key.clone(),
                 "job_label": job_label.clone(),
                 "current_selection": current_json,
+                // RM1: the draft-time baseline the accept's optimistic check compares against
+                "expected_updated_at": expected_updated_at.clone(),
             });
             let selection_proposal = store::insert_proposal(
                 &mut tx,
@@ -1098,11 +1198,16 @@ pub async fn draft_proposal(
             let mut out = vec![selection_proposal];
 
             // the session's leaf store path (for tenant-data kinds); None until the session has an uploaded file
+            // (or when its store is not a leaf of the tenant's tree)
             let leaf_path: Option<String> = match session.leaf_store_id {
                 Some(id) => {
                     let all = stores::all(&mut tx).await?;
-                    let path = stores::path_of(&all, id).join("/");
-                    if path.is_empty() { None } else { Some(path) }
+                    if all.iter().any(|s| s.id == id && s.is_leaf()) {
+                        let path = stores::path_of(&all, id).join("/");
+                        if path.is_empty() { None } else { Some(path) }
+                    } else {
+                        None
+                    }
                 }
                 None => None,
             };
@@ -1112,7 +1217,11 @@ pub async fn draft_proposal(
                 if kind_proposals >= 3 {
                     break;
                 }
-                if seed.tenant_data && leaf_path.is_none() {
+                // RM8: only an actionable binding is drafted — non-empty template packs, or a tenant-data
+                // kind bound to the session's leaf store
+                let has_binding =
+                    !seed.packs.is_empty() || (seed.tenant_data && leaf_path.is_some());
+                if !has_binding {
                     continue;
                 }
                 let row = rows
@@ -1182,6 +1291,74 @@ pub async fn draft_proposal(
                 .await?;
                 out.push(proposal);
                 kind_proposals += 1;
+            }
+            // E2: one journey_draft proposal (appended after selection + knowledge kinds, so proposals[0]
+            // stays the selection). Skipped when the session already has an open journey_draft for the job.
+            let open_journey: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM authoring_proposal \
+                  WHERE session_id = $1 AND job_id = $2 AND kind = 'journey_draft' AND state = 'open' \
+                  ORDER BY created_at, id LIMIT 1",
+            )
+            .bind(session.id)
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if open_journey.is_none() {
+                // the generator needs a department of the job's current selection: the chosen leaf only
+                // when the job already selects it, else empty
+                let journey_department = if current.departments.contains(&chosen.department) {
+                    chosen
+                        .department
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(chosen.department.as_str())
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                let mut parts: Vec<String> = Vec::new();
+                if !request.trim().is_empty() {
+                    parts.push(request.trim().to_string());
+                }
+                for ev in chosen
+                    .evidence
+                    .iter()
+                    .chain(artifact_evidence.iter())
+                    .take(6)
+                {
+                    let quote = crate::authoring::session::truncate_chars(ev.quote.trim(), 200);
+                    if !quote.is_empty() {
+                        parts.push(format!("{}: {}", ev.kind, quote));
+                    }
+                }
+                let description =
+                    crate::authoring::session::truncate_chars(&parts.join("\n"), 4000);
+                let journey_evidence: Vec<Evidence> = chosen
+                    .evidence
+                    .iter()
+                    .cloned()
+                    .chain(artifact_evidence.iter().cloned())
+                    .collect();
+                let journey_payload = json!({
+                    "job_key": job_key.clone(),
+                    "job_label": job_label.clone(),
+                    "department": journey_department,
+                    "description": description,
+                    "evidence": journey_evidence,
+                    "waived_question_ids": waived.clone(),
+                });
+                let proposal = store::insert_proposal(
+                    &mut tx,
+                    session.id,
+                    Some(job_id),
+                    "journey_draft",
+                    "journey",
+                    "J4",
+                    "activity",
+                    &journey_payload,
+                )
+                .await?;
+                out.push(proposal);
             }
             out
         }

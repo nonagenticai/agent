@@ -27,6 +27,13 @@ const QUOTE_CHARS: usize = 400;
 const MAX_PASSAGES: usize = 40;
 /// Longest text kept per stored passage.
 const MAX_PASSAGE_CHARS: usize = 2000;
+/// An `ingesting` artifact still without a strata_ingest job id after this long is an interrupted
+/// upload: refresh marks it `failed` rather than leaving it `ingesting` forever.
+const STALE_INGEST_MINUTES: i64 = 10;
+/// Error recorded for an interrupted upload (no strata_ingest job was ever recorded).
+const INTERRUPTED_ERROR: &str = "the upload was interrupted";
+/// Error recorded when strata_ingest no longer knows the artifact's job (404 `not_found`).
+const JOB_GONE_ERROR: &str = "the ingest job is no longer known to strata_ingest";
 
 /// True iff `ext` (lowercased) is one of the 7 media extensions (`MEDIA_EXTENSIONS`): recorded
 /// `queued`, no strata_ingest job.
@@ -256,6 +263,64 @@ async fn passages_of(st: &AppState, p: &strata::Plane<'_>, docs: &[Uuid]) -> Api
     Ok(Value::Array(out))
 }
 
+/// Marks the file entry of `job_id` in `store_id`'s `knowledge_upload` row with `error`, so
+/// knowledge coverage (`coverage::leaf_languages` / `upload_docs`) no longer counts a failed
+/// authoring upload as a readable document. Runs inside the caller's tenant-scoped transaction.
+async fn record_upload_error(
+    c: &mut sqlx::PgConnection,
+    store_id: Option<Uuid>,
+    job_id: Uuid,
+    error: &str,
+) -> ApiResult<()> {
+    let Some(store_id) = store_id else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE knowledge_upload \
+            SET files = ( \
+                SELECT COALESCE(jsonb_agg( \
+                    CASE WHEN f.file ->> 'ingest_job_id' = $2 \
+                         THEN f.file || jsonb_build_object('error', $3::text) \
+                         ELSE f.file END ORDER BY f.ord), '[]'::jsonb) \
+                  FROM jsonb_array_elements(files) WITH ORDINALITY AS f(file, ord)) \
+          WHERE store_id = $1 AND $2 = ANY(ingest_job_ids)",
+    )
+    .bind(store_id)
+    .bind(job_id.to_string())
+    .bind(error)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Removes `error` from the file entry of `job_id` in `store_id`'s `knowledge_upload` row once the
+/// ingest is `stored`, so a transient failure recorded earlier (or a retry that succeeded) is not
+/// counted as a failed upload forever.
+async fn clear_upload_error(
+    c: &mut sqlx::PgConnection,
+    store_id: Option<Uuid>,
+    job_id: Uuid,
+) -> ApiResult<()> {
+    let Some(store_id) = store_id else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE knowledge_upload \
+            SET files = ( \
+                SELECT COALESCE(jsonb_agg( \
+                    CASE WHEN f.file ->> 'ingest_job_id' = $2 \
+                         THEN f.file - 'error' \
+                         ELSE f.file END ORDER BY f.ord), '[]'::jsonb) \
+                  FROM jsonb_array_elements(files) WITH ORDINALITY AS f(file, ord)) \
+          WHERE store_id = $1 AND $2 = ANY(ingest_job_ids)",
+    )
+    .bind(store_id)
+    .bind(job_id.to_string())
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn persist(
     db: &PgPool,
@@ -267,18 +332,35 @@ async fn persist(
     topics: &[String],
     passages: &Value,
     error: Option<&str>,
+    leaf_store_id: Option<Uuid>,
 ) -> ApiResult<AuthoringArtifact> {
     let mut tx = tenancy::begin_scoped(db, tenant).await?;
     let row =
         store::update_artifact(&mut tx, id, state, job_id, docs, topics, passages, error).await?;
+    if let Some(job_id) = job_id {
+        if state == "failed" {
+            record_upload_error(
+                &mut tx,
+                leaf_store_id,
+                job_id,
+                error.unwrap_or("the ingest failed"),
+            )
+            .await?;
+        } else if state == "stored" {
+            clear_upload_error(&mut tx, leaf_store_id, job_id).await?;
+        }
+    }
     tx.commit().await?;
     Ok(row)
 }
 
-/// Loads the session's artifacts and refreshes every `ingesting` artifact that carries a
-/// strata_ingest job id: a `completed` job's document ids and passages are stored (`stored`); a
-/// failed/rejected/cancelled/deleting job becomes `failed` with its error message; a still-running
-/// job stays `ingesting`. Returns all artifacts of the session in creation order.
+/// Loads the session's artifacts and refreshes every `ingesting` artifact: one carrying a
+/// strata_ingest job id is looked up — a `completed` job's document ids and passages are stored
+/// (`stored`); a failed/rejected/cancelled/deleting job becomes `failed` with its error message;
+/// a job strata_ingest no longer knows (404 `not_found`) becomes `failed`; a still-running job
+/// stays `ingesting`. A stale `ingesting` row with no job id (an interrupted upload older than
+/// [`STALE_INGEST_MINUTES`]) becomes `failed` with a clear error; a fresh one is left alone.
+/// Returns all artifacts of the session in creation order.
 ///
 /// Each database step opens its own short tenant-scoped transaction; none is held across a strata
 /// call. strata unreachable propagates `Err` so callers fall back to the stored rows.
@@ -294,29 +376,61 @@ pub async fn refresh_session_artifacts(
         tx.commit().await?;
         rows
     };
-    let any_pending = rows
-        .iter()
-        .any(|a| a.state == "ingesting" && a.strata_ingest_job_id.is_some());
-    if !any_pending {
+    if !rows.iter().any(|a| a.state == "ingesting") {
         return Ok(rows);
     }
-    let p_ingest = strata::plane(st, tenant, Service::Ingest).await?;
+    let stale_before = chrono::Utc::now() - chrono::Duration::minutes(STALE_INGEST_MINUTES);
+    let mut p_ingest: Option<strata::Plane<'_>> = None;
     let mut p_rag: Option<strata::Plane<'_>> = None;
     let mut out = Vec::with_capacity(rows.len());
     for art in rows {
-        let state = art.state.clone();
-        let job_id = match (state.as_str(), art.strata_ingest_job_id) {
-            ("ingesting", Some(j)) => j,
-            _ => {
+        if art.state != "ingesting" {
+            out.push(art);
+            continue;
+        }
+        let Some(job_id) = art.strata_ingest_job_id else {
+            if art.created_at < stale_before {
+                let updated = persist(
+                    db,
+                    tenant,
+                    art.id,
+                    "failed",
+                    None,
+                    &art.document_ids,
+                    &art.topic_keys,
+                    &art.passages,
+                    Some(INTERRUPTED_ERROR),
+                    art.leaf_store_id,
+                )
+                .await?;
+                out.push(updated);
+            } else {
                 out.push(art);
-                continue;
             }
+            continue;
         };
-        let job = match ingest::get(&st.http, &p_ingest, job_id).await {
+        if p_ingest.is_none() {
+            p_ingest = Some(strata::plane(st, tenant, Service::Ingest).await?);
+        }
+        let p = p_ingest.as_ref().expect("ingest plane resolved");
+        let job = match ingest::get(&st.http, p, job_id).await {
             Ok(v) => v,
-            // strata_ingest no longer knows the job: leave the row as stored
+            // strata_ingest no longer knows the job: the upload will never complete
             Err(e) if e.code() == "not_found" => {
-                out.push(art);
+                let updated = persist(
+                    db,
+                    tenant,
+                    art.id,
+                    "failed",
+                    Some(job_id),
+                    &art.document_ids,
+                    &art.topic_keys,
+                    &art.passages,
+                    Some(JOB_GONE_ERROR),
+                    art.leaf_store_id,
+                )
+                .await?;
+                out.push(updated);
                 continue;
             }
             Err(e) => return Err(e),
@@ -349,6 +463,7 @@ pub async fn refresh_session_artifacts(
                     &topics,
                     &passages,
                     None,
+                    art.leaf_store_id,
                 )
                 .await?;
                 out.push(updated);
@@ -366,6 +481,7 @@ pub async fn refresh_session_artifacts(
                     &art.topic_keys,
                     &art.passages,
                     Some(msg.as_str()),
+                    art.leaf_store_id,
                 )
                 .await?;
                 out.push(updated);

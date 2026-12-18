@@ -6,12 +6,17 @@ import { httpAuthoring } from '../../src/lib/api/http/authoring';
 import type { Req } from '../../src/lib/api/http-client';
 import type { SseEvent } from '../../src/lib/api/sse';
 import {
+	PROPOSAL_ACCEPT_ROLE,
 	QUEUED_NOTICE,
+	acceptRole,
 	artifactVariant,
+	attachmentNamesOf,
 	candidatesOfTurn,
 	confidenceText,
 	evidencePairs,
+	journeyRunOf,
 	latestCandidates,
+	openCreateJobFor,
 	proposalDetail,
 	proposalKindLabel,
 	proposalTarget,
@@ -23,6 +28,8 @@ import {
 	selectionOf,
 	sourceVariant,
 	suggestionsOf,
+	toolCallsOf,
+	toolStatusVariant,
 	valueText,
 	waivedIdsOf,
 } from '../../src/routes/admin/assistant/authoring-view';
@@ -109,6 +116,19 @@ describe('httpAuthoring', () => {
 		});
 		const uploaded = paths.calls[5]!.form!;
 		expect(uploaded.getAll('file').map((f) => (f as File).name)).toEqual(['notes.pdf', 'call.mp3']);
+	});
+
+	it('sends the optional job key on a review-scope proposal draft and omits absent fields', async () => {
+		const req = fakeReq({});
+		const b = httpAuthoring(req.req);
+		await b.draftAuthoringProposal('s1', { job: 'care' });
+		await b.draftAuthoringProposal('s1', { industry: 'retail' });
+		expect(req.calls.map((c) => `${c.verb} ${c.path}`)).toEqual([
+			'POST /api/authoring/sessions/s1/proposals',
+			'POST /api/authoring/sessions/s1/proposals',
+		]);
+		expect(req.calls[0]!.opts).toEqual({ body: { job: 'care' } });
+		expect(req.calls[1]!.opts).toEqual({ body: { industry: 'retail' } });
 	});
 
 	it('reads the streamed reply from the one SSE `turn` event and refuses an empty or unreadable stream', async () => {
@@ -304,6 +324,16 @@ describe('authoring proposal payload helpers', () => {
 		expect(proposalDetail({ kind: 'knowledge_kind', payload: { stage: 'support', kind: 'faq' } })).toBe(
 			'Knowledge kind: support · faq',
 		);
+		expect(
+			proposalDetail({
+				kind: 'journey_draft',
+				payload: { job_key: 'care', job_label: 'Care desk', department: 'support' },
+			}),
+		).toBe('Journey draft: Care desk');
+		expect(proposalDetail({ kind: 'journey_draft', payload: { job_key: 'care' } })).toBe(
+			'Journey draft: care',
+		);
+		expect(proposalDetail({ kind: 'journey_draft', payload: {} })).toBe('Journey draft');
 		expect(proposalDetail({ kind: 'create_job', payload: {} })).toBe('');
 		expect(
 			recommendationJobs({
@@ -345,5 +375,90 @@ describe('authoring proposal payload helpers', () => {
 		expect(confidenceText(0.825)).toBe('83%');
 		expect(confidenceText(Number.NaN)).toBe('0%');
 		expect(QUEUED_NOTICE).toContain('queued');
+	});
+
+	it('maps each proposal kind to its owning accept role', () => {
+		expect(PROPOSAL_ACCEPT_ROLE).toEqual({
+			create_job: 'tenant_admin',
+			selection: 'release_manager',
+			knowledge_kind: 'job_designer',
+			journey_draft: 'job_designer',
+		});
+		expect(acceptRole('create_job')).toBe('tenant_admin');
+		expect(acceptRole('selection')).toBe('release_manager');
+		expect(acceptRole('knowledge_kind')).toBe('job_designer');
+		expect(acceptRole('journey_draft')).toBe('job_designer');
+		expect(acceptRole('other')).toBeNull();
+	});
+
+	it('reads persisted tool calls, attachment names, journey runs and open create-job matches safely', () => {
+		expect(
+			toolCallsOf({
+				tool_calls: [
+					{ tool: 'classify_industry', status: 'ok', note: '{"candidates":[]}' },
+					{ tool: 'draft_job_proposal', status: 'refused', note: 'budget' },
+					{ tool: 'read_job' },
+					{ status: 'ok' },
+					'bad',
+					null,
+				],
+			}),
+		).toEqual([
+			{ tool: 'classify_industry', status: 'ok', note: '{"candidates":[]}' },
+			{ tool: 'draft_job_proposal', status: 'refused', note: 'budget' },
+			{ tool: 'read_job', status: 'ok', note: '' },
+		]);
+		expect(toolCallsOf(null)).toEqual([]);
+		expect(toolCallsOf({ tool_calls: 'nope' })).toEqual([]);
+		expect(toolStatusVariant('ok')).toBe('ok');
+		expect(toolStatusVariant('refused')).toBe('warn');
+		expect(toolStatusVariant('error')).toBe('err');
+		expect(toolStatusVariant('weird')).toBe('muted');
+
+		expect(
+			attachmentNamesOf(
+				['a1', 'a2', 'missing', 9],
+				[
+					{ id: 'a1', file_name: 'shop.txt' },
+					{ id: 'a2', file_name: 'notes.pdf' },
+				],
+			),
+		).toEqual(['shop.txt', 'notes.pdf', 'file']);
+		expect(attachmentNamesOf(null, [])).toEqual([]);
+		expect(attachmentNamesOf(['a1'], null)).toEqual(['file']);
+
+		expect(
+			journeyRunOf({
+				result: { run_id: 7, job_key: 'care' },
+				payload: { job_key: 'other' },
+			}),
+		).toEqual({ jobKey: 'care', runId: 7 });
+		expect(journeyRunOf({ result: { run_id: 7 }, payload: { job_key: 'care' } })).toEqual({
+			jobKey: 'care',
+			runId: 7,
+		});
+		expect(journeyRunOf({ result: {}, payload: { job_key: 'care' } })).toBeNull();
+		expect(journeyRunOf({ result: { run_id: '7', job_key: 'care' }, payload: {} })).toBeNull();
+		expect(journeyRunOf({ result: { run_id: 7 }, payload: {} })).toBeNull();
+		expect(journeyRunOf(null)).toBeNull();
+
+		const openProposal = {
+			kind: 'create_job',
+			state: 'open',
+			payload: {
+				selection: { industry: 'retail', departments: ['industry_dept/retail/customer_service'] },
+			},
+		};
+		expect(openCreateJobFor([openProposal], { industry: 'retail', department: 'customer_service' })).toBe(
+			openProposal,
+		);
+		expect(openCreateJobFor([openProposal], { industry: 'retail', department: 'returns' })).toBeNull();
+		expect(
+			openCreateJobFor([{ ...openProposal, state: 'accepted' }], {
+				industry: 'retail',
+				department: 'customer_service',
+			}),
+		).toBeNull();
+		expect(openCreateJobFor(null, { industry: 'retail', department: 'customer_service' })).toBeNull();
 	});
 });

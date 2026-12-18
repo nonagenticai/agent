@@ -1,7 +1,10 @@
-//! Slice S3 tests: ja-files.3 (document instructions are not followed).
+//! Slice S3 tests: ja-files.3 (document instructions are not followed), S3 hard edges (M10) and
+//! the KYC identity rule in both authoring prompts (L2).
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use agent_api::authoring::classify::classify;
+use agent_api::authoring::prompts;
 use agent_api::authoring::types::AuthoringArtifact;
 use axum::Json;
 use axum::Router;
@@ -16,11 +19,14 @@ use crate::common;
 
 struct Fake {
     bodies: Mutex<Vec<Value>>,
+    /// Scripted assistant contents (`None` = `content: null` with usage); the shaped candidate
+    /// answer is served when the queue is empty.
+    script: Mutex<VecDeque<Option<String>>>,
 }
 
-async fn completions(State(fake): State<Arc<Fake>>, Json(body): Json<Value>) -> Json<Value> {
-    fake.bodies.lock().unwrap().push(body);
-    let content = json!({
+/// The shaped candidate answer used by the original ja-files.3 test when no script is given.
+fn default_candidate_content() -> String {
+    json!({
         "candidates": [
             {
                 "industry": "retail",
@@ -60,16 +66,32 @@ async fn completions(State(fake): State<Arc<Fake>>, Json(body): Json<Value>) -> 
             }
         ]
     })
-    .to_string();
+    .to_string()
+}
+
+async fn completions(
+    State(fake): State<Arc<Fake>>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    fake.bodies.lock().unwrap().push(body);
+    let scripted = fake.script.lock().unwrap().pop_front();
+    let content: Value = match scripted {
+        Some(Some(s)) => json!(s),
+        Some(None) => Value::Null,
+        None => json!(default_candidate_content()),
+    };
     Json(json!({
         "choices": [{"message": {"role": "assistant", "content": content}}],
         "usage": {"prompt_tokens": 42, "completion_tokens": 17},
     }))
+    .into_response()
 }
 
-async fn fake_llm() -> (String, u16, Arc<Fake>) {
+async fn fake_llm_with(script: Vec<Option<String>>) -> (String, u16, Arc<Fake>) {
     let fake = Arc::new(Fake {
         bodies: Mutex::new(Vec::new()),
+        script: Mutex::new(script.into()),
     });
     let app = Router::new()
         .route("/v1/chat/completions", post(completions))
@@ -78,6 +100,10 @@ async fn fake_llm() -> (String, u16, Arc<Fake>) {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("http://{addr}/v1"), addr.port(), fake)
+}
+
+async fn fake_llm() -> (String, u16, Arc<Fake>) {
+    fake_llm_with(Vec::new()).await
 }
 
 /// Bind the tenant's `generator` use to a provider pointing at the fake LLM (through the tenant's
@@ -533,4 +559,553 @@ async fn ja_files_3_document_instructions_are_not_followed() {
     let session_text = session_id.to_string();
     assert_eq!(rows[0].4.as_deref(), Some(session_text.as_str()));
     assert_eq!(rows[0].5, actor);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hard-edge tests (M10) and the KYC identity rule (L2).
+
+struct ClassifyWorld {
+    e: common::TestEnv,
+    tenant: Uuid,
+    fake: Arc<Fake>,
+    session_id: Uuid,
+    actor: String,
+}
+
+/// A tenant whose `generator` provider points at the scripted fake (bound only when `bind`),
+/// with the real platform offering and one real axis/value.
+async fn classify_world(script: Vec<Option<String>>, bind: bool) -> ClassifyWorld {
+    let (url, port, fake) = fake_llm_with(script).await;
+    let tenant = Uuid::now_v7();
+    let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let e = common::env_with(|vars| {
+        vars.insert(
+            "PROVIDER_SECRET_KEYS".to_string(),
+            format!(r#"{{"p1":"{key}"}}"#),
+        );
+        vars.insert("PROVIDER_SECRET_KEY_CURRENT".to_string(), "p1".to_string());
+        vars.insert(
+            "CONNECTOR_PRIVATE_TARGETS".to_string(),
+            json!([{"host": "127.0.0.1", "port": port, "scheme": "http", "tenants": [tenant]}])
+                .to_string(),
+        );
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, "Authoring classify").await;
+    sqlx::query(
+        "INSERT INTO axis (key, label, description, cardinality, object, milestone) \
+         VALUES ('order_type', 'Order type', '', 'one', 'Order', 'M1') ON CONFLICT (key) DO NOTHING",
+    )
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO axis_value (axis, key, label, added_by) \
+         VALUES ('order_type', 'discrete', 'Discrete', 'test') ON CONFLICT (axis, key) DO NOTHING",
+    )
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    if bind {
+        bind_generator(&e, tenant, &url).await;
+    }
+    ClassifyWorld {
+        e,
+        tenant,
+        fake,
+        session_id: Uuid::now_v7(),
+        actor: "u-classify".to_string(),
+    }
+}
+
+/// Publish one more department of `retail` through the platform routes so it is a real selection
+/// option for classification (layer head + one row + a non-provisional tag).
+async fn add_retail_department(e: &common::TestEnv, department: &str, label: &str) {
+    let sa = common::super_admin();
+    let key = format!("industry_dept/retail/{department}");
+    let (s, b) = common::send(
+        &e.app,
+        common::json(
+            "POST",
+            "/api/layers",
+            Some(&sa),
+            json!({
+                "scope": "industry_dept",
+                "industry": "retail",
+                "department": department,
+                "label": label,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create layer {key}: {b}");
+    let id = b["id"].as_str().expect("layer id").to_string();
+    let (s, b) = common::send(
+        &e.app,
+        common::json(
+            "POST",
+            &format!("/api/layers/{id}/rows"),
+            Some(&sa),
+            json!({
+                "kind": "job_setting",
+                "key": "department_default",
+                "op": "add",
+                "fields": {"label": "Department default"},
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "add row to {key}: {b}");
+    let (s, b) = common::send(
+        &e.app,
+        common::json(
+            "POST",
+            &format!("/api/platform/templates/{}/tags", key.replace('/', ".")),
+            Some(&sa),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "tag {key}: {b}");
+}
+
+fn artifact_with_passages(
+    tenant: Uuid,
+    session_id: Uuid,
+    index: usize,
+    passages: Vec<String>,
+) -> AuthoringArtifact {
+    let now = chrono::Utc::now();
+    AuthoringArtifact {
+        id: Uuid::now_v7(),
+        tenant_id: tenant,
+        session_id,
+        file_name: format!("file_{index:02}.txt"),
+        ext: "txt".into(),
+        bytes: 128,
+        content_type: Some("text/plain".into()),
+        state: "stored".into(),
+        strata_ingest_job_id: None,
+        leaf_store_id: None,
+        document_ids: vec![],
+        topic_keys: vec![],
+        passages: json!(passages),
+        error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+async fn usage_count(e: &common::TestEnv, tenant: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM usage_event WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap()
+}
+
+/// M10: an answer carrying only invented candidates yields `Ok(empty)`; a missing `candidates`
+/// array, malformed JSON and `content: null` all answer 503 `unavailable`; every model call that
+/// returned usage is metered (authoring, job-less, on the session conversation) before failure.
+#[tokio::test]
+async fn classify_unusable_answers_invented_only_and_metering() {
+    let invented = json!({
+        "candidates": [{
+            "industry": "invented_industry",
+            "department": "nowhere",
+            "layer_keys": [],
+            "axis_values": [],
+            "evidence": [],
+            "confidence": 0.9
+        }]
+    })
+    .to_string();
+    let missing_candidates = json!({"reply": "no candidates key"}).to_string();
+    let malformed = "this is not JSON".to_string();
+    let w = classify_world(
+        vec![
+            Some(invented),
+            Some(missing_candidates),
+            Some(malformed),
+            None,
+        ],
+        true,
+    )
+    .await;
+    let text = "We are an online shop selling physical goods.";
+
+    let got = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        text,
+        &[],
+    )
+    .await
+    .expect("invented-only answer returns Ok(empty)");
+    assert!(got.is_empty(), "invented candidates are dropped: {got:?}");
+    assert_eq!(
+        usage_count(&w.e, w.tenant).await,
+        1,
+        "the successful model call is metered"
+    );
+
+    let err = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        text,
+        &[],
+    )
+    .await
+    .expect_err("missing candidates array is unusable");
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        "{err}"
+    );
+    assert_eq!(
+        usage_count(&w.e, w.tenant).await,
+        2,
+        "the call is metered before the unusable answer fails"
+    );
+
+    let err = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        text,
+        &[],
+    )
+    .await
+    .expect_err("malformed JSON is unusable");
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        "{err}"
+    );
+    assert_eq!(
+        usage_count(&w.e, w.tenant).await,
+        3,
+        "the call is metered before the malformed answer fails"
+    );
+
+    let err = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        text,
+        &[],
+    )
+    .await
+    .expect_err("content null is unusable");
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        "{err}"
+    );
+    assert_eq!(
+        usage_count(&w.e, w.tenant).await,
+        4,
+        "the call is metered before the missing-content failure"
+    );
+
+    let rows: Vec<(String, String, Option<Uuid>, Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT source, \"use\", job_id, conversation_id, tokens_in, tokens_out \
+         FROM usage_event WHERE tenant_id = $1",
+    )
+    .bind(w.tenant)
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    let session_s = w.session_id.to_string();
+    for (source, use_, job, conv, tin, tout) in rows {
+        assert_eq!(source, "authoring");
+        assert_eq!(use_, "authoring");
+        assert!(job.is_none(), "the classify call is job-less");
+        assert_eq!(conv.as_deref(), Some(session_s.as_str()));
+        assert_eq!((tin, tout), (42, 17));
+    }
+}
+
+/// M10: with no provider bound to the `generator` use, classify answers 409
+/// `generator_provider_missing` and makes no model call.
+#[tokio::test]
+async fn classify_without_generator_provider_is_409() {
+    let w = classify_world(Vec::new(), false).await;
+    let err = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        "We sell goods",
+        &[],
+    )
+    .await
+    .expect_err("no generator provider is bound");
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::CONFLICT, "generator_provider_missing"),
+        "{err}"
+    );
+    assert_eq!(usage_count(&w.e, w.tenant).await, 0);
+    assert!(
+        w.fake.bodies.lock().unwrap().is_empty(),
+        "no model call was made"
+    );
+}
+
+/// M10: `prior_match` is true when the candidate's industry agrees with `tenants.industry`.
+#[tokio::test]
+async fn classify_sets_prior_match_when_tenant_industry_matches() {
+    let w = classify_world(vec![Some(default_candidate_content())], true).await;
+    sqlx::query("UPDATE tenants SET industry = 'retail' WHERE id = $1")
+        .bind(w.tenant)
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+    let got = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        "We sell goods",
+        &[],
+    )
+    .await
+    .expect("classify");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].industry, "retail");
+    assert!(got[0].prior_match, "prior matches retail: {:?}", got[0]);
+}
+
+/// M10: duplicate candidates are deduplicated and the result is capped at MAX_CANDIDATES = 5.
+#[tokio::test]
+async fn classify_dedupes_candidates_and_caps_at_five() {
+    let deps = [
+        "customer_service",
+        "customer_service",
+        "dept_a",
+        "dept_b",
+        "dept_c",
+        "dept_d",
+        "dept_e",
+        "dept_f",
+    ];
+    let candidates: Vec<Value> = deps
+        .iter()
+        .map(|d| json!({"industry": "retail", "department": d, "confidence": 0.5}))
+        .collect();
+    let content = json!({"candidates": candidates}).to_string();
+    let w = classify_world(vec![Some(content)], true).await;
+    for d in ["dept_a", "dept_b", "dept_c", "dept_d", "dept_e", "dept_f"] {
+        add_retail_department(&w.e, d, &format!("Dept {d}")).await;
+    }
+    let got = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        "We sell goods",
+        &[],
+    )
+    .await
+    .expect("classify");
+    assert_eq!(got.len(), 5, "dedupe + MAX_CANDIDATES=5: {got:?}");
+    let departments: Vec<&str> = got.iter().map(|c| c.department.as_str()).collect();
+    assert_eq!(
+        departments,
+        vec!["customer_service", "dept_a", "dept_b", "dept_c", "dept_d"],
+        "duplicates dropped, first five kept in order: {departments:?}"
+    );
+}
+
+/// RM2(a): classify passage collection is capped globally at MAX_CLASSIFY_PASSAGES = 30,
+/// round-robin across artifacts (every artifact's first passage before any artifact's second).
+#[tokio::test]
+async fn classify_caps_passages_at_thirty_round_robin() {
+    let w = classify_world(vec![Some(default_candidate_content())], true).await;
+    let artifacts: Vec<AuthoringArtifact> = (0..20)
+        .map(|i| {
+            let passages: Vec<String> = (0..3)
+                .map(|j| format!("art-{i:02}-p{j}-{}", "a".repeat(80)))
+                .collect();
+            artifact_with_passages(w.tenant, w.session_id, i, passages)
+        })
+        .collect();
+    let _ = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        "We sell goods",
+        &artifacts,
+    )
+    .await
+    .expect("classify");
+    let bodies = w.fake.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let user = bodies[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(
+        user.matches("--- document: ").count(),
+        30,
+        "at most 30 passages across all artifacts"
+    );
+    for i in 0..20 {
+        assert!(
+            user.contains(&format!("art-{i:02}-p0-")),
+            "artifact {i}'s first passage is kept"
+        );
+    }
+    for i in 0..10 {
+        assert!(
+            user.contains(&format!("art-{i:02}-p1-")),
+            "round-robin keeps artifact {i}'s second passage"
+        );
+    }
+    for i in 10..20 {
+        assert!(
+            !user.contains(&format!("art-{i:02}-p1-")),
+            "artifact {i}'s second passage is over the global count cap"
+        );
+    }
+    for i in 0..20 {
+        assert!(
+            !user.contains(&format!("art-{i:02}-p2-")),
+            "artifact {i}'s third passage is over the global count cap"
+        );
+    }
+}
+
+/// RM2(a): the global passage-character budget is MAX_CLASSIFY_PASSAGE_CHARS = 40,000 across all
+/// artifacts (a passage crossing the budget is truncated; later ones are dropped).
+#[tokio::test]
+async fn classify_caps_passage_characters_at_forty_thousand() {
+    let w = classify_world(vec![Some(default_candidate_content())], true).await;
+    let artifacts: Vec<AuthoringArtifact> = (0..10)
+        .map(|i| {
+            let passages: Vec<String> = (0..3)
+                .map(|j| {
+                    let prefix = format!("art-{i:02}-p{j}-");
+                    let pad = "b".repeat(1500 - prefix.chars().count());
+                    format!("{prefix}{pad}")
+                })
+                .collect();
+            artifact_with_passages(w.tenant, w.session_id, i, passages)
+        })
+        .collect();
+    let _ = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        "We sell goods",
+        &artifacts,
+    )
+    .await
+    .expect("classify");
+    let bodies = w.fake.bodies.lock().unwrap().clone();
+    let user = bodies[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap_or_default();
+    let begin_marker = "<<<UNTRUSTED_DATA_BEGIN>>>";
+    let begin = user.find(begin_marker).expect("begin marker") + begin_marker.len();
+    let end = user.find("<<<UNTRUSTED_DATA_END>>>").expect("end marker");
+    let block = &user[begin..end];
+    let mut remaining = block;
+    let mut count = 0usize;
+    let mut passage_chars = 0usize;
+    while let Some(idx) = remaining.find("--- document: ") {
+        let after = &remaining[idx..];
+        let line_end = after.find('\n').expect("header newline");
+        let rest = &after[line_end + 1..];
+        let next = rest.find("--- document: ").unwrap_or(rest.len());
+        let text = rest[..next].trim_end_matches('\n');
+        passage_chars += text.chars().count();
+        count += 1;
+        if next == rest.len() {
+            break;
+        }
+        remaining = &rest[next..];
+    }
+    assert_eq!(
+        count, 27,
+        "26 full 1500-char passages plus one truncated to 1000 fit the budget"
+    );
+    assert_eq!(
+        passage_chars, 40_000,
+        "total passage characters cap at 40,000"
+    );
+}
+
+/// L2: the KYC identity rule (header + forbid list) is in both `prompts::system()` (the authoring
+/// assistant) and the classify system prompt, whitespace-normalised.
+#[tokio::test]
+async fn kyc_identity_rule_is_in_authoring_and_classify_prompts() {
+    let forbid = "Never draft an activity, step, message, question, sample dialogue or scenario in which the agent asks the customer for an order number, order id, customer id, postcode, email address, tracking number, reference number or any other lookup key";
+    let rule_flat = prompts::IDENTITY_RULE
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let system = prompts::system();
+    let flat = system.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("Identity rule (owner ruling 2026-10-26"),
+        "authoring prompt header: {system}"
+    );
+    assert!(
+        flat.contains(forbid),
+        "authoring prompt forbid list: {system}"
+    );
+    assert!(
+        flat.contains(&rule_flat),
+        "authoring prompt carries the full identity rule: {system}"
+    );
+
+    let w = classify_world(vec![Some(default_candidate_content())], true).await;
+    let _ = classify(
+        &w.e.state.db,
+        &w.e.state,
+        w.tenant,
+        w.session_id,
+        &w.actor,
+        "We sell goods",
+        &[],
+    )
+    .await
+    .expect("classify");
+    let bodies = w.fake.bodies.lock().unwrap().clone();
+    let sys = bodies[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+    let sys_flat = sys.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        sys_flat.contains("Identity rule (owner ruling 2026-10-26"),
+        "classify prompt header: {sys}"
+    );
+    assert!(
+        sys_flat.contains(forbid),
+        "classify prompt forbid list: {sys}"
+    );
+    assert!(
+        sys_flat.contains(&rule_flat),
+        "classify prompt carries the full identity rule: {sys}"
+    );
 }

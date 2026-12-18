@@ -70,10 +70,15 @@ export function httpAuthoring(req: Req): Pick<Api, AuthoringMethod> {
 			if (!done) throw new ApiError(502, 'stream_incomplete', 'The reply stream ended before it finished.');
 			return done;
 		},
-		draftAuthoringProposal: (sessionId, input) =>
-			req<R<'draftAuthoringProposal'>>('POST', `/api/authoring/sessions/${seg(sessionId)}/proposals`, {
-				body: { industry: input.industry, department: input.department },
-			}),
+		draftAuthoringProposal: (sessionId, input) => {
+			const body: Record<string, string> = {};
+			if (input.industry !== undefined) body.industry = input.industry;
+			if (input.department !== undefined) body.department = input.department;
+			if (input.job !== undefined) body.job = input.job;
+			return req<R<'draftAuthoringProposal'>>('POST', `/api/authoring/sessions/${seg(sessionId)}/proposals`, {
+				body,
+			});
+		},
 		uploadAuthoringAttachments: (id, files) => {
 			const form = new FormData();
 			for (const file of files) form.append('file', file, file.name);

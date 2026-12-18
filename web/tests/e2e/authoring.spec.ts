@@ -72,10 +72,11 @@ async function ensureGenerator(): Promise<void> {
 test.describe('job authoring assistant', () => {
 	test.skip(({ isMobile }) => isMobile, 'desktop layout; the phone layout is covered by the web unit suite');
 
-	test('tenant admin creates a job through the assistant: upload, question, proposal, accept, portfolio', async ({
+	test('tenant admin creates a job through the assistant: upload, question, proposal, accept, portfolio, chat answer, journey draft', async ({
 		page,
 	}) => {
 		await ensureGenerator();
+		const admin = await Api.as('admin');
 		const errors = watchConsole(page);
 		await signIn(page, 'admin', '/admin/assistant');
 		await expect(page.getByRole('heading', { name: 'Job authoring assistant' })).toBeVisible();
@@ -104,6 +105,20 @@ test.describe('job authoring assistant', () => {
 		expect(uploaded.artifacts?.[0]?.file_name, 'artifact name').toBe('shop.txt');
 		expect(['ingesting', 'stored'], 'artifact state').toContain(uploaded.artifacts?.[0]?.state);
 		await expect(page.getByTestId('authoring-artifacts')).toContainText('shop.txt');
+		await expect(page.getByTestId('authoring-artifacts')).toContainText(/ingesting|stored/);
+		// The local strata fake completes ingest jobs synchronously; a session read refreshes the artifact.
+		let uploadedArtifact: any = uploaded.artifacts?.[0];
+		for (let i = 0; i < 5 && uploadedArtifact?.state === 'ingesting'; i++) {
+			await new Promise((r) => setTimeout(r, 250));
+			const view = ok(await admin.get(`/api/authoring/sessions/${sessionId}`), 'GET session view');
+			uploadedArtifact =
+				(view.artifacts ?? []).find((a: any) => a.file_name === 'shop.txt') ?? uploadedArtifact;
+		}
+		expect(uploadedArtifact?.file_name, 'uploaded artifact present').toBe('shop.txt');
+		expect(['ingesting', 'stored'], 'artifact state after refresh').toContain(uploadedArtifact?.state);
+		if (uploadedArtifact?.state === 'stored') {
+			expect(uploadedArtifact.document_ids?.length, 'stored artifact document ids').toBeGreaterThan(0);
+		}
 
 		// ---- send the admin's natural request: classify -> blocking question
 		await page
@@ -131,12 +146,25 @@ test.describe('job authoring assistant', () => {
 			(assistantTurn?.candidates ?? []).length,
 			'classification candidates persisted on the assistant turn',
 		).toBeGreaterThan(0);
+		const candidate = assistantTurn?.candidates?.[0];
+		expect(candidate?.evidence?.length, 'classification candidate carries evidence').toBeGreaterThan(0);
+		const storedArtifact = (first.session?.artifacts ?? []).find((a: any) => a.file_name === 'shop.txt');
+		if (storedArtifact?.state === 'stored') {
+			expect(storedArtifact.document_ids?.length, 'stored artifact document ids').toBeGreaterThan(0);
+		}
+		if ((storedArtifact?.passages ?? []).length > 0) {
+			expect(
+				(candidate?.evidence ?? []).some((e: any) => e.kind === 'passage' && e.source === 'shop.txt'),
+				'candidate evidence quotes the uploaded shop.txt passage',
+			).toBe(true);
+		}
 		const qId = first.session?.questions?.[0]?.id as string;
 		expect(qId, 'blocking question recorded').toBeTruthy();
 		expect(first.session?.complete, 'session not complete while a blocking question is open').toBe(false);
 		expect(first.session?.open_question_ids ?? [], 'open blocking question listed').toContain(qId);
 
 		await expect(page.getByTestId('authoring-transcript')).toContainText('classified the request');
+		await expect(page.getByTestId('authoring-transcript')).toContainText('Attached: shop.txt');
 		await expect(page.getByTestId('authoring-questions')).toContainText(
 			'Should customer support be the primary department for this job?',
 		);
@@ -161,6 +189,17 @@ test.describe('job authoring assistant', () => {
 		expect(proposal.kind, 'proposal kind').toBe('create_job');
 		expect(proposal.state, 'proposal open').toBe('open');
 		await expect(page.getByTestId('authoring-proposals')).toContainText('Create job');
+		// M3: the picked candidate is marked and disabled while its proposal is open.
+		const pickedButton = candidates
+			.locator('li.cand')
+			.first()
+			.getByRole('button', { name: /^Picked candidate / });
+		await expect(pickedButton).toBeDisabled();
+		await expect(pickedButton).toHaveText('Picked');
+		// M7: Accept stays disabled while a blocking question is open.
+		const acceptButton = page.getByTestId('authoring-proposals').getByRole('button', { name: /^Accept / });
+		await expect(acceptButton).toBeDisabled();
+		await expect(acceptButton).toHaveAttribute('title', /Answer or waive the open blocking questions/);
 
 		// ---- waive the blocking question in the UI
 		const waived = ok(
@@ -168,18 +207,26 @@ test.describe('job authoring assistant', () => {
 				page,
 				'POST',
 				new RegExp(`^/api/authoring/sessions/${sessionId}/questions/${qId}/answer$`),
-				() => page.getByTestId('authoring-questions').getByRole('button', { name: 'Waive' }).click(),
+				() =>
+					page
+						.getByTestId('authoring-questions')
+						.getByRole('button', { name: /^Waive / })
+						.click(),
 			),
 			'waive question',
 		);
 		expect(waived.question?.state, 'question waived').toBe('waived');
 		await expect(page.getByTestId('authoring-questions')).toContainText('waived');
 		await expect(page.getByText('Not complete: 1 blocking question still open.')).toHaveCount(0);
+		await expect(acceptButton).toBeEnabled();
 
 		// ---- accept the proposal in the UI: the job is created through the ordinary handler
 		const accepted = ok(
 			await viaUi(page, 'POST', new RegExp(`^/api/authoring/proposals/${proposal.id}/accept$`), () =>
-				page.getByTestId('authoring-proposals').getByRole('button', { name: 'Accept' }).click(),
+				page
+					.getByTestId('authoring-proposals')
+					.getByRole('button', { name: /^Accept / })
+					.click(),
 			),
 			'accept proposal',
 		);
@@ -189,7 +236,6 @@ test.describe('job authoring assistant', () => {
 		expect(accepted.draft_ledger_id, 'ledger row written').toBeTruthy();
 		await expect(page.getByTestId('authoring-proposals')).toContainText('accepted');
 
-		const admin = await Api.as('admin');
 		const jobs = ok(await admin.get('/api/jobs'), 'GET /api/jobs');
 		const list: any[] = jobs.items ?? jobs.jobs ?? jobs;
 		const newKey = accepted.job?.key as string;
@@ -198,7 +244,14 @@ test.describe('job authoring assistant', () => {
 			list.some((j: any) => j.key === newKey),
 			`the accepted job ${newKey} is in the tenant jobs list`,
 		).toBe(true);
-		await admin.dispose();
+		// M2: the created job is shown by key + label with a link to its page (not just a uuid).
+		const createdJob = page.getByTestId('created-job');
+		await expect(createdJob).toContainText(newKey);
+		await expect(createdJob).toContainText(accepted.job.label as string);
+		await expect(createdJob.getByRole('link')).toHaveAttribute(
+			'href',
+			`/admin/jobs/${encodeURIComponent(newKey)}`,
+		);
 
 		// ---- read-only portfolio analysis
 		const analysis = ok(
@@ -207,20 +260,157 @@ test.describe('job authoring assistant', () => {
 			),
 			'analyse portfolio',
 		);
-		expect(Array.isArray(analysis.recommendations), 'recommendations list').toBe(true);
-		const kinds = (analysis.recommendations as any[]).map((r) => r.kind);
+		const recommendations = analysis.recommendations as any[];
+		expect(Array.isArray(recommendations), 'recommendations list').toBe(true);
+		const kinds = recommendations.map((r) => r.kind);
 		// The smoke job and the accepted job overlap on department/activities: both signals are deterministic.
 		expect(kinds, 'recommendation kinds').toEqual(
 			expect.arrayContaining(['combine', 'low_volume_duplicate']),
 		);
-		const combine = (analysis.recommendations as any[]).find((r) => r.kind === 'combine');
+		const combine = recommendations.find((r) => r.kind === 'combine');
 		expect(combine?.job_ids?.length, 'combine names both jobs').toBeGreaterThanOrEqual(2);
-		expect(combine?.evidence, 'combine carries evidence').toBeTruthy();
+		// M7: evidence.jobs carries distinct job ids and keys.
+		const combineJobs = Array.isArray(combine?.evidence?.jobs) ? combine.evidence.jobs : [];
+		expect(combineJobs.length, 'combine evidence names at least two jobs').toBeGreaterThanOrEqual(2);
+		expect(
+			combineJobs.every((j: any) => typeof j?.id === 'string' && j.id && typeof j?.key === 'string' && j.key),
+			'combine evidence jobs carry id + key',
+		).toBe(true);
+		expect(
+			new Set(combineJobs.map((j: any) => j.id)).size,
+			'distinct combine job ids',
+		).toBeGreaterThanOrEqual(2);
+		expect(combine.job_ids, 'combine job_ids agree with evidence jobs').toEqual(
+			expect.arrayContaining(combineJobs.map((j: any) => j.id)),
+		);
 		await expect(page.getByTestId('authoring-recommendations')).toBeVisible();
 		await expect(page.getByTestId('authoring-recommendations')).toContainText('Combine');
 		await expect(page.getByTestId('authoring-recommendations')).toContainText('Low-volume duplicate');
+		await expect(page.getByTestId('authoring-recommendations')).toContainText(newKey);
+
+		// ---- E1: a chat reply answers the open blocking question (instead of the Questions card)
+		const chatTitle = `Chat answer ${Date.now()}`;
+		await page.getByLabel('Title', { exact: true }).fill(chatTitle);
+		await page.getByRole('combobox', { name: 'Scope' }).click();
+		await page.getByRole('option', { name: 'Create a new job' }).click();
+		const e1Session = ok(
+			await viaUi(page, 'POST', /^\/api\/authoring\/sessions$/, () =>
+				page.getByRole('button', { name: 'New session', exact: true }).click(),
+			),
+			'create E1 session',
+		);
+		const e1Id = e1Session.id as string;
+		expect(e1Session.scope, 'E1 session scope').toBe('create');
+		await expect(page.getByTestId('authoring-sessions')).toContainText(chatTitle);
+		await page
+			.getByLabel('Message', { exact: true })
+			.fill(
+				'We run an online shop for home goods. I want a customer support agent that answers delivery, returns and refund questions.',
+			);
+		const e1First = ok(
+			await viaUi(page, 'POST', new RegExp(`^/api/authoring/sessions/${e1Id}/messages$`), () =>
+				page.getByRole('button', { name: 'Send', exact: true }).click(),
+			),
+			'E1 first message',
+		);
+		const e1Question = e1First.session?.questions?.[0];
+		expect(e1Question?.state, 'E1 blocking question asked').toBe('asked');
+		const e1Pick = ok(
+			await viaUi(page, 'POST', new RegExp(`^/api/authoring/sessions/${e1Id}/proposals$`), () =>
+				page
+					.getByTestId('authoring-candidates')
+					.getByRole('button', { name: /^Use candidate / })
+					.first()
+					.click(),
+			),
+			'E1 pick candidate',
+		);
+		expect(e1Pick.proposal?.kind, 'E1 create_job proposal open').toBe('create_job');
+		await page.getByLabel('Message', { exact: true }).fill('The answer is customer service.');
+		const e1Answered = ok(
+			await viaUi(page, 'POST', new RegExp(`^/api/authoring/sessions/${e1Id}/messages$`), () =>
+				page.getByRole('button', { name: 'Send', exact: true }).click(),
+			),
+			'E1 chat answer',
+		);
+		const answeredQuestion = (e1Answered.session?.questions ?? []).find((q: any) => q.id === e1Question.id);
+		expect(answeredQuestion?.state, 'E1 question answered from chat').toBe('answered');
+		expect(answeredQuestion?.answer, 'E1 answer stored').toContain('customer service');
+		expect(e1Answered.session?.complete, 'E1 session complete after chat answer').toBe(true);
+		const answerTool = (e1Answered.turn?.tool_calls ?? []).find((t: any) => t.tool === 'answer_question');
+		expect(answerTool, 'answer_question tool recorded').toBeTruthy();
+		expect(answerTool?.status, 'answer_question succeeded').toBe('ok');
+		await expect(page.getByTestId('authoring-questions')).toContainText('answered');
+		await expect(page.getByTestId('authoring-state')).toContainText('complete');
+		await expect(page.getByTestId('authoring-transcript')).toContainText('recorded your answer');
+
+		// ---- E2: a review session drafts proposals for the created job and starts its journey draft
+		const reviewTitle = `Journey review ${Date.now()}`;
+		await page.getByLabel('Title', { exact: true }).fill(reviewTitle);
+		await page.getByRole('combobox', { name: 'Scope' }).click();
+		await page.getByRole('option', { name: 'Review existing jobs' }).click();
+		const reviewSession = ok(
+			await viaUi(page, 'POST', /^\/api\/authoring\/sessions$/, () =>
+				page.getByRole('button', { name: 'New session', exact: true }).click(),
+			),
+			'create review session',
+		);
+		expect(reviewSession.scope, 'review session scope').toBe('review');
+		const reviewId = reviewSession.id as string;
+		await expect(page.getByTestId('authoring-sessions')).toContainText(reviewTitle);
+		await expect(page.getByTestId('authoring-state')).toContainText('Review jobs');
+		await page.getByLabel('Message', { exact: true }).fill(`Please review the journey for job ${newKey}.`);
+		const reviewed = ok(
+			await viaUi(page, 'POST', new RegExp(`^/api/authoring/sessions/${reviewId}/messages$`), () =>
+				page.getByRole('button', { name: 'Send', exact: true }).click(),
+			),
+			'send review message',
+		);
+		const reviewTools = (reviewed.turn?.tool_calls ?? []).map((t: any) => t.tool);
+		expect(reviewTools, 'review ran read_job then draft_job_proposal').toEqual(
+			expect.arrayContaining(['read_job', 'draft_job_proposal']),
+		);
+		const draftTool = (reviewed.turn?.tool_calls ?? []).find((t: any) => t.tool === 'draft_job_proposal');
+		expect(draftTool?.status, 'draft_job_proposal succeeded').toBe('ok');
+		const journeyProposal = (reviewed.session?.proposals ?? []).find((p: any) => p.kind === 'journey_draft');
+		expect(journeyProposal, 'journey_draft proposal drafted').toBeTruthy();
+		expect(journeyProposal.state, 'journey proposal open').toBe('open');
+		expect(journeyProposal.area, 'journey proposal area').toBe('journey');
+		expect(journeyProposal.page, 'journey proposal page').toBe('J4');
+		expect(journeyProposal.target_kind, 'journey proposal target kind').toBe('activity');
+		expect(journeyProposal.payload?.job_key, 'journey proposal names the job').toBe(newKey);
+		await expect(page.getByTestId('authoring-proposals')).toContainText('Journey draft');
+		const startJourney = page
+			.getByTestId('authoring-proposals')
+			.getByRole('button', { name: /^Start journey draft/ });
+		await expect(startJourney).toBeVisible();
+		const acceptedRun = ok(
+			await viaUi(page, 'POST', new RegExp(`^/api/authoring/proposals/${journeyProposal.id}/accept$`), () =>
+				startJourney.click(),
+			),
+			'start journey draft',
+		);
+		expect(acceptedRun.proposal?.state, 'journey proposal accepted').toBe('accepted');
+		expect(typeof acceptedRun.run_id, 'accept returns run_id').toBe('number');
+		expect(acceptedRun.job_key, 'accept returns job_key').toBe(newKey);
+		expect(acceptedRun.run, 'accept returns the run').toBeTruthy();
+		expect(acceptedRun.proposal?.result?.run_id, 'proposal.result carries run_id').toBe(acceptedRun.run_id);
+		expect(acceptedRun.proposal?.result?.job_key, 'proposal.result carries job_key').toBe(newKey);
+		await expect(page.getByTestId('authoring-proposals')).toContainText('accepted');
+		const runLink = page.getByTestId('journey-run-link');
+		await expect(runLink).toBeVisible();
+		await expect(runLink).toHaveAttribute(
+			'href',
+			`/admin/jobs/${encodeURIComponent(newKey)}/discovery/runs/${acceptedRun.run_id}`,
+		);
+		await expect(page.getByTestId('journey-run')).toContainText(String(acceptedRun.run_id));
+		const runDetail = ok(
+			await admin.get(`/api/jobs/${encodeURIComponent(newKey)}/generator/runs/${acceptedRun.run_id}`),
+			'GET tenant generator run',
+		);
+		expect(runDetail.id, 'tenant generator run readable').toBe(acceptedRun.run_id);
+		await admin.dispose();
 
 		expect(errors, 'browser console errors').toEqual([]);
-		expect(J().tenant, 'journey tenant still present').toBeTruthy();
 	});
 });

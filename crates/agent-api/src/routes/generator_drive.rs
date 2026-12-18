@@ -5,7 +5,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::{Caller, Role};
@@ -106,7 +106,8 @@ async fn start(
     let scope = Scope::parse(&input.scope).ok_or_else(|| {
         ApiError::Unprocessable("invalid_input", "scope is platform or tenant.".into())
     })?;
-    if input.description.chars().count() > 4000 || !is_slug(input.job.trim()) {
+    if input.description.chars().count() > 4000 || !crate::routes::jobs::valid_key(input.job.trim())
+    {
         return Err(ApiError::Unprocessable(
             "invalid_input",
             "Use a job slug and a description of at most 4000 characters.".into(),
@@ -245,21 +246,45 @@ async fn start_platform(
     Ok(Json(view))
 }
 
-async fn start_tenant(st: &AppState, t: TenantCtx, input: StartInput) -> ApiResult<Json<Value>> {
-    let mut tx = t.begin(&st.db).await?;
-    let job_id: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE key=$1")
-        .bind(input.job.trim())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| ApiError::Missing("job_not_found", "No such job.".into()))?;
+/// The inputs of a tenant generator run start (shared by `POST /api/generator/runs` and the authoring
+/// `journey_draft` proposal accept).
+pub(crate) struct TenantRunStart<'a> {
+    pub job: &'a str,
+    pub department: &'a str,
+    pub description: &'a str,
+}
+
+/// Start a tenant generator run inside the caller's transaction `c` (tenant-scoped; the caller commits).
+/// Validates the job slug and description, finds the active job, checks the department belongs to the
+/// job's Draft selection, resolves the tenant's generator provider (tenant_byo), inserts the run, its
+/// steps and stages, records the `generator.start` audit event and returns the run detail view.
+pub(crate) async fn start_tenant_run_tx(
+    c: &mut PgConnection,
+    st: &AppState,
+    t: &TenantCtx,
+    input: TenantRunStart<'_>,
+) -> ApiResult<Value> {
+    let job_key = input.job.trim();
+    if input.description.chars().count() > 4000 || !crate::routes::jobs::valid_key(job_key) {
+        return Err(ApiError::Unprocessable(
+            "invalid_input",
+            "Use a job slug and a description of at most 4000 characters.".into(),
+        ));
+    }
+    let job_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE key = $1 AND status <> 'archived'")
+            .bind(job_key)
+            .fetch_optional(&mut *c)
+            .await?
+            .ok_or_else(|| ApiError::Missing("job_not_found", "No such job.".into()))?;
     let j = JobCtx {
-        t,
+        t: t.clone(),
         job_id,
-        job_key: input.job.trim().to_owned(),
+        job_key: job_key.to_owned(),
     };
-    design::ensure_job(&mut tx, &st.design, &job_ref(&j)).await?;
+    design::ensure_job(&mut *c, &st.design, &job_ref(&j)).await?;
     let bases = crate::job_design::base::at(
-        &mut tx,
+        &mut *c,
         &st.design,
         st.compiler.as_ref(),
         &job_ref(&j),
@@ -272,9 +297,10 @@ async fn start_tenant(st: &AppState, t: TenantCtx, input: StartInput) -> ApiResu
         .iter()
         .filter_map(|s| agent_model::compile::parse_department(s))
         .collect();
+    let wanted = input.department.trim();
     let (industry, department) = departments
         .iter()
-        .find(|(_, d)| input.department.is_empty() || d == &input.department)
+        .find(|(_, d)| wanted.is_empty() || d.as_str() == wanted)
         .cloned()
         .ok_or_else(|| {
             ApiError::Unprocessable(
@@ -283,12 +309,12 @@ async fn start_tenant(st: &AppState, t: TenantCtx, input: StartInput) -> ApiResu
             )
         })?;
     let provider =
-        llm::OpenAiDrafter::tenant(&mut tx, st, &st.cfg.generator, j.t.tenant, &job_ref(&j))
+        llm::OpenAiDrafter::tenant(&mut *c, st, &st.cfg.generator, j.t.tenant, &job_ref(&j))
             .await?;
     let snapshot =
         serde_json::to_value(provider.snapshot()).map_err(|e| ApiError::Internal(e.into()))?;
     let journey =
-        crate::journey::job::job_journey(&mut tx, st, &job_ref(&j), &DesignOf::Draft).await?;
+        crate::journey::job::job_journey(&mut *c, st, &job_ref(&j), &DesignOf::Draft).await?;
     let steps = run::steps_for(Scope::Tenant);
     let steps: Vec<_> = steps.iter().map(|s| s.as_str()).collect();
     let stages: Vec<_> = journey
@@ -301,7 +327,7 @@ async fn start_tenant(st: &AppState, t: TenantCtx, input: StartInput) -> ApiResu
         j.t.tenant, j.job_key
     )];
     let id = store::insert_run(
-        &mut tx,
+        &mut *c,
         &store::NewRun {
             tenant_id: j.t.tenant,
             scope: "tenant",
@@ -321,16 +347,31 @@ async fn start_tenant(st: &AppState, t: TenantCtx, input: StartInput) -> ApiResu
         &stages,
     )
     .await?;
-    let run = store::run(&mut tx, id).await?;
+    let run = store::run(&mut *c, id).await?;
     drive::event(
-        &mut tx,
+        &mut *c,
         &run,
         &j.t.actor(),
         "generator.start",
         json!({"scope":"tenant","department":department}),
     )
     .await?;
-    let view = drive::detail(&mut tx, &run).await?;
+    drive::detail(&mut *c, &run).await
+}
+
+async fn start_tenant(st: &AppState, t: TenantCtx, input: StartInput) -> ApiResult<Json<Value>> {
+    let mut tx = t.begin(&st.db).await?;
+    let view = start_tenant_run_tx(
+        &mut tx,
+        st,
+        &t,
+        TenantRunStart {
+            job: input.job.trim(),
+            department: input.department.trim(),
+            description: &input.description,
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(view))
 }

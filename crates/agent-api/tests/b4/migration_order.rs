@@ -33,10 +33,13 @@ const B4_LOW: [i64; 6] = [62, 64, 65, 66, 68, 69];
 /// 0064's (B4), so 0233 runs after it.
 /// 0253 (the daily usage rollup) creates triggers on 0064's `usage_event` and backfills from it, so it runs after it.
 /// 0287 (job authoring assistant) widens `usage_event_source_check` on 0233's `usage_event`, so it runs after
-/// 0064 and 0233 too. 0288 (authoring hardening) alters 0287's authoring tables, so it travels with 0287.
-const B4_HIGH: [i64; 21] = [
+/// 0064 and 0233 too; it also redefines `agent_tenant_tables()`, so 0287 must run after 0282 (which defines the
+/// tenant-only version of that function). 0288 (authoring hardening) alters 0287's authoring tables, so it travels
+/// with 0287. 0289 (proposal result, turn token, wider target_kind) alters 0287/0288's authoring tables, so it
+/// travels with them too.
+const B4_HIGH: [i64; 22] = [
     123, 128, 129, 131, 137, 154, 179, 181, 182, 183, 184, 196, 200, 205, 221, 223, 233, 236, 253,
-    287, 288,
+    287, 288, 289,
 ];
 
 fn is_b4(v: i64) -> bool {

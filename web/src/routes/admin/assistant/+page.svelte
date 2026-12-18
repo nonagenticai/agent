@@ -3,16 +3,21 @@
 	// documents they already have, answers (or waives) the assistant's doubts, accepts a proposed job configuration
 	// (written through the ordinary handler) and asks for read-only portfolio split/combine advice.
 	// Reads are open to any tenant member; creating a session, messaging, uploading, answering, accepting and the
-	// portfolio analysis need tenant_admin. Every write goes through the authoring API — the page never calls fetch.
-	import { onMount } from 'svelte';
-	import { api, guard, guardOutcome } from '$lib/app.svelte';
+	// portfolio analysis need tenant_admin (Accept follows each proposal kind's owning role). Every write goes
+	// through the authoring API — the page never calls fetch.
+	import { onDestroy, onMount } from 'svelte';
+	import { api, guard } from '$lib/app.svelte';
+	import { ApiError } from '$lib/api/errors';
 	import { session } from '$lib/auth/session.svelte';
-	import { canTenantAdmin, writeHint } from '$lib/auth/roles';
+	import { canTenantAdmin, canWriteAny, writeAnyHint, writeHint } from '$lib/auth/roles';
+	import type { JobSummary, Role } from '$lib/api/types/core';
+	import { PROVIDERS_LINK, tenantRunHref } from '$lib/journey/B8Generator';
 	import { Latest, Resource } from '$lib/load.svelte';
 	import { fmtBytes } from '$lib/tenant/retrieval';
 	import { errText, when } from '$lib/tenant/ui';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import type {
+		AcceptAuthoringProposalResponse,
 		AnswerAuthoringQuestionResponse,
 		AuthoringArtifact,
 		AuthoringPortfolioResponse,
@@ -40,10 +45,14 @@
 	import Select from '$lib/ui/Select.svelte';
 	import {
 		QUEUED_NOTICE,
+		acceptRole,
 		artifactVariant,
+		attachmentNamesOf,
 		confidenceText,
 		evidencePairs,
+		journeyRunOf,
 		latestCandidates,
+		openCreateJobFor,
 		proposalDetail,
 		proposalKindLabel,
 		proposalTarget,
@@ -56,6 +65,8 @@
 		selectionOf,
 		sourceVariant,
 		suggestionsOf,
+		toolCallsOf,
+		toolStatusVariant,
 		valueText,
 		waivedIdsOf,
 	} from './authoring-view';
@@ -69,6 +80,8 @@
 		artifact?: AuthoringArtifact;
 		error?: string;
 	};
+	type ProposalError = { text: string; providerMissing: boolean };
+	type JourneyRun = { jobKey: string; runId: number };
 
 	const sessions = new Resource<AuthoringSessionsResponse>(
 		() => api().listAuthoringSessions(),
@@ -89,9 +102,14 @@
 
 	// ---- composer + uploads
 	let draft = $state('');
-	let sending = $state(false);
+	// per-session in-flight sends: switching sessions neither blocks the new composer nor lets a late response
+	// overwrite the session on screen
+	let sendingBy = $state<Record<string, boolean>>({});
+	const sendingId = $derived(selectedId !== null && sendingBy[selectedId] === true ? selectedId : null);
+	const sending = $derived(sendingId !== null);
 	let chips = $state<UploadChip[]>([]);
 	let uploadNotice = $state('');
+	let uploadsInFlight = $state(0);
 	let picker = $state<HTMLInputElement | null>(null);
 	let feedEl = $state<HTMLDivElement | null>(null);
 	let lastTurns = 0;
@@ -101,6 +119,9 @@
 	let busyQuestion = $state<string | null>(null);
 	let busyProposal = $state<string | null>(null);
 	let picking = $state<string | null>(null);
+	let jobSummaries = $state<Record<string, JobSummary>>({});
+	let journeyRuns = $state<Record<string, JourneyRun>>({});
+	let proposalErrors = $state<Record<string, ProposalError>>({});
 	let recs = $state<AuthoringRecommendation[] | null>(null);
 	let analysing = $state(false);
 	let recError = $state<string | null>(null);
@@ -119,14 +140,20 @@
 	const candidates = $derived(latestCandidates(view?.turns ?? []));
 
 	const readyIds = $derived(chips.flatMap((c) => (c.state === 'ready' && c.artifact ? [c.artifact.id] : [])));
-	const uploading = $derived(chips.some((c) => c.state === 'uploading'));
+	const uploading = $derived(uploadsInFlight > 0 || chips.some((c) => c.state === 'uploading'));
 	const hasQueued = $derived(
 		artifacts.some((a) => a.state === 'queued') ||
 			uploadNotice !== '' ||
 			chips.some((c) => c.artifact?.state === 'queued'),
 	);
+	const mutationsBusy = $derived(busyQuestion !== null || busyProposal !== null || picking !== null);
 	const canSend = $derived(
-		view !== null && canAdmin && !sending && !uploading && (draft.trim() !== '' || readyIds.length > 0),
+		view !== null &&
+			canAdmin &&
+			!sending &&
+			!uploading &&
+			!mutationsBusy &&
+			(draft.trim() !== '' || readyIds.length > 0),
 	);
 	const sendWhy = $derived(
 		!view
@@ -137,40 +164,185 @@
 					? 'Sending…'
 					: uploading
 						? 'Wait for the upload to finish.'
-						: draft.trim() === '' && readyIds.length === 0
-							? 'Type a message or attach files.'
-							: undefined,
+						: mutationsBusy
+							? 'Another action is in progress.'
+							: draft.trim() === '' && readyIds.length === 0
+								? 'Type a message or attach files.'
+								: undefined,
 	);
 	const analyseWhy = $derived(!canAdmin ? writeHint('tenant_admin') : analysing ? 'Analysing…' : null);
 
-	async function reloadView(forId: string | null = selectedId) {
+	// ---- view freshness -------------------------------------------------------
+	// Every reload and every mutation result bumps the Latest ticket before touching `view`, so an older
+	// in-flight GET can never overwrite a newer snapshot.
+	async function reloadView(forId: string | null = selectedId, quiet = false) {
 		if (!forId) {
 			view = null;
 			return;
 		}
 		const ticket = viewLatest.next();
-		viewLoading = true;
-		viewError = null;
+		if (!quiet) {
+			viewLoading = true;
+			viewError = null;
+		}
 		try {
 			const v = await api().getAuthoringSession(forId);
-			if (viewLatest.stale(ticket)) return;
+			if (viewLatest.stale(ticket) || selectedId !== forId) return;
 			view = v;
+			viewError = null;
 		} catch (e) {
-			if (viewLatest.stale(ticket)) return;
+			if (quiet) return;
+			if (viewLatest.stale(ticket) || selectedId !== forId) return;
 			viewError = errText(e);
 		} finally {
-			if (!viewLatest.stale(ticket)) viewLoading = false;
+			if (!quiet && !viewLatest.stale(ticket)) viewLoading = false;
 		}
 	}
 
-	async function selectSession(id: string) {
+	/** Apply a mutation's authoritative session view only when it still belongs to the session on screen. */
+	function applySessionView(id: string, next: SessionView): boolean {
+		if (selectedId !== id) return false;
+		viewLatest.next();
+		view = next;
+		viewError = null;
+		viewLoading = false;
+		return true;
+	}
+
+	/**
+	 * Apply an accepted proposal to the session on screen immediately, independent of the follow-up
+	 * reload: a failed GET after a successful accept must never leave the proposal rendered as open.
+	 */
+	function applyAcceptedProposal(id: string, p: AuthoringProposal, r: AcceptAuthoringProposalResponse) {
+		if (selectedId !== id || !view) return;
+		const next = r.proposal ?? { ...p, state: 'accepted' };
+		const exists = view.proposals.some((x) => x.id === next.id);
+		const proposals = exists
+			? view.proposals.map((x) => (x.id === next.id ? next : x))
+			: [...view.proposals, next];
+		viewLatest.next();
+		view = { ...view, proposals };
+		viewError = null;
+		viewLoading = false;
+	}
+
+	// ---- bounded auto-refresh while any artifact is ingesting -----------------
+	const INGEST_POLL_MS = 2500;
+	const INGEST_POLL_MAX = 15;
+	let ingestTimer: ReturnType<typeof setTimeout> | undefined;
+	let ingestPollCount = 0;
+	let ingestPollFor: string | null = null;
+
+	function stopIngestPoll() {
+		if (ingestTimer !== undefined) clearTimeout(ingestTimer);
+		ingestTimer = undefined;
+		ingestPollCount = 0;
+		ingestPollFor = null;
+	}
+
+	function syncIngestPoll() {
+		const id = selectedId;
+		const waiting = id !== null && view !== null && view.artifacts.some((a) => a.state === 'ingesting');
+		if (!waiting) {
+			stopIngestPoll();
+			return;
+		}
+		if (ingestPollFor !== id) {
+			stopIngestPoll();
+			ingestPollFor = id;
+		}
+		if (ingestTimer !== undefined || ingestPollCount >= INGEST_POLL_MAX) return;
+		ingestTimer = setTimeout(async () => {
+			ingestTimer = undefined;
+			ingestPollCount += 1;
+			if (!selectedId || selectedId !== id) {
+				stopIngestPoll();
+				return;
+			}
+			await reloadView(id, true);
+			if (selectedId === id) syncIngestPoll();
+		}, INGEST_POLL_MS);
+	}
+
+	$effect(() => {
+		// track the selection and every artifact's state
+		void (selectedId !== null && view !== null && view.artifacts.some((a) => a.state === 'ingesting'));
+		syncIngestPoll();
+	});
+
+	onDestroy(stopIngestPoll);
+
+	// ---- proposal acceptance roles (mirrors the server's per-kind owning role) -----
+	function acceptRolesFor(kind: string): readonly Role[] | null {
+		const role = acceptRole(kind);
+		if (!role) return null;
+		return role === 'tenant_admin' ? ['tenant_admin'] : [role, 'tenant_admin'];
+	}
+
+	function canAcceptProposal(p: AuthoringProposal): boolean {
+		const roles = acceptRolesFor(p.kind);
+		return roles !== null && canWriteAny(session, roles);
+	}
+
+	function acceptBlockedReason(p: AuthoringProposal, hasOpenQuestion: boolean): string | undefined {
+		if (hasOpenQuestion) return 'Answer or waive the open blocking questions first.';
+		const roles = acceptRolesFor(p.kind);
+		if (!roles) return 'This proposal kind cannot be accepted.';
+		if (!canWriteAny(session, roles)) return writeAnyHint(roles);
+		if (mutationsBusy || sending) return 'Another action is in progress.';
+		return undefined;
+	}
+
+	function acceptAriaLabel(p: AuthoringProposal, detail: string, target: string): string {
+		if (p.kind === 'journey_draft') {
+			return target ? `Start journey draft: ${target}` : 'Start journey draft';
+		}
+		const context = detail || target;
+		const kind = proposalKindLabel(p.kind);
+		return context ? `Accept ${kind}: ${context}` : `Accept ${kind}`;
+	}
+
+	function acceptErrorOf(e: unknown): ProposalError {
+		if (e instanceof ApiError && e.code === 'generator_provider_missing') {
+			return {
+				text: 'This tenant has no generator provider bound. Bind one in Providers before starting a journey draft.',
+				providerMissing: true,
+			};
+		}
+		if (e instanceof ApiError && e.code === 'open_questions') {
+			return { text: 'Answer or waive the open blocking questions first.', providerMissing: false };
+		}
+		if (e instanceof ApiError && e.code === 'proposal_not_open') {
+			return { text: 'This proposal is no longer open.', providerMissing: false };
+		}
+		if (e instanceof ApiError && e.code === 'proposal_missing_job') {
+			return { text: 'This proposal names no job.', providerMissing: false };
+		}
+		return { text: errText(e), providerMissing: false };
+	}
+
+	function pickBlockedReason(picked: boolean): string | undefined {
+		if (!canAdmin) return adminHint;
+		if (picked) return 'A proposal for this candidate is already open.';
+		if (mutationsBusy || sending) return 'Another action is in progress.';
+		return undefined;
+	}
+
+	function selectSession(id: string) {
 		selectedId = id;
 		view = null;
 		viewError = null;
+		viewLoading = false;
 		answers = {};
 		chips = [];
 		uploadNotice = '';
-		await reloadView(id);
+		draft = '';
+		jobSummaries = {};
+		journeyRuns = {};
+		proposalErrors = {};
+		recError = null;
+		stopIngestPoll();
+		return reloadView(id);
 	}
 
 	async function refreshCurrent() {
@@ -230,6 +402,7 @@
 			chips.push({ key: crypto.randomUUID(), name: file.name, state: 'uploading' });
 			mine.push(chips[chips.length - 1]!);
 		}
+		uploadsInFlight += 1;
 		try {
 			const r = await api().uploadAuthoringAttachments(id, picked);
 			const byName = new Map(r.artifacts.map((a) => [a.file_name, a]));
@@ -244,8 +417,10 @@
 					chip.error = 'No artifact came back.';
 				}
 			});
-			if (r.artifacts.some((a) => a.state === 'queued')) uploadNotice = QUEUED_NOTICE;
-			if (selectedId === id) await reloadView(id);
+			if (selectedId === id) {
+				if (r.artifacts.some((a) => a.state === 'queued')) uploadNotice = QUEUED_NOTICE;
+				await reloadView(id);
+			}
 		} catch (err) {
 			const msg = errText(err);
 			for (const chip of mine) {
@@ -255,10 +430,14 @@
 			toast(`Not uploaded: ${msg}`, 'err');
 			// a mid-batch failure may still have stored earlier files: show what the server has
 			if (selectedId === id) await reloadView(id);
+		} finally {
+			uploadsInFlight = Math.max(0, uploadsInFlight - 1);
 		}
 	}
 
 	function dropChip(key: string) {
+		const chip = chips.find((c) => c.key === key);
+		if (!chip || chip.state === 'uploading') return;
 		chips = chips.filter((c) => c.key !== key);
 	}
 
@@ -268,7 +447,7 @@
 		if (!id || !view || !canSend) return;
 		const text = draft.trim();
 		const attachments = readyIds;
-		sending = true;
+		sendingBy = { ...sendingBy, [id]: true };
 		const box: { v: SendAuthoringMessageResponse | null } = { v: null };
 		const ok = await guard(
 			async () => {
@@ -279,21 +458,24 @@
 		);
 		if (ok) {
 			if (box.v) {
-				view = box.v.session;
-				draft = '';
-				chips = [];
-				uploadNotice = '';
+				if (applySessionView(id, box.v.session)) {
+					draft = '';
+					chips = [];
+					uploadNotice = '';
+				}
 			} else if (selectedId === id) {
 				await reloadView(id);
 			}
 			void sessions.refresh();
 		}
-		sending = false;
+		const next = { ...sendingBy };
+		delete next[id];
+		sendingBy = next;
 	}
 
 	async function answerQuestion(q: AuthoringQuestion, waive: boolean) {
 		const id = selectedId;
-		if (!id || !canAdmin || busyQuestion) return;
+		if (!id || !canAdmin || mutationsBusy || sending) return;
 		const text = (answers[q.id] ?? '').trim();
 		if (!waive && !text) return;
 		busyQuestion = q.id;
@@ -305,16 +487,15 @@
 			waive ? 'Question waived (recorded).' : 'Answer saved.',
 			waive ? 'Not waived' : 'Not saved',
 		);
-		if (ok) {
-			answers[q.id] = '';
-			if (selectedId === id) await reloadView(id);
-		}
+		if (ok) answers = { ...answers, [q.id]: '' };
+		// Reload on success and failure: a failed answer may have opened/changed blocking questions.
+		if (selectedId === id) await reloadView(id);
 		busyQuestion = null;
 	}
 
 	async function pickCandidate(c: AuthoringCandidate, key: string) {
 		const id = selectedId;
-		if (!id || !canAdmin || picking !== null) return;
+		if (!id || !canAdmin || scope === 'review' || mutationsBusy || sending) return;
 		picking = key;
 		const box: { v: DraftAuthoringProposalResponse | null } = { v: null };
 		const ok = await guard(
@@ -328,20 +509,70 @@
 			'Not drafted',
 		);
 		if (ok && box.v) {
-			if (selectedId === id) view = box.v.session;
+			applySessionView(id, box.v.session);
 			void sessions.refresh();
+		} else if (selectedId === id) {
+			await reloadView(id);
 		}
 		picking = null;
 	}
 
 	async function acceptProposal(p: AuthoringProposal) {
 		const id = selectedId;
-		if (!id || !canAdmin || busyProposal) return;
+		if (!id || mutationsBusy || !canAcceptProposal(p)) return;
+		if ((p.open_question_ids ?? []).length > 0) return;
 		busyProposal = p.id;
-		const ok = await guard(() => api().acceptAuthoringProposal(p.id), 'Proposal accepted.', 'Not accepted');
-		if (ok) {
-			if (selectedId === id) await reloadView(id);
-			void sessions.refresh();
+		if (proposalErrors[p.id]) {
+			const next = { ...proposalErrors };
+			delete next[p.id];
+			proposalErrors = next;
+		}
+		const box: { v: AcceptAuthoringProposalResponse | null; err: unknown } = { v: null, err: null };
+		const ok = await guard(
+			async () => {
+				try {
+					box.v = await api().acceptAuthoringProposal(p.id);
+				} catch (e) {
+					box.err = e;
+					throw e;
+				}
+			},
+			p.kind === 'journey_draft' ? 'Journey draft started.' : 'Proposal accepted.',
+			'Not accepted',
+		);
+		if (selectedId === id) {
+			if (ok && box.v) {
+				const res = box.v;
+				if (p.kind === 'create_job' && res.job) {
+					jobSummaries = { ...jobSummaries, [p.id]: res.job };
+				}
+				if (p.kind === 'journey_draft') {
+					const result =
+						res.proposal?.result && typeof res.proposal.result === 'object' ? res.proposal.result : {};
+					const runId =
+						typeof res.run_id === 'number'
+							? res.run_id
+							: typeof result.run_id === 'number'
+								? result.run_id
+								: null;
+					const jobKey =
+						typeof res.job_key === 'string' && res.job_key
+							? res.job_key
+							: typeof result.job_key === 'string'
+								? result.job_key
+								: '';
+					if (runId !== null && jobKey) {
+						journeyRuns = { ...journeyRuns, [p.id]: { jobKey, runId } };
+					}
+				}
+				applyAcceptedProposal(id, p, res);
+				await reloadView(id);
+				void sessions.refresh();
+			} else {
+				if (box.err) proposalErrors = { ...proposalErrors, [p.id]: acceptErrorOf(box.err) };
+				await reloadView(id);
+				void sessions.refresh();
+			}
 		}
 		busyProposal = null;
 	}
@@ -350,17 +581,15 @@
 		if (!canAdmin || analysing) return;
 		analysing = true;
 		recError = null;
-		const box: { v: AuthoringPortfolioResponse | null } = { v: null };
-		const out = await guardOutcome(
-			async () => {
-				box.v = await api().analyseAuthoringPortfolio();
-			},
-			'Portfolio analysed (read-only).',
-			'Analysis failed',
-		);
-		if (out.kind === 'ok') recs = box.v?.recommendations ?? [];
-		else recError = errText(out.error);
-		analysing = false;
+		try {
+			const r: AuthoringPortfolioResponse = await api().analyseAuthoringPortfolio();
+			recs = r.recommendations ?? [];
+			toast('Portfolio analysed (read-only).');
+		} catch (e) {
+			recError = errText(e);
+		} finally {
+			analysing = false;
+		}
 	}
 </script>
 
@@ -468,14 +697,16 @@
 				sub={`Started ${when(view.session.created_at)} · updated ${when(view.session.updated_at)}`}
 			>
 				{#snippet actions()}
-					<Chip text={scopeLabel(scope)} variant={scope === 'review' ? 'work' : 'accent'} />
-					{#if openCount > 0}
-						<Chip text={`${openCount} open question${openCount === 1 ? '' : 's'}`} variant="warn" />
-					{:else if isComplete}
-						<Chip text="complete" variant="ok" />
-					{:else}
-						<Chip text="no proposal yet" variant="muted" />
-					{/if}
+					<span class="state-chips" data-testid="authoring-state">
+						<Chip text={scopeLabel(scope)} variant={scope === 'review' ? 'work' : 'accent'} />
+						{#if openCount > 0}
+							<Chip text={`${openCount} open question${openCount === 1 ? '' : 's'}`} variant="warn" />
+						{:else if isComplete}
+							<Chip text="complete" variant="ok" />
+						{:else}
+							<Chip text="no proposal yet" variant="muted" />
+						{/if}
+					</span>
 					{#if viewLoading}<span class="muted small">Refreshing…</span>{/if}
 				{/snippet}
 
@@ -487,6 +718,8 @@
 					{:else}
 						{#each turns as t (t.id)}
 							{@const mine = t.role === 'admin'}
+							{@const calls = toolCallsOf(t)}
+							{@const attNames = attachmentNamesOf(t.attachments, artifacts)}
 							<article class="turn" class:mine data-role={t.role}>
 								<header>
 									<strong>{mine ? 'You' : 'Assistant'}</strong>
@@ -496,11 +729,24 @@
 									{/if}
 								</header>
 								<Markdown text={t.text} />
-								{#if t.attachments.length}
-									<div class="tmeta muted small">
-										Attached: {t.attachments.length}
-										file{t.attachments.length === 1 ? '' : 's'}
+								{#if attNames.length}
+									<div class="tmeta muted small" data-testid="turn-attachments">
+										Attached: {attNames.join(', ')}
 									</div>
+								{/if}
+								{#if calls.length}
+									<details class="payload tmeta tools">
+										<summary>Tool calls ({calls.length})</summary>
+										<ul class="tool-list">
+											{#each calls as tc, i (i)}
+												<li class="tool-row" data-status={tc.status}>
+													<span class="mono">{tc.tool}</span>
+													<Chip text={tc.status} variant={toolStatusVariant(tc.status)} />
+													{#if tc.note}<span class="muted small tc-note">{tc.note}</span>{/if}
+												</li>
+											{/each}
+										</ul>
+									</details>
 								{/if}
 							</article>
 						{/each}
@@ -510,9 +756,16 @@
 				{#if candidates.length}
 					<section class="candidates" data-testid="authoring-candidates">
 						<h3 class="sub-h">Classification candidates</h3>
+						{#if scope === 'review'}
+							<p class="muted small review-note">
+								Review sessions target an existing job; classification candidates are display-only here.
+							</p>
+						{/if}
 						<ul class="list-plain">
 							{#each candidates as c, ci (`${c.industry}/${c.department}/${ci}`)}
 								{@const ck = `${c.industry}/${c.department}/${ci}`}
+								{@const picked = openCreateJobFor(proposals, c) !== null}
+								{@const pickWhy = pickBlockedReason(picked)}
 								<li class="cand">
 									<div class="cand-head">
 										<strong class="mono">{c.industry} / {c.department}</strong>
@@ -526,16 +779,20 @@
 												title="The tenant's company profile names another industry"
 											/>
 										{/if}
-										<button
-											class="btn sm primary use-cand"
-											type="button"
-											aria-label={`Use candidate ${c.industry} / ${c.department}`}
-											disabled={!canAdmin || picking !== null || sending}
-											title={adminHint}
-											onclick={() => void pickCandidate(c, ck)}
-										>
-											{picking === ck ? 'Drafting…' : 'Use this candidate'}
-										</button>
+										{#if scope !== 'review'}
+											<button
+												class="btn sm primary use-cand"
+												type="button"
+												aria-label={picked
+													? `Picked candidate ${c.industry} / ${c.department}`
+													: `Use candidate ${c.industry} / ${c.department}`}
+												disabled={pickWhy !== undefined}
+												title={pickWhy}
+												onclick={() => void pickCandidate(c, ck)}
+											>
+												{picking === ck ? 'Drafting…' : picked ? 'Picked' : 'Use this candidate'}
+											</button>
+										{/if}
 									</div>
 									{#if c.layer_keys.length}
 										<div class="cand-row">
@@ -640,6 +897,8 @@
 										type="button"
 										class="att-x"
 										aria-label={`Remove ${c.name} from the next message`}
+										disabled={c.state === 'uploading'}
+										title={c.state === 'uploading' ? 'Wait for the upload to finish.' : undefined}
 										onclick={() => dropChip(c.key)}
 									>
 										<Icon name="x" size={12} />
@@ -696,15 +955,17 @@
 									</div>
 									<p class="q-prompt">{q.prompt}</p>
 									{#if q.state === 'asked'}
+										{@const qBusy = mutationsBusy || sending}
+										{@const qLabel = `${q.field || 'question'}: ${q.prompt}`}
 										<div class="q-answer">
 											<label class="field">
 												<span class="label">Answer</span>
 												<input
 													class="input"
 													type="text"
-													aria-label={`Answer ${q.field || 'question'}: ${q.prompt}`}
+													aria-label={`Answer ${qLabel}`}
 													value={answers[q.id] ?? ''}
-													disabled={!canAdmin || busyQuestion === q.id}
+													disabled={!canAdmin || qBusy}
 													placeholder="Your answer"
 													oninput={(e) => (answers[q.id] = e.currentTarget.value)}
 												/>
@@ -713,7 +974,8 @@
 												<button
 													class="btn sm primary"
 													type="button"
-													disabled={!canAdmin || busyQuestion === q.id || !(answers[q.id] ?? '').trim()}
+													aria-label={busyQuestion === q.id ? `Saving answer ${qLabel}` : `Answer ${qLabel}`}
+													disabled={!canAdmin || qBusy || !(answers[q.id] ?? '').trim()}
 													title={adminHint}
 													onclick={() => void answerQuestion(q, false)}
 												>
@@ -722,7 +984,8 @@
 												<button
 													class="btn sm"
 													type="button"
-													disabled={!canAdmin || busyQuestion === q.id}
+													aria-label={`Waive ${qLabel}`}
+													disabled={!canAdmin || qBusy}
 													title={adminHint}
 													onclick={() => void answerQuestion(q, true)}
 												>
@@ -773,11 +1036,17 @@
 								{@const sug = suggestionsOf(p.payload)}
 								{@const wa = waivedIdsOf(p.payload, p)}
 								{@const sel = selectionOf(p.payload)}
-								{@const target = proposalTarget(p)}
+								{@const job = p.kind === 'create_job' ? (jobSummaries[p.id] ?? null) : null}
+								{@const target = job
+									? proposalTarget({ ...p, payload: { ...p.payload, job_key: job.key } })
+									: proposalTarget(p)}
 								{@const detail = proposalDetail(p)}
 								{@const openQ = p.open_question_ids ?? []}
-								{@const acceptable =
-									p.kind === 'create_job' || p.kind === 'selection' || p.kind === 'knowledge_kind'}
+								{@const role = acceptRole(p.kind)}
+								{@const acceptable = role !== null}
+								{@const blocked = acceptable ? acceptBlockedReason(p, openQ.length > 0) : undefined}
+								{@const run = journeyRunOf(p) ?? journeyRuns[p.id] ?? null}
+								{@const err = proposalErrors[p.id]}
 								<li class="prop">
 									<div class="prop-head">
 										<Chip text={proposalKindLabel(p.kind)} variant="accent" title={p.kind} />
@@ -786,13 +1055,18 @@
 											<button
 												class="btn sm primary accept"
 												type="button"
-												disabled={!canAdmin || busyProposal !== null || openQ.length > 0}
-												title={openQ.length
-													? 'Answer or waive the open blocking questions first.'
-													: adminHint}
+												aria-label={acceptAriaLabel(p, detail, target)}
+												disabled={blocked !== undefined}
+												title={blocked}
 												onclick={() => void acceptProposal(p)}
 											>
-												{busyProposal === p.id ? 'Accepting…' : 'Accept'}
+												{busyProposal === p.id
+													? p.kind === 'journey_draft'
+														? 'Starting…'
+														: 'Accepting…'
+													: p.kind === 'journey_draft'
+														? 'Start journey draft'
+														: 'Accept'}
 											</button>
 										{:else if p.state === 'open'}
 											<span class="muted small">Draft only — not accepted here.</span>
@@ -803,6 +1077,29 @@
 									{/if}
 									{#if detail}
 										<div class="muted small prop-detail">{detail}</div>
+									{/if}
+									{#if err}
+										<div class="prop-error" role="alert" data-testid="proposal-error">
+											<span>{err.text}</span>
+											{#if err.providerMissing}
+												<a href={PROVIDERS_LINK}>Set up a generator model in Providers</a>
+											{/if}
+										</div>
+									{/if}
+									{#if job}
+										<div class="muted small prop-result" data-testid="created-job">
+											Created job:
+											<a href={`/admin/jobs/${encodeURIComponent(job.key)}`}>{job.label || job.key}</a>
+											<span class="mono"> · {job.key}</span>
+										</div>
+									{/if}
+									{#if run}
+										<div class="muted small prop-result" data-testid="journey-run">
+											Generator run <span class="mono">#{run.runId}</span> ·
+											<a href={tenantRunHref(run.jobKey, run.runId)} data-testid="journey-run-link">
+												open run {run.runId}
+											</a>
+										</div>
 									{/if}
 									{#if p.accepted_by || p.ledger_id}
 										<div class="muted small">
@@ -1196,6 +1493,43 @@
 	.payload summary {
 		cursor: pointer;
 		color: var(--muted);
+	}
+	.state-chips {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+	.review-note {
+		margin: 4px 0 6px;
+	}
+	.tools summary {
+		cursor: pointer;
+		color: var(--muted);
+	}
+	.tool-list {
+		list-style: none;
+		margin: 6px 0 0;
+		padding: 0;
+		display: grid;
+		gap: 4px;
+	}
+	.tool-row {
+		display: flex;
+		align-items: baseline;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+	.tc-note {
+		overflow-wrap: anywhere;
+	}
+	.prop-error {
+		color: var(--err);
+		font-size: 12.5px;
+		overflow-wrap: anywhere;
+	}
+	.prop-result {
+		overflow-wrap: anywhere;
 	}
 	.rec {
 		display: grid;

@@ -408,6 +408,7 @@ async fn ja_portfolio_2_analysis_is_read_only() {
     add_activity_overlays(&e, t, job_b).await;
 
     let before = snapshot(&e, t).await;
+    let trails_before = audit_and_ledger_snapshot(&e, t).await;
     let admin = person("u-admin", &[]);
     for _ in 0..2 {
         let (s, body) = send(
@@ -427,6 +428,11 @@ async fn ja_portfolio_2_analysis_is_read_only() {
     assert_eq!(
         before, after,
         "portfolio analysis must not change jobs, job_target or job_knowledge_kind"
+    );
+    let trails_after = audit_and_ledger_snapshot(&e, t).await;
+    assert_eq!(
+        trails_before, trails_after,
+        "portfolio analysis must not write audit_event or draft_ledger"
     );
     let written: i64 =
         sqlx::query_scalar("SELECT count(*) FROM authoring_recommendation WHERE tenant_id = $1")
@@ -905,5 +911,413 @@ async fn low_volume_duplicate_and_canonical_key_stability() {
     assert_eq!(
         stored, 1,
         "one canonical recommendation row across volume swaps"
+    );
+}
+
+// ---- M8 additional portfolio branches -----------------------------------------------------------------------
+
+/// Five shared activities (the combine arm that counts shared activities separately from the
+/// identical-set shortcut).
+const FIVE_SHARED: [(&str, &str, &str); 5] = [
+    ("support:order_status", "Order status", "order"),
+    ("support:return_item", "Return item", "case"),
+    ("support:refund", "Refund", "case"),
+    ("support:track_delivery", "Track delivery", "delivery"),
+    ("support:update_address", "Update address", "case"),
+];
+
+/// A tenant with a tenant_admin `sub`.
+async fn tenant_as(e: &common::TestEnv, sub: &str) -> Uuid {
+    let t = Uuid::new_v4();
+    insert_tenant(&e.owner, t, &format!("Portfolio {t}")).await;
+    insert_user(&e.owner, sub, t, "tenant_admin").await;
+    licence_active(&e.owner, t).await;
+    t
+}
+
+/// Run the portfolio analysis as `sub` in tenant `t`.
+async fn analyse_as(e: &common::TestEnv, t: Uuid, sub: &str) -> Value {
+    let admin = person(sub, &[]);
+    let (s, body) = send(
+        &e.app,
+        in_tenant(
+            json(
+                "POST",
+                "/api/authoring/portfolio/analyse",
+                Some(&admin),
+                json!({}),
+            ),
+            t,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    body
+}
+
+/// `audit_event` and `draft_ledger` rows of `t` (the portfolio analysis writes neither).
+async fn audit_and_ledger_snapshot(e: &common::TestEnv, t: Uuid) -> (Vec<Value>, Vec<Value>) {
+    let audits: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(a) FROM audit_event a WHERE a.tenant_id = $1 ORDER BY a.id",
+    )
+    .bind(t)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    let ledgers: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(l) FROM draft_ledger l WHERE l.tenant_id = $1 ORDER BY l.id",
+    )
+    .bind(t)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    (audits, ledgers)
+}
+
+/// The combine arm requiring at least 5 shared activities AND Jaccard >= 0.6: 5 shared plus one
+/// unique activity each (5/7) combines; two more unique activities each (5/11) stops combining.
+#[tokio::test]
+async fn combine_uses_five_shared_and_jaccard_overlap_threshold() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job_a = create_job(&e, t, "job_a", "Job A").await;
+    let job_b = create_job(&e, t, "job_b", "Job B").await;
+    for &(key, label, object) in FIVE_SHARED.iter() {
+        add_activity_overlay(&e, t, job_a, key, "support", label, object).await;
+        add_activity_overlay(&e, t, job_b, key, "support", label, object).await;
+    }
+    // one unique activity each: shared 5, union 7, Jaccard 5/7 >= 0.6, sets not identical
+    add_activity_overlay(
+        &e,
+        t,
+        job_a,
+        "support:only_a1",
+        "support",
+        "Only A1",
+        "case",
+    )
+    .await;
+    add_activity_overlay(
+        &e,
+        t,
+        job_b,
+        "support:only_b1",
+        "support",
+        "Only B1",
+        "case",
+    )
+    .await;
+
+    let body = analyse(&e, t).await;
+    let combines: Vec<&Value> = body["recommendations"]
+        .as_array()
+        .expect("recommendations array")
+        .iter()
+        .filter(|r| r["kind"] == "combine")
+        .collect();
+    assert_eq!(combines.len(), 1, "{body}");
+    let rec = combines[0];
+    let shared: Vec<&str> = rec["evidence"]["shared_activities"]
+        .as_array()
+        .expect("shared_activities")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(shared.len(), 5, "{rec}");
+    let overlap = rec["evidence"]["activity_overlap"]
+        .as_f64()
+        .expect("activity_overlap");
+    assert!(
+        (overlap - 5.0 / 7.0).abs() < 0.001,
+        "Jaccard of 5 shared among 6+6 is 5/7: {overlap}"
+    );
+
+    // two more unique activities each: shared 5, union 11, Jaccard 5/11 < 0.6 -> no combine
+    for (job, tag) in [(job_a, "a"), (job_b, "b")] {
+        for i in [2, 3] {
+            let key = format!("support:only_{tag}{i}");
+            add_activity_overlay(&e, t, job, &key, "support", "Unique", "case").await;
+        }
+    }
+    let after = analyse(&e, t).await;
+    assert!(
+        !after["recommendations"]
+            .as_array()
+            .expect("recommendations array")
+            .iter()
+            .any(|r| r["kind"] == "combine"),
+        "below the Jaccard threshold the pair no longer combines: {after}"
+    );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authoring_recommendation \
+          WHERE tenant_id = $1 AND kind = 'combine' AND status = 'open'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(open, 0, "the stale combine recommendation is closed");
+}
+
+/// Fewer than 5 shared activities: Jaccard 4/6 >= 0.6 is not enough when the sets differ.
+#[tokio::test]
+async fn combine_below_five_shared_never_combines() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job_a = create_job(&e, t, "job_a", "Job A").await;
+    let job_b = create_job(&e, t, "job_b", "Job B").await;
+    for &(key, label, object) in FIVE_SHARED.iter().take(4) {
+        add_activity_overlay(&e, t, job_a, key, "support", label, object).await;
+        add_activity_overlay(&e, t, job_b, key, "support", label, object).await;
+    }
+    add_activity_overlay(
+        &e,
+        t,
+        job_a,
+        "support:extra_a",
+        "support",
+        "Extra A",
+        "case",
+    )
+    .await;
+    add_activity_overlay(
+        &e,
+        t,
+        job_b,
+        "support:extra_b",
+        "support",
+        "Extra B",
+        "case",
+    )
+    .await;
+    let body = analyse(&e, t).await;
+    assert!(
+        !body["recommendations"]
+            .as_array()
+            .expect("recommendations array")
+            .iter()
+            .any(|r| r["kind"] == "combine"),
+        "4 shared activities never combine when the sets differ: {body}"
+    );
+}
+
+/// Overlapping activities but disjoint departments: never combine (and no low-volume duplicate).
+#[tokio::test]
+async fn disjoint_departments_never_combine() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job_a = create_job(&e, t, "job_a", "Job A").await;
+    let job_b = create_job(&e, t, "job_b", "Job B").await;
+    for &(key, label, object) in FIVE_SHARED.iter() {
+        add_activity_overlay(&e, t, job_a, key, "support", label, object).await;
+        add_activity_overlay(&e, t, job_b, key, "support", label, object).await;
+    }
+    set_selection(&e, t, job_a, &[platform::DEPARTMENT_LAYER]).await;
+    set_selection(&e, t, job_b, &["industry_dept/retail/billing"]).await;
+    // unequal case volume too: low_volume_duplicate requires the similarity branch
+    add_cases(&e, t, job_a, 0, 1).await;
+    add_cases(&e, t, job_b, 0, 4).await;
+
+    let body = analyse(&e, t).await;
+    let recs = body["recommendations"]
+        .as_array()
+        .expect("recommendations array");
+    assert!(
+        !recs.iter().any(|r| r["kind"] == "combine"),
+        "disjoint departments never combine: {body}"
+    );
+    assert!(
+        !recs.iter().any(|r| r["kind"] == "low_volume_duplicate"),
+        "no low-volume duplicate without the similarity branch: {body}"
+    );
+}
+
+/// A tenant with no jobs produces no recommendations.
+#[tokio::test]
+async fn empty_tenant_returns_no_recommendations() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let body = analyse(&e, t).await;
+    assert_eq!(body["recommendations"], json!([]), "{body}");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_recommendation WHERE tenant_id = $1")
+            .bind(t)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0, "an empty tenant writes no recommendation rows");
+}
+
+/// `low_volume_duplicate` ratio boundary: 1 vs 2 is not 3x (none), 1 vs 3 is exactly 3x (yes).
+#[tokio::test]
+async fn low_volume_duplicate_boundary_ratio() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job_a = create_job(&e, t, "job_a", "Job A").await;
+    let job_b = create_job(&e, t, "job_b", "Job B").await;
+    add_activity_overlays(&e, t, job_a).await;
+    add_activity_overlays(&e, t, job_b).await;
+
+    // 1 vs 2: 1 * 3 > 2 -> no low-volume duplicate (the pair still combines)
+    add_cases(&e, t, job_a, 0, 1).await;
+    add_cases(&e, t, job_b, 0, 2).await;
+    let first = analyse(&e, t).await;
+    let recs = first["recommendations"]
+        .as_array()
+        .expect("recommendations array");
+    assert!(recs.iter().any(|r| r["kind"] == "combine"), "{first}");
+    assert!(
+        !recs.iter().any(|r| r["kind"] == "low_volume_duplicate"),
+        "1 vs 2 is below the 3x ratio: {first}"
+    );
+
+    // 1 vs 3: exactly 3x -> low-volume duplicate
+    add_cases(&e, t, job_b, 2, 1).await;
+    let second = analyse(&e, t).await;
+    let lows: Vec<&Value> = second["recommendations"]
+        .as_array()
+        .expect("recommendations array")
+        .iter()
+        .filter(|r| r["kind"] == "low_volume_duplicate")
+        .collect();
+    assert_eq!(lows.len(), 1, "{second}");
+    assert_eq!(lows[0]["evidence"]["low_volume"], json!(1), "{second}");
+    assert_eq!(lows[0]["evidence"]["high_volume"], json!(3), "{second}");
+}
+
+/// Recommendations are tenant-scoped: tenant B's analysis names only B's jobs and never updates
+/// tenant A's recommendation rows.
+#[tokio::test]
+async fn portfolio_recommendations_are_tenant_isolated() {
+    let e = common::env().await;
+    let t_a = tenant(&e).await;
+    let sub_b = format!("u-admin-{}", Uuid::new_v4().simple());
+    let t_b = tenant_as(&e, &sub_b).await;
+
+    let a1 = create_job(&e, t_a, "job_a1", "Job A1").await;
+    let a2 = create_job(&e, t_a, "job_a2", "Job A2").await;
+    let b1 = create_job(&e, t_b, "job_b1", "Job B1").await;
+    let b2 = create_job(&e, t_b, "job_b2", "Job B2").await;
+    for job in [a1, a2] {
+        add_activity_overlays(&e, t_a, job).await;
+    }
+    for job in [b1, b2] {
+        add_activity_overlays(&e, t_b, job).await;
+    }
+
+    let body_a = analyse(&e, t_a).await;
+    let a_ids = [a1.to_string(), a2.to_string()];
+    let recs_a = body_a["recommendations"]
+        .as_array()
+        .expect("recommendations array");
+    assert_eq!(
+        recs_a.iter().filter(|r| r["kind"] == "combine").count(),
+        1,
+        "{body_a}"
+    );
+    for r in recs_a {
+        for id in r["job_ids"].as_array().expect("job_ids array") {
+            let s = id.as_str().expect("job id string");
+            assert!(
+                a_ids.iter().any(|x| x.as_str() == s),
+                "tenant A recommendation names only tenant A jobs: {r}"
+            );
+        }
+    }
+    let a_rows_before: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM authoring_recommendation r WHERE r.tenant_id = $1 ORDER BY r.id",
+    )
+    .bind(t_a)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert!(
+        !a_rows_before.is_empty(),
+        "tenant A has recommendation rows"
+    );
+
+    let body_b = analyse_as(&e, t_b, &sub_b).await;
+    let b_ids = [b1.to_string(), b2.to_string()];
+    let recs_b = body_b["recommendations"]
+        .as_array()
+        .expect("recommendations array");
+    assert_eq!(
+        recs_b.iter().filter(|r| r["kind"] == "combine").count(),
+        1,
+        "{body_b}"
+    );
+    for r in recs_b {
+        for id in r["job_ids"].as_array().expect("job_ids array") {
+            let s = id.as_str().expect("job id string");
+            assert!(
+                b_ids.iter().any(|x| x.as_str() == s),
+                "tenant B recommendation names only tenant B jobs: {r}"
+            );
+        }
+        for a in &a_ids {
+            assert!(
+                !r["evidence"].to_string().contains(a.as_str()),
+                "tenant B evidence never names tenant A job {a}: {r}"
+            );
+        }
+    }
+    // tenant A's recommendation rows are untouched by tenant B's analysis
+    let a_rows_after: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM authoring_recommendation r WHERE r.tenant_id = $1 ORDER BY r.id",
+    )
+    .bind(t_a)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        a_rows_before, a_rows_after,
+        "tenant B analysis never modifies tenant A recommendations"
+    );
+    let b_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authoring_recommendation WHERE tenant_id = $1 AND status = 'open'",
+    )
+    .bind(t_b)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert!(b_rows > 0, "tenant B owns its own recommendation rows");
+}
+
+/// Archived jobs are excluded from the analysis: two otherwise identical jobs do not combine once
+/// one is archived, and no recommendation names it.
+#[tokio::test]
+async fn archived_job_excluded_from_combine() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let job_a = create_job(&e, t, "job_a", "Job A").await;
+    let job_b = create_job(&e, t, "job_b", "Job B").await;
+    let job_c = create_job(&e, t, "job_c", "Job C").await;
+    add_activity_overlays(&e, t, job_a).await;
+    add_activity_overlays(&e, t, job_b).await;
+    // job_c is unrelated to job_a
+    add_activity_overlay(&e, t, job_c, "support:other", "support", "Other", "case").await;
+    sqlx::query(
+        "UPDATE jobs SET status = 'archived', archived_at = now() \
+          WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(t)
+    .bind(job_b)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    let body = analyse(&e, t).await;
+    let recs = body["recommendations"]
+        .as_array()
+        .expect("recommendations array");
+    assert!(
+        !recs.iter().any(|r| r["kind"] == "combine"),
+        "an archived job is excluded from combine: {body}"
+    );
+    let archived = job_b.to_string();
+    assert!(
+        recs.iter()
+            .all(|r| !r["job_ids"].to_string().contains(archived.as_str())),
+        "no recommendation names the archived job: {body}"
     );
 }

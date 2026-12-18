@@ -1,6 +1,7 @@
 // T5 Usage: the page helpers (pure).
 import { describe, expect, it } from 'vitest';
-import { delta, driverHeadline, tokensPerTurn } from '../../src/routes/admin/usage/usage';
+import type { UsageReport } from '../../src/lib/api/types/tenant';
+import { delta, driverHeadline, isEmptyUsage, tokensPerTurn } from '../../src/routes/admin/usage/usage';
 
 describe('T5 helpers', () => {
 	it('delta, tokensPerTurn, headline', () => {
@@ -77,5 +78,48 @@ describe('T5 helpers', () => {
 				totals,
 			),
 		).toBe('Order status is the most expensive per turn: 40.0 % of tokens on 30.0 % of turns.');
+	});
+
+	it('isEmptyUsage: an authoring-only tenant is not empty', () => {
+		const base = {
+			totals: { turns: 0, tokens: 0 },
+			funding: { local_gpu: 0, platform_external: 0, tenant_byo: 0 },
+			knowledge: { searches: 0, ingest_jobs: 0, ingest_failed: 0, documents: 0, pages: 0 },
+			generator: [],
+			sources: [],
+		} as unknown as UsageReport;
+		expect(isEmptyUsage(base)).toBe(true);
+		const authoringOnly = {
+			...base,
+			sources: [
+				{
+					key: 'authoring',
+					label: 'Job authoring',
+					turns: null,
+					tokens: 120,
+					funding: { local_gpu: 0, platform_external: 0, tenant_byo: 120 },
+				},
+			],
+		} as unknown as UsageReport;
+		expect(isEmptyUsage(authoringOnly)).toBe(false);
+		// a zero-token source does not make a report non-empty
+		const zeroSource = {
+			...base,
+			sources: [
+				{
+					key: 'authoring',
+					label: 'Job authoring',
+					turns: null,
+					tokens: 0,
+					funding: { local_gpu: 0, platform_external: 0, tenant_byo: 0 },
+				},
+			],
+		} as unknown as UsageReport;
+		expect(isEmptyUsage(zeroSource)).toBe(true);
+		const turnsOnly = {
+			...base,
+			totals: { turns: 2, tokens: 50 },
+		} as unknown as UsageReport;
+		expect(isEmptyUsage(turnsOnly)).toBe(false);
 	});
 });

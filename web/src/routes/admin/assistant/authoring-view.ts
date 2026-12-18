@@ -9,6 +9,7 @@ import type {
 	AuthoringRecommendation,
 	AuthoringSuggestion,
 } from '$lib/api/types/authoring';
+import type { Role } from '$lib/api/types/core';
 
 /** Chip colour variants (`Chip.svelte`). */
 type Variant = 'ok' | 'warn' | 'err' | 'muted' | 'accent' | 'cust' | 'work' | 'tool' | 'dead';
@@ -232,6 +233,13 @@ export function proposalDetail(p: Pick<AuthoringProposal, 'kind' | 'payload'>): 
 		const target = [stage, kind].filter(Boolean).join(' · ');
 		return target ? `Knowledge kind: ${target}` : 'Knowledge kind';
 	}
+	if (p.kind === 'journey_draft') {
+		const payload = (p.payload ?? {}) as Record<string, unknown>;
+		const label = typeof payload.job_label === 'string' ? payload.job_label.trim() : '';
+		const key = typeof payload.job_key === 'string' ? payload.job_key.trim() : '';
+		const job = label || key;
+		return job ? `Journey draft: ${job}` : 'Journey draft';
+	}
 	return '';
 }
 
@@ -275,5 +283,102 @@ export function confidenceText(c: number): string {
 	return `${Math.round(Math.max(0, Math.min(1, n)) * 100)}%`;
 }
 
-/** True when a proposal is still open (may be accepted). */
-export const isOpenProposal = (p: Pick<AuthoringProposal, 'state'>): boolean => p.state === 'open';
+/** The role that owns accepting a proposal kind (server `accept` route; tenant_admin implies all). */
+export const PROPOSAL_ACCEPT_ROLE: Record<string, Role> = {
+	create_job: 'tenant_admin',
+	selection: 'release_manager',
+	knowledge_kind: 'job_designer',
+	journey_draft: 'job_designer',
+};
+
+/** The owning role for a proposal kind, or null when the kind cannot be accepted here. */
+export function acceptRole(kind: string): Role | null {
+	return PROPOSAL_ACCEPT_ROLE[kind] ?? null;
+}
+
+/** One persisted tool call record of an assistant turn, read safely. */
+export interface ToolCallItem {
+	tool: string;
+	status: string;
+	note: string;
+}
+
+/** A turn's persisted `tool_calls` records (`{tool, status, note}`), ignoring malformed items. */
+export function toolCallsOf(turn: { tool_calls?: unknown } | null | undefined): ToolCallItem[] {
+	const raw = turn?.tool_calls;
+	if (!Array.isArray(raw)) return [];
+	return raw.flatMap((item): ToolCallItem[] => {
+		if (!item || typeof item !== 'object') return [];
+		const o = item as Record<string, unknown>;
+		if (typeof o.tool !== 'string' || !o.tool.trim()) return [];
+		return [
+			{
+				tool: o.tool,
+				status: typeof o.status === 'string' && o.status ? o.status : 'ok',
+				note: typeof o.note === 'string' ? o.note : '',
+			},
+		];
+	});
+}
+
+/** Chip variant for a tool call's status (`ok`, `refused`, `error`). */
+export function toolStatusVariant(status: string): Variant {
+	return status === 'ok' ? 'ok' : status === 'refused' ? 'warn' : status === 'error' ? 'err' : 'muted';
+}
+
+/** A started journey generator run read from a proposal result (`{run_id, job_key}`). */
+export interface JourneyRunRef {
+	jobKey: string;
+	runId: number;
+}
+
+/** The `{run_id, job_key}` a `journey_draft` proposal records in `result` (null otherwise). */
+export function journeyRunOf(
+	p: Pick<AuthoringProposal, 'result' | 'payload'> | null | undefined,
+): JourneyRunRef | null {
+	const result = p?.result && typeof p.result === 'object' ? (p.result as Record<string, unknown>) : {};
+	const runId = typeof result.run_id === 'number' && Number.isFinite(result.run_id) ? result.run_id : null;
+	if (runId === null) return null;
+	const payload = p?.payload && typeof p.payload === 'object' ? p.payload : {};
+	const rawKey = result.job_key ?? payload.job_key;
+	const jobKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+	if (!jobKey) return null;
+	return { jobKey, runId };
+}
+
+/** The file names of a turn's attachment ids, falling back to `file` for an unknown id. */
+export function attachmentNamesOf(
+	attachments: unknown,
+	artifacts: { id: string; file_name: string }[] | null | undefined,
+): string[] {
+	if (!Array.isArray(attachments)) return [];
+	const names = new Map((artifacts ?? []).map((a) => [a.id, a.file_name]));
+	return attachments.flatMap((id) => (typeof id === 'string' ? [names.get(id) ?? 'file'] : []));
+}
+
+const departmentMatches = (selected: string, candidate: string): boolean => {
+	const leaf = candidate.split('/').pop() ?? candidate;
+	return (
+		selected === candidate || selected.endsWith(`/${candidate}`) || (selected.split('/').pop() ?? '') === leaf
+	);
+};
+
+/** The open `create_job` proposal already drafted for this classification candidate, if any. */
+export function openCreateJobFor(
+	proposals: Pick<AuthoringProposal, 'kind' | 'state' | 'payload'>[] | null | undefined,
+	candidate: Pick<AuthoringCandidate, 'industry' | 'department'>,
+): Pick<AuthoringProposal, 'kind' | 'state' | 'payload'> | null {
+	if (!Array.isArray(proposals)) return null;
+	for (const p of proposals) {
+		if (p.kind !== 'create_job' || p.state !== 'open') continue;
+		const sel = selectionOf(p.payload);
+		if (!sel || typeof sel !== 'object') continue;
+		const s = sel as Record<string, unknown>;
+		if (typeof s.industry !== 'string' || s.industry !== candidate.industry) continue;
+		const depts = Array.isArray(s.departments)
+			? s.departments.filter((d): d is string => typeof d === 'string')
+			: [];
+		if (depts.some((d) => departmentMatches(d, candidate.department))) return p;
+	}
+	return null;
+}

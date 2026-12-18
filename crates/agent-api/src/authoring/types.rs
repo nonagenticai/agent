@@ -134,6 +134,10 @@ pub struct AuthoringProposal {
     pub accepted_at: Option<DateTime<Utc>>,
     /// The `draft_ledger.id` row the accepted write produced (`None` for a created job).
     pub ledger_id: Option<i64>,
+    /// What accepting the proposal produced (`{}` until accepted; e.g. `{"run_id", "job_key"}` for an
+    /// accepted `journey_draft`).
+    #[serde(default)]
+    pub result: Value,
     pub created_at: DateTime<Utc>,
 }
 
@@ -237,12 +241,18 @@ pub struct SendMessage {
 
 /// `POST /api/authoring/sessions/{id}/proposals` body: the admin picked one classification
 /// candidate; synthesis drafts the proposal for that exact `(industry, department)` pair without
-/// calling the classifier again.
+/// calling the classifier again. A `review` session targets an existing `job` and may omit the
+/// pair (derived from that job's current selection).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DraftProposalRequest {
-    pub industry: String,
-    pub department: String,
+    #[serde(default)]
+    pub industry: Option<String>,
+    #[serde(default)]
+    pub department: Option<String>,
+    /// The job key a `review`-scope session targets (required there); ignored in a `create` session.
+    #[serde(default)]
+    pub job: Option<String>,
 }
 
 /// `POST /api/authoring/sessions/{id}/questions/{q}/answer`. `{waive: true}` records the doubt as

@@ -1,13 +1,17 @@
 //! The authoring assistant's LLM client: the tenant's `generator` provider (D89, `tenant_byo`),
 //! resolved at tenant level from `llm_use_binding` (no job required — an authoring session may
-//! run before any job exists). Calls are OpenAI-compatible chat completions through the netguard,
-//! with the same transient retry and usage accounting as the generator's tenant drafter.
+//! run before any job exists). The platform-owned tenant (D70) resolves through the same
+//! `providers::llm::resolve` path the generator uses to its internal provider (`local_gpu`).
+//! Calls are OpenAI-compatible chat completions through the netguard (the internal provider is
+//! called directly on a platform client), with the same transient retry and usage accounting as
+//! the generator's tenant drafter.
 use std::time::Instant;
 
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::netguard;
 use crate::providers::llm::{self, Kind, Use};
@@ -67,6 +71,11 @@ pub struct PendingLlm {
     funding: String,
     base_url: String,
     key: String,
+    /// True for the platform-owned tenant's internal provider (config, no provider row): called
+    /// on a platform client (no netguard) with the inference-router identity headers.
+    internal: bool,
+    effective_tenant: Option<Uuid>,
+    actor: Option<Uuid>,
 }
 
 impl PendingLlm {
@@ -79,15 +88,25 @@ impl PendingLlm {
         })
     }
 
-    /// Netguard check, pinned client and the ready client. Netguard refusal → 503 `unavailable`.
+    /// Netguard check, pinned client and the ready client (the internal provider is called directly
+    /// on a platform client carrying the inference-router identity headers). Netguard refusal → 503
+    /// `unavailable`.
     pub async fn finish(self, st: &AppState, tenant: Uuid) -> ApiResult<AuthoringLlm> {
-        let policy = &st.cfg.connector_policy;
-        let checked =
-            netguard::check_url(&self.base_url, policy, tenant).map_err(|e| unreachable(e.code))?;
-        let http =
+        let http = if self.internal {
+            llm::platform_client(
+                st.cfg.generator.draft_timeout,
+                self.effective_tenant,
+                self.actor,
+            )
+            .map_err(|_| unreachable("client_build"))?
+        } else {
+            let policy = &st.cfg.connector_policy;
+            let checked = netguard::check_url(&self.base_url, policy, tenant)
+                .map_err(|e| unreachable(e.code))?;
             netguard::pinned_client(&checked, policy, tenant, st.cfg.generator.draft_timeout)
                 .await
-                .map_err(|e| unreachable(e.code))?;
+                .map_err(|e| unreachable(e.code))?
+        };
         Ok(AuthoringLlm {
             http,
             url: self.base_url.trim().trim_end_matches('/').to_owned(),
@@ -100,13 +119,44 @@ impl PendingLlm {
 }
 
 impl AuthoringLlm {
-    /// Resolve the tenant's `generator` use through `llm_use_binding` (tenant-wide, D69), database
-    /// only (no network). Unbound or keyless → 409 `generator_provider_missing`.
+    /// Resolve the tenant's `generator` use, database only (no network). The platform-owned tenant
+    /// (D70) resolves through `providers::llm::resolve` to the internal provider (the same funding
+    /// and model as the generator); any other tenant resolves its tenant-wide `llm_use_binding`
+    /// (D69), the tenant-level path an authoring session uses because it has no job. Unbound or
+    /// keyless → 409 `generator_provider_missing`.
     pub async fn resolve_db(
         c: &mut PgConnection,
         st: &AppState,
         tenant: Uuid,
     ) -> ApiResult<PendingLlm> {
+        if llm::platform_owned(&mut *c, st, tenant).await? {
+            // The platform-owned branch of `resolve` returns before reading the job's design, so
+            // an empty ref suffices: authoring resolves at tenant level and has no job.
+            let job = JobRef {
+                id: Uuid::nil(),
+                key: String::new(),
+            };
+            let r = llm::resolve(&mut *c, st, tenant, &job, Use::Generator, &DesignOf::Draft)
+                .await?
+                .ok_or_else(provider_missing)?;
+            if r.kind != Kind::Openai {
+                return Err(provider_missing());
+            }
+            let internal = r.provider_id.is_none();
+            return Ok(PendingLlm {
+                provider_id: r
+                    .provider_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| llm::INTERNAL_PROVIDER_ID.to_string()),
+                model: r.model,
+                funding: r.funding.to_owned(),
+                base_url: r.base_url,
+                key: r.key.map(|k| k.expose().to_owned()).unwrap_or_default(),
+                internal,
+                effective_tenant: r.effective_tenant,
+                actor: r.actor,
+            });
+        }
         let binding: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
             "SELECT provider_id, model FROM llm_use_binding WHERE \"use\" = 'generator'",
         )
@@ -133,6 +183,9 @@ impl AuthoringLlm {
             funding: r.funding.to_owned(),
             base_url: r.base_url.clone(),
             key: key.expose().to_owned(),
+            internal: false,
+            effective_tenant: None,
+            actor: None,
         })
     }
 

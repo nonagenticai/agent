@@ -1560,6 +1560,15 @@ async fn every_tenant_write_names_one_role() {
 async fn observer_reads_but_every_write_is_403_missing_role() {
     let (e, _up, t) = setup().await;
     let obs = person("u-obs", &[]);
+    // Authoring sessions are member-readable GETs (audit M4): an observer reads them.
+    let sid: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_session (tenant_id, created_by, title, scope) \
+         VALUES ($1, 'u-admin', 'observer', 'create') RETURNING id",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
     for uri in [
         "/api/roles".to_string(),
         "/api/jobs".into(),
@@ -1570,6 +1579,9 @@ async fn observer_reads_but_every_write_is_403_missing_role() {
         "/api/audit".into(),
         "/api/audit/summary".into(),
         format!("/api/tenants/{t}/users"),
+        "/api/authoring/sessions".to_string(),
+        format!("/api/authoring/sessions/{sid}"),
+        format!("/api/authoring/sessions/{sid}/questions"),
         "/api/me".into(),
     ] {
         let (s, b) = send(&e.app, get(&uri, Some(&obs))).await;
@@ -1602,6 +1614,86 @@ async fn observer_reads_but_every_write_is_403_missing_role() {
             r.method,
             r.path
         );
+    }
+}
+
+/// Audit M4: the three authoring GET routes are member-readable (a plain tenant member with no roles reads
+/// them), while every authoring write stays tenant_admin-only (403 `forbidden` with `missing_role:
+/// tenant_admin`).
+#[tokio::test]
+async fn plain_member_reads_authoring_get_routes_and_is_403_on_authoring_writes() {
+    let (e, _up, t) = setup().await;
+    let member = person("u-obs", &[]);
+    let sid: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_session (tenant_id, created_by, title, scope) \
+         VALUES ($1, 'u-admin', 'member read', 'create') RETURNING id",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let qid = Uuid::new_v4();
+    let pid = Uuid::new_v4();
+
+    // The three GETs answer 200 to a plain tenant member (no roles).
+    let (s, b) = send(&e.app, get("/api/authoring/sessions", Some(&member))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(
+        b["sessions"]
+            .as_array()
+            .is_some_and(|xs| xs.iter().any(|x| x["id"] == json!(sid.to_string()))),
+        "the member lists the tenant's session: {b}"
+    );
+    for uri in [
+        format!("/api/authoring/sessions/{sid}"),
+        format!("/api/authoring/sessions/{sid}/questions"),
+    ] {
+        let (s, b) = send(&e.app, get(&uri, Some(&member))).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {b}");
+    }
+
+    // Every authoring write refuses the member with the §R.1 role.
+    let writes: [(&str, String, Value); 7] = [
+        (
+            "POST",
+            "/api/authoring/sessions".to_string(),
+            json!({"title": "x", "scope": "create"}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/messages"),
+            json!({"text": "hi", "attachments": [], "stream": false}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/attachments"),
+            json!({}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/questions/{qid}/answer"),
+            json!({"answer": "x"}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/proposals"),
+            json!({"industry": "retail", "department": "customer_service"}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/proposals/{pid}/accept"),
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/authoring/portfolio/analyse".to_string(),
+            json!({}),
+        ),
+    ];
+    for (method, uri, body) in writes {
+        let (s, b) = send(&e.app, json(method, &uri, Some(&member), body)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{uri}: {b}");
+        assert_eq!(missing_role(&b), Some("tenant_admin"), "{uri}: {b}");
     }
 }
 

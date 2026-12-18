@@ -300,6 +300,9 @@ async fn upload(
                 tx.commit().await?;
                 a
             };
+            let file_name = f.name.clone();
+            let file_bytes = f.data.len();
+            let content_type = f.content_type.clone();
             let req = reqwest::multipart::Form::new()
                 .text("store_id", sid.to_string())
                 .text("source_id", format!("authoring_artifact:{}", artifact.id))
@@ -312,6 +315,29 @@ async fn upload(
                             .await;
                         return Err(crate::upstream::unavailable(Service::Ingest.name()));
                     };
+                    // The same file record a knowledge-store upload writes, so `knowledge_upload`
+                    // reflects authoring uploads too: knowledge coverage (leaf_languages,
+                    // upload_docs), portfolio `unbound_knowledge` and usage ingest-job counts see
+                    // the leaf as fed. Only a terminal failure status carries `error` from the
+                    // start; a running/completed job's later failure or success is recorded by the
+                    // lazy refresh (`ingest::persist` sets or clears `error`).
+                    let terminal_failure = matches!(
+                        job.status.as_str(),
+                        "failed" | "rejected" | "cancelled" | "deleting"
+                    );
+                    let mut record = json!({
+                        "name": file_name,
+                        "bytes": file_bytes,
+                        "content_type": content_type,
+                        "ingest_job_id": job.job_id,
+                        "error": null,
+                    });
+                    if terminal_failure {
+                        record["error"] = json!(job.status);
+                    }
+                    let upload_id = Uuid::new_v4();
+                    let job_ids = vec![job.job_id.to_string()];
+                    let supersedes: Vec<String> = Vec::new();
                     let updated = {
                         let mut tx = t.begin(&st.db).await?;
                         let a = store::update_artifact(
@@ -324,6 +350,20 @@ async fn upload(
                             &json!([]),
                             None,
                         )
+                        .await?;
+                        sqlx::query(
+                            "INSERT INTO knowledge_upload \
+                                (id, store_id, language, files, ingest_job_ids, created_by, supersedes) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                        )
+                        .bind(upload_id)
+                        .bind(leaf_id)
+                        .bind(&language)
+                        .bind(Value::Array(vec![record]))
+                        .bind(&job_ids)
+                        .bind(&t.caller.actor)
+                        .bind(&supersedes)
+                        .execute(&mut *tx)
                         .await?;
                         tx.commit().await?;
                         a

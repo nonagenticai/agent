@@ -4,8 +4,11 @@
 //! department with evidence, synthesises a job proposal from platform material, records open
 //! doubts as blocking questions, and advises on split/combine for existing jobs.
 //!
-//! The assistant writes only the six `authoring_*` tables (0287). Every job-configuration change
-//! happens on proposal accept through the ordinary D54 handlers (`design::track`), never here.
+//! The assistant writes only the six `authoring_*` tables (0287/0288/0289) plus the session's own
+//! knowledge leaf store (`knowledge_store` / its `store_ensure` outbox row / the `knowledge_upload`
+//! record of an inline chat upload). Every job-configuration change happens on proposal accept
+//! through the ordinary D54 handlers (`design::track`), never here; a `journey_draft` accept
+//! starts the existing tenant P18 generator run instead of writing configuration itself.
 pub mod classify;
 pub mod engine;
 pub mod ingest;

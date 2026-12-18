@@ -83,31 +83,39 @@ async fn send_message(
     let mut tx = t.begin(&st.db).await?;
     store::get_session(&mut tx, id).await?;
     for attachment in &body.attachments {
-        if store::get_artifact(&mut tx, id, *attachment).await.is_err() {
-            return Err(ApiError::Unprocessable(
-                "invalid_attachment",
-                "An attachment does not belong to this session.".into(),
-            ));
+        match store::get_artifact(&mut tx, id, *attachment).await {
+            Ok(_) => {}
+            // Only a missing artifact is the client's invalid attachment; a database failure
+            // propagates as itself.
+            Err(ApiError::Missing(_, _)) => {
+                return Err(ApiError::Unprocessable(
+                    "invalid_attachment",
+                    "An attachment does not belong to this session.".into(),
+                ));
+            }
+            Err(e) => return Err(e),
         }
     }
     // One running turn per session: a second concurrent POST is refused (409 `turn_in_progress`)
-    // instead of running a parallel engine loop over the same history.
-    if !store::begin_turn(&mut tx, id).await? {
+    // instead of running a parallel engine loop over the same history. `begin_turn` hands back
+    // the lease token used to release (or refresh) this exact claim.
+    let Some(turn_token) = store::begin_turn(&mut tx, id).await? else {
         return Err(ApiError::Conflict(
             "turn_in_progress",
             "Another turn is already running for this session.".into(),
         ));
-    }
+    };
     let admin_turn = session::persist_admin_turn(&mut tx, id, &text, &body.attachments).await?;
     store::touch_session(&mut tx, id).await?;
     tx.commit().await?;
 
     // Lazy artifact refresh before the turn (best effort; strata unreachable keeps stored rows).
     let _ = crate::authoring::ingest::refresh_session_artifacts(&st.db, &st, t.tenant, id).await;
-    let run = engine::run_turn(&st.db, &st, &t, id, admin_turn.id, &text).await;
+    let run = engine::run_turn(&st.db, &st, &t, id, turn_token, admin_turn.id, &text).await;
     // Release the turn slot whatever the engine returned (the model loop never holds a transaction).
+    // Only this turn's own token clears the claim (a stale release never clears a newer token).
     if let Ok(mut ctx) = t.begin(&st.db).await {
-        let _ = store::clear_turn(&mut ctx, id).await;
+        let _ = store::clear_turn(&mut ctx, id, turn_token).await;
         let _ = ctx.commit().await;
     }
     let assistant = run?;

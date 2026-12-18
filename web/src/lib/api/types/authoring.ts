@@ -2,6 +2,8 @@
 // DESIGN.md §5.5), mirroring crates/agent-api/src/authoring/types.rs (snake_case). The assistant writes only the
 // `authoring_*` rows; accepting a proposal calls the ordinary job-configuration handler.
 
+import type { JobSummary } from './core';
+
 /** `authoring_session.scope`: a new-job conversation or a review of existing jobs. */
 export type AuthoringScope = 'create' | 'review';
 /** `authoring_turn.role` (the admin's own turn, or the assistant's reply). */
@@ -102,6 +104,8 @@ export interface AuthoringProposal {
 	/** Questions the admin waived (`state = 'waived'`, derived at read). */
 	waived_question_ids: string[];
 	payload: Record<string, unknown>;
+	/** What accepting the proposal produced (server default `{}`; `{run_id, job_key}` for an accepted `journey_draft`). */
+	result?: Record<string, unknown>;
 	state: AuthoringProposalState | string;
 	accepted_by: string | null;
 	accepted_at: string | null;
@@ -156,10 +160,15 @@ export interface AuthoringSuggestion {
 	confidence: number;
 }
 
-/** `POST /api/authoring/sessions/{id}/proposals` body. */
+/**
+ * `POST /api/authoring/sessions/{id}/proposals` body. A create candidate pick sends `industry` + `department`;
+ * a `review`-scope session requires `job` (the existing job key) and drafts proposals for that job.
+ */
 export interface DraftAuthoringProposalInput {
-	industry: string;
-	department: string;
+	industry?: string;
+	department?: string;
+	/** Job key a `review`-scope session targets (also accepted in a create session). */
+	job?: string;
 }
 
 /** `POST /api/authoring/sessions/{id}/proposals` answer: the stored proposal and the refreshed session view. */
@@ -229,13 +238,19 @@ export interface AnswerAuthoringQuestionResponse {
 	question: AuthoringQuestion;
 }
 
-/** `POST /api/authoring/proposals/{id}/accept` answer: the stored proposal and the draft revision written. */
+/** `POST /api/authoring/proposals/{id}/accept` answer: the stored proposal and what accepting produced. */
 export interface AcceptAuthoringProposalResponse {
 	proposal: AuthoringProposal;
 	/** The created job summary (create_job proposals only). */
-	job?: unknown;
+	job?: JobSummary;
 	draft_rev?: number;
 	draft_ledger_id?: number;
+	/** The started tenant generator run id (`journey_draft` proposals only). */
+	run_id?: number;
+	/** The job the started generator run belongs to (`journey_draft` proposals only). */
+	job_key?: string;
+	/** The tenant generator run detail (`journey_draft` proposals only). */
+	run?: unknown;
 }
 
 /** `POST /api/authoring/portfolio/analyse` answer. */

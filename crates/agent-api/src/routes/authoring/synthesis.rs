@@ -38,7 +38,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// `POST /api/authoring/sessions/{id}/proposals` (tenant_admin): draft a `create_job` proposal for
-/// the admin-picked `(industry, department)` candidate without calling the classifier again.
+/// the admin-picked `(industry, department)` candidate without calling the classifier again (a `review`
+/// session drafts for the required `job` instead: selection, knowledge kinds and a journey draft).
+/// Takes the session's single turn slot (409 `turn_in_progress` when busy), validates the pair against the
+/// platform catalogue (422 `invalid_candidate`), refreshes the session's artifacts (best effort), and
+/// returns an existing open `create_job` proposal for the same pair instead of duplicating it.
 /// Returns `{"proposal": AuthoringProposal, "session": SessionView}`.
 async fn draft_proposal_route(
     Requires(t, _): Requires<role::TenantAdmin>,
@@ -46,30 +50,177 @@ async fn draft_proposal_route(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<types::DraftProposalRequest>,
 ) -> ApiResult<Json<Value>> {
-    let industry = body.industry.trim();
-    let department = body.department.trim();
-    if industry.is_empty() || department.is_empty() {
-        return Err(ApiError::Unprocessable(
-            "invalid_candidate",
-            "industry and department are required.".into(),
-        ));
-    }
-    let (session, artifacts) = {
+    let industry = body.industry.as_deref().unwrap_or("").trim().to_string();
+    let department = body.department.as_deref().unwrap_or("").trim().to_string();
+    let job_arg = body
+        .job
+        .as_deref()
+        .map(str::trim)
+        .filter(|j| !j.is_empty())
+        .map(str::to_string);
+    // claim the session's single turn slot (and check the scope's job requirement) before any work
+    let (session, token, industry, department) = {
         let mut tx = t.begin(&st.db).await?;
         let session = store::get_session(&mut tx, id).await?;
+        if session.scope == "review" && job_arg.is_none() {
+            return Err(ApiError::Unprocessable(
+                "job_required_for_review",
+                "A review session needs the job key to propose changes for.".into(),
+            ));
+        }
+        let (industry, department) = if industry.is_empty() && department.is_empty() {
+            if let Some(job_key) = job_arg.as_deref() {
+                // A review pick may name only the job: the pair is the job's current selection.
+                match review_pair(&mut tx, job_key).await? {
+                    Some(pair) => pair,
+                    None => {
+                        return Err(ApiError::Unprocessable(
+                            "invalid_candidate",
+                            "industry and department are required (the job has no current selection)."
+                                .into(),
+                        ));
+                    }
+                }
+            } else {
+                return Err(ApiError::Unprocessable(
+                    "invalid_candidate",
+                    "industry and department are required.".into(),
+                ));
+            }
+        } else if industry.is_empty() || department.is_empty() {
+            return Err(ApiError::Unprocessable(
+                "invalid_candidate",
+                "Give both industry and department, or neither in a review session.".into(),
+            ));
+        } else {
+            (industry, department)
+        };
+        let Some(token) = store::begin_turn(&mut tx, id).await? else {
+            return Err(ApiError::Conflict(
+                "turn_in_progress",
+                "Another turn is already running for this session.".into(),
+            ));
+        };
+        tx.commit().await?;
+        (session, token, industry, department)
+    };
+    let job = if session.scope == "review" {
+        job_arg.as_deref()
+    } else {
+        None
+    };
+    let outcome =
+        draft_route_inner(&st, &t, id, &session, &industry, &department, job, token).await;
+    // release the turn slot whatever the synthesis returned
+    if let Ok(mut ctx) = t.begin(&st.db).await {
+        let _ = store::clear_turn(&mut ctx, id, token).await;
+        let _ = ctx.commit().await;
+    }
+    outcome
+}
+
+/// The `(industry, department)` pair of a job's current draft selection, for a review-scope pick
+/// that names only the job. `None` when the job is missing/archived or has no usable department.
+async fn review_pair(c: &mut PgConnection, job_key: &str) -> ApiResult<Option<(String, String)>> {
+    let raw: Option<(Option<Value>,)> = sqlx::query_as(
+        "SELECT t.selection FROM job_target t JOIN jobs j ON j.id = t.job_id \
+          WHERE j.key = $1 AND j.status <> 'archived'",
+    )
+    .bind(job_key)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some((Some(value),)) = raw else {
+        return Ok(None);
+    };
+    let Ok(selection) = crate::design::read::selection_of_value(&value) else {
+        return Ok(None);
+    };
+    let Some((_, department)) = selection
+        .departments
+        .first()
+        .and_then(|d| agent_model::compile::parse_department(d))
+    else {
+        return Ok(None);
+    };
+    Ok(Some((selection.industry, department)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn draft_route_inner(
+    st: &AppState,
+    t: &TenantCtx,
+    id: Uuid,
+    session: &types::AuthoringSession,
+    industry: &str,
+    department: &str,
+    job: Option<&str>,
+    token: Uuid,
+) -> ApiResult<Json<Value>> {
+    // best-effort lazy refresh of the session's uploaded files (S2)
+    let _ = crate::authoring::ingest::refresh_session_artifacts(&st.db, st, t.tenant, id).await;
+    let (industry, department) = crate::authoring::synthesis::normalize_pair(industry, department);
+    // RL6: the requested pair must be a platform option (never silently fall through to the classifier)
+    let valid = {
+        let mut tx = t.begin(&st.db).await?;
+        let options = crate::release::compile::db_options(&mut tx).await?;
+        tx.commit().await?;
+        crate::authoring::synthesis::valid_pair(&options, &industry, &department)
+    };
+    if !valid {
+        return Err(ApiError::Unprocessable(
+            "invalid_candidate",
+            format!("No platform department {department} of industry {industry}."),
+        ));
+    }
+    // RM5: an open create_job proposal for the same pair is returned instead of a duplicate
+    if job.is_none() {
+        let existing = {
+            let mut tx = t.begin(&st.db).await?;
+            let proposals = store::list_proposals(&mut tx, id).await?;
+            tx.commit().await?;
+            proposals.into_iter().find(|p| {
+                p.kind == "create_job"
+                    && p.state == "open"
+                    && p.payload.get("selection").is_some_and(|sel| {
+                        sel.get("industry").and_then(Value::as_str) == Some(industry.as_str())
+                            && sel
+                                .get("departments")
+                                .and_then(Value::as_array)
+                                .is_some_and(|ds| {
+                                    ds.iter().any(|d| d.as_str() == Some(department.as_str()))
+                                })
+                    })
+            })
+        };
+        if let Some(proposal) = existing {
+            let mut tx = t.begin(&st.db).await?;
+            let view = crate::authoring::session::view(&mut tx, id).await?;
+            tx.commit().await?;
+            return Ok(Json(json!({"proposal": proposal, "session": view})));
+        }
+    }
+    let artifacts = {
+        let mut tx = t.begin(&st.db).await?;
         let artifacts = store::list_artifacts(&mut tx, id).await?;
         tx.commit().await?;
-        (session, artifacts)
+        artifacts
     };
+    // Heartbeat the turn lease after the refresh/validation work, before synthesis calls the
+    // classifier: a slow refresh must not let another request take the slot over mid-draft.
+    {
+        let mut htx = t.begin(&st.db).await?;
+        store::touch_turn(&mut htx, id, token).await?;
+        htx.commit().await?;
+    }
     let proposals = crate::authoring::synthesis::draft_proposal(
         &st.db,
-        &st,
-        &t,
-        &session,
+        st,
+        t,
+        session,
         "",
         &artifacts,
-        Some((industry, department)),
-        None,
+        Some((industry.as_str(), department.as_str())),
+        job,
     )
     .await?;
     let proposal = proposals.into_iter().next().ok_or_else(|| {
@@ -112,7 +263,14 @@ fn parse_knowledge_payload(payload: &Value) -> ApiResult<KnowledgeRequest> {
     };
     let stage = part("stage", "stage")?;
     let kind = part("kind", "knowledge kind")?;
-    let store = payload.get("store").cloned();
+    let store = match payload.get("store").cloned() {
+        None | Some(Value::Null) | Some(Value::String(_)) => payload.get("store").cloned(),
+        Some(_) => {
+            return Err(unacceptable(
+                "The knowledge proposal's store must be a store path or null.",
+            ));
+        }
+    };
     let packs: Option<Vec<String>> = match payload.get("packs") {
         None | Some(Value::Null) => None,
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
@@ -121,6 +279,17 @@ fn parse_knowledge_payload(payload: &Value) -> ApiResult<KnowledgeRequest> {
             ))
         })?),
     };
+    // RM8: only an actionable binding (a non-empty store path or a non-empty pack pin list) can be accepted
+    let actionable_store = store
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let actionable_packs = packs.as_ref().is_some_and(|p| !p.is_empty());
+    if !actionable_store && !actionable_packs {
+        return Err(unacceptable(
+            "The knowledge proposal binds no store or packs.",
+        ));
+    }
     Ok(KnowledgeRequest {
         stage,
         kind,
@@ -214,6 +383,56 @@ fn default_job_key(sel: &Selection) -> String {
     s
 }
 
+/// RM7: the first free job key derived from `base` (`base`, `base_2`, `base_3`, … within the job key rules)
+/// in the transaction's tenant. Used when a `create_job` proposal names no explicit key.
+async fn first_free_job_key(c: &mut PgConnection, base: &str) -> ApiResult<String> {
+    const MAX_SUFFIX: u32 = 100;
+    let mut candidates: Vec<String> = Vec::new();
+    if crate::routes::jobs::valid_key(base) {
+        candidates.push(base.to_string());
+    } else {
+        let mut fixed = base.to_string();
+        if !fixed.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+            fixed = format!("job_{fixed}");
+        }
+        if fixed.len() > 63 {
+            fixed.truncate(63);
+        }
+        if fixed.len() < 2 {
+            fixed.push('_');
+        }
+        if crate::routes::jobs::valid_key(&fixed) {
+            candidates.push(fixed);
+        }
+    }
+    let root = candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "job".to_string());
+    for n in 2..=MAX_SUFFIX {
+        let suffix = format!("_{n}");
+        let keep = 63usize.saturating_sub(suffix.len());
+        let shortened: String = root.chars().take(keep).collect();
+        let candidate = format!("{shortened}{suffix}");
+        if crate::routes::jobs::valid_key(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    let taken: Vec<String> = sqlx::query_scalar("SELECT key FROM jobs WHERE key = ANY($1)")
+        .bind(&candidates)
+        .fetch_all(&mut *c)
+        .await?;
+    candidates
+        .into_iter()
+        .find(|k| !taken.contains(k))
+        .ok_or_else(|| {
+            ApiError::Conflict(
+                "job_exists",
+                format!("this tenant already has {MAX_SUFFIX} jobs from {base:?}"),
+            )
+        })
+}
+
 fn blank_from_payload(
     payload: &Value,
     sel: &Selection,
@@ -286,22 +505,37 @@ async fn accept(
     }
     // The owning role for this proposal's kind, checked BEFORE the pack-listing prefetch (an
     // upstream strata call), the row lock and the open-question refusal: a refused caller learns
-    // only the role it lacks, and nothing upstream is called for it.
-    let kind = {
+    // only the role it lacks, and nothing upstream is called for it. RM6: a closed proposal and open
+    // blocking questions are refused here too, before any upstream call.
+    let (kind, state, open) = {
         let mut tx = t.begin(&st.db).await?;
         let p = store::get_proposal(&mut tx, id).await?;
         tx.commit().await?;
-        p.kind
+        (p.kind, p.state, p.open_question_ids)
     };
     match kind.as_str() {
         "selection" => t.require(Role::ReleaseManager)?,
-        "knowledge_kind" => t.require(Role::JobDesigner)?,
+        "knowledge_kind" | "journey_draft" => t.require(Role::JobDesigner)?,
         "create_job" => t.require(Role::TenantAdmin)?,
         other => {
             return Err(unacceptable(format!(
                 "Proposal kind {other:?} cannot be accepted."
             )));
         }
+    }
+    if state != "open" {
+        return Err(ApiError::Conflict(
+            "proposal_not_open",
+            format!("This proposal is {state}; only an open proposal can be accepted."),
+        ));
+    }
+    if !open.is_empty() {
+        return Err(ApiError::detailed(
+            StatusCode::CONFLICT,
+            "open_questions",
+            "Answer or waive the open questions before accepting this proposal.",
+        )
+        .with("question_ids", json!(open)));
     }
     let listing = prefetch_listing(&st, &t, id).await?;
     let on_bus = crate::readmodel::agent_status::bus_up(&st).await;
@@ -343,17 +577,46 @@ async fn accept(
             let j = job_ctx_for(&mut tx, &t, job_id).await?;
             crate::tenancy::set_job(&mut tx, job_id).await?;
             let selection = proposal_selection(&proposal.payload)?;
-            let stored_at: Option<(Option<DateTime<Utc>>,)> =
-                sqlx::query_as("SELECT updated_at FROM job_target WHERE job_id = $1")
-                    .bind(job_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            let expected = stored_at
-                .and_then(|r| r.0)
-                .map(|at| at.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+            // RM1: accept against the draft-time baseline when the payload carries it, so an intervening
+            // edit is refused `selection_changed` instead of silently overwritten. Older payloads fall
+            // back to re-reading the stored updated_at.
+            let expected = match proposal.payload.get("expected_updated_at") {
+                Some(Value::String(baseline)) => Some(baseline.clone()),
+                // Drafted when the job had no target row: a row created since is an intervening change.
+                Some(Value::Null) => {
+                    let exists: Option<(i32,)> =
+                        sqlx::query_as("SELECT 1 FROM job_target WHERE job_id = $1")
+                            .bind(job_id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    if exists.is_some() {
+                        return Err(ApiError::Conflict(
+                            "selection_changed",
+                            "Someone else changed the selection; reload and try again.".into(),
+                        ));
+                    }
+                    None
+                }
+                _ => {
+                    let stored_at: Option<(Option<DateTime<Utc>>,)> =
+                        sqlx::query_as("SELECT updated_at FROM job_target WHERE job_id = $1")
+                            .bind(job_id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    stored_at
+                        .and_then(|r| r.0)
+                        .map(|at| at.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+                }
+            };
             let saved = save_target_core(&mut tx, &st, &j, selection, expected.as_deref()).await?;
-            let updated =
-                store::mark_proposal_accepted(&mut tx, id, &t.caller.sub, saved.ledger_id).await?;
+            let updated = store::mark_proposal_accepted(
+                &mut tx,
+                id,
+                &t.caller.sub,
+                saved.ledger_id,
+                &json!({}),
+            )
+            .await?;
             tx.commit().await?;
             Ok(Json(json!({
                 "proposal": updated,
@@ -394,8 +657,14 @@ async fn accept(
                 listing.as_deref(),
             )
             .await?;
-            let updated =
-                store::mark_proposal_accepted(&mut tx, id, &t.caller.sub, out.ledger_id).await?;
+            let updated = store::mark_proposal_accepted(
+                &mut tx,
+                id,
+                &t.caller.sub,
+                out.ledger_id,
+                &json!({}),
+            )
+            .await?;
             tx.commit().await?;
             Ok(Json(json!({
                 "proposal": updated,
@@ -403,10 +672,77 @@ async fn accept(
                 "draft_ledger_id": out.ledger_id,
             })))
         }
+        "journey_draft" => {
+            t.require(Role::JobDesigner)?;
+            let job_id = proposal.job_id.ok_or_else(|| {
+                ApiError::Unprocessable(
+                    "proposal_missing_job",
+                    "This journey proposal names no job.".into(),
+                )
+            })?;
+            // 404 when the job is archived or missing
+            let j = job_ctx_for(&mut tx, &t, job_id).await?;
+            let department = proposal
+                .payload
+                .get("department")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let description = proposal
+                .payload
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            // E2: accepting a journey_draft starts a tenant generator run in this transaction; any error
+            // rolls the transaction back and leaves the proposal open
+            let view = crate::routes::generator_drive::start_tenant_run_tx(
+                &mut tx,
+                &st,
+                &t,
+                crate::routes::generator_drive::TenantRunStart {
+                    job: &j.job_key,
+                    department: &department,
+                    description: &description,
+                },
+            )
+            .await?;
+            let run_id = view.get("id").and_then(Value::as_i64).ok_or_else(|| {
+                ApiError::Internal(anyhow::anyhow!("generator run view carries no id"))
+            })?;
+            let job_key = j.job_key.clone();
+            let updated = store::mark_proposal_accepted(
+                &mut tx,
+                id,
+                &t.caller.sub,
+                None,
+                &json!({"run_id": run_id, "job_key": job_key}),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(Json(json!({
+                "proposal": updated,
+                "run_id": run_id,
+                "job_key": job_key,
+                "run": view,
+            })))
+        }
         "create_job" => {
             t.require(Role::TenantAdmin)?;
             let selection = proposal_selection(&proposal.payload)?;
-            let blank = blank_from_payload(&proposal.payload, &selection)?;
+            let explicit_key = proposal
+                .payload
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|k| !k.is_empty());
+            let mut blank = blank_from_payload(&proposal.payload, &selection)?;
+            if !explicit_key {
+                // RM7: choose the first free key derived from the department
+                blank.key = first_free_job_key(&mut tx, &blank.key).await?;
+            }
             let mut row = crate::routes::jobs::create_blank_core(&mut tx, &st, &t, blank).await?;
             store::set_proposal_job(&mut tx, proposal.id, row.id).await?;
             // the creation hook inserted the job_target row with the blank selection; apply the proposal's full
@@ -429,8 +765,14 @@ async fn accept(
             // the row was read before the draft write: reflect the new revision in the summary
             row.draft_rev = saved.draft_rev;
             let summary = crate::readmodel::jobs::summary(&mut tx, &row, on_bus).await?;
-            let updated =
-                store::mark_proposal_accepted(&mut tx, id, &t.caller.sub, saved.ledger_id).await?;
+            let updated = store::mark_proposal_accepted(
+                &mut tx,
+                id,
+                &t.caller.sub,
+                saved.ledger_id,
+                &json!({}),
+            )
+            .await?;
             tx.commit().await?;
             crate::runtime::scopes::changed(&st, t.tenant).await;
             Ok(Json(json!({

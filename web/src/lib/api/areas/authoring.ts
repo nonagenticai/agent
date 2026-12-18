@@ -31,13 +31,14 @@ export type AuthoringApi = {
 	/**
 	 * `POST /api/authoring/sessions/{id}/messages` `{text, attachments[], stream}` (tenant_admin) — one admin turn and
 	 * the assistant's reply. `stream: false` answers JSON `{turn, session}`; `stream: true` answers one SSE `turn`
-	 * event carrying the same object. 422 for blank text.
+	 * event carrying the same object. Blank text is accepted with an attachment; 422 `empty_message` without one.
 	 */
 	sendAuthoringMessage(id: string, input: SendAuthoringMessageInput): Promise<SendAuthoringMessageResponse>;
 	/**
-	 * `POST /api/authoring/sessions/{id}/proposals` `{industry, department}` (tenant_admin) — drafts a `create_job`
-	 * proposal from the chosen classification candidate (deterministic platform-material synthesis). Answers the
-	 * stored proposal and the refreshed session view.
+	 * `POST /api/authoring/sessions/{id}/proposals` `{industry, department}` or `{job}` (tenant_admin) — drafts a
+	 * `create_job` proposal from the chosen classification candidate, or (in a `review` session; `job` required)
+	 * selection/knowledge-kind/journey-draft proposals for that existing job. Answers the stored proposal and the
+	 * refreshed session view.
 	 */
 	draftAuthoringProposal(
 		sessionId: string,
@@ -62,7 +63,8 @@ export type AuthoringApi = {
 	): Promise<AnswerAuthoringQuestionResponse>;
 	/**
 	 * `POST /api/authoring/proposals/{id}/accept` (the owning handler's role; tenant_admin implies it) — writes the
-	 * proposal through the ordinary handler (create job / selection target / knowledge bind) and marks it accepted.
+	 * proposal through the ordinary handler (create job / selection target / knowledge bind), or starts a tenant
+	 * generator run for a `journey_draft`, and marks it accepted.
 	 */
 	acceptAuthoringProposal(proposalId: string): Promise<AcceptAuthoringProposalResponse>;
 	/** `POST /api/authoring/portfolio/analyse` (tenant_admin) — read-only split/combine advice over the tenant's jobs. */

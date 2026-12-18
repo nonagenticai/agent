@@ -122,26 +122,53 @@ pub async fn lock_session_for_turn(c: &mut PgConnection, session_id: Uuid) -> Ap
     Ok(())
 }
 
-/// Claim the session's single running turn slot. Returns false when another turn is already running
-/// (a claim older than five minutes is considered abandoned and taken over). Released by
-/// [`clear_turn`] when the turn ends, whether it succeeded or failed.
-pub async fn begin_turn(c: &mut PgConnection, session_id: Uuid) -> ApiResult<bool> {
-    let n = sqlx::query(
-        "UPDATE authoring_session SET turn_started_at = now() \
-          WHERE id = $1 AND (turn_started_at IS NULL OR turn_started_at < now() - interval '5 minutes')",
+/// Claim the session's single running turn slot. Returns the fresh turn token when claimed, or `None`
+/// when another turn is already active (a claim older than five minutes is considered abandoned and taken
+/// over). One conditional `UPDATE … RETURNING`: no lost updates between concurrent claimers. Released by
+/// [`clear_turn`] (with the same token) when the turn ends, whether it succeeded or failed.
+pub async fn begin_turn(c: &mut PgConnection, session_id: Uuid) -> ApiResult<Option<Uuid>> {
+    let token = Uuid::now_v7();
+    Ok(sqlx::query_scalar(
+        "UPDATE authoring_session SET turn_started_at = now(), turn_token = $2 \
+          WHERE id = $1 AND (turn_started_at IS NULL OR turn_started_at < now() - interval '5 minutes') \
+         RETURNING turn_token",
     )
     .bind(session_id)
+    .bind(token)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// Release the turn slot only when `token` is still its holder (a taken-over claim stays with the new holder).
+pub async fn clear_turn(c: &mut PgConnection, session_id: Uuid, token: Uuid) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE authoring_session SET turn_started_at = NULL, turn_token = NULL \
+          WHERE id = $1 AND turn_token = $2",
+    )
+    .bind(session_id)
+    .bind(token)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// Refresh the slot's heartbeat while the holder still owns `token`. A lost lease (the claim was taken
+/// over or cleared) is `409 turn_lost`, so the caller can stop before writing on someone else's turn.
+pub async fn touch_turn(c: &mut PgConnection, session_id: Uuid, token: Uuid) -> ApiResult<()> {
+    let n = sqlx::query(
+        "UPDATE authoring_session SET turn_started_at = now() WHERE id = $1 AND turn_token = $2",
+    )
+    .bind(session_id)
+    .bind(token)
     .execute(c)
     .await?
     .rows_affected();
-    Ok(n == 1)
-}
-
-pub async fn clear_turn(c: &mut PgConnection, session_id: Uuid) -> ApiResult<()> {
-    sqlx::query("UPDATE authoring_session SET turn_started_at = NULL WHERE id = $1")
-        .bind(session_id)
-        .execute(c)
-        .await?;
+    if n == 0 {
+        return Err(ApiError::Conflict(
+            "turn_lost",
+            "This turn no longer holds the session slot.".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -460,7 +487,7 @@ pub async fn insert_proposal(
          (session_id, job_id, kind, area, page, target_kind, payload) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
          RETURNING id, tenant_id, session_id, job_id, kind, area, page, target_kind, payload, state, accepted_by, \
-                   accepted_at, ledger_id, created_at",
+                   accepted_at, ledger_id, result, created_at",
     )
     .bind(session_id)
     .bind(job_id)
@@ -480,7 +507,7 @@ pub async fn list_proposals(
 ) -> ApiResult<Vec<AuthoringProposal>> {
     let mut rows = sqlx::query_as::<_, AuthoringProposal>(
         "SELECT id, tenant_id, session_id, job_id, kind, area, page, target_kind, payload, state, accepted_by, \
-                accepted_at, ledger_id, created_at \
+                accepted_at, ledger_id, result, created_at \
          FROM authoring_proposal WHERE session_id = $1 ORDER BY created_at, id",
     )
     .bind(session_id)
@@ -498,7 +525,7 @@ pub async fn list_proposals(
 pub async fn get_proposal(c: &mut PgConnection, id: Uuid) -> ApiResult<AuthoringProposal> {
     let proposal = sqlx::query_as::<_, AuthoringProposal>(
         "SELECT id, tenant_id, session_id, job_id, kind, area, page, target_kind, payload, state, accepted_by, \
-                accepted_at, ledger_id, created_at \
+                accepted_at, ledger_id, result, created_at \
          FROM authoring_proposal WHERE id = $1",
     )
     .bind(id)
@@ -513,16 +540,19 @@ pub async fn mark_proposal_accepted(
     id: Uuid,
     by: &str,
     ledger_id: Option<i64>,
+    result: &Value,
 ) -> ApiResult<AuthoringProposal> {
     let proposal = sqlx::query_as::<_, AuthoringProposal>(
-        "UPDATE authoring_proposal SET state = 'accepted', accepted_by = $2, accepted_at = now(), ledger_id = $3 \
+        "UPDATE authoring_proposal SET state = 'accepted', accepted_by = $2, accepted_at = now(), ledger_id = $3, \
+                result = $4 \
          WHERE id = $1 \
          RETURNING id, tenant_id, session_id, job_id, kind, area, page, target_kind, payload, state, accepted_by, \
-                   accepted_at, ledger_id, created_at",
+                   accepted_at, ledger_id, result, created_at",
     )
     .bind(id)
     .bind(by)
     .bind(ledger_id)
+    .bind(result)
     .fetch_one(&mut *c)
     .await?;
     with_question_state(c, proposal).await

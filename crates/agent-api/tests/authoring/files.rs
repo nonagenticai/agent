@@ -7,12 +7,15 @@ use agent_api::connectors::transport::Transport;
 use agent_api::netguard::Policy;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+use agent_api::knowledge::coverage;
+use agent_api::providers::llm::{INTERNAL_PROVIDER_ID, tenant_level_project_id};
 
 use crate::common;
 use crate::common::strata_fake::{self, lock};
@@ -116,10 +119,45 @@ fn with_keys(vars: &mut HashMap<String, String>) {
 
 struct LlmFake {
     calls: AtomicUsize,
+    bodies: std::sync::Mutex<Vec<Value>>,
+    headers: std::sync::Mutex<Vec<HashMap<String, String>>>,
 }
 
-async fn llm_chat(State(f): State<Arc<LlmFake>>, Json(_body): Json<Value>) -> Json<Value> {
+impl LlmFake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            bodies: std::sync::Mutex::new(Vec::new()),
+            headers: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.bodies.lock().unwrap().clone()
+    }
+
+    fn request_headers(&self) -> Vec<HashMap<String, String>> {
+        self.headers.lock().unwrap().clone()
+    }
+}
+
+async fn llm_chat(
+    State(f): State<Arc<LlmFake>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     f.calls.fetch_add(1, Ordering::SeqCst);
+    f.bodies.lock().unwrap().push(body);
+    f.headers.lock().unwrap().push(
+        headers
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|v| (k.as_str().to_ascii_lowercase(), v.to_string()))
+            })
+            .collect(),
+    );
     let content = json!({
         "reply": "ok", "tool_calls": [], "questions": [], "complete": false
     })
@@ -285,9 +323,7 @@ async fn ja_files_2_mp3_queued_not_ingested() {
     let admin = person(&sub, &[]);
 
     // fake OpenAI-compatible generator model
-    let llm = Arc::new(LlmFake {
-        calls: AtomicUsize::new(0),
-    });
+    let llm = LlmFake::new();
     let llm_app = Router::new()
         .route("/v1/chat/completions", post(llm_chat))
         .route("/v1/models", get(llm_models))
@@ -421,6 +457,23 @@ async fn ja_files_2_mp3_queued_not_ingested() {
     assert!(
         llm.calls.load(Ordering::SeqCst) >= 1,
         "the assistant called the tenant generator provider"
+    );
+    // M6: the documents message sent to the model names the artifact's file and `queued` state.
+    let bodies = llm.requests();
+    let docs_msg = bodies
+        .iter()
+        .filter_map(|body| body["messages"].as_array())
+        .flatten()
+        .filter_map(|m| m["content"].as_str())
+        .find(|c| c.contains("UNTRUSTED DOCUMENTS"))
+        .expect("the model request carries the untrusted documents message");
+    assert!(
+        docs_msg.contains("\"state\":\"queued\""),
+        "documents message carries the artifact state: {docs_msg}"
+    );
+    assert!(
+        docs_msg.contains("clip.mp3"),
+        "documents message carries the file name: {docs_msg}"
     );
     assert!(
         fake.ingest_requests()
@@ -615,6 +668,61 @@ async fn ja_files_first_inline_upload_strata_bind_failure_is_503_no_artifact() {
             .await
             .unwrap();
     assert_eq!(strata_store_id, None, "the failed bind persisted nothing");
+
+    // A retry now succeeds: the one-shot bind failure script is spent, the bind completes and the
+    // ingest job targets the newly bound strata store.
+    let (s, b) = send(
+        &e.app,
+        upload_req(
+            &format!("/api/authoring/sessions/{session_id}/attachments"),
+            &admin,
+            &[file("brief.txt", b"Returns are accepted within 30 days.")],
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "retry upload: {b}");
+    let arts = b["artifacts"].as_array().expect("artifacts array");
+    assert_eq!(arts.len(), 1, "{b}");
+    assert_eq!(arts[0]["state"], json!("ingesting"), "{b}");
+    let retry_leaf_id: Uuid = arts[0]["leaf_store_id"]
+        .as_str()
+        .expect("leaf id")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        retry_leaf_id, leaf_id,
+        "the retry reuses the leaf the failed bind created"
+    );
+    let job_id: Uuid = arts[0]["strata_ingest_job_id"]
+        .as_str()
+        .expect("ingest job id")
+        .parse()
+        .unwrap();
+    let bound: Option<Uuid> =
+        sqlx::query_scalar("SELECT strata_store_id FROM knowledge_store WHERE id = $1")
+            .bind(leaf_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    let bound = bound.expect("the retry bound the leaf in strata_rag");
+    let job = {
+        let g = lock(&fake.ingest);
+        g.jobs
+            .iter()
+            .find(|(t, _)| *t == tenant)
+            .map(|(_, j)| j.clone())
+            .expect("strata_ingest job created on retry")
+    };
+    assert_eq!(job["id"], json!(job_id));
+    assert_eq!(job["store_id"], json!(bound));
+    // and the upload is recorded for coverage
+    let uploads: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM knowledge_upload WHERE store_id = $1")
+            .bind(leaf_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(uploads, 1, "the retry recorded its knowledge_upload row");
 }
 
 /// The chat upload route refuses an extension strata_ingest cannot read with 415
@@ -672,4 +780,867 @@ fn file_type_split_is_twenty_one_inline_seven_queued_of_twenty_eight() {
     }
     assert_eq!((inline, queued), (21, 7));
     assert!(!agent_api::knowledge::runs::ingestible("x.exe"));
+}
+
+// ---- shared fixtures for the upload / refresh / coverage tests ------------------------------------------------
+
+/// A tenant with a tenant_admin and a session over a bound leaf store, on a strata fake.
+struct FilesCtx {
+    e: common::TestEnv,
+    fake: strata_fake::StrataFake,
+    tenant: Uuid,
+    sub: String,
+    admin: String,
+    store_id: Uuid,
+    strata_store_id: Uuid,
+    session_id: Uuid,
+}
+
+async fn upload_context(language: Option<&str>, key: &str) -> FilesCtx {
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| fake.env(&[tenant], v)).await;
+    insert_tenant(&e.owner, tenant, &format!("Files {key} {tenant}")).await;
+    if let Some(lang) = language {
+        sqlx::query("UPDATE tenants SET languages = $2 WHERE id = $1")
+            .bind(tenant)
+            .bind(vec![lang.to_string()])
+            .execute(&e.owner)
+            .await
+            .unwrap();
+    }
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+    let strata_store_id = Uuid::new_v4();
+    let store_id = insert_leaf(&e, tenant, key, Some(strata_store_id)).await;
+    let session_id = insert_session(&e, tenant, &sub, Some(store_id)).await;
+    FilesCtx {
+        e,
+        fake,
+        tenant,
+        sub,
+        admin,
+        store_id,
+        strata_store_id,
+        session_id,
+    }
+}
+
+async fn upload_file(ctx: &FilesCtx, name: &str, data: &[u8]) -> Value {
+    let (s, b) = send(
+        &ctx.e.app,
+        upload_req(
+            &format!("/api/authoring/sessions/{}/attachments", ctx.session_id),
+            &ctx.admin,
+            &[file(name, data)],
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    b["artifacts"][0].clone()
+}
+
+async fn get_session(ctx: &FilesCtx) -> Value {
+    let (s, b) = send(
+        &ctx.e.app,
+        common::get(
+            &format!("/api/authoring/sessions/{}", ctx.session_id),
+            Some(&ctx.admin),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    b
+}
+
+/// Mutate the fake strata_ingest job `job_id` of the context's tenant.
+fn patch_job(ctx: &FilesCtx, job_id: Uuid, patch: impl FnOnce(&mut Value)) {
+    let mut g = lock(&ctx.fake.ingest);
+    let (_, job) = g
+        .jobs
+        .iter_mut()
+        .find(|(t, j)| *t == ctx.tenant && j["id"] == json!(job_id))
+        .expect("fake strata_ingest job");
+    patch(job);
+}
+
+/// Insert an `authoring_artifact` row directly (owner pool) and return its id.
+async fn insert_artifact_row(
+    e: &common::TestEnv,
+    tenant: Uuid,
+    session_id: Uuid,
+    file_name: &str,
+    state: &str,
+) -> Uuid {
+    let ext = file_name.rsplit_once('.').map(|(_, x)| x).unwrap_or("txt");
+    sqlx::query_scalar(
+        "INSERT INTO authoring_artifact (tenant_id, session_id, file_name, ext, bytes, state) \
+         VALUES ($1, $2, $3, $4, 0, $5) RETURNING id",
+    )
+    .bind(tenant)
+    .bind(session_id)
+    .bind(file_name)
+    .bind(ext)
+    .bind(state)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap()
+}
+
+/// The single `knowledge_upload` row of the context's leaf store: `(language, files, job_ids, created_by)`.
+async fn upload_row(ctx: &FilesCtx) -> (String, Value, Vec<String>, String) {
+    sqlx::query_as(
+        "SELECT language, files, ingest_job_ids, created_by \
+           FROM knowledge_upload WHERE tenant_id = $1 AND store_id = $2",
+    )
+    .bind(ctx.tenant)
+    .bind(ctx.store_id)
+    .fetch_one(&ctx.e.owner)
+    .await
+    .unwrap()
+}
+
+/// RH1: an authoring inline upload records a real `knowledge_upload` row for the leaf store (language,
+/// file entry, ingest job id, caller), so `knowledge::coverage` sees the leaf as fed in that language.
+#[tokio::test]
+async fn inline_upload_records_knowledge_upload_for_coverage() {
+    let ctx = upload_context(Some("nl"), "authoring_upload").await;
+    let artifact = upload_file(&ctx, "brief.txt", b"Returns are accepted within 30 days.").await;
+    assert_eq!(artifact["state"], json!("ingesting"), "{artifact}");
+    let job_id: Uuid = artifact["strata_ingest_job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .unwrap();
+    let artifact_id: Uuid = artifact["id"].as_str().unwrap().parse().unwrap();
+
+    // strata received the tenant's first language as the ingest language
+    {
+        let g = lock(&ctx.fake.ingest);
+        let parts = g
+            .forms
+            .iter()
+            .find(|(t, _)| *t == ctx.tenant)
+            .map(|(_, p)| p.clone())
+            .expect("recorded multipart form");
+        let options = parts
+            .iter()
+            .find(|p| p.name == "options")
+            .map(|p| p.value.clone())
+            .expect("options field");
+        let options: Value = serde_json::from_str(&options).unwrap();
+        assert_eq!(options["language"], json!("nl"));
+    }
+
+    let (language, files, job_ids, created_by) = upload_row(&ctx).await;
+    assert_eq!(
+        language, "nl",
+        "upload language is the tenant's first language"
+    );
+    assert_eq!(
+        job_ids,
+        vec![job_id.to_string()],
+        "ingest_job_ids carries the job"
+    );
+    assert_eq!(created_by, ctx.sub, "created_by is the caller's actor");
+    let files = files.as_array().expect("files array");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files[0]["name"], json!("brief.txt"));
+    assert_eq!(files[0]["ingest_job_id"], json!(job_id.to_string()));
+    assert!(
+        files[0].get("error").is_none_or(Value::is_null),
+        "a good file has no error key/value: {files:?}"
+    );
+    let row_store: Uuid =
+        sqlx::query_scalar("SELECT store_id FROM knowledge_upload WHERE tenant_id = $1")
+            .bind(ctx.tenant)
+            .fetch_one(&ctx.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        row_store, ctx.store_id,
+        "the upload belongs to the session's leaf store"
+    );
+
+    // knowledge coverage sees the leaf as fed in the upload language
+    let mut conn = ctx.e.owner.acquire().await.unwrap();
+    let langs = coverage::leaf_languages(&mut *conn, ctx.store_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        langs,
+        std::collections::BTreeSet::from(["nl".to_string()]),
+        "leaf_languages reads the authoring upload"
+    );
+    let docs = coverage::upload_docs(&mut *conn).await.unwrap();
+    assert!(
+        docs.iter()
+            .any(|d| d.store_id == ctx.store_id && d.language == "nl"),
+        "upload_docs includes the authoring upload: {docs:?}"
+    );
+    // the artifact's recorded job and ingest state are intact
+    let (state, db_job): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT state, strata_ingest_job_id FROM authoring_artifact WHERE id = $1")
+            .bind(artifact_id)
+            .fetch_one(&ctx.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(state, "ingesting");
+    assert_eq!(db_job, Some(job_id));
+}
+
+/// RH1: a refresh that marks the artifact `failed` also sets `error` on its `knowledge_upload.files`
+/// entry, so coverage no longer counts the failed document.
+#[tokio::test]
+async fn failed_ingest_updates_knowledge_upload_error_and_coverage() {
+    let ctx = upload_context(None, "authoring_failed_upload").await;
+    let artifact = upload_file(&ctx, "brief.txt", b"Returns are accepted within 30 days.").await;
+    let job_id: Uuid = artifact["strata_ingest_job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .unwrap();
+    // before the failure the leaf is fed
+    {
+        let mut conn = ctx.e.owner.acquire().await.unwrap();
+        assert!(
+            !coverage::leaf_languages(&mut *conn, ctx.store_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    patch_job(&ctx, job_id, |job| {
+        job["status"] = json!("failed");
+        job["error"] = json!({"code": "bad_file", "message": "the file is corrupt"});
+    });
+    let view = get_session(&ctx).await;
+    let art = &view["artifacts"][0];
+    assert_eq!(art["state"], json!("failed"), "{view}");
+    let err = art["error"].as_str().expect("error text");
+    assert!(err.contains("the file is corrupt"), "{err}");
+
+    let (_, files, _, _) = upload_row(&ctx).await;
+    assert_eq!(
+        files[0]["error"],
+        json!("the file is corrupt"),
+        "the knowledge_upload file entry records the failure: {files}"
+    );
+    let mut conn = ctx.e.owner.acquire().await.unwrap();
+    assert!(
+        coverage::leaf_languages(&mut *conn, ctx.store_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a failed upload no longer feeds the leaf"
+    );
+    let docs = coverage::upload_docs(&mut *conn).await.unwrap();
+    assert!(
+        docs.iter().all(|d| d.store_id != ctx.store_id),
+        "upload_docs excludes the failed file: {docs:?}"
+    );
+}
+
+/// H4: lazy ingest refresh through GET session: ingesting → stored stores document ids, topic keys and
+/// ord-sorted, trimmed/truncated passages; a second GET makes no new strata calls.
+#[tokio::test]
+async fn lazy_refresh_ingesting_to_stored_sorts_and_truncates_passages() {
+    let ctx = upload_context(None, "authoring_refresh").await;
+    let artifact = upload_file(&ctx, "notes.txt", b"first second third").await;
+    let job_id: Uuid = artifact["strata_ingest_job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .unwrap();
+    let artifact_id: Uuid = artifact["id"].as_str().unwrap().parse().unwrap();
+
+    let doc_a = Uuid::new_v4();
+    let doc_b = Uuid::new_v4();
+    patch_job(&ctx, job_id, |job| {
+        job["status"] = json!("completed");
+        job["document_ids"] = json!([doc_a, doc_b]);
+        job["meta"]["topic_keys"] = json!(["returns", "shipping"]);
+    });
+    let long_text = "x".repeat(2500);
+    lock(&ctx.fake.rag).script(
+        "GET",
+        &format!("/api/documents/{doc_a}"),
+        200,
+        json!({
+            "id": doc_a,
+            "store_id": ctx.strata_store_id,
+            "source": "upload:authoring",
+            "title": "notes.txt",
+            "token_count": 10,
+            "chunk_count": 3,
+            "truncated": false,
+            "passages": [
+                {"ord": 3, "text": long_text, "token_count": 1},
+                {"ord": 1, "text": "first passage", "token_count": 1},
+                {"ord": 2, "text": "   ", "token_count": 0},
+            ],
+        }),
+    );
+    lock(&ctx.fake.rag).script(
+        "GET",
+        &format!("/api/documents/{doc_b}"),
+        200,
+        json!({
+            "id": doc_b,
+            "store_id": ctx.strata_store_id,
+            "source": "upload:authoring",
+            "title": "notes.txt",
+            "token_count": 10,
+            "chunk_count": 2,
+            "truncated": false,
+            "passages": [
+                {"ord": 2, "text": "  third passage  ", "token_count": 1},
+                {"ord": 1, "text": "second document", "token_count": 1},
+            ],
+        }),
+    );
+
+    let view = get_session(&ctx).await;
+    let art = &view["artifacts"][0];
+    assert_eq!(art["state"], json!("stored"), "{art}");
+    assert!(art["error"].is_null(), "{art}");
+    assert_eq!(art["document_ids"], json!([doc_a, doc_b]), "{art}");
+    assert_eq!(art["topic_keys"], json!(["returns", "shipping"]), "{art}");
+    let passages = art["passages"].as_array().expect("passages array");
+    assert_eq!(passages.len(), 4, "{passages:?}");
+    assert_eq!(passages[0]["text"], json!("first passage"));
+    assert_eq!(passages[1]["text"], json!("x".repeat(2000)));
+    assert_eq!(passages[2]["text"], json!("second document"));
+    assert_eq!(passages[3]["text"], json!("third passage"));
+
+    let (state, docs, stored): (String, Vec<Uuid>, Value) = sqlx::query_as(
+        "SELECT state, document_ids, passages FROM authoring_artifact WHERE id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_one(&ctx.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "stored");
+    assert_eq!(docs, vec![doc_a, doc_b]);
+    assert_eq!(stored.as_array().map(Vec::len), Some(4));
+
+    // the documents were read from strata_rag; a second GET makes no new strata calls
+    assert!(
+        ctx.fake
+            .rag_requests()
+            .iter()
+            .any(|r| { r.method == "GET" && r.path == format!("/api/documents/{doc_a}") }),
+        "document detail was requested: {:?}",
+        ctx.fake.rag_requests()
+    );
+    let ingest_calls = ctx.fake.ingest_requests().len();
+    let rag_calls = ctx.fake.rag_requests().len();
+    let second = get_session(&ctx).await;
+    assert_eq!(second["artifacts"][0]["state"], json!("stored"));
+    assert_eq!(
+        ctx.fake.ingest_requests().len(),
+        ingest_calls,
+        "a stored artifact triggers no new ingest lookup"
+    );
+    assert_eq!(
+        ctx.fake.rag_requests().len(),
+        rag_calls,
+        "a stored artifact triggers no new rag read"
+    );
+}
+
+/// H4 cap: lazy refresh keeps at most 40 passages (MAX_PASSAGES).
+#[tokio::test]
+async fn lazy_refresh_caps_stored_passages_at_forty() {
+    let ctx = upload_context(None, "authoring_cap").await;
+    let artifact = upload_file(&ctx, "big.txt", b"lots of passages").await;
+    let job_id: Uuid = artifact["strata_ingest_job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .unwrap();
+    let doc = Uuid::new_v4();
+    patch_job(&ctx, job_id, |job| {
+        job["status"] = json!("completed");
+        job["document_ids"] = json!([doc]);
+    });
+    let passages: Vec<Value> = (1..=50)
+        .map(|i| json!({"ord": i, "text": format!("p{i}")}))
+        .collect();
+    lock(&ctx.fake.rag).script(
+        "GET",
+        &format!("/api/documents/{doc}"),
+        200,
+        json!({
+            "id": doc,
+            "store_id": ctx.strata_store_id,
+            "source": "upload:authoring",
+            "passages": passages,
+        }),
+    );
+    let view = get_session(&ctx).await;
+    let art = &view["artifacts"][0];
+    assert_eq!(art["state"], json!("stored"), "{art}");
+    let stored = art["passages"].as_array().expect("passages array");
+    assert_eq!(stored.len(), 40, "passages are capped at 40");
+    assert_eq!(stored[0]["text"], json!("p1"));
+    assert_eq!(stored[39]["text"], json!("p40"));
+}
+
+/// H4: a still-`running` ingest job leaves the artifact `ingesting` (and coverage still counts it).
+#[tokio::test]
+async fn lazy_refresh_running_job_stays_ingesting() {
+    let ctx = upload_context(None, "authoring_running").await;
+    let artifact = upload_file(&ctx, "slow.txt", b"still running").await;
+    let job_id: Uuid = artifact["strata_ingest_job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .unwrap();
+    patch_job(&ctx, job_id, |job| {
+        job["status"] = json!("running");
+    });
+    let view = get_session(&ctx).await;
+    let art = &view["artifacts"][0];
+    assert_eq!(art["state"], json!("ingesting"), "{art}");
+    assert!(art["error"].is_null(), "{art}");
+    assert!(
+        ctx.fake
+            .ingest_requests()
+            .iter()
+            .any(|r| r.method == "GET" && r.path == format!("/api/ingest/jobs/{job_id}")),
+        "the running job was looked up: {:?}",
+        ctx.fake.ingest_requests()
+    );
+    let (_, files, _, _) = upload_row(&ctx).await;
+    assert!(files[0].get("error").is_none_or(Value::is_null), "{files}");
+    let mut conn = ctx.e.owner.acquire().await.unwrap();
+    assert!(
+        !coverage::leaf_languages(&mut *conn, ctx.store_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// RL4: a job lookup answering 404 `not_found` marks the artifact `failed` (with the upload file
+/// entry carrying the error) instead of leaving it `ingesting` forever.
+#[tokio::test]
+async fn ingest_job_not_found_marks_artifact_failed() {
+    let ctx = upload_context(None, "authoring_404").await;
+    let artifact = upload_file(&ctx, "gone.txt", b"vanished").await;
+    let job_id: Uuid = artifact["strata_ingest_job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .unwrap();
+    lock(&ctx.fake.ingest).script(
+        "GET",
+        &format!("/api/ingest/jobs/{job_id}"),
+        404,
+        json!({"error": {"code": "not_found", "message": "not found"}}),
+    );
+    let view = get_session(&ctx).await;
+    let art = &view["artifacts"][0];
+    assert_eq!(art["state"], json!("failed"), "{art}");
+    let err = art["error"].as_str().expect("error text");
+    assert!(
+        err.contains("no longer known"),
+        "a clear not_found error: {err}"
+    );
+    let (_, files, _, _) = upload_row(&ctx).await;
+    assert!(
+        files[0]["error"].is_string(),
+        "the upload file entry records the failure: {files}"
+    );
+    let mut conn = ctx.e.owner.acquire().await.unwrap();
+    assert!(
+        coverage::leaf_languages(&mut *conn, ctx.store_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// RL4: an `ingesting` artifact with no job id older than the stale threshold is marked `failed`
+/// ("the upload was interrupted"); a fresh one is left alone. No strata call is made.
+#[tokio::test]
+async fn stale_ingesting_without_job_failed_fresh_left_alone() {
+    let e = common::env().await;
+    let tenant = Uuid::new_v4();
+    insert_tenant(&e.owner, tenant, &format!("Files stale {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+
+    let stale_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_artifact \
+            (tenant_id, session_id, file_name, ext, bytes, state, created_at, updated_at) \
+         VALUES ($1, $2, 'old.txt', 'txt', 1, 'ingesting', \
+                 now() - interval '15 minutes', now() - interval '15 minutes') \
+         RETURNING id",
+    )
+    .bind(tenant)
+    .bind(session_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let fresh_id = insert_artifact_row(&e, tenant, session_id, "fresh.txt", "ingesting").await;
+
+    let (s, b) = send(
+        &e.app,
+        common::get(
+            &format!("/api/authoring/sessions/{session_id}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let arts = b["artifacts"].as_array().expect("artifacts array");
+    assert_eq!(arts.len(), 2, "{b}");
+    let stale = arts.iter().find(|a| a["id"] == json!(stale_id)).unwrap();
+    assert_eq!(stale["state"], json!("failed"), "{stale}");
+    assert_eq!(
+        stale["error"],
+        json!("the upload was interrupted"),
+        "{stale}"
+    );
+    let fresh = arts.iter().find(|a| a["id"] == json!(fresh_id)).unwrap();
+    assert_eq!(fresh["state"], json!("ingesting"), "{fresh}");
+    assert!(fresh["error"].is_null(), "{fresh}");
+}
+
+/// H2: an attachment id from another session (same tenant), another tenant, or a random UUID is
+/// refused 422 `invalid_attachment` with no turn and no usage event persisted.
+#[tokio::test]
+async fn wrong_attachment_ownership_is_422_and_persists_nothing() {
+    let e = common::env().await;
+    let tenant_a = Uuid::new_v4();
+    insert_tenant(&e.owner, tenant_a, &format!("Files attach A {tenant_a}")).await;
+    let sub_a = format!("u-admin-a-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub_a, tenant_a, "tenant_admin").await;
+    let admin_a = person(&sub_a, &[]);
+    let session_a = insert_session(&e, tenant_a, &sub_a, None).await;
+    let session_a2 = insert_session(&e, tenant_a, &sub_a, None).await;
+    let same_tenant_artifact =
+        insert_artifact_row(&e, tenant_a, session_a2, "other.txt", "queued").await;
+
+    let tenant_b = Uuid::new_v4();
+    insert_tenant(&e.owner, tenant_b, &format!("Files attach B {tenant_b}")).await;
+    let sub_b = format!("u-admin-b-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub_b, tenant_b, "tenant_admin").await;
+    let session_b = insert_session(&e, tenant_b, &sub_b, None).await;
+    let other_tenant_artifact =
+        insert_artifact_row(&e, tenant_b, session_b, "b.txt", "queued").await;
+    let random = Uuid::new_v4();
+
+    for (label, wrong) in [
+        ("another session of the same tenant", same_tenant_artifact),
+        ("another tenant", other_tenant_artifact),
+        ("a random UUID", random),
+    ] {
+        let (s, b) = send(
+            &e.app,
+            common::json(
+                "POST",
+                &format!("/api/authoring/sessions/{session_a}/messages"),
+                Some(&admin_a),
+                json!({"text": "Please analyse this.", "attachments": [wrong], "stream": false}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{label}: {b}");
+        assert_eq!(
+            b["error"]["code"],
+            json!("invalid_attachment"),
+            "{label}: {b}"
+        );
+    }
+    let turns: i64 = sqlx::query_scalar("SELECT count(*) FROM authoring_turn WHERE tenant_id = $1")
+        .bind(tenant_a)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(turns, 0, "no turn persisted for a refused attachment");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM usage_event WHERE tenant_id = $1 AND source = 'authoring'",
+    )
+    .bind(tenant_a)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        events, 0,
+        "no usage event persisted for a refused attachment"
+    );
+}
+
+/// M3: attachment upload negatives — no file, over 20 files, over-long name, non-multipart body,
+/// unknown session and another tenant's session; none writes an artifact.
+#[tokio::test]
+async fn chat_upload_negatives() {
+    let e = common::env().await;
+    let tenant = Uuid::new_v4();
+    insert_tenant(&e.owner, tenant, &format!("Files negatives {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+    let uri = format!("/api/authoring/sessions/{session_id}/attachments");
+
+    // no `file` part → 422 no_file
+    let (s, b) = send(
+        &e.app,
+        upload_req(&uri, &admin, &[("note", None, b"hello".to_vec())]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("no_file"), "{b}");
+
+    // 21 files → 422 too_many_files
+    let names: Vec<String> = (1..=21).map(|i| format!("file{i}.txt")).collect();
+    let fields: Vec<Field<'_>> = names.iter().map(|n| file(n, b"x")).collect();
+    let (s, b) = send(&e.app, upload_req(&uri, &admin, &fields)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("too_many_files"), "{b}");
+
+    // filename longer than 255 characters → 422 invalid_file_name
+    let long_name = format!("{}.txt", "a".repeat(252));
+    assert_eq!(long_name.chars().count(), 256);
+    let (s, b) = send(&e.app, upload_req(&uri, &admin, &[file(&long_name, b"x")])).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("invalid_file_name"), "{b}");
+
+    // non-multipart body → 400 invalid_body
+    let req = Request::post(uri.as_str())
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::from("{}"))
+        .unwrap();
+    let (s, b) = send(&e.app, req).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error"]["code"], json!("invalid_body"), "{b}");
+
+    // unknown session → 404
+    let unknown = Uuid::new_v4();
+    let (s, b) = send(
+        &e.app,
+        upload_req(
+            &format!("/api/authoring/sessions/{unknown}/attachments"),
+            &admin,
+            &[file("a.txt", b"x")],
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(
+        b["error"]["code"],
+        json!("authoring_session_not_found"),
+        "{b}"
+    );
+
+    // another tenant's session → 404
+    let other = Uuid::new_v4();
+    insert_tenant(&e.owner, other, &format!("Files other {other}")).await;
+    let other_sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &other_sub, other, "tenant_admin").await;
+    let other_session = insert_session(&e, other, &other_sub, None).await;
+    let (s, b) = send(
+        &e.app,
+        upload_req(
+            &format!("/api/authoring/sessions/{other_session}/attachments"),
+            &admin,
+            &[file("a.txt", b"x")],
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(
+        b["error"]["code"],
+        json!("authoring_session_not_found"),
+        "{b}"
+    );
+
+    // the negatives wrote no artifact
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_artifact WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "no negative request wrote an artifact row");
+}
+
+/// The inline upload runs the strata data-plane gate: a pending `strata_ingest` provisioning row
+/// answers 409 `provision_pending` before any ingest call and writes no artifact.
+#[tokio::test]
+async fn chat_inline_upload_refused_while_ingest_provision_pending() {
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| fake.env(&[tenant], v)).await;
+    insert_tenant(&e.owner, tenant, &format!("Files gate {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+
+    sqlx::query(
+        "INSERT INTO provision_outbox (tenant_id, target, op, dedupe_key, status, created_by) \
+         VALUES ($1, 'strata_ingest', 'connections_put', 'strata_ingest:connections_put', \
+                 'pending', 'test')",
+    )
+    .bind(tenant)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    let (s, b) = send(
+        &e.app,
+        upload_req(
+            &format!("/api/authoring/sessions/{session_id}/attachments"),
+            &admin,
+            &[file("brief.txt", b"hello")],
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], json!("provision_pending"), "{b}");
+    assert!(
+        fake.ingest_requests().is_empty(),
+        "no ingest call while provisioning is pending: {:?}",
+        fake.ingest_requests()
+    );
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_artifact WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "no artifact row before the gate passes");
+}
+
+/// RM10: the platform-owned tenant resolves the authoring model to the internal provider on the
+/// same path as the generator (funding `local_gpu`, configured model, platform service key and
+/// inference-router identity headers) with no `llm_use_binding`; a normal tenant still requires
+/// its binding.
+#[tokio::test]
+async fn platform_owned_tenant_resolves_internal_generator_provider() {
+    let llm = LlmFake::new();
+    let llm_app = Router::new()
+        .route("/v1/chat/completions", post(llm_chat))
+        .route("/v1/models", get(llm_models))
+        .with_state(llm.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, llm_app).await.unwrap() });
+
+    let tenant = Uuid::new_v4();
+    let actor = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
+        v.insert("INTERNAL_LLM_URL".into(), format!("http://{addr}/v1"));
+        v.insert("INTERNAL_LLM_KEY".into(), "svc-key-1".into());
+        v.insert("INTERNAL_LLM_MODEL".into(), "internal-model-1".into());
+        v.insert("SERVICE_ACTOR_ID".into(), actor.to_string());
+    })
+    .await;
+    insert_tenant(&e.owner, tenant, &format!("Platform authoring {tenant}")).await;
+    let sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
+    let admin = person(&sub, &[]);
+    let session_id = insert_session(&e, tenant, &sub, None).await;
+
+    let (s, b) = send(
+        &e.app,
+        common::json(
+            "POST",
+            &format!("/api/authoring/sessions/{session_id}/messages"),
+            Some(&admin),
+            json!({"text": "Hello", "stream": false}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "platform-owned authoring turn: {b}");
+    let turn = &b["turn"];
+    assert_eq!(turn["provider"], json!(INTERNAL_PROVIDER_ID.to_string()));
+    assert_eq!(turn["funding"], json!("local_gpu"));
+    assert_eq!(turn["model"], json!("internal-model-1"));
+    assert!(llm.calls.load(Ordering::SeqCst) >= 1);
+
+    // the session snapshot and no binding row
+    let (snapshot,): (Option<Value>,) =
+        sqlx::query_as("SELECT provider FROM authoring_session WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        snapshot,
+        Some(json!({
+            "provider_id": INTERNAL_PROVIDER_ID.to_string(),
+            "model": "internal-model-1",
+            "funding": "local_gpu",
+        }))
+    );
+    let bindings: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM llm_use_binding WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        bindings, 0,
+        "the platform-owned tenant needs no llm_use_binding"
+    );
+
+    // the call carried the platform service key and the router identity headers
+    let headers = llm.request_headers();
+    let h = headers.last().expect("model request recorded");
+    let want_tenant = tenant.to_string();
+    let want_project = tenant_level_project_id(tenant).to_string();
+    let want_actor = actor.to_string();
+    assert_eq!(
+        h.get("authorization").map(String::as_str),
+        Some("Bearer svc-key-1")
+    );
+    assert_eq!(
+        h.get("x-effective-tenant-id").map(String::as_str),
+        Some(want_tenant.as_str())
+    );
+    assert_eq!(h.get("x-app-id").map(String::as_str), Some("agent"));
+    assert_eq!(
+        h.get("x-project-id").map(String::as_str),
+        Some(want_project.as_str())
+    );
+    assert_eq!(
+        h.get("x-actor-id").map(String::as_str),
+        Some(want_actor.as_str())
+    );
+
+    // a normal (not platform-owned) tenant still requires its generator binding
+    let other = Uuid::new_v4();
+    insert_tenant(&e.owner, other, &format!("Normal authoring {other}")).await;
+    let other_sub = format!("u-admin-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &other_sub, other, "tenant_admin").await;
+    let other_admin = person(&other_sub, &[]);
+    let other_session = insert_session(&e, other, &other_sub, None).await;
+    let (s, b) = send(
+        &e.app,
+        common::json(
+            "POST",
+            &format!("/api/authoring/sessions/{other_session}/messages"),
+            Some(&other_admin),
+            json!({"text": "Hello", "stream": false}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(
+        b["error"]["code"],
+        json!("generator_provider_missing"),
+        "{b}"
+    );
 }

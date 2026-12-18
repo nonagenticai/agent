@@ -3,7 +3,8 @@
 Tenant-admin chat assistant that analyses a request plus uploaded files, classifies industry and
 department with evidence, synthesises a job proposal from platform material, records doubts as
 blocking questions, and recommends split/combine for existing jobs. Non-writing: accepting a
-proposal calls the ordinary D54 handlers.
+proposal calls the ordinary D54 handlers (accepting a `journey_draft` starts the existing tenant
+generator run).
 
 ## Documents
 
@@ -14,13 +15,17 @@ proposal calls the ordinary D54 handlers.
 
 | Slice | Scope |
 |---|---|
-| S0 | Contract wave: docs, migrations 0287 + 0288, shared types/store, route + test skeleton, registrations |
+| S0 | Contract wave: docs, migration 0287, shared types/store, route + test skeleton, registrations |
 | S1 | Sessions, chat turns, questions/waive, bounded tool loop, metering |
 | S2 | Chat file upload: 21 inline doc/image types, 7 media types queued, lazy passages |
 | S3 | Industry/department classification with layer keys, axis values and evidence |
 | S4 | Platform material synthesis, per-field provenance, proposal accept via existing handlers |
 | S5 | Read-only portfolio analysis: combine / split / unbound_knowledge / low_volume_duplicate |
 | S6 | Web `admin/assistant` area + API wiring + guard/coverage/page-title tests |
+
+Migrations: 0287 (job authoring assistant, S0), 0288 (Session 8 hardening), 0289 (Session 10:
+proposal `result`, `authoring_session.turn_token`, wider `target_kind`). The family is 0287 + 0288 +
+0289; check `git fetch origin main` before push and renumber if origin/main took any of those numbers.
 
 ## Delivery state
 
@@ -143,7 +148,8 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   fresh-journey e2e **SMOKE PASSED 7/7**, `authoring.spec.ts` 1 passed, `rule-authoring.spec.ts` 1 passed;
   web `format:check` / `ci:verify` (1159 files, 0 errors/0 warnings) / `npm test` **519/519**. Nothing pushed.
 
-- 2026-12-18 Session 9 (`a910116f`, local only): pre-existing issues fixed — `authoring` added to the web
+- 2026-12-18 Session 9 (Rust/server code and validation evidence at `a910116f`; e2e test edits and docs
+  at `e6ce089b`, local only): pre-existing issues fixed — `authoring` added to the web
   `UsageSource` type and `FundingLanes` null-turns label; testcontainers fallback now Postgres 19 and
   `compose.local.yml` shm 1g (test Postgres run with `--shm-size=1g`); unregistered
   `tests/frappe_people_ops.rs` registered and green (5 tests); e2e suite fixes (eval picks the journey
@@ -151,11 +157,40 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   e2e DB reset). Validation at `a910116f`: static gate 4308 prepared / 0 failed; web 519/519; one
   compile → frozen `target/local/bins-ja-a910116f`; `authoring` 63 passed; `frappe_people_ops` 5
   passed; **full Rust suite 2707 passed, 0 failed, 3 ignored** (2013 s); live fresh-journey full desktop
-  e2e **SMOKE PASSED 7/7, 51 passed, 0 failed, 12 skipped**. Migrations stay 0287/0288. Nothing pushed.
+  e2e **SMOKE PASSED 7/7, 51 passed, 0 failed, 12 skipped**. The `eval.spec.ts` / `stack.ts` e2e edits
+  are test-only, were committed in `e6ce089b` (HEAD), and were what the live run used with the
+  `a910116f` frozen bins. Migrations stay 0287/0288 at `a910116f` (Session 10 adds 0289). Nothing pushed.
   This lane also carries the pre-existing main fixes (`Select.svelte`, `rule-authoring.spec.ts`,
   `ps-lib.mjs`, `stack.ts`, `eval.spec.ts`, Postgres 19 test image).
+- 2026-12-18 Session 10 (local only, uncommitted working tree on `lane/job-authoring-assistant`; commit at
+  HEAD — see git log): E1 `answer_question` (tenth fixed tool: prior-turn doubts only, admin chat text
+  required, never waives) and E2 `journey_draft` emission + accept (starts a tenant generator run in the
+  accept transaction, stores `{run_id, job_key}` in the new `authoring_proposal.result`, returns
+  `{proposal, run_id, job_key, run}`); migration `0289` (`result`, `authoring_session.turn_token`,
+  `target_kind` widened to ≤200; `B4_HIGH` 22 entries); token-scoped turn lease with heartbeats; audit-wave
+  fixes (job pins, `expected_updated_at`/409 `selection_changed`, free-key accept, knowledge_kind
+  store-or-packs, 409-only classifier fallback, pack cap 50, `knowledge_upload` row, refresh stale
+  rows, platform-tenant provider, LIKE escaping, fence neutralisation, prompt caps, `MAX_NOTE_CHARS`
+  8000, proposals-route pair validation/dedupe/optional `job`, accept check order, DB-error mapping);
+  web fixes (per-session isolation, per-kind accept roles, journey run link, tool-call details,
+  auto-poll, read-only portfolio error path); fake LLM review/journey and "The answer is ..." branches;
+  tests expanded (`tests/authoring/isolation.rs`, `tests/roles.rs`, E1/E2/security/limits/refresh/
+  provider/portfolio). Gates green at the uncommitted tree: static gate (rustfmt, ast-grep, sqlcheck
+  **4452 prepared / 0 failed / 31 allowlisted**), `cargo metadata --locked`, web `format:check`,
+  `ci:verify` (1159 files, 0 errors / 0 warnings), `npm test` **113 files / 523 tests**. Session 10's one
+  local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`) **FAILED** in the test
+  target on one borrow error in `tests/authoring/session.rs` (`rows` moved before a format use); the
+  library compiled; the one-line fix landed after the compile and is **UNCOMPILED/UNRUN**. No frozen bins
+  in Session 10 (last frozen bins `target/local/bins-ja-a910116f`, Rust tree at `a910116f`, do not
+  include Session 10 changes); no live e2e. **NEXT (Session 11)**: commit at HEAD, compile once at the
+  Session 10 HEAD, fix anything further, run `authoring` + regression filters (`roles`,
+  `migration_order`, `schema`, `design_antidrift`, `jobs::`, `b4::usage`, `release_target::`,
+  `knowledge_kinds`, `frappe_people_ops`) and live e2e on a fresh journey with fresh bins, then ask for
+  push/preflight/PR.
 
 ## Decision notes
 
 - 2026-12-17 — owner adopted the design draft's five recommendations; see DESIGN.md §5.7.
 - 2026-12-17 — no push, no PR, no preflight during delivery; one local compile per session.
+- 2026-12-18 — migration family 0287 + 0288 + 0289; renumber at push time if origin/main took any of
+  0287/0288/0289 (check `git fetch origin main` first).
