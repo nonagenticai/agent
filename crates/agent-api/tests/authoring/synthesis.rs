@@ -1910,6 +1910,94 @@ async fn knowledge_kind_tenant_data_proposal_needs_leaf_store_and_accept_binds_k
     assert_eq!(b["error"]["code"], json!("proposal_not_open"), "{b}");
 }
 
+/// RM8: a `tenant_data` kind needs the session's leaf store even when the department pins a
+/// platform pack: with a pinnable pack and no leaf it is not drafted; with a leaf it is drafted
+/// with the pack pin and the leaf store path.
+#[tokio::test]
+async fn knowledge_kind_tenant_data_with_pinnable_pack_still_requires_session_leaf() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    add_row(
+        &e,
+        DEPARTMENT_LAYER,
+        "knowledge_pack",
+        "support|policy.tenant_pack_rule|care_pack",
+        json!({"version": 1}),
+    )
+    .await;
+    let f = job_on_newest_template_with_kind(
+        &e,
+        tenant,
+        "support|policy.tenant_pack_rule",
+        json!({"label": "Returns policy", "required": true, "tenant_data": true}),
+        "s4_tenant_data_pack_bump",
+    )
+    .await;
+    insert_user(&e.owner, "u-jd", tenant, "job_designer").await;
+    clear_kind_binding(&e, f.job.job_id, "support", "policy.tenant_pack_rule").await;
+    let t = tenant_ctx(tenant, "u-jd");
+
+    // with a pinnable pack but no session leaf: not drafted
+    let no_leaf_session = insert_session_row(&e, tenant, "u-jd", "review", None).await;
+    let no_leaf_model = session_model(&e, tenant, no_leaf_session).await;
+    let empty = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &no_leaf_model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted");
+    assert!(
+        empty.iter().all(|p| p.kind != "knowledge_kind"),
+        "no leaf store: a tenant_data kind with a pack is not actionable: {:?}",
+        empty
+            .iter()
+            .map(|p| (&p.kind, &p.target_kind))
+            .collect::<Vec<_>>()
+    );
+
+    // with a session leaf store: drafted with the pack pins and the leaf store path
+    let leaf = insert_leaf(&e, tenant, "support").await;
+    let session = insert_session_row(&e, tenant, "u-jd", "review", Some(leaf)).await;
+    let model = session_model(&e, tenant, session).await;
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "",
+        &[],
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("proposals are drafted");
+    let kp = proposals
+        .iter()
+        .find(|p| p.kind == "knowledge_kind" && p.target_kind == "support|policy.tenant_pack_rule")
+        .unwrap_or_else(|| {
+            panic!(
+                "no knowledge_kind proposal: {:?}",
+                proposals
+                    .iter()
+                    .map(|p| (&p.kind, &p.target_kind))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(kp.payload["store"], json!("support"), "{}", kp.payload);
+    assert_eq!(
+        kp.payload["packs"],
+        json!(["care_pack@1"]),
+        "{}",
+        kp.payload
+    );
+}
+
 /// M9: at most three knowledge_kind proposals are drafted per job, in (stage, kind) order, each
 /// carrying its template pack pins.
 #[tokio::test]
@@ -2453,6 +2541,57 @@ async fn draft_proposal_existing_job_emits_journey_draft_and_accept_starts_run()
     assert_eq!(job_on_run, Some(fx.job_id));
 }
 
+/// E2/ja-files.3: the journey_draft description is the generator instruction text and excludes
+/// document passages; the stored evidence payload still carries the passage evidence.
+#[tokio::test]
+async fn journey_draft_description_excludes_document_passages() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    let session = insert_session_row(&e, f.tenant, "u-admin", "review", None).await;
+    let model = session_model(&e, f.tenant, session).await;
+    let t = tenant_ctx(f.tenant, "u-admin");
+    let marker = "PASSAGE-ONLY-MARKER refund within 14 days";
+    let artifacts = vec![artifact_with_passages(
+        f.tenant,
+        session,
+        0,
+        vec![marker.to_string()],
+    )];
+    let proposals = draft_proposal(
+        &e.state.db,
+        &e.state,
+        &t,
+        &model,
+        "Review the refund journey",
+        &artifacts,
+        Some(("retail", "customer_service")),
+        Some(f.job.job_key.as_str()),
+    )
+    .await
+    .expect("existing-job proposals are drafted");
+    let jp = proposals
+        .iter()
+        .find(|p| p.kind == "journey_draft")
+        .expect("a journey_draft proposal is drafted");
+    let desc = jp.payload["description"].as_str().expect("description");
+    assert!(
+        desc.contains("Review the refund journey"),
+        "the admin request is in the description: {desc}"
+    );
+    assert!(
+        !desc.contains("PASSAGE-ONLY-MARKER"),
+        "document passages are not in the generator instruction text: {desc}"
+    );
+    let evidence = jp.payload["evidence"].as_array().expect("evidence array");
+    assert!(
+        evidence.iter().any(|ev| ev["kind"] == json!("passage")
+            && ev["quote"]
+                .as_str()
+                .is_some_and(|q| q.contains("PASSAGE-ONLY-MARKER"))),
+        "the stored evidence payload still carries the passage: {evidence:?}"
+    );
+}
+
 /// `POST /api/authoring/sessions/{id}/proposals`: blank candidate -> 422 `invalid_candidate`; a valid
 /// admin-picked pair -> 200 `{proposal, session}` with one new `create_job` proposal and no classifier call.
 #[tokio::test]
@@ -2672,6 +2811,88 @@ async fn draft_proposal_route_turn_lock_and_dedupe() {
             .await
             .unwrap();
     assert_eq!(rows_after, 1, "a busy session drafts nothing");
+}
+
+/// RM5: an open `selection` proposal in a create session does not shadow the dedupe of the open
+/// `create_job` proposal for the same pair: the repeat pick returns that create_job row.
+#[tokio::test]
+async fn draft_proposal_route_create_job_dedupe_returns_create_job_not_selection() {
+    let e = common::env().await;
+    let tenant = Uuid::now_v7();
+    insert_tenant(&e.owner, tenant, &format!("S4 dedupe kind {tenant}")).await;
+    common::licence_active(&e.owner, tenant).await;
+    insert_user(&e.owner, "u-admin", tenant, "tenant_admin").await;
+    sqlx::query(
+        "UPDATE tenants SET industry = 'retail', departments = $2, region = NULL, languages = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(vec![DEPARTMENT_LAYER.to_string()])
+    .bind(vec!["en".to_string()])
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let tok = person("u-admin", &[]);
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&tok),
+            json!({"title": "dedupe kind", "scope": "create"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let session_id: Uuid = b["id"].as_str().unwrap().parse().unwrap();
+    let uri = format!("/api/authoring/sessions/{session_id}/proposals");
+    let body = json!({"industry": "retail", "department": "customer_service"});
+    let (s, b) = send(&e.app, req("POST", &uri, Some(&tok), body.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let create_id = b["proposal"]["id"].as_str().unwrap().to_string();
+    assert_eq!(b["proposal"]["kind"], json!("create_job"), "{b}");
+
+    // seed an open selection proposal for some job in the same create session
+    let selection_id = insert_proposal_row(
+        &e,
+        tenant,
+        session_id,
+        None,
+        "selection",
+        "release",
+        "J14",
+        "selection",
+        &json!({
+            "job_key": "some_job",
+            "selection": {
+                "profile": "retail_ecommerce",
+                "industry": "retail",
+                "departments": [DEPARTMENT_LAYER],
+            },
+        }),
+    )
+    .await;
+
+    let (s, b) = send(&e.app, req("POST", &uri, Some(&tok), body.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["proposal"]["id"],
+        json!(create_id),
+        "the open create_job is returned, not the selection proposal: {b}"
+    );
+    assert_eq!(b["proposal"]["kind"], json!("create_job"), "{b}");
+    let selection_id = selection_id.to_string();
+    assert_ne!(b["proposal"]["id"], json!(selection_id), "{b}");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authoring_proposal WHERE session_id = $1 AND state = 'open'",
+    )
+    .bind(session_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        open, 2,
+        "the selection row is untouched and no duplicate create_job row is added"
+    );
 }
 
 /// RM5 (direct call): draft_proposal dedupes open proposals for the same session/pair — a second
@@ -3061,6 +3282,48 @@ async fn review_scope_review_pair_skips_an_unusable_department() {
             .any(|ev| ev["quote"] == json!("industry_dept/retail/retired_dept")),
         "the stale department is never the chosen pair: {dept_suggestion}"
     );
+}
+
+/// G1: a create-scope pick that names only a job (no industry/department) is refused 422
+/// `invalid_candidate` and drafts no proposal row — the job's selection pair is a review-scope
+/// convenience only.
+#[tokio::test]
+async fn create_scope_job_only_pick_is_invalid_candidate_and_drafts_nothing() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    insert_user(&e.owner, "u-admin", f.tenant, "tenant_admin").await;
+    let tok = person("u-admin", &[]);
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&tok),
+            json!({"title": "create-only-job", "scope": "create"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let session_id: Uuid = b["id"].as_str().unwrap().parse().unwrap();
+    let (s, b) = send(
+        &e.app,
+        req(
+            "POST",
+            &format!("/api/authoring/sessions/{session_id}/proposals"),
+            Some(&tok),
+            json!({"job": f.job.job_key}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("invalid_candidate"), "{b}");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authoring_proposal WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0, "no proposal row is created for a refused pick");
 }
 
 fn artifact_with_passages(

@@ -328,6 +328,7 @@ pub(crate) struct BindInput {
 
 /// Normalise and validate a bind input: the store binding (absent = keep, `null` = unbind, string = bind) and the
 /// checked pack pins (absent = keep, `[]` = none). Shared by the route and the authoring proposal accept.
+#[allow(clippy::type_complexity)]
 pub(crate) fn parse_bind_input(
     input: BindInput,
 ) -> ApiResult<(Option<Option<String>>, Option<Vec<String>>)> {

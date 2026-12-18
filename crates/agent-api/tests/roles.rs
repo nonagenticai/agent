@@ -1645,13 +1645,30 @@ async fn plain_member_reads_authoring_get_routes_and_is_403_on_authoring_writes(
             .is_some_and(|xs| xs.iter().any(|x| x["id"] == json!(sid.to_string()))),
         "the member lists the tenant's session: {b}"
     );
-    for uri in [
-        format!("/api/authoring/sessions/{sid}"),
-        format!("/api/authoring/sessions/{sid}/questions"),
-    ] {
-        let (s, b) = send(&e.app, get(&uri, Some(&member))).await;
-        assert_eq!(s, StatusCode::OK, "{uri}: {b}");
-    }
+    let (s, b) = send(
+        &e.app,
+        get(&format!("/api/authoring/sessions/{sid}"), Some(&member)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["session"]["id"],
+        json!(sid.to_string()),
+        "the member reads the session: {b}"
+    );
+    let (s, b) = send(
+        &e.app,
+        get(
+            &format!("/api/authoring/sessions/{sid}/questions"),
+            Some(&member),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(
+        b["questions"].is_array(),
+        "the member reads the questions list: {b}"
+    );
 
     // Every authoring write refuses the member with the §R.1 role.
     let writes: [(&str, String, Value); 7] = [

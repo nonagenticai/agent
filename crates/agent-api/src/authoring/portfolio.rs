@@ -18,9 +18,10 @@
 //!   (`kinds::leaf_set` + `coverage::leaf_languages`): a required kind is unbound when neither its
 //!   own row nor a `*|<kind>` wildcard row resolves it — a tenant leaf that exists (and is fed for
 //!   `tenant_data` kinds), or, unless `tenant_data`, a pinned pack with live leaves.
-//! - best-effort evidence: case volume (`agent_case`), gate questions, toolset narrowings,
+//! - evidence counters: case volume (`agent_case`), gate questions, toolset narrowings,
 //!   procedure versions, channel bindings (`connector_bindings`); a count query that fails
-//!   degrades to 0.
+//!   propagates the error (never degrades to 0) so a failed transaction cannot poison the
+//!   recommendation upsert.
 //! - deterministic signals only; no network and no LLM call.
 use std::collections::BTreeSet;
 

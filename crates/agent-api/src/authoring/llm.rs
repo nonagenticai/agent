@@ -73,7 +73,7 @@ pub struct PendingLlm {
     key: String,
     /// True for the platform-owned tenant's internal provider (config, no provider row): called
     /// on a platform client (no netguard) with the inference-router identity headers.
-    internal: bool,
+    is_internal: bool,
     effective_tenant: Option<Uuid>,
     actor: Option<Uuid>,
 }
@@ -92,7 +92,7 @@ impl PendingLlm {
     /// on a platform client carrying the inference-router identity headers). Netguard refusal → 503
     /// `unavailable`.
     pub async fn finish(self, st: &AppState, tenant: Uuid) -> ApiResult<AuthoringLlm> {
-        let http = if self.internal {
+        let http = if self.is_internal {
             llm::platform_client(
                 st.cfg.generator.draft_timeout,
                 self.effective_tenant,
@@ -142,7 +142,7 @@ impl AuthoringLlm {
             if r.kind != Kind::Openai {
                 return Err(provider_missing());
             }
-            let internal = r.provider_id.is_none();
+            let is_internal = r.provider_id.is_none();
             return Ok(PendingLlm {
                 provider_id: r
                     .provider_id
@@ -152,7 +152,7 @@ impl AuthoringLlm {
                 funding: r.funding.to_owned(),
                 base_url: r.base_url,
                 key: r.key.map(|k| k.expose().to_owned()).unwrap_or_default(),
-                internal,
+                is_internal,
                 effective_tenant: r.effective_tenant,
                 actor: r.actor,
             });
@@ -183,7 +183,7 @@ impl AuthoringLlm {
             funding: r.funding.to_owned(),
             base_url: r.base_url.clone(),
             key: key.expose().to_owned(),
-            internal: false,
+            is_internal: false,
             effective_tenant: None,
             actor: None,
         })

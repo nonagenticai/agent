@@ -186,6 +186,7 @@ async fn gather(
                 .any(|(l, v)| l == &t.layer && *v == t.version)
         })
         .collect();
+    #[allow(clippy::type_complexity)]
     let prior_row: Option<(String, Vec<String>, Option<String>, Vec<String>)> =
         sqlx::query_as::<_, (String, Vec<String>, Option<String>, Vec<String>)>(
             "SELECT industry, departments, region, languages FROM tenants WHERE id = $1",

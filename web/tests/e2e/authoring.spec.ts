@@ -4,7 +4,8 @@
 // blocking question, picks the candidate to draft the job proposal, waives the question, accepts the
 // proposal (the job is created through the ordinary handler) and runs the read-only portfolio analysis.
 // Nothing in the browser is mocked; the model is the fake LLM's deterministic authoring script
-// (scripts/local/kc-fake-llm.mjs). No ids are typed by the admin (owner KYC ruling 2026-10-26).
+// (scripts/local/kc-fake-llm.mjs). No customer lookup ids, emails or order numbers are typed (owner KYC ruling
+// 2026-10-26); the review message names the job by the admin's own job key — a config slug the admin just created.
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';

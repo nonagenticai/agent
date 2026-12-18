@@ -1,5 +1,5 @@
 <script lang="ts">
-	// T5 Usage: what this tenant's agents consumed, what drove it and who pays for the compute. Turns and LLM tokens
+	// T5 Usage: what this tenant's agents consumed, what drove it and who pays for the compute. Turns and conversation
 	// come from usage_ledger (one row per qualifier call, 03 §metering) with the funding split local_gpu /
 	// platform_external / tenant_byo. Counts, not money (K52). D56: generator runs and job authoring are not a separate
 	// bill — their tokens are this tenant's usage (activities `generator` / `authoring`) on the same funding lanes,
@@ -102,7 +102,7 @@
 				note={`${day(r.from)} → ${day(r.to)}`}
 			/>
 			<Kpi
-				label="LLM tokens"
+				label="Conversation tokens"
 				value={fmt.k(r.totals.tokens)}
 				delta={delta(r.totals.tokens, r.previous?.tokens)}
 				note={`${fmt.n(r.totals.tokens)} conversation-turn tokens`}

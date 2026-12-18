@@ -57,14 +57,21 @@ const noSideScroll = (page: Page) =>
 const scored = (n: number) => new RegExp(`of ${n * MODES} scored \\(${n} questions × ${MODES} modes\\)$`);
 
 async function openEval(page: Page) {
+	// Decide the tree picker before opening the page: with more than one root store (the authoring
+	// assistant's session store is a second root once authoring.spec.ts has run in the shared journey)
+	// the eval shows a store-tree picker. Deciding from the API removes the reactivity race.
+	const api = await Api.as('admin');
+	const r = await api.get('/api/knowledge/stores');
+	await api.dispose();
+	expect(r.status, JSON.stringify(r.body).slice(0, 300)).toBe(200);
+	const roots = (r.body as { items: { parent_id: string | null }[] }).items.filter((s) => !s.parent_id);
 	const stores = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/knowledge/stores');
 	await signIn(page, 'admin', '/admin/knowledge/eval');
 	await stores;
 	await expect(page.getByTestId('ev-questions')).toContainText(SET[0]!.query);
-	// With more than one store tree (the authoring assistant's session store is a second root once
-	// authoring.spec.ts has run in the shared journey) the eval asks which tree to evaluate.
-	const tree = page.getByRole('combobox', { name: 'Store tree to evaluate' });
-	if (await tree.count()) {
+	if (roots.length > 1) {
+		const tree = page.getByRole('combobox', { name: 'Store tree to evaluate' });
+		await expect(tree).toBeVisible();
 		await tree.click();
 		await page
 			.getByRole('option', { name: /ps-shipping/ })

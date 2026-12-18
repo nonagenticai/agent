@@ -106,8 +106,7 @@ async fn start(
     let scope = Scope::parse(&input.scope).ok_or_else(|| {
         ApiError::Unprocessable("invalid_input", "scope is platform or tenant.".into())
     })?;
-    if input.description.chars().count() > 4000 || !crate::routes::jobs::valid_key(input.job.trim())
-    {
+    if input.description.chars().count() > 4000 || !is_slug(input.job.trim()) {
         return Err(ApiError::Unprocessable(
             "invalid_input",
             "Use a job slug and a description of at most 4000 characters.".into(),
@@ -265,7 +264,7 @@ pub(crate) async fn start_tenant_run_tx(
     input: TenantRunStart<'_>,
 ) -> ApiResult<Value> {
     let job_key = input.job.trim();
-    if input.description.chars().count() > 4000 || !crate::routes::jobs::valid_key(job_key) {
+    if input.description.chars().count() > 4000 || !is_slug(job_key) {
         return Err(ApiError::Unprocessable(
             "invalid_input",
             "Use a job slug and a description of at most 4000 characters.".into(),

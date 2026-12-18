@@ -86,7 +86,8 @@ pub const TOOL_CATALOGUE: &str = "Offered tools (call via tool_calls: {\"tool\":
 /// assistant turn and return it. `admin_turn_id`/`admin_text` identify the just-persisted admin
 /// message this turn answers (no read of "the latest admin turn", so concurrent sends cannot
 /// cross-answer each other). `turn_token` is the session's turn-slot lease token; the lease is
-/// refreshed in a short transaction before every model call so a long turn keeps its claim.
+/// refreshed in a short transaction before every model call and every tool call so a long turn
+/// keeps its claim.
 pub async fn run_turn(
     db: &PgPool,
     st: &AppState,
@@ -335,13 +336,9 @@ pub async fn run_turn(
         if calls.is_empty() {
             break;
         }
-        // Refresh the lease before the tool batch too: classify / draft tools make their own model
-        // calls, so the gap between two chat_raw heartbeats can otherwise exceed the takeover window.
-        {
-            let mut htx = t.begin(db).await?;
-            store::touch_turn(&mut htx, session_id, turn_token).await?;
-            htx.commit().await?;
-        }
+        // Each tool call refreshes the lease below: classify / draft tools make their own model
+        // calls (with retries), so several sequential tools can otherwise exceed the 5-minute
+        // takeover window between two chat_raw heartbeats.
         for entry in calls {
             let tool = entry
                 .get("tool")
@@ -360,6 +357,14 @@ pub async fn run_turn(
                 continue;
             }
             tool_budget -= 1;
+            // Refresh the turn-slot lease before each tool call in a short transaction (never held
+            // across the tool's own model calls). A lost lease propagates so the caller notices
+            // the takeover.
+            {
+                let mut htx = t.begin(db).await?;
+                store::touch_turn(&mut htx, session_id, turn_token).await?;
+                htx.commit().await?;
+            }
             let (record, result) = execute_tool(
                 db,
                 st,
@@ -562,7 +567,7 @@ async fn persist_question(
     // Truncate before dedupe so the `seen` key is exactly what is stored (the DB column caps at
     // MAX_PROMPT; an untruncated key would let a >MAX_PROMPT prompt be re-inserted every turn).
     let prompt = session::truncate_chars(prompt.trim(), session::MAX_PROMPT);
-    if prompt.is_empty() || !seen.insert(prompt.clone()) {
+    if prompt.is_empty() || seen.contains(&prompt) {
         return Ok(None);
     }
     let field = session::truncate_chars(field.trim(), session::MAX_FIELD);
@@ -570,6 +575,9 @@ async fn persist_question(
     store::touch_turn(&mut tx, session_id, turn_token).await?;
     let question = store::insert_question(&mut tx, session_id, &field, &prompt, blocking).await?;
     tx.commit().await?;
+    // Mark the prompt seen only after the insert commits: a failed transaction leaves it unmarked
+    // so a later round can still record the question.
+    seen.insert(prompt);
     Ok(Some(question))
 }
 
@@ -999,6 +1007,7 @@ async fn answer_question(
 
 async fn read_profile(db: &PgPool, t: &TenantCtx) -> ApiResult<Value> {
     let mut tx = t.begin(db).await?;
+    #[allow(clippy::type_complexity)]
     let row: Option<(String, Vec<String>, Option<String>, Vec<String>, String)> = sqlx::query_as(
         "SELECT industry, departments, region, languages, description FROM tenants WHERE id = $1",
     )

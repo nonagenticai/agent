@@ -10,7 +10,8 @@ export type AuthoringScope = 'create' | 'review';
 export type AuthoringTurnRole = 'admin' | 'assistant';
 /** `authoring_question.state`. */
 export type AuthoringQuestionState = 'asked' | 'answered' | 'waived';
-/** `authoring_artifact.state`: ingesting/stored are inline documents; queued waits for an OCR/vision/transcribe slot. */
+/** `authoring_artifact.state`: ingesting/stored are inline documents; queued is a metadata-only terminal record
+ * (bytes are not kept; no promotion path). */
 export type AuthoringArtifactState = 'ingesting' | 'stored' | 'queued' | 'failed';
 /** `authoring_proposal.state`. */
 export type AuthoringProposalState = 'open' | 'accepted' | 'dismissed';
@@ -181,7 +182,8 @@ export interface AuthoringSuggestion {
 export interface DraftAuthoringProposalInput {
 	industry?: string;
 	department?: string;
-	/** Job key a `review`-scope session targets (also accepted in a create session). */
+	/** Job key a `review`-scope session targets (required in review scope; ignored in create scope — the engine
+	 * tool can target existing jobs). */
 	job?: string;
 }
 

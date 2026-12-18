@@ -536,6 +536,7 @@ async fn ja_files_3_document_instructions_are_not_followed() {
 
     // The one successful model call was metered: exactly one job-less authoring usage_event row on
     // this session's conversation, attributed to the acting admin — nothing else was written.
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(
         String,
         String,
@@ -818,6 +819,7 @@ async fn classify_unusable_answers_invented_only_and_metering() {
         "the call is metered before the missing-content failure"
     );
 
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(String, String, Option<Uuid>, Option<String>, i64, i64)> = sqlx::query_as(
         "SELECT source, \"use\", job_id, conversation_id, tokens_in, tokens_out \
          FROM usage_event WHERE tenant_id = $1",

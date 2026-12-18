@@ -69,24 +69,27 @@ async fn draft_proposal_route(
             ));
         }
         let (industry, department) = if industry.is_empty() && department.is_empty() {
-            if let Some(job_key) = job_arg.as_deref() {
+            match (session.scope.as_str(), job_arg.as_deref()) {
                 // A review pick may name only the job: the pair is the job's current selection.
-                let options = crate::release::compile::db_options(&mut tx).await?;
-                match review_pair(&mut tx, job_key, &options).await? {
-                    Some(pair) => pair,
-                    None => {
-                        return Err(ApiError::Unprocessable(
-                            "invalid_candidate",
-                            "industry and department are required (the job has no current selection)."
-                                .into(),
-                        ));
+                ("review", Some(job_key)) => {
+                    let options = crate::release::compile::db_options(&mut tx).await?;
+                    match review_pair(&mut tx, job_key, &options).await? {
+                        Some(pair) => pair,
+                        None => {
+                            return Err(ApiError::Unprocessable(
+                                "invalid_candidate",
+                                "industry and department are required (the job has no current selection)."
+                                    .into(),
+                            ));
+                        }
                     }
                 }
-            } else {
-                return Err(ApiError::Unprocessable(
-                    "invalid_candidate",
-                    "industry and department are required.".into(),
-                ));
+                _ => {
+                    return Err(ApiError::Unprocessable(
+                        "invalid_candidate",
+                        "industry and department are required.".into(),
+                    ));
+                }
             }
         } else if industry.is_empty() || department.is_empty() {
             return Err(ApiError::Unprocessable(
@@ -254,7 +257,7 @@ async fn draft_route_inner(
         let hit = selections
             .iter()
             .position(|p| p.payload.get("job_key").and_then(Value::as_str) == Some(job_key));
-        hit.or_else(|| if selections.len() == 1 { Some(0) } else { None })
+        hit.or(if selections.len() == 1 { Some(0) } else { None })
             .map(|i| selections.swap_remove(i))
     } else {
         None
@@ -269,8 +272,20 @@ async fn draft_route_inner(
             open.retain(|p| p.state == "open");
             if job.is_none() {
                 open.iter()
-                    .find(|p| p.kind == "selection")
-                    .or_else(|| open.first())
+                    .find(|p| {
+                        p.kind == "create_job"
+                            && p.payload.get("selection").is_some_and(|sel| {
+                                sel.get("industry").and_then(Value::as_str)
+                                    == Some(industry.as_str())
+                                    && sel
+                                        .get("departments")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|ds| {
+                                            ds.iter()
+                                                .any(|d| d.as_str() == Some(department.as_str()))
+                                        })
+                            })
+                    })
                     .cloned()
                     .ok_or_else(|| {
                         ApiError::Conflict(

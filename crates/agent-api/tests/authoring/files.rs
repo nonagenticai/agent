@@ -427,7 +427,7 @@ async fn ja_files_2_mp3_queued_not_ingested() {
         ),
     )
     .await;
-    assert!(s.is_success(), "message: {s}: {b}");
+    assert_eq!(s, StatusCode::OK, "message: {s}: {b}");
     // the assistant reply is persisted on its turn: it says the file is queued and names it
     let turn: Option<String> = sqlx::query_scalar(
         "SELECT text FROM authoring_turn WHERE session_id = $1 AND role = 'assistant' \

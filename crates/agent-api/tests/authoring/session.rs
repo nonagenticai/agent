@@ -3212,6 +3212,19 @@ async fn session_and_message_validation_errors() {
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error"]["code"], json!("invalid_title"), "{b}");
+    // title containing a NUL byte -> 422 invalid_title (never a 500)
+    let (s, b) = common::send(
+        &w.app,
+        common::json(
+            "POST",
+            "/api/authoring/sessions",
+            Some(&w.admin),
+            json!({"title": "bad\u{0000}title"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("invalid_title"), "{b}");
     // defaults: empty title, create scope
     let (s, b) = common::send(
         &w.app,
@@ -3249,6 +3262,19 @@ async fn session_and_message_validation_errors() {
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error"]["code"], json!("message_too_long"), "{b}");
+    // message text containing a NUL byte -> 422 invalid_message (never a 500)
+    let (s, b) = common::send(
+        &w.app,
+        common::json(
+            "POST",
+            &format!("/api/authoring/sessions/{id}/messages"),
+            Some(&w.admin),
+            json!({"text": "bad\u{0000}text"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], json!("invalid_message"), "{b}");
     // message body unknown field -> 400
     let (s, b) = common::send(
         &w.app,

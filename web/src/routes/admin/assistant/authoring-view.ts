@@ -296,6 +296,9 @@ export function acceptRole(kind: string): Role | null {
 	return PROPOSAL_ACCEPT_ROLE[kind] ?? null;
 }
 
+/** Every role that owns accepting at least one proposal kind (`tenant_admin` covers every kind). */
+export const ACCEPT_ANY_ROLES: readonly Role[] = [...new Set(Object.values(PROPOSAL_ACCEPT_ROLE))];
+
 /** One persisted tool call record of an assistant turn, read safely. */
 export interface ToolCallItem {
 	tool: string;

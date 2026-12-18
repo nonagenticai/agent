@@ -6,6 +6,7 @@ import { httpAuthoring } from '../../src/lib/api/http/authoring';
 import type { Req } from '../../src/lib/api/http-client';
 import type { SseEvent } from '../../src/lib/api/sse';
 import {
+	ACCEPT_ANY_ROLES,
 	PROPOSAL_ACCEPT_ROLE,
 	QUEUED_NOTICE,
 	acceptRole,
@@ -392,6 +393,7 @@ describe('authoring proposal payload helpers', () => {
 		expect(acceptRole('knowledge_kind')).toBe('job_designer');
 		expect(acceptRole('journey_draft')).toBe('job_designer');
 		expect(acceptRole('other')).toBeNull();
+		expect([...ACCEPT_ANY_ROLES].sort()).toEqual(['job_designer', 'release_manager', 'tenant_admin']);
 	});
 
 	it('reads persisted tool calls, attachment names, journey runs and open create-job matches safely', () => {

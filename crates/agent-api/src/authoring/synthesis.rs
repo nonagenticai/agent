@@ -988,14 +988,21 @@ async fn draft_proposal_inner(
     let target: Option<TargetJob> = match target_job {
         Some(key) => {
             let mut tx = t.begin(db).await?;
-            let row: Option<(Uuid, String, String, Value, Option<String>, Option<i32>)> =
-                sqlx::query_as(
-                    "SELECT id, key, label, pins, template_layer, template_version \
+            #[allow(clippy::type_complexity)]
+            let row: Option<(
+                Uuid,
+                String,
+                String,
+                Value,
+                Option<String>,
+                Option<i32>,
+            )> = sqlx::query_as(
+                "SELECT id, key, label, pins, template_layer, template_version \
                        FROM jobs WHERE key = $1 AND status <> 'archived'",
-                )
-                .bind(key)
-                .fetch_optional(&mut *tx)
-                .await?;
+            )
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
             tx.commit().await?;
             let (id, key, label, pins_raw, template_layer, template_version) =
                 row.ok_or_else(|| {
@@ -1313,8 +1320,11 @@ async fn draft_proposal_inner(
                 }
                 // RM8: only an actionable binding is drafted — non-empty template packs, or a tenant-data
                 // kind bound to the session's leaf store
-                let has_binding =
-                    !seed.packs.is_empty() || (seed.tenant_data && leaf_path.is_some());
+                let has_binding = if seed.tenant_data {
+                    leaf_path.is_some()
+                } else {
+                    !seed.packs.is_empty()
+                };
                 if !has_binding {
                     continue;
                 }
@@ -1426,10 +1436,13 @@ async fn draft_proposal_inner(
                 if !request.trim().is_empty() {
                     parts.push(request.trim().to_string());
                 }
+                // Document-derived quotes (passages/artifacts) are untrusted: keep them out of the
+                // generator instruction text (the stored evidence payload still carries them).
                 for ev in chosen
                     .evidence
                     .iter()
                     .chain(artifact_evidence.iter())
+                    .filter(|ev| ev.kind != "passage" && ev.kind != "artifact")
                     .take(6)
                 {
                     let quote = crate::authoring::session::truncate_chars(ev.quote.trim(), 200);

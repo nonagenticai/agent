@@ -44,6 +44,7 @@
 	import Icon from '$lib/ui/Icon.svelte';
 	import Select from '$lib/ui/Select.svelte';
 	import {
+		ACCEPT_ANY_ROLES,
 		QUEUED_NOTICE,
 		acceptRole,
 		artifactVariant,
@@ -108,7 +109,9 @@
 	let sendingBy = $state<Record<string, boolean>>({});
 	const sendingId = $derived(selectedId !== null && sendingBy[selectedId] === true ? selectedId : null);
 	const sending = $derived(sendingId !== null);
-	let chips = $state<UploadChip[]>([]);
+	// per-session draft attachment chips: switching sessions neither drops a session's uploads nor shows another's
+	let chipsBy = $state<Record<string, UploadChip[]>>({});
+	const chips = $derived(selectedId !== null ? (chipsBy[selectedId] ?? []) : []);
 	let uploadNotice = $state('');
 	// per-session in-flight uploads: switching sessions neither blocks the new composer nor loses the count
 	let uploadsBy = $state<Record<string, number>>({});
@@ -130,6 +133,7 @@
 	let recError = $state<string | null>(null);
 
 	const canAdmin = $derived(canTenantAdmin(session));
+	const canAcceptAny = $derived(canWriteAny(session, ACCEPT_ANY_ROLES));
 	const adminHint = $derived(canAdmin ? undefined : writeHint('tenant_admin'));
 
 	const titleText = $derived(view?.session.title || 'Untitled session');
@@ -346,14 +350,11 @@
 		viewError = null;
 		viewLoading = false;
 		answers = {};
-		chips = [];
 		uploadNotice = '';
 		draft = '';
 		jobSummaries = {};
 		journeyRuns = {};
 		proposalErrors = {};
-		recs = null;
-		recError = null;
 		busyQuestion = null;
 		busyProposal = null;
 		picking = null;
@@ -416,11 +417,14 @@
 		uploadNotice = '';
 		ingestTimedOut = false;
 		stopIngestPoll();
-		const mine: UploadChip[] = [];
-		for (const file of picked) {
-			chips.push({ key: crypto.randomUUID(), name: file.name, state: 'uploading' });
-			mine.push(chips[chips.length - 1]!);
-		}
+		const added: UploadChip[] = picked.map((file) => ({
+			key: crypto.randomUUID(),
+			name: file.name,
+			state: 'uploading',
+		}));
+		chipsBy = { ...chipsBy, [id]: [...(chipsBy[id] ?? []), ...added] };
+		// read back through the state proxy so later mutations (artifact/state) stay reactive
+		const mine = chipsBy[id]!.slice(-added.length);
 		uploadsBy = { ...uploadsBy, [id]: (uploadsBy[id] ?? 0) + 1 };
 		try {
 			const r = await api().uploadAuthoringAttachments(id, picked);
@@ -474,9 +478,12 @@
 	}
 
 	function dropChip(key: string) {
-		const chip = chips.find((c) => c.key === key);
+		const id = selectedId;
+		if (!id) return;
+		const list = chipsBy[id] ?? [];
+		const chip = list.find((c) => c.key === key);
 		if (!chip || chip.state === 'uploading') return;
-		chips = chips.filter((c) => c.key !== key);
+		chipsBy = { ...chipsBy, [id]: list.filter((c) => c.key !== key) };
 	}
 
 	async function sendMessage(e?: SubmitEvent) {
@@ -498,7 +505,7 @@
 			if (box.v) {
 				if (applySessionView(id, box.v.session)) {
 					draft = '';
-					chips = [];
+					chipsBy = { ...chipsBy, [id]: [] };
 					uploadNotice = '';
 				}
 			} else if (selectedId === id) {
@@ -647,7 +654,7 @@
 </PageHead>
 
 {#if !canAdmin}
-	<Callout kind="info" title="Read only">
+	<Callout kind="info" title={canAcceptAny ? 'Limited access' : 'Read only'}>
 		<span>
 			Reading sessions, transcripts, questions and proposals is open to tenant members. {writeHint(
 				'tenant_admin',
@@ -760,7 +767,15 @@
 					{#if viewLoading}<span class="muted small">Refreshing…</span>{/if}
 				{/snippet}
 
-				<div class="transcript" bind:this={feedEl} data-testid="authoring-transcript">
+				<div
+					class="transcript"
+					bind:this={feedEl}
+					data-testid="authoring-transcript"
+					role="log"
+					aria-live="polite"
+					aria-relevant="additions text"
+					aria-label="Conversation"
+				>
 					{#if turns.length === 0}
 						<div class="empty">
 							No messages yet. Describe the business and upload the documents you already have.
@@ -909,7 +924,7 @@
 												<Chip
 													text="queued"
 													variant="warn"
-													title="Audio/video waits for an OCR/vision/transcribe slot"
+													title="Audio/video is recorded as queued only — bytes are not stored or ingested yet"
 												/>
 											{:else}
 												<Chip text={a.state} variant={artifactVariant(a.state)} />
@@ -1085,7 +1100,7 @@
 
 				<Card
 					title="Proposals"
-					sub="Suggested configurations and the provenance of every field. Accepting writes through the ordinary handler."
+					sub="Suggested configurations and the provenance of every field. Accepting applies through the ordinary handler (or starts a generator run for a journey draft)."
 				>
 					{#if proposals.length === 0}
 						<div class="empty">No proposals yet.</div>

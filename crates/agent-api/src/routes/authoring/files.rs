@@ -131,40 +131,38 @@ async fn ensure_leaf_store(
                 .fetch_one(&mut *tx)
                 .await?;
             let hex = session.id.simple().to_string();
-            let mut key = String::new();
+            // Atomic candidate allocation: two sessions in the same UUIDv7 timestamp window can
+            // pick the same key, so each candidate is inserted with ON CONFLICT DO NOTHING and
+            // only the winning insert proceeds.
+            let mut allocated: Option<(Uuid, String)> = None;
             for n in [8usize, 16, 32] {
                 let candidate = format!("authoring_{}", &hex[..n.min(hex.len())]);
-                let taken: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM knowledge_store WHERE key = $1)",
+                let id = Uuid::new_v4();
+                let inserted: Option<Uuid> = sqlx::query_scalar(
+                    "INSERT INTO knowledge_store (id, key, label, parent_id, kind, region, updated_by) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                     ON CONFLICT (tenant_id, key) DO NOTHING RETURNING id",
                 )
+                .bind(id)
                 .bind(&candidate)
-                .fetch_one(&mut *tx)
+                .bind("Authoring files")
+                .bind(None::<Uuid>)
+                .bind("leaf")
+                .bind(&region)
+                .bind(&t.caller.sub)
+                .fetch_optional(&mut *tx)
                 .await?;
-                if !taken {
-                    key = candidate;
+                if inserted.is_some() {
+                    allocated = Some((id, candidate));
                     break;
                 }
             }
-            if key.is_empty() {
+            let Some((id, key)) = allocated else {
                 return Err(ApiError::Conflict(
                     "store_exists",
                     "Could not allocate a store key for this session.".into(),
                 ));
-            }
-            let id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO knowledge_store (id, key, label, parent_id, kind, region, updated_by) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(id)
-            .bind(&key)
-            .bind("Authoring files")
-            .bind(None::<Uuid>)
-            .bind("leaf")
-            .bind(&region)
-            .bind(&t.caller.sub)
-            .execute(&mut *tx)
-            .await?;
+            };
             stores::enqueue_ensure(&mut tx, t.tenant, id, &key, &t.actor()).await?;
             store::set_session_leaf_store(&mut tx, session_id, id).await?;
             id

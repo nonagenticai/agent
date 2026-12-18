@@ -49,6 +49,12 @@ pub fn validate_create(body: CreateSession) -> ApiResult<NewSession> {
         ));
     }
     let title = body.title.unwrap_or_default().trim().to_string();
+    if title.contains('\0') {
+        return Err(ApiError::Unprocessable(
+            "invalid_title",
+            "A session title may not contain NUL.".into(),
+        ));
+    }
     if title.chars().count() > MAX_TITLE {
         return Err(ApiError::Unprocessable(
             "invalid_title",
@@ -72,6 +78,12 @@ pub fn validate_message(text: &str, has_attachments: bool) -> ApiResult<String> 
         }
         return Ok(String::new());
     }
+    if text.contains('\0') {
+        return Err(ApiError::Unprocessable(
+            "invalid_message",
+            "A message may not contain NUL.".into(),
+        ));
+    }
     if text.chars().count() > MAX_MESSAGE {
         return Err(ApiError::Unprocessable(
             "message_too_long",
@@ -92,6 +104,12 @@ pub fn validate_answer(body: AnswerQuestion) -> ApiResult<(bool, Option<String>)
         return Err(ApiError::Unprocessable(
             "answer_required",
             "An answer is required, or waive the question.".into(),
+        ));
+    }
+    if answer.contains('\0') {
+        return Err(ApiError::Unprocessable(
+            "invalid_answer",
+            "An answer may not contain NUL.".into(),
         ));
     }
     if answer.chars().count() > MAX_ANSWER {
