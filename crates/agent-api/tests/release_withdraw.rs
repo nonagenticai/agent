@@ -241,6 +241,20 @@ struct Counts {
     cache: i64,
 }
 
+/// A base context space key of the draft bundle that can be hidden (not `required: true`).
+async fn base_space(e: &TestEnv, f: &ContractJob, tok: &str) -> String {
+    let (s, b) = send(&e.app, get(&uri(f, "context_space"), Some(tok))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    b["base"]
+        .as_array()
+        .expect("base")
+        .iter()
+        .find(|i| i["required"] != json!(true))
+        .and_then(|i| i["key"].as_str())
+        .expect("a base context space")
+        .to_string()
+}
+
 async fn counts(e: &TestEnv, f: &ContractJob) -> Counts {
     Counts {
         releases: count(e, "SELECT count(*) FROM job_release WHERE job_id = $1", f).await,
@@ -267,7 +281,7 @@ async fn counts(e: &TestEnv, f: &ContractJob) -> Counts {
 async fn preview_conflicts_projects_upgrade_conflicts_and_writes_nothing() {
     let (e, f, tok) = setup_b5().await;
     let at = put_target(&e, &f, &tok).await;
-    let space = "retail:faq:shipping";
+    let space = base_space(&e, &f, &tok).await;
 
     // the tenant refines a base context space (an override with its old base hash)
     let path = uri(&f, &format!("context-spaces/{space}"));

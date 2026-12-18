@@ -84,6 +84,11 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/releases/{id}/apply",
         "release_manager",
     ),
+    (
+        "POST",
+        "/api/jobs/{job}/releases/{id}/withdraw",
+        "release_manager",
+    ),
     // D130: publish / unpublish a customer channel (tenant_admin holds release_manager, D127)
     (
         "POST",
@@ -862,6 +867,8 @@ const DRY_RUN: &[(&str, &str)] = &[
     ("POST", "/api/jobs/{job}/gates/evaluate"),
     // B8 T9a: the generator's cost estimate (member; reads usage, stores nothing)
     ("POST", "/api/generator/runs/estimate"),
+    // B2 T13 preview: the conflicts an upgrade adoption would raise (member; reads the draft, writes nothing)
+    ("POST", "/api/jobs/{job}/releases/preview-conflicts"),
 ];
 
 async fn setup() -> (TestEnv, Upstream, Uuid) {
