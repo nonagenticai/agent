@@ -15,7 +15,7 @@ generator run).
 
 | Slice | Scope |
 |---|---|
-| S0 | Contract wave: docs, migration 0287, shared types/store, route + test skeleton, registrations |
+| S0 | Contract wave: docs, migration 0287 (created as 0285; renumbered on the Session 6 merge), shared types/store, route + test skeleton, registrations |
 | S1 | Sessions, chat turns, questions/waive, bounded tool loop, metering |
 | S2 | Chat file upload: 21 inline doc/image types, 7 media types queued, lazy passages |
 | S3 | Industry/department classification with layer keys, axis values and evidence |
@@ -26,6 +26,17 @@ generator run).
 Migrations: 0287 (job authoring assistant, S0), 0288 (Session 8 hardening), 0289 (Session 10:
 proposal `result`, `authoring_session.turn_token`, wider `target_kind`). The family is 0287 + 0288 +
 0289; check `git fetch origin main` before push and renumber if origin/main took any of those numbers.
+Push-time state (Session 12): main's latest is `0286`; open PRs #161 and #162 add `0287_*`, #167 adds
+`0289_*`. If any of those numbers are taken on main at push, renumber the three lane migrations to the
+next free consecutive numbers preserving order and update: migration file headers (lines 1–11 of each
+file), `B4_HIGH` (array length 22 and values `287, 288, 289`) + comments in
+`crates/agent-api/tests/b4/migration_order.rs`, comments naming 0287/0288/0289 in
+`crates/agent-api/src/authoring/{mod,store,types,session}.rs`,
+`crates/agent-api/src/usage/{emit,report}.rs`,
+`crates/agent-api/tests/{roles.rs,b4/usage.rs,common/classes.rs}`, and current-state references in
+DESIGN/README. `0287` bytes were edited in Session 1 (local only, `ledger_id uuid → bigint`) and its
+header renamed `0285 → 0287` at the Session 6 merge; `0288` and `0289` have single-add history. No
+production or pre-prod DB has applied 0287–0289.
 
 ## Delivery state
 
@@ -57,8 +68,8 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   **Session 2's one local compile succeeded** (library + `all` test binary, fresh Postgres 19 +
   Redis): `authoring` filter **40 passed, 2 failed, 2638 filtered out**. Both failures are
   test-assertion mismatches, not implementation defects:
-  `classify.rs:352` expects `"never instructions"` across a line break in the prompt;
-  `session.rs:1139` expects `"TOOL RESULT for create_job"` where the engine now correctly labels an
+  `classify.rs` (at the Session 2 tree) expects `"never instructions"` across a line break in the prompt;
+  `session.rs` (at the Session 2 tree) expects `"TOOL RESULT for create_job"` where the engine now correctly labels an
   unknown tool `"TOOL RESULT for unknown"`. Details and fixes in DESIGN.md §8. Nothing else red.
   Web checks re-run green (454/454); static gate green (sqlcheck 4261 prepared / 0 failed).
 - 2026-12-18 Session 3: fixed only the two test assertions (whitespace-normalised prompt match in
@@ -184,9 +195,10 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   library compiled; the one-line fix landed after the compile and was **UNCOMPILED/UNRUN** in Session 10.
   No frozen bins in Session 10 (last frozen bins `target/local/bins-ja-a910116f`, Rust tree at
   `a910116f`); no live e2e. Session 11 (below) compiled and validated this HEAD.
-- 2026-12-18 Session 11 (HEAD `e4b4fd07` on `lane/job-authoring-assistant`, local only; `origin/main`
-  `c98f2589`, 0 behind; nothing pushed): commits `74fe7822` (pre-compile fixes) and `e4b4fd07`
-  (test-fixture fixes after the compile). Rust: nullable `job_target.updated_at` baseline (`null`,
+- 2026-12-18 Session 11 (HEAD `30abf39b`, code HEAD `e4b4fd07`, compiled at `74fe7822` on
+  `lane/job-authoring-assistant`, local only; `origin/main` `c98f2589`, 0 behind; nothing pushed):
+  commits `74fe7822` (pre-compile fixes), `e4b4fd07` (test-fixture fixes after the compile) and
+  `30abf39b` (evidence, BDD scenarios, doc corrections, Session 12 handoff). Rust: nullable `job_target.updated_at` baseline (`null`,
   RFC3339 or `{"present":true,"at":null}`, `same_instant`, 409 `selection_changed`); `template_default`
   / `template_default_pinned` propagate DB errors; open-proposal dedupe in `draft_proposal` (newly
   inserted only, duplicates don't consume the 3-per-draft cap); turn-lease checks inside the synthesis
@@ -205,7 +217,7 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   5m01s) → frozen `target/local/bins-ja-74fe7822` (`SOURCE_SHA=74fe7822`, 5 bins + `all-tests`). From
   the frozen binary on fresh Postgres 19 + Redis: `authoring --test-threads=4` **130 passed, 3 failed,
   0 ignored, 2647 filtered out** (117.03 s); the 3 failures were test-side fixtures fixed after the
-  compile in `e4b4fd07` (**uncompiled/unrun**): `read_knowledge_query_matches_like_metacharacters_literally`
+  compile in `e4b4fd07` (compiled and passed at `a7c01e8d` in Session 12): `read_knowledge_query_matches_like_metacharacters_literally`
   (uppercase control key), `ja_write_existing_job_selection_proposal_and_accept` and
   `selection_accept_refuses_stale_baseline` (NULL fixture `updated_at`). E1/E2 and the new Session 11
   tests passed. Regression filters `roles` 29, `migration_order` 15, `schema` 107, `design_antidrift` 3,
@@ -213,11 +225,66 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
   **243 passed, 0 failed**. Live e2e on the frozen bins, fresh journey (e2e instance reset): **SMOKE
   PASSED 7/7**, **authoring.spec.ts 1 passed (5.0 s)**, 0 console errors; full `--project=desktop` run
   **49 passed, 2 failed, 12 skipped (9.1 m)** — the 2 were `viewports.spec.ts` chunk 1/6 and 4/6 under
-  load, re-run individually on the same stack **2 passed (37.0 s)** (Session 9 baseline 51/0/12). Honest
-  gaps: 3 test fixes post-compile unrun; full authoring 133/133 not yet verified; e2e stack stopped and
-  containers removed. **NEXT (Session 12)**: one compile at `e4b4fd07` (expect `authoring` 133/133) +
-  quick regression filters + optionally a fresh e2e (fresh frozen bins needed), then ask the owner for
-  push/preflight/PR (check migration number collisions and open PR conflicts at push time).
+  load, re-run individually on the same stack **2 passed (37.0 s)** (Session 9 baseline 51/0/12). At
+  Session 11's end the 3 post-compile test fixes were uncompiled/unrun and the full authoring filter was
+  not yet re-verified; Session 12 (below) closed both.
+- 2026-12-18 Session 12 (compiled code `a7c01e8d`, HEAD `33e634a8` on `lane/job-authoring-assistant`,
+  local only; `origin/main` `c98f2589`, 0 behind; `git merge-tree origin/main HEAD` clean; nothing
+  pushed, no PR opened): commits `a7c01e8d` (pre-PR hardening, 17 files) and `33e634a8` (Select revert);
+  docs commit follows. Rust: answer provenance server-enforced in `answer_question` (normalised answer
+  must occur as a whole-word phrase in the normalised current admin message; refusal leaves the question
+  row unchanged; `AUTHORING_SYSTEM.md` states it); `review_pair` loads `SelectionOptions` and iterates
+  the job's selection departments to the first `valid_pair` (fallback keeps 422 `invalid_candidate`);
+  `MAX_PROPOSAL_EVIDENCE = 30` caps proposal evidence round-robin across artifacts; clippy-likely fixes
+  for preflight `-D warnings` (`create_blank_core` takes `&mut PgConnection` with `&mut *tx`; iterator
+  loop; fewer clones; test `needless_collect`/`explicit_iter_loop`). Tests added:
+  `answer_question_requires_the_answer_to_come_from_the_admin_message`,
+  `review_scope_review_pair_skips_an_unusable_department`, `draft_proposal_evidence_is_capped`
+  (2 artifacts × 25 passages → exactly 30 entries, 15 each) + three `answer_question` test messages
+  adjusted to contain their answer. Web: failed send reloads the session (persisted admin turn visible)
+  with toast prefix "Send failed"; `acceptAriaLabel` context `detail · target`; `viewError`/`recError`
+  Callouts `role="alert"`; per-session `uploadsBy` map; mid-batch upload failure reconciles chips by
+  `file_name`; usage KPI note "conversation-turn tokens"; `QUEUED_NOTICE` says bytes are not kept or
+  ingested yet; `areas/authoring.ts` header comment; `selectSession` clears `recs` with `recError`;
+  `Select.svelte` left at static `aria-label="Select options"`. Local fakes/e2e: `kc-fake-llm.mjs`
+  review branch sends `read_job {job: key}` and falls back to raw key scanning on an 8000-char
+  truncated result; `eval.spec.ts` waits for `/api/knowledge/stores` around `signIn` before the
+  store-tree selector. Validation at `a7c01e8d`: `scripts/static/gate.sh` rustfmt + ast-grep + sqlcheck
+  **4471 prepared, 0 failed, 31 allowlisted, 1 parameter-type warning** (354 non-literal, 45
+  DDL/multi-statement skipped), `cargo metadata --locked` ok; web `format:check` ok, `ci:verify`
+  **1159 files, 0 errors / 0 warnings**, `npm test` **113 files / 523 tests passed** (re-run after the
+  Select revert). One local compile (`cargo-guard.py build --locked -p agent-api --bins --tests`,
+  exit 0, 214 s) → frozen `target/local/bins-ja-a7c01e8d` (`SOURCE_SHA=a7c01e8d`, 5 bins +
+  `all-tests`); only the benign linker note `__eh_frame section too large` on test `all`. From the
+  frozen `all-tests` on fresh Postgres 19 (`--shm-size=1g`, own container) + Redis:
+  `authoring --test-threads=4` **136 passed, 0 failed, 0 ignored, 2647 filtered out (60.27 s)** (133
+  from Session 11 + 3 new tests; the Session 11 `e4b4fd07` fixture fixes compiled and passed);
+  regression filters `roles` 29, `migration_order` 15, `schema` 107, `design_antidrift` 3, `jobs::` 31,
+  `b4::usage` 7, `release_target::` 11, `knowledge_kinds` 35, `frappe_people_ops` 5 → **243 passed,
+  0 failed**. Live e2e on the frozen bins (web from the `33e634a8` tree), fresh journey: authoring-only
+  run **SMOKE PASSED 7/7**, `web/tests/e2e/authoring.spec.ts:75` **1 passed (6.6 s)**, 0 console
+  errors; then stack stopped, e2e DBs reset (`platform-stack.sh down` + `reset` using the e2e
+  `PS_LOCAL_DIR`), fresh boot, full `--project=desktop` run **SMOKE PASSED 7/7, 51 passed, 0 failed,
+  12 skipped (2.8 m)** (Session 9 baseline 51/0/12), including `authoring.spec.ts` and
+  `rule-authoring.spec.ts`. Honest notes: an intermediate full desktop run on the same bins gave
+  50 passed / 1 failed — `rule-authoring.spec.ts` failed with a Playwright strict-mode violation
+  because naming the shared `Select` listbox `<ariaLabel> options` duplicated the combobox's
+  accessible name (`getByLabel('Condition comparison')` matched both); reverted in `33e634a8` to the
+  Session 8 static `aria-label="Select options"` (deliberate shared-widget tradeoff). `review_pair`
+  picking a valid department still chains the job's current departments into the proposed selection (a
+  stale unusable department stays listed until the admin edits it; recorded minor note, not deferred
+  work). Migrations remain `0287`–`0289` at `a7c01e8d`; `0287` bytes were edited in Session 1 (local
+  only) and renamed `0285 → 0287` at the Session 6 merge before any shared/prod DB applied them; no
+  production or pre-prod DB has applied 0287–0289. The e2e stack was stopped and its containers
+  removed; nothing pushed. **NEXT (Session 13)**: push → preflight (one bounded conclusion read) →
+  open the lane PR: `git status` clean; `git fetch origin main` + merge if moved (keep
+  `web/tests/unit/coverage.test.ts` both sides as in Session 6); renumber migrations only if taken (see
+  the migration note above and the full touch-list in DESIGN §8 Session 12); re-run
+  `scripts/static/gate.sh` + `cargo metadata --locked --format-version 1`;
+  `git push -u origin lane/job-authoring-assistant`; `gh workflow run preflight.yml --ref
+  lane/job-authoring-assistant` and read the conclusion once (bounded ≤10 min; first clippy run on
+  this branch); open ONE non-draft PR (no `Closes #N` — no GitHub issue exists for this lane) pasting
+  the PR body from the Session 12 handoff.
 
 ## Decision notes
 
@@ -225,3 +292,6 @@ Frozen bin dirs named `target/local/bins-ja-*` below live under the main checkou
 - 2026-12-17 — no push, no PR, no preflight during delivery; one local compile per session.
 - 2026-12-18 — migration family 0287 + 0288 + 0289; renumber at push time if origin/main took any of
   0287/0288/0289 (check `git fetch origin main` first).
+- 2026-12-18 (Session 12) — answer provenance enforced server-side (`answer_question` records only an
+  answer present in the admin's message); proposal evidence capped at 30 entries; `review_pair` skips
+  unusable departments; migrations still 0287–0289 at compiled code `a7c01e8d`; nothing pushed.
