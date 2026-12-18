@@ -274,8 +274,8 @@ async fn add_cases(e: &common::TestEnv, t: Uuid, job: Uuid, start: usize, count:
     for i in 0..count {
         let n = start + i + 1;
         sqlx::query(
-            "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env) \
-             VALUES ($1, $2, $3, $4, 'web_chat', 'test')",
+            "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev) \
+             VALUES ($1, $2, $3, $4, 'web_chat', 'test', 0)",
         )
         .bind(t)
         .bind(job)

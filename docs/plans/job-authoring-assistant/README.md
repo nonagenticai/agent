@@ -121,6 +121,24 @@ proposal calls the ordinary D54 handlers.
   fresh bins on a fresh journey: **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (0 console
   errors). Web unchanged since Session 6 (517/517). Nothing pushed; push/preflight/PR awaits the
   owner's approval.
+- 2026-12-18 Session 8 (`33a6cbff`, local only): blockers and pre-existing issues researched, owner decisions
+  taken (full spec alignment; structured candidate cards + pick; sessions stay Member-readable for knowledge
+  review; fix the pre-existing Select.svelte root cause here). Spec alignment: existing-job `selection` +
+  `knowledge_kind` proposals (review scope), deterministic axis-rule suggestions, region sub-layers, candidate
+  persistence (`authoring_turn.candidates`) and `POST /api/authoring/sessions/{id}/proposals` pick endpoint,
+  hardened portfolio (canonical ids, readiness-mirroring unbound, combine needs shared departments + objects),
+  engine hardening (tool/question caps, per-session turn lock 409, conditional question resolution, complete =
+  proposal + no open blocking question, fenced persisted text/questions, fixed read_knowledge filter,
+  attachments-only send, classifier short-circuit). Migration `0287` restored immutable + new `0288`
+  hardening (`B4_HIGH` 287+288). Web: candidate cards/pick, complete/no-proposal chips, filterable scope
+  Select, a11y fixes, Select listbox label + rule-authoring label expectation (pre-existing main #114
+  regressions). Validation: static gate rendered **4308 prepared / 0 failed**; one compile (`cargo-guard.py
+  build --locked -p agent-api --bins --tests`, 4m25s, exit 0) -> frozen `target/local/bins-ja-33a6cbf`
+  (`SOURCE_SHA=33a6cbff`); `authoring` filter **62 passed, 1 failed** (the failure was the new low-volume
+  test's fixture inserting `agent_case` without `draft_rev`; test fixed after the compile, awaits Session 9
+  verification); regression filters **235 passed, 0 failed** (incl. `migration_order` for 0287+0288); live
+  fresh-journey e2e **SMOKE PASSED 7/7**, `authoring.spec.ts` 1 passed, `rule-authoring.spec.ts` 1 passed;
+  web `format:check` / `ci:verify` (1159 files, 0 errors/0 warnings) / `npm test` **519/519**. Nothing pushed.
 
 ## Decision notes
 
