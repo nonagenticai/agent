@@ -105,10 +105,22 @@ proposal calls the ordinary D54 handlers.
   kinds and rendered cards). Web `format:check` / `ci:verify` (0 errors) / `npm test` **517/517**;
   static gate 4275 prepared / 0 failed / 31 allowlisted; `cargo metadata --locked` ok.
   Two read-only final audits: PASS-WITH-NOTES. Their one important finding is fixed **after** the
-  compile (uncompiled; awaits Session 7): tool results now carry a `<<<tool_result`/`tool_result>>>`
+  compile (compile-verified and run in Session 7): tool results now carry a `<<<tool_result`/`tool_result>>>`
   fence with fence-marker neutralisation (`engine.rs::tool_result_message`, prompt note, new test
   `engine_tool_result_echoing_a_document_is_fenced`); static gate re-run green. Minor notes recorded
   in DESIGN §8. Nothing pushed; push/preflight/PR awaits the owner's approval.
+- 2026-12-18 Session 7 (local only, final HEAD `2389441f`): verified the Session 6 fence edit.
+  `origin/main` still `c98f2589` (0 behind). Static gate rustfmt + ast-grep + sqlcheck **4275
+  prepared, 0 failed, 31 allowlisted**; `cargo metadata --locked` ok. One local compile
+  (`cargo-guard.py build --locked -p agent-api --bins --tests`, exit 0, 3m49s) → frozen
+  `target/local/bins-ja-2389441f` (`SOURCE_SHA=2389441f`, five bins + `all-tests`). From the frozen
+  test binary (fresh Postgres 19 + Redis): `authoring` **45 passed; 0 failed** (includes
+  `engine_tool_result_echoing_a_document_is_fenced`); regression filters `roles` 28,
+  `migration_order` 15, `schema` 107, `design_antidrift` 3, `jobs::` 31, `b4::usage` 7,
+  `release_target::` 11, `knowledge_kinds` 34 — **236 passed, 0 failed**. Live acceptance with the
+  fresh bins on a fresh journey: **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (0 console
+  errors). Web unchanged since Session 6 (517/517). Nothing pushed; push/preflight/PR awaits the
+  owner's approval.
 
 ## Decision notes
 

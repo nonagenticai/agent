@@ -313,16 +313,16 @@ Scenario: the analysis is read-only across every job of the tenant
 
 | Scenario | Test (`crates/agent-api/tests/authoring/`) | Command | Result |
 |---|---|---|---|
-| ja-scope.1 | `session.rs::ja_scope_1_ranked_candidates_with_evidence_and_no_write` | Session 6 `all-tests authoring` (merged HEAD `fdd3e90b`) | passed |
-| ja-doubt.1 | `session.rs::ja_doubt_1_blocking_question_prevents_complete` | Session 6 `all-tests authoring` | passed |
-| ja-doubt.2 | `session.rs::ja_doubt_2_waive_is_recorded` | Session 6 `all-tests authoring` | passed |
-| ja-files.1 | `files.rs::ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses` | Session 6 `all-tests authoring` | passed |
-| ja-files.2 | `files.rs::ja_files_2_mp3_queued_not_ingested` | Session 6 `all-tests authoring` | passed |
-| ja-files.3 | `classify.rs::ja_files_3_document_instructions_are_not_followed`, `session.rs::ja_files_3_engine_document_fence_and_tool_injection` | Session 6 `all-tests authoring` | passed |
-| ja-reuse.1 | `synthesis.rs::ja_reuse_1_platform_material_from_department` | Session 6 `all-tests authoring` | passed |
-| ja-write.1 | `synthesis.rs::ja_write_1_accept_selection_writes_once_audited`, `synthesis.rs::ja_write_create_job_accept_applies_full_selection` | Session 6 `all-tests authoring` | passed |
-| ja-portfolio.1 | `portfolio.rs::ja_portfolio_1_overlapping_jobs_combine_recommendation` | Session 6 `all-tests authoring` | passed |
-| ja-portfolio.2 | `portfolio.rs::ja_portfolio_2_analysis_is_read_only` | Session 6 `all-tests authoring` | passed |
+| ja-scope.1 | `session.rs::ja_scope_1_ranked_candidates_with_evidence_and_no_write` | Session 7 `all-tests authoring` (final HEAD `2389441f`) | passed |
+| ja-doubt.1 | `session.rs::ja_doubt_1_blocking_question_prevents_complete` | Session 7 `all-tests authoring` | passed |
+| ja-doubt.2 | `session.rs::ja_doubt_2_waive_is_recorded` | Session 7 `all-tests authoring` | passed |
+| ja-files.1 | `files.rs::ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses` | Session 7 `all-tests authoring` | passed |
+| ja-files.2 | `files.rs::ja_files_2_mp3_queued_not_ingested` | Session 7 `all-tests authoring` | passed |
+| ja-files.3 | `classify.rs::ja_files_3_document_instructions_are_not_followed`, `session.rs::ja_files_3_engine_document_fence_and_tool_injection` | Session 7 `all-tests authoring` | passed |
+| ja-reuse.1 | `synthesis.rs::ja_reuse_1_platform_material_from_department` | Session 7 `all-tests authoring` | passed |
+| ja-write.1 | `synthesis.rs::ja_write_1_accept_selection_writes_once_audited`, `synthesis.rs::ja_write_create_job_accept_applies_full_selection` | Session 7 `all-tests authoring` | passed |
+| ja-portfolio.1 | `portfolio.rs::ja_portfolio_1_overlapping_jobs_combine_recommendation` | Session 7 `all-tests authoring` | passed |
+| ja-portfolio.2 | `portfolio.rs::ja_portfolio_2_analysis_is_read_only` | Session 7 `all-tests authoring` | passed |
 
 Session 6 command (one local compile at merged HEAD `fdd3e90b`: `cargo-guard.py build --locked -p agent-api
 --bins --tests`, exit 0; frozen `target/local/bins-ja-fdd3e90b` with `SOURCE_SHA=fdd3e90b` and `all-tests`;
@@ -455,17 +455,35 @@ merged HEAD `fdd3e90b` (nothing pushed):
   (main's new tests + this lane's); static gate rustfmt + ast-grep + sqlcheck **4275 prepared,
   0 failed, 31 allowlisted**; `cargo metadata --locked` ok.
 - Two read-only final audits (Rust/security; spec/DoD/web) — PASS-WITH-NOTES.
-  **One important finding fixed after this session's compile (uncompiled, awaits Session 7):**
+  **One important finding fixed after this session's compile, compile-verified and run in Session 7:**
   tool results echo document passages/file names (`classify_industry` evidence, proposals,
   `read_knowledge`), so `engine.rs::tool_result_message` now wraps every result in a
   `<<<tool_result` / `tool_result>>>` fence and neutralises `tool_result`, `untrusted_documents`
   and `untrusted_data_` in any casing inside the result; `AUTHORING_SYSTEM.md` documents the
   fence; new test `engine_tool_result_echoing_a_document_is_fenced` in
   `tests/authoring/session.rs`. Static gate re-run green; the frozen bins/live spec above predate
-  this Rust edit. Minor audit notes recorded, not changed: no negative 415 test for a disallowed
+  this Rust edit and are superseded by Session 7's (`bins-ja-2389441f`, 45/45, live run green).
+  Minor audit notes recorded, not changed: no negative 415 test for a disallowed
   extension/21-7-28 split; full turn history re-sent every round (bounded per message); two
   concurrent POSTs can race on "latest admin message"; recommendation key uses ordered job ids;
   `GET` session/list remain tenant-member readable per §5.5.
+
+Session 7 (2026-12-18, final HEAD `2389441f`, local only) — verified the Session 6 fence edit:
+- `git fetch origin main`: still `c98f2589`, 0 behind; no re-merge needed.
+- Static gate on HEAD (fresh sqlcheck Postgres 19, own container): rustfmt, ast-grep, sqlcheck
+  **4275 prepared, 0 failed, 31 allowlisted** (1 parameter-type warning); `cargo metadata --locked` ok.
+- One local compile: `cargo-guard.py build --locked -p agent-api --bins --tests` (exit 0, 3m49s) →
+  frozen `target/local/bins-ja-2389441f` (`SOURCE_SHA=2389441f`; five bins + `all-tests`).
+- Tests from the frozen `all-tests` binary (fresh Postgres 19 + Redis, `TEST_DATABASE_URL`/`REDIS_URL`):
+  `authoring --test-threads=4` → **45 passed; 0 failed; 2642 filtered out** (24.5 s), including
+  `engine_tool_result_echoing_a_document_is_fenced`; regression filters all green: `roles` 28,
+  `migration_order` 15, `schema` 107, `design_antidrift` 3, `jobs::` 31, `b4::usage` 7,
+  `release_target::` 11, `knowledge_kinds` 34 (**236 passed; 0 failed**).
+- Live browser acceptance on the frozen bins, fresh journey (`PS_DB_SUFFIX=_e2e PORT_BASE=200
+  scripts/local/web-e2e.sh --bin target/local/bins-ja-2389441f 'e2e/authoring\.spec\.ts$'
+  --project=desktop`): **SMOKE PASSED 7/7**, **authoring.spec.ts 1 passed** (2.0 s; 0 console errors).
+  This is the first live run with the fence change in the server binary.
+- Web unchanged since Session 6 (517/517). Nothing pushed; push/preflight/PR awaits the owner's approval.
 
 ## 9. Out of scope
 
