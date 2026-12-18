@@ -1199,7 +1199,7 @@ mod tests {
         let r = router_resolved(&cfg, tenant, &tok);
         assert_eq!(r.model, "tier-flash");
         assert_eq!(r.base_url, cfg.llm_url);
-        assert!(r.internal() || r.provider_id.is_none());
+        assert!(r.provider_id.is_none());
         let r2 = router_resolved(&cfg, other, &tok);
         assert_eq!(r2.model, "local-llm");
     }

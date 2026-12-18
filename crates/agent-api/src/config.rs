@@ -3125,7 +3125,7 @@ mod tests {
                 .map(String::as_str),
             Some("tier-flash")
         );
-        let none = std::collections::BTreeMap::new();
+        let none: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         assert!(
             llm_model_overrides_from(&|k: &str| none.get(k).cloned())
                 .unwrap()
