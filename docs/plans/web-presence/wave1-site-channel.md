@@ -4,19 +4,19 @@ Delivery item for `nonagenticai/agent`, lane `lane/web-presence`. Owner plan:
 `~/.claude/plans/claude-plans-do-a-critical-review-stage-composed-locket.md` (Wave 1). Inventory that
 sizes it: `conveyor docs/plans/web-presence/site-parity-inventory.md` (#2383).
 
-## What exists today (measured against origin/main, 2026-12-12)
+## What exists today (measured against origin/main, 2026-12-17)
 
 | part | state | evidence |
 |---|---|---|
-| public session route | exists, keyed by widget key → tenant/job | `channels/webchat.rs:783,953-1035`; `bindings.rs:37-50` |
-| per-binding origins | exists, `settings.allowed_origins` | `webchat.rs:832-840`; `bindings.rs:47` |
-| rate limits | exists: 30 msgs/10 min/IP, 10 visitor ids/hour, 300/min/key, 2 streams/conversation | `webchat.rs:115-123,662-780` |
-| public SSE | exists, `message` frames with `kind` | `webchat.rs:795,1865-1917`; `webchat_stream.rs:73-78` |
-| SSE replay on the public stream | **absent** — reconnect re-reads history (`?after_ms=`); the generic hub replays 200 but the webchat stream does not | `webchat_stream.rs:14`; `webchat.rs:1965` |
-| surface frames | **absent** — kinds are `text\|handover_notice\|csat_request` | `webchat_stream.rs:73`; `webchat.rs:366-376` |
-| inbound action | **absent** — free text and attachment ids only | `webchat.rs:1114-1138` |
-| A2UI envelope logic | **absent in this repo** | grep: zero hits |
-| AG-UI adapter | **absent** | grep: zero hits |
+| public session route | exists, keyed by widget key → tenant/job | `channels/webchat.rs` (`sessions`); `conversations/bindings.rs` |
+| per-binding origins | exists, `settings.allowed_origins` | `channels/webchat.rs`; `conversations/bindings.rs` |
+| rate limits | exists: 30 msgs/10 min/IP, 10 new visitor ids/hour, 300/min/key, 8 streams/conversation per replica | `channels/webchat.rs` (`IP_MESSAGES`, `IP_NEW_VISITORS`, `WIDGET_MESSAGES`, `MAX_STREAMS_PER_CONVERSATION`) |
+| public SSE | exists, `message` frames with kinds `text`, `handover_notice`, `csat_request`, `surface` | `channels/webchat.rs`; `conversations/webchat_stream.rs` |
+| SSE replay on the public stream | exists — `Last-Event-ID`/`last_event_id` forwards a `msg/<id>` cursor to core, which replays stored deliveries after it (or the newest deliveries when the last frame was a surface); stored surfaces replay on connect | `conversations/webchat_stream.rs`; `channels/webchat.rs` (`events`, `last_event_id`) |
+| surface frames | exists — `kind:"surface"` frames with the cumulative A2UI envelope list and empty text, replayed with stable `srf_<surfaceId>` ids | `conversations/webchat_stream.rs` (`surface_frame`, `published_surface`); `channels/webchat.rs` (`events`) |
+| inbound action | exists — `action` on `POST /api/webchat/messages` validated against the conversation's stored surface | `channels/webchat.rs` (`checked_action`); `interaction/a2ui.rs` |
+| A2UI envelope logic | exists — `SurfaceAccumulator`, `parse_action`, `validate_action` | `interaction/a2ui.rs` |
+| AG-UI adapter | exists — `POST /api/webchat/conversations/{id}/agui` streams AG-UI events and replays stored surfaces as `ACTIVITY_SNAPSHOT` | `interaction/agui.rs`; `channels/webchat.rs` (`agui`) |
 | voice | one turn-based JobCaller route, no stream/barge-in | `voice/routes.rs` |
 
 ## User story
@@ -40,7 +40,8 @@ Scenario: a reconnect replays the frames after the cursor
 Scenario: a surface arrives as its own frame kind
   Given a turn that emits an A2UI createSurface envelope
   When the public stream is read
-  Then a frame of kind "surface" carries the surfaceId and the envelopes, and the text frame carries no markup
+  Then a frame of kind "surface" carries the surface's cumulative envelopes (whose createSurface names the surfaceId) and empty text
+  And text frames carry no markup
 ```
 
 ### A2 — an action is accepted, validated and turned into a typed turn
@@ -49,7 +50,7 @@ Scenario: a surface arrives as its own frame kind
 @verify=site-action-accepted
 Scenario: a declared action becomes a turn with typed context
   Given a surface the conversation received with a component declaring event "book_call"
-  When the visitor posts {"action": {"surfaceId": "card", "name": "book_call", "context": {"seats": 40}}}
+  When the visitor posts that action on POST /api/webchat/messages with the conversation token and session proof
   Then the turn runs, and the model input carries the action's context as data
 
 @verify=site-action-refused
@@ -75,10 +76,10 @@ Scenario: another conversation's surface cannot be acted on
 
 ```gherkin
 @verify=site-agui-run
-Scenario: one RunAgentInput emits the AG-UI lifecycle
-  Given a session token for thread T
-  When the client posts RunAgentInput {threadId: T, messages: [...] }
-  Then the stream carries RUN_STARTED, TEXT_MESSAGE_*, ACTIVITY_SNAPSHOT per replayed surface, RUN_FINISHED
+Scenario: one AG-UI run emits the AG-UI lifecycle
+  Given a session token for thread T and a stored surface for conversation T
+  When the client posts the AG-UI run body {threadId: T, messages: [{role, text}]}
+  Then the SSE data frames carry RUN_STARTED, STATE_SNAPSHOT, ACTIVITY_SNAPSHOT per replayed surface, TEXT_MESSAGE_* and RUN_FINISHED last
 
 @verify=site-agui-thread-mismatch
 Scenario: a run for another thread is refused
@@ -151,8 +152,10 @@ Scenario: a conversation that is not a web chat is refused
   Then the outcome is unsupported_channel and nothing is published
 ```
 
-Storage is the `rule_slot` precedent, not a new table: `job_overlay_row` object `surface_template` (migration
-0271), so Draft/Live and tenant isolation come from the existing design ledger. The Basic Catalog is vendored at
+Templates use the `rule_slot` precedent, not a new table: `job_overlay_row` object `surface_template` (migration
+0271), so Draft/Live and tenant isolation come from the existing design ledger. Stored per-conversation surface
+state is `conversation_surface` (migration 0270), one row per (conversation, surface) holding the cumulative
+envelopes base first. The Basic Catalog is vendored at
 upstream `a2ui` `f30d0c1b` (`crates/agent-api/assets/a2ui/PROVENANCE.md`). Entitlement is unchanged: `surface.show`
 is a `W` built-in and `DesignToolsets` must grant it — the deployed website job needs that grant in its platform
 template layer, which is a data step, not this repo's code.
@@ -179,7 +182,7 @@ Scenario: speaking over playback cancels it
 
 ## Definition of done
 
-Evidence as of 2026-12-12. A row is done only with the command and its result; the DB rows run under the test
+Evidence as of 2026-12-13, re-checked against origin/main 2026-12-17. A row is done only with the command and its result; the DB rows run under the test
 harness's throwaway PostgreSQL 19 (`~/.claude/scripts/cargo-guard.py cargo test -p agent-api --test all <module>`,
 interactive on m4 — the lane's gate is the PR's CI, never this loop).
 
@@ -215,8 +218,11 @@ consolidated `--test all` binary (`channel_internal.rs` owns the real-core `Core
 edge). `channel_internal::web_presence_stream_replays_after_the_cursor` → 1 passed;
 `web_presence_action_carries_its_context`, `web_presence_action_undeclared_is_refused`,
 `web_presence_action_oversized_is_refused`, `web_presence_action_foreign_surface` → each 1 passed.
-The AG-UI adapter (A3) is `interaction/agui.rs` (3 unit tests) plus the same two route tests; all seven now share
-the `channel_internal::web_presence` prefix and run in one invocation: **7 passed** (2026-12-13). A multi-invocation
+The AG-UI adapter (A3) is `interaction/agui.rs` (3 unit tests) plus the route tests in
+`channel_internal::web_presence*`. As of origin/main 2026-12-17 there are eight such route tests (stream replay, four
+action cases, AG-UI run lifecycle, thread mismatch, and one CORS-preflight + percent-encoded-token test covering
+both scenarios). The 2026-12-13 run recorded **7 passed** in one invocation; the separate `interaction::agui` unit
+tests cover the pure lifecycle. A multi-invocation
 run hit the harness's own `PoolTimedOut` at bootstrap (`tests/common/mod.rs:422`, before any test body, under this
 box's container/compile load); every affected test passed on the consolidated rerun — the same flake the 12-12 run
 recorded.
