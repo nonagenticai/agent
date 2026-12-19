@@ -331,7 +331,7 @@ async fn preview_conflicts_projects_upgrade_conflicts_and_writes_nothing() {
     )
     .bind(&head)
     .bind(latest)
-    .bind(space)
+    .bind(&space)
     .fetch_one(&e.owner)
     .await
     .unwrap();
@@ -359,7 +359,7 @@ async fn preview_conflicts_projects_upgrade_conflicts_and_writes_nothing() {
     .bind(&head)
     .bind(newer)
     .bind(latest)
-    .bind(space)
+    .bind(&space)
     .execute(&mut *tx)
     .await
     .unwrap();
