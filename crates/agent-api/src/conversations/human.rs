@@ -3,10 +3,9 @@
 //! is word-internal, so `human-in-the-loop` is one word and is not the handoff word `human`. A match queues a handover
 //! item with reason `customer_asked` (the D64 value of the web `HandoverReason`).
 
-/// Single words that, on their own in a message, ask for a person.
+/// Single words that, on their own in a message, ask for a person. A bare "human" (or "humans") is not here: it is
+/// an ordinary mention ("human review", "the human side") unless it appears in an explicit request phrase below.
 const WORDS: &[&str] = &[
-    "human",
-    "humans",
     "medewerker",
     "mens",
     "mitarbeiter",
@@ -17,6 +16,18 @@ const WORDS: &[&str] = &[
 
 /// Word sequences that ask for a person.
 const PHRASES: &[&str] = &[
+    "talk to a human",
+    "speak to a human",
+    "speak with a human",
+    "talk to a real human",
+    "speak to a real human",
+    "real human",
+    "want a human",
+    "need a human",
+    "connect me to a human",
+    "connect me to a person",
+    "transfer me to a human",
+    "transfer to a human",
     "real person",
     "live person",
     "live agent",
@@ -79,6 +90,11 @@ mod tests {
             "Ich möchte einen Mitarbeiter sprechen",
             "Bitte einen Menschen.",
             "live agent",
+            "Can I talk to a human please?",
+            "I need to speak to a human.",
+            "connect me to a human",
+            "transfer me to a human",
+            "I want a real human",
         ] {
             assert!(asks_for_person(t), "{t}");
         }
@@ -99,6 +115,10 @@ mod tests {
             "the human-on-the-loop policy",
             "human-to-human handover is disabled",
             "that is a human-agent pairing",
+            "human",
+            "Human.",
+            "humans",
+            "The human review step is scheduled for Tuesday.",
             "",
         ] {
             assert!(!asks_for_person(t), "{t}");
@@ -125,6 +145,8 @@ mod tests {
     fn a_hyphenated_phrase_is_still_one_word() {
         assert_eq!(words("human-in-the-loop"), vec!["human-in-the-loop"]);
         assert_eq!(words("-human-"), vec!["human"]);
-        assert!(asks_for_person("-human-"));
+        // a bare token, hyphen-trimmed or not, is a mention and never a handover request on its own
+        assert!(!asks_for_person("-human-"));
+        assert!(!asks_for_person("human"));
     }
 }
