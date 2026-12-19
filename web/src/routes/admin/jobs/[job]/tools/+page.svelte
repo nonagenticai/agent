@@ -7,6 +7,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { api, app } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { setQuery } from '$lib/query';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeAttrs, writeHint } from '$lib/auth/roles';
@@ -149,7 +150,7 @@
 	{#snippet actions()}
 		<Freshness resource={res} />
 		<a class="btn" href={jobPath(app.job, '/backends')}>Backend systems</a>
-		<a class="btn" href="/chat">Test chat</a>
+		<a class="btn" href={chatHref(app.job, { env: 'test' })}>Test chat</a>
 	{/snippet}
 </PageHead>
 
@@ -289,7 +290,7 @@
 			<p class="row">
 				<Chip text={r.op.required ? 'required' : 'optional'} variant={r.op.required ? 'accent' : 'muted'} />
 				<Chip text={fx.label} variant={fx.variant} />
-				<a class="btn sm" href="/chat">Try it in the test chat</a>
+				<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Try it in the test chat</a>
 			</p>
 
 			<section>

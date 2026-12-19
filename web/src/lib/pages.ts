@@ -468,8 +468,8 @@ const RAW_PAGES: PageDef[] = [
 			icon: 'chat',
 			// B13: the tenant's customers across channels (party identity) and the identity policy.
 			also: [
-				// GET /api/parties is Requires<SupportAgent> (party/routes.rs:46)
-				{ route: '/admin/parties', label: 'Customers', roles: ['support_agent'] },
+				// GET /api/parties is require_conversation_worker: Support agent or Support manager (party/routes.rs:46)
+				{ route: '/admin/parties', label: 'Customers', roles: ['support_agent', 'support_manager'] },
 				{ route: '/admin/parties/[id]', label: 'Customer' },
 			],
 		},
@@ -867,6 +867,7 @@ const NAV_ENTRIES: NavEntry[] = [
 	e('workspace', 'more', 'T7', 'Platform knowledge', '/admin/knowledge/platform'),
 	e('workspace', 'more', 'T6', 'Providers'),
 	e('workspace', 'more', 'T12', 'Connector templates'),
+	e('workspace', 'more', 'T15', 'Identity procedures'),
 	e('dev', undefined, 'L4', 'Talk to a job'),
 ];
 

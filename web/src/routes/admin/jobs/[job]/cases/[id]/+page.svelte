@@ -10,8 +10,8 @@
 	import { api, app, guard } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { canWrite, writeAttrs } from '$lib/auth/roles';
-	import { OPERATOR_NOTE, SUPPORT_ROLES_NOTE } from '$lib/runtime/support-D55';
+	import { WORK_HINT, canWorkConversations, canWrite, workAttrs, writeAttrs } from '$lib/auth/roles';
+	import { OPERATOR_NOTE } from '$lib/runtime/support-D55';
 	import { jobPath } from '$lib/scope';
 	import { fmt } from '$lib/format';
 	import { CHANNEL_LABEL, clock, stamp } from '$lib/conversations/labels';
@@ -127,7 +127,7 @@
 	let reason = $state('');
 	let checkNote = $state('');
 	let busy = $state(false);
-	const admin = $derived(canWrite(session, 'support_agent'));
+	const admin = $derived(canWorkConversations(session));
 	/** Recording an unknown outcome is the Operator's (§R.1). */
 	const operator = $derived(canWrite(session, 'operator'));
 	const confClass = (c: number) => (c >= 0.8 ? 's-ok' : c >= 0.6 ? 's-warn' : 's-err');
@@ -620,16 +620,11 @@
 							<button class="btn" type="button" onclick={() => (handoverOpen = false)}>Cancel</button>
 						</div>
 					{:else}
-						<button
-							class="btn"
-							type="button"
-							{...writeAttrs(session, 'support_agent')}
-							onclick={() => (handoverOpen = true)}
-						>
+						<button class="btn" type="button" {...workAttrs(session)} onclick={() => (handoverOpen = true)}>
 							Hand over…
 						</button>
 						{#if !admin}<span class="cell-sub" data-testid="support-roles-note">
-								{SUPPORT_ROLES_NOTE}
+								{WORK_HINT}
 							</span>{/if}
 					{/if}
 				</Card>
