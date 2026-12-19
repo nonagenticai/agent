@@ -1025,16 +1025,19 @@ async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
             i32,
             Option<String>,
             Option<chrono::DateTime<chrono::Utc>>,
+            Option<Uuid>,
         ) = sqlx::query_as(
-            "SELECT crm_state, crm_attempts, crm_error, crm_due_at \
+            "SELECT crm_state, crm_attempts, crm_error, crm_due_at, crm_claim \
                FROM agent_handover_items WHERE id = $1",
         )
         .bind(&item)
         .fetch_one(&c.e.owner)
         .await
         .unwrap();
-        if row.1 >= 1 {
-            seen = Some(row);
+        // the claim bumps crm_attempts before the MCP call returns; wait for the attempt's outcome (claim
+        // released) so this cannot race the write that records crm_error and the backoff due time
+        if row.1 >= 1 && row.4.is_none() {
+            seen = Some((row.0, row.1, row.2, row.3));
             break;
         }
     }
