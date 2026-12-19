@@ -2,6 +2,8 @@
 	// J18: the discovery model at a glance — real traffic → proposals → your decision → draft (Test) → release → live.
 	// Every number is a count of this job's proposals in that state; D54: nothing is live before a publish.
 	import type { DiscoverySignalSummary } from '$lib/api/types/journey';
+	import { app } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { fmt } from '$lib/format';
 	import type { tallyJ18 } from '$lib/journey/J18Discovery';
 
@@ -35,7 +37,7 @@
 	<li class="j18-node">
 		<span class="j18-step">4 · Draft → Test</span>
 		<b>{tally.draft} in draft</b>
-		<span class="j18-cap">runs only in the <a href="/chat">test chat</a></span>
+		<span class="j18-cap">runs only in the <a href={chatHref(app.job, { env: 'test' })}>test chat</a></span>
 	</li>
 	<li class="j18-node">
 		<span class="j18-step">5 · Release</span>

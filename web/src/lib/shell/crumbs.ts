@@ -21,7 +21,7 @@ export function crumbsFor(
 		const home = routeId === '/platform';
 		return home
 			? [{ label: 'Studio', href: null }]
-			: [{ label: 'Studio', href: '/platform' }, ...(title ? [{ label: title, href: null }] : [])];
+			: [{ label: 'Studio', href: '/platform/tenants' }, ...(title ? [{ label: title, href: null }] : [])];
 	}
 	if (routeId === '/admin') return [{ label: tenantLabel, href: null }];
 	const out: Crumb[] = [{ label: tenantLabel, href: '/admin' }];

@@ -2,7 +2,6 @@
 // before the POST (the server enforces the same rules): string fields only, `enum` = a choice, and a reason is
 // required when the decision is rejected.
 import type { McpJsonSchema, McpTaskStatus } from '$lib/api/types/mcp-tasks';
-import { STAFF_ROLES } from '$lib/auth/roles';
 import type { Session } from '$lib/auth/session.svelte';
 
 /** Open tasks are read again this often while any exists. */
@@ -36,9 +35,9 @@ export function escalationLabel(reason: string | null | undefined): string {
 	return reason;
 }
 
-/** Who may answer or cancel: a tenant_admin or one of the staff roles (the server decides; this only disables). */
+/** Who may answer or cancel: the Operator role (`JobRequires<role::Operator>` on the server; this only disables). */
 export function canAnswerTasks(s: Pick<Session, 'member' | 'has'>): boolean {
-	return s.member && (s.has('tenant_admin') || STAFF_ROLES.some((r) => s.has(r)));
+	return s.member && s.has('operator');
 }
 
 export type QuestionField = { name: string; kind: 'choice' | 'text'; options: string[]; required: boolean };

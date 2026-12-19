@@ -7,6 +7,7 @@
 	// from cb:web/src/routes/admin/jobs/[job]/procedures/+page.svelte@45ee128 (detail drawer → own page)
 	import { onMount } from 'svelte';
 	import { api, app, guardOutcome } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFn, writeAttrs, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -173,7 +174,7 @@
 						<p class="muted pd-p">
 							Staff test chats run this draft against the test routes (env <span class="mono">test</span>),
 							never production systems. Try the cases that should fail too.
-							<a href="/chat">Open the test chat</a>
+							<a href={chatHref(app.job, { env: 'test' })}>Open the test chat</a>
 						</p>
 						{#each tests as t, i (i)}
 							{@const o = OUTCOME_LABEL[t.outcome]!}
@@ -311,7 +312,7 @@
 					<div class="pd-next">
 						<span class="label">Next step</span>
 						<div class="row pd-links">
-							<a class="btn sm" href="/chat">Test in test chat</a>
+							<a class="btn sm" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 							<a class="btn sm" href="/admin/jobs/{app.job}/release">Review release</a>
 						</div>
 						<div class="row">
