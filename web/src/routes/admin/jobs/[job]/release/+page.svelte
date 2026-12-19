@@ -34,8 +34,10 @@
 		ReleaseRow,
 		ReleaseStatus,
 		RollbackDirection,
+		ConflictPreview,
 	} from '$lib/api/types/release';
 	import { releasesOf, testEvidence, testResultOf, type ChangeTest } from '$lib/release/pipeline-J14';
+	import { adoptKey, previewHeadline, previewLines, previewState } from '$lib/release/conflict-preview';
 	import { checklistOf } from '$lib/release/checklist';
 	import {
 		approveReason,
@@ -157,6 +159,43 @@
 	let adopt = $state<string[]>([]);
 	function toggleAdopt(layer: string, on: boolean) {
 		adopt = on ? [...new Set([...adopt, layer])] : adopt.filter((l) => l !== layer);
+	}
+	/** Read-only preview of the conflicts this adopt selection would raise (no cut, nothing stored). */
+	let preview = $state<ConflictPreview | null>(null);
+	let previewKey = $state<string | null>(null);
+	let previewError = $state<string | null>(null);
+	let previewLoading = $state(false);
+	const adoptSignature = $derived(adoptKey(adopt));
+	$effect(() => {
+		void adoptSignature;
+		if (previewKey !== null && previewKey !== adoptSignature) {
+			preview = null;
+			previewKey = null;
+			previewError = null;
+		}
+	});
+	async function previewConflicts() {
+		if (previewLoading) return;
+		const key = adoptSignature;
+		const layers = [...adopt];
+		previewLoading = true;
+		previewError = null;
+		try {
+			const out = await api().previewConflicts(layers);
+			if (key === adoptSignature) {
+				preview = out;
+				previewKey = key;
+			}
+		} catch (e) {
+			if (key === adoptSignature) {
+				preview = null;
+				previewKey = null;
+				previewError =
+					e instanceof ApiError ? `${e.code}: ${e.message}` : 'Could not preview conflicts right now.';
+			}
+		} finally {
+			previewLoading = false;
+		}
 	}
 
 	// Tabs: changes (default) · history · template-updates. `?tab=` picks one; `#conflicts` (the old J16 address)
@@ -404,6 +443,28 @@
 		discardTarget = null;
 		if (d) await discard(d);
 	}
+	/** Withdraw an approved, not-applied release: confirm first, then refresh the list (it disappears from it). */
+	let withdrawTarget = $state<string | null>(null);
+	let withdrawOpen = $state(false);
+	function askWithdraw(id: string) {
+		withdrawTarget = id;
+		withdrawOpen = true;
+	}
+	async function confirmWithdraw() {
+		const id = withdrawTarget;
+		withdrawOpen = false;
+		withdrawTarget = null;
+		if (!id || busy) return;
+		busy = true;
+		refusal = null;
+		const ok = await guard(
+			() => api().withdrawRelease(id),
+			`Withdrew ${releaseLabel(id)}. It will not go live and cannot be applied.`,
+			'Not withdrawn',
+		);
+		busy = false;
+		if (ok) refreshAll();
+	}
 
 	const when = (iso: string | null) =>
 		iso
@@ -413,6 +474,7 @@
 		current: ['Live', 'ok'],
 		approved: ['Approved, not applied', 'accent'],
 		applied_earlier: ['Applied earlier', 'muted'],
+		withdrawn: ['Withdrawn', 'muted'],
 	};
 	const label = (list: { key: string; label: string }[], k: string | null) =>
 		k == null ? '—' : (list.find((x) => x.key === k)?.label ?? k);
@@ -814,7 +876,8 @@
 												/>
 												<span>
 													<b>Adopt v{u.latest} in this release</b> — optional. Conflicts it raises with your
-													changes show up below after you approve; Production keeps v{u.pinned} until you go live.
+													changes show up under Conflicts after you approve (or preview them first);
+													Production keeps v{u.pinned} until you go live.
 												</span>
 											</label>
 										{/if}
@@ -824,6 +887,70 @@
 						{/if}
 					{/snippet}
 				</LoadState>
+				{#if upgrades.length}
+					<div class="j14-preview-bar" data-testid="adopt-preview-bar">
+						<button
+							class="btn sm"
+							type="button"
+							disabled={previewLoading || busy}
+							title="Preview the conflicts this selection would raise, without cutting a release"
+							data-testid="preview-conflicts"
+							onclick={previewConflicts}
+						>
+							{previewLoading ? 'Previewing…' : 'Preview conflicts'}
+						</button>
+						<span class="muted small">
+							Checks the ticked template upgrades against your refinements before cutting; nothing is saved.
+						</span>
+					</div>
+					{#if previewError}
+						<p class="j14-preview-err" role="alert" data-testid="preview-error">{previewError}</p>
+					{:else if preview}
+						{@const lines = previewLines(preview.conflicts)}
+						{@const warns = previewLines(preview.warnings)}
+						<div class="j14-preview" data-testid="conflict-preview" data-state={previewState(preview)}>
+							<p class="j14-preview-head">{previewHeadline(preview)}</p>
+							{#if preview.blocks.length}
+								<ul class="j14-preview-list err" data-testid="preview-blocks">
+									{#each preview.blocks as b (b.path + b.message)}
+										<li>
+											<code>{b.path}</code>
+											{plain(b.message)}
+										</li>
+									{/each}
+								</ul>
+							{/if}
+							{#if lines.length}
+								<ul class="j14-preview-list" data-testid="preview-conflicts-list">
+									{#each lines as l, i (l.kind + l.object + l.key + i)}
+										<li>
+											<b>{l.kind}</b> · {l.object}
+											<code>{plain(l.key)}</code>
+											<div class="muted small">
+												{plain(l.detail)}{#if l.cause}
+													· {plain(l.cause)}{/if} · {l.mine}
+											</div>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+							{#if warns.length}
+								<ul class="j14-preview-list warn" data-testid="preview-warnings-list">
+									{#each warns as l, i (l.kind + l.object + l.key + i)}
+										<li>
+											<b>{l.kind}</b> · {l.object}
+											<code>{plain(l.key)}</code>
+											<div class="muted small">
+												{plain(l.detail)}{#if l.cause}
+													· {plain(l.cause)}{/if}
+											</div>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</div>
+					{/if}
+				{/if}
 			</Card>
 
 			<details class="conf" data-testid="conflicts-section" bind:open={conflictsOpen}>
@@ -989,6 +1116,16 @@
 					{:else}
 						<Chip text="Ready to go live" variant="ok" />
 					{/if}
+					<button
+						class="btn sm"
+						type="button"
+						disabled={wa.disabled || busy}
+						title={wa.disabled ? wa.title : 'Withdraw this approved release; it will not go live'}
+						data-testid="withdraw-waiting"
+						onclick={() => askWithdraw(w.id)}
+					>
+						Withdraw…
+					</button>
 				</div>
 			{/if}
 			{#if rel.current}
@@ -1129,33 +1266,49 @@
 											{:else}<span class="muted">Never went live</span>{/if}
 										</td>
 										<td class="r nowrap">
-											{#if r.state === 'approved'}
-												<button
-													class="btn sm primary"
-													type="button"
-													disabled={wa.disabled || busy || blockers > 0}
-													title={wa.title ??
-														(blockers > 0
-															? `Fix ${blockers} go-live blocker${blockers === 1 ? '' : 's'}`
-															: undefined)}
-													onclick={() => askApply(r)}
-												>
-													Go live
-												</button>
-											{:else if r.state === 'applied_earlier'}
-												<button
-													class="btn sm"
-													type="button"
-													disabled={wa.disabled || busy}
-													title={wa.title ?? 'See what customers lose and get back, then confirm'}
-													data-testid="rollback-{r.id}"
-													onclick={() => openRollback(r.id)}
-												>
-													{r.rolled_back ? 'Apply again…' : 'Roll back to this…'}
-												</button>
-											{:else}
-												<span class="muted small">Running now</span>
-											{/if}
+											<div class="j14-acts">
+												{#if r.state === 'approved'}
+													<button
+														class="btn sm primary"
+														type="button"
+														disabled={wa.disabled || busy || blockers > 0}
+														title={wa.title ??
+															(blockers > 0
+																? `Fix ${blockers} go-live blocker${blockers === 1 ? '' : 's'}`
+																: undefined)}
+														onclick={() => askApply(r)}
+													>
+														Go live
+													</button>
+													<button
+														class="btn sm"
+														type="button"
+														disabled={wa.disabled || busy}
+														title={wa.disabled
+															? wa.title
+															: 'Withdraw this approved release; it will not go live and cannot be applied'}
+														data-testid="withdraw-{r.id}"
+														onclick={() => askWithdraw(r.id)}
+													>
+														Withdraw…
+													</button>
+												{:else if r.state === 'applied_earlier'}
+													<button
+														class="btn sm"
+														type="button"
+														disabled={wa.disabled || busy}
+														title={wa.title ?? 'See what customers lose and get back, then confirm'}
+														data-testid="rollback-{r.id}"
+														onclick={() => openRollback(r.id)}
+													>
+														{r.rolled_back ? 'Apply again…' : 'Roll back to this…'}
+													</button>
+												{:else if r.state === 'current'}
+													<span class="muted small">Running now</span>
+												{:else}
+													<span class="muted small">Withdrawn</span>
+												{/if}
+											</div>
 										</td>
 									</tr>
 								{/each}
@@ -1320,6 +1473,15 @@
 	confirmLabel="Discard change"
 	{busy}
 	onconfirm={confirmDiscard}
+/>
+
+<ConfirmDrawer
+	bind:open={withdrawOpen}
+	title="Withdraw {withdrawTarget ? releaseLabel(withdrawTarget) : 'this release'}?"
+	body="It stays in the audit trail but will not go live and cannot be applied. Your draft and the current release are unchanged."
+	confirmLabel="Withdraw release"
+	{busy}
+	onconfirm={confirmWithdraw}
 />
 
 <ConfirmDrawer
@@ -1515,6 +1677,69 @@
 		border-style: solid;
 		border-color: var(--accent);
 		background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+	}
+	.j14-preview-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		margin-top: 10px;
+		padding-top: 10px;
+		border-top: 1px solid var(--line);
+	}
+	.j14-preview {
+		margin-top: 8px;
+		padding: 8px 10px;
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--warn);
+		border-radius: 6px;
+		background: var(--sunk);
+	}
+	.j14-preview[data-state='empty'] {
+		border-left-color: var(--ok);
+	}
+	.j14-preview[data-state='blocked'] {
+		border-left-color: var(--err);
+	}
+	.j14-preview-head {
+		margin: 0 0 6px;
+		font-weight: 600;
+		font-size: 13px;
+	}
+	.j14-preview-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 6px;
+		font-size: 13px;
+	}
+	.j14-preview-list li {
+		padding: 6px 8px;
+		border: 1px solid var(--line);
+		border-radius: 5px;
+		background: var(--panel);
+		overflow-wrap: anywhere;
+	}
+	.j14-preview-list.warn li {
+		border-left: 3px solid var(--warn);
+	}
+	.j14-preview-list.err li {
+		border-left: 3px solid var(--err);
+	}
+	.j14-preview-err {
+		margin: 8px 0 0;
+		padding: 8px 10px;
+		border-left: 3px solid var(--err);
+		background: color-mix(in srgb, var(--err) 5%, var(--panel));
+		border-radius: 4px;
+		font-size: 13px;
+	}
+	.j14-acts {
+		display: inline-flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		justify-content: flex-end;
 	}
 	.j14-tsum {
 		display: flex;

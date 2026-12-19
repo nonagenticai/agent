@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	bundleDiff,
 	customerImpact,
+	lifecycle,
 	pinChanges,
 	previousOf,
 	ptDelta,
@@ -52,6 +53,42 @@ describe('J15 helpers', () => {
 		expect(previousOf(rows, 'a')).toBeNull();
 		expect(ptDelta(0.7, 0.75)).toBe('+5.0 pt');
 		expect(ptDelta(null, 0.75)).toBeNull();
+	});
+});
+
+describe('lifecycle for a withdrawn release', () => {
+	it('shows the cut, then withdrawn — never applied', () => {
+		const d = {
+			id: 'cfg-1',
+			state: 'withdrawn',
+			approved_by: 'u-a',
+			approved_at: '2026-10-20T10:00:00Z',
+			names: { 'u-a': 'Ada' },
+			released_at: null,
+			applied_at: null,
+			last_applied_at: null,
+			rollbacks: [],
+		} as never;
+		const events = [
+			{
+				id: 'e1',
+				action: 'release.withdrawn',
+				at: '2026-10-20T11:00:00Z',
+				actor_id: 'u-b',
+				actor_name: 'Bea',
+				status: 'success',
+				details: {},
+			},
+		] as never;
+		const steps = lifecycle(d, events, null, null);
+		expect(steps.map((s) => [s.key, s.status])).toEqual([
+			['cut', 'done'],
+			['apply', 'done'],
+			['live', 'todo'],
+		]);
+		expect(steps[1]!.label).toBe('Withdrawn');
+		expect(steps[1]!.detail).toContain('Bea');
+		expect(steps[1]!.detail).toContain('cannot be applied');
 	});
 });
 

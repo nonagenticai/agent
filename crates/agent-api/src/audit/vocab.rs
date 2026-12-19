@@ -144,6 +144,7 @@ pub const TENANT: &[&str] = &[
     "release.integrity_error", // B2 T12 (stored bundle no longer hashes; own transaction)
     "release.reapply",      // B2 T12
     "release.rollback",     // B2 T12
+    "release.withdrawn",    // migration 0286 (an approved release withdrawn before apply)
     "source.create",        // B3 T7 (credentials: set|none)
     "source.delete",        // B3 T7 (purge, documents_deleted, documents_kept)
     "source.replace",       // B3 T8 (a completed run replaced earlier documents; system actor)

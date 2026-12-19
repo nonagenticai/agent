@@ -7,7 +7,7 @@
 	import { onMount } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import { SELECTION_VALUE_KEYS, selectionValues } from '$lib/api/types/core';
-	import { api, app, guardOutcome } from '$lib/app.svelte';
+	import { api, app, guard, guardOutcome } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
 	import { ApiError } from '$lib/api/errors';
@@ -51,9 +51,9 @@
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Drawer from '$lib/ui/Drawer.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import RollbackPreviewJ14 from '$lib/release/RollbackPreviewJ14.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
-	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import ReleaseValidationTab from './ReleaseValidationTab.svelte';
 	import { releaseTabFromSearch } from './validation-tab';
 
@@ -179,6 +179,28 @@
 	);
 	let busy = $state(false);
 	let refused = $state<{ code: string; message: string; blocking: ReadinessItem[] } | null>(null);
+	/** Withdraw (approved releases only): impact first in a confirmation drawer, then the POST. */
+	let withdrawTarget = $state<string | null>(null);
+	let withdrawOpen = $state(false);
+	function askWithdraw(target: string) {
+		withdrawTarget = target;
+		withdrawOpen = true;
+	}
+	async function confirmWithdraw() {
+		const target = withdrawTarget;
+		withdrawOpen = false;
+		withdrawTarget = null;
+		if (!target || busy) return;
+		busy = true;
+		refused = null;
+		const ok = await guard(
+			() => api().withdrawRelease(target),
+			`Withdrew ${target}. It will not go live and cannot be applied.`,
+			'Not withdrawn',
+		);
+		busy = false;
+		if (ok) refreshAll();
+	}
 	/** Apply `target` (this release, or the previous one for "roll back"). */
 	async function apply(target: string, rollback: boolean) {
 		if (busy) return;
@@ -224,6 +246,7 @@
 		current: ['Live in Production', 'ok'],
 		approved: ['Approved · not applied', 'accent'],
 		applied_earlier: ['Superseded', 'muted'],
+		withdrawn: ['Withdrawn', 'muted'],
 	} as const;
 	const who = (d: ReleaseDetail, sub: string | null) => (sub ? (d.names[sub] ?? sub) : '—');
 	function pageHref(pid: string): string | null {
@@ -249,7 +272,7 @@
 >
 	{#snippet actions()}
 		<a class="btn" href={jobPath(app.job, '/release')}>All releases</a>
-		{#if detail.value.state === 'ok' && detail.value.data.state !== 'current'}
+		{#if detail.value.state === 'ok' && (detail.value.data.state === 'approved' || detail.value.data.state === 'applied_earlier')}
 			{@const rb = detail.value.data.state === 'applied_earlier'}
 			<button
 				class="btn primary"
@@ -260,6 +283,18 @@
 			>
 				{rb ? 'Roll back to this…' : 'Apply'}
 			</button>
+			{#if detail.value.data.state === 'approved'}
+				<button
+					class="btn"
+					type="button"
+					disabled={busy || wa.disabled}
+					title={wa.disabled ? wa.title : 'Withdraw this release; it will not go live and cannot be applied'}
+					data-testid="withdraw-release"
+					onclick={() => askWithdraw(id)}
+				>
+					Withdraw…
+				</button>
+			{/if}
 		{/if}
 		<button class="btn" type="button" onclick={toggleCompare} aria-pressed={showCompare}>
 			{showCompare ? 'Hide comparison' : 'Compare with current'}
@@ -297,7 +332,7 @@
 		{@const profile = profileValueChanges(d.selection, prev?.selection ?? null)}
 		{@const diff = bundleDiff(d.bundle, prev?.bundle ?? null)}
 		{@const current = a?.rows.find((r) => r.state === 'current') ?? null}
-		{@const shipped = d.state !== 'approved'}
+		{@const shipped = d.state === 'current' || d.state === 'applied_earlier'}
 
 		<!-- Identity + lifecycle -->
 		<section class="j15-hero" data-state={d.state} aria-label="Release identity and lifecycle">
@@ -596,7 +631,7 @@
 							<p class="muted">No production outcomes recorded for this release.</p>
 						{/if}
 
-						{#if d.state !== 'approved'}
+						{#if d.state === 'current' || d.state === 'applied_earlier'}
 							<div class="j15-rollback" data-testid="j15-rollback">
 								<h4 class="j15-h4">Rollback</h4>
 								{#if d.state === 'applied_earlier'}
@@ -696,6 +731,8 @@
 							<a class="small" href={jobPath(app.job, '/release#conflicts')}>Open Conflicts</a>
 						{:else if d.state === 'approved'}
 							<p class="muted">Conflicts are detected when it is applied.</p>
+						{:else if d.state === 'withdrawn'}
+							<p class="muted">This release was withdrawn and was never applied.</p>
 						{:else}
 							<p class="muted">Applying it clashed with none of your refinements.</p>
 						{/if}
@@ -882,6 +919,15 @@
 		{/if}
 	{/snippet}
 </LoadState>
+
+<ConfirmDrawer
+	bind:open={withdrawOpen}
+	title="Withdraw {withdrawTarget ?? id}?"
+	body="It stays in the audit trail but will not go live and cannot be applied. Your draft and the current release are unchanged."
+	confirmLabel="Withdraw release"
+	{busy}
+	onconfirm={confirmWithdraw}
+/>
 
 <Drawer bind:open={rbOpen} title={rollbackPreviewTitle(rbDirection, rbTarget ?? '')} wide>
 	{#if rbOpen && rbTarget}
