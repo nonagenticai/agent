@@ -123,9 +123,10 @@ pub async fn release_lane(conn: &mut PgConnection, job_id: Uuid) -> ApiResult<(V
     .bind(job_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let newest: Option<(String, String, String, DateTime<Utc>, String)> = sqlx::query_as(
-        "SELECT release_id, hash, approved_by, approved_at, state FROM job_release \
-          WHERE job_id = $1 ORDER BY approved_at DESC, release_id DESC LIMIT 1",
+    let waiting_row: Option<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT release_id, hash, approved_by, approved_at FROM job_release \
+          WHERE job_id = $1 AND state = 'approved' \
+          ORDER BY approved_at DESC, release_id DESC LIMIT 1",
     )
     .bind(job_id)
     .fetch_optional(&mut *conn)
@@ -134,11 +135,11 @@ pub async fn release_lane(conn: &mut PgConnection, job_id: Uuid) -> ApiResult<(V
         Some((id, hash, at)) => json!({"id": id, "hash": hash, "released_at": at.map(iso)}),
         None => Value::Null,
     };
-    let waiting = match newest {
-        Some((id, hash, by, at, state)) if state == "approved" => {
+    let waiting = match waiting_row {
+        Some((id, hash, by, at)) => {
             json!({"id": id, "hash": hash, "approved_by": by, "approved_at": iso(at)})
         }
-        _ => Value::Null,
+        None => Value::Null,
     };
     Ok((current, waiting))
 }

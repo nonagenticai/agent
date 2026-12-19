@@ -34,7 +34,9 @@ import type {
 	DraftSummary,
 	PublishedChange,
 	ConflictBoard,
+	ConflictPreview,
 	RollbackPreview,
+	WithdrawResult,
 } from '$lib/api/types/release';
 import type { ReadinessBoard, ReadinessItem, ReleaseReadiness } from '$lib/api/types/release';
 
@@ -59,6 +61,12 @@ export type ReleaseApi = {
 	releaseCut(id: string): Promise<ReleaseCut>;
 	/** `POST /api/jobs/{job}/releases/{id}/apply` — make a release current (apply, or roll back to it). */
 	applyRelease(id: string): Promise<ApplyResult>;
+	/** `POST /api/jobs/{job}/releases/{id}/withdraw` — withdraw an approved, not-applied release (release_manager);
+	 *  it will not go live and cannot be applied. 409 `release_current` / `release_applied` / `release_withdrawn`. */
+	withdrawRelease(id: string): Promise<WithdrawResult>;
+	/** `POST /api/jobs/{job}/releases/preview-conflicts` `{adopt_pins}` — read-only: the conflicts a cut adopting
+	 *  those template layers would raise against your refinements, before cutting. Nothing is stored. */
+	previewConflicts(adopt_pins: string[]): Promise<ConflictPreview>;
 	/** `GET /api/jobs/{job}/release-conflicts?status=open|all`. */
 	releaseConflicts(status: 'open' | 'all'): Promise<Paged<ReleaseConflict>>;
 	/** `POST /api/jobs/{job}/refinements/{revert|rebase}` for the conflict's row (Accept base / Keep mine). */

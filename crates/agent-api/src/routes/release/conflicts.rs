@@ -7,6 +7,8 @@
 //! - `GET /api/jobs/{job}/release-conflicts/board?status=open|all` — any member: `ConflictBoard` (J16 cards: base
 //!   before → after, `mine`, the stored `cause`, `impact` from [`impact`], where the decision is in draft → publish,
 //!   and the counts `open` (undecided) / `decided_in_draft`).
+//! - `POST /api/jobs/{job}/releases/preview-conflicts` — any member: the read-only `ConflictPreview` of the conflicts
+//!   a cut of the draft with `{adopt_pins}` would raise against the tenant's refinements (no release row written).
 //! - `resolveConflict` is `POST /api/jobs/{job}/refinements/{revert|rebase}` `{conflict}`: the refine route
 //!   (`routes::release::refine`) branches to [`resolve`]. The choice is a DRAFT change (D54) run through
 //!   `overlay::refine`, which saves `decision` on the place's open conflicts (`draft_key` = `overlay:<object>:<key>`
@@ -20,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::State;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -30,7 +32,7 @@ use uuid::Uuid;
 
 use super::draft::{Names, iso};
 use crate::design::{self, JobRef, Registry, ledger};
-use crate::error::{ApiError, ApiQuery, ApiResult};
+use crate::error::{ApiError, ApiJson, ApiQuery, ApiResult};
 use crate::page::paged;
 use crate::release::compile::TemplateCompiler;
 use crate::release::overlay::{self, JOB_SETTING, Op};
@@ -47,6 +49,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/jobs/{job}/release-conflicts/board",
             get(conflict_board),
+        )
+        .route(
+            "/api/jobs/{job}/releases/preview-conflicts",
+            post(preview_conflicts),
         )
 }
 
@@ -361,6 +367,25 @@ async fn conflict_board(
         "current_release": current_release,
         "draft_count": draft_count,
     })))
+}
+
+/// `POST /api/jobs/{job}/releases/preview-conflicts` — any member: the read-only `ConflictPreview` of what cutting
+/// the draft with `adopt_pins` would raise against the tenant's refinements. One READ ONLY transaction (no release,
+/// conflict or audit row; the compile cache is not written), rolled back like every read.
+async fn preview_conflicts(
+    JobMember(j): JobMember,
+    State(st): State<AppState>,
+    ApiJson(input): ApiJson<crate::release::conflicts::PreviewInput>,
+) -> ApiResult<Json<Value>> {
+    let mut tx = st.db.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    crate::tenancy::set_tenant(&mut tx, j.t.tenant).await?;
+    crate::tenancy::set_job(&mut tx, j.job_id).await?;
+    let v = crate::release::conflicts::preview(&mut tx, &st, &j, &input).await?;
+    tx.rollback().await?;
+    Ok(Json(v))
 }
 
 #[derive(sqlx::FromRow)]

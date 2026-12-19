@@ -120,6 +120,7 @@ async fn test_suite(
             None => {
                 sqlx::query_as(
                     "SELECT release_id, state FROM job_release WHERE job_id = $1 \
+                        AND state <> 'withdrawn' \
                   ORDER BY approved_at DESC, release_id DESC LIMIT 1",
                 )
                 .bind(job.id)
