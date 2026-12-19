@@ -62,7 +62,17 @@
   var STORE = "nonagentic-webchat:" + key;
   var IDENTITY_URL = script.getAttribute("data-identity-url") || "";
   var MAX_ASSERTION = 2048;
-  var SIGN_IN_TEXT = "Please sign in to continue.";
+  /* `data-attr` (or `data-open-attr`) overrides the primary opener attribute; `.cb-open` stays bound as the
+     legacy hook. A plain attribute name is wrapped as `[name]`; a simple attribute/class/id selector is kept. */
+  var OPEN_SELECTOR = (function () {
+    var raw = (script.getAttribute("data-attr") || script.getAttribute("data-open-attr") || "").trim();
+    if (!raw) return "[data-open-chat], .cb-open";
+    var primary = "";
+    if (/^[A-Za-z][A-Za-z0-9_-]*$/.test(raw)) primary = "[" + raw + "]";
+    else if (/^\[[A-Za-z][A-Za-z0-9_-]*\]$/.test(raw)) primary = raw;
+    else if (/^[.#][A-Za-z_][A-Za-z0-9_-]*$/.test(raw)) primary = raw;
+    return primary ? primary + ", .cb-open" : "[data-open-chat], .cb-open";
+  })();
   var ATTACH_URL = base + "/api/webchat/attachments";
   var ACCEPT = "image/jpeg,image/png,image/webp,application/pdf,image/heic,image/heif";
   var MAX_FILES = 3;
@@ -71,24 +81,791 @@
   var MAX_SIDE = 4096;
   var JPEG_QUALITY = 0.85;
   var SHOWN_TYPES = { "image/jpeg": 1, "image/png": 1, "image/webp": 1, "application/pdf": 1 };
-  var REFUSALS = {
-    unsupported_type: "That file type is not supported. Please send a photo (JPEG, PNG or WebP) or a PDF.",
-    too_large: "That file is too big. The limit is 10 MB.",
-    payload_too_large: "That file is too big. The limit is 10 MB.",
-    too_many_pixels: "That image is too large. Please send a smaller photo.",
-    animated: "Animated images are not supported. Please send a still photo.",
-    malformed_image: "We could not read that image. Please try another one.",
-    malformed_pdf: "We could not read that PDF. Please try another one.",
-    active_pdf: "That PDF cannot be accepted because it contains active content. Please send a plain PDF or a photo.",
-    encrypted_pdf: "That PDF is password protected. Please remove the password and try again.",
-    attachments_off: "Photos and PDFs are turned off for this chat. Please type your message instead.",
-    quota: "We cannot take more files right now. Please try again later.",
-    attachment_quota: "We cannot take more files right now. Please try again later.",
-    malware: "This file can't be accepted.",
-    scan_unavailable: "We can't accept files right now, please try again later.",
-    storage_unavailable: "We can't accept files right now, please try again later.",
-    rate_limited: "You have sent a lot of files. Please wait a while and try again."
+  /* Attachment refusal reasons map to localized catalog entries (defined below); the getters resolve per locale. */
+  var REFUSAL_KEYS = {
+    unsupported_type: "refuseUnsupportedType",
+    too_large: "refuseTooLarge",
+    payload_too_large: "refuseTooLarge",
+    too_many_pixels: "refuseTooManyPixels",
+    animated: "refuseAnimated",
+    malformed_image: "refuseMalformedImage",
+    malformed_pdf: "refuseMalformedPdf",
+    active_pdf: "refuseActivePdf",
+    encrypted_pdf: "refuseEncryptedPdf",
+    attachments_off: "refuseAttachmentsOff",
+    quota: "refuseQuota",
+    attachment_quota: "refuseQuota",
+    malware: "refuseMalware",
+    scan_unavailable: "refuseScanUnavailable",
+    storage_unavailable: "refuseScanUnavailable",
+    rate_limited: "refuseRateLimited"
   };
+  var REFUSALS = {};
+  for (var refusalKey in REFUSAL_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(REFUSAL_KEYS, refusalKey)) {
+      (function (reason, catalogKey) {
+        Object.defineProperty(REFUSALS, reason, {
+          enumerable: true,
+          get: function () {
+            return t(catalogKey);
+          }
+        });
+      })(refusalKey, REFUSAL_KEYS[refusalKey]);
+    }
+  }
+
+  /* ---- locale + chrome ------------------------------------------------------------------------------------------
+     Runtime chrome in the 10 supported locales (en, nl, pl, fr, es, de, ar, he, zh, ru). The en table is the
+     reference; nl/de/fr/es/pl/ar/he wording follows the merqi-site runtime catalog (dist/chat-widget.js) where a
+     matching string exists; the zh and ru tables and the remaining strings are authored here. `t(key, vars)`
+     falls back to English per key so a missing entry never leaves a blank label. */
+  var SUPPORTED = { en: 1, nl: 1, pl: 1, fr: 1, es: 1, de: 1, ar: 1, he: 1, zh: 1, ru: 1 };
+  var RTL = { ar: 1, he: 1 };
+  var CATALOG = {
+    en: {
+      openChat: "Open chat",
+      closeChat: "Close chat",
+      chatWithUs: "Chat with us",
+      messages: "Messages",
+      typing: "The assistant is typing",
+      message: "Message",
+      placeholder: "Type a message",
+      send: "Send",
+      sendMessage: "Send message",
+      attach: "Attach a photo or PDF",
+      filesToSend: "Files to send",
+      sources: "Sources",
+      rateConversation: "Rate this conversation from 1 to 5",
+      rateOf: "Rate {n} of 5",
+      empty: "Ask us anything.",
+      suggested: "Suggested questions",
+      welcomeBack: "Hi {name}, welcome back.",
+      signIn: "Sign in",
+      signInText: "Please sign in to continue.",
+      disclosure: "You are chatting with an AI assistant. Ask for a person at any time.",
+      retry: "Try again",
+      rateLimitedWait: "Too many requests. Please wait {seconds} seconds and try again.",
+      handover: "Handover notice: ",
+      handoverEta: "Expected reply within about {minutes} minutes.",
+      waitForFile: "Please wait for your file to finish uploading.",
+      writeFirst: "Write your message first. Your file is sent right after it.",
+      maxFiles: "You can attach up to {n} files to one message.",
+      attachSoon: "You can attach files in a moment",
+      fileOpenFailed: "That file could not be opened. Please try again.",
+      attached: "Attached {name}",
+      verified: "Verified",
+      verifyPrompt: "Please complete the verification to start the chat.",
+      errRateLimited: "Please wait a moment before sending another message.",
+      errNotAvailable: "The assistant is not available right now.",
+      errTimeout: "That took too long. Please try again.",
+      errPaused: "This chat is paused for a while. Please try again later.",
+      errVerify: "We could not verify this browser. Send your message to try again.",
+      errUnreachable: "We could not reach the chat. Please send your message again.",
+      errGeneric: "Sorry, something went wrong. Please try again.",
+      sessionEnded: "Your chat session has ended. Please send a new message to continue.",
+      fileSendFailed: "That file could not be sent. Please try again."
+    },
+    nl: {
+      openChat: "Chat openen",
+      closeChat: "Chat sluiten",
+      chatWithUs: "Chat met ons",
+      messages: "Berichten",
+      typing: "De assistent is aan het typen",
+      message: "Bericht",
+      placeholder: "Typ een bericht",
+      send: "Verzenden",
+      sendMessage: "Bericht verzenden",
+      attach: "Foto of pdf toevoegen",
+      filesToSend: "Bestanden om te verzenden",
+      sources: "Bronnen",
+      rateConversation: "Beoordeel dit gesprek van 1 tot 5",
+      rateOf: "Beoordeel {n} van 5",
+      empty: "Stel ons gerust een vraag.",
+      suggested: "Voorgestelde vragen",
+      welcomeBack: "Hoi {name}, welkom terug.",
+      signIn: "Inloggen",
+      signInText: "Log in om verder te gaan.",
+      disclosure: "U chat met een AI-assistent. Vraag op elk moment om een medewerker.",
+      retry: "Opnieuw proberen",
+      rateLimitedWait: "Te veel verzoeken. Probeer het over {seconds} seconden opnieuw.",
+      handover: "Overdracht: ",
+      handoverEta: "Verwacht antwoord binnen ongeveer {minutes} minuten.",
+      waitForFile: "Even geduld terwijl je bestand wordt geüpload.",
+      writeFirst: "Schrijf eerst je bericht. Je bestand wordt daarna direct verzonden.",
+      maxFiles: "Je kunt maximaal {n} bestanden aan één bericht toevoegen.",
+      attachSoon: "Je kunt zo bestanden toevoegen",
+      fileOpenFailed: "Dat bestand kon niet worden geopend. Probeer het opnieuw.",
+      attached: "{name} toegevoegd",
+      verified: "Geverifieerd",
+      verifyPrompt: "Voltooi de verificatie om de chat te starten.",
+      errRateLimited: "Wacht alsjeblieft even voordat je nog een bericht stuurt.",
+      errNotAvailable: "De assistent is momenteel niet beschikbaar.",
+      errTimeout: "Dat duurde te lang. Probeer het opnieuw.",
+      errPaused: "Deze chat is tijdelijk gepauzeerd. Probeer het later opnieuw.",
+      errVerify: "We konden deze browser niet verifiëren. Stuur je bericht om het opnieuw te proberen.",
+      errUnreachable: "We konden de chat niet bereiken. Stuur je bericht opnieuw.",
+      errGeneric: "Er is iets misgegaan. Probeer het opnieuw.",
+      sessionEnded: "Je chatsessie is beëindigd. Stuur een nieuw bericht om verder te gaan.",
+      fileSendFailed: "Dat bestand kon niet worden verzonden. Probeer het opnieuw."
+    },
+    pl: {
+      openChat: "Otwórz czat",
+      closeChat: "Zamknij czat",
+      chatWithUs: "Porozmawiaj z nami",
+      messages: "Wiadomości",
+      typing: "Asystent pisze",
+      message: "Wiadomość",
+      placeholder: "Napisz wiadomość",
+      send: "Wyślij",
+      sendMessage: "Wyślij wiadomość",
+      attach: "Dołącz zdjęcie lub PDF",
+      filesToSend: "Pliki do wysłania",
+      sources: "Źródła",
+      rateConversation: "Oceń tę rozmowę od 1 do 5",
+      rateOf: "Oceń {n} z 5",
+      empty: "Zapytaj nas o cokolwiek.",
+      suggested: "Sugerowane pytania",
+      welcomeBack: "Cześć {name}, witaj ponownie.",
+      signIn: "Zaloguj się",
+      signInText: "Zaloguj się, aby kontynuować.",
+      disclosure: "Rozmawiasz z asystentem AI. W każdej chwili możesz poprosić o osobę.",
+      retry: "Spróbuj ponownie",
+      rateLimitedWait: "Zbyt wiele żądań. Spróbuj ponownie za {seconds} s.",
+      handover: "Przekazanie: ",
+      handoverEta: "Odpowiedź w ciągu około {minutes} min.",
+      waitForFile: "Poczekaj, aż plik zostanie przesłany.",
+      writeFirst: "Najpierw napisz wiadomość. Plik zostanie wysłany zaraz po niej.",
+      maxFiles: "Możesz dołączyć maksymalnie {n} pliki do jednej wiadomości.",
+      attachSoon: "Za chwilę możesz dołączyć pliki",
+      fileOpenFailed: "Nie udało się otworzyć tego pliku. Spróbuj ponownie.",
+      attached: "Dołączono {name}",
+      verified: "Zweryfikowano",
+      verifyPrompt: "Dokończ weryfikację, aby rozpocząć czat.",
+      errRateLimited: "Poczekaj chwilę przed wysłaniem kolejnej wiadomości.",
+      errNotAvailable: "Asystent jest teraz niedostępny.",
+      errTimeout: "To trwało zbyt długo. Spróbuj ponownie.",
+      errPaused: "Ten czat jest chwilowo wstrzymany. Spróbuj ponownie później.",
+      errVerify: "Nie udało się zweryfikować tej przeglądarki. Wyślij wiadomość, aby spróbować ponownie.",
+      errUnreachable: "Nie udało się połączyć z czatem. Wyślij wiadomość ponownie.",
+      errGeneric: "Przepraszamy, coś poszło nie tak. Spróbuj ponownie.",
+      sessionEnded: "Twoja sesja czatu wygasła. Wyślij nową wiadomość, aby kontynuować.",
+      fileSendFailed: "Nie udało się wysłać tego pliku. Spróbuj ponownie."
+    },
+    fr: {
+      openChat: "Ouvrir le chat",
+      closeChat: "Fermer le chat",
+      chatWithUs: "Discutez avec nous",
+      messages: "Messages",
+      typing: "L'assistant écrit",
+      message: "Message",
+      placeholder: "Écrivez un message",
+      send: "Envoyer",
+      sendMessage: "Envoyer le message",
+      attach: "Joindre une photo ou un PDF",
+      filesToSend: "Fichiers à envoyer",
+      sources: "Sources",
+      rateConversation: "Notez cette conversation de 1 à 5",
+      rateOf: "Notez {n} sur 5",
+      empty: "Posez-nous vos questions.",
+      suggested: "Questions suggérées",
+      welcomeBack: "Bonjour {name}, bon retour.",
+      signIn: "Se connecter",
+      signInText: "Connectez-vous pour continuer.",
+      disclosure: "Vous dialoguez avec un assistant IA. Demandez une personne à tout moment.",
+      retry: "Réessayer",
+      rateLimitedWait: "Trop de requêtes. Veuillez réessayer dans {seconds} secondes.",
+      handover: "Transfert : ",
+      handoverEta: "Réponse attendue sous environ {minutes} minutes.",
+      waitForFile: "Veuillez attendre la fin de l'envoi de votre fichier.",
+      writeFirst: "Écrivez d'abord votre message. Votre fichier sera envoyé juste après.",
+      maxFiles: "Vous pouvez joindre jusqu'à {n} fichiers à un message.",
+      attachSoon: "Vous pourrez joindre des fichiers dans un instant",
+      fileOpenFailed: "Impossible d'ouvrir ce fichier. Veuillez réessayer.",
+      attached: "{name} joint",
+      verified: "Vérifié",
+      verifyPrompt: "Veuillez terminer la vérification pour démarrer le chat.",
+      errRateLimited: "Veuillez patienter un instant avant d'envoyer un autre message.",
+      errNotAvailable: "L'assistant n'est pas disponible pour le moment.",
+      errTimeout: "Cela a pris trop de temps. Veuillez réessayer.",
+      errPaused: "Ce chat est en pause pour le moment. Veuillez réessayer plus tard.",
+      errVerify: "Nous n'avons pas pu vérifier ce navigateur. Envoyez votre message pour réessayer.",
+      errUnreachable: "Impossible de joindre le chat. Veuillez envoyer votre message à nouveau.",
+      errGeneric: "Désolé, une erreur s'est produite. Veuillez réessayer.",
+      sessionEnded: "Votre session de chat a expiré. Envoyez un nouveau message pour continuer.",
+      fileSendFailed: "Ce fichier n'a pas pu être envoyé. Veuillez réessayer."
+    },
+    es: {
+      openChat: "Abrir chat",
+      closeChat: "Cerrar chat",
+      chatWithUs: "Chatea con nosotros",
+      messages: "Mensajes",
+      typing: "El asistente está escribiendo",
+      message: "Mensaje",
+      placeholder: "Escribe un mensaje",
+      send: "Enviar",
+      sendMessage: "Enviar mensaje",
+      attach: "Adjuntar una foto o PDF",
+      filesToSend: "Archivos para enviar",
+      sources: "Fuentes",
+      rateConversation: "Valora esta conversación del 1 al 5",
+      rateOf: "Valora con {n} de 5",
+      empty: "Pregúntanos lo que quieras.",
+      suggested: "Preguntas sugeridas",
+      welcomeBack: "Hola {name}, bienvenido de nuevo.",
+      signIn: "Iniciar sesión",
+      signInText: "Inicia sesión para continuar.",
+      disclosure: "Estás hablando con un asistente de IA. Pide una persona en cualquier momento.",
+      retry: "Intentar de nuevo",
+      rateLimitedWait: "Demasiadas solicitudes. Inténtalo de nuevo en {seconds} segundos.",
+      handover: "Aviso de transferencia: ",
+      handoverEta: "Respuesta prevista en unos {minutes} minutos.",
+      waitForFile: "Espera a que termine de subirse tu archivo.",
+      writeFirst: "Escribe primero tu mensaje. Tu archivo se enviará justo después.",
+      maxFiles: "Puedes adjuntar hasta {n} archivos a un mensaje.",
+      attachSoon: "Podrás adjuntar archivos en un momento",
+      fileOpenFailed: "No se pudo abrir ese archivo. Inténtalo de nuevo.",
+      attached: "{name} adjuntado",
+      verified: "Verificado",
+      verifyPrompt: "Completa la verificación para iniciar el chat.",
+      errRateLimited: "Espera un momento antes de enviar otro mensaje.",
+      errNotAvailable: "El asistente no está disponible ahora mismo.",
+      errTimeout: "Tardó demasiado. Inténtalo de nuevo.",
+      errPaused: "Este chat está en pausa por un tiempo. Inténtalo más tarde.",
+      errVerify: "No pudimos verificar este navegador. Envía tu mensaje para intentarlo de nuevo.",
+      errUnreachable: "No pudimos comunicarnos con el chat. Vuelve a enviar tu mensaje.",
+      errGeneric: "Lo sentimos, algo salió mal. Inténtalo de nuevo.",
+      sessionEnded: "Tu sesión de chat ha terminado. Envía un mensaje nuevo para continuar.",
+      fileSendFailed: "No se pudo enviar ese archivo. Inténtalo de nuevo."
+    },
+    de: {
+      openChat: "Chat öffnen",
+      closeChat: "Chat schließen",
+      chatWithUs: "Chatte mit uns",
+      messages: "Nachrichten",
+      typing: "Der Assistent tippt",
+      message: "Nachricht",
+      placeholder: "Nachricht eingeben",
+      send: "Senden",
+      sendMessage: "Nachricht senden",
+      attach: "Foto oder PDF anhängen",
+      filesToSend: "Dateien zum Senden",
+      sources: "Quellen",
+      rateConversation: "Bewerte dieses Gespräch von 1 bis 5",
+      rateOf: "Bewerte mit {n} von 5",
+      empty: "Frag uns alles.",
+      suggested: "Vorgeschlagene Fragen",
+      welcomeBack: "Hallo {name}, willkommen zurück.",
+      signIn: "Anmelden",
+      signInText: "Bitte melde dich an, um fortzufahren.",
+      disclosure: "Sie chatten mit einem KI-Assistenten. Sie können jederzeit nach einer Person fragen.",
+      retry: "Erneut versuchen",
+      rateLimitedWait: "Zu viele Anfragen. Bitte versuche es in {seconds} Sekunden erneut.",
+      handover: "Übergabehinweis: ",
+      handoverEta: "Antwort voraussichtlich innerhalb von etwa {minutes} Minuten.",
+      waitForFile: "Bitte warte, bis deine Datei hochgeladen ist.",
+      writeFirst: "Schreibe zuerst deine Nachricht. Deine Datei wird direkt danach gesendet.",
+      maxFiles: "Du kannst bis zu {n} Dateien an eine Nachricht anhängen.",
+      attachSoon: "Du kannst gleich Dateien anhängen",
+      fileOpenFailed: "Diese Datei konnte nicht geöffnet werden. Bitte versuche es erneut.",
+      attached: "{name} angehängt",
+      verified: "Verifiziert",
+      verifyPrompt: "Bitte schließe die Verifizierung ab, um den Chat zu starten.",
+      errRateLimited: "Bitte warte einen Moment, bevor du eine weitere Nachricht sendest.",
+      errNotAvailable: "Der Assistent ist gerade nicht verfügbar.",
+      errTimeout: "Das hat zu lange gedauert. Bitte versuche es erneut.",
+      errPaused: "Dieser Chat ist vorübergehend pausiert. Bitte versuche es später erneut.",
+      errVerify: "Wir konnten diesen Browser nicht verifizieren. Sende deine Nachricht, um es erneut zu versuchen.",
+      errUnreachable: "Wir konnten den Chat nicht erreichen. Bitte sende deine Nachricht erneut.",
+      errGeneric: "Entschuldigung, etwas ist schiefgelaufen. Bitte versuche es erneut.",
+      sessionEnded: "Deine Chat-Sitzung ist beendet. Bitte sende eine neue Nachricht, um fortzufahren.",
+      fileSendFailed: "Diese Datei konnte nicht gesendet werden. Bitte versuche es erneut."
+    },
+    ar: {
+      openChat: "افتح الدردشة",
+      closeChat: "إغلاق الدردشة",
+      chatWithUs: "تحدث معنا",
+      messages: "الرسائل",
+      typing: "المساعد يكتب",
+      message: "رسالة",
+      placeholder: "اكتب رسالة",
+      send: "إرسال",
+      sendMessage: "إرسال الرسالة",
+      attach: "أرفق صورة أو ملف PDF",
+      filesToSend: "الملفات للإرسال",
+      sources: "المصادر",
+      rateConversation: "قيّم هذه المحادثة من 1 إلى 5",
+      rateOf: "قيّم {n} من 5",
+      empty: "اسألنا أي شيء.",
+      suggested: "أسئلة مقترحة",
+      welcomeBack: "مرحبًا {name}، أهلاً بعودتك.",
+      signIn: "تسجيل الدخول",
+      signInText: "يرجى تسجيل الدخول للمتابعة.",
+      disclosure: "أنت تتحدث مع مساعد ذكاء اصطناعي. اطلب التحدث مع شخص في أي وقت.",
+      retry: "حاول مجددًا",
+      rateLimitedWait: "طلبات كثيرة جدًا. يُرجى المحاولة مرة أخرى بعد {seconds} ثانية.",
+      handover: "إشعار التحويل: ",
+      handoverEta: "من المتوقع الرد خلال نحو {minutes} دقيقة.",
+      waitForFile: "يرجى الانتظار حتى ينتهي رفع ملفك.",
+      writeFirst: "اكتب رسالتك أولاً. سيُرسل ملفك بعدها مباشرة.",
+      maxFiles: "يمكنك إرفاق حتى {n} ملفات برسالة واحدة.",
+      attachSoon: "يمكنك إرفاق الملفات بعد لحظات",
+      fileOpenFailed: "تعذّر فتح هذا الملف. يُرجى المحاولة مرة أخرى.",
+      attached: "تم إرفاق {name}",
+      verified: "تم التحقق",
+      verifyPrompt: "يرجى إكمال التحقق لبدء الدردشة.",
+      errRateLimited: "يرجى الانتظار لحظة قبل إرسال رسالة أخرى.",
+      errNotAvailable: "المساعد غير متاح الآن.",
+      errTimeout: "استغرق ذلك وقتًا طويلاً. يُرجى المحاولة مرة أخرى.",
+      errPaused: "هذه الدردشة متوقفة مؤقتًا. يُرجى المحاولة لاحقًا.",
+      errVerify: "تعذّر التحقق من هذا المتصفح. أرسل رسالتك للمحاولة مرة أخرى.",
+      errUnreachable: "تعذّر الوصول إلى الدردشة. يُرجى إرسال رسالتك مجددًا.",
+      errGeneric: "عذرًا، حدث خطأ ما. يُرجى المحاولة مرة أخرى.",
+      sessionEnded: "انتهت جلسة الدردشة. يُرجى إرسال رسالة جديدة للمتابعة.",
+      fileSendFailed: "تعذّر إرسال هذا الملف. يُرجى المحاولة مرة أخرى."
+    },
+    he: {
+      openChat: "פתח צ׳אט",
+      closeChat: "סגור צ׳אט",
+      chatWithUs: "שוחח איתנו",
+      messages: "הודעות",
+      typing: "העוזר מקליד",
+      message: "הודעה",
+      placeholder: "כתוב הודעה",
+      send: "שלח",
+      sendMessage: "שלח הודעה",
+      attach: "צרף תמונה או PDF",
+      filesToSend: "קבצים לשליחה",
+      sources: "מקורות",
+      rateConversation: "דרג את השיחה מ-1 עד 5",
+      rateOf: "דרג {n} מתוך 5",
+      empty: "שאל אותנו כל דבר.",
+      suggested: "שאלות מוצעות",
+      welcomeBack: "היי {name}, ברוך שובך.",
+      signIn: "התחבר",
+      signInText: "יש להתחבר כדי להמשיך.",
+      disclosure: "אתה משוחח עם עוזר בינה מלאכותית. אפשר לבקש אדם בכל רגע.",
+      retry: "נסה שוב",
+      rateLimitedWait: "יותר מדי בקשות. נסה שוב בעוד {seconds} שניות.",
+      handover: "הודעת העברה: ",
+      handoverEta: "תשובה צפויה תוך כ-{minutes} דקות.",
+      waitForFile: "המתן עד שהקובץ יסיים להיטען.",
+      writeFirst: "כתוב קודם את ההודעה. הקובץ יישלח מיד אחריה.",
+      maxFiles: "אפשר לצרף עד {n} קבצים להודעה אחת.",
+      attachSoon: "אפשר יהיה לצרף קבצים בעוד רגע",
+      fileOpenFailed: "לא ניתן לפתוח את הקובץ. נסה שוב.",
+      attached: "צורף {name}",
+      verified: "אומת",
+      verifyPrompt: "השלם את האימות כדי להתחיל את הצ׳אט.",
+      errRateLimited: "המתן רגע לפני שליחת הודעה נוספת.",
+      errNotAvailable: "העוזר אינו זמין כרגע.",
+      errTimeout: "זה לקח זמן רב מדי. נסה שוב.",
+      errPaused: "הצ׳אט מושהה לזמן מה. נסה שוב מאוחר יותר.",
+      errVerify: "לא הצלחנו לאמת את הדפדפן. שלח את ההודעה כדי לנסות שוב.",
+      errUnreachable: "לא הצלחנו להגיע לצ׳אט. שלח את ההודעה שוב.",
+      errGeneric: "מצטערים, משהו השתבש. נסה שוב.",
+      sessionEnded: "הפעלת הצ׳אט הסתיימה. שלח הודעה חדשה כדי להמשיך.",
+      fileSendFailed: "לא ניתן לשלוח את הקובץ. נסה שוב."
+    },
+    /* zh and ru authored here (not present in the merqi-site catalog). */
+    zh: {
+      openChat: "打开聊天",
+      closeChat: "关闭聊天",
+      chatWithUs: "和我们聊聊",
+      messages: "消息",
+      typing: "助手正在输入",
+      message: "消息",
+      placeholder: "输入消息",
+      send: "发送",
+      sendMessage: "发送消息",
+      attach: "添加照片或 PDF",
+      filesToSend: "待发送文件",
+      sources: "来源",
+      rateConversation: "为本次对话评分（1 到 5）",
+      rateOf: "评 {n} 分（满分 5 分）",
+      empty: "有什么想问的都可以。",
+      suggested: "建议问题",
+      welcomeBack: "你好 {name}，欢迎回来。",
+      signIn: "登录",
+      signInText: "请登录后继续。",
+      disclosure: "您正在与 AI 助手对话。您可以随时要求转接人工。",
+      retry: "重试",
+      rateLimitedWait: "请求过多。请在 {seconds} 秒后重试。",
+      handover: "转接通知：",
+      handoverEta: "预计约 {minutes} 分钟内回复。",
+      waitForFile: "请等待文件上传完成。",
+      writeFirst: "请先输入消息，您的文件会在消息后立即发送。",
+      maxFiles: "每条消息最多可添加 {n} 个文件。",
+      attachSoon: "稍后即可添加文件",
+      fileOpenFailed: "无法打开该文件。请重试。",
+      attached: "已添加 {name}",
+      verified: "已验证",
+      verifyPrompt: "请完成验证以开始聊天。",
+      errRateLimited: "请稍等片刻再发送下一条消息。",
+      errNotAvailable: "助手暂时不可用。",
+      errTimeout: "等待时间过长。请重试。",
+      errPaused: "此聊天已暂停一段时间。请稍后再试。",
+      errVerify: "无法验证此浏览器。请发送消息再试一次。",
+      errUnreachable: "无法连接到聊天。请重新发送消息。",
+      errGeneric: "抱歉，出了点问题。请重试。",
+      sessionEnded: "您的聊天会话已结束。请发送新消息继续。",
+      fileSendFailed: "无法发送该文件。请重试。"
+    },
+    ru: {
+      openChat: "Открыть чат",
+      closeChat: "Закрыть чат",
+      chatWithUs: "Чат с нами",
+      messages: "Сообщения",
+      typing: "Ассистент печатает",
+      message: "Сообщение",
+      placeholder: "Введите сообщение",
+      send: "Отправить",
+      sendMessage: "Отправить сообщение",
+      attach: "Прикрепить фото или PDF",
+      filesToSend: "Файлы к отправке",
+      sources: "Источники",
+      rateConversation: "Оцените этот разговор от 1 до 5",
+      rateOf: "Оценка {n} из 5",
+      empty: "Спрашивайте что угодно.",
+      suggested: "Предложенные вопросы",
+      welcomeBack: "Здравствуйте, {name}, с возвращением.",
+      signIn: "Войти",
+      signInText: "Войдите, чтобы продолжить.",
+      disclosure: "Вы общаетесь с ИИ-ассистентом. В любой момент можно попросить сотрудника.",
+      retry: "Попробовать снова",
+      rateLimitedWait: "Слишком много запросов. Повторите попытку через {seconds} с.",
+      handover: "Уведомление о передаче: ",
+      handoverEta: "Ответ ожидается примерно в течение {minutes} мин.",
+      waitForFile: "Подождите, пока файл загрузится.",
+      writeFirst: "Сначала напишите сообщение. Файл отправится сразу после него.",
+      maxFiles: "К одному сообщению можно прикрепить до {n} файлов.",
+      attachSoon: "Файлы можно будет прикрепить через мгновение",
+      fileOpenFailed: "Не удалось открыть этот файл. Попробуйте снова.",
+      attached: "Прикреплено: {name}",
+      verified: "Проверено",
+      verifyPrompt: "Пройдите проверку, чтобы начать чат.",
+      errRateLimited: "Подождите немного перед отправкой следующего сообщения.",
+      errNotAvailable: "Ассистент сейчас недоступен.",
+      errTimeout: "Это заняло слишком много времени. Попробуйте снова.",
+      errPaused: "Этот чат временно приостановлен. Попробуйте позже.",
+      errVerify: "Не удалось проверить этот браузер. Отправьте сообщение, чтобы попробовать снова.",
+      errUnreachable: "Не удалось связаться с чатом. Отправьте сообщение ещё раз.",
+      errGeneric: "Извините, что-то пошло не так. Попробуйте снова.",
+      sessionEnded: "Сеанс чата завершён. Отправьте новое сообщение, чтобы продолжить.",
+      fileSendFailed: "Не удалось отправить этот файл. Попробуйте снова."
+    }
+  };
+
+  /* The remaining visible status/aria/refusal strings (attachment refusals, upload chips, queued notices). */
+  var CHROME_EXTRA = {
+    en: {
+      refuseUnsupportedType: "That file type is not supported. Please send a photo (JPEG, PNG or WebP) or a PDF.",
+      refuseTooLarge: "That file is too big. The limit is 10 MB.",
+      refuseTooManyPixels: "That image is too large. Please send a smaller photo.",
+      refuseAnimated: "Animated images are not supported. Please send a still photo.",
+      refuseMalformedImage: "We could not read that image. Please try another one.",
+      refuseMalformedPdf: "We could not read that PDF. Please try another one.",
+      refuseActivePdf: "That PDF cannot be accepted because it contains active content. Please send a plain PDF or a photo.",
+      refuseEncryptedPdf: "That PDF is password protected. Please remove the password and try again.",
+      refuseAttachmentsOff: "Photos and PDFs are turned off for this chat. Please type your message instead.",
+      refuseQuota: "We cannot take more files right now. Please try again later.",
+      refuseMalware: "This file can't be accepted.",
+      refuseScanUnavailable: "We can't accept files right now, please try again later.",
+      refuseRateLimited: "You have sent a lot of files. Please wait a while and try again.",
+      queuedText: "Your chat was refreshed. Your file is kept and is sent right after your next message.",
+      pickedText: "Your file is sent right after your message.",
+      uploading: "Uploading {name}",
+      removeFile: "Remove {name}",
+      cancelUpload: "Cancel upload of {name}",
+      openImage: "Open image {name}",
+      download: "Download {name}",
+      imageLoading: "Loading image",
+      imageUnavailable: "Image unavailable",
+      sentYou: "Sent you {files}"
+    },
+    nl: {
+      refuseUnsupportedType: "Dit bestandstype wordt niet ondersteund. Stuur een foto (JPEG, PNG of WebP) of een pdf.",
+      refuseTooLarge: "Dit bestand is te groot. De limiet is 10 MB.",
+      refuseTooManyPixels: "Die afbeelding is te groot. Stuur een kleinere foto.",
+      refuseAnimated: "Geanimeerde afbeeldingen worden niet ondersteund. Stuur een stilstaande foto.",
+      refuseMalformedImage: "We konden die afbeelding niet lezen. Probeer een andere.",
+      refuseMalformedPdf: "We konden die pdf niet lezen. Probeer een andere.",
+      refuseActivePdf: "Die pdf kan niet worden geaccepteerd omdat hij actieve inhoud bevat. Stuur een gewone pdf of een foto.",
+      refuseEncryptedPdf: "Die pdf is met een wachtwoord beveiligd. Verwijder het wachtwoord en probeer het opnieuw.",
+      refuseAttachmentsOff: "Foto's en pdf's zijn uitgeschakeld voor deze chat. Typ in plaats daarvan je bericht.",
+      refuseQuota: "We kunnen nu geen bestanden meer aannemen. Probeer het later opnieuw.",
+      refuseMalware: "Dit bestand kan niet worden geaccepteerd.",
+      refuseScanUnavailable: "We kunnen nu geen bestanden aannemen, probeer het later opnieuw.",
+      refuseRateLimited: "Je hebt veel bestanden verstuurd. Wacht even en probeer het opnieuw.",
+      queuedText: "Je chat is vernieuwd. Je bestand is bewaard en wordt direct na je volgende bericht verzonden.",
+      pickedText: "Je bestand wordt direct na je bericht verzonden.",
+      uploading: "Bezig met uploaden: {name}",
+      removeFile: "Verwijder {name}",
+      cancelUpload: "Upload annuleren van {name}",
+      openImage: "Afbeelding openen: {name}",
+      download: "Downloaden: {name}",
+      imageLoading: "Afbeelding laden",
+      imageUnavailable: "Afbeelding niet beschikbaar",
+      sentYou: "Stuurde je {files}"
+    },
+    pl: {
+      refuseUnsupportedType: "Ten typ pliku nie jest obsługiwany. Wyślij zdjęcie (JPEG, PNG lub WebP) albo PDF.",
+      refuseTooLarge: "Ten plik jest za duży. Limit to 10 MB.",
+      refuseTooManyPixels: "To zdjęcie jest za duże. Wyślij mniejsze zdjęcie.",
+      refuseAnimated: "Animowane obrazy nie są obsługiwane. Wyślij zwykłe zdjęcie.",
+      refuseMalformedImage: "Nie udało się odczytać tego zdjęcia. Spróbuj innego.",
+      refuseMalformedPdf: "Nie udało się odczytać tego PDF-a. Spróbuj innego.",
+      refuseActivePdf: "Ten PDF nie może zostać przyjęty, ponieważ zawiera aktywną treść. Wyślij zwykły PDF lub zdjęcie.",
+      refuseEncryptedPdf: "Ten PDF jest zabezpieczony hasłem. Usuń hasło i spróbuj ponownie.",
+      refuseAttachmentsOff: "Zdjęcia i pliki PDF są wyłączone dla tego czatu. Napisz wiadomość tekstową.",
+      refuseQuota: "Nie możemy teraz przyjąć więcej plików. Spróbuj ponownie później.",
+      refuseMalware: "Ten plik nie może zostać przyjęty.",
+      refuseScanUnavailable: "Nie możemy teraz przyjąć plików, spróbuj ponownie później.",
+      refuseRateLimited: "Wysłałeś dużo plików. Poczekaj chwilę i spróbuj ponownie.",
+      queuedText: "Czat został odświeżony. Plik jest zachowany i zostanie wysłany zaraz po następnej wiadomości.",
+      pickedText: "Plik zostanie wysłany zaraz po Twojej wiadomości.",
+      uploading: "Przesyłanie: {name}",
+      removeFile: "Usuń {name}",
+      cancelUpload: "Anuluj przesyłanie: {name}",
+      openImage: "Otwórz obraz: {name}",
+      download: "Pobierz {name}",
+      imageLoading: "Ładowanie obrazu",
+      imageUnavailable: "Obraz niedostępny",
+      sentYou: "Wysłał(a) Ci {files}"
+    },
+    fr: {
+      refuseUnsupportedType: "Ce type de fichier n'est pas pris en charge. Envoyez une photo (JPEG, PNG ou WebP) ou un PDF.",
+      refuseTooLarge: "Ce fichier est trop volumineux. La limite est de 10 Mo.",
+      refuseTooManyPixels: "Cette image est trop grande. Envoyez une photo plus petite.",
+      refuseAnimated: "Les images animées ne sont pas prises en charge. Envoyez une photo fixe.",
+      refuseMalformedImage: "Nous n'avons pas pu lire cette image. Essayez-en une autre.",
+      refuseMalformedPdf: "Nous n'avons pas pu lire ce PDF. Essayez-en un autre.",
+      refuseActivePdf: "Ce PDF ne peut pas être accepté car il contient du contenu actif. Envoyez un PDF simple ou une photo.",
+      refuseEncryptedPdf: "Ce PDF est protégé par mot de passe. Retirez le mot de passe et réessayez.",
+      refuseAttachmentsOff: "Les photos et les PDF sont désactivés pour ce chat. Veuillez saisir votre message.",
+      refuseQuota: "Nous ne pouvons pas accepter d'autres fichiers pour le moment. Réessayez plus tard.",
+      refuseMalware: "Ce fichier ne peut pas être accepté.",
+      refuseScanUnavailable: "Nous ne pouvons pas accepter de fichiers pour le moment, réessayez plus tard.",
+      refuseRateLimited: "Vous avez envoyé beaucoup de fichiers. Patientez un peu et réessayez.",
+      queuedText: "Votre chat a été actualisé. Votre fichier est conservé et sera envoyé juste après votre prochain message.",
+      pickedText: "Votre fichier sera envoyé juste après votre message.",
+      uploading: "Envoi de {name}",
+      removeFile: "Retirer {name}",
+      cancelUpload: "Annuler l'envoi de {name}",
+      openImage: "Ouvrir l'image {name}",
+      download: "Télécharger {name}",
+      imageLoading: "Chargement de l'image",
+      imageUnavailable: "Image indisponible",
+      sentYou: "Vous a envoyé {files}"
+    },
+    es: {
+      refuseUnsupportedType: "Ese tipo de archivo no es compatible. Envía una foto (JPEG, PNG o WebP) o un PDF.",
+      refuseTooLarge: "Ese archivo es demasiado grande. El límite es de 10 MB.",
+      refuseTooManyPixels: "Esa imagen es demasiado grande. Envía una foto más pequeña.",
+      refuseAnimated: "Las imágenes animadas no son compatibles. Envía una foto fija.",
+      refuseMalformedImage: "No pudimos leer esa imagen. Prueba con otra.",
+      refuseMalformedPdf: "No pudimos leer ese PDF. Prueba con otro.",
+      refuseActivePdf: "Ese PDF no se puede aceptar porque contiene contenido activo. Envía un PDF normal o una foto.",
+      refuseEncryptedPdf: "Ese PDF está protegido con contraseña. Quita la contraseña e inténtalo de nuevo.",
+      refuseAttachmentsOff: "Las fotos y los PDF están desactivados para este chat. Escribe tu mensaje en su lugar.",
+      refuseQuota: "No podemos aceptar más archivos ahora mismo. Inténtalo más tarde.",
+      refuseMalware: "No se puede aceptar este archivo.",
+      refuseScanUnavailable: "No podemos aceptar archivos ahora mismo; inténtalo más tarde.",
+      refuseRateLimited: "Has enviado muchos archivos. Espera un poco e inténtalo de nuevo.",
+      queuedText: "Tu chat se actualizó. Tu archivo se conserva y se enviará justo después de tu próximo mensaje.",
+      pickedText: "Tu archivo se enviará justo después de tu mensaje.",
+      uploading: "Subiendo {name}",
+      removeFile: "Quitar {name}",
+      cancelUpload: "Cancelar subida de {name}",
+      openImage: "Abrir imagen {name}",
+      download: "Descargar {name}",
+      imageLoading: "Cargando imagen",
+      imageUnavailable: "Imagen no disponible",
+      sentYou: "Te envió {files}"
+    },
+    de: {
+      refuseUnsupportedType: "Dieser Dateityp wird nicht unterstützt. Sende ein Foto (JPEG, PNG oder WebP) oder ein PDF.",
+      refuseTooLarge: "Diese Datei ist zu groß. Das Limit liegt bei 10 MB.",
+      refuseTooManyPixels: "Dieses Bild ist zu groß. Bitte sende ein kleineres Foto.",
+      refuseAnimated: "Animierte Bilder werden nicht unterstützt. Bitte sende ein Standbild.",
+      refuseMalformedImage: "Wir konnten dieses Bild nicht lesen. Bitte versuche es mit einem anderen.",
+      refuseMalformedPdf: "Wir konnten dieses PDF nicht lesen. Bitte versuche es mit einem anderen.",
+      refuseActivePdf: "Dieses PDF kann nicht angenommen werden, da es aktive Inhalte enthält. Sende ein einfaches PDF oder ein Foto.",
+      refuseEncryptedPdf: "Dieses PDF ist passwortgeschützt. Bitte entferne das Passwort und versuche es erneut.",
+      refuseAttachmentsOff: "Fotos und PDFs sind für diesen Chat deaktiviert. Bitte tippe stattdessen deine Nachricht.",
+      refuseQuota: "Wir können gerade keine weiteren Dateien annehmen. Bitte versuche es später erneut.",
+      refuseMalware: "Diese Datei kann nicht angenommen werden.",
+      refuseScanUnavailable: "Wir können gerade keine Dateien annehmen, bitte versuche es später erneut.",
+      refuseRateLimited: "Du hast viele Dateien gesendet. Bitte warte einen Moment und versuche es erneut.",
+      queuedText: "Dein Chat wurde neu geladen. Deine Datei bleibt erhalten und wird direkt nach deiner nächsten Nachricht gesendet.",
+      pickedText: "Deine Datei wird direkt nach deiner Nachricht gesendet.",
+      uploading: "Hochladen: {name}",
+      removeFile: "Entfernen: {name}",
+      cancelUpload: "Hochladen abbrechen: {name}",
+      openImage: "Bild öffnen: {name}",
+      download: "Herunterladen: {name}",
+      imageLoading: "Bild wird geladen",
+      imageUnavailable: "Bild nicht verfügbar",
+      sentYou: "Hat dir {files} gesendet"
+    },
+    ar: {
+      refuseUnsupportedType: "نوع الملف هذا غير مدعوم. يُرجى إرسال صورة (JPEG أو PNG أو WebP) أو ملف PDF.",
+      refuseTooLarge: "هذا الملف كبير جدًا. الحد الأقصى 10 ميغابايت.",
+      refuseTooManyPixels: "هذه الصورة كبيرة جدًا. يُرجى إرسال صورة أصغر.",
+      refuseAnimated: "الصور المتحركة غير مدعومة. يُرجى إرسال صورة ثابتة.",
+      refuseMalformedImage: "تعذّر قراءة هذه الصورة. يُرجى تجربة صورة أخرى.",
+      refuseMalformedPdf: "تعذّر قراءة ملف PDF هذا. يُرجى تجربة ملف آخر.",
+      refuseActivePdf: "لا يمكن قبول ملف PDF هذا لاحتوائه على محتوى نشط. يُرجى إرسال ملف PDF عادي أو صورة.",
+      refuseEncryptedPdf: "ملف PDF هذا محمي بكلمة مرور. يُرجى إزالة كلمة المرور والمحاولة مجددًا.",
+      refuseAttachmentsOff: "الصور وملفات PDF معطّلة لهذه الدردشة. يُرجى كتابة رسالتك بدلاً من ذلك.",
+      refuseQuota: "لا يمكننا استقبال المزيد من الملفات الآن. يُرجى المحاولة لاحقًا.",
+      refuseMalware: "لا يمكن قبول هذا الملف.",
+      refuseScanUnavailable: "لا يمكننا قبول الملفات الآن، يُرجى المحاولة لاحقًا.",
+      refuseRateLimited: "لقد أرسلت ملفات كثيرة. يُرجى الانتظار قليلاً ثم المحاولة مجددًا.",
+      queuedText: "تم تحديث الدردشة. تم الاحتفاظ بملفك وسيُرسل مباشرة بعد رسالتك التالية.",
+      pickedText: "سيُرسل ملفك مباشرة بعد رسالتك.",
+      uploading: "جارٍ رفع {name}",
+      removeFile: "إزالة {name}",
+      cancelUpload: "إلغاء رفع {name}",
+      openImage: "فتح صورة {name}",
+      download: "تنزيل {name}",
+      imageLoading: "جارٍ تحميل الصورة",
+      imageUnavailable: "الصورة غير متاحة",
+      sentYou: "أرسل لك {files}"
+    },
+    he: {
+      refuseUnsupportedType: "סוג הקובץ הזה אינו נתמך. שלח תמונה (JPEG, PNG או WebP) או PDF.",
+      refuseTooLarge: "הקובץ הזה גדול מדי. המגבלה היא 10 MB.",
+      refuseTooManyPixels: "התמונה הזו גדולה מדי. שלח תמונה קטנה יותר.",
+      refuseAnimated: "תמונות מונפשות אינן נתמכות. שלח תמונה סטטית.",
+      refuseMalformedImage: "לא הצלחנו לקרוא את התמונה. נסה תמונה אחרת.",
+      refuseMalformedPdf: "לא הצלחנו לקרוא את ה-PDF. נסה קובץ אחר.",
+      refuseActivePdf: "לא ניתן לקבל את ה-PDF הזה כי הוא מכיל תוכן פעיל. שלח PDF רגיל או תמונה.",
+      refuseEncryptedPdf: "ה-PDF הזה מוגן בסיסמה. הסר את הסיסמה ונסה שוב.",
+      refuseAttachmentsOff: "תמונות ו-PDF כבויים בצ׳אט הזה. כתוב את ההודעה במקום.",
+      refuseQuota: "לא ניתן לקבל עוד קבצים כרגע. נסה שוב מאוחר יותר.",
+      refuseMalware: "לא ניתן לקבל את הקובץ הזה.",
+      refuseScanUnavailable: "לא ניתן לקבל קבצים כרגע, נסה שוב מאוחר יותר.",
+      refuseRateLimited: "שלחת הרבה קבצים. המתן רגע ונסה שוב.",
+      queuedText: "הצ׳אט רוענן. הקובץ נשמר ויישלח מיד אחרי ההודעה הבאה שלך.",
+      pickedText: "הקובץ יישלח מיד אחרי ההודעה שלך.",
+      uploading: "מעלה את {name}",
+      removeFile: "הסר את {name}",
+      cancelUpload: "בטל העלאה של {name}",
+      openImage: "פתח תמונה {name}",
+      download: "הורד {name}",
+      imageLoading: "טוען תמונה",
+      imageUnavailable: "התמונה לא זמינה",
+      sentYou: "שלח לך {files}"
+    },
+    zh: {
+      refuseUnsupportedType: "不支持该文件类型。请发送照片（JPEG、PNG 或 WebP）或 PDF。",
+      refuseTooLarge: "该文件太大，上限为 10 MB。",
+      refuseTooManyPixels: "该图片太大，请发送较小的照片。",
+      refuseAnimated: "不支持动态图片，请发送静态照片。",
+      refuseMalformedImage: "无法读取该图片，请换一张试试。",
+      refuseMalformedPdf: "无法读取该 PDF，请换一个试试。",
+      refuseActivePdf: "该 PDF 含动态内容，无法接收。请发送普通 PDF 或照片。",
+      refuseEncryptedPdf: "该 PDF 有密码保护。请移除密码后重试。",
+      refuseAttachmentsOff: "此聊天已关闭照片和 PDF 功能，请改为输入消息。",
+      refuseQuota: "目前无法接收更多文件，请稍后再试。",
+      refuseMalware: "无法接收该文件。",
+      refuseScanUnavailable: "目前无法接收文件，请稍后再试。",
+      refuseRateLimited: "您发送了太多文件。请稍等片刻后再试。",
+      queuedText: "聊天已刷新。您的文件已保留，将在您下一条消息后立即发送。",
+      pickedText: "您的文件将在消息后立即发送。",
+      uploading: "正在上传 {name}",
+      removeFile: "移除 {name}",
+      cancelUpload: "取消上传 {name}",
+      openImage: "打开图片 {name}",
+      download: "下载 {name}",
+      imageLoading: "正在加载图片",
+      imageUnavailable: "图片不可用",
+      sentYou: "给您发送了 {files}"
+    },
+    ru: {
+      refuseUnsupportedType: "Этот тип файла не поддерживается. Отправьте фото (JPEG, PNG или WebP) или PDF.",
+      refuseTooLarge: "Этот файл слишком большой. Ограничение — 10 МБ.",
+      refuseTooManyPixels: "Это изображение слишком большое. Отправьте фото поменьше.",
+      refuseAnimated: "Анимированные изображения не поддерживаются. Отправьте обычное фото.",
+      refuseMalformedImage: "Не удалось прочитать это изображение. Попробуйте другое.",
+      refuseMalformedPdf: "Не удалось прочитать этот PDF. Попробуйте другой.",
+      refuseActivePdf: "Этот PDF нельзя принять: он содержит активное содержимое. Отправьте обычный PDF или фото.",
+      refuseEncryptedPdf: "Этот PDF защищён паролем. Снимите пароль и повторите попытку.",
+      refuseAttachmentsOff: "Фото и PDF отключены для этого чата. Пожалуйста, напишите сообщение текстом.",
+      refuseQuota: "Сейчас мы не можем принять больше файлов. Попробуйте позже.",
+      refuseMalware: "Этот файл нельзя принять.",
+      refuseScanUnavailable: "Сейчас мы не можем принять файлы. Попробуйте позже.",
+      refuseRateLimited: "Вы отправили много файлов. Подождите немного и повторите попытку.",
+      queuedText: "Чат обновлён. Ваш файл сохранён и будет отправлен сразу после следующего сообщения.",
+      pickedText: "Ваш файл будет отправлен сразу после сообщения.",
+      uploading: "Загрузка {name}",
+      removeFile: "Удалить {name}",
+      cancelUpload: "Отменить загрузку {name}",
+      openImage: "Открыть изображение {name}",
+      download: "Скачать {name}",
+      imageLoading: "Загрузка изображения",
+      imageUnavailable: "Изображение недоступно",
+      sentYou: "Отправил(а) вам {files}"
+    }
+  };
+  for (var extraLocale in CHROME_EXTRA) {
+    if (Object.prototype.hasOwnProperty.call(CHROME_EXTRA, extraLocale) && CATALOG[extraLocale]) {
+      for (var extraKey in CHROME_EXTRA[extraLocale]) {
+        if (Object.prototype.hasOwnProperty.call(CHROME_EXTRA[extraLocale], extraKey)) {
+          CATALOG[extraLocale][extraKey] = CHROME_EXTRA[extraLocale][extraKey];
+        }
+      }
+    }
+  }
+
+  function normalizeLocale(raw) {
+    if (typeof raw !== "string") return "";
+    var l = raw.trim().toLowerCase().replace(/_/g, "-");
+    if (!l) return "";
+    var base = l.split("-")[0];
+    if (base === "zh") return "zh";
+    if (base === "iw") return "he";
+    return SUPPORTED[base] ? base : "";
+  }
+
+  var LOCALE = (function () {
+    var candidates = [];
+    try {
+      if (document.documentElement) candidates.push(document.documentElement.getAttribute("lang"));
+    } catch (e) {
+      /* no document element */
+    }
+    try {
+      candidates.push(script.getAttribute("data-lang"));
+    } catch (e) {
+      /* no script attribute */
+    }
+    try {
+      if (typeof navigator !== "undefined" && navigator && navigator.language) {
+        candidates.push(navigator.language);
+      }
+    } catch (e) {
+      /* no navigator */
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      var n = normalizeLocale(candidates[i]);
+      if (n) return n;
+    }
+    return "en";
+  })();
+
+  function t(key, vars) {
+    var cat = CATALOG[LOCALE] || CATALOG.en;
+    var s = cat[key];
+    if (s == null) s = CATALOG.en[key];
+    if (s == null) s = key;
+    if (vars) {
+      s = s.replace(/\{(\w+)\}/g, function (m, k) {
+        return vars[k] != null ? String(vars[k]) : m;
+      });
+    }
+    return s;
+  }
 
   // ---- state ----------------------------------------------------------------------------------------------------
   function randomId() {
@@ -229,7 +1006,9 @@
     ".launcher svg{width:26px;height:26px;fill:currentColor}" +
     ".panel{position:fixed;right:20px;bottom:88px;z-index:2147483647;width:min(380px,calc(100vw - 32px));height:min(560px,calc(100vh - 120px));display:flex;flex-direction:column;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}" +
     ".panel[hidden]{display:none}" +
-    "@media (max-width:480px){.panel{right:16px;left:16px;width:auto;bottom:84px}}" +
+    ".root[dir=\"rtl\"] .launcher{right:auto;left:20px}" +
+    ".root[dir=\"rtl\"] .panel{right:auto;left:20px}" +
+    "@media (max-width:480px){.panel{right:16px;left:16px;width:auto;bottom:84px}.root[dir=\"rtl\"] .panel{right:16px;left:16px}}" +
     ".head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--line);font-weight:600;font-size:15px}" +
     ".close{border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:22px;line-height:1;padding:2px 6px;border-radius:6px}" +
     ".list{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px;font-size:14px;line-height:1.45}" +
@@ -242,16 +1021,24 @@
     ".md blockquote{padding:2px 0 2px 10px;border-left:3px solid rgba(127,127,127,.4);color:var(--muted)}.md blockquote p+p,.md blockquote *+p{margin-top:4px}" +
     ".md hr{border:0;border-top:1px solid var(--line);margin:10px 0}.md del{text-decoration:line-through}" +
     ".md .table-wrap{overflow-x:auto}.md table{border-collapse:collapse;font-size:.95em}.md th,.md td{border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}.md th{background:rgba(127,127,127,.12);font-weight:600}.md th.al-center,.md td.al-center{text-align:center}.md th.al-right,.md td.al-right{text-align:right}" +
+    ".root[dir=\"rtl\"] .md ul,.root[dir=\"rtl\"] .md ol{padding-left:0;padding-right:18px}" +
+    ".root[dir=\"rtl\"] .md blockquote{padding:2px 10px 2px 0;border-left:0;border-right:3px solid rgba(127,127,127,.4)}" +
+    ".root[dir=\"rtl\"] .md th,.root[dir=\"rtl\"] .md td{text-align:right}.root[dir=\"rtl\"] .md th.al-center,.root[dir=\"rtl\"] .md td.al-center{text-align:center}.root[dir=\"rtl\"] .md th.al-right,.root[dir=\"rtl\"] .md td.al-right{text-align:left}" +
     ".user{align-self:flex-end;background:var(--me);color:var(--me-fg);border-bottom-right-radius:4px}" +
     ".assistant{align-self:flex-start;background:var(--them);color:var(--fg);border-bottom-left-radius:4px}" +
+    ".root[dir=\"rtl\"] .user{border-bottom-right-radius:12px;border-bottom-left-radius:4px}" +
+    ".root[dir=\"rtl\"] .assistant{border-bottom-left-radius:12px;border-bottom-right-radius:4px}" +
     ".sources{align-self:flex-start;display:flex;flex-direction:column;gap:2px;max-width:85%;padding:6px 10px;font-size:12.5px;border-left:2px solid var(--line)}" +
+    ".root[dir=\"rtl\"] .sources{border-left:0;border-right:2px solid var(--line)}" +
     ".sources-h{color:var(--muted);font-weight:600}" +
     ".sources a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}" +
     ".sources a:hover{text-decoration:underline}" +
     ".who{align-self:flex-start;margin:4px 0 -4px 4px;color:var(--muted);font-size:12px}" +
+    ".root[dir=\"rtl\"] .who{margin-left:0;margin-right:4px}" +
     ".empty{color:var(--muted);font-size:13px;text-align:center;margin:auto 0}" +
     ".suggests{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0}" +
     ".suggest{font:inherit;font-size:13px;padding:6px 10px;border-radius:999px;border:1px solid var(--line);background:var(--them);color:var(--fg);cursor:pointer;text-align:left}" +
+    ".root[dir=\"rtl\"] .suggest{text-align:right}" +
     ".suggest:hover{border-color:var(--accent)}" +
     ".typing{align-self:flex-start;display:flex;gap:4px;padding:10px 12px;background:var(--them);border-radius:12px}" +
     ".typing[hidden]{display:none}" +
@@ -261,6 +1048,11 @@
     "@media (prefers-reduced-motion:reduce){.typing span{animation:none}}" +
     ".status{min-height:0;padding:0 14px;font-size:12.5px;color:var(--err)}" +
     ".status:not(:empty){padding:6px 14px}" +
+    ".status .retry{margin-inline-start:8px;border:0;background:transparent;color:var(--accent);font:inherit;font-weight:600;cursor:pointer;padding:0;text-decoration:underline}" +
+    ".notice{align-self:stretch;display:flex;flex-wrap:wrap;align-items:baseline;gap:4px;padding:8px 11px;border:1px solid var(--line);border-inline-start:3px solid var(--accent);border-radius:10px;background:var(--them);color:var(--fg);font-size:13px}" +
+    ".notice-prefix{font-weight:600}" +
+    ".notice-body{white-space:pre-wrap;overflow-wrap:anywhere}" +
+    ".notice-eta{color:var(--muted);font-size:12px}" +
     ".ts{display:flex;justify-content:center;font-size:12.5px;color:var(--muted)}.ts:not(:empty){padding:6px 14px}" +
     ".form{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line)}" +
     "textarea{flex:1;resize:none;min-height:40px;max-height:120px;padding:9px 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.4}" +
@@ -277,6 +1069,7 @@
     ".attach:disabled{opacity:.45;cursor:default}.attach svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}" +
     ".chips{list-style:none;margin:0;padding:6px 10px 0;display:flex;flex-wrap:wrap;gap:6px;border-top:1px solid var(--line)}.chips[hidden]{display:none}" +
     ".chip{display:flex;align-items:center;gap:6px;max-width:100%;padding:4px 6px 4px 10px;border:1px solid var(--line);border-radius:999px;font-size:12.5px;background:var(--them)}" +
+    ".root[dir=\"rtl\"] .chip{padding:4px 10px 4px 6px}" +
     ".chip .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px}.chip progress{width:48px;height:6px}" +
     ".chip button{border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:16px;line-height:1;padding:2px 6px;border-radius:6px}" +
     ".files{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}" +
@@ -349,7 +1142,7 @@
   var panelId = "nwc-panel";
   var launcher = el("button", "launcher", {
     type: "button",
-    "aria-label": "Open chat",
+    "aria-label": t("openChat"),
     "aria-expanded": "false",
     "aria-controls": panelId
   });
@@ -362,12 +1155,12 @@
   icon.appendChild(path);
   launcher.appendChild(icon);
 
-  var panel = el("div", "panel", { id: panelId, role: "dialog", "aria-label": "Chat with us", "aria-modal": "false" });
+  var panel = el("div", "panel", { id: panelId, role: "dialog", "aria-label": t("chatWithUs"), "aria-modal": "false" });
   panel.hidden = true;
   var head = el("div", "head");
   var title = el("span");
-  title.textContent = "Chat with us";
-  var closeBtn = el("button", "close", { type: "button", "aria-label": "Close chat" });
+  title.textContent = t("chatWithUs");
+  var closeBtn = el("button", "close", { type: "button", "aria-label": t("closeChat") });
   closeBtn.textContent = "×";
   head.appendChild(title);
   head.appendChild(closeBtn);
@@ -376,12 +1169,12 @@
   var SURF = typeof globalThis !== "undefined" ? globalThis.NonAgenticWebchatSurface : null;
 
   /* The list is rebuilt on every render, so it is not live itself; `live` announces each new message once. */
-  var list = el("div", "list", { role: "log", "aria-live": "off", "aria-label": "Messages", tabindex: "0" });
+  var list = el("div", "list", { role: "log", "aria-live": "off", "aria-label": t("messages"), tabindex: "0" });
   var live = el("div", "sr", { "aria-live": "polite", "aria-atomic": "true", "data-live": "" });
   /* Visually hidden even when the host page blocks the shadow <style> (CSSOM is not subject to style-src). */
   live.style.cssText =
     "position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0";
-  var typing = el("div", "typing", { role: "status", "aria-label": "The assistant is typing" });
+  var typing = el("div", "typing", { role: "status", "aria-label": t("typing") });
   typing.appendChild(el("span"));
   typing.appendChild(el("span"));
   typing.appendChild(el("span"));
@@ -392,7 +1185,7 @@
   signBox.hidden = true;
   var signText = el("span");
   var signLink = el("a", null, { rel: "noopener" });
-  signLink.textContent = "Sign in";
+  signLink.textContent = t("signIn");
   signLink.hidden = true;
   signBox.appendChild(signText);
   signBox.appendChild(signLink);
@@ -403,13 +1196,13 @@
   var form = el("form", "form");
   var input = el("textarea", null, {
     rows: "1",
-    "aria-label": "Message",
-    placeholder: "Type a message",
+    "aria-label": t("message"),
+    placeholder: t("placeholder"),
     maxlength: String(MAX_CHARS)
   });
-  var sendBtn = el("button", "send", { type: "submit", "aria-label": "Send message" });
-  sendBtn.textContent = "Send";
-  var attachBtn = el("button", "attach", { type: "button", "aria-label": "Attach a photo or PDF" });
+  var sendBtn = el("button", "send", { type: "submit", "aria-label": t("sendMessage") });
+  sendBtn.textContent = t("send");
+  var attachBtn = el("button", "attach", { type: "button", "aria-label": t("attach") });
   var clip = document.createElementNS(svgNs, "svg");
   clip.setAttribute("viewBox", "0 0 24 24");
   clip.setAttribute("aria-hidden", "true");
@@ -422,7 +1215,7 @@
   attachBtn.appendChild(clip);
   var fileInput = el("input", null, { type: "file", accept: ACCEPT, multiple: "", tabindex: "-1", "aria-hidden": "true" });
   fileInput.hidden = true;
-  var chipsBox = el("ul", "chips", { "aria-label": "Files to send" });
+  var chipsBox = el("ul", "chips", { "aria-label": t("filesToSend") });
   chipsBox.hidden = true;
   form.appendChild(attachBtn);
   form.appendChild(fileInput);
@@ -463,9 +1256,9 @@
   /* The answer's sources: a labelled list of links after the answer. Built with textContent and a fixed
      target/rel; nothing here is inserted as HTML. */
   function sourcesBox(citations) {
-    var box = el("div", "sources", { "aria-label": "Sources" });
+    var box = el("div", "sources", { "aria-label": t("sources") });
     var head = el("div", "sources-h");
-    head.textContent = "Sources";
+    head.textContent = t("sources");
     box.appendChild(head);
     for (var i = 0; i < citations.length; i++) {
       var c = citations[i];
@@ -480,10 +1273,10 @@
 
   /* The CSAT answer: five buttons that send the digit as a message. */
   function csatButtons() {
-    var row = el("div", "csat", { role: "group", "aria-label": "Rate this conversation from 1 to 5" });
+    var row = el("div", "csat", { role: "group", "aria-label": t("rateConversation") });
     for (var n = 1; n <= 5; n++) {
       (function (digit) {
-        var b = el("button", null, { type: "button", "aria-label": "Rate " + digit + " of 5", "data-csat": digit });
+        var b = el("button", null, { type: "button", "aria-label": t("rateOf", { n: digit }), "data-csat": digit });
         b.textContent = digit;
         b.addEventListener("click", function () {
           if (busy) return;
@@ -562,11 +1355,14 @@
     var box = el("div", "files");
     refs.forEach(function (ref) {
       if (ref.media_type === "application/pdf") {
-        var chip = el("button", "filechip", { type: "button", "aria-label": "Download " + ref.display_name });
+        var chip = el("button", "filechip", {
+          type: "button",
+          "aria-label": t("download", { name: ref.display_name })
+        });
         chip.textContent = "PDF " + ref.display_name;
         chip.addEventListener("click", function () {
           fetchBlob(ref).then(function (u) {
-            if (!u) return setStatus("That file could not be opened. Please try again.");
+            if (!u) return setStatus(t("fileOpenFailed"));
             var a = el("a", null, { href: u, download: ref.display_name });
             shadow.appendChild(a);
             a.click();
@@ -576,12 +1372,15 @@
         box.appendChild(chip);
         return;
       }
-      var thumb = el("button", "thumb wait", { type: "button", "aria-label": "Open image " + ref.display_name });
-      thumb.textContent = "Loading image";
+      var thumb = el("button", "thumb wait", {
+        type: "button",
+        "aria-label": t("openImage", { name: ref.display_name })
+      });
+      thumb.textContent = t("imageLoading");
       var url = null;
       fetchBlob(ref).then(function (u) {
         if (!u) {
-          thumb.textContent = "Image unavailable";
+          thumb.textContent = t("imageUnavailable");
           return;
         }
         url = u;
@@ -609,13 +1408,13 @@
       name.textContent = c.name;
       li.appendChild(name);
       if (c.status !== "ready" && c.status !== "queued") {
-        var pr = el("progress", null, { max: "100", "aria-label": "Uploading " + c.name });
+        var pr = el("progress", null, { max: "100", "aria-label": t("uploading", { name: c.name }) });
         if (c.status === "uploading") pr.value = c.progress;
         li.appendChild(pr);
       }
       var x = el("button", null, {
         type: "button",
-        "aria-label": (c.status === "ready" ? "Remove " : "Cancel upload of ") + c.name
+        "aria-label": t(c.status === "ready" ? "removeFile" : "cancelUpload", { name: c.name })
       });
       x.textContent = "×";
       x.addEventListener("click", function () {
@@ -633,7 +1432,7 @@
     attachBtn.hidden = state.attach === false;
     /* enabled as soon as a session exists; a file picked before the conversation does is queued (addFiles) */
     attachBtn.disabled = !state.session;
-    attachBtn.title = attachBtn.disabled ? "You can attach files in a moment" : "";
+    attachBtn.title = attachBtn.disabled ? t("attachSoon") : "";
   }
 
   function refusalText(status, body) {
@@ -642,9 +1441,9 @@
     if (key && REFUSALS[key]) return REFUSALS[key];
     if (status === 429) return REFUSALS.rate_limited;
     if (status === 413) return REFUSALS.too_large;
-    if (status === 401 || status === 403) return "Your chat session has ended. Please send a new message to continue.";
-    if (status === 0 || status === 503) return "We could not reach the chat. Please try again.";
-    return "That file could not be sent. Please try again.";
+    if (status === 401 || status === 403) return t("sessionEnded");
+    if (status === 0 || status === 503) return t("errUnreachable");
+    return t("fileSendFailed");
   }
 
   function typeOk(f) {
@@ -717,8 +1516,6 @@
     });
   }
 
-  var QUEUED_TEXT = "Your chat was refreshed. Your file is kept and is sent right after your next message.";
-  var PICKED_TEXT = "Your file is sent right after your message.";
 
   /* The admin turned customer files off (422 attachments_off, or the history read says so): hide the paperclip now,
      remember it for this tab's stored session, drop every waiting file and say why in plain words. */
@@ -772,7 +1569,7 @@
       chip.status = "queued";
       chip.progress = 0;
       renderChips();
-      setStatus(QUEUED_TEXT);
+      setStatus(t("queuedText"));
       return "queued";
     }
     if (r.status === 422 && r.body && r.body.error && r.body.error.reason === "attachments_off") {
@@ -791,7 +1588,7 @@
     chip.ref = refs[0];
     chip.status = "ready";
     renderChips();
-    live.textContent = "Attached " + chip.ref.display_name;
+    live.textContent = t("attached", { name: chip.ref.display_name });
     return "ok";
   }
 
@@ -806,7 +1603,7 @@
       var f = files[i];
       if (state.attach === false) return;
       if (chips.length >= MAX_FILES) {
-        setStatus("You can attach up to " + MAX_FILES + " files to one message.");
+        setStatus(t("maxFiles", { n: MAX_FILES }));
         return;
       }
       if (!typeOk(f)) {
@@ -823,7 +1620,7 @@
       }
       if ((await uploadOne(chip, f)) === "queued") held = true;
     }
-    if (early && chips.some(function (c) { return c.status === "queued"; })) setStatus(PICKED_TEXT);
+    if (early && chips.some(function (c) { return c.status === "queued"; })) setStatus(t("pickedText"));
   }
 
   /* After a message opened a new conversation: upload the files that were waiting for one (once; a second 401 re-queues). */
@@ -860,30 +1657,30 @@
     return lum > 0.4 ? "#0d1020" : "#ffffff";
   }
 
-  var LOCALE = (function () {
-    var l = (document.documentElement && document.documentElement.getAttribute("lang")) || script.getAttribute("data-lang") || "en";
-    return String(l).toLowerCase().split("-")[0];
-  })();
-  var DISCLOSURES = {
-    en: "You are chatting with an AI assistant. Ask for a person at any time.",
-    nl: "U chat met een AI-assistent. Vraag op elk moment om een medewerker.",
-    de: "Sie chatten mit einem KI-Assistenten. Sie können jederzeit nach einer Person fragen.",
-    fr: "Vous dialoguez avec un assistant IA. Demandez une personne à tout moment.",
-    es: "Estás hablando con un asistente de IA. Pide una persona en cualquier momento.",
-    pl: "Rozmawiasz z asystentem AI. W każdej chwili możesz poprosić o osobę.",
-    ar: "أنت تتحدث مع مساعد ذكاء اصطناعي. اطلب التحدث مع شخص في أي وقت.",
-    he: "אתה משוחח עם עוזר בינה מלאכותית. אפשר לבקש אדם בכל רגע.",
-    zh: "您正在与 AI 助手对话。您可以随时要求转接人工。",
-    ru: "Вы общаетесь с ИИ-ассистентом. В любой момент можно попросить сотрудника."
-  };
+  function applyLocale() {
+    var rtl = !!RTL[LOCALE];
+    root.setAttribute("dir", rtl ? "rtl" : "ltr");
+    root.setAttribute("lang", LOCALE);
+    panel.setAttribute("lang", LOCALE);
+    launcher.setAttribute("aria-label", panel.hidden ? t("openChat") : t("closeChat"));
+    closeBtn.setAttribute("aria-label", t("closeChat"));
+    list.setAttribute("aria-label", t("messages"));
+    typing.setAttribute("aria-label", t("typing"));
+    signLink.textContent = t("signIn");
+    input.setAttribute("aria-label", t("message"));
+    input.setAttribute("placeholder", t("placeholder"));
+    sendBtn.setAttribute("aria-label", t("sendMessage"));
+    sendBtn.textContent = t("send");
+    attachBtn.setAttribute("aria-label", t("attach"));
+    chipsBox.setAttribute("aria-label", t("filesToSend"));
+  }
+
   function applyDisplay() {
     var d = state.display || {};
-    title.textContent = d.title || "Chat with us";
-    panel.setAttribute("aria-label", d.title || "Chat with us");
-    panel.setAttribute("lang", LOCALE);
-    var rtl = LOCALE === "ar" || LOCALE === "he";
-    root.setAttribute("dir", rtl ? "rtl" : "ltr");
-    var disc = typeof d.disclosure === "string" && d.disclosure.trim() ? d.disclosure.trim() : DISCLOSURES[LOCALE] || DISCLOSURES.en;
+    applyLocale();
+    title.textContent = d.title || t("chatWithUs");
+    panel.setAttribute("aria-label", d.title || t("chatWithUs"));
+    var disc = typeof d.disclosure === "string" && d.disclosure.trim() ? d.disclosure.trim() : t("disclosure");
     disclosure.textContent = disc;
     disclosure.hidden = !disc;
     if (d.colour) {
@@ -899,26 +1696,43 @@
     var href = state.needSignIn ? signInHref(state.signIn) : null;
     /* A signed-in customer is never asked to sign in: a stored or raced needSignIn must not outlive identification. */
     signBox.hidden = !state.needSignIn || state.identified;
-    signText.textContent = state.needSignIn ? SIGN_IN_TEXT : "";
+    signText.textContent = state.needSignIn ? t("signInText") : "";
     signLink.hidden = !href;
     if (href) signLink.setAttribute("href", href);
     else signLink.removeAttribute("href");
   }
 
+  /* A handover notice is shown as a distinct row (not a normal assistant bubble), with its optional ETA. */
+  function noticeRow(m) {
+    var n = el("div", "notice handover-notice", { "data-kind": "handover_notice", role: "status" });
+    var prefix = el("span", "notice-prefix");
+    prefix.textContent = t("handover");
+    n.appendChild(prefix);
+    var body = el("span", "notice-body");
+    body.textContent = m.text || "";
+    n.appendChild(body);
+    if (typeof m.eta_minutes === "number" && isFinite(m.eta_minutes) && m.eta_minutes > 0) {
+      var eta = el("span", "notice-eta");
+      eta.textContent = t("handoverEta", { minutes: m.eta_minutes });
+      n.appendChild(eta);
+    }
+    return n;
+  }
+
   function render() {
     while (list.firstChild) list.removeChild(list.firstChild);
     var greeting = state.display && state.display.greeting;
-    if (state.identified && state.name) list.appendChild(bubble("assistant", "Hi " + state.name + ", welcome back."));
+    if (state.identified && state.name) list.appendChild(bubble("assistant", t("welcomeBack", { name: state.name })));
     if (greeting) {
       list.appendChild(bubble("assistant", greeting));
     } else if (!state.messages.length && !(state.identified && state.name)) {
       var hint = el("div", "empty");
-      hint.textContent = "Ask us anything.";
+      hint.textContent = t("empty");
       list.appendChild(hint);
     }
     var suggests = state.display && state.display.suggestions;
     if (suggests && suggests.length && !state.messages.length) {
-      var sbox = el("div", "suggests", { "aria-label": "Suggested questions" });
+      var sbox = el("div", "suggests", { "aria-label": t("suggested") });
       for (var k = 0; k < suggests.length; k++) {
         (function (q) {
           var chip = el("button", "suggest", { type: "button" });
@@ -933,6 +1747,10 @@
     }
     for (var i = 0; i < state.messages.length; i++) {
       var m = state.messages[i];
+      if (m.kind === "handover_notice") {
+        list.appendChild(noticeRow(m));
+        continue;
+      }
       /* A staff reply names its author (B13 display name; textContent only). */
       if (m.role === "assistant" && typeof m.name === "string" && m.name) {
         var who = el("div", "who");
@@ -988,37 +1806,93 @@
   }
 
   /* A new message from the other side: stored, rendered, announced once. `citations` (the answer's sources) is
-     kept on the message so its "Sources" list survives a re-render; it is only ever set with textContent. */
-  function receive(text, csat, name, files, citations) {
+     kept on the message so its "Sources" list survives a re-render; it is only ever set with textContent.
+     Dedupe is id/echo-aware: a repeated delivery with the same stable message id (the POST answer and its SSE
+     echo, a replayed event) updates the existing message in place, while a distinct message with the same text
+     is appended again — repeated answers are genuine content. A message without an id is never text-deduped. */
+  function receive(text, kind, name, files, citations, opts) {
+    opts = opts || {};
+    kind = typeof kind === "string" && kind ? kind : kind ? "csat_request" : "text";
+    var id = typeof opts.id === "string" && opts.id ? opts.id : null;
+    var eta =
+      typeof opts.etaMinutes === "number" && isFinite(opts.etaMinutes) && opts.etaMinutes > 0
+        ? opts.etaMinutes
+        : null;
     var cleaned = cleanCitations(citations);
-    /* The same message can arrive twice (the POST answer and its SSE echo, or a replayed event): show it once. */
-    var prev = state.messages[state.messages.length - 1];
-    if (prev && prev.role === "assistant" && prev.text === text && !(files && files.length)) {
-      if (csat && !prev.csat) {
-        prev.csat = true;
-        save();
-        render();
-      } else if (cleaned.length && !(prev.citations && prev.citations.length)) {
-        prev.citations = cleaned;
-        save();
-        render();
+    if (id) {
+      var existing = null;
+      for (var j = state.messages.length - 1; j >= 0; j--) {
+        if (state.messages[j] && state.messages[j].id === id) {
+          existing = state.messages[j];
+          break;
+        }
       }
-      return;
+      if (existing) {
+        var changed = false;
+        if (kind === "csat_request" && !existing.csat) {
+          existing.csat = true;
+          changed = true;
+        }
+        if (kind === "handover_notice" && existing.kind !== "handover_notice") {
+          existing.kind = "handover_notice";
+          changed = true;
+        }
+        if (eta && existing.eta_minutes !== eta) {
+          existing.eta_minutes = eta;
+          changed = true;
+        }
+        if (cleaned.length && !(existing.citations && existing.citations.length)) {
+          existing.citations = cleaned;
+          changed = true;
+        }
+        if (typeof name === "string" && name && !existing.name) {
+          existing.name = name.slice(0, 80);
+          changed = true;
+        }
+        if (files && files.length && !(existing.attachments && existing.attachments.length)) {
+          existing.attachments = files;
+          changed = true;
+        }
+        if (changed) {
+          save();
+          render();
+        }
+        return;
+      }
     }
     var m = { role: "assistant", text: text };
-    if (csat) m.csat = true;
+    if (id) m.id = id;
+    if (kind === "csat_request") m.csat = true;
+    else if (kind === "handover_notice") m.kind = "handover_notice";
+    if (eta) m.eta_minutes = eta;
     if (cleaned.length) m.citations = cleaned;
     if (typeof name === "string" && name) m.name = name.slice(0, 80);
     if (files && files.length) m.attachments = files;
     state.messages.push(m);
     save();
     render();
-    var said = text || (files && files.length ? "Sent you " + files.map(function (f) { return f.display_name; }).join(", ") : "");
+    var said =
+      text ||
+      (files && files.length
+        ? t("sentYou", { files: files.map(function (f) { return f.display_name; }).join(", ") })
+        : "");
     live.textContent = m.name ? m.name + ": " + said : said;
   }
 
-  function setStatus(text) {
-    status.textContent = text || "";
+  function setStatus(text, opts) {
+    status.textContent = "";
+    if (!text) return;
+    if (opts && typeof opts.onRetry === "function") {
+      var span = el("span");
+      span.textContent = text;
+      status.appendChild(span);
+      var retryBtn = el("button", "retry", { type: "button" });
+      retryBtn.textContent = t("retry");
+      retryBtn.addEventListener("click", opts.onRetry);
+      status.appendChild(retryBtn);
+    } else {
+      status.textContent = text;
+    }
   }
 
   var busy = false;
@@ -1033,7 +1907,7 @@
     state.open = open;
     panel.hidden = !open;
     launcher.setAttribute("aria-expanded", open ? "true" : "false");
-    launcher.setAttribute("aria-label", open ? "Close chat" : "Open chat");
+    launcher.setAttribute("aria-label", open ? t("closeChat") : t("openChat"));
     save();
     if (open) {
       render();
@@ -1047,14 +1921,13 @@
 
   // ---- transport ------------------------------------------------------------------------------------------------
   function messageFor(code, httpStatus) {
-    if (httpStatus === 429 || code === "rate_limited") return "Please wait a moment before sending another message.";
-    if (code === "not_available") return "The assistant is not available right now.";
-    if (code === "timeout") return "That took too long. Please try again.";
-    if (code === "session_blocked") return "This chat is paused for a while. Please try again later.";
-    if (code === "turnstile_failed" || code === "turnstile_required")
-      return "We could not verify this browser. Send your message to try again.";
-    if (httpStatus === 0 || httpStatus === 503) return "We could not reach the chat. Please send your message again.";
-    return "Sorry, something went wrong. Please try again.";
+    if (httpStatus === 429 || code === "rate_limited") return t("errRateLimited");
+    if (code === "not_available") return t("errNotAvailable");
+    if (code === "timeout") return t("errTimeout");
+    if (code === "session_blocked") return t("errPaused");
+    if (code === "turnstile_failed" || code === "turnstile_required") return t("errVerify");
+    if (httpStatus === 0 || httpStatus === 503) return t("errUnreachable");
+    return t("errGeneric");
   }
 
   /* Parse one SSE block ("event: x\ndata: y"); returns {event, data} or null for comments / empty blocks. */
@@ -1155,8 +2028,7 @@
     }
   }
 
-  var seen = {};
-  function handleStreamEvent(event, data) {
+  function handleStreamEvent(event, data, eventId) {
     if (event === "sign_in") {
       /* a signed-in customer is never prompted, and never told to sign in */
       if (state.identified) return;
@@ -1170,7 +2042,7 @@
       if (s && typeof s.url === "string" && signInHref(s.url)) state.signIn = s.url;
       save();
       applySignIn();
-      live.textContent = SIGN_IN_TEXT;
+      live.textContent = t("signInText");
       return;
     }
     if (event !== "message") return;
@@ -1189,22 +2061,18 @@
     }
     var files = d ? cleanRefs(d.attachments) : [];
     if (!d || typeof d.text !== "string" || (!d.text && !files.length)) return;
-    if (typeof d.id === "string" && d.id) {
-      if (seen[d.id]) return;
-      seen[d.id] = true;
-    }
-    var text = d.text;
-    /* A handover notice carries its ETA when the job has a policy; the server text already names it, but an older
-       edge frame with a bare notice still shows the number rather than a vague "a colleague will reply". */
-    if (
-      d.kind === "handover_notice" &&
-      typeof d.eta_minutes === "number" &&
-      d.eta_minutes > 0 &&
-      !/\bminutes?\b/i.test(text)
-    ) {
-      text = (text ? text + " " : "") + "Expect a reply within about " + d.eta_minutes + " minutes.";
-    }
-    receive(text, d.kind === "csat_request", d.name, files, d.citations);
+    var msgId =
+      typeof d.id === "string" && d.id
+        ? d.id
+        : typeof eventId === "string" && eventId
+          ? eventId
+          : null;
+    var kind = d.kind === "handover_notice" ? "handover_notice" : d.kind === "csat_request" ? "csat_request" : "text";
+    var eta = typeof d.eta_minutes === "number" ? d.eta_minutes : undefined;
+    receive(d.text, kind, d.name, files, Array.isArray(d.citations) ? d.citations : undefined, {
+      id: msgId,
+      etaMinutes: eta
+    });
   }
 
   function openEvents() {
@@ -1218,7 +2086,7 @@
       },
       fetch: window.fetch.bind(window),
       onEvent: function (ev) {
-        handleStreamEvent(ev.event, ev.data);
+        handleStreamEvent(ev.event, ev.data, ev.id);
       },
       onFatal: function () {
         /* 401/403/404 is refused for good; the next send/resume opens a fresh stream */
@@ -1251,10 +2119,14 @@
               var out = { role: m.role === "customer" || m.role === "user" ? "user" : "assistant", text: m.text };
               var refs = cleanRefs(m.attachments);
               if (refs.length) out.attachments = refs;
+              if (typeof m.id === "string" && m.id) out.id = m.id;
+              if (m.kind === "handover_notice" || m.kind === "csat_request") out.kind = m.kind;
+              if (m.kind === "csat_request" || m.csat) out.csat = true;
               var cites = cleanCitations(m.citations);
               if (cites.length) out.citations = cites;
               if (typeof m.name === "string" && m.name) out.name = m.name.slice(0, 80);
-              if (m.csat) out.csat = true;
+              if (typeof m.eta_minutes === "number" && isFinite(m.eta_minutes) && m.eta_minutes > 0)
+                out.eta_minutes = m.eta_minutes;
               return out;
             })
             .slice(-KEEP);
@@ -1304,6 +2176,69 @@
     return { code: code, status: res.status, siteKey: siteKey };
   }
 
+  /* Retry-After as milliseconds: delay-seconds or an HTTP-date. Null when absent or malformed. */
+  var MAX_RETRY_AFTER_MS = 60000;
+  var DEFAULT_RETRY_MS = 1000;
+  function parseRetryAfter(value, nowMs) {
+    if (typeof value !== "string") return null;
+    var v = value.trim();
+    if (!v) return null;
+    if (/^[0-9]+$/.test(v)) {
+      var seconds = Number(v);
+      return isFinite(seconds) ? seconds * 1000 : null;
+    }
+    var when = Date.parse(v);
+    if (isNaN(when)) return null;
+    var now = typeof nowMs === "number" ? nowMs : Date.now();
+    return Math.max(0, when - now);
+  }
+
+  /* The wait a 429/503 response asks for (capped at 60 s); a 429 without a usable header waits the 1 s default. */
+  function retryAfterMs(res) {
+    if (!res || (res.status !== 429 && res.status !== 503)) return null;
+    var header =
+      res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
+    var parsed = parseRetryAfter(header, Date.now());
+    if (parsed === null) return res.status === 429 ? DEFAULT_RETRY_MS : null;
+    return Math.min(parsed, MAX_RETRY_AFTER_MS);
+  }
+
+  function waitMs(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  /* Show the localized wait, sleep once, and let the caller retry the same request (same message_id/body). */
+  async function waitIfRateLimited(res, alreadyRetried) {
+    if (alreadyRetried) return false;
+    var ms = retryAfterMs(res);
+    if (ms === null) return false;
+    var seconds = Math.max(1, Math.ceil(ms / 1000));
+    var msg = t("rateLimitedWait", { seconds: seconds });
+    setStatus(msg);
+    await waitMs(ms);
+    if (status.textContent === msg) setStatus("");
+    return true;
+  }
+
+  async function postSession(body, rateRetried) {
+    var res;
+    try {
+      res = await fetch(SESSIONS, {
+        method: "POST",
+        mode: "cors",
+        credentials: "omit",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body)
+      });
+    } catch (e) {
+      return { network: true };
+    }
+    if (await waitIfRateLimited(res, rateRetried)) return postSession(body, true);
+    return { res: res };
+  }
+
   /* Open a session unless one is held; null on success, else the failure. Concurrent callers share one request. */
   var opening = null;
   var epoch = 0;
@@ -1327,13 +2262,9 @@
     if (restoring || !state.session) return;
     restoring = true;
     try {
-      var res = await fetch(SESSIONS, {
-        method: "POST",
-        mode: "cors",
-        credentials: "omit",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ widget_key: key, session: state.session })
-      });
+      var got = await postSession({ widget_key: key, session: state.session, locale: LOCALE }, false);
+      if (got.network) return;
+      var res = got.res;
       if (res.status === 401 || res.status === 403) {
         reset();
         return;
@@ -1410,7 +2341,6 @@
     epoch += 1;
     opening = null;
     closeEvents();
-    seen = {};
     state.session = null;
     state.conv = null;
     state.token = null;
@@ -1489,7 +2419,7 @@
         resolve(token);
       }
       tsBox.textContent = "";
-      live.textContent = "Please complete the verification to start the chat.";
+      live.textContent = t("verifyPrompt");
       try {
         tsWidget = ts.render(tsBox, {
           sitekey: siteKey,
@@ -1531,24 +2461,17 @@
     ctx = ctx || {};
     var ep = epoch;
     var attr = attribution();
-    var res;
-    try {
-      res = await fetch(SESSIONS, {
-        method: "POST",
-        mode: "cors",
-        credentials: "omit",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          widget_key: key,
-          turnstile_token: token || undefined,
-          customer_assertion: ctx.assertion || undefined,
-          page_url: attr.page_url,
-          referrer: attr.referrer
-        })
-      });
-    } catch (e) {
-      return { code: "network", status: 0 };
-    }
+    var body = {
+      widget_key: key,
+      turnstile_token: token || undefined,
+      customer_assertion: ctx.assertion || undefined,
+      page_url: attr.page_url,
+      referrer: attr.referrer,
+      locale: LOCALE
+    };
+    var got = await postSession(body, !!ctx.rateRetried);
+    if (got.network) return { code: "network", status: 0 };
+    var res = got.res;
     if (res.status === 428 && !token) {
       var f = await failureOf(res);
       var solved = f.siteKey ? await challenge(f.siteKey) : null;
@@ -1556,9 +2479,9 @@
         var opened = await openSession(solved, ctx);
         /* interaction-only Turnstile is invisible to a visitor who passes: say briefly that the check ran */
         if (!opened && !tsBox.firstChild) {
-          tsBox.textContent = "Verified";
+          tsBox.textContent = t("verified");
           setTimeout(function () {
-            if (tsBox.textContent === "Verified") tsBox.textContent = "";
+            if (tsBox.textContent === t("verified")) tsBox.textContent = "";
           }, 4000);
         }
         return opened;
@@ -1592,8 +2515,9 @@
     return null;
   }
 
-  /* One POST of the pending message; a refused session (401) is replaced once and the message resent. */
-  async function post(text, id, retried, ids) {
+  /* One POST of the pending message; a refused session (401) is replaced once and the message resent, and a 429/503
+     with Retry-After waits and retries once with the same message_id. */
+  async function post(text, id, retried, ids, rateRetried) {
     var f = await ensureSession();
     if (f) return { failure: f };
     var res;
@@ -1613,7 +2537,8 @@
           conversation_id: state.conv || undefined,
           token: state.token || undefined,
           message_id: id,
-          attachments: ids && ids.length ? ids : undefined
+          attachments: ids && ids.length ? ids : undefined,
+          locale: LOCALE
         })
       });
     } catch (e) {
@@ -1626,14 +2551,15 @@
       state.token = null;
       closeEvents();
       save();
-      return post(text, id, true, ids);
+      return post(text, id, true, ids, rateRetried);
     }
+    if (await waitIfRateLimited(res, rateRetried)) return post(text, id, retried, ids, true);
     return { res: res };
   }
 
   /* Transient failures keep the pending message (and its id) for the resend. */
   function transient(f) {
-    return f.status === 0 || f.status === 502 || f.status === 503 || f.status === 504;
+    return f.status === 0 || f.status === 429 || f.status === 502 || f.status === 503 || f.status === 504;
   }
 
   /* `opts.files`: send the ready files as a message of their own (the follow-up of a first message). */
@@ -1649,7 +2575,7 @@
     });
     if (busy) return;
     if (typed && waiting) {
-      setStatus("Please wait for your file to finish uploading.");
+      setStatus(t("waitForFile"));
       return;
     }
     /* a message of only files says what it is, never an id or a file name */
@@ -1662,7 +2588,7 @@
     }
     if (!text) {
       if (typed && chips.some(function (c) { return c.status === "queued"; }))
-        setStatus("Write your message first. Your file is sent right after it.");
+        setStatus(t("writeFirst"));
       return;
     }
     var sentRefs = withFiles ? ready.map(function (c) { return c.ref; }) : [];
@@ -1682,11 +2608,13 @@
     var answer = null;
     var answerText = "";
     var citations = [];
-    var csat = false;
+    var answerKind = "text";
+    var answerId = null;
+    var etaMinutes = undefined;
     var failure = null;
     var handled = false;
     var duplicate = false;
-    var sent = await post(text, id, false, sentIds);
+    var sent = await post(text, id, false, sentIds, false);
     try {
       var res = sent.res;
       if (sent.failure) {
@@ -1706,7 +2634,10 @@
         }
         if (r && typeof r.text === "string" && r.text) answerText = r.text;
         if (r && Array.isArray(r.citations)) citations = r.citations;
-        csat = !!(r && r.kind === "csat_request");
+        if (r && (r.kind === "csat_request" || r.kind === "handover_notice")) answerKind = r.kind;
+        if (r && typeof r.id === "string" && r.id) answerId = r.id;
+        else if (r && typeof r.message_id === "string" && r.message_id) answerId = r.message_id;
+        if (r && typeof r.eta_minutes === "number") etaMinutes = r.eta_minutes;
         duplicate = !!(r && r.status === "duplicate");
         handled = true;
       } else {
@@ -1741,10 +2672,26 @@
         state.messages.pop();
         if (typed && !input.value) input.value = text;
       }
-      setStatus(messageFor(failure.code, failure.status));
+      var canRetry = transient(failure) || failure.code === "timeout";
+      setStatus(
+        messageFor(failure.code, failure.status),
+        canRetry
+          ? {
+              onRetry: function () {
+                if (busy) return;
+                if (!input.value && state.pending) input.value = state.pending.text;
+                send();
+              }
+            }
+          : null
+      );
     }
     save();
-    if (answerText) receive(answerText, csat, undefined, undefined, citations);
+    if (answerText)
+      receive(answerText, answerKind, undefined, undefined, citations, {
+        id: answerId,
+        etaMinutes: etaMinutes
+      });
     else render();
     input.focus();
     /* A resend whose first answer was lost comes back `duplicate`: the stored history holds that answer. */
@@ -1755,7 +2702,7 @@
 
   /* One POST of a rendered card's action; the edge validates it against this conversation's stored surface and
      runs the turn with the action's typed context (A2UI 1.0). */
-  async function postAction(action, id, retried) {
+  async function postAction(action, id, retried, rateRetried) {
     var f = await ensureSession();
     if (f) return { failure: f };
     var res;
@@ -1773,7 +2720,8 @@
           conversation_id: state.conv || undefined,
           token: state.token || undefined,
           message_id: id,
-          action: action
+          action: action,
+          locale: LOCALE
         })
       });
     } catch (e) {
@@ -1785,8 +2733,9 @@
       state.token = null;
       closeEvents();
       save();
-      return postAction(action, id, true);
+      return postAction(action, id, true, rateRetried);
     }
+    if (await waitIfRateLimited(res, rateRetried)) return postAction(action, id, retried, true);
     return { res: res };
   }
 
@@ -1807,11 +2756,13 @@
     (async function () {
       var answerText = "";
       var citations = [];
-      var csat = false;
+      var answerKind = "text";
+      var answerId = null;
+      var etaMinutes = undefined;
       var failure = null;
       var duplicate = false;
       var handled = false;
-      var sent = await postAction(action, id, false);
+      var sent = await postAction(action, id, false, false);
       try {
         var res = sent.res;
         if (sent.failure) {
@@ -1826,7 +2777,10 @@
           }
           if (r && typeof r.text === "string" && r.text) answerText = r.text;
           if (r && Array.isArray(r.citations)) citations = r.citations;
-          csat = !!(r && r.kind === "csat_request");
+          if (r && (r.kind === "csat_request" || r.kind === "handover_notice")) answerKind = r.kind;
+          if (r && typeof r.id === "string" && r.id) answerId = r.id;
+          else if (r && typeof r.message_id === "string" && r.message_id) answerId = r.message_id;
+          if (r && typeof r.eta_minutes === "number") etaMinutes = r.eta_minutes;
           duplicate = !!(r && r.status === "duplicate");
           handled = true;
         } else {
@@ -1852,7 +2806,11 @@
         }
         return;
       }
-      if (answerText) receive(answerText, csat, undefined, undefined, citations);
+      if (answerText)
+        receive(answerText, answerKind, undefined, undefined, citations, {
+          id: answerId,
+          etaMinutes: etaMinutes
+        });
       else render();
       if (duplicate) resume();
       else openEvents();
@@ -1892,7 +2850,8 @@
   });
 
   /* The host's own object (it may hold `identity`) gains `reset` and the open/close controls; any host element
-     with `[data-open-chat]` or the legacy `.cb-open` class opens the chat. */
+     matching the opener selector (`[data-open-chat]` by default, overridable on the script tag with `data-attr`,
+     or the legacy `.cb-open` class) opens the chat. */
   var hostHandlers = {};
   function emitHost(name) {
     var fns = hostHandlers[name];
@@ -1938,7 +2897,7 @@
     function (e) {
       var t = e.target;
       if (!t || typeof t.closest !== "function") return;
-      var opener = t.closest("[data-open-chat], .cb-open");
+      var opener = t.closest(OPEN_SELECTOR);
       if (!opener) return;
       e.preventDefault();
       setOpen(true);
