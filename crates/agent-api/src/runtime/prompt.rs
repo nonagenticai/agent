@@ -391,6 +391,39 @@ pub fn assemble(
     assemble_with_caller(snapshot, channel, passages, None)
 }
 
+/// The job's own words for a model beyond its prompt layers: the settings in force (`actor`, `stance` — the
+/// template base plus the job's override, crate::runtime::design::RuntimeDesign::settings), as `key: value` lines;
+/// `None` when neither is set. Shared by the qualifier and the answer prompts so a job setting reaches both the
+/// intake and the answer model.
+pub fn job_context(settings: &BTreeMap<String, Value>) -> Option<String> {
+    let lines: Vec<String> = crate::release::targets::SETTING_KEYS
+        .iter()
+        .filter_map(|k| {
+            settings
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("{k}: {v}"))
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "About this job (context only; the answer format above still applies):\n{}",
+        lines.join("\n")
+    ))
+}
+
+/// A task text with the job's [`job_context`] appended when the job sets `actor`/`stance`; unchanged otherwise.
+pub fn task_with_job_context(task: &str, settings: &BTreeMap<String, Value>) -> String {
+    match job_context(settings) {
+        Some(ctx) => format!("{}\n\n{ctx}", task.trim_end()),
+        None => task.to_owned(),
+    }
+}
+
 /// [`assemble`], plus an opted-in API-key caller's own `instructions` (the job's `caller_instructions` setting,
 /// crate::interaction::apikeys): when present they become a `[caller]` section after the design's layers and before
 /// the task and the passages. The caller text is not platform-authored, so every line that opens with `[` is escaped
@@ -1064,6 +1097,29 @@ mod tests {
             ..snap
         };
         assert_eq!(assemble(&ok, None, None).warning, None);
+    }
+
+    #[test]
+    fn job_context_carries_actor_and_stance_only() {
+        let mut settings = BTreeMap::new();
+        assert_eq!(job_context(&settings), None);
+        assert_eq!(task_with_job_context("Answer.", &settings), "Answer.");
+        settings.insert("preamble".into(), json!("ignored here"));
+        settings.insert("actor".into(), json!("customer care"));
+        settings.insert("stance".into(), json!("warm, concise"));
+        settings.insert("other".into(), json!("not a setting"));
+        let ctx = job_context(&settings).expect("actor/stance context");
+        assert!(ctx.contains("actor: customer care"), "{ctx}");
+        assert!(ctx.contains("stance: warm, concise"), "{ctx}");
+        assert!(
+            !ctx.contains("preamble") && !ctx.contains("not a setting"),
+            "{ctx}"
+        );
+        let task = task_with_job_context("Answer briefly.", &settings);
+        assert_eq!(task, format!("Answer briefly.\n\n{ctx}"));
+        settings.remove("stance");
+        settings.insert("actor".into(), json!("  "));
+        assert_eq!(job_context(&settings), None);
     }
 
     #[test]

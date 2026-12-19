@@ -105,8 +105,13 @@ pub enum Outcome {
         text: String,
         citations: Vec<serde_json::Value>,
     },
-    /// The turn queued a handover item (a request gate's handover): a person answers.
-    Queued { case_id: String, item_id: String },
+    /// The turn queued a handover item (a request gate's handover): a person answers. `eta_minutes` is the reply
+    /// ETA from the job's handover policy/business hours when configured.
+    Queued {
+        case_id: String,
+        item_id: String,
+        eta_minutes: Option<u32>,
+    },
     /// Staff took the conversation over while the turn ran: the agent's reply is withheld.
     StaffControl,
 }
@@ -337,10 +342,17 @@ impl RuntimeBackend {
         } else if ownership::silenced(&ownership::read(&mut tx, conversation_id).await?.owner) {
             // SW-1: anyone but the agent owns the conversation; an open item says who answers
             match handover::open_for_conversation(&mut tx, conversation_id).await? {
-                Some(item) => Some(Outcome::Queued {
-                    case_id: item.case_id,
-                    item_id: item.id,
-                }),
+                Some(item) => {
+                    let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item.id)
+                        .await
+                        .ok()
+                        .flatten();
+                    Some(Outcome::Queued {
+                        case_id: item.case_id,
+                        item_id: item.id,
+                        eta_minutes,
+                    })
+                }
                 None => Some(Outcome::StaffControl),
             }
         } else {
