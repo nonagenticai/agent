@@ -1,4 +1,4 @@
--- 0289 — web chat session locale (forward-only, drift-tolerant): the language the visitor asked to be answered in,
+-- 0290 — web chat session locale (forward-only, drift-tolerant): the language the visitor asked to be answered in,
 -- resolved by agent-api from the widget's requested locale, the browser's Accept-Language and the job's served
 -- languages (`jobs.languages`). Nullable so an old writer keeps working and a legacy session falls back on its next
 -- message. The value is a canonical primary language tag (two or three ASCII letters, lower-case).
