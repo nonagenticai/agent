@@ -1,7 +1,7 @@
 <script lang="ts">
 	// T5: the three funding lanes (memory usage-funding, D38) — who pays for the compute behind the tokens. D56: every
-	// metered source shares these lanes — customer turns, staff test chats and generator runs — so the lanes sum all
-	// sources, and the source split below shows which lane each one ran on.
+	// metered source shares these lanes — customer turns, staff test chats, generator runs and job authoring — so the
+	// lanes sum all sources, and the source split below shows which lane each one ran on.
 	import { fmt } from '$lib/format';
 	import type { Funding, UsageReport } from '$lib/api/types/tenant';
 	import { pct } from '$lib/tenant/ui';
@@ -77,7 +77,11 @@
 							{s.label}{#if s.turns !== null}<span class="cell-sub">{fmt.n(s.turns)} turns</span>{:else}<span
 									class="cell-sub"
 								>
-									activity generator · no turns
+									{s.key === 'generator'
+										? 'activity generator · no turns'
+										: s.key === 'authoring'
+											? 'job authoring · no turns'
+											: 'tenant usage · no turns'}
 								</span>{/if}
 						</td>
 						<td class="r mono">{fmt.k(s.tokens)}</td>

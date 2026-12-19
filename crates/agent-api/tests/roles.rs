@@ -19,6 +19,34 @@ use uuid::Uuid;
 
 /// §R.1 for the B1 methods: (verb, path, role). Every other non-GET route is super_admin-only or listed below.
 const R1_B1: &[(&str, &str, &str)] = &[
+    // 0287 Job Authoring Assistant: the tenant_admin's authoring chat, uploads, answers, accept, portfolio
+    ("POST", "/api/authoring/sessions", "tenant_admin"),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/messages",
+        "tenant_admin",
+    ),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/attachments",
+        "tenant_admin",
+    ),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/questions/{q}/answer",
+        "tenant_admin",
+    ),
+    (
+        "POST",
+        "/api/authoring/proposals/{id}/accept",
+        "tenant_admin",
+    ),
+    (
+        "POST",
+        "/api/authoring/sessions/{id}/proposals",
+        "tenant_admin",
+    ),
+    ("POST", "/api/authoring/portfolio/analyse", "tenant_admin"),
     ("POST", "/api/jobs/{job}/upgrade-request", "tenant_admin"),
     ("POST", "/api/jobs/{job}/repoint", "tenant_admin"),
     ("POST", "/api/jobs/{job}/archive", "tenant_admin"),
@@ -847,6 +875,9 @@ const ANY_OF: &[(&str, &str)] = &[
         "/api/jobs/{job}/channel-bindings/{id}/webhook-repair",
     ),
     ("POST", "/api/jobs/{job}/channel-bindings/{id}/test-session"),
+    // authoring proposal accept: the owning handler's role per proposal kind (release_manager, job_designer or
+    // tenant_admin; an observer is refused with tenant_admin before the proposal is read)
+    ("POST", "/api/authoring/proposals/{id}/accept"),
 ];
 
 /// B8 startRun: one door for both scopes, so the route takes any member and the handler checks by `scope` (a platform
@@ -1529,6 +1560,15 @@ async fn every_tenant_write_names_one_role() {
 async fn observer_reads_but_every_write_is_403_missing_role() {
     let (e, _up, t) = setup().await;
     let obs = person("u-obs", &[]);
+    // Authoring sessions are member-readable GETs (audit M4): an observer reads them.
+    let sid: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_session (tenant_id, created_by, title, scope) \
+         VALUES ($1, 'u-admin', 'observer', 'create') RETURNING id",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
     for uri in [
         "/api/roles".to_string(),
         "/api/jobs".into(),
@@ -1539,6 +1579,9 @@ async fn observer_reads_but_every_write_is_403_missing_role() {
         "/api/audit".into(),
         "/api/audit/summary".into(),
         format!("/api/tenants/{t}/users"),
+        "/api/authoring/sessions".to_string(),
+        format!("/api/authoring/sessions/{sid}"),
+        format!("/api/authoring/sessions/{sid}/questions"),
         "/api/me".into(),
     ] {
         let (s, b) = send(&e.app, get(&uri, Some(&obs))).await;
@@ -1571,6 +1614,104 @@ async fn observer_reads_but_every_write_is_403_missing_role() {
             r.method,
             r.path
         );
+    }
+}
+
+/// Audit M4: the three authoring GET routes are member-readable (a plain tenant member with no roles reads
+/// them). An observer/no-role member is refused every authoring write with 403 `forbidden` and `missing_role:
+/// tenant_admin`; accept itself is per-kind (`release_manager` for selection, `job_designer` for
+/// knowledge_kind/journey_draft, `tenant_admin` implies all).
+#[tokio::test]
+async fn plain_member_reads_authoring_get_routes_and_is_403_on_authoring_writes() {
+    let (e, _up, t) = setup().await;
+    let member = person("u-obs", &[]);
+    let sid: Uuid = sqlx::query_scalar(
+        "INSERT INTO authoring_session (tenant_id, created_by, title, scope) \
+         VALUES ($1, 'u-admin', 'member read', 'create') RETURNING id",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let qid = Uuid::new_v4();
+    let pid = Uuid::new_v4();
+
+    // The three GETs answer 200 to a plain tenant member (no roles).
+    let (s, b) = send(&e.app, get("/api/authoring/sessions", Some(&member))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(
+        b["sessions"]
+            .as_array()
+            .is_some_and(|xs| xs.iter().any(|x| x["id"] == json!(sid.to_string()))),
+        "the member lists the tenant's session: {b}"
+    );
+    let (s, b) = send(
+        &e.app,
+        get(&format!("/api/authoring/sessions/{sid}"), Some(&member)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["session"]["id"],
+        json!(sid.to_string()),
+        "the member reads the session: {b}"
+    );
+    let (s, b) = send(
+        &e.app,
+        get(
+            &format!("/api/authoring/sessions/{sid}/questions"),
+            Some(&member),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(
+        b["questions"].is_array(),
+        "the member reads the questions list: {b}"
+    );
+
+    // Every authoring write refuses the member with the §R.1 role.
+    let writes: [(&str, String, Value); 7] = [
+        (
+            "POST",
+            "/api/authoring/sessions".to_string(),
+            json!({"title": "x", "scope": "create"}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/messages"),
+            json!({"text": "hi", "attachments": [], "stream": false}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/attachments"),
+            json!({}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/questions/{qid}/answer"),
+            json!({"answer": "x"}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/sessions/{sid}/proposals"),
+            json!({"industry": "retail", "department": "customer_service"}),
+        ),
+        (
+            "POST",
+            format!("/api/authoring/proposals/{pid}/accept"),
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/authoring/portfolio/analyse".to_string(),
+            json!({}),
+        ),
+    ];
+    for (method, uri, body) in writes {
+        let (s, b) = send(&e.app, json(method, &uri, Some(&member), body)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{uri}: {b}");
+        assert_eq!(missing_role(&b), Some("tenant_admin"), "{uri}: {b}");
     }
 }
 

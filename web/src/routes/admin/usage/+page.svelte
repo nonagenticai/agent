@@ -1,8 +1,9 @@
 <script lang="ts">
-	// T5 Usage: what this tenant's agents consumed, what drove it and who pays for the compute. Turns and LLM tokens
+	// T5 Usage: what this tenant's agents consumed, what drove it and who pays for the compute. Turns and conversation
 	// come from usage_ledger (one row per qualifier call, 03 §metering) with the funding split local_gpu /
-	// platform_external / tenant_byo. Counts, not money (K52). D56: generator runs are not a separate bill — their tokens
-	// are this tenant's usage (activity `generator`) on the same funding lanes, shown per source next to the turns.
+	// platform_external / tenant_byo. Counts, not money (K52). D56: generator runs and job authoring are not a separate
+	// bill — their tokens are this tenant's usage (activities `generator` / `authoring`) on the same funding lanes,
+	// shown per source next to the turns.
 	import { goto } from '$app/navigation';
 	import { api } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
@@ -57,7 +58,7 @@
 
 <PageHead
 	id="T5"
-	sub="What your agents and generator runs consumed, what drove it, and which funding lane it ran on."
+	sub="What your agents, generator runs and job authoring consumed, what drove it, and which funding lane it ran on."
 >
 	{#snippet actions()}
 		<Seg
@@ -101,10 +102,10 @@
 				note={`${day(r.from)} → ${day(r.to)}`}
 			/>
 			<Kpi
-				label="LLM tokens"
+				label="Conversation tokens"
 				value={fmt.k(r.totals.tokens)}
 				delta={delta(r.totals.tokens, r.previous?.tokens)}
-				note={`${fmt.n(r.totals.tokens)} tokens`}
+				note={`${fmt.n(r.totals.tokens)} conversation-turn tokens`}
 			/>
 			<Kpi
 				label="Tokens per turn"
@@ -143,7 +144,7 @@
 			</Card>
 			<Card
 				title="Funding lanes"
-				sub="Every token — turn or generator run — runs in exactly one funding lane."
+				sub="Every token — turn, generator run or job authoring — runs in exactly one funding lane."
 			>
 				<FundingLanes report={r} />
 			</Card>
@@ -227,7 +228,7 @@
 
 		<Card
 			title="Beyond conversation turns"
-			sub="Knowledge work is counted by the knowledge services; generator runs are LLM usage like turns."
+			sub="Knowledge work is counted by the knowledge services; generator runs and job authoring are LLM usage like turns."
 		>
 			<div class="t5-beyond">
 				<div class="t5-tile">

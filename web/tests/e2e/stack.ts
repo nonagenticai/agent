@@ -390,8 +390,13 @@ export async function openViewAs(page: Page): Promise<void> {
 export async function viewAsOnly(page: Page, role: string): Promise<void> {
 	await openViewAs(page);
 	const panel = page.getByTestId('view-as-panel');
-	for (const box of await panel.getByRole('checkbox').all()) {
-		const name = (await box.getAttribute('value')) ?? '';
+	// The role checkboxes render once GET /api/roles answers: wait for them before unchecking (opening the panel
+	// alone does not mean the catalog is loaded).
+	const boxes = panel.getByRole('checkbox');
+	await expect(boxes.first()).toBeVisible();
+	for (const box of await boxes.all()) {
+		const name =
+			(await box.getAttribute('value')) ?? (await box.getAttribute('name'))?.replace(/^view-as-/, '') ?? '';
 		if (name !== role && (await box.isChecked())) await box.uncheck();
 	}
 	await panel.getByTestId('view-as-apply').click();

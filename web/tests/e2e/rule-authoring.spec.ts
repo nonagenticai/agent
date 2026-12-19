@@ -25,11 +25,12 @@ test('tenant authors, tries, edits and removes a business rule', async ({ page }
 	// the filterable select narrows to exactly the one operator while "lte" is typed
 	await expect(drawer.getByRole('option')).toHaveCount(1);
 	await comparison.press('Enter');
-	// a term that matches nothing is refused on blur: the hint reports no match and the input reverts to "lte"
+	// a term that matches nothing is refused on blur: the hint reports no match and the input reverts
+	// to the committed option's label ("at most", the label of the `lte` operator)
 	await comparison.fill('zzz');
 	await comparison.press('Tab');
 	await expect(drawer.getByRole('status')).toContainText(/No matching option/i);
-	await expect(comparison).toHaveValue('lte');
+	await expect(comparison).toHaveValue('at most');
 	await drawer.getByLabel('Condition value', { exact: true }).fill('100');
 	await drawer.getByLabel('Eligible reason', { exact: true }).fill('Within the service credit policy.');
 	await drawer.getByLabel('Ineligible reason').fill('Above the service credit limit.');
