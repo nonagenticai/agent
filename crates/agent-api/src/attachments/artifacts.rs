@@ -125,6 +125,7 @@ impl Licence {
             tenant: Some(self.tenant),
             actor: None,
             app: None,
+            licence_id: None,
         }
     }
 }

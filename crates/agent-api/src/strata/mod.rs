@@ -100,6 +100,9 @@ pub struct Plane<'a> {
     actor: Option<Uuid>,
     /// `SERVICE_ACTOR_ID`: the actor when no person's `sub` is in scope.
     service_actor: Option<Uuid>,
+    /// The licence id minted with a TENANT licence token (sent as `X-License-Id`); `None` for a
+    /// static pair, whose token no licence mint named.
+    licence_id: Option<Uuid>,
     /// Set only for a TENANT licence token (never a static pair): a 401 from strata drops the cached token, re-mints
     /// and resends once ([`crate::upstream::Call::renewal`]). A plane built without state ([`static_plane`]) has none.
     renew: Option<app_licence::Renewal>,
@@ -147,12 +150,14 @@ impl<'a> Plane<'a> {
                 tenant: Some(self.tenant),
                 actor: self.actor,
                 app: Some(crate::providers::llm::APP_ID),
+                licence_id: self.licence_id,
             },
             Service::Ingest => Auth {
                 token: Some(self.token.expose()),
                 tenant: None,
                 actor: None,
                 app: None,
+                licence_id: None,
             },
         }
     }
@@ -220,6 +225,7 @@ fn built<'a>(
         tenant,
         actor: cfg.service_actor_id,
         service_actor: cfg.service_actor_id,
+        licence_id: None,
         renew: None,
     }
 }
@@ -251,15 +257,19 @@ pub async fn plane_in<'a>(
 ) -> ApiResult<Plane<'a>> {
     let cfg = &st.cfg.strata;
     let (base, token) = configured(cfg, tenant, service)?;
-    let token = match token {
-        Some(t) => PlaneToken::Static(t),
-        None => match app_licence::token(st, conn, tenant, app_of(service)).await? {
-            Some(t) => PlaneToken::Tenant(std::sync::Arc::from(t.expose())),
+    let (token, licence_id) = match token {
+        Some(t) => (PlaneToken::Static(t), None),
+        None => match app_licence::granted(st, conn, tenant, app_of(service)).await? {
+            Some(g) => (
+                PlaneToken::Tenant(std::sync::Arc::from(g.token.expose())),
+                g.licence_id,
+            ),
             None => return Err(pending()),
         },
     };
     let renewable = matches!(token, PlaneToken::Tenant(_));
     let mut p = built(cfg, base, service, tenant, token);
+    p.licence_id = licence_id;
     if renewable {
         p.renew = Some(app_licence::Renewal::new(st, tenant, app_of(service)));
     }
@@ -396,19 +406,22 @@ mod tests {
         let tenant = Uuid::new_v4();
         let c = cfg(tenant, None);
         let (base, _) = configured(&c, tenant, Service::Rag).unwrap();
-        let p = built(
+        let licence = Uuid::new_v4();
+        let mut p = built(
             &c,
             base,
             Service::Rag,
             tenant,
             PlaneToken::Tenant(std::sync::Arc::from("licence-secret")),
         );
+        p.licence_id = Some(licence);
         let h = sent(&p);
         assert_eq!(
             header(&h, "authorization").as_deref(),
             Some("Bearer licence-secret")
         );
         assert_eq!(header(&h, "x-tenant-id"), Some(tenant.to_string()));
+        assert_eq!(header(&h, "x-license-id"), Some(licence.to_string()));
         let shown = format!("{p:?}");
         assert!(
             !shown.contains("licence-secret") && !shown.contains("tok-rag"),
@@ -416,6 +429,8 @@ mod tests {
         );
         let st = static_plane(&c, tenant, Service::Rag).unwrap();
         assert!(!format!("{st:?}").contains("tok-rag"));
+        // a static operator pair has no minted licence id: no invented header
+        assert_eq!(header(&sent(&st), "x-license-id"), None);
         // another tenant has no static pair: pending, never another tenant's token
         let other = static_plane(&c, Uuid::new_v4(), Service::Rag).unwrap_err();
         assert_eq!(other.code(), "provision_pending");
@@ -430,7 +445,7 @@ mod tests {
             header(&h, "authorization").as_deref(),
             Some("Bearer tok-rag")
         );
-        for k in ["x-app-id", "x-actor-id", "x-tenant-id"] {
+        for k in ["x-app-id", "x-actor-id", "x-tenant-id", "x-license-id"] {
             assert_eq!(header(&h, k), None, "{k}");
         }
     }
