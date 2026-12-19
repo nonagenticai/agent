@@ -10,8 +10,8 @@ Checked by `lean4-prover` (`POST /api/check`). It mirrors three pure functions:
 * `runtime/reply.rs::unescaped_newlines` — a model answer's own `\n` / `\r`
   escapes become real newlines.
 * `conversations/human.rs::asks_for_person` — the conservative handoff detector.
-  A hyphen is word-internal, so `human-in-the-loop` is one word and is not the
-  handoff word `human`.
+  A hyphen is word-internal, so `human-in-the-loop` is one word and matches no
+  explicit handoff phrase; a bare `human` mention is not a request on its own.
 * `turn/knowledge_triage.rs::is_question` and `triage` — the grounded knowledge
   route: knowledge only for a question whose best corpus hit reaches the floor.
 * `job_design/gates/evaluate.rs::decide` / `apply_rule` — the eight fired actions
@@ -192,10 +192,15 @@ def words (s : List Char) : List String :=
     if w.isEmpty then none else some (String.ofList w)
 
 def WORDS : List String :=
-  ["human", "humans", "medewerker", "mens", "mitarbeiter", "mitarbeiterin", "mensch", "menschen"]
+  ["medewerker", "mens", "mitarbeiter", "mitarbeiterin", "mensch", "menschen"]
 
 def PHRASES : List (List String) :=
-  [ ["real", "person"], ["live", "person"], ["live", "agent"], ["real", "agent"],
+  [ ["talk", "to", "a", "human"], ["speak", "to", "a", "human"], ["speak", "with", "a", "human"],
+    ["talk", "to", "a", "real", "human"], ["speak", "to", "a", "real", "human"],
+    ["real", "human"], ["want", "a", "human"], ["need", "a", "human"],
+    ["connect", "me", "to", "a", "human"], ["connect", "me", "to", "a", "person"],
+    ["transfer", "me", "to", "a", "human"], ["transfer", "to", "a", "human"],
+    ["real", "person"], ["live", "person"], ["live", "agent"], ["real", "agent"],
     ["human", "agent"], ["talk", "to", "someone"], ["speak", "to", "someone"],
     ["speak", "with", "someone"], ["talk", "to", "somebody"], ["speak", "to", "somebody"],
     ["talk", "to", "a", "person"], ["speak", "to", "a", "person"], ["speak", "with", "a", "person"],
@@ -368,9 +373,12 @@ theorem human_in_the_loop_is_not_a_request :
     asksForPerson ['I','s',' ','h','u','m','a','n','-','i','n','-','t','h','e','-','l','o','o','p','?']
       = false := by decide
 
-/-- The control: the bare word is still a request. -/
-theorem a_bare_human_is_a_request :
-    asksForPerson ['h','u','m','a','n'] = true := by decide
+/-- A bare "human" mention is not a request; an explicit phrase still is. -/
+theorem a_bare_human_is_not_a_request :
+    asksForPerson ['h','u','m','a','n'] = false := by decide
+
+theorem talk_to_a_human_is_a_request :
+    asksForPerson ['t','a','l','k',' ','t','o',' ','a',' ','h','u','m','a','n'] = true := by decide
 
 /-- A hyphen still separates words, so the phrase itself still matches. -/
 theorem a_hyphenated_phrase_is_one_word :
@@ -558,7 +566,8 @@ core admits). A theorem renamed here without updating `proof/run.mjs` fails the 
 #print axioms handoff_words_have_no_dash
 #print axioms human_in_the_loop_is_one_word
 #print axioms human_in_the_loop_is_not_a_request
-#print axioms a_bare_human_is_a_request
+#print axioms a_bare_human_is_not_a_request
+#print axioms talk_to_a_human_is_a_request
 #print axioms a_hyphenated_phrase_is_one_word
 #print axioms triage_requires_question
 #print axioms triage_requires_hit
