@@ -1321,6 +1321,10 @@ pub struct Gauges {
 /// `env = 'prod'` only (D54): a Test-env item comes from the staff test chat trying a draft — no customer waits on
 /// it, so counting it fired `AgentHandoverBreached` ("a customer is waiting on staff") for design-time test chats
 /// nobody is meant to staff (2026-10-23: 13 of 16 open items on the demo tenant were `env = 'test'`).
+///
+/// A DEMO tenant (`tenants.demo`, 0293; set by a super_admin, never inferred from `job_staff`) has no staffed
+/// queue: its conversations are demonstrations, so an item past SLA there is not a customer waiting on staff and
+/// none are counted. A real tenant still counts every open prod item past due.
 pub async fn count_breached(db: &PgPool, tenant: Uuid) -> anyhow::Result<i64> {
     let mut tx = crate::tenancy::begin_scoped(db, tenant)
         .await
@@ -1328,7 +1332,8 @@ pub async fn count_breached(db: &PgPool, tenant: Uuid) -> anyhow::Result<i64> {
     let n: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM agent_handover_items \
           WHERE closed_at IS NULL AND env = 'prod' \
-            AND ((first_response_at IS NULL AND first_response_due < now()) OR resolve_due < now())",
+            AND ((first_response_at IS NULL AND first_response_due < now()) OR resolve_due < now()) \
+            AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = app_current_tenant() AND demo)",
     )
     .fetch_one(&mut *tx)
     .await?;

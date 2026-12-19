@@ -15,7 +15,7 @@ use crate::identity::tenant_licence_subject;
 
 /// The `tenants` columns every tenant answer reads.
 pub const TENANT_COLUMNS: &str = "id, name, status, residency, brand, description, industry, created_at, \
-     suspended_at, archived_at, licence_id, support_auto_assign, attachment_quota_bytes";
+     suspended_at, archived_at, licence_id, support_auto_assign, attachment_quota_bytes, demo";
 
 /// One `tenants` row (no token).
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -39,6 +39,10 @@ pub struct TenantRow {
     /// (`ATTACHMENT_QUOTA_BYTES`). Only a super_admin sets it. `default` for the same reason as the flag above.
     #[sqlx(default)]
     pub attachment_quota_bytes: Option<i64>,
+    /// 0293: a demo/showcase tenant whose handover queue is not staffed. The `AgentHandoverBreached` gauge
+    /// (`crate::bus_admin::count_breached`) skips it. `default`: the registry rollup does not select it.
+    #[sqlx(default)]
+    pub demo: bool,
 }
 
 /// The tenant `id` (the connection must be scoped to it); `None` when it does not exist.
@@ -259,6 +263,7 @@ mod tests {
             licence_id: licence.map(str::to_string),
             support_auto_assign: false,
             attachment_quota_bytes: None,
+            demo: false,
         }
     }
 
