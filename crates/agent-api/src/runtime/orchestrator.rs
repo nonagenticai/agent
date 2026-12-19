@@ -989,6 +989,23 @@ impl<P: ProcedureSource> Orchestrator<P> {
         (origin, attribution)
     }
 
+    /// The verified email of an identified web-chat conversation (channel `web_chat`, a known customer from the
+    /// verified assertion with state `email`); read in a short scoped transaction, `None` otherwise.
+    async fn conversation_verified_email(&self, conversation_id: &str) -> Option<String> {
+        let Ok((mut tx, _job)) = self.begin().await else {
+            return None;
+        };
+        let conv = store::conversation(&mut tx, conversation_id)
+            .await
+            .ok()
+            .flatten();
+        let _ = tx.commit().await;
+        let conv = conv?;
+        (conv.channel == "web_chat" && conv.known_customer().is_some())
+            .then(|| conv.verified().1)
+            .flatten()
+    }
+
     // ---- deadline sweep ----------------------------------------------------------------------------------------
 
     async fn sweep_loop(&self) {
@@ -1666,14 +1683,37 @@ impl<P: ProcedureSource> Orchestrator<P> {
         plan: &Plan,
         phase: usize,
         step: &Step,
-        input: Map<String, Value>,
+        mut input: Map<String, Value>,
         attempt: u32,
     ) -> Result<()> {
         let id = call_id(&req.case_id, phase, &step.name, attempt);
         let op_key = step.op_key();
         // reads carry no idempotency key (12 §3.7); an operation the catalogue does not know is treated as a write
         let design = self.runtime_design().await?;
-        let writes = design.catalog.get(&op_key).is_none_or(|o| o.writes());
+        let op_def = design.catalog.get(&op_key).cloned();
+        let writes = op_def.as_ref().is_none_or(|o| o.writes());
+        // Runtime-owned inputs for every call — assistant tool calls, procedure steps and their retries alike:
+        // `conversation_id`, the web-chat attribution contract and (for lead capture) the verified visitor email.
+        if let Some(def) = &op_def {
+            let attribution = if assistant::tools::declares_attribution(&def.inputs) {
+                Some(self.conversation_attribution(&req.conversation_id).await)
+            } else {
+                None
+            };
+            let verified_email = if assistant::tools::is_lead_capture(&op_key) {
+                self.conversation_verified_email(&req.conversation_id).await
+            } else {
+                None
+            };
+            fill_runtime_inputs(
+                &mut input,
+                &op_key,
+                &def.inputs,
+                &req.conversation_id,
+                attribution.as_ref().map(|(o, a)| (o.as_deref(), a)),
+                verified_email.as_deref(),
+            );
+        }
         let deadline_ms = match self.cases.due_ms(&req.case_id).await? {
             Some(due) => u64::try_from(due).unwrap_or(0),
             None => {
@@ -2021,23 +2061,6 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 ..LoopState::default()
             },
         };
-        // A5: the job's own turn time (role_setting `turn_budget_s`) over the assistant's default
-        let budget = {
-            let (_tx, _job, d) = self.design().await?;
-            let mut b = a.budget();
-            b.turn = d.job_design.roles.turn_budget(ROLE_ASSISTANT, b.turn);
-            b
-        };
-        let turn_ms = i64::try_from(budget.turn.as_millis()).unwrap_or(i64::MAX);
-        if now.saturating_sub(state.started_ms) > turn_ms {
-            let trigger = format!(
-                "assistant turn budget ({} ms) exhausted",
-                budget.turn.as_millis()
-            );
-            return self
-                .hand_over(req, plan, assistant::BUDGET_EXHAUSTED, &trigger)
-                .await;
-        }
         if round > 0 {
             let answered = self.assistant_pending(&req.case_id, round - 1).await?;
             let results = self.cases.results(&req.case_id).await?;
@@ -2078,6 +2101,23 @@ impl<P: ProcedureSource> Orchestrator<P> {
         )
         .await;
         tx.commit().await?;
+        // A5: the job's own turn time (role_setting `turn_budget_s`) over the assistant's default; the web-chat
+        // channel is bounded below the runtime reply wait and edge answer deadline (crate::runtime::assistant).
+        let budget = {
+            let mut b = a.budget();
+            b.turn = design.job_design.roles.turn_budget(ROLE_ASSISTANT, b.turn);
+            assistant::budget_for_channel(b, conv.as_ref().map(|c| c.channel.as_str()))
+        };
+        let turn_ms = i64::try_from(budget.turn.as_millis()).unwrap_or(i64::MAX);
+        if now.saturating_sub(state.started_ms) > turn_ms {
+            let trigger = format!(
+                "assistant turn budget ({} ms) exhausted",
+                budget.turn.as_millis()
+            );
+            return self
+                .hand_over(req, plan, assistant::BUDGET_EXHAUSTED, &trigger)
+                .await;
+        }
         let resolved = match resolved {
             Ok(r) => r,
             Err(ApiError::Conflict(code, _)) => {
@@ -2275,44 +2315,13 @@ impl<P: ProcedureSource> Orchestrator<P> {
         self.cases
             .init_pending(&req.case_id, round, pending.len())
             .await?;
-        let mut session_attribution: Option<(
-            Option<String>,
-            crate::conversations::webchat_sessions::WebChatAttribution,
-        )> = None;
         for (tc, p) in reply.tool_calls.iter().zip(&pending) {
             match assistant::tools::by_name(&state.tools, &tc.name) {
                 Some(tool) => {
                     let (operation, variant) = assistant::tools::split_op_key(&tool.op_key);
                     let step = Step::op(&p.step, &operation, variant.as_deref(), Value::Null);
-                    let mut input = assistant::tools::input_of(tool, &tc.arguments);
-                    // the thread id is the runtime's, never the model's: MCP capture tools key their idempotency on it
-                    if let Some(def) = design.catalog.get(&tool.op_key) {
-                        if def
-                            .inputs
-                            .iter()
-                            .any(|i| i == assistant::tools::CONVERSATION_ID)
-                        {
-                            input.insert(
-                                assistant::tools::CONVERSATION_ID.to_owned(),
-                                Value::String(req.conversation_id.clone()),
-                            );
-                        }
-                        // the session's landing-page attribution: runtime-filled, never model-chosen
-                        if assistant::tools::declares_attribution(&def.inputs) {
-                            if session_attribution.is_none() {
-                                session_attribution =
-                                    Some(self.conversation_attribution(&req.conversation_id).await);
-                            }
-                            if let Some((origin, attr)) = session_attribution.as_ref() {
-                                assistant::tools::inject_attribution(
-                                    &mut input,
-                                    &def.inputs,
-                                    origin.as_deref(),
-                                    attr,
-                                );
-                            }
-                        }
-                    }
+                    // dispatch fills the runtime-owned inputs (conversation id, attribution, verified email)
+                    let input = assistant::tools::input_of(tool, &tc.arguments);
                     self.dispatch(req, plan, round, &step, input, 1).await?;
                 }
                 // not offered: refused without a call
@@ -3183,6 +3192,40 @@ pub fn trace_input(
     }
 }
 
+/// Fill the runtime-owned inputs of one operation call: every assistant tool call, procedure step and retry passes
+/// through this. `conversation_id` is inserted when declared; the web-chat attribution contract (`origin`,
+/// `landing_page`, `referrer`, `utm_*`) is inserted for an operation that declares it; and the verified web-chat
+/// visitor's email fills a blank `email` of the lead-capture tool (a value the model supplied is preserved).
+fn fill_runtime_inputs(
+    input: &mut Map<String, Value>,
+    op_key: &str,
+    declared: &[String],
+    conversation_id: &str,
+    attribution: Option<(
+        Option<&str>,
+        &crate::conversations::webchat_sessions::WebChatAttribution,
+    )>,
+    verified_email: Option<&str>,
+) {
+    if declared
+        .iter()
+        .any(|i| i == assistant::tools::CONVERSATION_ID)
+    {
+        input.insert(
+            assistant::tools::CONVERSATION_ID.to_owned(),
+            Value::String(conversation_id.to_owned()),
+        );
+    }
+    if assistant::tools::declares_attribution(declared)
+        && let Some((origin, attr)) = attribution
+    {
+        assistant::tools::inject_attribution(input, declared, origin, attr);
+    }
+    if assistant::tools::is_lead_capture(op_key) {
+        assistant::tools::fill_verified_email(input, declared, verified_email);
+    }
+}
+
 /// `CASE_DEADLINE_MS`: unset or empty keeps the default (3,600 s), anything else must be a positive integer.
 pub fn case_deadline_from(raw: Option<&str>) -> Result<Duration> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3197,6 +3240,111 @@ pub fn case_deadline_from(raw: Option<&str>) -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_inputs_carry_attribution_and_verified_email_for_crm_tools() {
+        let attr = crate::conversations::webchat_sessions::WebChatAttribution {
+            landing_url: Some("https://nonagentic.ai/pricing".into()),
+            referrer_url: Some("https://search.example/".into()),
+            utm_source: Some("newsletter".into()),
+            utm_medium: Some("email".into()),
+            utm_campaign: Some("launch".into()),
+            utm_term: Some("crm".into()),
+            utm_content: Some("hero".into()),
+        };
+        let declared: Vec<String> = [
+            "name",
+            "email",
+            "company_name",
+            "conversation_id",
+            "origin",
+            "landing_page",
+            "referrer",
+            "utm_source",
+            "utm_medium",
+            "utm_campaign",
+            "utm_term",
+            "utm_content",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        // procedure-step / assistant call alike: attribution and conversation id are runtime-filled, and the
+        // verified email fills a blank lead email
+        let mut capture = Map::new();
+        capture.insert("name".into(), json!("Ada"));
+        fill_runtime_inputs(
+            &mut capture,
+            "tool.crm_capture_lead",
+            &declared,
+            "conv-1",
+            Some((Some("https://nonagentic.ai"), &attr)),
+            Some("ada@example.test"),
+        );
+        assert_eq!(capture["conversation_id"], "conv-1");
+        assert_eq!(capture["origin"], "https://nonagentic.ai");
+        assert_eq!(capture["landing_page"], "https://nonagentic.ai/pricing");
+        assert_eq!(capture["referrer"], "https://search.example/");
+        assert_eq!(capture["utm_source"], "newsletter");
+        assert_eq!(capture["utm_medium"], "email");
+        assert_eq!(capture["utm_campaign"], "launch");
+        assert_eq!(capture["utm_term"], "crm");
+        assert_eq!(capture["utm_content"], "hero");
+        assert_eq!(capture["email"], "ada@example.test");
+        // a model-supplied different email is preserved
+        let mut supplied = Map::new();
+        supplied.insert("email".into(), json!("other@example.test"));
+        fill_runtime_inputs(
+            &mut supplied,
+            "tool.crm_capture_lead",
+            &declared,
+            "conv-1",
+            Some((Some("https://nonagentic.ai"), &attr)),
+            Some("ada@example.test"),
+        );
+        assert_eq!(supplied["email"], "other@example.test");
+        // the handover tool gets attribution too, but no lead email fill
+        let handover_declared: Vec<String> = [
+            "conversation_id",
+            "handover_id",
+            "origin",
+            "landing_page",
+            "referrer",
+            "utm_source",
+            "utm_medium",
+            "utm_campaign",
+            "utm_term",
+            "utm_content",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut handover = Map::new();
+        fill_runtime_inputs(
+            &mut handover,
+            "tool.crm_record_handover",
+            &handover_declared,
+            "conv-1",
+            Some((Some("https://nonagentic.ai"), &attr)),
+            Some("ada@example.test"),
+        );
+        assert_eq!(handover["origin"], "https://nonagentic.ai");
+        assert_eq!(handover["utm_campaign"], "launch");
+        assert!(handover.get("email").is_none());
+        // an unrelated tool keeps only its declared conversation id
+        let mut other = Map::new();
+        fill_runtime_inputs(
+            &mut other,
+            "order.read",
+            &["order_id".to_string(), "conversation_id".to_string()],
+            "conv-1",
+            Some((Some("https://nonagentic.ai"), &attr)),
+            Some("ada@example.test"),
+        );
+        assert_eq!(other["conversation_id"], "conv-1");
+        assert!(other.get("origin").is_none());
+        assert!(other.get("email").is_none());
+    }
 
     #[test]
     fn reclaim_idle_outlasts_one_model_round() {

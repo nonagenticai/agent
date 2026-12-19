@@ -32,6 +32,7 @@
 //! and waits for the reply of the turn that took it ([`RuntimeBackend::taken_reply`]).
 //!
 //! Customer text is data: only ids and codes are logged.
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -51,9 +52,35 @@ use crate::interaction::{
 use crate::state::AppState;
 use crate::turn::{self, AuthorRole, Inbound};
 
-/// How long a channel request waits for the runtime's reply: under the edge's own bound on `inbound`.
+/// How long a channel request waits for the runtime's reply by default: under the edge's own bound on `inbound`
+/// (`INBOUND_TIMEOUT` 120 s). Runtime configuration `RUNTIME_REPLY_WAIT_S` overrides it (a whole number of seconds,
+/// clamped to `1..INBOUND_TIMEOUT` so it always fires before the transport bound).
 pub const REPLY_WAIT: Duration = Duration::from_secs(100);
 const _: () = assert!(REPLY_WAIT.as_secs() < crate::channels::core::INBOUND_TIMEOUT.as_secs());
+
+/// `RUNTIME_REPLY_WAIT_S` as a bounded duration: parse failure uses [`REPLY_WAIT`]; the result is clamped to
+/// `1..INBOUND_TIMEOUT` (the core inbound bound, 120 s). The effective wait is read once per process.
+pub fn reply_wait() -> Duration {
+    static WAIT: OnceLock<Duration> = OnceLock::new();
+    *WAIT.get_or_init(|| reply_wait_from(|k| std::env::var(k).ok()))
+}
+
+/// [`reply_wait`] over a provided environment lookup (tests, explicit configuration).
+pub fn reply_wait_from(get: impl Fn(&str) -> Option<String>) -> Duration {
+    let secs = get("RUNTIME_REPLY_WAIT_S")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(REPLY_WAIT.as_secs());
+    Duration::from_secs(clamp_reply_wait_secs(secs))
+}
+
+/// Clamp seconds to `1..INBOUND_TIMEOUT` (the transport bound is exclusive).
+pub fn clamp_reply_wait_secs(secs: u64) -> u64 {
+    let cap = crate::channels::core::INBOUND_TIMEOUT
+        .as_secs()
+        .saturating_sub(1)
+        .max(1);
+    secs.clamp(1, cap)
+}
 
 /// How often the wait re-reads the conversation when no frame wakes it.
 const POLL: Duration = Duration::from_millis(200);
@@ -172,7 +199,8 @@ impl RuntimeBackend {
         at_ms: i64,
         message_id: Uuid,
     ) -> ApiResult<Outcome> {
-        let until = tokio::time::Instant::now() + REPLY_WAIT;
+        let wait = reply_wait();
+        let until = tokio::time::Instant::now() + wait;
         // The frame is only a wake-up; the stored row is the outcome. Subscribe to the local hub
         // BEFORE the first read, then acquire the process's one Pub/Sub bridge for this job: the
         // bridge republishes the job's chat frames into the hub. This replaces a new Redis Pub/Sub
@@ -349,7 +377,8 @@ impl RuntimeBackend {
         conv: &store::Conv,
         message_id: Uuid,
     ) -> ApiResult<Option<Outcome>> {
-        let until = tokio::time::Instant::now() + REPLY_WAIT;
+        let wait = reply_wait();
+        let until = tokio::time::Instant::now() + wait;
         loop {
             if let turn::MessageState::Taken(ms) =
                 turn::message_state(&self.st, scope, conv, message_id).await
@@ -934,6 +963,27 @@ mod tests {
             event: "message",
             data: serde_json::json!({}),
         }
+    }
+
+    #[test]
+    fn reply_wait_defaults_and_clamps_below_the_inbound_bound() {
+        assert_eq!(reply_wait_from(|_| None), REPLY_WAIT);
+        assert_eq!(
+            reply_wait_from(|k| (k == "RUNTIME_REPLY_WAIT_S").then(|| "60".into())),
+            Duration::from_secs(60)
+        );
+        // malformed values keep the default
+        assert_eq!(
+            reply_wait_from(|k| (k == "RUNTIME_REPLY_WAIT_S").then(|| "soon".into())),
+            REPLY_WAIT
+        );
+        // below 1 clamps to 1, above the core inbound bound clamps under it
+        assert_eq!(clamp_reply_wait_secs(0), 1);
+        assert_eq!(
+            reply_wait_from(|k| (k == "RUNTIME_REPLY_WAIT_S").then(|| "999".into())).as_secs(),
+            crate::channels::core::INBOUND_TIMEOUT.as_secs() - 1
+        );
+        assert!(reply_wait().as_secs() < crate::channels::core::INBOUND_TIMEOUT.as_secs());
     }
 
     #[test]

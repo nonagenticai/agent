@@ -382,6 +382,44 @@ async fn probe_reports_would_call_for_w_ops() {
     assert_eq!(after, was, "no operation_call (or any runtime) row");
 }
 
+#[tokio::test]
+async fn probe_validated_write_runs_a_stub_without_runtime_rows() {
+    let fx = setup("t9a-vwrite", RETURN, Duration::ZERO).await;
+    let rule_hits = Arc::new(AtomicUsize::new(0));
+    let write_hits = Arc::new(AtomicUsize::new(0));
+    let instance: Arc<dyn OpExecutor> = Arc::new(ConnectorExecutor::new(fx.e.state.clone()));
+    let mut opts = ProbeOpts::new(&fx.e.state).with_writes(true);
+    opts.executors = Executors::default()
+        .with_instance(instance)
+        .register(
+            "rule.evaluate{RET-01}",
+            fixed(json!({"eligible": true, "outcome": "eligible"}), &rule_hits),
+        )
+        .register(
+            RETURN_OP,
+            fixed(json!({"case_id": "RMA-1", "status": "open"}), &write_hits),
+        );
+    let design = draft(&fx).await;
+    let keys = redis_keys(&fx).await;
+    let before = counts(&fx).await;
+    let p = run(&fx, design, "I want to return RET-01, it is too big", &opts).await;
+    assert_eq!(rule_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        write_hits.load(Ordering::SeqCst),
+        1,
+        "the stub-targeted write runs in the sandbox: {p:?}"
+    );
+    assert_eq!(p.writes, [RETURN_OP], "{p:?}");
+    assert!(p.would_call.is_empty(), "{p:?}");
+    assert!(p.write_unsupported.is_empty(), "{p:?}");
+    let mut after = counts(&fx).await;
+    after.pop();
+    let mut was = before;
+    was.pop();
+    assert_eq!(after, was, "no operation_call (or any runtime) row");
+    assert_eq!(redis_keys(&fx).await, keys, "no Redis key is written");
+}
+
 /// Parity with the runtime (acceptance defect 2026-10-21): a gate rule that cannot decide predicts a handover, and
 /// the rule's internal reason is never the predicted reply.
 #[tokio::test]
