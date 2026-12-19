@@ -361,6 +361,40 @@ export interface ConflictBoard {
 	draft_count: number;
 }
 
+/** One conflict a prospective cut would raise (`POST /api/jobs/{job}/releases/preview-conflicts`); nothing is
+ *  stored. Same columns as a stored `ReleaseConflict` minus its id/status/release, plus the `cause`. */
+export interface ProjectedConflict {
+	kind: ConflictKind;
+	object: ReleaseConflict['object'];
+	key: string;
+	tenant_row: ReleaseConflict['tenant_row'];
+	detail: string;
+	base_hash_before: string | null;
+	base_hash_after: string | null;
+	base_before: JsonObject | null;
+	base_after: JsonObject | null;
+	cause: ConflictCause;
+}
+
+/** `POST /api/jobs/{job}/releases/preview-conflicts` — the read-only preview of the conflicts cutting the draft with
+ *  this `adopt_pins` selection would raise against your refinements. No release, conflict or audit row is written. */
+export interface ConflictPreview {
+	adopt_pins: string[];
+	/** The template pins the prospective cut would compile with. */
+	pins: TemplatePin[];
+	/** Would-be conflicts against your refinements (actionable). */
+	conflicts: ProjectedConflict[];
+	/** Informational findings that never block (`excluded_by_rule`, `required_kind_introduced`). */
+	warnings: ProjectedConflict[];
+	/** Compile violations that would refuse the cut (422 `bundle_incomplete`); empty when it compiles cleanly. */
+	blocks: BundleViolation[];
+}
+
+/** `POST /api/jobs/{job}/releases/{id}/withdraw`: an approved, not-applied release withdrawn before going live. */
+export interface WithdrawResult {
+	release: ReleaseRow;
+}
+
 // ---- refinements (05 §2.5) -----------------------------------------------------------------------------------------
 
 export type RefinementOp = 'hide' | 'unhide' | 'revert' | 'rebase';

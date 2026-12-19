@@ -154,6 +154,23 @@ export function lifecycle(
 		status: 'done',
 		detail: d.approved_by ? `${who(d.approved_by)} · ${day(d.approved_at)}` : 'Approver not recorded',
 	};
+	if (d.state === 'withdrawn') {
+		const w = events
+			.filter((e) => e.action === 'release.withdrawn')
+			.sort((a, b) => b.at.localeCompare(a.at))[0];
+		return [
+			cut,
+			{
+				key: 'apply',
+				label: 'Withdrawn',
+				status: 'done',
+				detail: w
+					? `${w.actor_name ?? w.actor_id} · ${day(w.at)} — it will not go live and cannot be applied`
+					: 'Withdrawn before it was applied',
+			},
+			{ key: 'live', label: 'Live in Production', status: 'todo', detail: 'Never live' },
+		];
+	}
 	let apply: LifeStep;
 	if (d.released_at) {
 		const again =

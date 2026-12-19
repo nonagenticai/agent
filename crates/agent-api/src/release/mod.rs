@@ -18,6 +18,7 @@ pub mod rules;
 pub mod rules_eval;
 pub mod summary;
 pub mod targets;
+pub mod withdraw;
 
 use axum::http::StatusCode;
 use serde_json::Value;

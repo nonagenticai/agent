@@ -134,6 +134,7 @@ const NOT_A_CHANGE = new Set(['chat.test', 'interaction.send', 'execute']);
 const ACTION_LABEL: Record<string, string> = {
 	'release.approve': 'approved release',
 	'release.apply': 'applied release',
+	'release.withdrawn': 'withdrew release',
 	'refinement.save': 'saved a refinement',
 	'job.target': 'changed the job target',
 	'connection.update': 'updated connection',

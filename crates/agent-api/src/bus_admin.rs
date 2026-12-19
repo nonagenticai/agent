@@ -961,17 +961,15 @@ pub async fn fleet_at(
             .bind(job.id)
             .fetch_one(&mut *c)
             .await?;
-    // `releaseStatus.approved_waiting` (release::summary::status): the newest release when it is an approved cut
-    let newest: Option<(String, String)> = sqlx::query_as(
-        "SELECT release_id, state FROM job_release WHERE job_id = $1 \
+    // `releaseStatus.approved_waiting` (release::summary::status): the newest approved cut (withdrawn rows ignored)
+    let newest: Option<String> = sqlx::query_scalar(
+        "SELECT release_id FROM job_release WHERE job_id = $1 AND state = 'approved' \
           ORDER BY approved_at DESC, release_id DESC LIMIT 1",
     )
     .bind(job.id)
     .fetch_optional(&mut *c)
     .await?;
-    let waiting = newest
-        .filter(|(_, state)| state == "approved")
-        .map(|(id, _)| id);
+    let waiting = newest;
     Ok(json!({
         "as_of": crate::conversations::iso(as_of),
         "production": {

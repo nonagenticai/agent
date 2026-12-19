@@ -305,7 +305,7 @@ async fn read_db(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiResult
         }
         None => Value::Null,
     };
-    let approved_waiting = match list.first().filter(|r| r.state == "approved") {
+    let approved_waiting = match list.iter().find(|r| r.state == "approved") {
         Some(w) => {
             let by = names.of(&mut *c, &w.approved_by).await?;
             json!({
