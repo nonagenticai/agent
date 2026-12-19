@@ -680,6 +680,7 @@ pub fn inbound_req(
         ip_hash: None,
         accept_only: false,
         attachments: Vec::new(),
+        accept_language: None,
     })
 }
 

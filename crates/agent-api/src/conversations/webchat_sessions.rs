@@ -493,7 +493,13 @@ async fn create_web_chat_session(
     State(st): State<AppState>,
     ApiJson(b): ApiJson<WebChatSessionReq>,
 ) -> ApiResult<(StatusCode, Json<WebChatSessionResp>)> {
-    store::require_clean([b.widget_key.as_str(), b.origin.as_str(), b.ip_hash.as_str()])?;
+    store::require_clean([
+        b.widget_key.as_str(),
+        b.origin.as_str(),
+        b.ip_hash.as_str(),
+        b.locale.as_deref().unwrap_or_default(),
+        b.accept_language.as_deref().unwrap_or_default(),
+    ])?;
     let (ip_hex, ip_bytes) = ip_hash(&b.ip_hash)?;
     let origin = b.origin.trim();
     if origin.is_empty() || origin.chars().count() > 300 {
@@ -591,6 +597,17 @@ async fn create_web_chat_session(
     let mut tx = store::begin_job(&st.db, tenant, job_id)
         .await
         .map_err(closed)?;
+    let served: Vec<String> = sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(down)?
+        .unwrap_or_default();
+    let locale = crate::knowledge::kinds::resolve_locale(
+        b.locale.as_deref(),
+        b.accept_language.as_deref(),
+        &served,
+    );
     // the assertion is single-use: claimed in the transaction that inserts the session, so any refusal above (428,
     // 429, 503) burned nothing, and a failure here rolls the claim back
     if let Some(a) = &verified {
@@ -610,10 +627,10 @@ async fn create_web_chat_session(
         "INSERT INTO web_chat_session \
             (id, tenant_id, job_id, binding_id, token_hash, origin, ip_hash, created_at, last_seen_at, expires_at, \
              customer_ref, customer_email, identified_at, customer_name, \
-             landing_url, referrer_url, utm_source, utm_medium, utm_campaign, utm_term, utm_content) \
+             landing_url, referrer_url, utm_source, utm_medium, utm_campaign, utm_term, utm_content, locale) \
          VALUES ($1, app_current_tenant(), $2, $3, $4, $5, $6, now(), now(), now() + interval '24 hours', \
                  $7, $8, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END, $9, \
-                 $10, $11, $12, $13, $14, $15, $16) \
+                 $10, $11, $12, $13, $14, $15, $16, $17) \
          RETURNING expires_at",
     )
     .bind(id)
@@ -632,6 +649,7 @@ async fn create_web_chat_session(
     .bind(attribution.utm_campaign.as_deref())
     .bind(attribution.utm_term.as_deref())
     .bind(attribution.utm_content.as_deref())
+    .bind(&locale)
     .fetch_one(&mut *tx)
     .await
     .map_err(down)?;
@@ -686,6 +704,7 @@ async fn create_web_chat_session(
                 &identity,
                 &settings_origins(&settings),
             ),
+            locale: Some(locale),
         }),
     ))
 }
@@ -703,8 +722,29 @@ async fn check_web_chat_session(
         .await
         .map_err(closed)?;
     verify_session(&mut tx, b.binding_id, &b.conversation_id, &b.session_token).await?;
+    let stored: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT locale FROM web_chat_session WHERE token_hash = $1",
+    )
+    .bind(token_hash(b.session_token.trim()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(down)?
+    .flatten();
+    let locale = match stored.filter(|l| !l.trim().is_empty()) {
+        Some(l) => l,
+        None => {
+            let served: Vec<String> =
+                sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
+                    .bind(b.job_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(down)?
+                    .unwrap_or_default();
+            crate::knowledge::kinds::resolve_locale(None, None, &served)
+        }
+    };
     tx.commit().await.map_err(down)?;
-    Ok(Json(json!({"ok": true})))
+    Ok(Json(json!({"ok": true, "locale": locale})))
 }
 
 /// `POST /api/internal/channel/webchat/session-state` (EdgeKey): the state of a session the widget kept across a
@@ -726,7 +766,7 @@ async fn web_chat_session_state(
         .await
         .map_err(closed)?;
     let row = sqlx::query(
-        "SELECT id, binding_id, expires_at, expires_at > now() AS live, identified_at, customer_name, \
+        "SELECT id, binding_id, expires_at, expires_at > now() AS live, identified_at, customer_name, locale, \
                 (blocked_at IS NOT NULL \
                  AND (blocked_reason IN ('rotated', 'identity_rotated') OR blocked_at > now() - interval '1 hour')) AS blocked \
            FROM web_chat_session WHERE token_hash = $1",
@@ -757,6 +797,20 @@ async fn web_chat_session_state(
             return Err(session_invalid());
         }
     }
+    let stored_locale: Option<String> = row.get("locale");
+    let locale = match stored_locale.filter(|l| !l.trim().is_empty()) {
+        Some(l) => l,
+        None => {
+            let served: Vec<String> =
+                sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
+                    .bind(b.job_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(down)?
+                    .unwrap_or_default();
+            crate::knowledge::kinds::resolve_locale(None, None, &served)
+        }
+    };
     tx.commit().await.map_err(down)?;
     let expires: chrono::DateTime<chrono::Utc> = row.get("expires_at");
     Ok(Json(WebChatSessionResp {
@@ -782,6 +836,7 @@ async fn web_chat_session_state(
             None
         },
         sign_in_url: webchat_identity::checked_sign_in_url(&identity, &settings_origins(&settings)),
+        locale: Some(locale),
     }))
 }
 
@@ -875,6 +930,8 @@ pub struct Admitted {
     pub conversation_id: Option<String>,
     /// The known customer of an identified session (from the row); `None` for an anonymous one.
     pub customer: Option<KnownCustomer>,
+    /// The session's resolved reply locale (stored at creation, or filled from `Accept-Language` here).
+    pub locale: Option<String>,
 }
 
 /// Block session `sid` (`reason` `rate_limited` | `repeat_text`, for 1 h; a rotated or identity-rotated session stays blocked for good), audited.
@@ -938,7 +995,7 @@ pub async fn admit(
         .map_err(closed)?;
     let row = sqlx::query(
         "SELECT id, binding_id, conversation_id, expires_at > now() AS live, \
-                customer_ref, customer_email, identified_at, customer_name, \
+                customer_ref, customer_email, identified_at, customer_name, locale, \
                 (blocked_at IS NOT NULL \
                  AND (blocked_reason IN ('rotated', 'identity_rotated') OR blocked_at > now() - interval '1 hour')) AS blocked \
            FROM web_chat_session WHERE token_hash = $1",
@@ -968,6 +1025,33 @@ pub async fn admit(
     .execute(&mut *tx)
     .await
     .map_err(down)?;
+    // a session opened before the locale column (or written by an old edge) has no stored locale yet: fill it once
+    // from this request's Accept-Language and the job's served languages; an existing locale is never overwritten
+    let stored_locale: Option<String> = row.get("locale");
+    let locale = match stored_locale.filter(|l| !l.trim().is_empty()) {
+        Some(l) => l,
+        None => {
+            let served: Vec<String> =
+                sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
+                    .bind(b.job_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(down)?
+                    .unwrap_or_default();
+            let resolved = crate::knowledge::kinds::resolve_locale(
+                None,
+                b.accept_language.as_deref(),
+                &served,
+            );
+            sqlx::query("UPDATE web_chat_session SET locale = $2 WHERE id = $1 AND locale IS NULL")
+                .bind(sid)
+                .bind(&resolved)
+                .execute(&mut *tx)
+                .await
+                .map_err(down)?;
+            resolved
+        }
+    };
     let settings: Value =
         sqlx::query_scalar("SELECT settings FROM connector_bindings WHERE id = $1")
             .bind(b.binding_id)
@@ -1054,6 +1138,7 @@ pub async fn admit(
         session_id: sid,
         conversation_id,
         customer,
+        locale: Some(locale),
     })
 }
 

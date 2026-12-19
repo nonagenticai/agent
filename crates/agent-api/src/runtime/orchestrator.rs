@@ -2077,6 +2077,15 @@ impl<P: ProcedureSource> Orchestrator<P> {
             &crate::conversations::state::load(&mut tx, &req.conversation_id).await?,
         );
         let text = assistant_turn::customer_text(&mut tx, req).await?;
+        // the web chat turn's resolved locale (None on every other channel): the assistant prompt replies in it
+        let locale: Option<String> = sqlx::query_scalar(
+            "SELECT locale FROM web_chat_session \
+              WHERE conversation_id = $1 AND locale IS NOT NULL \
+              ORDER BY created_at LIMIT 1",
+        )
+        .bind(&req.conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let audience: String = sqlx::query_scalar("SELECT audience FROM jobs WHERE id = $1")
             .bind(job.id)
             .fetch_optional(&mut *tx)
@@ -2217,7 +2226,8 @@ impl<P: ProcedureSource> Orchestrator<P> {
             conv.as_ref().map(|c| c.channel.as_str()),
             None,
             caller.as_deref(),
-        );
+        )
+        .with_locale(locale.as_deref());
         // the round's markers: kept with the loop state (the test-env trace) and, at round 0, on a `state` event
         state.layers = prompt.layers();
         if round == 0 {
