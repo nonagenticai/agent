@@ -317,22 +317,21 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BindInput {
+pub(crate) struct BindInput {
     #[serde(default, deserialize_with = "present")]
-    store: Option<Value>,
+    pub(crate) store: Option<Value>,
     #[serde(default)]
-    packs: Option<Vec<String>>,
+    pub(crate) packs: Option<Vec<String>>,
 }
 
-/// `bindKnowledgeKind`.
-async fn bind(
-    JobRequires(j, _): JobRequires<role::JobDesigner>,
-    State(st): State<AppState>,
-    ApiPath((_job, stage, kind)): ApiPath<(String, String, String)>,
-    ApiJson(input): ApiJson<BindInput>,
-) -> ApiResult<Json<Value>> {
+/// Normalise and validate a bind input: the store binding (absent = keep, `null` = unbind, string = bind) and the
+/// checked pack pins (absent = keep, `[]` = none). Shared by the route and the authoring proposal accept.
+#[allow(clippy::type_complexity)]
+pub(crate) fn parse_bind_input(
+    input: BindInput,
+) -> ApiResult<(Option<Option<String>>, Option<Vec<String>>)> {
     let store: Option<Option<String>> = match input.store {
         None => None,
         Some(Value::Null) => Some(None),
@@ -350,32 +349,61 @@ async fn bind(
         .map(kinds::check_pins)
         .transpose()?
         .map(|ps| ps.iter().map(PackPin::pin).collect());
-    let jr = job_ref(&j);
-    let tenant = j.t.tenant;
-    // the tenant's listing, read before any lock is taken (never held across the call)
-    let listing = match &pins {
-        None => None,
-        Some(_) => {
-            let mut tx = j.begin(&st.db).await?;
-            kinds::row(&mut tx, jr.id, &stage, &kind)
-                .await?
-                .ok_or_else(|| kinds::kind_not_found(&stage, &kind))?;
-            let p = strata::gate(&st, &mut tx, tenant, Service::Rag).await?;
-            tx.commit().await?;
-            Some(rag::platform_packs(&st.http, &p).await?)
-        }
-    };
+    Ok((store, pins))
+}
+
+/// What the bind core recorded: the draft ledger row and the job's `draft_rev` after the write.
+pub(crate) struct BindOutcome {
+    pub ledger_id: Option<i64>,
+    pub draft_rev: i64,
+}
+
+/// The tenant's platform-pack listing for `(stage, kind)`, read before any write transaction is opened (never held
+/// across the strata call): the kind must exist (404 `kind_not_found`), then strata's listing. Shared by the route
+/// and the authoring proposal accept.
+pub(crate) async fn prefetch_pack_listing(
+    st: &AppState,
+    j: &JobCtx,
+    stage: &str,
+    kind: &str,
+) -> ApiResult<Vec<PlatformPack>> {
+    let jr = job_ref(j);
     let mut tx = j.begin(&st.db).await?;
-    design::ensure_job(&mut tx, &st.design, &jr).await?;
-    lock_job(&mut tx, jr.id).await?;
-    if let Some(l) = &listing {
-        kinds::record_listing(&mut tx, tenant, l).await?;
-    }
-    let current = kinds::row(&mut tx, jr.id, &stage, &kind)
+    kinds::row(&mut tx, jr.id, stage, kind)
         .await?
-        .ok_or_else(|| kinds::kind_not_found(&stage, &kind))?;
+        .ok_or_else(|| kinds::kind_not_found(stage, kind))?;
+    let p = strata::gate(st, &mut tx, j.t.tenant, Service::Rag).await?;
+    tx.commit().await?;
+    rag::platform_packs(&st.http, &p).await
+}
+
+/// The knowledge-kind bind shared by `PUT /api/jobs/{job}/knowledge-kinds/{stage}/{kind}` and the authoring
+/// proposal accept: runs inside the caller's transaction `tx` (tenant-scoped; the caller commits). `store` and
+/// `pins` are the checked values of [`parse_bind_input`]; `listing` is the tenant's pack listing when `pins` is
+/// given (read by [`prefetch_pack_listing`] before the transaction opened).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn bind_core(
+    tx: &mut PgConnection,
+    st: &AppState,
+    j: &JobCtx,
+    stage: &str,
+    kind: &str,
+    store: Option<Option<String>>,
+    pins: Option<Vec<String>>,
+    listing: Option<&[PlatformPack]>,
+) -> ApiResult<BindOutcome> {
+    let jr = job_ref(j);
+    let tenant = j.t.tenant;
+    design::ensure_job(tx, &st.design, &jr).await?;
+    lock_job(tx, jr.id).await?;
+    if let Some(l) = listing {
+        kinds::record_listing(tx, tenant, l).await?;
+    }
+    let current = kinds::row(tx, jr.id, stage, kind)
+        .await?
+        .ok_or_else(|| kinds::kind_not_found(stage, kind))?;
     if let Some(Some(path)) = &store {
-        let all = stores::all(&mut tx).await?;
+        let all = stores::all(tx).await?;
         if kinds::leaf_by_path(&all, path).is_none() {
             return Err(ApiError::Unprocessable(
                 "unknown_store",
@@ -383,7 +411,7 @@ async fn bind(
             ));
         }
     }
-    if let (Some(pins), Some(l)) = (&pins, &listing) {
+    if let (Some(pins), Some(l)) = (&pins, listing) {
         let listed = listed_versions(l);
         for pin in pins {
             let ok = current.packs.contains(pin)
@@ -407,17 +435,55 @@ async fn bind(
     } else {
         format!("{kind} ({stage}) bound to {text}")
     };
-    let (job_id, stg, kd, by) = (jr.id, stage.clone(), kind.clone(), j.t.caller.sub.clone());
+    let (job_id, stg, kd, by) = (
+        jr.id,
+        stage.to_string(),
+        kind.to_string(),
+        j.t.caller.sub.clone(),
+    );
     let w = DraftWrite {
         area: "knowledge",
         page: "J10",
         kind: kinds::KIND,
-        r#ref: kinds::kind_ref(&stage, &kind),
+        r#ref: kinds::kind_ref(stage, kind),
         label: Label::Now(label),
     };
-    design::track::<(), _>(&mut tx, &st.design, &j, w, move |c| {
+    let tracked = design::track::<(), _>(tx, &st.design, j, w, move |c| {
         Box::pin(async move { kinds::bind_row(c, job_id, &stg, &kd, store, pins, &by).await })
     })
+    .await?;
+    Ok(BindOutcome {
+        ledger_id: tracked.change.as_ref().map(|r| r.id),
+        draft_rev: tracked.draft_rev,
+    })
+}
+
+/// `bindKnowledgeKind`.
+async fn bind(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, stage, kind)): ApiPath<(String, String, String)>,
+    ApiJson(input): ApiJson<BindInput>,
+) -> ApiResult<Json<Value>> {
+    let (store, pins) = parse_bind_input(input)?;
+    let jr = job_ref(&j);
+    let tenant = j.t.tenant;
+    // the tenant's listing, read before any lock is taken (never held across the call)
+    let listing = match &pins {
+        None => None,
+        Some(_) => Some(prefetch_pack_listing(&st, &j, &stage, &kind).await?),
+    };
+    let mut tx = j.begin(&st.db).await?;
+    bind_core(
+        &mut tx,
+        &st,
+        &j,
+        &stage,
+        &kind,
+        store,
+        pins,
+        listing.as_deref(),
+    )
     .await?;
     let row = kinds::row(&mut tx, jr.id, &stage, &kind)
         .await?

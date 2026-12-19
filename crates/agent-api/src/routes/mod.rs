@@ -6,6 +6,7 @@ pub mod agent_status;
 pub mod agents;
 pub mod analytics;
 pub mod audit;
+pub mod authoring;
 pub mod bus_flow;
 pub mod cases;
 pub mod chat;
@@ -85,6 +86,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(tenant_profile::routes())
         .merge(onboarding::routes())
         .merge(audit::routes())
+        .merge(authoring::routes())
         .merge(release::routes())
         .merge(surfaces::routes())
         .merge(job_design::routes())
