@@ -430,17 +430,35 @@ fn parse_expiry(s: &str) -> Option<Duration> {
     Some((at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO))
 }
 
-/// `tenant`'s token for `app`, cached or freshly minted; `Ok(None)` when it has none (minter unset, or licences
-/// refused: the caller fails closed). `conn` is unused (nothing is stored) and kept for the callers' signature. A
-/// licences / Keycloak outage is 503 `app_licence_unavailable`, with no secret in the message or the log.
-pub async fn token(
+/// A tenant's app credential: the bearer token and the licence id licences returned with it.
+/// `licence_id` is the minted response's id parsed as a non-nil uuid; anything else is `None`
+/// (an absence, never guessed).
+#[derive(Clone, Debug)]
+pub struct Granted {
+    pub token: AppToken,
+    pub licence_id: Option<Uuid>,
+}
+
+/// The minted `license_id` as a non-nil uuid, or `None` when it is not one (never guessed).
+fn licence_uuid(raw: &str) -> Option<Uuid> {
+    Uuid::parse_str(raw.trim()).ok().filter(|id| !id.is_nil())
+}
+
+/// `tenant`'s token for `app` with its licence id, cached or freshly minted; `Ok(None)` when it
+/// has none (minter unset, or licences refused: the caller fails closed). `conn` is unused
+/// (nothing is stored) and kept for the callers' signature. A licences / Keycloak outage is 503
+/// `app_licence_unavailable`, with no secret in the message or the log.
+pub async fn granted(
     st: &AppState,
     _conn: &mut sqlx::PgConnection,
     tenant: Uuid,
     app: App,
-) -> ApiResult<Option<AppToken>> {
+) -> ApiResult<Option<Granted>> {
     match st.bundle_minter.mint(tenant, app).await {
-        Ok(m) => Ok(Some(m.token)),
+        Ok(m) => Ok(Some(Granted {
+            token: m.token,
+            licence_id: licence_uuid(&m.licence_id),
+        })),
         Err(MintError::NotConfigured) => Ok(None),
         Err(MintError::Refused { status, code }) => {
             tracing::warn!(%tenant, app = app.key(), status, code, "app_licence_mint_refused");
@@ -455,6 +473,17 @@ pub async fn token(
             ))
         }
     }
+}
+
+/// `tenant`'s token for `app`, cached or freshly minted; `Ok(None)` when it has none. See
+/// [`granted`] for the same credential including its licence id.
+pub async fn token(
+    st: &AppState,
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    app: App,
+) -> ApiResult<Option<AppToken>> {
+    Ok(granted(st, conn, tenant, app).await?.map(|g| g.token))
 }
 
 /// The upstream answered 401 to a cached token of (`tenant`, `app`): drop it so the next [`token`] mints anew.
@@ -906,5 +935,16 @@ mod tests {
         let t = AppToken::new("super-secret-token");
         assert_eq!(format!("{t:?}"), "AppToken(<redacted>)");
         assert_eq!(t.expose(), "super-secret-token");
+    }
+
+    #[test]
+    fn only_a_non_nil_uuid_licence_id_is_forwardable() {
+        let id = Uuid::new_v4();
+        assert_eq!(licence_uuid(&id.to_string()), Some(id));
+        assert_eq!(licence_uuid(&format!(" {id} ")), Some(id));
+        let nil = Uuid::nil().to_string();
+        for bad in ["", "lic-strata-rag", "l-1", nil.as_str()] {
+            assert_eq!(licence_uuid(bad), None, "{bad:?}");
+        }
     }
 }
