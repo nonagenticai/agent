@@ -154,7 +154,8 @@ pub const TENANT: &[&str] = &[
     "support_routing.update", // SW routing (mode, reassign_after_secs)
     "tenant.attachment_quota", // SW-9 (owner 2026-10-28: quota_bytes, null = default; super_admin only)
     "tenant.create",           // B1
-    "tenant.draft_change",     // B2 T4 (D69: design::track_tenant)
+    "tenant.demo", // 0293 (demo tenant: handover breach gauge skips it; super_admin only)
+    "tenant.draft_change", // B2 T4 (D69: design::track_tenant)
     "tenant.erase", // owner 2026-12-01 (an archived tenant's rows and identities; journal id, counts)
     "tenant.erase_dry_run", // owner 2026-12-01 (the plan a super_admin asked for; nothing changed)
     "tenant.import", // B1
@@ -285,17 +286,18 @@ pub const PLATFORM: &[&str] = &[
     "template.tag",         // B6a
     "tenant.attachment_quota", // SW-9 (owner 2026-10-28: quota_bytes, null = default; super_admin only)
     "tenant.create",           // B1
-    "tenant.erase",            // owner 2026-12-01 (the platform-only journal of an erasure)
-    "tenant.erase_dry_run",    // owner 2026-12-01 (the dry-run plan a super_admin asked for)
-    "tenant.import",           // B1
-    "tenant.offboard",         // B1
-    "tenant.rename",           // DR (owner 2026-10-23: old_name, new_name)
-    "tenant.resume",           // B1
+    "tenant.demo", // 0293 (demo tenant: handover breach gauge skips it; super_admin only)
+    "tenant.erase", // owner 2026-12-01 (the platform-only journal of an erasure)
+    "tenant.erase_dry_run", // owner 2026-12-01 (the dry-run plan a super_admin asked for)
+    "tenant.import", // B1
+    "tenant.offboard", // B1
+    "tenant.rename", // DR (owner 2026-10-23: old_name, new_name)
+    "tenant.resume", // B1
     "tenant.support_auto_assign", // SW-7 (owner 2026-10-27: enabled; super_admin only)
-    "tenant.suspend",          // B1
-    "user.invite_resend",      // B1b T1 (F-01, super_admin path)
-    "user.invite_revoke",      // B1b T2 (F-01, super_admin path)
-    "user.rehome",             // B1
+    "tenant.suspend", // B1
+    "user.invite_resend", // B1b T1 (F-01, super_admin path)
+    "user.invite_revoke", // B1b T2 (F-01, super_admin path)
+    "user.rehome", // B1
 ];
 
 /// Is `list` sorted ascending without duplicates?

@@ -745,6 +745,49 @@ async fn breached_gauge_counts_prod_items_only() {
     assert_eq!(n, 0);
 }
 
+#[tokio::test]
+async fn breached_gauge_skips_demo_tenants_and_still_counts_real_ones() {
+    let c = conv::setup().await;
+    let (_, _demo_item) = queued(&c, "wc-demo-g1").await;
+    sqlx::query(
+        "UPDATE agent_handover_items SET first_response_due = now() - interval '1 minute' \
+          WHERE tenant_id = $1",
+    )
+    .bind(c.t)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let n = agent_api::bus_admin::count_breached(&c.e.state.db, c.t)
+        .await
+        .unwrap();
+    assert_eq!(
+        n, 1,
+        "a real tenant's past-due prod item is a customer waiting"
+    );
+
+    // a demo tenant's handover queue is not staffed: its items do not count as breached
+    sqlx::query("UPDATE tenants SET demo = true WHERE id = $1")
+        .bind(c.t)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let n = agent_api::bus_admin::count_breached(&c.e.state.db, c.t)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "the demo tenant's item is not counted");
+
+    // clearing the flag restores the real-tenant behaviour
+    sqlx::query("UPDATE tenants SET demo = false WHERE id = $1")
+        .bind(c.t)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let n = agent_api::bus_admin::count_breached(&c.e.state.db, c.t)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
 /// B4 known customer: a step that needs identity level 3 hands over with `step_up_required` (0183). The writer
 /// (agent_app) takes the reason, the support inbox labels it in plain words, and it is one of the state machine's
 /// reasons. Mutation: the reason missing from `handover::REASONS` / the CHECK / `names::reason_label`.
