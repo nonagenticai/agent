@@ -1000,3 +1000,129 @@ async fn a_note_without_an_open_item_is_not_queued() {
     assert!(c.edge.notes().is_empty(), "{:?}", c.edge.notes());
     assert_eq!(transcript_mirror(&c, &conv_id, id).await, Value::Null);
 }
+
+/// Web presence: the handover CRM card is a durable outbox row on the item. A mapped job queues it, the item's
+/// request claims and tries it once, and a missing MCP client reschedules it with backoff (never loses it, never
+/// fails the customer turn).
+#[tokio::test]
+async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
+    let c = conv::setup().await;
+    sqlx::query(
+        "INSERT INTO conversation_export_target (tenant_id, job_id, conveyor_tenant_id) VALUES ($1, $2, $3)",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(Uuid::new_v4())
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let (_, item) = queued(&c, "wc-crm").await;
+    let mut seen = None;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let row: (
+            Option<String>,
+            i32,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ) = sqlx::query_as(
+            "SELECT crm_state, crm_attempts, crm_error, crm_due_at \
+               FROM agent_handover_items WHERE id = $1",
+        )
+        .bind(&item)
+        .fetch_one(&c.e.owner)
+        .await
+        .unwrap();
+        if row.1 >= 1 {
+            seen = Some(row);
+            break;
+        }
+    }
+    let (state, attempts, error, due) = seen.expect("the handover CRM outbox attempted the card");
+    assert_eq!(state.as_deref(), Some("pending"));
+    assert_eq!(attempts, 1);
+    assert_eq!(error.as_deref(), Some("mcp_unavailable"));
+    assert!(due.is_some(), "rescheduled with backoff");
+    // an unmapped job never queues a CRM card at all
+    let c2 = conv::setup().await;
+    let (_, item2) = queued(&c2, "wc-unmapped").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let state2: Option<String> =
+        sqlx::query_scalar("SELECT crm_state FROM agent_handover_items WHERE id = $1")
+            .bind(&item2)
+            .fetch_one(&c2.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(state2, None);
+}
+
+/// The handover ETA comes from the job's handover policy targets and business hours: `None` without a policy, the
+/// first-response target when open, and the wait until the next open window plus the target when closed.
+#[tokio::test]
+async fn handover_eta_follows_policy_and_business_hours() {
+    let c = conv::setup().await;
+    let job = agent_api::design::JobRef {
+        id: c.job,
+        key: "j1".into(),
+    };
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    assert_eq!(
+        handover::eta_minutes_for(&mut tx, &job, &agent_api::design::DesignOf::Draft, "normal")
+            .await
+            .unwrap(),
+        None,
+        "no policy: no ETA"
+    );
+    tx.commit().await.unwrap();
+    let targets = json!({
+        "high": {"first_response_min": 10, "resolve_min": 60},
+        "normal": {"first_response_min": 30, "resolve_min": 120},
+        "low": {"first_response_min": 60, "resolve_min": 240}
+    });
+    sqlx::query(
+        "INSERT INTO handover_policy (tenant_id, job_id, targets, hours, updated_by) \
+         VALUES ($1, $2, $3, NULL, 'test')",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(&targets)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    assert_eq!(
+        handover::eta_minutes_for(&mut tx, &job, &agent_api::design::DesignOf::Draft, "normal")
+            .await
+            .unwrap(),
+        Some(30),
+        "always staffed: the policy's first-response target"
+    );
+    tx.commit().await.unwrap();
+    // business hours open only on TOMORROW's weekday: today has no window, so the scope is closed now and the
+    // ETA includes the wait until the next open window
+    let today = chrono::Datelike::weekday(&chrono::Utc::now()).num_days_from_monday() as usize;
+    let day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][(today + 1) % 7];
+    let mut weekly = serde_json::Map::new();
+    weekly.insert(day.to_string(), json!([{"from": "00:00", "to": "01:00"}]));
+    let hours = json!({
+        "timezone": "UTC",
+        "weekly": weekly,
+        "use_tenant_calendar": false,
+        "out_of_hours": "queue"
+    });
+    sqlx::query("UPDATE handover_policy SET hours = $3 WHERE tenant_id = $1 AND job_id = $2")
+        .bind(c.t)
+        .bind(c.job)
+        .bind(&hours)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    let eta =
+        handover::eta_minutes_for(&mut tx, &job, &agent_api::design::DesignOf::Draft, "normal")
+            .await
+            .unwrap()
+            .expect("policy with business hours");
+    tx.commit().await.unwrap();
+    assert!(eta > 30, "closed now: the wait until open is added: {eta}");
+}

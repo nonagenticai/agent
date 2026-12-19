@@ -133,6 +133,7 @@ pub async fn published(
     text: &str,
     name: Option<&str>,
     external_id: &str,
+    eta_minutes: Option<u32>,
 ) {
     published_with_attachments(
         st,
@@ -144,6 +145,7 @@ pub async fn published(
         name,
         external_id,
         &[],
+        eta_minutes,
     )
     .await;
 }
@@ -161,13 +163,14 @@ pub async fn published_with_attachments(
     name: Option<&str>,
     external_id: &str,
     attachments: &[AttachmentRef],
+    eta_minutes: Option<u32>,
 ) {
     if cref.channel != CHANNEL {
         return;
     }
     let msg = match kind {
         DeliverKind::Text => Outbound::Text(text.to_string()),
-        DeliverKind::HandoverNotice => Outbound::HandoverNotice { eta_minutes: None },
+        DeliverKind::HandoverNotice => Outbound::HandoverNotice { eta_minutes },
         DeliverKind::CsatRequest => Outbound::CsatRequest {
             text: text.to_string(),
         },
@@ -194,6 +197,9 @@ pub async fn published_with_attachments(
     }
     if !attachments.is_empty() {
         data["attachments"] = json!(attachments);
+    }
+    if let Some(eta) = eta_minutes {
+        data["eta_minutes"] = json!(eta);
     }
     sse_hub::publish(st, &scope, s.job_id, conversation_id, EVENT, data).await;
 }

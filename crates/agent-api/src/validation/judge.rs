@@ -11,6 +11,7 @@
 //!
 //! [`grade`] runs the questions with a concurrency, a per-question timeout and an optional total budget: a question
 //! not started inside the budget is [`Outcome::NotReached`] (its row stays as it was; a re-run fills it).
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -300,6 +301,9 @@ pub struct KnowledgeAnswerer {
     pub release_id: String,
     /// `(stage, kind)` of every knowledge kind of the release.
     pub kinds: Vec<(String, String)>,
+    /// The language the answer must be in: the job's primary served language, so a multilingual store answers
+    /// in the first language instead of quoting whichever translation scores highest.
+    pub language: Option<String>,
 }
 
 impl KnowledgeAnswerer {
@@ -371,6 +375,16 @@ impl Answerer for KnowledgeAnswerer {
                     .map_err(|e| e.code())
             })
             .await;
+            let searched = match self.language.as_deref().filter(|l| !l.is_empty()) {
+                Some(lang) => match language_maps(st, tenant, job.id).await {
+                    Ok((uploads, sources)) => filter_language(searched, lang, &uploads, &sources),
+                    Err(e) => {
+                        tracing::warn!(code = e.code(), "validation_language_maps_failed");
+                        searched
+                    }
+                },
+                None => searched,
+            };
             compose_answer(searched)
         })
     }
@@ -400,6 +414,76 @@ fn hit_score(h: &Hit) -> f32 {
         .or(h.scores.dense)
         .or(h.scores.lexical)
         .unwrap_or(0.0)
+}
+
+/// The language maps the knowledge documents list uses (G5): upload id → language, source id → language.
+async fn language_maps(
+    st: &AppState,
+    tenant: Uuid,
+    job_id: Uuid,
+) -> ApiResult<(HashMap<Uuid, String>, HashMap<Uuid, String>)> {
+    let mut tx = super::cuts::begin_job(&st.db, tenant, job_id).await?;
+    let uploads: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM knowledge_upload")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    let sources: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM source")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    tx.commit().await?;
+    Ok((uploads, sources))
+}
+
+/// The language one hit's document was written in: an upload's language, else its metadata's, else the source
+/// row's, else `und` (the same rule as the knowledge documents list, G5).
+fn hit_language(
+    h: &Hit,
+    uploads: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, String>,
+) -> String {
+    let meta = h.metadata.get("language").and_then(Value::as_str);
+    if let Some(sid) = h.source_id.as_deref() {
+        if let Some(l) = sid
+            .strip_prefix("upload:")
+            .and_then(|u| Uuid::parse_str(u).ok())
+            .and_then(|u| uploads.get(&u))
+        {
+            return l.clone();
+        }
+        if let Some(l) = Uuid::parse_str(sid).ok().and_then(|id| sources.get(&id)) {
+            return meta.map_or_else(|| l.clone(), str::to_string);
+        }
+    }
+    meta.unwrap_or("und").to_string()
+}
+
+/// Keep only hits written in `lang` (or an unknown `und`, and every platform pack hit) so a multilingual store
+/// answers validation questions in the job's primary language.
+fn filter_language(
+    searched: Vec<Result<LeafSetAnswer, &'static str>>,
+    lang: &str,
+    uploads: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, String>,
+) -> Vec<Result<LeafSetAnswer, &'static str>> {
+    searched
+        .into_iter()
+        .map(|res| {
+            res.map(|mut a| {
+                a.resp.results.retain(|h| {
+                    matches!(h.layer, crate::strata::rag::Layer::Platform) || {
+                        let l = hit_language(h, uploads, sources);
+                        l == lang || l == "und"
+                    }
+                });
+                a
+            })
+        })
+        .collect()
 }
 
 /// Merge every kind's hits into one answer. Hits from all kinds are ranked by [`hit_score`] (highest first),
@@ -921,6 +1005,52 @@ mod tests {
             "peak in-flight kind searches {} exceeds {KIND_CONCURRENCY}",
             peak.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn multilingual_hits_are_filtered_to_the_job_language() {
+        let en_src = Uuid::from_u128(11);
+        let fr_src = Uuid::from_u128(12);
+        let mut sources: HashMap<Uuid, String> = HashMap::new();
+        sources.insert(en_src, "en".into());
+        sources.insert(fr_src, "fr".into());
+        let en: Hit = serde_json::from_value(json!({
+            "chunk_id": Uuid::from_u128(1), "document_id": Uuid::from_u128(1001),
+            "text": "Merqi runs your revenue motion.", "source": "website",
+            "title": "Merqi", "scores": {"dense": 0.8}, "source_id": en_src.to_string(),
+        }))
+        .unwrap();
+        let fr: Hit = serde_json::from_value(json!({
+            "chunk_id": Uuid::from_u128(2), "document_id": Uuid::from_u128(1002),
+            "text": "Merqi pilote votre moteur de revenus.", "source": "website",
+            "title": "Merqi", "scores": {"dense": 0.9}, "source_id": fr_src.to_string(),
+        }))
+        .unwrap();
+        let pack: Hit = serde_json::from_value(json!({
+            "chunk_id": Uuid::from_u128(3), "document_id": Uuid::from_u128(1003),
+            "text": "Policy text.", "source": "pack", "title": "base/policy@1",
+            "scores": {"dense": 0.7}, "layer": "platform", "pack": "base/policy@1",
+        }))
+        .unwrap();
+        let upload = Uuid::from_u128(5);
+        let mut uploads: HashMap<Uuid, String> = HashMap::new();
+        uploads.insert(upload, "nl".into());
+        let nl: Hit = serde_json::from_value(json!({
+            "chunk_id": Uuid::from_u128(4), "document_id": Uuid::from_u128(1004),
+            "text": "Merqi stuurt je omzet.", "source": "upload",
+            "title": "Merqi", "scores": {"dense": 0.6},
+            "source_id": format!("upload:{upload}"),
+        }))
+        .unwrap();
+        let out = filter_language(
+            vec![leaf_answer(vec![en, fr, pack, nl])],
+            "en",
+            &uploads,
+            &sources,
+        );
+        let hits = &out[0].as_ref().unwrap().resp.results;
+        let texts: Vec<&str> = hits.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["Merqi runs your revenue motion.", "Policy text."]);
     }
 
     #[test]

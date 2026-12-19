@@ -362,8 +362,18 @@ async fn turn(
         )
         .await;
     if verdict.handover_reason().is_some() {
+        let eta_minutes = async {
+            let mut tx = store::begin_job(&st.db, tenant, job.id).await.ok()?;
+            let eta = crate::conversations::handover::eta_minutes_for(&mut tx, job, &of, "normal")
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.commit().await;
+            eta
+        }
+        .await;
         let notice = crate::channels::connector::outbound_text(
-            &crate::channels::connector::Outbound::HandoverNotice { eta_minutes: None },
+            &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
         )
         .unwrap_or_default();
         return Ok(answered(notice, true));

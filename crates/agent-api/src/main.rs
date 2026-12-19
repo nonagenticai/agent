@@ -65,6 +65,8 @@ async fn main() -> Result<()> {
     let _conversation_export = agent_api::conversation_export::spawn(st.clone());
     // SW-11: post queued staff notes to their helpdesk tickets as private comments, retrying while Frappe is down
     let _note_mirrors = agent_api::conversations::note_mirror::spawn(st.clone());
+    // Web presence: record mapped jobs' handover cards in their Conveyor CRM, retrying the durable outbox
+    let _handover_crm = agent_api::conversations::handover::spawn_crm_outbox(st.clone());
     // SW routing: assign queued handovers round-robin to online staff and move a stale auto-assignment (every 30 s)
     let _support_routing = agent_api::support::routing::spawn(st.clone());
     // B8 T15: purge shadow observations and resume classifying discovery imports left by a previous process

@@ -13,8 +13,9 @@ use uuid::Uuid;
 use super::edge_link::{ExcerptLine, NotifyWorkersReq, WorkerItem, WorkerTarget};
 use super::ownership::{self, Owner};
 use super::{iso, store};
-use crate::design::CaseDesign;
+use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
+use crate::handover::{hours, policy};
 use crate::state::AppState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -537,6 +538,64 @@ fn csat_json(r: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
+/// The ETA (whole minutes) the handover notice may promise for an item of `priority` of `job`, from the job's current
+/// handover policy (`targets.first_response_min`) and business hours (when closed now, the wait until the next open
+/// time is added): the same policy/business-hours model the queue's SLA clocks use (J21 / crate::handover). `None`
+/// when the job has no policy (or no target for that priority), so the notice stays honest and gives no number.
+pub async fn eta_minutes_for(
+    conn: &mut PgConnection,
+    job: &JobRef,
+    of: &DesignOf,
+    priority: &str,
+) -> ApiResult<Option<u32>> {
+    let Some(target) = policy::read(conn, job, of)
+        .await?
+        .and_then(|t| t.of(priority))
+    else {
+        return Ok(None);
+    };
+    let (hours_cfg, calendar) = policy::hours_of(conn, job, of).await?;
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let wait = match hours::closed_now(conn, hours_cfg.as_ref(), calendar.as_ref(), now).await? {
+        Some(closed) => {
+            let secs = (closed.next_open - now).num_seconds().max(0);
+            (secs + 59) / 60
+        }
+        None => 0,
+    };
+    let total = target.first_response_min.saturating_add(wait);
+    Ok(u32::try_from(total.max(0)).ok())
+}
+
+/// [`eta_minutes_for`] for the job/env/priority of stored handover item `item_id`; `None` when the item is unknown or
+/// the job has no policy.
+pub async fn eta_minutes_for_item(
+    conn: &mut PgConnection,
+    item_id: &str,
+) -> ApiResult<Option<u32>> {
+    let row: Option<(Uuid, String, String)> =
+        sqlx::query_as("SELECT job_id, env, priority FROM agent_handover_items WHERE id = $1")
+            .bind(item_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((job_id, env, priority)) = row else {
+        return Ok(None);
+    };
+    let key: String = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let job = JobRef { id: job_id, key };
+    let of = if env == "prod" {
+        DesignOf::Live
+    } else {
+        DesignOf::Draft
+    };
+    eta_minutes_for(conn, &job, &of, &priority).await
+}
+
 /// The `author` of the stored handover notice (an `agent` line, as the CSAT prompt is `csat`).
 pub const NOTICE_AUTHOR: &str = "handover_notice";
 
@@ -547,9 +606,10 @@ pub async fn store_notice(
     job_id: Uuid,
     conversation_id: &str,
     case_id: &str,
+    eta_minutes: Option<u32>,
 ) -> ApiResult<()> {
     let text = crate::channels::connector::outbound_text(
-        &crate::channels::connector::Outbound::HandoverNotice { eta_minutes: None },
+        &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
     )
     .unwrap_or_default();
     store::append(
@@ -915,20 +975,49 @@ pub async fn notify_workers(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: 
             "handover_notify_workers_failed"
         );
     }
-    // Website jobs mirrored to a Conveyor tenant also record the handover as a CRM card (best effort,
-    // background: the customer's turn and the agent-side queue never wait on the CRM write). The
-    // MCP tool is idempotent on the conversation and handover id, so a retry finishes a partial write.
+    // Website jobs mirrored to a Conveyor tenant also record the handover as a CRM card. The pending row is durable
+    // (crm_state = 'pending' on the item), the item's own request tries it once right away, and the sweeper retries
+    // the rest with backoff: a CRM outage or pod restart never loses the card, and the customer's turn/queue never
+    // waits on the CRM write. The MCP tool is idempotent on the conversation and handover id.
+    if let Err(e) = enqueue_crm_handover(st, tenant, job_id, item_id).await {
+        tracing::warn!(
+            item = item_id,
+            code = e.code(),
+            "handover_crm_enqueue_failed"
+        );
+    }
     let (sink_st, sink_item) = (st.clone(), item_id.to_string());
     tokio::spawn(async move {
-        record_crm_handover(&sink_st, tenant, job_id, &sink_item).await;
+        match claim_own_crm(&sink_st, tenant, job_id, &sink_item).await {
+            Ok(Some(row)) => crm_attempt(&sink_st, &row).await,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(item = %sink_item, code = e.code(), "handover_crm_claim_failed")
+            }
+        }
     });
     // support routing: after the worker channels have the queued item (a worker thread's reply is a Take), hand it to
     // an online member when the tenant's routing is on; an item a Take / Assign created is already assigned
     crate::support::routing::auto_assign_item(st, tenant, job_id, item_id).await;
 }
 
+/// The attribution fields a handover CRM card carries, from the conversation's first `web_chat_session` (the same
+/// values `crm_capture_lead` receives): origin, landing page, referrer and the five UTM parameters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SinkAttribution {
+    origin: Option<String>,
+    landing_page: Option<String>,
+    referrer: Option<String>,
+    utm_source: Option<String>,
+    utm_medium: Option<String>,
+    utm_campaign: Option<String>,
+    utm_term: Option<String>,
+    utm_content: Option<String>,
+}
+
 /// The argument object of `crm_record_handover`: the conversation and handover ids are always present;
 /// optional facts are sent only when non-blank (the MCP schema types them as strings, never null).
+#[allow(clippy::too_many_arguments)]
 fn handover_sink_args(
     conversation_id: &str,
     handover_id: &str,
@@ -937,6 +1026,7 @@ fn handover_sink_args(
     email: Option<&str>,
     subject: Option<&str>,
     summary: Option<&str>,
+    attr: &SinkAttribution,
 ) -> Value {
     let mut m = serde_json::Map::new();
     m.insert("conversation_id".into(), json!(conversation_id));
@@ -951,58 +1041,321 @@ fn handover_sink_args(
     put("email", email);
     put("subject", subject);
     put("summary", summary);
+    put("origin", attr.origin.as_deref());
+    put("landing_page", attr.landing_page.as_deref());
+    put("referrer", attr.referrer.as_deref());
+    put("utm_source", attr.utm_source.as_deref());
+    put("utm_medium", attr.utm_medium.as_deref());
+    put("utm_campaign", attr.utm_campaign.as_deref());
+    put("utm_term", attr.utm_term.as_deref());
+    put("utm_content", attr.utm_content.as_deref());
     Value::Object(m)
 }
 
-/// Record a handover in the tenant's Conveyor CRM through the MCP builtin `crm_record_handover`, only for
-/// jobs whose conversations are mapped for export (`conversation_export_target`); an unmapped job never
-/// writes to any CRM. Failures are logged by code/status only (no conversation text, no secrets).
-async fn record_crm_handover(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) {
-    let Some(mcp) = st.connectors.mcp() else {
-        return;
-    };
-    let mut tx = match store::begin_job(&st.db, tenant, job_id).await {
-        Ok(tx) => tx,
-        Err(e) => {
-            tracing::warn!(item = item_id, code = e.code(), "handover_crm_sink_failed");
-            return;
-        }
-    };
-    let mapped: Result<bool, sqlx::Error> = sqlx::query_scalar(
+// ---- handover CRM card outbox (durable retry) --------------------------------------------------------------
+
+/// How long one claim holds a pending CRM write: the MCP call (30 s) plus the reads/writes around it.
+pub const CRM_LEASE: Duration = Duration::from_secs(120);
+/// Waits after failed attempt 1, 2, …; [`CRM_MAX_ATTEMPTS`] is one more than its length.
+pub const CRM_BACKOFF: [Duration; 7] = [
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+    Duration::from_secs(3600),
+    Duration::from_secs(3600),
+    Duration::from_secs(3600),
+];
+/// Attempts per handover card before it is `failed`.
+pub const CRM_MAX_ATTEMPTS: i32 = 8;
+/// How often the outbox sweeper runs.
+pub const CRM_SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// Rows one sweep claims at most.
+const CRM_SWEEP_CAP: usize = 50;
+const _: () = assert!(CRM_MAX_ATTEMPTS as usize == CRM_BACKOFF.len() + 1);
+
+fn secs(d: Duration) -> f64 {
+    d.as_secs_f64()
+}
+
+/// The wait after `attempts` failed attempts; `None` once [`CRM_MAX_ATTEMPTS`] are used.
+pub fn crm_retry_after(attempts: i32) -> Option<Duration> {
+    usize::try_from(attempts)
+        .ok()?
+        .checked_sub(1)
+        .and_then(|i| CRM_BACKOFF.get(i))
+        .copied()
+}
+
+/// A claimed pending CRM card write.
+#[derive(Debug, sqlx::FromRow)]
+struct CrmClaim {
+    tenant_id: Uuid,
+    job_id: Uuid,
+    item_id: String,
+    claim: Uuid,
+    attempts: i32,
+}
+
+/// Queue the handover CRM card for `item_id` when the job is mapped to a Conveyor tenant
+/// (`conversation_export_target`); an unmapped job never writes to any CRM. Idempotent: an item with a CRM state
+/// already keeps it.
+async fn enqueue_crm_handover(
+    st: &AppState,
+    tenant: Uuid,
+    job_id: Uuid,
+    item_id: &str,
+) -> ApiResult<bool> {
+    let mut tx = store::begin_job(&st.db, tenant, job_id).await?;
+    let mapped: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM conversation_export_target \
                         WHERE tenant_id = app_current_tenant() AND job_id = $1)",
     )
     .bind(job_id)
     .fetch_one(&mut *tx)
-    .await;
-    match mapped {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(e) => {
-            tracing::warn!(item = item_id, error = %e, "handover_crm_sink_failed");
-            return;
-        }
+    .await?;
+    if !mapped {
+        tx.commit().await?;
+        return Ok(false);
     }
-    let row = sqlx::query(
-        "SELECT h.conversation_id, h.subject, h.customer, h.reason, \
-                (SELECT pi.subject FROM party_identity pi \
-                  WHERE pi.party_id = h.party_id AND pi.channel = 'email' \
-                  ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1) AS customer_email \
-           FROM agent_handover_items_owned h WHERE h.id = $1",
+    sqlx::query(
+        "UPDATE agent_handover_items \
+            SET crm_state = 'pending', crm_due_at = now(), crm_claim = NULL, crm_attempts = 0, \
+                crm_error = NULL, crm_recorded_at = NULL \
+          WHERE id = $1 AND crm_state IS NULL",
     )
     .bind(item_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// The item's own attempt right after its commit, in the background: claims it when it is still due.
+async fn claim_own_crm(
+    st: &AppState,
+    tenant: Uuid,
+    job_id: Uuid,
+    item_id: &str,
+) -> ApiResult<Option<CrmClaim>> {
+    let mut tx = store::begin_job(&st.db, tenant, job_id).await?;
+    let row: Option<CrmClaim> = sqlx::query_as(
+        "UPDATE agent_handover_items \
+            SET crm_due_at = now() + make_interval(secs => $2), crm_claim = gen_random_uuid(), \
+                crm_attempts = crm_attempts + 1 \
+          WHERE id = $1 AND crm_state = 'pending' AND crm_due_at <= now() \
+          RETURNING tenant_id, job_id, id AS item_id, crm_claim AS claim, crm_attempts AS attempts",
+    )
+    .bind(item_id)
+    .bind(secs(CRM_LEASE))
     .fetch_optional(&mut *tx)
-    .await;
-    let row = match row {
-        Ok(Some(row)) => row,
-        Ok(None) => return,
+    .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Claim one due pending card of any tenant (a [`CRM_LEASE`] from now), or `None` when nothing is due.
+async fn claim_one_crm(st: &AppState) -> ApiResult<Option<CrmClaim>> {
+    let lease = i32::try_from(CRM_LEASE.as_secs()).unwrap_or(i32::MAX);
+    let row: Option<CrmClaim> = sqlx::query_as(
+        "SELECT tenant_id, job_id, item_id, claim, attempts FROM agent_claim_handover_crm($1, $2)",
+    )
+    .bind(1_i32)
+    .bind(lease)
+    .fetch_optional(&st.db)
+    .await?;
+    Ok(row)
+}
+
+/// Claim due pending handover CRM cards one at a time, up to [`CRM_SWEEP_CAP`], trying each before claiming the
+/// next; how many were tried. A database error of the claim is returned; one card's failure is logged and the rest
+/// go on.
+pub async fn crm_sweep_once(st: &AppState) -> ApiResult<usize> {
+    let mut tried = 0;
+    for _ in 0..CRM_SWEEP_CAP {
+        let Some(row) = claim_one_crm(st).await? else {
+            break;
+        };
+        crm_attempt(st, &row).await;
+        tried += 1;
+    }
+    Ok(tried)
+}
+
+/// Start the outbox sweeper: [`crm_sweep_once`] every [`CRM_SWEEP_EVERY`].
+pub fn spawn_crm_outbox(st: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(CRM_SWEEP_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match crm_sweep_once(&st).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(tried = n, "handover_crm_tried"),
+                Err(e) => tracing::warn!(code = e.code(), "handover_crm_sweep_failed"),
+            }
+        }
+    })
+}
+
+/// Why one CRM card write did not finish: retry later (transient) or give up (permanent).
+enum CrmError {
+    Retry(&'static str),
+    Failed(&'static str),
+}
+
+/// One attempt of a claimed card: call `crm_record_handover` and record the outcome under the claim token (two
+/// attempts never write one card's state twice). The metric label is `sent` | `failed` | `retry`.
+async fn crm_attempt(st: &AppState, row: &CrmClaim) {
+    let outcome = record_crm_handover(st, row).await;
+    let mut tx = match store::begin_job(&st.db, row.tenant_id, row.job_id).await {
+        Ok(tx) => tx,
         Err(e) => {
-            tracing::warn!(item = item_id, error = %e, "handover_crm_sink_failed");
+            tracing::warn!(item = %row.item_id, code = e.code(), "handover_crm_state_unwritable");
             return;
         }
     };
+    let label = match outcome {
+        Ok(()) => {
+            match sqlx::query(
+                "UPDATE agent_handover_items \
+                    SET crm_state = 'sent', crm_due_at = NULL, crm_claim = NULL, crm_error = NULL, \
+                        crm_recorded_at = now() \
+                  WHERE id = $1 AND crm_claim = $2",
+            )
+            .bind(&row.item_id)
+            .bind(row.claim)
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(_) => "sent",
+                Err(e) => {
+                    tracing::warn!(item = %row.item_id, error = %e, "handover_crm_state_unwritable");
+                    return;
+                }
+            }
+        }
+        Err(CrmError::Failed(code)) => {
+            let _ = finish_crm(&mut tx, row, "failed", Some(code)).await;
+            "failed"
+        }
+        Err(CrmError::Retry(code)) => reschedule_crm(&mut tx, row, code).await,
+    };
+    if let Err(e) = tx.commit().await {
+        tracing::warn!(item = %row.item_id, error = %e, "handover_crm_state_unwritable");
+        return;
+    }
+    metrics::counter!("agent_handover_crm_total", "outcome" => label).increment(1);
+    tracing::info!(item = %row.item_id, outcome = label, "handover_crm_attempt");
+}
+
+async fn finish_crm(
+    conn: &mut PgConnection,
+    row: &CrmClaim,
+    state: &'static str,
+    error: Option<&str>,
+) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE agent_handover_items \
+            SET crm_state = $3, crm_due_at = NULL, crm_claim = NULL, crm_error = $4 \
+          WHERE id = $1 AND crm_claim = $2",
+    )
+    .bind(&row.item_id)
+    .bind(row.claim)
+    .bind(state)
+    .bind(error)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn reschedule_crm(conn: &mut PgConnection, row: &CrmClaim, error: &str) -> &'static str {
+    let Some(wait) = crm_retry_after(row.attempts) else {
+        tracing::warn!(item = %row.item_id, attempts = row.attempts, "handover_crm_given_up");
+        let _ = finish_crm(conn, row, "failed", Some("gave_up")).await;
+        return "failed";
+    };
+    if let Err(e) = sqlx::query(
+        "UPDATE agent_handover_items \
+            SET crm_due_at = now() + make_interval(secs => $3), crm_claim = NULL, crm_error = $4 \
+          WHERE id = $1 AND crm_claim = $2",
+    )
+    .bind(&row.item_id)
+    .bind(row.claim)
+    .bind(secs(wait))
+    .bind(error)
+    .execute(conn)
+    .await
+    {
+        tracing::warn!(item = %row.item_id, error = %e, "handover_crm_state_unwritable");
+        return "failed";
+    }
+    "retry"
+}
+
+/// Load the handover card's facts: visitor name, email (party identity, else the conversation's identified email,
+/// else the first web-chat session's assertion email), subject/reason, a short transcript excerpt and the session
+/// attribution (origin, landing page, referrer, UTM parameters).
+async fn handover_crm_facts(
+    tx: &mut sqlx::Transaction<'static, sqlx::postgres::Postgres>,
+    job_id: Uuid,
+    item_id: &str,
+) -> Result<Option<Value>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT h.conversation_id, h.subject, h.customer, h.reason, \
+                COALESCE( \
+                  (SELECT pi.subject FROM party_identity pi \
+                    WHERE pi.party_id = h.party_id AND pi.channel = 'email' \
+                    ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1), \
+                  (SELECT s.value FROM conversation_state s \
+                    WHERE s.tenant_id = h.tenant_id AND s.job_id = h.job_id \
+                      AND s.conversation_id = h.conversation_id AND s.key = 'email' \
+                      AND s.kind = 'value' AND (s.expires_at IS NULL OR s.expires_at > now()) \
+                    ORDER BY s.updated_at DESC LIMIT 1), \
+                  (SELECT w.customer_email FROM web_chat_session w \
+                    WHERE w.tenant_id = h.tenant_id AND w.job_id = h.job_id \
+                      AND w.conversation_id = h.conversation_id AND w.customer_email IS NOT NULL \
+                    ORDER BY w.created_at LIMIT 1) \
+                ) AS customer_email \
+           FROM agent_handover_items_owned h WHERE h.id = $1",
+    )
+    .bind(item_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let conversation_id: String = row.get("conversation_id");
-    let excerpt = store::last_shared(&mut tx, &conversation_id, 6)
+    let attr_row = sqlx::query(
+        "SELECT origin, landing_url, referrer_url, utm_source, utm_medium, utm_campaign, \
+                utm_term, utm_content \
+           FROM web_chat_session \
+          WHERE tenant_id = app_current_tenant() AND job_id = $1 AND conversation_id = $2 \
+          ORDER BY created_at LIMIT 1",
+    )
+    .bind(job_id)
+    .bind(&conversation_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let attr = match attr_row {
+        Some(r) => {
+            let text = |col: &str| -> Option<String> {
+                r.try_get::<Option<String>, _>(col).ok().flatten()
+            };
+            SinkAttribution {
+                origin: text("origin"),
+                landing_page: text("landing_url"),
+                referrer: text("referrer_url"),
+                utm_source: text("utm_source"),
+                utm_medium: text("utm_medium"),
+                utm_campaign: text("utm_campaign"),
+                utm_term: text("utm_term"),
+                utm_content: text("utm_content"),
+            }
+        }
+        None => SinkAttribution::default(),
+    };
+    let excerpt = store::last_shared(tx, &conversation_id, 6)
         .await
         .unwrap_or_default();
     let mut summary = excerpt
@@ -1017,7 +1370,6 @@ async fn record_crm_handover(st: &AppState, tenant: Uuid, job_id: Uuid, item_id:
     let name: Option<String> = row.get("customer");
     let email: Option<String> = row.get("customer_email");
     let subject: Option<String> = row.get("subject");
-    let _ = tx.commit().await;
     let body = handover_sink_args(
         &conversation_id,
         item_id,
@@ -1026,7 +1378,53 @@ async fn record_crm_handover(st: &AppState, tenant: Uuid, job_id: Uuid, item_id:
         email.as_deref(),
         subject.as_deref(),
         (!summary.trim().is_empty()).then_some(summary.as_str()),
+        &attr,
     );
+    Ok(Some(body))
+}
+
+/// Record one handover in the tenant's Conveyor CRM through the MCP builtin `crm_record_handover`, only for jobs
+/// whose conversations are mapped for export (`conversation_export_target`); an unmapped job never writes to any
+/// CRM. Failures are classified for the outbox; logged by code/status only (no conversation text, no secrets).
+async fn record_crm_handover(st: &AppState, row: &CrmClaim) -> Result<(), CrmError> {
+    let item_id = row.item_id.as_str();
+    let Some(mcp) = st.connectors.mcp() else {
+        return Err(CrmError::Retry("mcp_unavailable"));
+    };
+    let mut tx = match store::begin_job(&st.db, row.tenant_id, row.job_id).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::warn!(item = item_id, code = e.code(), "handover_crm_sink_failed");
+            return Err(CrmError::Retry("db_unavailable"));
+        }
+    };
+    let mapped: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM conversation_export_target \
+                        WHERE tenant_id = app_current_tenant() AND job_id = $1)",
+    )
+    .bind(row.job_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::warn!(item = item_id, error = %e, "handover_crm_sink_failed");
+        CrmError::Retry("db_unavailable")
+    })?;
+    if !mapped {
+        let _ = tx.commit().await;
+        return Err(CrmError::Failed("unmapped"));
+    }
+    let body = match handover_crm_facts(&mut tx, row.job_id, item_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let _ = tx.commit().await;
+            return Err(CrmError::Failed("item_missing"));
+        }
+        Err(e) => {
+            tracing::warn!(item = item_id, error = %e, "handover_crm_sink_failed");
+            return Err(CrmError::Retry("db_unavailable"));
+        }
+    };
+    let _ = tx.commit().await;
     let req = crate::connectors::wire::RenderedRequest {
         method: "POST".into(),
         path: "/crm_record_handover".into(),
@@ -1035,18 +1433,34 @@ async fn record_crm_handover(st: &AppState, tenant: Uuid, job_id: Uuid, item_id:
         body: Some(body),
     };
     match mcp
-        .call_builtin(tenant, "crm.record_handover", &req, Duration::from_secs(30))
+        .call_builtin(
+            row.tenant_id,
+            "crm.record_handover",
+            &req,
+            Duration::from_secs(30),
+        )
         .await
     {
         Ok(r) if (200..300).contains(&r.status) => {
-            tracing::info!(item = item_id, "handover_crm_recorded")
+            tracing::info!(item = item_id, "handover_crm_recorded");
+            Ok(())
         }
-        Ok(r) => tracing::warn!(
-            item = item_id,
-            status = r.status,
-            "handover_crm_record_failed"
-        ),
-        Err(e) => tracing::warn!(item = item_id, code = e.code, "handover_crm_record_failed"),
+        Ok(r) => {
+            tracing::warn!(
+                item = item_id,
+                status = r.status,
+                "handover_crm_record_failed"
+            );
+            Err(CrmError::Retry("http_failed"))
+        }
+        Err(e) => {
+            tracing::warn!(item = item_id, code = e.code, "handover_crm_record_failed");
+            if e.code == "connector_misconfigured" {
+                Err(CrmError::Failed(e.code))
+            } else {
+                Err(CrmError::Retry(e.code))
+            }
+        }
     }
 }
 
@@ -1186,6 +1600,7 @@ mod tests {
             Some("a@example.com"),
             None,
             Some("hello"),
+            &SinkAttribution::default(),
         );
         assert_eq!(v["conversation_id"], "conv-1");
         assert_eq!(v["handover_id"], "HO-7");
@@ -1194,5 +1609,51 @@ mod tests {
         assert_eq!(v["summary"], "hello");
         assert!(v.get("name").is_none());
         assert!(v.get("subject").is_none());
+        assert!(v.get("origin").is_none());
+        assert!(v.get("utm_term").is_none());
+    }
+
+    #[test]
+    fn handover_sink_args_carries_the_visitor_facts_and_attribution() {
+        let attr = SinkAttribution {
+            origin: Some("https://merqi.nl".into()),
+            landing_page: Some("https://merqi.nl/pricing".into()),
+            referrer: Some("https://search.example/".into()),
+            utm_source: Some("newsletter".into()),
+            utm_medium: Some("email".into()),
+            utm_campaign: Some("launch".into()),
+            utm_term: Some("rug".into()),
+            utm_content: Some("hero".into()),
+        };
+        let v = handover_sink_args(
+            "conv-2",
+            "HO-8",
+            Some("customer_asked"),
+            Some("Ada"),
+            Some("ada@example.com"),
+            Some("Talk to a person"),
+            Some("customer: hi"),
+            &attr,
+        );
+        assert_eq!(v["name"], "Ada");
+        assert_eq!(v["email"], "ada@example.com");
+        assert_eq!(v["subject"], "Talk to a person");
+        assert_eq!(v["origin"], "https://merqi.nl");
+        assert_eq!(v["landing_page"], "https://merqi.nl/pricing");
+        assert_eq!(v["referrer"], "https://search.example/");
+        assert_eq!(v["utm_source"], "newsletter");
+        assert_eq!(v["utm_medium"], "email");
+        assert_eq!(v["utm_campaign"], "launch");
+        assert_eq!(v["utm_term"], "rug");
+        assert_eq!(v["utm_content"], "hero");
+    }
+
+    #[test]
+    fn crm_outbox_backoff_is_bounded() {
+        assert_eq!(crm_retry_after(0), None);
+        assert_eq!(crm_retry_after(1), Some(Duration::from_secs(30)));
+        assert_eq!(crm_retry_after(2), Some(Duration::from_secs(120)));
+        assert_eq!(crm_retry_after(CRM_MAX_ATTEMPTS), None);
+        assert_eq!(crm_retry_after(CRM_MAX_ATTEMPTS + 5), None);
     }
 }

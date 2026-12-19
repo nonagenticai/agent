@@ -106,8 +106,9 @@ pub async fn fields(st: &AppState, ask: &Ask<'_>, q: &InputQuestion) -> (Filled,
     // deliberately caller-less: this is an MCP task's structured field extraction, not the turn's own system
     // prompt. The opted-in caller's `[caller]` text belongs to the orchestrator prompt; injecting it here could
     // steer the schema filling, so the design alone is used.
+    let task = prompt::task_with_job_context(TASK, &design.settings);
     let system =
-        prompt::assemble(&prompt::Snapshot::from(&design), None, None).with_task(TASK_KEY, TASK);
+        prompt::assemble(&prompt::Snapshot::from(&design), None, None).with_task(TASK_KEY, &task);
     let mut body = json!({
         "model": model.model.clone(),
         "messages": [system.message(), {"role": "user", "content": user_message(&history, q)}],

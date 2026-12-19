@@ -532,6 +532,7 @@ async fn deliver(
             &view.attachments,
             binding,
             last_customer_at_ms,
+            None,
         )
         .await
     {
@@ -549,6 +550,7 @@ async fn deliver(
                 name,
                 &cursor,
                 &view.attachments,
+                None,
             )
             .await;
             let mut tx = store::begin_job(&st.db, s.tenant, s.job_id).await?;
@@ -649,6 +651,7 @@ pub async fn notify_customer(
     conversation_id: &str,
     kind: DeliverKind,
     text: &str,
+    eta_minutes: Option<u32>,
 ) -> bool {
     let Some(edge) = st.edge.clone() else {
         return true;
@@ -666,7 +669,10 @@ pub async fn notify_customer(
         Ok(None) => return true,
         Err(_) => return false,
     };
-    match edge.deliver(&cref, kind, text, None, binding, last).await {
+    match edge
+        .deliver(&cref, kind, text, None, binding, last, eta_minutes)
+        .await
+    {
         Ok(external_id) => {
             webchat_stream::published(
                 st,
@@ -677,6 +683,7 @@ pub async fn notify_customer(
                 text,
                 None,
                 &external_id,
+                eta_minutes,
             )
             .await;
             true

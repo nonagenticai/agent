@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use super::connector::ChannelKind;
 use crate::interaction::model::{Message, Role};
 
@@ -100,6 +102,8 @@ impl ConversationMemory {
 #[derive(Default)]
 pub struct Dedupe {
     inner: Mutex<HashMap<Key, Instant>>,
+    /// The accepted outcome of a deduped request, so a retry returns it without running the turn again (R-03).
+    outcomes: Mutex<HashMap<Key, (Instant, Value)>>,
 }
 
 impl Dedupe {
@@ -122,11 +126,42 @@ impl Dedupe {
         true
     }
 
+    /// Remember the accepted outcome of `(kind, id)` (bounded like [`first_time`]).
+    pub fn remember(&self, kind: ChannelKind, id: &str, outcome: Value) {
+        let mut m = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= MAX_SEEN {
+            m.retain(|_, (at, _)| at.elapsed() < SEEN_TTL);
+            if m.len() >= MAX_SEEN
+                && let Some(oldest) = m
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                m.remove(&oldest);
+            }
+        }
+        m.insert((kind, id.to_string()), (Instant::now(), outcome));
+    }
+
+    /// The remembered outcome of `(kind, id)`, if still fresh.
+    pub fn recall(&self, kind: ChannelKind, id: &str) -> Option<Value> {
+        let mut m = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (kind, id.to_string());
+        let fresh = m.get(&key).is_some_and(|(at, _)| at.elapsed() < SEEN_TTL);
+        if !fresh {
+            m.remove(&key);
+            return None;
+        }
+        m.get(&key).map(|(_, v)| v.clone())
+    }
+
     /// Forget `(kind, id)`: a message the edge took but could not hand to core (R6: answered 503), so the provider's
     /// retry is processed rather than dropped as a duplicate.
     pub fn forget(&self, kind: ChannelKind, id: &str) {
         let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         m.remove(&(kind, id.to_string()));
+        let mut o = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        o.remove(&(kind, id.to_string()));
     }
 }
 
@@ -177,5 +212,22 @@ mod tests {
             d.first_time(ChannelKind::WebChat, "Ev1"),
             "a forgotten id is new again"
         );
+    }
+
+    #[test]
+    fn dedupe_remembers_the_accepted_outcome_and_forgets_it() {
+        let d = Dedupe::default();
+        assert!(d.recall(ChannelKind::WebChat, "m1").is_none());
+        d.remember(
+            ChannelKind::WebChat,
+            "m1",
+            serde_json::json!({"text": "hi"}),
+        );
+        assert_eq!(
+            d.recall(ChannelKind::WebChat, "m1"),
+            Some(serde_json::json!({"text": "hi"}))
+        );
+        d.forget(ChannelKind::WebChat, "m1");
+        assert!(d.recall(ChannelKind::WebChat, "m1").is_none());
     }
 }
