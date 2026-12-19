@@ -11,9 +11,15 @@ export function delta(cur: number, prev: number | null | undefined): number | nu
 	return (cur - prev) / prev;
 }
 
-/** Empty only when nothing at all was metered: no turns, no ingest, no tenant generator run. */
+/**
+ * Empty only when nothing at all was metered: no turns, no ingest, no tenant generator run and no job-authoring
+ * tokens (an authoring-only tenant is not empty).
+ */
 export const isEmptyUsage = (r: UsageReport): boolean =>
-	r.totals.turns === 0 && (r.knowledge?.ingest_jobs ?? 0) === 0 && (r.generator?.length ?? 0) === 0;
+	r.totals.turns === 0 &&
+	(r.knowledge?.ingest_jobs ?? 0) === 0 &&
+	(r.generator?.length ?? 0) === 0 &&
+	!(r.sources ?? []).some((s) => s.tokens > 0);
 
 /** The report's catch-all driver key for turns with neither an activity nor a request type. */
 const UNQUALIFIED = 'unqualified';
@@ -44,8 +50,8 @@ export function driverHeadline(
 }
 
 /**
- * D56: tokens per funding lane across every metered source (customer turns, staff test chats, generator runs). Falls
- * back to the turn ledger's `funding` when the report has no source split.
+ * D56: tokens per funding lane across every metered source (customer turns, staff test chats, generator runs, job
+ * authoring). Falls back to the turn ledger's `funding` when the report has no source split.
  */
 export function laneTotals(r: Pick<UsageReport, 'funding' | 'sources'>): Record<Funding, number> {
 	if (!r.sources?.length) return { ...r.funding };

@@ -35,9 +35,9 @@ website widget (site origin + public widget key)
   -> one dedicated agent platform tenant per site, each with its own website_chat job
      jobs website_chat; selection industry it_services, profile internal_it, channel chat,
      areas faq + handover
-  -> MCP builtin surface (tenant's platform_mcp template version -> system platform_mcp_prod)
-     nonagentic.ai: 4 operations — crm_capture_lead, crm_add_note,
-       crm_link_contact_company, ebook_request
+  -> MCP builtin surface (platform_mcp@3 -> system platform_mcp_prod)
+     nonagentic.ai: 5 operations — crm_capture_lead, crm_add_note,
+       crm_link_contact_company, ebook_request, early_access_request
      raisemytickets.com / merqi.nl: 3 operations — crm_capture_lead, crm_add_note,
        crm_link_contact_company
      -> each site's own Conveyor CRM tenant + board (source=website_chat for leads,
@@ -68,11 +68,10 @@ raisemytickets.com; `https://merqi.nl` and `https://www.merqi.nl` for merqi.nl.
 Jobs `site_author` and `site_author_msp` are archived; `site_authoring` is kept.
 The legacy `website_chat` / `website_chat_validator` jobs remain dev/demo only.
 
-**Tools and MCP.** Website chat calls the MCP builtin surface through the tenant's
-`platform_mcp` template version (read the pinned version from the tenant/job target;
-versions move with cuts) and system `platform_mcp_prod`. `nonagentic.ai` exposes
-the four operations `crm_capture_lead`, `crm_add_note`, `crm_link_contact_company`
-and `ebook_request`; `raisemytickets.com` and `merqi.nl` expose the three operations
+**Tools and MCP.** Website chat calls the MCP builtin surface through tenant
+template `platform_mcp@3` and system `platform_mcp_prod`. `nonagentic.ai` exposes
+the five operations `crm_capture_lead`, `crm_add_note`, `crm_link_contact_company`,
+`ebook_request` and `early_access_request`; `raisemytickets.com` and `merqi.nl` expose the three operations
 `crm_capture_lead`, `crm_add_note` and `crm_link_contact_company`. `crm_capture_lead`
 creates a `crm_lead` card plus linked `crm_contact` and `crm_company` cards, two
 traces, and sets `source=website_chat`, `email`, `company_name`, `conversation` and
@@ -261,5 +260,4 @@ and the Conveyor boards on 2026-12-16.
 - Frappe Helpdesk for website chat: website chat has no helpdesk path. Frappe
   Helpdesk is only the RaiseMyTickets Demo surface.
 - Per-tenant Helpdesk credentials and webhooks for website chat.
-- `early_access_request` (dark by owner decision).
 - Any change to care-bus, order, delivery or CRM-read tool permissions.

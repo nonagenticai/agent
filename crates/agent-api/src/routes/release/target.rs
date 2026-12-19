@@ -50,6 +50,14 @@ struct SaveTarget {
     expected_updated_at: Option<String>,
 }
 
+/// What the save core recorded: the draft ledger row (when the selection changed) and the job's `draft_rev` after
+/// the write. Callers inside their own transaction (the authoring proposal accept) use these; the HTTP route only
+/// needs the outcome to have happened.
+pub(crate) struct SavedTarget {
+    pub ledger_id: Option<i64>,
+    pub draft_rev: i64,
+}
+
 #[derive(sqlx::FromRow)]
 struct TargetRow {
     selection: Option<Value>,
@@ -246,27 +254,48 @@ async fn save_release_target(
     State(st): State<AppState>,
     ApiJson(b): ApiJson<SaveTarget>,
 ) -> ApiResult<Json<Value>> {
+    let SaveTarget {
+        selection,
+        expected_updated_at,
+    } = b;
     let jr = job_ref(&j);
     let mut tx = j.begin(&st.db).await?;
-    design::ensure_job(&mut tx, &st.design, &jr).await?;
+    save_target_core(&mut tx, &st, &j, selection, expected_updated_at.as_deref()).await?;
+    let options = TemplateCompiler::options(st.compiler.as_ref(), &mut tx).await?;
+    let v = target_view(&mut tx, options, &jr).await?;
+    tx.commit().await?;
+    Ok(Json(v))
+}
+
+/// The selection write shared by `PUT /api/jobs/{job}/target` and the authoring proposal accept: runs inside the
+/// caller's transaction `tx` (tenant-scoped; the caller commits). `expected_updated_at` is the optimistic check the
+/// HTTP route uses; a server-side caller that has already read the stored `updated_at` passes it.
+pub(crate) async fn save_target_core(
+    tx: &mut PgConnection,
+    st: &AppState,
+    j: &JobCtx,
+    next: Selection,
+    expected_updated_at: Option<&str>,
+) -> ApiResult<SavedTarget> {
+    let jr = job_ref(j);
+    design::ensure_job(tx, &st.design, &jr).await?;
     // serialise with every other write of the job's design before reading the row the check compares
     sqlx::query("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE")
         .bind(jr.id)
         .execute(&mut *tx)
         .await?;
-    let row = target_row(&mut tx, &jr).await?;
-    if !same_instant(b.expected_updated_at.as_deref(), row.updated_at) {
+    let row = target_row(tx, &jr).await?;
+    if !same_instant(expected_updated_at, row.updated_at) {
         return Err(ApiError::Conflict(
             "selection_changed",
             "Someone else changed the selection; reload and try again.".into(),
         ));
     }
-    let next = b.selection;
     // D106/D115: the hierarchy, then the pins invariant against what the job runs (`jobs.pins`: one
     // `industry/<i>` pin and a pin per selected department, none of another industry), then the options
     templates::hierarchy_refusal(&next)?;
     // D111: a region of the platform's vocabulary (422 `unknown_region`), before the options' generic check
-    templates::region_refusal(&mut tx, &next).await?;
+    templates::region_refusal(tx, &next).await?;
     let (pins_raw, has_release): (Value, bool) = sqlx::query_as(
         "SELECT pins, EXISTS (SELECT 1 FROM job_release WHERE job_id = $1) FROM jobs WHERE id = $1",
     )
@@ -306,14 +335,14 @@ async fn save_release_target(
         // A family the selection added was cut on a stack of its own (a department on its base): raise each family
         // the selection now pins to the version that tag records, as a cut's `adopt_pins` would. Families the
         // selection does not need — a sibling department, every other base department — are not added.
-        let mut completed = templates::complete_pins(&mut tx, next_pins, &next).await?;
+        let mut completed = templates::complete_pins(tx, next_pins, &next).await?;
         let added: Vec<TemplatePin> = completed
             .iter()
             .filter(|p| !pins.iter().any(|q| q.layer == p.layer))
             .cloned()
             .collect();
         for a in &added {
-            for s in st.compiler.stack(&mut tx, a).await? {
+            for s in st.compiler.stack(tx, a).await? {
                 if let Some(p) = completed.iter_mut().find(|p| p.layer == s.layer) {
                     p.version = p.version.max(s.version);
                 }
@@ -322,7 +351,7 @@ async fn save_release_target(
         // an untagged family is not pinnable: the selection is refused exactly as it was before
         templates::issues_refusal(&templates::pin_issues(&next, &completed))?;
         match templates::compile_pinned(
-            &mut tx,
+            tx,
             &completed,
             &next,
             crate::release::compile::job_key(&completed),
@@ -334,17 +363,19 @@ async fn save_release_target(
         }
         next_pins = completed;
     }
-    let options = TemplateCompiler::options(st.compiler.as_ref(), &mut tx).await?;
+    let options = TemplateCompiler::options(st.compiler.as_ref(), tx).await?;
     check_selection(&options, &next)?;
     let selection_changed = old.as_ref().is_none_or(|o| !same_selection(o, &next));
     let pins_new_json = serde_json::to_value(&next_pins)
         .map_err(|e| internal(format!("pins of {} cannot be stored: {e}", jr.key)))?;
+    let mut ledger_id: Option<i64> = None;
+    let mut draft_rev: Option<i64> = None;
     if selection_changed || pins_changed {
         let sub = j.t.caller.sub.clone();
         if selection_changed {
             // the ledger label reads against what Production runs (the live selection, else the stored one)
             let live_snap = design::value(
-                &mut tx,
+                tx,
                 &st.design,
                 &jr,
                 &DesignOf::Live,
@@ -389,7 +420,7 @@ async fn save_release_target(
             let kinds_job = jr.clone();
             let kinds_pins = next_pins.clone();
             let kinds_template_selection = next.clone();
-            design::track::<(), _>(&mut tx, &st.design, &j, w, move |c| {
+            let tracked = design::track::<(), _>(tx, &st.design, j, w, move |c| {
                 Box::pin(async move {
                     sqlx::query(
                         "UPDATE job_target SET selection = $2, updated_by = $3, updated_at = clock_timestamp() \
@@ -425,6 +456,8 @@ async fn save_release_target(
                 })
             })
             .await?;
+            ledger_id = tracked.change.as_ref().map(|r| r.id);
+            draft_rev = Some(tracked.draft_rev);
             let mut ev = Event::new("job.selection_update", "job", jr.key.clone())
                 .job(&jr.key)
                 .detail("old", old_json)
@@ -435,7 +468,7 @@ async fn save_release_target(
                     .detail("pins_old", pins_raw.clone())
                     .detail("pins_new", pins_new_json.clone());
             }
-            audit::record(&mut tx, &j.t.actor(), ev).await?;
+            audit::record(tx, &j.t.actor(), ev).await?;
         } else {
             // only the stack changed (the selection is the same): a draft change like any other, but `track`
             // sees the selection value unchanged and so neither bumps `draft_rev` nor nudges — do both here.
@@ -451,7 +484,7 @@ async fn save_release_target(
             let kinds_job = jr.clone();
             let kinds_pins = next_pins.clone();
             let kinds_template_selection = next.clone();
-            design::track::<(), _>(&mut tx, &st.design, &j, w, move |c| {
+            let tracked = design::track::<(), _>(tx, &st.design, j, w, move |c| {
                 Box::pin(async move {
                     sqlx::query("UPDATE jobs SET pins = $2 WHERE id = $1")
                         .bind(job_id)
@@ -476,18 +509,16 @@ async fn save_release_target(
                 })
             })
             .await?;
+            ledger_id = tracked.change.as_ref().map(|r| r.id);
             sqlx::query("UPDATE jobs SET draft_rev = draft_rev + 1 WHERE id = $1")
                 .bind(jr.id)
                 .execute(&mut *tx)
                 .await?;
-            crate::runtime::design::nudge_on_commit(
-                &mut tx,
-                &[jr.id],
-                crate::runtime::scope::Env::Test,
-            )
-            .await?;
+            draft_rev = Some(tracked.draft_rev + 1);
+            crate::runtime::design::nudge_on_commit(tx, &[jr.id], crate::runtime::scope::Env::Test)
+                .await?;
             audit::record(
-                &mut tx,
+                tx,
                 &j.t.actor(),
                 Event::new("job.pins_update", "job", jr.key.clone())
                     .job(&jr.key)
@@ -497,9 +528,19 @@ async fn save_release_target(
             .await?;
         }
     }
-    let v = target_view(&mut tx, options, &jr).await?;
-    tx.commit().await?;
-    Ok(Json(v))
+    let draft_rev = match draft_rev {
+        Some(rev) => rev,
+        None => {
+            sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+                .bind(jr.id)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
+    Ok(SavedTarget {
+        ledger_id,
+        draft_rev,
+    })
 }
 
 #[cfg(test)]

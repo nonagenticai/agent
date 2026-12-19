@@ -1830,3 +1830,287 @@ async fn web_presence_agui_cors_preflight_and_encoded_token() {
     let seen = read_until_matching(&mut body, |seen| seen.contains("RUN_FINISHED")).await;
     assert!(seen.contains("\"type\":\"RUN_FINISHED\""), "{seen}");
 }
+
+/// History and events are fetched by the widget with `fetch`, so both GET routes preflight like the POST routes.
+#[tokio::test]
+async fn web_presence_history_and_events_cors_preflight() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-cors-get").await).await;
+    let edge = edge_and_core(&c).await;
+    let (_session, wire, token, _core) = conversation(&edge, "v-cors-get-1").await;
+    for path in [
+        format!("/api/webchat/conversations/{wire}/messages?token={token}"),
+        format!("/api/webchat/conversations/{wire}/events?token={token}"),
+    ] {
+        let r = edge
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri(&path)
+                    .header("origin", "https://chat.nonagentic.ai")
+                    .header("access-control-request-method", "GET")
+                    .header(
+                        "access-control-request-headers",
+                        "authorization, content-type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT, "{path}");
+        assert_eq!(
+            r.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://chat.nonagentic.ai"),
+            "{path}"
+        );
+        let allow_headers = r
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            allow_headers.contains("authorization") && allow_headers.contains("content-type"),
+            "{path}: {allow_headers}"
+        );
+        let methods = r
+            .headers()
+            .get("access-control-allow-methods")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(methods.contains("GET"), "{path}: {methods}");
+    }
+}
+
+/// A standard AG-UI `RunAgentInput` (string/parts content, state, tools, context, forwardedProps) runs; the state
+/// snapshot carries the real conversation/surface/action data and `STATE` echoes the client state; an absent
+/// session locale is filled from the request's `Accept-Language` header.
+#[tokio::test]
+async fn web_presence_agui_standard_run_input_and_state_snapshot() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui-std").await).await;
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(c.job)
+        .bind(vec![
+            "en".to_string(),
+            "nl".to_string(),
+            "de".to_string(),
+            "fr".to_string(),
+        ])
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-agui-std-1").await;
+    put_surface(&c, &core).await;
+    let sid = session.split('.').next().unwrap().to_string();
+    sqlx::query("UPDATE web_chat_session SET locale = NULL WHERE id = $1::uuid")
+        .bind(&sid)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let url = format!("/api/webchat/conversations/{wire}/agui?token={token}");
+    let mut request = edge_post(
+        &url,
+        json!({
+            "threadId": wire, "runId": "run-std",
+            "messages": [{"id": "u1", "role": "user",
+                          "content": [{"type": "text", "text": "hello"}]}],
+            "state": {"page": "home"}, "tools": [], "context": [], "forwardedProps": {}
+        }),
+        Some(&session),
+    );
+    request.headers_mut().insert(
+        "accept-language",
+        "nl-NL,nl;q=0.9,en;q=0.5".parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("accept", "text/event-stream".parse().unwrap());
+    let r = edge.clone().oneshot(request).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let seen = read_until_matching(&mut body, |seen| seen.contains("RUN_FINISHED")).await;
+    assert!(seen.contains("\"type\":\"RUN_STARTED\""), "{seen}");
+    assert!(seen.contains("\"type\":\"STATE_SNAPSHOT\""), "{seen}");
+    assert!(seen.contains("\"type\":\"TEXT_MESSAGE_CONTENT\""), "{seen}");
+    assert!(seen.contains("\"type\":\"TEXT_MESSAGE_END\""), "{seen}");
+    assert!(seen.contains("\"messageId\":\"msg-run-std\""), "{seen}");
+    assert!(
+        seen.contains(&format!("\"conversationId\":\"{core}\"")),
+        "{seen}"
+    );
+    assert!(seen.contains("\"surfaceIds\":[\"card\"]"), "{seen}");
+    assert!(
+        seen.contains("\"name\":\"book_call\"") && seen.contains("\"surfaceId\":\"card\""),
+        "{seen}"
+    );
+    assert!(seen.contains("\"state\":{\"page\":\"home\"}"), "{seen}");
+    let last = seen.rsplit("data: ").next().unwrap_or_default();
+    assert!(last.contains("RUN_FINISHED"), "not terminal-last: {seen}");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT locale FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&sid)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some("nl"),
+        "Accept-Language fills an absent session locale"
+    );
+}
+
+/// A turn that fails after the run opened streams a terminal `RUN_ERROR` event instead of only an HTTP error.
+#[tokio::test]
+async fn web_presence_agui_turn_failure_is_a_run_error_event() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui-error").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, _core) = conversation(&edge, "v-agui-err-1").await;
+    // the edge cache still names the binding, so the pre-turn checks pass and core refuses the turn itself
+    sqlx::query("UPDATE connector_bindings SET enabled = false WHERE id = $1")
+        .bind(c.wc)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let url = format!("/api/webchat/conversations/{wire}/agui?token={token}");
+    let mut request = edge_post(
+        &url,
+        json!({
+            "threadId": wire, "runId": "run-error",
+            "messages": [{"role": "user", "text": "hello"}]
+        }),
+        Some(&session),
+    );
+    request
+        .headers_mut()
+        .insert("accept", "text/event-stream".parse().unwrap());
+    let r = edge.clone().oneshot(request).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "run errors are SSE events");
+    let mut body = r.into_body();
+    let seen = read_until_matching(&mut body, |seen| seen.contains("RUN_ERROR")).await;
+    assert!(seen.contains("\"type\":\"RUN_ERROR\""), "{seen}");
+    assert!(
+        seen.contains("\"message\":\"assistant_unavailable\""),
+        "{seen}"
+    );
+    assert!(seen.contains("\"code\":\"upstream_error\""), "{seen}");
+    assert!(!seen.contains("\"type\":\"RUN_FINISHED\""), "{seen}");
+}
+
+/// A session locale is validated against the job's served languages, with Accept-Language and the job primary as
+/// fallbacks, and the resume (session-state) path echoes the stored locale.
+#[tokio::test]
+async fn webchat_session_resolves_locale_against_served_languages() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-locale").await).await;
+    let edge = edge_and_core(&c).await;
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(c.job)
+        .bind(vec![
+            "en".to_string(),
+            "nl".to_string(),
+            "de".to_string(),
+            "fr".to_string(),
+        ])
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/sessions",
+            json!({"widget_key": "wk_test", "locale": "de-DE"}),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "de");
+    let token = b["session_token"].as_str().unwrap().to_string();
+    let sid = token.split('.').next().unwrap().to_string();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT locale FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&sid)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("de"));
+
+    let mut req = edge_post(
+        "/api/webchat/sessions",
+        json!({"widget_key": "wk_test"}),
+        None,
+    );
+    req.headers_mut().insert(
+        "accept-language",
+        "fr-CA,fr;q=0.9,en;q=0.5".parse().unwrap(),
+    );
+    let (s, b) = send(&edge, req).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "fr");
+
+    let mut req = edge_post(
+        "/api/webchat/sessions",
+        json!({"widget_key": "wk_test", "locale": "es"}),
+        None,
+    );
+    req.headers_mut()
+        .insert("accept-language", "nl-NL,nl;q=0.9".parse().unwrap());
+    let (s, b) = send(&edge, req).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "nl");
+
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/sessions",
+            json!({"widget_key": "wk_test", "session": token}),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["locale"], "de");
+}
+
+/// A message carries Accept-Language into core, which fills a session row that has no stored locale yet.
+#[tokio::test]
+async fn webchat_message_accept_language_fills_an_absent_session_locale() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-msg-locale").await).await;
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(c.job)
+        .bind(vec!["en".to_string(), "de".to_string(), "fr".to_string()])
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, _core) = conversation(&edge, "v-locale-msg-1").await;
+    let sid = session.split('.').next().unwrap().to_string();
+    sqlx::query("UPDATE web_chat_session SET locale = NULL WHERE id = $1::uuid")
+        .bind(&sid)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let mut req = edge_post(
+        "/api/webchat/messages",
+        json!({
+            "widget_key": "wk_test", "visitor_id": "v-locale-msg-1",
+            "message_id": format!("m-{}", Uuid::new_v4()),
+            "conversation_id": wire, "token": token,
+            "messages": [{"role": "user", "text": "hallo"}]
+        }),
+        Some(&session),
+    );
+    req.headers_mut()
+        .insert("accept-language", "de-DE,de;q=0.9".parse().unwrap());
+    let (s, b) = send(&edge, req).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT locale FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&sid)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("de"));
+}

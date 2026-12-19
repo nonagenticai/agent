@@ -1,6 +1,7 @@
 <script lang="ts">
 	// T5: the metering model at a glance — one turn → one qualifier LLM call → one usage_ledger row → a funding lane.
-	// Generator runs share the ledger and lanes (D56); knowledge and ingest are metered elsewhere — the side note says so.
+	// Generator runs and job authoring share the ledger and lanes (D56); knowledge and ingest are metered elsewhere —
+	// the side note says so.
 	const STEPS: { n: string; title: string; text: string }[] = [
 		{ n: '1', title: 'A turn', text: 'A customer message (Telegram) or a staff test chat.' },
 		{
@@ -35,9 +36,9 @@
 		{/each}
 	</ol>
 	<p class="t5-aside">
-		Generator runs you start are LLM usage too: same ledger, same funding lanes, under the generator activity
-		— not a separate bill. Counted outside the LLM ledger: knowledge searches (strata_rag) and document ingest
-		(strata_ingest).
+		Generator runs you start and job authoring (the assistant's drafting and classification) are LLM usage
+		too: same ledger, same funding lanes, under the generator and authoring activities — not a separate bill.
+		Counted outside the LLM ledger: knowledge searches (strata_rag) and document ingest (strata_ingest).
 	</p>
 </section>
 

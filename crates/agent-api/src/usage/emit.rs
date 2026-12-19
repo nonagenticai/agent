@@ -16,14 +16,15 @@ use uuid::Uuid;
 use super::{COST_SOURCE, LlmUsage, MeteringConfig};
 use crate::error::ApiResult;
 
-/// The sources of 0064's `usage_event_source_check`.
-pub const SOURCES: [&str; 6] = [
+/// The sources of `usage_event_source_check` (last widened by 0287 for `authoring`).
+pub const SOURCES: [&str; 7] = [
     "turn",
     "staff_test",
     "generator",
     "discovery",
     "validation",
     "gate",
+    "authoring",
 ];
 
 /// One metered call.

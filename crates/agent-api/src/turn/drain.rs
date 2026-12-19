@@ -218,6 +218,8 @@ async fn turn(
     }
     // an opted-in API key caller's own instructions for this turn (None for every other caller)
     let caller = caller_instructions(&mut tx, &conv.id).await?;
+    // the turn's resolved locale (web chat session, else the interaction seam's `locale` state)
+    let locale = state::locale(&mut tx, &conv.id).await?;
     // 2-3. anyone but the agent owns the conversation (SW-1, the one silence rule): no agent turn; an open handover
     // item absorbs the messages (a person answers)
     if ownership::silenced(&ownership::read(&mut tx, &conv.id).await?.owner) {
@@ -328,11 +330,12 @@ async fn turn(
     let draft = load_draft(bus, &conv.id).await;
     // D108 (KH T5): the one system message from this design's layers, for the conversation's channel; an opted-in
     // API key caller adds its own `[caller]` section (crate::runtime::prompt::assemble_with_caller)
-    let prompt = prompt::assemble_with_caller(
+    let prompt = prompt::assemble_with_caller_locale(
         &design.as_ref().into(),
         Some(&conv.channel),
         None,
         caller.as_deref(),
+        locale.as_deref(),
     );
     let known = conv.known_customer().is_some();
     // a parked question about which order (plan 2.3): the answer ("the rug", "the first one") maps to one of the
@@ -1128,6 +1131,7 @@ async fn resume_input(
             .await
             .is_ok()
     };
+    let locale = state::locale(&mut tx, &conv.id).await?;
     tx.commit().await?;
     if !stored {
         return match pause.clone().retry() {
@@ -1160,7 +1164,13 @@ async fn resume_input(
         .unwrap_or_else(|| msgs[0].0.to_string());
     save_draft(bus, &conv.id, None).await?;
     // the same state as the turn's own prompt: an opted-in caller's section is included here too
-    let prompt = prompt::assemble_with_caller(&design.into(), Some(&conv.channel), None, caller);
+    let prompt = prompt::assemble_with_caller_locale(
+        &design.into(),
+        Some(&conv.channel),
+        None,
+        caller,
+        locale.as_deref(),
+    );
     let d = Draft {
         context_space: pause.context_space.clone(),
         slots: pause.slots.clone(),

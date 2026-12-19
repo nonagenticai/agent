@@ -33,7 +33,7 @@ site's own website assistant job through `chat.nonagentic.ai`.
 - Conveyor authoring path and the site/chat-bridge parity inventory (Wave 0).
 
 Not in scope: the `websites` app internals, the retired chat-bridge service itself, and other
-tenants or `early_access_request` (dark by owner decision).
+tenants. `early_access_request` was re-enabled 2026-12-18 for nonagentic.ai (CommonPractice only).
 
 ## System map (public hostnames and repo boundaries)
 
@@ -47,7 +47,7 @@ tenants or `early_access_request` (dark by owner decision).
 | Repo | Owns |
 |---|---|
 | `nonagenticai/agent` | Webchat edge and public routes, agent platform tenant/jobs/overlays/gates, A2UI surfaces and AG-UI runs, surface templates, MCP connector routing, helpdesk worker channel binding (not used by website chat) |
-| `nonagenticai/nonagenticai_mcp_server` | MCP builtin tool implementations (`crm_capture_lead`, `crm_add_note`, `crm_link_contact_company`, `crm_record_handover`, `ebook_request`; `helpdesk_create_ticket` belongs to the Helpdesk channel, not website chat) and per-caller tenant routing (`CONVEYOR_CRM_TENANTS`) |
+| `nonagenticai/nonagenticai_mcp_server` | MCP builtin tool implementations (`crm_capture_lead`, `crm_add_note`, `crm_link_contact_company`, `crm_record_handover`, `ebook_request`, `early_access_request`; `helpdesk_create_ticket` belongs to the Helpdesk channel, not website chat) and per-caller tenant routing (`CONVEYOR_CRM_TENANTS`) |
 | `nonagenticai/conveyor` | Conveyor CRM tenant/board/fields/process catalogue for the website assistant; Wave 0 inventory |
 | `gitops-production` | Deployment manifests, in-cluster Frappe egress allowlist and connector wiring |
 
