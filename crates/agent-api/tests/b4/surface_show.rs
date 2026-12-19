@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_api::conversations::{surface, webchat_stream};
 use agent_api::runtime::Env;
 use agent_api::runtime::design::DesignCache;
 use agent_api::runtime::domain::{OpCall, OpState};
@@ -306,6 +307,249 @@ async fn a_staff_test_chat_surface_is_published_on_the_test_chat_feed() {
         frame.data["surface"][0]["createSurface"]["surfaceId"],
         "licence_estimate"
     );
+}
+
+/// Invalid stored surfaces are dropped on read (never replayed/served), and valid ones still load.
+#[tokio::test]
+async fn invalid_stored_surfaces_are_skipped_on_read() {
+    let (fx, conv, _msg) = world("surface-read-validation").await;
+    let (t, j) = (fx.d.f.tenant, fx.d.f.job.job_id);
+    let valid = json!([{"createSurface": {
+        "surfaceId": "good", "catalogId": agent_api::interaction::a2ui::CATALOG,
+        "components": [
+            {"id": "root", "component": "Column", "children": ["t"]},
+            {"id": "t", "component": "Text", "text": "ok"}
+        ],
+        "dataModel": {}
+    }}]);
+    let invalid = json!([{"createSurface": {
+        "surfaceId": "bad", "catalogId": agent_api::interaction::a2ui::CATALOG,
+        "components": [
+            {"id": "root", "component": "Column", "children": ["missing"]}
+        ]
+    }}]);
+    for (id, ops) in [("good", valid), ("bad", invalid)] {
+        sqlx::query(
+            "INSERT INTO conversation_surface (tenant_id, job_id, conversation_id, surface_id, operations) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(t)
+        .bind(j)
+        .bind(&conv)
+        .bind(id)
+        .bind(ops)
+        .execute(&fx.d.e.owner)
+        .await
+        .unwrap();
+    }
+    let mut st = fx.d.e.state.clone();
+    st.db = fx.rt.clone();
+    st.redis = None;
+    let listed = surface::load(&st, t, j, &conv).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|s| s.surface_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["good"]
+    );
+    assert!(
+        surface::load_one(&st, t, j, &conv, "bad")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        surface::load_one(&st, t, j, &conv, "good")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// The accumulator path: create replaces, patches append to the stored base, delete removes, and a patch with no
+/// base is dropped without publishing.
+#[tokio::test]
+async fn surface_apply_accumulates_create_patch_and_delete() {
+    let (fx, conv, _msg) = world("surface-apply").await;
+    let (t, j) = (fx.d.f.tenant, fx.d.f.job.job_id);
+    let mut st = fx.d.e.state.clone();
+    st.db = fx.rt.clone();
+    st.redis = None;
+    let create = json!({"version": "1.0", "createSurface": {
+        "surfaceId": "card", "catalogId": agent_api::interaction::a2ui::CATALOG,
+        "components": [
+            {"id": "root", "component": "Column", "children": ["t"]},
+            {"id": "t", "component": "Text", "text": {"@path": "/seats"}}
+        ],
+        "dataModel": {"seats": 1}
+    }});
+    let first = surface::apply(&st, t, j, &conv, "card", std::slice::from_ref(&create))
+        .await
+        .unwrap()
+        .expect("a create publishes");
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    let patch = json!({"updateDataModel": {"surfaceId": "card", "data": {"seats": 40}}});
+    let second = surface::apply(&st, t, j, &conv, "card", std::slice::from_ref(&patch))
+        .await
+        .unwrap()
+        .expect("a patch publishes");
+    let second_ops = second.as_array().unwrap();
+    assert_eq!(second_ops.len(), 2, "the stored base is kept");
+    assert_eq!(second_ops[0]["createSurface"]["surfaceId"], "card");
+    assert_eq!(second_ops[1]["updateDataModel"]["data"]["seats"], 40);
+    assert_eq!(
+        stored(&fx, &conv, "card")
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // a patch with no base is dropped
+    let orphan = surface::apply(&st, t, j, &conv, "missing", std::slice::from_ref(&patch))
+        .await
+        .unwrap();
+    assert!(orphan.is_none());
+    assert!(stored(&fx, &conv, "missing").await.is_none());
+    // a repeated create replaces the base
+    let replaced = surface::apply(&st, t, j, &conv, "card", std::slice::from_ref(&create))
+        .await
+        .unwrap()
+        .expect("a create publishes");
+    assert_eq!(replaced.as_array().unwrap().len(), 1);
+    assert_eq!(
+        stored(&fx, &conv, "card")
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // delete removes the row
+    let delete = json!({"deleteSurface": {"surfaceId": "card"}});
+    let removed = surface::apply(&st, t, j, &conv, "card", std::slice::from_ref(&delete))
+        .await
+        .unwrap()
+        .expect("a delete publishes");
+    assert_eq!(removed[0]["deleteSurface"]["surfaceId"], "card");
+    assert!(stored(&fx, &conv, "card").await.is_none());
+    assert!(
+        surface::apply(&st, t, j, &conv, "card", std::slice::from_ref(&delete))
+            .await
+            .unwrap()
+            .is_none(),
+        "deleting an absent surface is a no-op"
+    );
+}
+
+/// The conversation's surfaces are capped and expired consistently on store and read.
+#[tokio::test]
+async fn surface_store_caps_count_and_prunes_expired() {
+    let (fx, conv, _msg) = world("surface-caps").await;
+    let (t, j) = (fx.d.f.tenant, fx.d.f.job.job_id);
+    let mut st = fx.d.e.state.clone();
+    st.db = fx.rt.clone();
+    st.redis = None;
+    let ops = |id: &str| {
+        json!([{"createSurface": {
+            "surfaceId": id, "catalogId": agent_api::interaction::a2ui::CATALOG,
+            "components": [
+                {"id": "root", "component": "Column", "children": ["t"]},
+                {"id": "t", "component": "Text", "text": "ok"}
+            ]
+        }}])
+    };
+    let count = agent_api::conversations::surface::MAX_SURFACES_PER_CONVERSATION;
+    for i in 0..(count + 5) {
+        let id = format!("s{i:02}");
+        sqlx::query(
+            "INSERT INTO conversation_surface (tenant_id, job_id, conversation_id, surface_id, operations, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, now() - make_interval(secs => $6))",
+        )
+        .bind(t)
+        .bind(j)
+        .bind(&conv)
+        .bind(&id)
+        .bind(ops(&id))
+        .bind(i as f64)
+        .execute(&fx.d.e.owner)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO conversation_surface (tenant_id, job_id, conversation_id, surface_id, operations, updated_at) \
+         VALUES ($1, $2, $3, 'expired', $4, now() - interval '31 days')",
+    )
+    .bind(t)
+    .bind(j)
+    .bind(&conv)
+    .bind(ops("expired"))
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    let create = json!([{"createSurface": {
+        "surfaceId": "fresh", "catalogId": agent_api::interaction::a2ui::CATALOG,
+        "components": [
+            {"id": "root", "component": "Column", "children": ["t"]},
+            {"id": "t", "component": "Text", "text": "ok"}
+        ]
+    }}]);
+    surface::apply(&st, t, j, &conv, "fresh", create.as_array().unwrap())
+        .await
+        .unwrap()
+        .expect("a fresh surface stores");
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT surface_id FROM conversation_surface WHERE conversation_id = $1 ORDER BY surface_id",
+    )
+    .bind(&conv)
+    .fetch_all(&fx.d.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(remaining.len(), count);
+    assert!(remaining.contains(&"fresh".to_string()));
+    assert!(!remaining.contains(&"expired".to_string()));
+    assert!(!remaining.contains(&format!("s{count:02}")));
+    assert!(remaining.contains(&"s00".to_string()));
+    let loaded = surface::load(&st, t, j, &conv).await.unwrap();
+    assert_eq!(loaded.len(), count);
+}
+
+/// A surface whose store write fails is not published on the live stream.
+#[tokio::test]
+async fn a_surface_that_cannot_be_stored_is_not_published() {
+    let (fx, _conv, _msg) = world("surface-no-publish").await;
+    let mut st = fx.d.e.state.clone();
+    st.db = fx.rt.clone();
+    st.redis = None;
+    let mut rx = st.events.subscribe();
+    let scope = agent_api::interaction::Scope {
+        tenant: fx.d.f.tenant,
+        job_id: fx.d.f.job.job_id,
+        job_key: fx.d.f.job.job_key.clone(),
+    };
+    let payload = json!([{"createSurface": {
+        "surfaceId": "card", "catalogId": agent_api::interaction::a2ui::CATALOG,
+        "components": [
+            {"id": "root", "component": "Column", "children": ["t"]},
+            {"id": "t", "component": "Text", "text": "ok"}
+        ]
+    }}]);
+    // the conversation does not exist, so the store write fails (FK) and nothing ships
+    let result = webchat_stream::published_surface(
+        &st,
+        &scope,
+        "conv-does-not-exist",
+        "web_chat",
+        "card",
+        &payload,
+        "",
+    )
+    .await;
+    assert!(result.is_err(), "the store failure is returned");
+    assert!(rx.try_recv().is_err(), "nothing was published");
 }
 
 /// The assistant's tool offer carries the job's templates, so the model can choose one and fill its slots.
