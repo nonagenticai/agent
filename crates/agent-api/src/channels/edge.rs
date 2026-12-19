@@ -157,6 +157,18 @@ fn connector_for(
     st.registry.for_binding(c, binding)
 }
 
+/// The default bound on one answer before the customer gets [`TRY_LATER`]: 120 s (`EDGE_ANSWER_TIMEOUT_S` overrides
+/// it in crate::channels::config, at least 1 s). The web-chat timeout chain is ordered
+/// `WEBCHAT_TURN_BUDGET` (90 s) < `RUNTIME_REPLY_WAIT_S` (default 100 s, < `INBOUND_TIMEOUT` 120 s) <= this bound
+/// (120 s); a non-web-chat assistant turn keeps its job `turn_budget_s` (5..=600) or the 1,800 s default.
+pub const DEFAULT_ANSWER_DEADLINE: Duration = Duration::from_secs(120);
+const _: () = assert!(
+    crate::runtime::backend::REPLY_WAIT.as_secs()
+        < crate::channels::core::INBOUND_TIMEOUT.as_secs()
+);
+const _: () =
+    assert!(crate::channels::core::INBOUND_TIMEOUT.as_secs() <= DEFAULT_ANSWER_DEADLINE.as_secs());
+
 #[derive(Clone)]
 pub struct EdgeState {
     pub registry: Arc<Registry>,
@@ -183,7 +195,7 @@ impl EdgeState {
             backend,
             memory: Arc::new(ConversationMemory::default()),
             dedupe: Arc::new(Dedupe::default()),
-            answer_deadline: Duration::from_secs(120),
+            answer_deadline: DEFAULT_ANSWER_DEADLINE,
             webchat: None,
             bindings: Arc::new(BindingStore::default()),
             core: None,
@@ -1248,6 +1260,19 @@ async fn reply_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_webchat_timeout_chain_defaults_are_ordered() {
+        let backend: Arc<dyn InteractionBackend> = Arc::new(crate::interaction::Unconfigured);
+        let st = EdgeState::new(Registry::default(), backend);
+        assert_eq!(st.answer_deadline, DEFAULT_ANSWER_DEADLINE);
+        assert_eq!(DEFAULT_ANSWER_DEADLINE, Duration::from_secs(120));
+        assert!(
+            crate::runtime::assistant::WEBCHAT_TURN_BUDGET < crate::runtime::backend::REPLY_WAIT
+        );
+        assert!(crate::runtime::backend::REPLY_WAIT < crate::channels::core::INBOUND_TIMEOUT);
+        assert!(crate::channels::core::INBOUND_TIMEOUT <= st.answer_deadline);
+    }
 
     fn queued(item_id: &str, notice: bool) -> Result<InboundResp, CoreError> {
         Ok(InboundResp::Queued {
