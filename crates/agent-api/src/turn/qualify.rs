@@ -25,7 +25,6 @@ use uuid::Uuid;
 use crate::error::{ApiError, ApiResult};
 use crate::netguard;
 use crate::providers::llm::{Kind, ResolvedLlm};
-use crate::release::targets::SETTING_KEYS;
 use crate::runtime::domain::Slots;
 use crate::runtime::prompt::SystemMessage;
 use crate::runtime::resolve::{HINT_SLOT, clean_hint, is_system_slot};
@@ -464,24 +463,7 @@ fn spaces_prompt(spaces: &SpaceCatalog) -> Value {
 /// job's `preamble` is not repeated here: it is the job layer's `identity` instruction (D108), which reaches the
 /// message as that layer's section (crate::runtime::prompt::assemble).
 pub fn job_context(settings: &BTreeMap<String, Value>) -> Option<String> {
-    let lines: Vec<String> = SETTING_KEYS
-        .iter()
-        .filter_map(|k| {
-            settings
-                .get(*k)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(|v| format!("{k}: {v}"))
-        })
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "About this job (context only; the answer format above still applies):\n{}",
-        lines.join("\n")
-    ))
+    crate::runtime::prompt::job_context(settings)
 }
 
 /// What each context space is for, in the qualifier's task (KH-F1): one line per space, `- <key>: <text>` with the

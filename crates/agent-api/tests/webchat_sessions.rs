@@ -673,6 +673,59 @@ async fn first_message_retry_reuses_the_session_conversation() {
     assert_eq!(c.backend.calls(), 0);
 }
 
+/// R-03: a POST retried with the same `message_id` is deduped before the rate/abuse meter, so it neither consumes a
+/// second window slot nor blocks the session as repeated text, and it answers the existing outcome (no second turn).
+#[tokio::test]
+async fn a_retried_message_id_is_deduped_before_metering() {
+    let c = setup().await;
+    set_limits(
+        &c,
+        json!({"msgs_per_session_hour": 1, "msgs_per_ip_10m": 10}),
+    )
+    .await;
+    clear_of_window_end(3600).await;
+    let s1 = session(&c, &ip(1)).await;
+    let msg = message(
+        &c,
+        &s1,
+        "wk_test",
+        "m1",
+        "Same question, I want to talk to a human",
+    );
+    let (s, first) = c.internal(INBOUND, msg.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], "queued", "{first}");
+    for i in 0..6 {
+        let (s, b) = c.internal(INBOUND, msg.clone()).await;
+        assert_eq!(s, StatusCode::OK, "retry {i}: {b}");
+        assert_eq!(b["status"], "duplicate", "retry {i}: {b}");
+    }
+    assert_eq!(c.backend.calls(), 0);
+    // one count for the session's hour window despite seven POSTs for one logical message
+    assert_eq!(
+        c.texts("SELECT count::text FROM channel_rate_counter WHERE key LIKE 'wcm:s:%'")
+            .await,
+        vec!["1"]
+    );
+    assert!(
+        c.texts("SELECT kind FROM channel_abuse_event")
+            .await
+            .is_empty()
+    );
+    assert_eq!(blocked_reason(&c, &s1).await, None);
+    assert_eq!(
+        c.texts("SELECT role FROM conversation_message ORDER BY at_ms, message_id")
+            .await,
+        ["customer", "agent"]
+    );
+    assert_eq!(
+        c.texts("SELECT count(*)::text FROM agent_handover_items")
+            .await,
+        vec!["1"],
+        "one handover item despite the retries"
+    );
+}
+
 #[tokio::test]
 async fn shared_window_refusals_do_not_block_session() {
     let c = setup().await;

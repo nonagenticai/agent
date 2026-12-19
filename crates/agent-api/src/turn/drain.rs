@@ -653,6 +653,10 @@ async fn handover_turn(
         closed.as_ref().map(|(_, o)| o),
     )
     .await?;
+    let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item_id)
+        .await
+        .ok()
+        .flatten();
     let v = handover::view(&mut tx, &item_id).await?;
     tx.commit().await?;
     tracing::info!(case = %case_id, item = %item_id, reason, "turn_gate_handover");
@@ -663,7 +667,7 @@ async fn handover_turn(
     let notice = match &closed {
         Some((x, _)) => out_of_hours_text(x.out_of_hours, &x.next_open_local),
         None => crate::channels::connector::outbound_text(
-            &crate::channels::connector::Outbound::HandoverNotice { eta_minutes: None },
+            &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
         )
         .unwrap_or_default(),
     };

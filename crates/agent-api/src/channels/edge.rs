@@ -909,9 +909,10 @@ pub fn outbound_of(
             notice: true,
             conversation_id,
             item_id,
+            eta_minutes,
             ..
         }) => (
-            Some(Outbound::HandoverNotice { eta_minutes: None }),
+            Some(Outbound::HandoverNotice { eta_minutes }),
             Some((conversation_id, item_id)).filter(|(c, i)| !c.is_empty() && !i.is_empty()),
         ),
         // `accepted` answers only an `accept_only` call, which goes through [`after_accept`]
@@ -1280,6 +1281,7 @@ mod tests {
             case_id: "CASE-1".into(),
             item_id: item_id.into(),
             notice,
+            eta_minutes: Some(15),
         })
     }
 
@@ -1290,7 +1292,9 @@ mod tests {
         assert_eq!(
             outbound_of(k, queued("HO-1", true)),
             (
-                Some(Outbound::HandoverNotice { eta_minutes: None }),
+                Some(Outbound::HandoverNotice {
+                    eta_minutes: Some(15)
+                }),
                 Some(("c-1".to_string(), "HO-1".to_string()))
             )
         );
@@ -1298,7 +1302,12 @@ mod tests {
         // no item id: the notice still goes out, there is nothing to ack
         assert_eq!(
             outbound_of(k, queued("", true)),
-            (Some(Outbound::HandoverNotice { eta_minutes: None }), None)
+            (
+                Some(Outbound::HandoverNotice {
+                    eta_minutes: Some(15)
+                }),
+                None
+            )
         );
         let answered = Ok(InboundResp::Answered {
             conversation_id: "c-1".into(),

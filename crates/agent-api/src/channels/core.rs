@@ -209,11 +209,15 @@ pub enum InboundResp {
         citations: Vec<serde_json::Value>,
     },
     /// The conversation is with a person. `notice` = newly queued: the edge sends the handover notice once.
+    /// `eta_minutes` (when the job has a handover policy and business hours allow an estimate) is the reply ETA the
+    /// notice promises.
     Queued {
         conversation_id: String,
         case_id: String,
         item_id: String,
         notice: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eta_minutes: Option<u32>,
     },
     CsatRecorded {
         text: String,
@@ -350,13 +354,30 @@ pub struct HistoryMessage {
     /// SW-9: the message's files (refs only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachments::AttachmentRef>,
+    /// An agent reply's cited sources (core's raw `AnswerSource` JSON; the edge filters them through
+    /// `public_citations` before a visitor sees the history).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<serde_json::Value>,
+    /// A staff reply's customer-facing author name (never an email or a sub; absent on agent/customer lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// True on the stored CSAT prompt while its rating request is open (`state = 'asked'`, unexpired).
+    #[serde(default)]
+    pub csat: bool,
 }
 
 /// `GET /api/internal/channel/conversations/{conversation_id}/messages?tenant=&job_id=&binding_id=&after_ms=`:
-/// customer-facing lines only (`customer`, `agent`, `staff`).
+/// customer-facing lines only (`customer`, `agent`, `staff`), plus the conversation's stored A2UI surfaces and its
+/// latest CSAT request state so a reloaded widget restores citations, author names, surfaces and rating buttons.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryResp {
     pub messages: Vec<HistoryMessage>,
+    /// The conversation's stored A2UI surfaces (base-first envelopes), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<StoredSurface>,
+    /// Latest CSAT request state: `{case_id, state, rating, open}`; absent when the conversation never asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csat: Option<serde_json::Value>,
 }
 
 /// One stored A2UI surface (web presence): its id and its cumulative envelope list, base first.
