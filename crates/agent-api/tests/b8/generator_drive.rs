@@ -413,6 +413,29 @@ async fn tenant_run_without_generator_use_409_generator_provider_missing() {
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "forbidden"), "{b}");
 }
 
+/// The generator route takes the journey job slug (`is_slug`, at most 41 chars), not the wider
+/// `jobs.key` shape: a 42–63 char job key is rejected 422 `invalid_input` before any DB lookup.
+#[tokio::test]
+async fn tenant_run_rejects_a_job_key_longer_than_41_chars() {
+    let x = setup().await;
+    for len in [42usize, 63] {
+        let key = "a".repeat(len);
+        let (s, b) = call(
+            &x,
+            "POST",
+            "/api/generator/runs",
+            &jd(),
+            json!({"scope":"tenant","job": key, "description":"x"}),
+        )
+        .await;
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_input"),
+            "len {len}: {b}"
+        );
+    }
+}
+
 // ---- T10 drive ---------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
