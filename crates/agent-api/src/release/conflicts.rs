@@ -926,12 +926,23 @@ pub async fn preview(
         .map_err(ApiError::from)?;
     let to_bundle = serde_json::to_value(&compiled.bundle)
         .map_err(|e| internal(format!("the bundle does not serialise: {e}")))?;
-    let from_bundle: Option<Value> = sqlx::query_scalar(
+    // The base the preview diff is against is Production's current release. Before the job's first applied
+    // release there is none, so the job's own current pins compiled with the same selection are the base the
+    // tenant refinements were authored on.
+    let from_bundle: Option<Value> = match sqlx::query_scalar(
         "SELECT bundle FROM job_release WHERE job_id = $1 AND state = 'current'",
     )
     .bind(jr.id)
     .fetch_optional(&mut *c)
-    .await?;
+    .await?
+    {
+        Some(b) => Some(b),
+        None => TemplateCompiler::compile(st.compiler.as_ref(), &mut *c, &sel, &job_pins)
+            .await
+            .map_err(ApiError::from)
+            .ok()
+            .and_then(|old| serde_json::to_value(&old.bundle).ok()),
+    };
     let languages: Option<Vec<String>> =
         sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
             .bind(jr.id)
