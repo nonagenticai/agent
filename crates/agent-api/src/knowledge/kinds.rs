@@ -24,7 +24,7 @@
 //!   one of the job's PINNED generation of its root (T4a, [`generations::strata_for`]), as readiness, coverage and
 //!   analytics resolve it. Searches send `leaf_ids` only, with the tenant's `supersedes` (PK-8).
 //! - **Backfill** ([`backfill`]): at boot, jobs that predate B3 (no kind rows) get their template's kinds.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use agent_model::compile::Selection;
@@ -53,6 +53,235 @@ use crate::tenancy::begin_scoped;
 pub const KIND: &str = "knowledge";
 /// The most pins one kind holds (the 0054 CHECK).
 pub const MAX_PINS: usize = 16;
+
+// ---- locale and language tags ----------------------------------------------------------------------------------
+//
+// Shared by the web chat locale pipeline (crate::channels::webchat, crate::conversations::webchat_sessions), the
+// answer prompt (crate::runtime::prompt) and the runtime's knowledge filtering. Tags are the primary BCP-47
+// language subtag lower-cased (`de-DE` → `de`, `zh_CN` → `zh`); `und` is the "unknown language" marker.
+
+/// The primary language subtag of a BCP-47/locale tag (`"de-DE"` → `"de"`, `" zh_CN "` → `"zh"`), or `None` when
+/// the tag is empty or its primary subtag is not 2–3 ASCII letters.
+pub fn language_tag(raw: &str) -> Option<String> {
+    let tag = raw.trim().trim_matches('"').trim();
+    if tag.is_empty() {
+        return None;
+    }
+    let primary = tag
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    ((2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then_some(primary)
+}
+
+/// The preferred language tags of an `Accept-Language` header in descending q-value order (ties keep header order),
+/// each reduced to its primary subtag. Entries with `q=0` are excluded; duplicates are kept once.
+pub fn accept_language_tags(header: &str) -> Vec<String> {
+    let mut entries: Vec<(usize, f32, String)> = Vec::new();
+    for (index, part) in header.split(',').enumerate() {
+        let mut fields = part.split(';');
+        let Some(raw_tag) = fields.next() else {
+            continue;
+        };
+        let Some(tag) = language_tag(raw_tag) else {
+            continue;
+        };
+        if tag == "und" {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for field in fields {
+            let field = field.trim();
+            if let Some(value) = field
+                .strip_prefix("q=")
+                .or_else(|| field.strip_prefix("Q="))
+                .and_then(|v| v.trim().parse::<f32>().ok())
+            {
+                q = value;
+            }
+        }
+        if q <= 0.0 || !q.is_finite() {
+            continue;
+        }
+        if entries.iter().any(|(_, _, t)| *t == tag) {
+            continue;
+        }
+        entries.push((index, q, tag));
+    }
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.into_iter().map(|(_, _, tag)| tag).collect()
+}
+
+/// Resolve the locale of a turn/session against the job's served languages (`jobs.languages`):
+/// explicit `requested` if it is served, else the first `Accept-Language` tag that is served, else the job's
+/// primary served language (`served[0]`), else `en`. When `served` is empty (a stateless env binding), the
+/// explicit/header tag is used as is when valid.
+pub fn resolve_locale(
+    requested: Option<&str>,
+    accept_language: Option<&str>,
+    served: &[String],
+) -> String {
+    let served_tags: Vec<String> = served
+        .iter()
+        .filter_map(|s| language_tag(s))
+        .filter(|s| s != "und")
+        .collect();
+    let pick = |tag: &str| -> Option<String> {
+        if served_tags.is_empty() {
+            Some(tag.to_string())
+        } else {
+            served_tags.iter().find(|s| *s == tag).cloned()
+        }
+    };
+    if let Some(tag) = requested.and_then(language_tag).filter(|t| t != "und")
+        && let Some(found) = pick(&tag)
+    {
+        return found;
+    }
+    if let Some(header) = accept_language {
+        for tag in accept_language_tags(header) {
+            if let Some(found) = pick(&tag) {
+                return found;
+            }
+        }
+    }
+    served_tags
+        .first()
+        .cloned()
+        .or_else(|| served.first().and_then(|s| language_tag(s)))
+        .unwrap_or_else(|| "en".to_string())
+}
+
+/// The English name of a language tag for a prompt instruction (`de` → `German`); an unknown tag is returned as
+/// given.
+pub fn language_name(locale: &str) -> String {
+    match language_tag(locale).as_deref() {
+        Some("en") => "English".into(),
+        Some("nl") => "Dutch".into(),
+        Some("fr") => "French".into(),
+        Some("de") => "German".into(),
+        Some("es") => "Spanish".into(),
+        Some("pl") => "Polish".into(),
+        Some("ar") => "Arabic".into(),
+        Some("he") => "Hebrew".into(),
+        Some("zh") => "Chinese".into(),
+        Some("ru") => "Russian".into(),
+        _ => locale.trim().to_string(),
+    }
+}
+
+/// The language maps the knowledge documents list uses (G5): upload id → language, source id → language, read in
+/// one job-scoped transaction.
+pub async fn language_maps(
+    st: &AppState,
+    tenant: Uuid,
+    job_id: Uuid,
+) -> ApiResult<(HashMap<Uuid, String>, HashMap<Uuid, String>)> {
+    let mut tx = crate::conversations::store::begin_job(&st.db, tenant, job_id).await?;
+    let uploads: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM knowledge_upload")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    let sources: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM source")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    tx.commit().await?;
+    Ok((uploads, sources))
+}
+
+/// The language one hit's document was written in: an upload's language, else its metadata's, else the source row's,
+/// else `und` (the same rule as the knowledge documents list, G5).
+pub fn hit_language(
+    h: &rag::Hit,
+    uploads: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, String>,
+) -> String {
+    let meta = h.metadata.get("language").and_then(Value::as_str);
+    if let Some(sid) = h.source_id.as_deref() {
+        if let Some(l) = sid
+            .strip_prefix("upload:")
+            .and_then(|u| Uuid::parse_str(u).ok())
+            .and_then(|u| uploads.get(&u))
+        {
+            return l.clone();
+        }
+        if let Some(l) = Uuid::parse_str(sid).ok().and_then(|id| sources.get(&id)) {
+            return meta.map_or_else(|| l.clone(), str::to_string);
+        }
+    }
+    meta.unwrap_or("und").to_string()
+}
+
+/// Keep the hits written in `locale`: platform pack hits and `und`/unknown-language hits always stay, a tenant hit
+/// stays when its document language's primary tag matches the locale.
+pub fn filter_hits_by_language(
+    hits: &mut Vec<rag::Hit>,
+    locale: &str,
+    uploads: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, String>,
+) {
+    let Some(target) = language_tag(locale) else {
+        return;
+    };
+    hits.retain(|h| match h.layer {
+        rag::Layer::Platform => true,
+        rag::Layer::Tenant => {
+            let language = hit_language(h, uploads, sources);
+            match language_tag(&language) {
+                None => true,
+                Some(tag) => tag == "und" || tag == target,
+            }
+        }
+    });
+}
+
+/// Filter a live answer's hits to `locale` when the job serves more than one language (`jobs.languages`): platform
+/// pack hits and `und`/unknown-language hits stay. A single-language job is left untouched. A language-map read
+/// failure returns the error; the caller logs and answers unfiltered rather than failing the turn.
+pub async fn filter_hits_for_locale(
+    st: &AppState,
+    tenant: Uuid,
+    job_id: Uuid,
+    locale: &str,
+    hits: &mut Vec<rag::Hit>,
+) -> ApiResult<()> {
+    if locale.trim().is_empty() || hits.is_empty() {
+        return Ok(());
+    }
+    let mut tx = crate::conversations::store::begin_job(&st.db, tenant, job_id).await?;
+    let served: Vec<String> = sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or_default();
+    if served.len() <= 1 {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let uploads: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM knowledge_upload")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    let sources: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM source")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    tx.commit().await?;
+    filter_hits_by_language(hits, locale, &uploads, &sources);
+    Ok(())
+}
 
 /// Register the `knowledge` target (one line in `design::registry()`).
 pub fn register(r: &mut Registry) {
@@ -1526,5 +1755,87 @@ mod tests {
             "invalid_supersedes",
             "the request alone past 32 keys"
         );
+    }
+
+    #[test]
+    fn locale_tags_accept_language_and_resolution_follow_the_job_languages() {
+        assert_eq!(language_tag("de-DE").as_deref(), Some("de"));
+        assert_eq!(language_tag(" zh_CN ").as_deref(), Some("zh"));
+        assert_eq!(language_tag("und").as_deref(), Some("und"));
+        assert_eq!(language_tag("e"), None);
+        assert_eq!(language_tag("english!"), None);
+        assert_eq!(language_tag(""), None);
+
+        assert_eq!(
+            accept_language_tags("fr-CA, fr;q=0.9, en;q=0.5, de;q=0, nl;q=0.8"),
+            ["fr", "nl", "en"]
+        );
+
+        let served: Vec<String> = ["en", "nl", "de", "fr"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        // explicit served locale wins, case/subtag normalised
+        assert_eq!(resolve_locale(Some("DE-de"), None, &served), "de");
+        // explicit unserved locale falls back to Accept-Language
+        assert_eq!(
+            resolve_locale(Some("es"), Some("fr-CA,fr;q=0.9,en;q=0.5"), &served),
+            "fr"
+        );
+        // no explicit locale: first served Accept-Language tag
+        assert_eq!(
+            resolve_locale(None, Some("es-ES,es;q=0.9, nl;q=0.8"), &served),
+            "nl"
+        );
+        // nothing usable: the job's primary language, else en
+        assert_eq!(resolve_locale(None, None, &served), "en");
+        let nl_first: Vec<String> = ["nl", "en"].into_iter().map(str::to_string).collect();
+        assert_eq!(resolve_locale(None, Some("ja"), &nl_first), "nl");
+        assert_eq!(resolve_locale(None, None, &[]), "en");
+        // a stateless env binding (no served list) keeps a valid requested/header tag
+        assert_eq!(resolve_locale(Some("fr-CH"), None, &[]), "fr");
+        assert_eq!(resolve_locale(None, Some("de-DE"), &[]), "de");
+        assert_eq!(language_name("de"), "German");
+        assert_eq!(language_name("nl"), "Dutch");
+    }
+
+    #[test]
+    fn live_hits_filter_to_the_locale_keeping_platform_and_und() {
+        let en_src = Uuid::from_u128(11);
+        let fr_src = Uuid::from_u128(12);
+        let mut sources: HashMap<Uuid, String> = HashMap::new();
+        sources.insert(en_src, "en".into());
+        sources.insert(fr_src, "fr".into());
+        let upload = Uuid::from_u128(5);
+        let mut uploads: HashMap<Uuid, String> = HashMap::new();
+        uploads.insert(upload, "nl".into());
+        let hit =
+            |id: u128, source_id: Option<String>, layer: &str, pack: Option<&str>| -> rag::Hit {
+                let mut v = json!({
+                    "chunk_id": Uuid::from_u128(id), "document_id": Uuid::from_u128(1000 + id),
+                    "text": "text", "source": "s", "title": "t", "scores": {"dense": 0.8},
+                });
+                if let Some(sid) = source_id {
+                    v["source_id"] = json!(sid);
+                }
+                if layer == "platform" {
+                    v["layer"] = json!("platform");
+                    v["pack"] = json!(pack);
+                } else if let Some(lang) = pack {
+                    v["metadata"] = json!({"language": lang});
+                }
+                serde_json::from_value(v).unwrap()
+            };
+        let mut hits = vec![
+            hit(1, Some(en_src.to_string()), "tenant", None),
+            hit(2, Some(fr_src.to_string()), "tenant", None),
+            hit(3, None, "platform", Some("base/policy@1")),
+            hit(4, Some(format!("upload:{upload}")), "tenant", None),
+            hit(5, None, "tenant", None),
+            hit(6, None, "tenant", Some("en")),
+        ];
+        filter_hits_by_language(&mut hits, "EN", &uploads, &sources);
+        let ids: Vec<u128> = hits.iter().map(|h| h.chunk_id.as_u128()).collect();
+        assert_eq!(ids, [1, 3, 5, 6]);
     }
 }

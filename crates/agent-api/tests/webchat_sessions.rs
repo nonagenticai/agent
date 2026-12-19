@@ -1609,3 +1609,85 @@ async fn session_state_restores_the_name_and_refuses_a_dead_session() {
     let (s, r) = state(&c, anon).await;
     assert_eq!((s, code(&r)), (StatusCode::UNAUTHORIZED, "session_invalid"));
 }
+
+/// Locale is resolved against the job's served languages: explicit locale (normalised) → Accept-Language → job
+/// primary (`languages[0]`) → `en`, stored on the session row, and echoed on session-state.
+#[tokio::test]
+async fn session_locale_follows_job_languages_and_accept_language() {
+    let c = setup().await;
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(c.job)
+        .bind(vec![
+            "nl".to_string(),
+            "en".to_string(),
+            "de".to_string(),
+            "fr".to_string(),
+        ])
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let body = |n: u32, extra: Value| -> Value {
+        let mut body = json!({
+            "binding_id": c.wc, "widget_key": "wk_test", "origin": PUBLIC, "ip_hash": ip(n)
+        });
+        if let Value::Object(m) = extra {
+            for (k, v) in m {
+                body[k] = v;
+            }
+        }
+        body
+    };
+
+    let (s, b) = c
+        .internal(SESSIONS, body(11, json!({"locale": "DE-de"})))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "de", "{b}");
+    let token = b["session_token"].as_str().unwrap().to_string();
+    let sid = b["session_id"].as_str().unwrap().to_string();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT locale FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&sid)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("de"));
+
+    // Accept-Language when the body names no locale
+    let (s, b) = c
+        .internal(
+            SESSIONS,
+            body(12, json!({"accept_language": "fr-CA,fr;q=0.9,en;q=0.5"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "fr", "{b}");
+
+    // an unserved explicit locale falls through to Accept-Language
+    let (s, b) = c
+        .internal(
+            SESSIONS,
+            body(
+                13,
+                json!({"locale": "es", "accept_language": "de-DE,de;q=0.9"}),
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "de", "{b}");
+
+    // no request locale: the job's primary served language
+    let (s, b) = c
+        .internal(SESSIONS, body(14, json!({"accept_language": "ja-JP"})))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "nl", "{b}");
+    let (s, b) = c.internal(SESSIONS, body(15, json!({}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["locale"], "nl", "{b}");
+
+    // the resume path echoes the stored locale
+    let (s, r) = state(&c, &token).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["locale"], "de");
+}

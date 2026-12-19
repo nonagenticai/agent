@@ -76,10 +76,10 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request};
 use axum::http::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CACHE_CONTROL,
-    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, ORIGIN,
-    REFERRER_POLICY, RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_LANGUAGE, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, LOCATION, ORIGIN, REFERRER_POLICY, RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -830,12 +830,18 @@ pub fn routes() -> Router<EdgeState> {
             "/api/webchat/conversations/{id}/attachments/{att}",
             get(fetch_attachment).options(preflight),
         )
-        .route("/api/webchat/conversations/{id}/events", get(events))
+        .route(
+            "/api/webchat/conversations/{id}/events",
+            get(events).options(preflight),
+        )
         .route(
             "/api/webchat/conversations/{id}/agui",
             post(agui).options(preflight),
         )
-        .route("/api/webchat/conversations/{id}/messages", get(history))
+        .route(
+            "/api/webchat/conversations/{id}/messages",
+            get(history).options(preflight),
+        )
         .route("/webchat/widget.js", get(widget_js))
         .route("/webchat/widget/{file}", get(widget_js_versioned))
         .route("/webchat/demo", get(demo))
@@ -991,6 +997,17 @@ struct SessionBody {
     /// The browser's `document.referrer`; core validates it and stores it as attribution.
     #[serde(default)]
     referrer: Option<String>,
+    /// The visitor's requested reply locale; core validates it against the job's served languages.
+    #[serde(default)]
+    locale: Option<String>,
+}
+
+/// The browser's `Accept-Language` header, bounded and control-free: the locale fallback on session creation and
+/// on message / AG-UI requests whose session has no stored locale yet.
+fn accept_language(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(ACCEPT_LANGUAGE)?.to_str().ok()?.trim();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(512).collect();
+    (!clean.is_empty()).then_some(clean)
 }
 
 /// The longest `customer_assertion` relayed (core's `webchat_identity::MAX_ASSERTION_BYTES`).
@@ -1024,7 +1041,8 @@ async fn sessions(
 fn session_json(s: &WebChatSessionResp) -> serde_json::Value {
     json!({"session_token": s.session_token, "expires_at": s.expires_at,
            "display": s.display, "csat_enabled": s.csat_enabled, "attachments": s.attachments_enabled,
-           "identified": s.identified, "greeting_name": s.greeting_name, "sign_in_url": s.sign_in_url})
+           "identified": s.identified, "greeting_name": s.greeting_name, "sign_in_url": s.sign_in_url,
+           "locale": s.locale})
 }
 
 async fn handle_session(
@@ -1054,6 +1072,7 @@ async fn handle_session(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    let accept_language = accept_language(headers);
     let ip = client_ip(headers, peer);
     if wc.cfg.bindings.contains_key(&b.widget_key) {
         // an env binding has no per-binding allow-list: only the edge's own list applies (S-03)
@@ -1071,12 +1090,17 @@ async fn handle_session(
         let (_, token) = wc.issue_session(&b.widget_key);
         let expires_at =
             (chrono::Utc::now() + chrono::TimeDelta::hours(ENV_SESSION_TTL_HOURS)).to_rfc3339();
+        let locale = crate::knowledge::kinds::resolve_locale(
+            b.locale.as_deref(),
+            accept_language.as_deref(),
+            &[],
+        );
         metrics::counter!("agent_edge_webchat_sessions_total", "source" => "env").increment(1);
         return (
             StatusCode::CREATED,
             Json(
                 json!({"session_token": token, "expires_at": expires_at, "display": {},
-                "csat_enabled": false, "identified": false}),
+                "csat_enabled": false, "identified": false, "locale": locale}),
             ),
         )
             .into_response();
@@ -1174,6 +1198,13 @@ async fn handle_session(
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.chars().count() <= 1000)
             .map(str::to_string),
+        locale: b
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 32)
+            .map(str::to_string),
+        accept_language: accept_language.clone(),
     };
     match core.webchat_session(&req).await {
         Ok(s) if session_id_of(&s.session_token) == Some(s.session_id.as_str()) => {
@@ -1397,7 +1428,8 @@ async fn handle_message(
             token: session.map(|s| s.1),
             ip_hash: wc.ip_hash(Some(core), &ip),
         };
-        return core_message(core, &b, scope, binding_id, wire).await;
+        let accept_language = accept_language(headers);
+        return core_message(core, &b, scope, binding_id, wire, accept_language).await;
     }
     let mut input = Vec::with_capacity(b.messages.len());
     for m in b.messages {
@@ -1512,6 +1544,8 @@ struct TurnReq<'a> {
     text: String,
     wire: WireSession,
     attachments: Vec<Uuid>,
+    /// The request's `Accept-Language` header, the locale fallback when the session has none stored.
+    accept_language: Option<String>,
 }
 
 /// What core said about a turn: `status` for the JSON route, the customer-facing `text`, the widget's special
@@ -1525,9 +1559,25 @@ struct TurnDone {
     citations: Vec<serde_json::Value>,
 }
 
-/// Run one turn through core; `Err` is the edge's response for a refusal or failure.
+/// A failed core turn: the edge's response for the JSON route, and the public error code the AG-UI route streams
+/// in its terminal `RUN_ERROR` event.
+struct TurnError {
+    response: Response,
+    code: String,
+}
+
+impl TurnError {
+    fn new(response: Response, code: impl Into<String>) -> Self {
+        Self {
+            response,
+            code: code.into(),
+        }
+    }
+}
+
+/// Run one turn through core; `Err` carries the edge's response and its public code.
 #[allow(clippy::result_large_err)] // as checked_action: the error is the response to send
-async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response> {
+async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, TurnError> {
     let req = InboundReq {
         binding_id: t.binding_id,
         kind: CHANNEL.into(),
@@ -1551,6 +1601,7 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
         ip_hash: Some(t.wire.ip_hash),
         accept_only: false,
         attachments: t.attachments,
+        accept_language: t.accept_language,
     };
     metrics::counter!("agent_edge_messages_total", "channel" => CHANNEL).increment(1);
     let mut kind: Option<&'static str> = None;
@@ -1595,7 +1646,10 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
             conversation_id, ..
         }) => ("accepted", None, Some(conversation_id), Vec::new()),
         Err(SeamError::Refused { code, .. }) if not_available_code(&code) => {
-            return Err(error(StatusCode::SERVICE_UNAVAILABLE, "not_available"));
+            return Err(TurnError::new(
+                error(StatusCode::SERVICE_UNAVAILABLE, "not_available"),
+                "not_available",
+            ));
         }
         Err(SeamError::Refused {
             status,
@@ -1604,18 +1658,27 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, Response
             ..
         }) => {
             if let Some(r) = seam_refusal(status, &code, retry_after_s) {
-                return Err(r);
+                return Err(TurnError::new(r, code));
             }
             tracing::warn!(channel = CHANNEL, status, code = %code, "channel_core_failed");
-            return Err(error(StatusCode::BAD_GATEWAY, "upstream_error"));
+            return Err(TurnError::new(
+                error(StatusCode::BAD_GATEWAY, "upstream_error"),
+                "upstream_error",
+            ));
         }
         Err(SeamError::Unavailable(r)) if r == "timeout" => {
             tracing::warn!(channel = CHANNEL, "channel_answer_timeout");
-            return Err(error(StatusCode::GATEWAY_TIMEOUT, "timeout"));
+            return Err(TurnError::new(
+                error(StatusCode::GATEWAY_TIMEOUT, "timeout"),
+                "timeout",
+            ));
         }
         Err(e) => {
             tracing::warn!(channel = CHANNEL, error = %e, "channel_core_failed");
-            return Err(error(StatusCode::BAD_GATEWAY, "upstream_error"));
+            return Err(TurnError::new(
+                error(StatusCode::BAD_GATEWAY, "upstream_error"),
+                "upstream_error",
+            ));
         }
     };
     Ok(TurnDone {
@@ -1634,6 +1697,7 @@ async fn core_message(
     scope: &Scope,
     binding_id: Option<Uuid>,
     wire: WireSession,
+    accept_language: Option<String>,
 ) -> Response {
     // agent-api accepts web chat only on a known binding (an env widget key has none)
     let Some(binding_id) = binding_id else {
@@ -1711,12 +1775,13 @@ async fn core_message(
             text,
             wire,
             attachments: b.attachments.clone(),
+            accept_language,
         },
     )
     .await
     {
         Ok(done) => done,
-        Err(r) => return r,
+        Err(e) => return e.response,
     };
     let token = match done.conversation_id {
         Some(id) => Some(issue_token(
@@ -1738,12 +1803,58 @@ async fn core_message(
     .into_response()
 }
 
+/// One AG-UI message: the standard RunAgentInput shape (`{id?, role, content}` where `content` is a string or an
+/// array of parts with `text`) and the legacy `{role, text}` shape this platform shipped first.
 #[derive(Deserialize)]
 struct AguiMessage {
     role: String,
-    text: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    id: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    content: Option<serde_json::Value>,
 }
 
+impl AguiMessage {
+    /// The message's text: the legacy `text` when present, else `content` (a string, or the `text` parts of an
+    /// array joined by newlines).
+    fn text(&self) -> String {
+        if let Some(t) = self
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            return t.to_string();
+        }
+        match self.content.as_ref() {
+            Some(serde_json::Value::String(s)) => s.trim().to_string(),
+            Some(serde_json::Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| {
+                    p.get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| p.get("content").and_then(serde_json::Value::as_str))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string(),
+            Some(serde_json::Value::Object(o)) => o
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Standard AG-UI `RunAgentInput`, plus the legacy `a2uiAction` extension and an optional attachment id list.
+/// `state`, `tools`, `context` and `forwardedProps` are accepted (and `state` echoed in `STATE_SNAPSHOT`).
 #[derive(Deserialize)]
 struct AguiBody {
     #[serde(rename = "threadId")]
@@ -1752,9 +1863,64 @@ struct AguiBody {
     run_id: Option<String>,
     #[serde(default)]
     messages: Vec<AguiMessage>,
+    #[serde(default)]
+    state: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    tools: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    context: Option<serde_json::Value>,
+    #[serde(rename = "forwardedProps", default)]
+    forwarded_props: Option<serde_json::Value>,
     /// The card's click, validated against this conversation's stored surfaces before the turn opens.
     #[serde(rename = "a2uiAction", default)]
     action: Option<serde_json::Value>,
+    /// Optional customer attachment ids carried by this run (same rule as `/messages`).
+    #[serde(default)]
+    attachments: Vec<Uuid>,
+}
+
+/// The core message id of one AG-UI run, deterministic from its `runId` (a retry with the same run is the same
+/// message, never a second turn): `agui-<runId>` when it fits the message-id grammar, else a hash prefix.
+fn agui_message_id(run: &str) -> String {
+    let raw = format!("agui-{run}");
+    if valid_message_id(Some(&raw)) {
+        return raw;
+    }
+    let d = ring::digest::digest(&ring::digest::SHA256, run.as_bytes());
+    format!("agui-{}", &hex::encode(d.as_ref())[..32])
+}
+
+/// The conversation's stored A2UI surfaces in the AG-UI route's shape (`surfaceId`, `operations`).
+async fn load_agui_surfaces(
+    core: &CoreLink,
+    conversation_id: &str,
+    scope: HistoryScope,
+) -> Result<Vec<serde_json::Value>, CoreError> {
+    Ok(core
+        .webchat_surfaces(conversation_id, scope)
+        .await?
+        .surfaces
+        .iter()
+        .map(|s| json!({"surfaceId": s.surface_id, "operations": s.operations}))
+        .collect())
+}
+
+fn agui_sse(events: Vec<serde_json::Value>) -> Response {
+    let frames = stream::iter(
+        events
+            .into_iter()
+            .map(|e| Ok::<_, Infallible>(Event::default().data(e.to_string()))),
+    );
+    let mut r = Sse::new(frames)
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+        .into_response();
+    let h = r.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    r
 }
 
 /// The longest AG-UI run body relayed (a run carries the thread's recent messages).
@@ -1809,9 +1975,15 @@ async fn agui(
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| m.text.trim().to_string())
+        .map(AguiMessage::text)
         .unwrap_or_default();
-    if let Some(raw) = b.action.as_ref().filter(|v| !v.is_null()) {
+    let action_raw = b.action.as_ref().filter(|v| !v.is_null()).or_else(|| {
+        b.forwarded_props
+            .as_ref()
+            .and_then(|p| p.get("a2uiAction"))
+            .filter(|v| !v.is_null())
+    });
+    if let Some(raw) = action_raw {
         let action = match checked_action(core, raw, &core_conv, scope).await {
             Ok(a) => a,
             Err(r) => return cors_opt(r, origin),
@@ -1822,14 +1994,9 @@ async fn agui(
         return cors_opt(error(StatusCode::BAD_REQUEST, "empty_message"), origin);
     }
     // Stored surfaces replay before any text, so a reload paints the cards without waiting for a turn.
-    let surfaces = match core.webchat_surfaces(&core_conv, scope).await {
-        Ok(r) => r
-            .surfaces
-            .iter()
-            .map(|s| json!({"surfaceId": s.surface_id, "operations": s.operations}))
-            .collect::<Vec<_>>(),
-        Err(_) => Vec::new(),
-    };
+    let surfaces_before = load_agui_surfaces(core, &core_conv, scope)
+        .await
+        .unwrap_or_default();
     let Some(binding) = token_binding(&st, &core_id) else {
         return cors_opt(error(StatusCode::NOT_FOUND, "widget_not_found"), origin);
     };
@@ -1846,8 +2013,10 @@ async fn agui(
     };
     let run = b
         .run_id
+        .clone()
         .filter(|r| !r.is_empty())
         .unwrap_or_else(crate::interaction::agui::new_run_id);
+    let accept_language = accept_language(&headers);
     let done = match core_turn(
         core,
         TurnReq {
@@ -1855,32 +2024,63 @@ async fn agui(
             external_id: &binding.external_id,
             scope: &binding.scope,
             conversation_id: &core_conv,
-            message_id: format!("agui-{}", Uuid::new_v4().simple()),
+            message_id: agui_message_id(&run),
             text,
             wire,
-            attachments: Vec::new(),
+            attachments: b.attachments.clone(),
+            accept_language,
         },
     )
     .await
     {
         Ok(done) => done,
-        Err(r) => return cors_opt(r, origin),
+        Err(e) => {
+            tracing::warn!(channel = CHANNEL, code = %e.code, "agui_turn_failed");
+            let out = crate::interaction::agui::RunOutput {
+                error: Some(e.code.as_str()),
+                conversation_id: Some(core_conv.as_str()),
+                surfaces_before: &surfaces_before,
+                state: b.state.clone(),
+                ..Default::default()
+            };
+            let events = crate::interaction::agui::events(&id, &run, &out);
+            return cors_opt(agui_sse(events), origin);
+        }
     };
-    let events =
-        crate::interaction::agui::run_events(&id, &run, &surfaces, done.text.as_deref(), None);
-    let frames = stream::iter(
-        events
-            .into_iter()
-            .map(|e| Ok::<_, Infallible>(Event::default().data(e.to_string()))),
-    );
-    let mut r = Sse::new(frames)
-        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
-        .into_response();
-    let h = r.headers_mut();
-    h.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    cors_opt(r, origin)
+    // A surface shown during the run: reload the stored surfaces and let the event builder emit the new/changed
+    // ones after the answer's text; a read failure keeps the pre-turn snapshots only.
+    let surfaces_after = load_agui_surfaces(core, &core_conv, scope)
+        .await
+        .unwrap_or_else(|_| surfaces_before.clone());
+    let citations = public_citations(&done.citations);
+    // the reply's attachment references (and the real message count for the state cursor) when core can list them
+    let history = core.history(&core_conv, scope, None).await.ok();
+    let message_count = history.as_ref().map(|h| h.messages.len());
+    let attachments: Vec<serde_json::Value> = history
+        .as_ref()
+        .and_then(|h| {
+            h.messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == "agent" && !m.attachments.is_empty())
+                .find_map(|m| serde_json::to_value(&m.attachments).ok())
+        })
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let out = crate::interaction::agui::RunOutput {
+        answer: done.text.as_deref(),
+        error: None,
+        conversation_id: Some(core_conv.as_str()),
+        surfaces_before: &surfaces_before,
+        surfaces_after: &surfaces_after,
+        citations: &citations,
+        attachments: &attachments,
+        state: b.state.clone(),
+        status: Some(done.status),
+        cursor: message_count.map(|n| n.to_string()),
+    };
+    let events = crate::interaction::agui::events(&id, &run, &out);
+    cors_opt(agui_sse(events), origin)
 }
 
 /// The edge's JSON answer on a core-linked web chat: status, text, kind and conversation token, plus the
@@ -3191,5 +3391,55 @@ mod tests {
             !s.contains(r#""citations":[]"#),
             "no empty citations array on the wire: {s}"
         );
+    }
+
+    #[test]
+    fn agui_messages_accept_the_standard_content_shape_and_the_legacy_text_shape() {
+        let legacy: AguiMessage =
+            serde_json::from_value(json!({"role": "user", "text": " hi "})).unwrap();
+        assert_eq!(legacy.text(), "hi");
+        let string_content: AguiMessage =
+            serde_json::from_value(json!({"id": "m1", "role": "user", "content": "hello"}))
+                .unwrap();
+        assert_eq!(string_content.text(), "hello");
+        let parts: AguiMessage = serde_json::from_value(json!({
+            "id": "m2", "role": "user",
+            "content": [{"type": "text", "text": "hello"}, {"type": "image", "url": "x"}, {"type": "text", "text": "world"}]
+        }))
+        .unwrap();
+        assert_eq!(parts.text(), "hello\nworld");
+        let body: AguiBody = serde_json::from_value(json!({
+            "threadId": "wc_1", "runId": "r1", "messages": [{"id": "m3", "role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            "state": {"k": 1}, "tools": [], "context": [], "forwardedProps": {"a2uiAction": null}
+        }))
+        .unwrap();
+        assert_eq!(body.messages[0].text(), "hi");
+        assert_eq!(body.state, Some(json!({"k": 1})));
+    }
+
+    #[test]
+    fn agui_message_ids_are_deterministic_from_the_run_id() {
+        let a = agui_message_id("run-1");
+        assert_eq!(a, agui_message_id("run-1"));
+        assert!(valid_message_id(Some(&a)), "{a}");
+        let hashed =
+            agui_message_id("a run id with spaces and / punctuation that cannot be a message id");
+        assert!(valid_message_id(Some(&hashed)), "{hashed}");
+        assert!(hashed.starts_with("agui-"));
+        assert_eq!(
+            hashed,
+            agui_message_id("a run id with spaces and / punctuation that cannot be a message id")
+        );
+    }
+
+    #[test]
+    fn accept_language_header_is_read_bounded_and_trimmed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("de-DE, de;q=0.9"));
+        assert_eq!(
+            accept_language(&headers).as_deref(),
+            Some("de-DE, de;q=0.9")
+        );
+        assert_eq!(accept_language(&HeaderMap::new()), None);
     }
 }

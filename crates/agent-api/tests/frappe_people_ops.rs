@@ -48,11 +48,23 @@ fn the_catalogue_entry_party_update_disable_is_irreversible_and_verified() {
         .expect("party.update{disable}");
     let d = def_of(op_defs(), &o.op_ref()).expect("party.update{disable} is in the catalogue");
     assert_eq!(d.side_effect, SideEffect::X, "disabling an account is X");
-    assert_eq!(d.identity_level, IdentityLevel::Verified, "a verified conversation may run it");
+    assert_eq!(
+        d.identity_level,
+        IdentityLevel::Verified,
+        "a verified conversation may run it"
+    );
     assert_eq!(d.input_fields, vec!["party_id".to_owned()]);
     assert_eq!(d.output_fields, vec!["status".to_owned()]);
-    assert_eq!(o.side_effect, SideEffect::X, "the template agrees with the catalogue");
-    assert_eq!(o.verify_read.as_deref(), Some("party.read"), "an X write is read back");
+    assert_eq!(
+        o.side_effect,
+        SideEffect::X,
+        "the template agrees with the catalogue"
+    );
+    assert_eq!(
+        o.verify_read.as_deref(),
+        Some("party.read"),
+        "an X write is read back"
+    );
 }
 
 #[test]
@@ -77,7 +89,10 @@ fn the_catalogue_grants_are_implemented_and_verified() {
     };
 
     // list: one party's grants, all four catalogue outputs mapped.
-    assert_eq!(def("access_grant.list").input_fields, vec!["party_id".to_owned()]);
+    assert_eq!(
+        def("access_grant.list").input_fields,
+        vec!["party_id".to_owned()]
+    );
     assert_eq!(
         def("access_grant.list").output_fields,
         vec![
@@ -114,7 +129,10 @@ fn the_catalogue_grants_are_implemented_and_verified() {
         def("access_grant.revoke").input_fields,
         vec!["party_id".to_owned(), "grant_id".to_owned()]
     );
-    assert_eq!(def("access_grant.revoke").output_fields, vec!["status".to_owned()]);
+    assert_eq!(
+        def("access_grant.revoke").output_fields,
+        vec!["status".to_owned()]
+    );
     assert_eq!(op("access_grant.revoke").side_effect, SideEffect::X);
     assert_eq!(
         op("access_grant.revoke").verify_read.as_deref(),

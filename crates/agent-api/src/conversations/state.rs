@@ -44,6 +44,10 @@ pub const CALLER_INSTRUCTIONS_OPTED: &str = "caller_instructions_opted";
 /// The latest `callback_url` of an async `/interactions` request on the conversation (validated at intake, read from
 /// its `interaction_deliveries` row): where a task message the relay posts later reaches an API caller.
 pub const CALLBACK_URL: &str = "callback_url";
+/// The language of the latest non-webchat interaction turn (`en`, `nl-BE`, …): written by the interaction seam
+/// (crate::runtime::backend::record_locale) from the request's `locale`, read by prompt assembly to select the job's
+/// language-variant instruction layers (`job/<job>/language=<tag>`) and the reply-language directive. Reserved.
+pub const LOCALE: &str = "locale";
 /// The fr project an MCP task started for the conversation (`_meta["ai.nonagentic/fr"].project_id`), written by
 /// crate::runtime::task_relay the first time the server names it (and again when a task started later names another).
 pub const FR_PROJECT_ID: &str = "fr_project_id";
@@ -133,6 +137,7 @@ pub fn is_reserved(key: &str) -> bool {
             | CALLER_LABEL
             | CALLER_INSTRUCTIONS
             | CALLER_INSTRUCTIONS_OPTED
+            | LOCALE
             | IDENTITY_SOURCE
             | IDENTITY_STRENGTH
             | CALLBACK_URL
@@ -201,6 +206,30 @@ pub fn caller_instructions(values: &BTreeMap<String, StateValue>) -> Option<Stri
         .and_then(StateValue::as_value)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
+}
+
+/// The effective locale of a conversation's turn: a web chat session's resolved locale (PR 167's pipeline,
+/// `web_chat_session.locale`), else the `locale` the interaction seam recorded on this conversation's state.
+/// `None` when neither names one.
+pub async fn locale(conn: &mut PgConnection, conversation: &str) -> ApiResult<Option<String>> {
+    let session: Option<String> = sqlx::query_scalar(
+        "SELECT locale FROM web_chat_session \
+          WHERE conversation_id = $1 AND locale IS NOT NULL \
+          ORDER BY created_at LIMIT 1",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if session.is_some() {
+        return Ok(session);
+    }
+    Ok(load(conn, conversation)
+        .await?
+        .get(LOCALE)
+        .and_then(StateValue::as_value)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned))
 }
 
 /// The verified customer of a state map: `subject` present (a plain value) with `identity_source` one of
