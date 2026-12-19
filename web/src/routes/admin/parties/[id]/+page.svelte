@@ -7,7 +7,7 @@
 	import { api } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { canWrite, writeHint } from '$lib/auth/roles';
+	import { WORK_HINT, canWorkConversations } from '$lib/auth/roles';
 	import { partyName, type ConversationChannel, type PartyDetail } from '$lib/api/types/conversations';
 	import { CHANNEL_LABEL, stamp } from '$lib/conversations/labels';
 	import PageHead from '$lib/ui/PageHead.svelte';
@@ -15,7 +15,7 @@
 	import Card from '$lib/ui/Card.svelte';
 
 	const id = $derived(page.params.id ?? '');
-	const reader = $derived(canWrite(session, 'support_agent'));
+	const reader = $derived(canWorkConversations(session));
 	const res = new Resource<PartyDetail>(
 		() => api().party(id),
 		() => false,
@@ -28,7 +28,7 @@
 
 {#if !reader}
 	<PageHead title="Customer" />
-	<p class="muted" data-testid="party-role-note">{writeHint('support_agent')} to read customer records.</p>
+	<p class="muted" data-testid="party-role-note">{WORK_HINT} to read customer records.</p>
 {:else}
 	<LoadState resource={res}>
 		{#snippet children(p)}
