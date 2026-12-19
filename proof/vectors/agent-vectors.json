@@ -27,6 +27,7 @@
     { "text": "-human-", "expected": false },
     { "text": "human", "expected": false },
     { "text": "The human review step is scheduled for Tuesday.", "expected": false },
+    { "text": "Can a human forum be replaced entirely by gates?", "expected": false },
     { "text": "Can I talk to a human please?", "expected": true },
     { "text": "I need to speak to a human.", "expected": true },
     { "text": "Where is my order?", "expected": false },

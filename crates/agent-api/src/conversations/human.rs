@@ -119,6 +119,7 @@ mod tests {
             "Human.",
             "humans",
             "The human review step is scheduled for Tuesday.",
+            "Can a human forum be replaced entirely by gates?",
             "",
         ] {
             assert!(!asks_for_person(t), "{t}");
