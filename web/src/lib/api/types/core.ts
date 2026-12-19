@@ -373,7 +373,7 @@ export function withSelectionValues(s: Selection, key: string, values: string[])
 	return s;
 }
 
-export type ReleaseState = 'approved' | 'current' | 'applied_earlier';
+export type ReleaseState = 'approved' | 'current' | 'applied_earlier' | 'withdrawn';
 
 /** Release basics (K41, spec 05 §4.1). The release area adds selection, provenance, readiness and conflicts. */
 export interface ReleaseSummary extends ReleaseRef {

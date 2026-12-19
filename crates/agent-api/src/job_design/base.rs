@@ -495,6 +495,49 @@ struct ReleaseRow {
     bundle: Value,
 }
 
+/// One release's `Bases` from its parts: the B6a compile at `pins` / `selection` (with `languages`) plus the
+/// bundle's own context-space activity mapping, activities and generated gate options (as §5 stores them).
+async fn build_bases(
+    c: &mut PgConnection,
+    pins: Vec<TemplatePin>,
+    selection: Selection,
+    languages: Vec<String>,
+    bundle: &Value,
+    release_id: Option<String>,
+) -> ApiResult<Bases> {
+    let mut b = from_compile(&mut *c, pins, selection, languages).await?;
+    b.release_id = release_id;
+    // the cut's own space -> activity mapping wins over the compile at its pins (a pre-v8 pin has none)
+    // (a space the cut holds but the compile at its pins no longer yields is taken from the cut: the release is
+    // immutable and its bundle is what it serves)
+    for item in bundle_items(bundle, "context_space") {
+        let (Some(key), Some(activity)) = (
+            item.get("key").and_then(Value::as_str),
+            item.get("activity")
+                .and_then(Value::as_str)
+                .filter(|a| !a.is_empty()),
+        ) else {
+            continue;
+        };
+        match b.context_spaces.get_mut(key) {
+            Some(space) => {
+                space.insert("activity".to_owned(), Value::String(activity.to_owned()));
+            }
+            None => {
+                b.context_spaces.insert(key.to_owned(), item.clone());
+            }
+        }
+    }
+    b.activities = activities_of(
+        bundle_items(bundle, "activity"),
+        &b.fold_ops,
+        &b.context_spaces,
+        &b.procedures,
+    );
+    b.gate_options = bundle_items(bundle, "gate_option");
+    Ok(b)
+}
+
 /// The bases of release `release_id` of `job` (its pins, selection and stored bundle); `None` when the job has no
 /// such release. Needs no registry or compiler: the conflict detector runs on this.
 pub async fn of_release(
@@ -534,37 +577,30 @@ pub async fn of_release(
     .fetch_optional(&mut *c)
     .await?;
     let languages = languages_of(snap_from_json(stored.flatten())?);
-    let mut b = from_compile(&mut *c, pins, selection, languages).await?;
-    b.release_id = Some(release_id.to_owned());
-    // the cut's own space -> activity mapping wins over the compile at its pins (a pre-v8 pin has none)
-    // (a space the cut holds but the compile at its pins no longer yields is taken from the cut: the release is
-    // immutable and its bundle is what it serves)
-    for item in bundle_items(&row.bundle, "context_space") {
-        let (Some(key), Some(activity)) = (
-            item.get("key").and_then(Value::as_str),
-            item.get("activity")
-                .and_then(Value::as_str)
-                .filter(|a| !a.is_empty()),
-        ) else {
-            continue;
-        };
-        match b.context_spaces.get_mut(key) {
-            Some(space) => {
-                space.insert("activity".to_owned(), Value::String(activity.to_owned()));
-            }
-            None => {
-                b.context_spaces.insert(key.to_owned(), item.clone());
-            }
-        }
-    }
-    b.activities = activities_of(
-        bundle_items(&row.bundle, "activity"),
-        &b.fold_ops,
-        &b.context_spaces,
-        &b.procedures,
-    );
-    b.gate_options = bundle_items(&row.bundle, "gate_option");
+    let b = build_bases(
+        &mut *c,
+        pins,
+        selection,
+        languages,
+        &row.bundle,
+        Some(release_id.to_owned()),
+    )
+    .await?;
     Ok(Some(Arc::new(b)))
+}
+
+/// The bases of a prospective cut (no stored release): its `pins`, `selection`, `languages` and compiled `bundle`.
+/// The conflict preview passes these so detectors read the would-be release the same way as a stored one.
+pub async fn for_preview(
+    c: &mut PgConnection,
+    pins: Vec<TemplatePin>,
+    selection: Selection,
+    languages: Vec<String>,
+    bundle: &Value,
+) -> ApiResult<Arc<Bases>> {
+    Ok(Arc::new(
+        build_bases(&mut *c, pins, selection, languages, bundle, None).await?,
+    ))
 }
 
 fn languages_of(snap: Option<Value>) -> Vec<String> {

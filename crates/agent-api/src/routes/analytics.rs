@@ -401,7 +401,7 @@ struct RelActivity {
 async fn release_windows(c: &mut PgConnection, job: Uuid) -> ApiResult<Vec<Value>> {
     let rels = sqlx::query_as::<_, RelRow>(
         "SELECT release_id, state, COALESCE(last_applied_at, released_at) AS applied_at FROM job_release \
-          WHERE job_id = $1 ORDER BY approved_at DESC, release_id DESC",
+          WHERE job_id = $1 AND state <> 'withdrawn' ORDER BY approved_at DESC, release_id DESC",
     )
     .bind(job)
     .fetch_all(&mut *c)

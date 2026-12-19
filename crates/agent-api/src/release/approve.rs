@@ -387,7 +387,8 @@ pub async fn approve(
         ));
     }
     let newest = sqlx::query_as::<_, HeadRow>(
-        "SELECT release_id, bundle_hash, pins FROM job_release WHERE job_id = $1 \
+        "SELECT release_id, bundle_hash, pins FROM job_release \
+          WHERE job_id = $1 AND state <> 'withdrawn' \
           ORDER BY approved_at DESC, release_id DESC LIMIT 1",
     )
     .bind(jr.id)
