@@ -6,6 +6,7 @@
 	import '$lib/phone-stack.css';
 	import { onMount, tick } from 'svelte';
 	import { page } from '$app/state';
+	import { chatHref } from '$lib/release/chat-link';
 	import { api, app, guardOutcome } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFn, isSuperAdmin, writeAttrs, writeHint } from '$lib/auth/roles';
@@ -592,7 +593,7 @@
 		>
 			{#snippet actions()}
 				<a class="btn sm" href="{jobBase}/refinements">Refinements</a>
-				<a class="btn sm" href="/chat">Test in test chat</a>
+				<a class="btn sm" href={chatHref(job, { env: 'test' })}>Test in test chat</a>
 				<a class="btn sm" href="{jobBase}/release">Review release</a>
 			{/snippet}
 			<div class="tbl-wrap ph-stack">

@@ -29,6 +29,8 @@ export const ROUTES = {
 	jobStaff: ['GET /api/jobs/{job}/staff'],
 	saveJobStaff: ['PUT /api/jobs/{job}/staff'],
 	requestTemplateUpgrade: ['POST /api/jobs/{job}/upgrade-request'],
+	repointJob: ['POST /api/jobs/{job}/repoint'],
+	archiveJob: ['POST /api/jobs/{job}/archive'],
 	inviteUser: ['POST /api/tenant/invites'],
 	addUserBySub: ['PUT /api/tenant/users/{sub}'],
 	setUserRole: ['PATCH /api/tenant/users/{sub}'],

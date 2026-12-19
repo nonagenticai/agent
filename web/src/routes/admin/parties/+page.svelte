@@ -2,12 +2,12 @@
 	// B13 Customers (party identity, tenant-wide): who a customer is across channels — one party per customer, with
 	// the channel identities it was seen under (a web chat session, a Telegram user, …). Staff
 	// search by name, customer ref or channel id and open a customer to see its identities and cases. Reading needs
-	// the Support agent role (D88).
+	// a conversation worker role (Support agent or Support manager, D88).
 	import { onMount } from 'svelte';
 	import { api } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { canWrite, writeHint } from '$lib/auth/roles';
+	import { WORK_HINT, canWorkConversations } from '$lib/auth/roles';
 	import { partyName, type PartySummary } from '$lib/api/types/conversations';
 	import type { Paged } from '$lib/api/types/core';
 	import { CHANNEL_LABEL, stamp } from '$lib/conversations/labels';
@@ -16,7 +16,7 @@
 	import LoadState from '$lib/ui/LoadState.svelte';
 	import Card from '$lib/ui/Card.svelte';
 
-	const reader = $derived(canWrite(session, 'support_agent'));
+	const reader = $derived(canWorkConversations(session));
 
 	let q = $state('');
 	let applied = $state('');
@@ -63,7 +63,7 @@
 />
 
 {#if !reader}
-	<p class="muted" data-testid="parties-role-note">{writeHint('support_agent')} to read customer records.</p>
+	<p class="muted" data-testid="parties-role-note">{WORK_HINT} to read customer records.</p>
 {:else}
 	<form
 		class="pt-search"
