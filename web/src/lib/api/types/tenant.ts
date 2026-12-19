@@ -559,7 +559,7 @@ export interface UsageReport {
 	 * `generator` activity, on the same funding lanes as turns. `funding`/`totals` stay conversation-turn tokens.
 	 */
 	generator?: UsageGeneratorRun[];
-	/** D56: tokens per source (customer turns, staff test chats, generator), each on its funding lanes. */
+	/** D56: tokens per source (customer turns, staff test chats, generator, job authoring), each on its funding lanes. */
 	sources?: UsageSource[];
 	/** The licence plan the usage runs under. No allowance is defined yet (billing model K52). */
 	plan?: { name: string; licence: 'active' | 'inactive' | 'revoked' | 'none'; allowance: null };
@@ -600,9 +600,9 @@ export interface UsageGeneratorRun {
 	activity: 'generator';
 }
 
-/** T5 (D56): one source of metered tokens. `turns` is null for the generator (no conversation turns). */
+/** T5 (D56): one source of metered tokens. `turns` is null for the generator and job authoring (no conversation turns). */
 export interface UsageSource {
-	key: 'customers' | 'staff' | 'generator';
+	key: 'customers' | 'staff' | 'generator' | 'authoring';
 	label: string;
 	turns: number | null;
 	tokens: number;

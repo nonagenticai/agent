@@ -160,6 +160,18 @@ pub fn web_chat_key() -> ApiResult<String> {
     Ok(out)
 }
 
+/// The top-level `settings` keys a `web_chat` binding may carry (the live shape: `BindingSettings` in the web
+/// client and the validators below). Any other top-level key is refused as `invalid_settings`.
+pub const WEB_CHAT_SETTINGS_KEYS: [&str; 7] = [
+    "display",
+    "csat_enabled",
+    "attachments",
+    "identity",
+    "turnstile",
+    "allowed_origins",
+    "limits",
+];
+
 fn invalid(code: &'static str, msg: impl Into<String>) -> ApiError {
     ApiError::Unprocessable(code, msg.into())
 }
@@ -195,6 +207,19 @@ pub fn check_settings(kind: &str, side: &str, settings: &Value) -> ApiResult<()>
     super::attachment_settings::check(kind, settings)?;
     match (kind, side) {
         ("web_chat", _) => {
+            // conservative top-level allow-list for web chat settings: reject clearly unknown keys so typos and
+            // stray values cannot silently sit unread in a live binding (the known keys are those the frontend
+            // type `BindingSettings` and the runtime consume).
+            if let Some(obj) = settings.as_object()
+                && let Some(k) = obj
+                    .keys()
+                    .find(|k| !WEB_CHAT_SETTINGS_KEYS.contains(&k.as_str()))
+            {
+                return Err(invalid(
+                    "invalid_settings",
+                    format!("settings.{k}: unknown web chat setting"),
+                ));
+            }
             if let Some(t) = settings.get("turnstile") {
                 check_turnstile(t)?;
             }
@@ -1885,6 +1910,36 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn web_chat_settings_reject_unknown_top_level_keys_and_accept_live_keys() {
+        let live = json!({
+            "display": {"title": "Help", "greeting": "Hi!", "colour": "#1a2B3c",
+                        "suggestions": ["Where is my parcel?"]},
+            "csat_enabled": true,
+            "attachments": {"customer": true, "staff": false},
+            "identity": {"mode": "off", "issuer": "", "session_hours": 0, "sign_in_url": null, "jwks": []},
+            "turnstile": {"mode": "platform"},
+            "allowed_origins": ["https://shop.example"],
+            "limits": {"msgs_per_minute": 30},
+        });
+        assert!(
+            check_settings("web_chat", "customer", &live).is_ok(),
+            "{live}"
+        );
+        for bad in [
+            json!({"unknown_key": true}),
+            json!({"display": {}, "typo_key": 1}),
+            json!({"widget": {"theme": "dark"}}),
+        ] {
+            let e = check_settings("web_chat", "customer", &bad).unwrap_err();
+            assert_eq!(e.code(), "invalid_settings", "{bad}");
+            assert!(
+                e.to_string().contains("unknown web chat setting"),
+                "{bad}: {e}"
+            );
+        }
     }
 
     #[test]

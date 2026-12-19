@@ -61,9 +61,15 @@ What the assistant should do for each visitor intent:
   `crm_company`, trace links and the `conversation` field on that site's board. It
   is idempotent, sets `source=website_chat`, refuses capture without a real visitor
   email, and the assistant must never claim the lead was saved without tool
-  success. `nonagentic.ai` also exposes `ebook_request`; raisemytickets.com and
-  merqi.nl expose only the three CRM tools (`crm_capture_lead`, `crm_add_note`,
-  `crm_link_contact_company`).
+  success. `nonagentic.ai` also exposes `ebook_request` and `early_access_request`;
+  raisemytickets.com and merqi.nl expose only the three CRM tools (`crm_capture_lead`,
+  `crm_add_note`, `crm_link_contact_company`).
+- **Early access (nonagentic.ai only)** — a visitor asking for early access to
+  CommonPractice gives their name, email and an explicit yes, then the assistant
+  calls `early_access_request` with `product="commonpractice"`; the MCP server files it with
+  the intake's authenticated chat route (`mcp-early-access` Keycloak client,
+  `EARLY_ACCESS_PRODUCTS=commonpractice`). Never claim it was filed without tool
+  success; do not offer it for other products.
 - **Explicit human request / non-commercial support (handover)** — the turn
   classifies as `request_type=handover` and creates a handover item. On a job mapped
   in `conversation_export_target`, handover calls the MCP builtin
@@ -91,8 +97,8 @@ the release reported by `GET /api/jobs/website_chat` (last measured `cfg-2026-12
 
 - **Tool operations (MCP builtin):** tenant template `platform_mcp@3`, system
   `platform_mcp_prod`.
-  - nonagentic.ai (4): `crm_capture_lead`, `crm_add_note`,
-    `crm_link_contact_company`, `ebook_request`.
+  - nonagentic.ai (5): `crm_capture_lead`, `crm_add_note`,
+    `crm_link_contact_company`, `ebook_request`, `early_access_request`.
   - raisemytickets.com / merqi.nl (3): `crm_capture_lead`, `crm_add_note`,
     `crm_link_contact_company`.
 - **Job layers:** `job/website_chat_agent@v14` (nonagentic.ai),
@@ -255,8 +261,8 @@ api /api/jobs/website_chat/channel-bindings
 
 Confirm the live state per tenant: the current release (`GET /api/jobs/website_chat`; last measured `cfg-2026-12-17.2`), one
 active `web_chat` prod binding with that site's widget key and allowed origins,
-`own-operations` adds the four operations on nonagentic.ai or the three CRM
-operations on raisemytickets.com / merqi.nl, the target selection is
+`own-operations` adds the five operations on nonagentic.ai (incl `early_access_request`)
+or the three CRM operations on raisemytickets.com / merqi.nl, the target selection is
 `it_services` / `internal_it` / `chat` / `faq` + `handover` with that site's
 department, and `gates` shows GCREDS enabled with the rule override and the `laya`
 provider bound with model `laya-english`.
@@ -334,7 +340,7 @@ must not be handed over.
 |---|---|---|
 | Widget 403/404 or wrong site behaviour | Site opened with another site's `widget_key` or an origin not in that binding's `allowed_origins` | Use the §1 key/origin pair; check `GET /api/jobs/website_chat/channel-bindings` on the site's tenant |
 | Lead written to the wrong board/tenant | `CONVEYOR_CRM_TENANTS` mapping missing or malformed for that caller (fail-closed) | Fix the mapping entry (agent tenant → conveyor tenant, board, fields, bearer env) and restart the MCP server; confirm startup accepted the config |
-| Tool refused `[permanent] tool not permitted for this caller` | Wrong per-tenant tool set or route | Check the site's `own-operations` (4 ops on nonagentic.ai incl `ebook_request`; 3 CRM ops on raisemytickets.com/merqi.nl) and the `platform_mcp_prod` route |
+| Tool refused `[permanent] tool not permitted for this caller` | Wrong per-tenant tool set or route | Check the site's `own-operations` (5 ops on nonagentic.ai incl `ebook_request`, `early_access_request`; 3 CRM ops on raisemytickets.com/merqi.nl) and the `platform_mcp_prod` route |
 | Attribution fields missing on a lead | Widget did not send `page_url`/`referrer`, session had blank/foreign-origin landing URL, or the operation did not declare attribution inputs | Check the session row (`landing_url`, `referrer_url`, `utm_*`), the capture op declaration in `own-operations`, and the board's attribution custom fields |
 | Conversation not exported or exported to wrong tenant | Missing job in `conversation_export_target` or missing per-tenant token in `CONVERSATION_EXPORT_CONVEYOR_TOKENS` | Confirm the target mapping and JSON token map keyed by conveyor tenant UUID; restart agent-api |
 | Handover recorded no CRM card | Job not mapped in `conversation_export_target`, or MCP `crm_record_handover` failed | Check the mapping row, MCP logs and the target board for `source=website_chat_handover`; failures are logged and never block the customer turn |

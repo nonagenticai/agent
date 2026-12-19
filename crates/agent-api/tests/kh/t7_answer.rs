@@ -1394,6 +1394,7 @@ impl E2 {
             text: STAFF_RULE.into(),
             sections: vec![section],
             channel_replaces: Vec::new(),
+            language_replaces: Vec::new(),
         });
         d
     }

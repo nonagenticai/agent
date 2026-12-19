@@ -29,6 +29,7 @@ import { httpB8 } from '../../src/lib/api/http/b8';
 import { SUPPORT_METHODS, httpSupport } from '../../src/lib/api/http/support';
 import { IAM_METHODS, httpIam } from '../../src/lib/api/http/iam';
 import { httpMcpTasks } from '../../src/lib/api/http/mcp-tasks';
+import { AUTHORING_METHODS, httpAuthoring } from '../../src/lib/api/http/authoring';
 
 function walk(dir: string): string[] {
 	return readdirSync(dir).flatMap((name) => {
@@ -148,6 +149,7 @@ describe('live-client guard', () => {
 			...Object.keys(httpSupport(stub)),
 			...Object.keys(httpIam(stub, () => 'job')),
 			...Object.keys(httpMcpTasks(stub, () => 'job')),
+			...Object.keys(httpAuthoring(stub)),
 		];
 		expect(new Set(keys).size, 'no method in two modules').toBe(keys.length);
 		expect(keys.sort()).toEqual(Object.keys(ROUTES).sort());
@@ -712,5 +714,29 @@ describe('A2/A3 declaration methods', () => {
 			saveToolPolicy: ['PUT /api/jobs/{job}/tools/{op}/policy'],
 			attachIamProcedure: ['PUT /api/jobs/{job}/iam-procedures/{id}'],
 		});
+	});
+});
+
+describe('Job Authoring Assistant methods', () => {
+	it('pins httpAuthoring’s method set and the routes agent-api serves (DESIGN.md §5.5)', () => {
+		expect(Object.keys(httpAuthoring((() => Promise.resolve(undefined)) as never)).sort()).toEqual(
+			[...AUTHORING_METHODS].sort(),
+		);
+		expect(AUTHORING_METHODS.length).toBe(10);
+		expect(ROUTES).toMatchObject({
+			listAuthoringSessions: ['GET /api/authoring/sessions'],
+			createAuthoringSession: ['POST /api/authoring/sessions'],
+			getAuthoringSession: ['GET /api/authoring/sessions/{id}'],
+			sendAuthoringMessage: ['POST /api/authoring/sessions/{id}/messages'],
+			draftAuthoringProposal: ['POST /api/authoring/sessions/{id}/proposals'],
+			uploadAuthoringAttachments: ['POST /api/authoring/sessions/{id}/attachments'],
+			listAuthoringQuestions: ['GET /api/authoring/sessions/{id}/questions'],
+			answerAuthoringQuestion: ['POST /api/authoring/sessions/{id}/questions/{q}/answer'],
+			acceptAuthoringProposal: ['POST /api/authoring/proposals/{id}/accept'],
+			analyseAuthoringPortfolio: ['POST /api/authoring/portfolio/analyse'],
+		});
+		expect(isRouted('POST', '/api/authoring/sessions/s1/proposals')).toBe(true);
+		expect(isRouted('POST', '/api/authoring/sessions/s1/questions/q1/answer')).toBe(true);
+		expect(isRouted('GET', '/api/authoring/sessions/s1/attachments')).toBe(false);
 	});
 });

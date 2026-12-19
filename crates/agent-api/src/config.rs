@@ -403,6 +403,11 @@ pub struct InternalProvidersConfig {
     pub llm_url: String,
     /// `INTERNAL_LLM_MODEL` (default `local-llm`).
     pub llm_model: String,
+    /// `INTERNAL_LLM_MODEL_OVERRIDES` (optional JSON `{ "<tenant-uuid>": "<model>" }`): the model a tenant's
+    /// unbound `qualify` lane asks the internal inference-router for, instead of [`Self::llm_model`]. Lets a
+    /// tenant whose traffic needs a different model (the coaching tenant: `tier-flash`) use it through its own
+    /// inference-router licence without touching any other tenant's lane.
+    pub llm_model_overrides: std::collections::BTreeMap<uuid::Uuid, String>,
     /// `INTERNAL_LLM_URL` is the inference-router. `INTERNAL_LLM_KEY`: the PLATFORM's own service licence for it
     /// (optional; the platform-owned tenant's calls, platform background work and the internal probe). Any other
     /// tenant calls the router with its own licence (crate::tenants::app_licence), never this key.
@@ -429,6 +434,7 @@ impl std::fmt::Debug for InternalProvidersConfig {
         f.debug_struct("InternalProvidersConfig")
             .field("llm_url", &self.llm_url)
             .field("llm_model", &self.llm_model)
+            .field("llm_model_overrides", &self.llm_model_overrides)
             .field("llm_key", &self.llm_key.as_ref().map(|_| "[redacted]"))
             .field("mlx_text_url", &self.mlx_text_url)
             .field("mlx_media_url", &self.mlx_media_url)
@@ -1555,6 +1561,7 @@ fn internal_providers_from(
             trimmed("INTERNAL_LLM_URL").unwrap_or_else(|| DEFAULT_INTERNAL_LLM_URL.into()),
         )?,
         llm_model: trimmed("INTERNAL_LLM_MODEL").unwrap_or_else(|| "local-llm".into()),
+        llm_model_overrides: llm_model_overrides_from(trimmed)?,
         llm_key: trimmed("INTERNAL_LLM_KEY"),
         mlx_text_url: opt_url("INTERNAL_MLX_TEXT_URL")?,
         mlx_media_url: opt_url("INTERNAL_MLX_MEDIA_URL")?,
@@ -1567,6 +1574,38 @@ fn internal_providers_from(
         laya_key: trimmed("INTERNAL_LAYA_KEY"),
         service_actor_id: service_actor_from(trimmed)?,
     })
+}
+
+/// `INTERNAL_LLM_MODEL_OVERRIDES`: an optional JSON object mapping tenant uuid → model name. A set but
+/// unreadable value fails the boot by name; each entry must be a uuid key and a non-empty one-line model.
+fn llm_model_overrides_from(
+    trimmed: &impl Fn(&str) -> Option<String>,
+) -> Result<std::collections::BTreeMap<uuid::Uuid, String>> {
+    let Some(raw) = trimmed("INTERNAL_LLM_MODEL_OVERRIDES") else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("INTERNAL_LLM_MODEL_OVERRIDES is not valid JSON: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        anyhow::bail!("INTERNAL_LLM_MODEL_OVERRIDES must be a JSON object of tenant uuid to model");
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in obj {
+        let tenant = uuid::Uuid::parse_str(k)
+            .map_err(|_| anyhow::anyhow!("INTERNAL_LLM_MODEL_OVERRIDES key {k:?} is not a uuid"))?;
+        let model = v
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("INTERNAL_LLM_MODEL_OVERRIDES[{k}] must be a non-empty model name")
+            })?;
+        if model.chars().any(char::is_control) {
+            anyhow::bail!("INTERNAL_LLM_MODEL_OVERRIDES[{k}] must be one line");
+        }
+        out.insert(tenant, model.to_owned());
+    }
+    Ok(out)
 }
 
 /// The interim interaction backend: on only when the URL and the token are set; either missing → off, logged by name
@@ -3070,5 +3109,43 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("STRATA_RAG_URL"), "{e}");
+    }
+
+    #[test]
+    fn internal_llm_model_overrides_parses_and_refuses_by_name() {
+        let t = "11111111-1111-4111-8111-111111111111";
+        let map = std::collections::BTreeMap::from([(
+            "INTERNAL_LLM_MODEL_OVERRIDES".to_string(),
+            format!("{{\"{t}\": \"tier-flash\"}}"),
+        )]);
+        let parsed = llm_model_overrides_from(&|k: &str| map.get(k).cloned()).unwrap();
+        assert_eq!(
+            parsed
+                .get(&uuid::Uuid::parse_str(t).unwrap())
+                .map(String::as_str),
+            Some("tier-flash")
+        );
+        let none: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        assert!(
+            llm_model_overrides_from(&|k: &str| none.get(k).cloned())
+                .unwrap()
+                .is_empty()
+        );
+        for bad in [
+            "{not json".to_string(),
+            "[]".to_string(),
+            "{\"not-a-uuid\":\"tier-flash\"}".to_string(),
+            format!("{{\"{t}\":\"  \"}}"),
+            format!("{{\"{t}\":\"a\\nb\"}}"),
+        ] {
+            let m = std::collections::BTreeMap::from([(
+                "INTERNAL_LLM_MODEL_OVERRIDES".to_string(),
+                bad.clone(),
+            )]);
+            assert!(
+                llm_model_overrides_from(&|k: &str| m.get(k).cloned()).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

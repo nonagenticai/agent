@@ -4,17 +4,24 @@
 //! The probe runs what a staff test-chat turn runs, in this process: the licence gate, the `RequestGate` hook,
 //! qualify (the job's `qualify` binding, one model call, no draft carried between turns), the plan
 //! ([`DesignProcedures`] over the design read), then each phase's steps — a read (`R`) through the same executors the
-//! runner uses (its registrations, B7's [`ConnectorExecutor`] for instance targets, B4's built-ins), and a `W`/`X`/`P`
-//! operation never: it is reported in [`Probe::would_call`] and the plan goes on without its output — and finally the
+//! runner uses (its registrations, B7's [`ConnectorExecutor`] for instance targets, B4's built-ins) — and finally the
 //! reply template ([`compose`]).
 //!
+//! - **Writes.** By default ([`ProbeOpts::allow_writes`] false) a `W`/`X`/`P` operation is never sent: it is reported
+//!   in [`Probe::would_call`] and the plan goes on without its output. With `allow_writes` true the probe uses the
+//!   bounded validated-write mode: `surface.show` is dry-run validated against the design's templates and returned as
+//!   its normal output with nothing stored or published; a write routed to a **stub** instance in the test env (its
+//!   executor replays fixtures and never touches the network or production) runs through the normal executor; any
+//!   other write target (a non-stub instance, `agent_cases`, an unknown operation) is never sent and is reported as
+//!   `write_probe_unsupported` ([`Probe::write_unsupported`], with an error result for the step and the probe stops
+//!   failed there) rather than silently skipped.
 //! - **Design.** The caller names it: `CaseDesign::Live{release_id}` reads the job's live design, which must be that
 //!   release (a job never released: `release_id: None`), `CaseDesign::Draft{draft_rev}` the working rows, which must
 //!   be at that revision. A design that is not (or no longer) the one named answers 409 `design_changed`. The env is
 //!   always `test`: the demo stub serves, a prod-only route does not.
-//! - **No writes.** No `agent_case`, `case_event`, `conversation*`, `operation_call*` or handover row, no audit row
-//!   and no Redis key. The only write is one `usage_event` (`source = "validation"`, D56) per model call, in its own
-//!   transaction after the probe finished.
+//! - **No writes by default.** No `agent_case`, `case_event`, `conversation*`, `operation_call*` or handover row, no
+//!   audit row and no Redis key. The only write is one `usage_event` (`source = "validation"`, D56) per model call,
+//!   in its own transaction after the probe finished.
 //! - **Budget.** [`BUDGET`] (20 s, B8-5) for the whole probe; over it → 503 `unavailable` and nothing is stored (the
 //!   usage of a probe that ran out of time is not emitted: no answer came of it).
 //!
@@ -24,7 +31,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use agent_model::kinds::catalog::SideEffect;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::drain::{KNOWN_CUSTOMER_IDENTITY, LicenceGate, gate_block_text};
 use super::qualify::{self, Draft, LlmUsage, Outcome};
@@ -65,6 +72,9 @@ pub const PROBE_ID: &str = "probe";
 /// The usage source of every probe model call (0064 `usage_event_source_check`, D56).
 pub const SOURCE: &str = "validation";
 
+/// The outcome code / error of a write the validated-write mode cannot safely execute in a probe.
+pub const WRITE_PROBE_UNSUPPORTED: &str = "write_probe_unsupported";
+
 /// The usage of a probe's model calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsageTotals {
@@ -92,8 +102,13 @@ pub struct Probe {
     pub reply: String,
     /// The chunk ids the reply cites (a knowledge step's citations).
     pub cited: Vec<String>,
-    /// The W/X/P operations the plan reached, in plan order: never sent.
+    /// The W/X/P operations the plan reached but the probe did not send, in plan order (all of them by default; with
+    /// [`ProbeOpts::allow_writes`] true, only those it could not run safely).
     pub would_call: Vec<String>,
+    /// The W/X/P operations executed in the bounded validated-write mode (`allow_writes` only), in plan order.
+    pub writes: Vec<String>,
+    /// The W/X/P operations `allow_writes` could not safely execute (`write_probe_unsupported`), in plan order.
+    pub write_unsupported: Vec<String>,
     /// The R operations that ran (answered or failed), in plan order.
     pub ran: Vec<String>,
     /// The turn would have been handed over (a gate, no procedure, a required operation not offered, unmet success
@@ -108,18 +123,105 @@ pub struct ProbeOpts {
     pub gates: Gates,
     pub executors: Executors,
     pub budget: Duration,
+    /// Opt in to the bounded validated-write mode (default false: read-only, every write in `would_call`). Only
+    /// dry-run `surface.show` and stub-instance writes run; any other write is `write_probe_unsupported`.
+    pub allow_writes: bool,
 }
 
 impl ProbeOpts {
-    /// The gate hooks on `st` (`AppState.gates`), B7's connector executor for instance targets, [`BUDGET`].
+    /// The gate hooks on `st` (`AppState.gates`), B7's connector executor for instance targets, [`BUDGET`]; writes
+    /// stay disabled until [`ProbeOpts::with_writes`] opts in.
     pub fn new(st: &AppState) -> ProbeOpts {
         let instance: Arc<dyn OpExecutor> = Arc::new(ConnectorExecutor::new(st.clone()));
         ProbeOpts {
             gates: st.gates.clone(),
             executors: Executors::default().with_instance(instance),
             budget: BUDGET,
+            allow_writes: false,
         }
     }
+
+    /// Enable or disable the bounded validated-write mode.
+    pub fn with_writes(mut self, allow: bool) -> Self {
+        self.allow_writes = allow;
+        self
+    }
+}
+
+/// How a probe handles one non-read (`W`/`X`/`P` or unknown) step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteStep {
+    /// Read-only mode or not a write: report the operation in [`Probe::would_call`] and never send it.
+    WouldCall,
+    /// `surface.show` on the built-in surface target: validate the template and params and return the normal
+    /// output without storing or publishing anything.
+    SurfaceDryRun,
+    /// A write routed to a stub instance in the test env: its executor replays fixtures, never the network or prod.
+    StubSandbox,
+    /// Nothing safe to execute: report [`WRITE_PROBE_UNSUPPORTED`] instead of silently skipping.
+    Unsupported,
+}
+
+/// Decide how a probe treats a non-read step: default read-only (`WouldCall`); with `allow_writes` only the
+/// dry-run `surface.show` and a stub instance are safe, everything else is `Unsupported`.
+pub fn write_step(
+    allow_writes: bool,
+    known_side_effect: Option<SideEffect>,
+    target: &ResolvedTarget,
+    stub: bool,
+) -> WriteStep {
+    if known_side_effect == Some(SideEffect::R) || !allow_writes {
+        return WriteStep::WouldCall;
+    }
+    match (known_side_effect, target) {
+        (None, _) => WriteStep::Unsupported,
+        (Some(_), ResolvedTarget::Builtin { detail }) if detail.as_deref() == Some("surface") => {
+            WriteStep::SurfaceDryRun
+        }
+        (Some(_), ResolvedTarget::Instance { .. }) if stub => WriteStep::StubSandbox,
+        _ => WriteStep::Unsupported,
+    }
+}
+
+/// Dry-run `surface.show` for the probe: the same template lookup and params validation as the runner's built-in,
+/// answering the same `{surface_id, status}` output, but never storing or publishing a surface or frame.
+pub fn dry_surface_show(design: &RuntimeDesign, input: &Map<String, Value>) -> OpOutcome {
+    let Some(key) = input
+        .get("template")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    else {
+        return failed("invalid_input", "surface.show needs a template key.");
+    };
+    let Some(template) = crate::interaction::SurfaceTemplate::find(&design.surfaces, key) else {
+        return failed(
+            "unknown_template",
+            format!("{key} is not a surface template of this job."),
+        );
+    };
+    let params = match input.get("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            return failed(
+                "invalid_input",
+                "params is an object of the template's slots.",
+            );
+        }
+    };
+    let data = match crate::interaction::surface_template::data_model(template, &params) {
+        Ok(d) => d,
+        Err(
+            crate::interaction::surface_template::Refusal::Template(m)
+            | crate::interaction::surface_template::Refusal::Params(m),
+        ) => return failed("invalid_input", m),
+    };
+    let _payload = template.payload(data);
+    let mut out = Map::new();
+    out.insert("surface_id".into(), json!(template.key));
+    out.insert("status".into(), json!("shown"));
+    outcome(OpState::Ok, None, None, out)
 }
 
 /// One message's test-env answer on `design`, with no side effects (see the module doc).
@@ -413,13 +515,48 @@ async fn turn(
         for step in &phase.steps {
             let op_key = step.op_key();
             // an operation the catalogue does not know is a write (P), never a read (the runner's rule): only a KNOWN
-            // read reaches the level check below, so there is no level to default for an absent operation
-            let def = match def_of(&design, &op_key) {
-                Some(d) if d.side_effect == SideEffect::R => d,
-                _ => {
-                    probe.would_call.push(op_key);
-                    continue;
+            // read (or a validated write) reaches the level check below
+            let def = def_of(&design, &op_key);
+            let known_side_effect = def.as_ref().map(|d| d.side_effect);
+            let read = known_side_effect == Some(SideEffect::R);
+            let mode = if read {
+                WriteStep::WouldCall
+            } else if opts.allow_writes {
+                let (target, stub) = exec.target(&op_key).await?;
+                write_step(true, known_side_effect, &target, stub)
+            } else {
+                WriteStep::WouldCall
+            };
+            if !read {
+                match mode {
+                    WriteStep::WouldCall => {
+                        probe.would_call.push(op_key);
+                        continue;
+                    }
+                    WriteStep::Unsupported => {
+                        probe.would_call.push(op_key.clone());
+                        probe.write_unsupported.push(op_key.clone());
+                        results
+                            .insert(step.name.clone(), json!({"error": WRITE_PROBE_UNSUPPORTED}));
+                        if stop.is_none() {
+                            stop = Some((
+                                CaseOutcome::Failed,
+                                Some(WRITE_PROBE_UNSUPPORTED.to_owned()),
+                                Some(format!(
+                                    "{op_key}: validated write probe is not supported on this target"
+                                )),
+                            ));
+                        }
+                        continue;
+                    }
+                    WriteStep::SurfaceDryRun | WriteStep::StubSandbox => {}
                 }
+            }
+            let Some(def) = def else {
+                // unreachable for a read (def_of returned Some) and for a validated write (write_step refuses an
+                // unknown operation); keep the default read-only behaviour as a safe fallback
+                probe.would_call.push(op_key);
+                continue;
             };
             let need = def.identity_level;
             if authorise::identity(level, need).is_err() {
@@ -450,22 +587,30 @@ async fn turn(
                 }
             }
             let input = resolve_args(&step.args, &ctx);
-            let out = match exec.call(&op_key, Some(&def), input, level).await? {
-                Ok(o) => o,
-                // runner step 6b: refused before the call, as the live case is (it hands over)
-                Err(code) => {
-                    if stop.is_none() {
-                        let code = if code == "identity_required" {
-                            STEP_UP_REQUIRED
-                        } else {
-                            code
-                        };
-                        stop = Some((CaseOutcome::Handover, Some(code.to_owned()), None));
+            let out = if mode == WriteStep::SurfaceDryRun {
+                dry_surface_show(&design, &input)
+            } else {
+                match exec.call(&op_key, Some(&def), input, level).await? {
+                    Ok(o) => o,
+                    // runner step 6b: refused before the call, as the live case is (it hands over)
+                    Err(code) => {
+                        if stop.is_none() {
+                            let code = if code == "identity_required" {
+                                STEP_UP_REQUIRED
+                            } else {
+                                code
+                            };
+                            stop = Some((CaseOutcome::Handover, Some(code.to_owned()), None));
+                        }
+                        continue;
                     }
-                    continue;
                 }
             };
-            probe.ran.push(op_key.clone());
+            if read {
+                probe.ran.push(op_key.clone());
+            } else {
+                probe.writes.push(op_key.clone());
+            }
             if out.state == OpState::Ok {
                 results.insert(step.name.clone(), Value::Object(out.output));
             } else {
@@ -544,8 +689,8 @@ async fn turn(
         knowledge: None,
         trace: None,
         out_of_hours: None,
-        // a probe never runs a write: the live case would have run the ones it skipped (`would_call`)
-        wrote: !probe.would_call.is_empty(),
+        // the live case would have run every write the plan reached (skipped or validated in the sandbox)
+        wrote: !probe.would_call.is_empty() || !probe.writes.is_empty(),
         round: 0,
     };
     probe.reply = compose(&res);
@@ -806,6 +951,123 @@ impl Exec<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::catalog::{OpDef, OperationCatalog};
+
+    /// A fake catalogue holding one operation definition.
+    struct One(OpDef);
+
+    impl OperationCatalog for One {
+        fn get(&self, key: &str) -> Option<&OpDef> {
+            (key == self.0.key).then_some(&self.0)
+        }
+        fn keys(&self) -> Vec<&str> {
+            vec![self.0.key.as_str()]
+        }
+    }
+
+    #[test]
+    fn write_step_is_read_only_by_default_and_bounded_when_opted_in() {
+        let catalog = One(crate::runtime::catalog::builtin_defs()
+            .into_iter()
+            .find(|d| d.key == "surface.show")
+            .expect("surface.show built-in"));
+        let surface = catalog.get("surface.show").expect("the fake catalogue");
+        assert_eq!(surface.side_effect, SideEffect::W);
+        let surface_target = ResolvedTarget::Builtin {
+            detail: Some("surface".into()),
+        };
+        assert_eq!(
+            write_step(false, Some(surface.side_effect), &surface_target, false),
+            WriteStep::WouldCall,
+            "default probe never writes"
+        );
+        assert_eq!(
+            write_step(true, Some(surface.side_effect), &surface_target, false),
+            WriteStep::SurfaceDryRun
+        );
+        let instance = ResolvedTarget::Instance {
+            instance_id: "demo-retail-stub".into(),
+        };
+        assert_eq!(
+            write_step(true, Some(surface.side_effect), &instance, true),
+            WriteStep::StubSandbox
+        );
+        assert_eq!(
+            write_step(true, Some(surface.side_effect), &instance, false),
+            WriteStep::Unsupported,
+            "a live/non-stub instance is never written in a probe"
+        );
+        assert_eq!(
+            write_step(
+                true,
+                Some(surface.side_effect),
+                &ResolvedTarget::AgentCases,
+                false
+            ),
+            WriteStep::Unsupported
+        );
+        assert_eq!(
+            write_step(true, None, &instance, true),
+            WriteStep::Unsupported,
+            "an unknown operation is a write and never runs"
+        );
+        let read = crate::runtime::catalog::builtin_defs()
+            .into_iter()
+            .find(|d| d.key == "knowledge.search")
+            .expect("knowledge.search built-in");
+        assert_eq!(
+            write_step(true, Some(read.side_effect), &surface_target, false),
+            WriteStep::WouldCall
+        );
+    }
+
+    #[test]
+    fn surface_dry_run_validates_like_the_runner_without_storing() {
+        let template: crate::interaction::SurfaceTemplate = serde_json::from_value(json!({
+            "key": "licence_estimate",
+            "description": "An estimated licence price",
+            "slots": {"seats": {"type": "integer", "required": true, "min": 1.0, "max": 2000.0}},
+            "components": [
+                {"id": "root", "component": "Card", "child": "col"},
+                {"id": "col", "component": "Column", "children": ["title", "seats"]},
+                {"id": "title", "component": "Text", "text": "Estimate"},
+                {"id": "seats", "component": "Text", "text": {"@path": "/seats"}}
+            ]
+        }))
+        .expect("a valid surface template");
+        let mut d = RuntimeDesign::blank(
+            JobRef {
+                id: uuid::Uuid::nil(),
+                key: "web".into(),
+            },
+            DesignOf::Draft,
+        );
+        d.surfaces.push(template);
+        let mut input = Map::new();
+        input.insert("template".into(), json!("licence_estimate"));
+        input.insert("params".into(), json!({"seats": 5}));
+        let out = dry_surface_show(&d, &input);
+        assert_eq!(out.state, OpState::Ok);
+        assert_eq!(out.output["surface_id"], "licence_estimate");
+        assert_eq!(out.output["status"], "shown");
+        let mut unknown = Map::new();
+        unknown.insert("template".into(), json!("missing"));
+        assert_eq!(
+            dry_surface_show(&d, &unknown).outcome_code.as_deref(),
+            Some("unknown_template")
+        );
+        let mut bad = Map::new();
+        bad.insert("template".into(), json!("licence_estimate"));
+        bad.insert("params".into(), json!({"seats": 0}));
+        assert_eq!(
+            dry_surface_show(&d, &bad).outcome_code.as_deref(),
+            Some("invalid_input")
+        );
+        assert_eq!(
+            dry_surface_show(&d, &Map::new()).outcome_code.as_deref(),
+            Some("invalid_input")
+        );
+    }
 
     #[test]
     fn usage_totals_sum_every_call() {

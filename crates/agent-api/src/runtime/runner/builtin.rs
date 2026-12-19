@@ -157,6 +157,22 @@ pub async fn knowledge(
     asked: &Asked<'_>,
     input: &Map<String, Value>,
 ) -> KnowledgeRun {
+    knowledge_with_locale(st, tenant, job, design, asked, input, None).await
+}
+
+/// [`knowledge`] for a live turn in a resolved `locale`: the answer prompt carries the reply-language instruction
+/// and, when the job serves more than one language, tenant hits are filtered to that language (platform packs and
+/// unknown-language hits stay; crate::knowledge::kinds::filter_hits_for_locale).
+#[allow(clippy::too_many_arguments)]
+pub async fn knowledge_with_locale(
+    st: &AppState,
+    tenant: Uuid,
+    job: &JobRef,
+    design: &RuntimeDesign,
+    asked: &Asked<'_>,
+    input: &Map<String, Value>,
+    locale: Option<&str>,
+) -> KnowledgeRun {
     let mut query = text(input.get("query").or_else(|| input.get("question")));
     if query.trim().is_empty() {
         query = asked.question.unwrap_or_default().to_owned();
@@ -254,6 +270,12 @@ pub async fn knowledge(
             hits.push(h);
         }
     }
+    // a live turn's locale narrows tenant hits when the job serves several languages (platform and und hits stay)
+    if let Some(locale) = locale
+        && let Err(e) = kinds::filter_hits_for_locale(st, tenant, job.id, locale, &mut hits).await
+    {
+        tracing::warn!(job = %job.key, code = e.code(), "knowledge_locale_filter_failed");
+    }
     // below the floor is no hit (see MIN_HIT_SCORE)
     above_floor(&mut hits, MIN_HIT_SCORE);
     // one ranking over every kind; a chunk once
@@ -286,6 +308,7 @@ pub async fn knowledge(
                 &query,
                 &passages,
                 false,
+                locale,
             )
             .await;
             usage.extend(u);
@@ -306,6 +329,7 @@ pub async fn knowledge(
                             &query,
                             &passages,
                             true,
+                            locale,
                         )
                         .await;
                         usage.extend(u2);
@@ -401,9 +425,23 @@ pub fn answer_body(
     question: &str,
     passages: &[Passage],
 ) -> Value {
+    answer_body_for_locale(model, design, channel, question, passages, None)
+}
+
+/// [`answer_body`] with an explicit reply-language instruction for the resolved session locale.
+pub fn answer_body_for_locale(
+    model: &str,
+    design: &RuntimeDesign,
+    channel: Option<&str>,
+    question: &str,
+    passages: &[Passage],
+    locale: Option<&str>,
+) -> Value {
     let task = prompt::task_with_job_context(citations::ANSWER_TASK, &design.settings);
     let system =
-        prompt::assemble(&design.into(), channel, Some(passages)).with_task("answer", &task);
+        prompt::assemble_with_caller_locale(&design.into(), channel, Some(passages), None, locale)
+            .with_task("answer", &task)
+            .with_locale(locale);
     json!({
         "model": model,
         "messages": [system.message(), {"role": "user", "content": question}],
@@ -484,6 +522,7 @@ async fn synthesize(
     question: &str,
     passages: &[Passage],
     remind: bool,
+    locale: Option<&str>,
 ) -> (Synthesis, Option<LlmUsage>) {
     let r = match resolve_chat(st, tenant, job, design).await {
         Ok(Some(r)) => r,
@@ -512,7 +551,8 @@ async fn synthesize(
     } else {
         question.to_owned()
     };
-    let mut body = answer_body(&model.model, design, channel, &question, passages);
+    let mut body =
+        answer_body_for_locale(&model.model, design, channel, &question, passages, locale);
     if model.internal() {
         // thinking off: its reasoning tokens would spend the budget (crate::turn::qualify::for_internal)
         body = crate::turn::qualify::for_internal(body);
