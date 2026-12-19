@@ -57,9 +57,9 @@ function routeIdOf(href: string): string | null {
 }
 
 describe('page registry covers spec 14 §2', () => {
-	it('has exactly the 61 page ids of spec 14 §2 (L3, demo data, is gone) plus T14 (Company, D124), T15 (Identity procedures, A3), L4 (Talk to a job), L5 (Support), P21 (Industries) and J27 (Surface templates), each once', () => {
+	it('has exactly the 61 page ids of spec 14 §2 (L3, demo data, is gone) plus T14 (Company, D124), T15 (Identity procedures, A3), L4 (Talk to a job), L5 (Support), P21 (Industries), J27 (Surface templates) and admin-assistant (Job authoring assistant), each once', () => {
 		const ids = PAGES.map((p) => p.id);
-		expect(PAGE_IDS).toHaveLength(67);
+		expect(PAGE_IDS).toHaveLength(68);
 		expect(new Set(ids).size).toBe(ids.length);
 		expect([...ids].sort()).toEqual([...PAGE_IDS].sort());
 	});
@@ -126,6 +126,7 @@ describe('page registry covers spec 14 §2', () => {
 			'journey',
 			'ontology',
 			'live',
+			'authoring',
 		];
 		for (const p of PAGES) {
 			expect(['M1', 'M2', 'M3', 'M4']).toContain(p.milestone);

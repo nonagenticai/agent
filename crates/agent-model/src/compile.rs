@@ -889,11 +889,14 @@ pub fn fold_order<'l>(
         for l in layers {
             let k = &l.key;
             // D111: a region is a sub-layer of base / industry / department, never a job dimension.
+            // Language variants are per turn, not per design: every authored `language=<tag>`
+            // job layer folds into the release, and prompt assembly picks the variant for the
+            // turn's resolved locale (crate::runtime::prompt).
             if k.scope == Scope::Job
                 && k.job.as_deref() == Some(job)
                 && let Some((dim, value)) = &k.dimension
                 && dim != "region"
-                && selection.values(dim).contains(value)
+                && (dim == "language" || selection.values(dim).contains(value))
             {
                 steps.push(step(P::Channel, FoldSource::Layer(l), None));
             }

@@ -29,6 +29,7 @@ import type { B8Method } from './b8';
 import type { SupportMethod } from './support';
 import type { IamMethod } from './iam';
 import type { McpTasksMethod } from './mcp-tasks';
+import type { AuthoringMethod } from './authoring';
 
 /** The answer type of `m`. */
 type R<M extends keyof Api> = Awaited<ReturnType<Api[M]>>;
@@ -36,7 +37,7 @@ type R<M extends keyof Api> = Awaited<ReturnType<Api[M]>>;
 /**
  * The B1 methods (and T21's roles + view-as): every live method but B7's (`http/b7.ts`), the interaction API's
  * (`http/interaction.ts`), B2's (`http/b2.ts`), B3's (`http/b3.ts`), B4's (`http/b4.ts`), B12's (`http/b12.ts`), PK's
- * (`http/pk.ts`), B5's (`http/b5.ts`) and B6's (`http/b6.ts`).
+ * (`http/pk.ts`), B5's (`http/b5.ts`), B6's (`http/b6.ts`) and the authoring API's (`http/authoring.ts`).
  */
 export type B1Method = Exclude<
 	LiveMethod,
@@ -54,6 +55,7 @@ export type B1Method = Exclude<
 	| SupportMethod
 	| IamMethod
 	| McpTasksMethod
+	| AuthoringMethod
 >;
 
 /** agent-api's signup row (`SignupApproval`) in the platform area's `Signup` shape. */

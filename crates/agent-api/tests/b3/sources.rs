@@ -2,7 +2,7 @@
 //! sealed write-only credentials (§0 R2, AAD `source_cred`), the mapping into the job's draft ontology (B5 J11 targets), the purge through
 //! strata_rag's prune, the test connection (one guarded GET, the saved key only when the draft names none) and the
 //! column preview (CSV from the source URL, an uploaded XLSX with a sheet and no header row, and every refusal).
-//! Real Postgres 18 (one container for this binary, a fresh database per test), the in-process strata fakes
+//! Real Postgres 19 (one container for this binary, a fresh database per test), the in-process strata fakes
 //! (`common::strata_fake`) and a mock source host on 127.0.0.1, reached through the test-only loopback netguard
 //! policy.
 use crate::common;

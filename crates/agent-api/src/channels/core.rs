@@ -188,6 +188,10 @@ pub struct InboundReq {
     /// core links them to the stored message. Web chat only for now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Uuid>,
+    /// Web chat: the browser's `Accept-Language` header. Used as the locale fallback when the session row has no
+    /// stored locale (a legacy session); never logged or stored raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_language: Option<String>,
 }
 
 /// The answer to `inbound`, by `status`.
@@ -791,6 +795,13 @@ pub struct WebChatSessionReq {
     /// The browser's `document.referrer` (http(s), validated and normalised by agent-api).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referrer: Option<String>,
+    /// The visitor's requested reply locale (optional); agent-api validates it against the job's served languages
+    /// (`jobs.languages`) and stores the resolved primary tag on the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// The browser's `Accept-Language` header: fallback when `locale` is absent or not a served language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_language: Option<String>,
 }
 
 impl fmt::Debug for WebChatSessionReq {
@@ -833,6 +844,9 @@ pub struct WebChatSessionResp {
     /// `settings.identity.sign_in_url`, for the widget's "Sign in" button.
     #[serde(default)]
     pub sign_in_url: Option<String>,
+    /// The resolved reply locale of the session (a primary language tag served by the job).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 impl fmt::Debug for WebChatSessionResp {

@@ -2,6 +2,15 @@
 //! upload still unlinked after one hour and a soft-deleted row older than one hour. A linked attachment stays with its
 //! conversation. Every tenant, through the definer function; same shape as the web chat counter sweep.
 //!
+//! **Linked attachments have no age-based retention sweep here (deliberate).** A linked row (`message_id` set) is part
+//! of the conversation transcript: its lifecycle is the conversation's (`conversation_attachment_conversation` FK,
+//! `ON DELETE CASCADE`), the message FK is `ON DELETE SET NULL` so deleting a linked row would silently strip a
+//! message's attachment, and 0223's contract says a linked attachment goes only with its conversation. No retention
+//! period, legal-hold or archive contract exists in this schema, so a time-based delete of linked chat attachments
+//! would mutate historical/possibly-resumed conversations and is not added here; an age-bounded retention policy
+//! needs an explicit owner/product decision and a migration (and must consider active conversations and exports)
+//! before it can be built. Unlinked and soft-deleted rows keep the 1 h sweep and tombstone worker above.
+//!
 //! Then the tombstone worker: every deleted attachment row (this sweep, a conversation cascade, a staff
 //! delete) left a `conversation_attachment_tombstone` through the 0223 trigger. Each tick deletes the due tombstones'
 //! artifacts at artifact_service on the owning tenant's licence (404 = done), drops the tombstone on success and keeps

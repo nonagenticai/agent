@@ -42,15 +42,28 @@ impl ToolsetIndex for NoToolset {
 /// capture tools key their idempotency on it, and a model-chosen value would collide across conversations).
 pub const CONVERSATION_ID: &str = "conversation_id";
 
-/// The website attribution inputs the runtime fills from the conversation's `web_chat_session` (never the
-/// model): a CRM capture tool declares them and gets only non-blank stored values.
-pub const ATTRIBUTION_INPUTS: [&str; 6] = [
+/// The required six website attribution inputs that make up the attribution contract: a CRM capture tool declares
+/// them and the runtime hides and fills them (never the model).
+pub const ATTRIBUTION_CONTRACT: [&str; 6] = [
     "origin",
     "landing_page",
     "referrer",
     "utm_source",
     "utm_medium",
     "utm_campaign",
+];
+
+/// The full website attribution inputs the runtime fills from the conversation's `web_chat_session` (never the
+/// model): the contract plus the two optional UTM parameters, each only when the tool declares it.
+pub const ATTRIBUTION_INPUTS: [&str; 8] = [
+    "origin",
+    "landing_page",
+    "referrer",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
 ];
 
 /// Declared inputs the runtime always fills, never the model: `customer_email` of `case.create` is the case party's
@@ -61,16 +74,17 @@ pub const RUNTIME_INPUTS: [&str; 2] =
     [crate::runtime::runner::ops::CUSTOMER_EMAIL, CONVERSATION_ID];
 
 /// Whether an operation's declared inputs carry the web-chat attribution contract: the declaration names every
-/// [`ATTRIBUTION_INPUTS`] entry. A partial declaration (`origin` or `utm_source` alone) is that tool's own input,
+/// [`ATTRIBUTION_CONTRACT`] entry. A partial declaration (`origin` or `utm_source` alone) is that tool's own input,
 /// not session attribution, so it stays model-controlled.
 pub fn declares_attribution(declared: &[String]) -> bool {
-    ATTRIBUTION_INPUTS
+    ATTRIBUTION_CONTRACT
         .iter()
         .all(|a| declared.iter().any(|d| d.as_str() == *a))
 }
 
 /// Insert the non-blank attribution values the tool declares into its canonical input (`origin`, landing page,
-/// referrer and the three campaign UTM inputs); inputs the catalogue does not declare are never added.
+/// referrer, the three campaign UTM inputs and the optional UTM term/content); inputs the catalogue does not
+/// declare are never added.
 pub fn inject_attribution(
     input: &mut Map<String, Value>,
     declared: &[String],
@@ -84,6 +98,8 @@ pub fn inject_attribution(
         ("utm_source", attr.utm_source.as_deref()),
         ("utm_medium", attr.utm_medium.as_deref()),
         ("utm_campaign", attr.utm_campaign.as_deref()),
+        ("utm_term", attr.utm_term.as_deref()),
+        ("utm_content", attr.utm_content.as_deref()),
     ];
     for (key, value) in values {
         if declared.iter().any(|i| i == key)
@@ -91,6 +107,38 @@ pub fn inject_attribution(
         {
             input.insert(key.to_owned(), Value::String(v.to_owned()));
         }
+    }
+}
+
+/// The lead-capture operation keys (`tool.crm_capture_lead` from an MCP import, or a `crm.capture_lead` op key).
+pub fn is_lead_capture(op_key: &str) -> bool {
+    matches!(
+        split_op_key(op_key).0.as_str(),
+        "tool.crm_capture_lead" | "crm.capture_lead"
+    )
+}
+
+/// Fill a verified visitor's email into a lead-capture call's input when the model left `email` absent or blank.
+/// The operation must declare `email`; a non-blank value the model supplied is preserved (the visitor may have
+/// typed a different contact address), so this never overwrites a supplied email.
+pub fn fill_verified_email(
+    input: &mut Map<String, Value>,
+    declared: &[String],
+    verified_email: Option<&str>,
+) {
+    let Some(email) = verified_email.map(str::trim).filter(|e| !e.is_empty()) else {
+        return;
+    };
+    if !declared.iter().any(|d| d == "email") {
+        return;
+    }
+    let absent = match input.get("email") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(_) => false,
+    };
+    if absent {
+        input.insert("email".to_owned(), Value::String(email.to_owned()));
     }
 }
 
@@ -614,8 +662,8 @@ mod tests {
             utm_source: Some("newsletter".into()),
             utm_medium: None,
             utm_campaign: Some("launch".into()),
-            utm_term: None,
-            utm_content: None,
+            utm_term: Some("crm software".into()),
+            utm_content: Some("hero".into()),
         };
         let declared: Vec<String> = [
             "name",
@@ -625,6 +673,8 @@ mod tests {
             "utm_source",
             "utm_medium",
             "utm_campaign",
+            "utm_term",
+            "utm_content",
         ]
         .into_iter()
         .map(str::to_string)
@@ -636,7 +686,19 @@ mod tests {
         assert_eq!(input["referrer"], "https://search.example/");
         assert_eq!(input["utm_source"], "newsletter");
         assert_eq!(input["utm_campaign"], "launch");
+        assert_eq!(input["utm_term"], "crm software");
+        assert_eq!(input["utm_content"], "hero");
         assert!(input.get("utm_medium").is_none());
+        // the six-key contract still triggers attribution; term/content are added only when declared
+        let contract_only: Vec<String> = ATTRIBUTION_CONTRACT
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert!(declares_attribution(&contract_only));
+        let mut six = Map::new();
+        inject_attribution(&mut six, &contract_only, None, &attr);
+        assert!(six.get("utm_term").is_none());
+        assert!(six.get("utm_content").is_none());
         let mut narrow = Map::new();
         inject_attribution(
             &mut narrow,
@@ -645,5 +707,45 @@ mod tests {
             &attr,
         );
         assert!(narrow.is_empty());
+    }
+
+    #[test]
+    fn verified_visitor_email_fills_only_a_blank_lead_capture_email() {
+        let declared: Vec<String> = ["name", "email", "company_name"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        // absent → filled from the verified webchat session
+        let mut input = Map::new();
+        fill_verified_email(&mut input, &declared, Some(" ada@example.test "));
+        assert_eq!(input["email"], "ada@example.test");
+        // blank/null → filled
+        for missing in [Value::Null, Value::String("  ".into())] {
+            let mut input = Map::new();
+            input.insert("email".into(), missing);
+            fill_verified_email(&mut input, &declared, Some("ada@example.test"));
+            assert_eq!(input["email"], "ada@example.test");
+        }
+        // a different valid email the model supplied is preserved
+        let mut supplied = Map::new();
+        supplied.insert("email".into(), json!("other@example.test"));
+        fill_verified_email(&mut supplied, &declared, Some("ada@example.test"));
+        assert_eq!(supplied["email"], "other@example.test");
+        // no verified email, or a tool that does not declare email → unchanged
+        let mut none = Map::new();
+        fill_verified_email(&mut none, &declared, None);
+        assert!(none.get("email").is_none());
+        let mut undeclared = Map::new();
+        fill_verified_email(
+            &mut undeclared,
+            &["name".to_string()],
+            Some("ada@example.test"),
+        );
+        assert!(undeclared.is_empty());
+        // only the lead-capture operations are eligible
+        assert!(is_lead_capture("tool.crm_capture_lead"));
+        assert!(is_lead_capture("crm.capture_lead"));
+        assert!(!is_lead_capture("tool.crm_record_handover"));
+        assert!(!is_lead_capture("order.read"));
     }
 }

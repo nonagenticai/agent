@@ -1095,16 +1095,18 @@ impl Runner {
                 }
                 None => None,
             };
+            // the turn's resolved locale: a web chat session's locale, else the interaction seam's state
+            let locale = crate::conversations::state::locale(&mut tx, &call.conversation_id).await?;
             tx.commit().await?;
-            anyhow::Ok((conv, text))
+            anyhow::Ok((conv, text, locale))
         }
         .await;
         // an unreadable message is no question: the step answers not grounded and the case hands over
-        let (conv, text) = match read {
+        let (conv, text, locale) = match read {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(case_id = %call.case_id, error = %e, "knowledge_context_unreadable");
-                (None, None)
+                (None, None, None)
             }
         };
         let asked = builtin::Asked {
@@ -1112,13 +1114,14 @@ impl Runner {
             channel: conv.as_ref().map(|c| c.channel.as_str()),
             question: text.as_deref(),
         };
-        let run = builtin::knowledge(
+        let run = builtin::knowledge_with_locale(
             &self.st,
             self.scope.tenant,
             job,
             design,
             &asked,
             &req.inputs,
+            locale.as_deref(),
         )
         .await;
         if !run.usage.is_empty() {
