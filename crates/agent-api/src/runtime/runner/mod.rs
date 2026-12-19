@@ -1334,6 +1334,7 @@ impl Runner {
                     None,
                     binding,
                     None,
+                    None,
                 )
                 .await
             {

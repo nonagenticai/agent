@@ -193,13 +193,26 @@ pub async fn kinds_of(c: &mut PgConnection, job: Uuid) -> ApiResult<Vec<Coverage
     .await?)
 }
 
-/// The tenant's locally known documents: one per uploaded file without an error, in the upload's language.
+/// The tenant's locally known documents: one per uploaded file without an error, in the upload's language, plus
+/// the documents of each source's latest completed run that produced documents (the source's language), so
+/// readiness and coverage count source-ingested multilingual knowledge as they count uploads.
 pub async fn upload_docs(c: &mut PgConnection) -> ApiResult<Vec<CoverageDoc>> {
     Ok(sqlx::query_as(
         "SELECT u.id::text || ':' || f.ord::text AS id, u.store_id, u.language \
            FROM knowledge_upload u \
           CROSS JOIN LATERAL jsonb_array_elements(u.files) WITH ORDINALITY AS f(file, ord) \
-          WHERE coalesce(f.file -> 'error', 'null'::jsonb) = 'null'::jsonb",
+          WHERE coalesce(f.file -> 'error', 'null'::jsonb) = 'null'::jsonb \
+         UNION ALL \
+         SELECT s.id::text || ':run:' || g.n::text AS id, s.target_store_id AS store_id, s.language \
+           FROM source s \
+           JOIN LATERAL ( \
+                SELECT r.documents FROM source_run r \
+                 WHERE r.source_id = s.id AND r.status = 'completed' AND r.documents > 0 \
+                   AND NOT r.documents_removed \
+                 ORDER BY r.finished_at DESC NULLS LAST, r.started_at DESC \
+                 LIMIT 1 \
+           ) r ON true \
+          CROSS JOIN LATERAL generate_series(1, LEAST(r.documents, 500)) AS g(n)",
     )
     .fetch_all(&mut *c)
     .await?)

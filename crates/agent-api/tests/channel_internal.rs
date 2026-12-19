@@ -963,6 +963,7 @@ async fn a_handover_notice_the_sweeper_delivered_is_not_sent_again() {
         case_id: a["case_id"].as_str().unwrap().to_string(),
         item_id: item_id.clone(),
         notice: true,
+        eta_minutes: None,
     };
     let scope = Scope {
         tenant: c.t,
@@ -1374,6 +1375,7 @@ async fn a_web_chat_delivery_reaches_the_customer_through_every_edge_replica() {
             &id,
             DeliverKind::CsatRequest,
             "How did we do? Reply 1-5",
+            None,
         )
         .await
     );

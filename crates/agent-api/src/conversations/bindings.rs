@@ -1510,6 +1510,7 @@ async fn send_test_message(
             None,
             Some(id),
             None,
+            None,
         )
         .await
     {

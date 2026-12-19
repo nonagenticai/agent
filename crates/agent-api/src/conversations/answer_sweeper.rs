@@ -344,13 +344,23 @@ pub async fn deliver_answer(
 ) -> ApiResult<()> {
     match resp {
         InboundResp::Answered { text, .. } => {
-            deliver(st, scope, conversation_id, DeliverKind::Text, text).await;
+            deliver(st, scope, conversation_id, DeliverKind::Text, text, None).await;
         }
         InboundResp::Queued {
             notice: true,
             item_id,
+            eta_minutes,
             ..
-        } if deliver(st, scope, conversation_id, DeliverKind::HandoverNotice, "").await => {
+        } if deliver(
+            st,
+            scope,
+            conversation_id,
+            DeliverKind::HandoverNotice,
+            "",
+            *eta_minutes,
+        )
+        .await =>
+        {
             let mut tx = store::begin_job(&st.db, scope.tenant, scope.job_id).await?;
             handover::mark_notice_delivered(&mut tx, conversation_id, item_id).await?;
             tx.commit().await?;
@@ -372,12 +382,13 @@ async fn deliver(
     conversation_id: &str,
     kind: DeliverKind,
     text: &str,
+    eta_minutes: Option<u32>,
 ) -> bool {
     let mut failed = 0;
     loop {
         let sent = tokio::time::timeout(
             DELIVERY_TIMEOUT,
-            staff::notify_customer(st, scope, conversation_id, kind, text),
+            staff::notify_customer(st, scope, conversation_id, kind, text, eta_minutes),
         )
         .await;
         match sent {
