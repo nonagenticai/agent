@@ -357,6 +357,7 @@ async fn fake_upstream() -> String {
                     "authorization": get("authorization"),
                     "tenant": get(upstream::TENANT_HEADER),
                     "actor": get(upstream::ACTOR_HEADER),
+                    "licence": get(upstream::LICENCE_HEADER),
                 }))
             }),
         );
@@ -485,15 +486,18 @@ async fn upstream_passes_listed_codes() {
         assert!(!msg.is_empty(), "{code} has an agent message");
     }
     assert_eq!(upstream::pass_through("weird_new_code"), None);
-    // the pinned token, the tenant and a uuid actor go out as headers; a nil actor never does
+    // the pinned token, the tenant, a uuid actor and the licence id go out as headers; nil
+    // actor / licence never do
     let tenant = Uuid::new_v4();
     let actor = Uuid::new_v4();
+    let licence = Uuid::new_v4();
     let r = Call::new("strata_rag", "test", &base, Method::GET, "/echo")
         .auth(Auth {
             token: Some("tok-echo-1"),
             tenant: Some(tenant),
             actor: Some(actor),
             app: None,
+            licence_id: Some(licence),
         })
         .send(&http)
         .await
@@ -501,19 +505,21 @@ async fn upstream_passes_listed_codes() {
     assert_eq!(r.body["authorization"], "Bearer tok-echo-1");
     assert_eq!(r.body["tenant"], tenant.to_string());
     assert_eq!(r.body["actor"], actor.to_string());
+    assert_eq!(r.body["licence"], licence.to_string());
     let r = Call::new("strata_rag", "test", &base, Method::GET, "/echo")
         .auth(Auth {
             token: None,
             tenant: None,
             actor: Some(Uuid::nil()),
             app: None,
+            licence_id: Some(Uuid::nil()),
         })
         .send(&http)
         .await
         .unwrap();
     assert_eq!(
         r.body,
-        json!({"authorization": null, "tenant": null, "actor": null})
+        json!({"authorization": null, "tenant": null, "actor": null, "licence": null})
     );
 }
 
@@ -617,6 +623,7 @@ fn debug_never_prints_tokens_or_keys() {
         tenant: Some(a),
         actor: None,
         app: None,
+        licence_id: None,
     };
     let shown = [
         format!("{cfg:?}"),

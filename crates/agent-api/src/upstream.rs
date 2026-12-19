@@ -33,6 +33,9 @@ pub const TENANT_HEADER: &str = "x-tenant-id";
 pub const ACTOR_HEADER: &str = "x-actor-id";
 /// The calling app's licences-registry key (crate::providers::llm::APP_ID); strata_rag relays it to its own upstreams.
 pub const APP_HEADER: &str = "x-app-id";
+/// The licence the call is billed to (the tenant's app licence id, from the bundle mint); billing
+/// prefers an asserted licence over deriving one from the app key.
+pub const LICENCE_HEADER: &str = "x-license-id";
 
 /// The default bound on one call (plan §1).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,6 +60,8 @@ pub struct Auth<'a> {
     pub actor: Option<Uuid>,
     /// Sent as `X-App-Id` when set.
     pub app: Option<&'a str>,
+    /// Sent as `X-License-Id` when set and not nil.
+    pub licence_id: Option<Uuid>,
 }
 
 impl std::fmt::Debug for Auth<'_> {
@@ -66,12 +71,13 @@ impl std::fmt::Debug for Auth<'_> {
             .field("tenant", &self.tenant)
             .field("actor", &self.actor)
             .field("app", &self.app)
+            .field("licence_id", &self.licence_id)
             .finish()
     }
 }
 
 impl Auth<'_> {
-    /// Bearer, tenant, actor and app headers onto `req`.
+    /// Bearer, tenant, actor, app and licence headers onto `req`.
     pub fn apply(self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(t) = self.token {
             req = req.bearer_auth(t);
@@ -84,6 +90,9 @@ impl Auth<'_> {
         }
         if let Some(app) = self.app {
             req = req.header(APP_HEADER, app);
+        }
+        if let Some(l) = self.licence_id.filter(|l| !l.is_nil()) {
+            req = req.header(LICENCE_HEADER, l.to_string());
         }
         req
     }
@@ -545,6 +554,33 @@ mod tests {
                 "question 3: chunk c-9 is not in the evaluated tree"
             ]))
         );
+    }
+
+    #[test]
+    fn auth_sends_the_licence_id_header_only_when_it_is_a_real_uuid() {
+        let id = Uuid::new_v4();
+        let headers = |licence_id| {
+            Auth {
+                token: None,
+                tenant: None,
+                actor: None,
+                app: Some("agent"),
+                licence_id,
+            }
+            .apply(reqwest::Client::new().get("https://strata.test/x"))
+            .build()
+            .unwrap()
+            .headers()
+            .clone()
+        };
+        let h = headers(Some(id));
+        let text = id.to_string();
+        assert_eq!(
+            h.get(LICENCE_HEADER).and_then(|v| v.to_str().ok()),
+            Some(text.as_str())
+        );
+        assert!(headers(Some(Uuid::nil())).get(LICENCE_HEADER).is_none());
+        assert!(headers(None).get(LICENCE_HEADER).is_none());
     }
 
     #[test]
