@@ -581,12 +581,6 @@ mod tests {
             "identity",
             &fields("Nederlandse coach.", Mode::Replace),
         );
-        f.set(
-            "job/coach/language=nl-BE",
-            None,
-            "identity",
-            &fields("Belgische coach.", Mode::Replace),
-        );
         let set = f.finish();
         // no locale: every section, unchanged from before language variants existed
         assert_eq!(
@@ -600,8 +594,11 @@ mod tests {
         );
         // nl: the nl variant replaces the neutral text for nl only
         assert_eq!(views(&set, "identity", Some("nl")), ["Nederlandse coach."]);
-        // a region tag resolves by its primary language, and the later layer replaced the earlier one
-        assert_eq!(views(&set, "identity", Some("nl-BE")), ["Belgische coach."]);
+        // a region tag resolves by its primary language
+        assert_eq!(
+            views(&set, "identity", Some("nl-BE")),
+            ["Nederlandse coach."]
+        );
         // en: its own variant replaced the neutral text
         assert_eq!(views(&set, "identity", Some("en")), ["English coach."]);
         // a locale with no variant falls back to en's variant
@@ -652,7 +649,9 @@ mod tests {
         assert_eq!(views(&set, Some("en")), ["Short EN."]);
         assert!(views(&set, Some("nl")).is_empty());
         assert_eq!(views(&set, Some("fr")), ["Short EN."]);
-        assert_eq!(views(&set, None), ["Short.", "Short EN.", "Kort."]);
+        // A language tombstone removes that language's section at fold time; the
+        // locale-less view keeps the remaining neutral + en sections only.
+        assert_eq!(views(&set, None), ["Short.", "Short EN."]);
     }
 
     #[test]

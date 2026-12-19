@@ -319,6 +319,7 @@ fn language_dimension_layers_fold_without_being_selected() {
         layer("L5", "job/x/language=en"),
     ];
     let rows = [
+        row("r0", "L0", Kind::Job, "x", Op::Add, json!({"label": "X"})),
         row(
             "r1",
             "L3",
