@@ -1004,6 +1004,15 @@ async fn a_note_without_an_open_item_is_not_queued() {
 /// Web presence: the handover CRM card is a durable outbox row on the item. A mapped job queues it, the item's
 /// request claims and tries it once, and a missing MCP client reschedules it with backoff (never loses it, never
 /// fails the customer turn).
+#[derive(sqlx::FromRow)]
+struct CrmAttemptRow {
+    crm_state: Option<String>,
+    crm_attempts: i32,
+    crm_error: Option<String>,
+    crm_due_at: Option<chrono::DateTime<chrono::Utc>>,
+    crm_claim: Option<Uuid>,
+}
+
 #[tokio::test]
 async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
     let c = conv::setup().await;
@@ -1020,13 +1029,7 @@ async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
     let mut seen = None;
     for _ in 0..100 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let row: (
-            Option<String>,
-            i32,
-            Option<String>,
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<Uuid>,
-        ) = sqlx::query_as(
+        let row: CrmAttemptRow = sqlx::query_as(
             "SELECT crm_state, crm_attempts, crm_error, crm_due_at, crm_claim \
                FROM agent_handover_items WHERE id = $1",
         )
@@ -1036,8 +1039,13 @@ async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
         .unwrap();
         // the claim bumps crm_attempts before the MCP call returns; wait for the attempt's outcome (claim
         // released) so this cannot race the write that records crm_error and the backoff due time
-        if row.1 >= 1 && row.4.is_none() {
-            seen = Some((row.0, row.1, row.2, row.3));
+        if row.crm_attempts >= 1 && row.crm_claim.is_none() {
+            seen = Some((
+                row.crm_state,
+                row.crm_attempts,
+                row.crm_error,
+                row.crm_due_at,
+            ));
             break;
         }
     }
