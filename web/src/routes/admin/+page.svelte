@@ -100,8 +100,12 @@
 <PageHead id="T2" sub="Which agents are live, what needs you, and how your agents did this week.">
 	{#snippet actions()}
 		<Freshness resource={res} />
-		<a class="btn" href="/admin/users">Invite teammate</a>
-		{#if admin}<a class="btn primary" href="/admin/jobs">New agent</a>{/if}
+		{#if admin}
+			<a class="btn" href="/admin/users">Invite teammate</a>
+			<a class="btn primary" href="/admin/jobs">New agent</a>
+		{:else}
+			<a class="btn" href="/admin/users">Team &amp; access</a>
+		{/if}
 	{/snippet}
 </PageHead>
 

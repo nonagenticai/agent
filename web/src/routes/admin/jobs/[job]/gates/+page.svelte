@@ -9,6 +9,7 @@
 	// per case.
 	import { onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite as canWriteFn, isSuperAdmin, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -335,7 +336,7 @@
 					</p>
 				{/if}
 				<div class="jg-side-links">
-					<a href="/chat">Test in test chat</a>
+					<a href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 					<a href="/admin/jobs/{app.job}/release">Review release</a>
 					<a href="/admin/jobs/{app.job}/refinements">All refinements of this job</a>
 					{#if sa}<a href="/platform/gates">Edit the template questions (Gate library)</a>{/if}

@@ -133,6 +133,19 @@ export type TenantApi = {
 	saveJobStaff(job: JobKey, input: JobStaffInput): Promise<JobStaff>;
 	/** `POST /api/jobs/{job}/upgrade-request` (tenant_admin) — ask the platform admin to re-pin onto a newer tag. */
 	requestTemplateUpgrade(job: JobKey): Promise<JobBoardRow>;
+	/**
+	 * `POST /api/jobs/{job}/repoint` (tenant_admin) `{template, confirm_industry?}` — move a job that has NEVER
+	 * released onto another tagged template (pins, template pointer and selection from the tag; baseline retaken;
+	 * audit `job.repoint`). 409 `releases_exist`, `draft_changes_exist`, `cut_in_progress`, `industry_locked`;
+	 * 422 `confirm_industry_mismatch` when the company's only job moves to another industry without naming it.
+	 */
+	repointJob(job: JobKey, input: { template: string; confirm_industry?: string }): Promise<JobSummary>;
+	/**
+	 * `POST /api/jobs/{job}/archive` (tenant_admin) `{confirm_key}` — soft-retire a job (terminal; audit
+	 * `job.archive`). The row and its history stay; listings, routes, scopes, bindings, API keys and cuts stop
+	 * seeing it, and an in-flight cut is failed. 422 `confirm_key_mismatch` when `confirm_key` is not the job key.
+	 */
+	archiveJob(job: JobKey, input: { confirm_key: string }): Promise<JobSummary>;
 	// T3
 	/** `POST /api/tenant/invites` (tenant_admin, M2) — 202: Keycloak sends the invite e-mail. */
 	inviteUser(input: InviteInput): Promise<InviteAccepted>;

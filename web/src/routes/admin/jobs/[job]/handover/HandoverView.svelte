@@ -7,6 +7,7 @@
 	// role; without it the editor shows disabled with the note. Times are local (`stamp`); the zone is named once, in the header.
 	import { onDestroy, onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { Resource } from '$lib/load.svelte';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import { session } from '$lib/auth/session.svelte';
@@ -501,7 +502,7 @@
 					Save policy to draft
 				</button>
 				{#if editError && manager}<span class="muted small">{editError}</span>{/if}
-				{#if p.drafted}<a class="btn" href="/chat">Test in test chat</a>
+				{#if p.drafted}<a class="btn" href={chatHref(app.job, { env: 'test' })}>Test in test chat</a>
 					<a class="btn" href="{job}/release">Review release</a>{/if}
 			</div>
 		{/snippet}

@@ -8,7 +8,8 @@
 	// confidence) is a draft refinement too; a question the tenant added to this job can be deleted (draft), a
 	// template one cannot.
 	import { untrack } from 'svelte';
-	import { api, guard } from '$lib/app.svelte';
+	import { api, app, guard } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import Drawer from '$lib/ui/Drawer.svelte';
 	import Chip from '$lib/ui/Chip.svelte';
 	import BarsH from '$lib/ui/BarsH.svelte';
@@ -269,8 +270,10 @@
 					{/each}
 				</ul>
 				<p class="note">
-					Saved changes go to the draft: try them in the <a href="/chat">test chat</a>. Customers keep the
-					live value{live ? ` (release ${live})` : ''} until a release that contains the change is published.
+					Saved changes go to the draft: try them in the <a href={chatHref(app.job, { env: 'test' })}>
+						test chat
+					</a>. Customers keep the live value{live ? ` (release ${live})` : ''} until a release that contains the
+					change is published.
 				</p>
 			</section>
 		{/if}

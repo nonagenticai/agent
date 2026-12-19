@@ -9,7 +9,7 @@
 	import { api, app } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { canWrite } from '$lib/auth/roles';
+	import { canWorkConversations } from '$lib/auth/roles';
 	import {
 		partyKindShown,
 		partyName,
@@ -32,8 +32,8 @@
 	const res = new Resource(() => api().consoleConversations({}));
 	const job = $derived(`/admin/jobs/${app.job}`);
 	const me = $derived(session.user?.sub ?? null);
-	/** The customer records (/admin/parties) need the Support agent role (§R.1). */
-	const partiesOk = $derived(canWrite(session, 'support_agent'));
+	/** The customer records (/admin/parties) need a conversation worker role (Support agent or Support manager). */
+	const partiesOk = $derived(canWorkConversations(session));
 
 	let poll: ReturnType<typeof setInterval> | null = null;
 	onMount(() => {
