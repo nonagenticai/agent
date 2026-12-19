@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 
 use super::a2ui::CATALOG;
+use super::a2ui::MAX_EVENT_CONTEXT_KEYS;
 use super::a2ui::MAX_ID_CHARS;
 use crate::design::{self, DesignOf, DraftWrite, JobRef, Label, Registry};
 use crate::error::{ApiError, ApiResult};
@@ -259,6 +260,115 @@ fn schemas() -> &'static HashMap<String, ComponentSchema> {
     })
 }
 
+/// Whether `name` is a component of the vendored Basic Catalog.
+pub fn component_in_catalog(name: &str) -> bool {
+    schemas().contains_key(name)
+}
+
+/// Check one Basic Catalog component object against its inline schema (name, required and unknown properties,
+/// inline enums and the event-action shape), without its graph references. Used by stored-surface validation.
+pub fn validate_component_object(id: &str, object: &Map<String, Value>) -> Result<(), String> {
+    let name = object
+        .get("component")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("component {id}: a component names its catalog component"))?;
+    let Some(schema) = schemas().get(name) else {
+        return Err(format!(
+            "component {id}: {name} is not in the Basic Catalog"
+        ));
+    };
+    for required in &schema.required {
+        if !object.contains_key(required) {
+            return Err(format!("component {id}: {name} requires {required}"));
+        }
+    }
+    for property in object.keys() {
+        if property == "component"
+            || COMMON_PROPS.contains(&property.as_str())
+            || schema.props.contains_key(property)
+        {
+            continue;
+        }
+        return Err(format!("component {id}: {name} has no property {property}"));
+    }
+    // inline enums (a bound value is the slot's type's business, not a literal this check can read)
+    for (property, rule) in &schema.props {
+        let Some(values) = rule.as_ref() else {
+            continue;
+        };
+        let Some(Value::String(literal)) = object.get(property) else {
+            continue;
+        };
+        if !values.contains(literal) {
+            return Err(format!(
+                "component {id}: {property} must be one of {}",
+                values.join(", ")
+            ));
+        }
+    }
+    // action: an agent event whose name is required; a renderer-side function is not v1
+    if let Some(action) = object.get("action") {
+        let (action_required, event_required) = action_shape();
+        let Some(action) = action.as_object() else {
+            return Err(format!("component {id}: action is an object"));
+        };
+        if action.contains_key("function") {
+            return Err(format!(
+                "component {id}: a v1 template dispatches an event, not a renderer function"
+            ));
+        }
+        for required in action_required {
+            if !action.contains_key(required) {
+                return Err(format!("component {id}: action requires {required}"));
+            }
+        }
+        let Some(event) = action.get("event").and_then(Value::as_object) else {
+            return Err(format!("component {id}: action.event is an object"));
+        };
+        for required in event_required {
+            let present = event.get(required).is_some_and(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Null => false,
+                _ => true,
+            });
+            if !present {
+                return Err(format!(
+                    "component {id}: action.event requires a non-empty {required}"
+                ));
+            }
+        }
+        if let Some(name) = event.get("name").and_then(Value::as_str)
+            && name.chars().count() > 64
+        {
+            return Err(format!(
+                "component {id}: an action name is at most 64 characters"
+            ));
+        }
+        if let Some(context) = event.get("context") {
+            let Some(context) = context.as_object() else {
+                return Err(format!("component {id}: action.event.context is an object"));
+            };
+            if context.len() > MAX_EVENT_CONTEXT_KEYS {
+                return Err(format!(
+                    "component {id}: action.event.context declares at most {MAX_EVENT_CONTEXT_KEYS} keys"
+                ));
+            }
+            for key in context.keys() {
+                if key.is_empty()
+                    || key.chars().count() > 64
+                    || key.chars().any(|c| c.is_control() || c == '\u{7f}')
+                {
+                    return Err(format!(
+                        "component {id}: action.event.context key {key:?} is 1..=64 characters with no control characters"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `event` action's required member names, read from the spec's common types: `event` on the action, `name`
 /// on the event. A2UI 1.0's action is `{event: {name, …}}`; a renderer-side `function` action is not v1.
 fn action_shape() -> &'static (Vec<String>, Vec<String>) {
@@ -445,7 +555,6 @@ fn validate_components(template: &SurfaceTemplate) -> Result<(), String> {
             "A template declares 1..={MAX_COMPONENTS} components."
         ));
     }
-    let schemas = schemas();
     let mut graph = Graph::default();
     let mut seen = BTreeSet::new();
     for component in &template.components {
@@ -466,84 +575,7 @@ fn validate_components(template: &SurfaceTemplate) -> Result<(), String> {
         if !seen.insert(id.to_string()) {
             return Err(format!("component id {id} is declared twice"));
         }
-        let name = object
-            .get("component")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("component {id}: a component names its catalog component"))?;
-        let Some(schema) = schemas.get(name) else {
-            return Err(format!(
-                "component {id}: {name} is not in the Basic Catalog"
-            ));
-        };
-        for required in &schema.required {
-            if !object.contains_key(required) {
-                return Err(format!("component {id}: {name} requires {required}"));
-            }
-        }
-        for property in object.keys() {
-            if property == "component"
-                || COMMON_PROPS.contains(&property.as_str())
-                || schema.props.contains_key(property)
-            {
-                continue;
-            }
-            return Err(format!("component {id}: {name} has no property {property}"));
-        }
-        // inline enums (a bound value is the slot's type's business, not a literal this check can read)
-        for (property, rule) in &schema.props {
-            let Some(values) = rule.as_ref() else {
-                continue;
-            };
-            let Some(Value::String(literal)) = object.get(property) else {
-                continue;
-            };
-            if !values.contains(literal) {
-                return Err(format!(
-                    "component {id}: {property} must be one of {}",
-                    values.join(", ")
-                ));
-            }
-        }
-        // action: an agent event whose name is required; a renderer-side function is not v1
-        if let Some(action) = object.get("action") {
-            let (action_required, event_required) = action_shape();
-            let Some(action) = action.as_object() else {
-                return Err(format!("component {id}: action is an object"));
-            };
-            if action.contains_key("function") {
-                return Err(format!(
-                    "component {id}: a v1 template dispatches an event, not a renderer function"
-                ));
-            }
-            for required in action_required {
-                if !action.contains_key(required) {
-                    return Err(format!("component {id}: action requires {required}"));
-                }
-            }
-            let Some(event) = action.get("event").and_then(Value::as_object) else {
-                return Err(format!("component {id}: action.event is an object"));
-            };
-            for required in event_required {
-                let present = event.get(required).is_some_and(|v| match v {
-                    Value::String(s) => !s.trim().is_empty(),
-                    Value::Null => false,
-                    _ => true,
-                });
-                if !present {
-                    return Err(format!(
-                        "component {id}: action.event requires a non-empty {required}"
-                    ));
-                }
-            }
-            if let Some(name) = event.get("name").and_then(Value::as_str)
-                && name.chars().count() > 64
-            {
-                return Err(format!(
-                    "component {id}: an action name is at most 64 characters"
-                ));
-            }
-        }
+        validate_component_object(id, object)?;
         let mut refs = Vec::new();
         collect_refs(object, id, template, &mut refs)?;
         for r in &refs {
