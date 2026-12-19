@@ -2,8 +2,8 @@
 
 Operator runbook for the public website assistant path: web chat on
 `chat.nonagentic.ai` → one dedicated agent platform tenant per site (each with its
-own `website_chat` job) → MCP builtin tools (`platform_mcp@3` →
-`platform_mcp_prod`) → that site's own Conveyor CRM tenant and board.
+own `website_chat` job) → MCP builtin tools (the tenant's `platform_mcp` template
+version → system `platform_mcp_prod`) → that site's own Conveyor CRM tenant and board.
 
 Companion reading: [web chat customer identity](webchat-customer-identity.md),
 `docs/plans/web-presence/website-assistant.md` and
@@ -23,7 +23,7 @@ Companion reading: [web chat customer identity](webchat-customer-identity.md),
 | Widget allowed origins | nonagentic.ai: `https://nonagentic.ai`, `http://localhost:5173`; raisemytickets.com: `https://raisemytickets.com`, `https://www.raisemytickets.com`; merqi.nl: `https://merqi.nl`, `https://www.merqi.nl` |
 | Edge public routes | `chat.nonagentic.ai` (below) |
 | Agent API | `https://agent.nonagentic.ai`, tenant-scoped by header `X-Active-Tenant-Id` |
-| Current release (all three) | read `GET /api/jobs/website_chat` per tenant (the last measured cut was `cfg-2026-12-17.2`) |
+| Current release (all three) | read `GET /api/jobs/website_chat` per tenant; the cut id changes on every release, so never rely on a value written in this runbook |
 | Legacy dev/demo agent tenant | `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` ("NonAgentic") — not public; old binding disabled |
 
 Each board has the custom fields `source`, `email`, `company_name`, `conversation`,
@@ -88,12 +88,140 @@ from the model and filled only from the stored session. The Conveyor lead card
 receives them through the board's attribution custom fields, and the conversation
 export meta carries the same values.
 
+### A2UI surfaces, actions and AG-UI
+
+The public web chat renders typed A2UI 1.0 surfaces inside the conversation; a surface is
+data, never HTML (components render as DOM text only, and images accept literal `http(s)`
+URLs only).
+
+**Surface frames.** A surface travels as an SSE `message` frame on
+`GET /api/webchat/conversations/{id}/events` (and on the widget's event stream):
+
+```json
+{"id":"srf_contact_card","kind":"surface","text":"","surface":[{"version":"1.0","createSurface":{"surfaceId":"contact_card","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json","components":[],"dataModel":{}}}]}
+```
+
+`surface` is the cumulative envelope list for that surface, base first. Each element is a
+single-key A2UI 1.0 envelope naming its `surfaceId`:
+
+- `createSurface` — `{surfaceId, catalogId, components, dataModel}`. Creates (or replaces) the
+  surface base; a repeated `createSurface` replaces it. `components` is an array of
+  `{id, component, ...}` or an id-keyed map; the catalog is the Basic Catalog
+  (`https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json`). Dynamic properties bind
+  slots with `{"@path": "/slot"}` resolved against `dataModel`; `{"@call": ...}` is refused.
+  The widget and console renderer draw the Basic Catalog form/layout subset (Card, Column,
+  Row, List, Text, Button, Image, Icon, Divider, TextField, CheckBox, ChoicePicker, Slider,
+  Tabs, Modal).
+- `updateComponents` — `{surfaceId, components}` merges components by id into an existing
+  surface; a patch with no stored base is dropped.
+- `updateDataModel` — `{surfaceId, path, value}` sets the JSON pointer `path`; a whole-object
+  merge `{surfaceId, data}` (or `{surfaceId, value}` as an object) is also accepted.
+- `deleteSurface` — `{surfaceId}` removes the surface client-side and from the stored row.
+
+Unknown envelope keys and malformed entries are ignored. `surface.show` produces one
+`createSurface` envelope from the job's template, so the model never authors markup or
+chooses a URL.
+
+**`surface.show` and per-job templates.** `surface.show` is a runtime `W` built-in (granted by
+the job's toolset) that renders one authored, catalog-validated template with the model's
+typed values:
+
+- Inputs: `{template: "<key>", params: {<slot>: <value>, ...}}`. The tool description and
+  `template` input list the job's templates with their slot names and types (capped).
+- Templates are per-job design overlay rows (object `surface_template`, migration 0271),
+  authored via `GET /api/jobs/{job}/surface-templates` and
+  `PUT /api/jobs/{job}/surface-templates/{key}` (job_designer) and removed via `DELETE`; the
+  key matches `^[a-z][a-z0-9_]{0,63}$` and components validate against the Basic Catalog.
+  Invalid templates are refused `422 invalid_surface_template`.
+- A template declares typed slots (`integer`, `number`, `boolean`, `string`, `enum`) and
+  components bound with `{"@path": "/<slot>"}`; a Button's `action.event.name` is the action
+  the visitor can send back. The deployed website jobs carry `contact_card` (slots `name`,
+  `email`, `company`; action `contact_request` with context paths `/name`, `/email`,
+  `/company`).
+- A successful call validates `params` against the slots, persists the surface before
+  publishing, and publishes one `kind:"surface"` frame on the conversation's own stream.
+  Refusals publish and store nothing: `unknown_template` (key not in the job's templates for
+  the release the turn runs), `invalid_input` (missing/empty `template`, non-object `params`,
+  or a slot type/bound/enum/missing violation), `unsupported_channel` (the conversation is
+  not a web chat or staff test chat).
+
+**Action POST.** A rendered Button posts the action to `POST /api/webchat/messages` with the
+session bearer (`Authorization: Bearer <session_token>`) and an allowed `Origin`:
+
+```json
+{
+  "widget_key": "<site widget key>",
+  "visitor_id": "<visitor_id>",
+  "message_id": "<unique message id>",
+  "conversation_id": "<conversation_id>",
+  "token": "<conversation_token>",
+  "messages": [],
+  "action": {
+    "surfaceId": "contact_card",
+    "name": "contact_request",
+    "sourceComponentId": "submit",
+    "context": {"name": "Ada", "email": "ada@example.com", "company": "Acme"},
+    "timestamp": "2026-12-17T00:00:00.000Z"
+  }
+}
+```
+
+- `messages: []` is sent for an action-only click (`action` supplies the turn; optional
+  `stream: true` asks for SSE answer frames, otherwise JSON). `userMessage` (at most 500
+  characters, no control characters) is accepted and ignored by the turn text.
+- The edge validates the action against the surfaces **this conversation** stored: the
+  `surfaceId` must belong to the conversation; `name` must be declared by one of its
+  components; when `sourceComponentId` is present it must be the component that declares that
+  event; `context` must be an object whose serialised size is at most 4096 bytes;
+  `surfaceId`/`sourceComponentId` are at most 128 characters, `name`/`timestamp` at most
+  64/128 characters, with no control characters; unknown keys are refused.
+- Refusals are `400` and open no turn: `unknown_surface_action` (surface not stored for this
+  conversation, including another conversation's surface; event not declared;
+  `sourceComponentId` not the declaring component) and `a2ui_action_malformed` (the `action`
+  field is present but malformed in shape, ids, keys, control characters or context size). A
+  present-but-wrong action never degrades into a text turn; the widget clears its rendered
+  surfaces on either code.
+- An accepted action becomes the turn's text as typed data:
+  `A2UI user action:\n{"surfaceId":…,"name":…,"sourceComponentId":…,"context":{…}}` (the model
+  reads JSON, not markup) and answers through the normal turn path.
+
+**Replay and history.** Stored surfaces live in `conversation_surface` (migration 0270), one
+row per (conversation, `surfaceId`) holding the cumulative envelopes, base first; the row is
+written before the frame is published (`deleteSurface` removes it; re-showing upserts the
+base). On `GET /api/webchat/conversations/{id}/events` the edge replays each stored non-empty
+surface (envelope list at most 64 KiB) before live frames as a `message` frame with stable
+`id: "srf_<surfaceId>"`, `kind: "surface"`, empty `text` and `surface: [...]`; the widget
+applies it in place by `surfaceId`. Text-delivery replay honours `Last-Event-ID` /
+`last_event_id`: with a `msg/<id>` cursor core replays stored deliveries after it; when the
+last frame was a surface (not a `msg/` cursor) the newest deliveries replay and the client
+dedupes. `GET .../messages?token=&after_ms=` returns stored messages (`role`, `text`,
+`at_ms`, `attachments`), not surfaces — a reload paints surfaces from the events-stream
+replay. (The staff console's `GET /api/jobs/{job}/conversations/{id}` also returns the stored
+`surfaces[]`.)
+
+**AG-UI.** `POST /api/webchat/conversations/{id}/agui?token=<conversation_token>` (session
+bearer as header or `?session=`) runs the same turn pipeline and answers an SSE stream whose
+every `data:` frame is one AG-UI event JSON object (the event type is the JSON `type`, not the
+SSE event name). Request body: `{threadId: "<conversation_id>", runId?,
+messages: [{role, text}], a2uiAction?}`; `threadId` must equal the conversation id (`400
+thread_mismatch` otherwise), and `a2uiAction` is validated like the action POST. Event order:
+`RUN_STARTED`, `STATE_SNAPSHOT`, one `ACTIVITY_SNAPSHOT` per stored surface
+(`activityType: "a2ui-surface"`, `messageId: "a2ui-surface-<thread>-<surfaceId>"`,
+`content: {"a2ui_operations": [...]}` with `replace: true`), the answer's
+`TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT` / `TEXT_MESSAGE_END` (absent when the turn
+produced no text), and exactly one terminal event last: `RUN_FINISHED`. The event builder
+encodes a failed run as `RUN_ERROR {message: "assistant_unavailable", code}` as the sole
+terminal event instead (never both); a turn that cannot be opened refuses before the stream
+starts with an HTTP error. The route answers CORS preflight (`OPTIONS`, `204` with
+`Access-Control-Allow-Origin` and `authorization` allowed).
+
 ## 3. Configuration that must be right
 
 ### Agent platform job design
 
-Changes follow draft → release cut → apply. All three tenants currently run
-the release reported by `GET /api/jobs/website_chat` (last measured `cfg-2026-12-17.2`).
+Changes follow draft → release cut → apply. All three tenants run the release
+reported by `GET /api/jobs/website_chat`; read the current cut id per tenant before
+comparing or reporting it, never from a copied value.
 
 - **Tool operations (MCP builtin):** tenant template `platform_mcp@3`, system
   `platform_mcp_prod`.
@@ -101,11 +229,14 @@ the release reported by `GET /api/jobs/website_chat` (last measured `cfg-2026-12
     `crm_link_contact_company`, `ebook_request`, `early_access_request`.
   - raisemytickets.com / merqi.nl (3): `crm_capture_lead`, `crm_add_note`,
     `crm_link_contact_company`.
-- **Job layers:** `job/website_chat_agent@v14` (nonagentic.ai),
-  `job/rmt_web_agent@v7` (raisemytickets.com), `job/merqi_web_agent@v6`
-  (merqi.nl). Selected departments: `industry_dept/it_services/website_assistant@v19`,
-  `industry_dept/it_services/rmt_web@v3`,
-  `industry_dept/it_services/merqi_web@v3`.
+- **Job layers:** each job pins a job-layer tag and its selected department layer
+  (the job-layer families are `job/website_chat_agent` for nonagentic.ai,
+  `job/rmt_web_agent` for raisemytickets.com and `job/merqi_web_agent` for merqi.nl;
+  the selected departments are `industry_dept/it_services/website_assistant`,
+  `industry_dept/it_services/rmt_web` and `industry_dept/it_services/merqi_web`).
+  Version numbers move on every clean cut/apply — read the exact `template` and
+  `pins` from `GET /api/jobs/website_chat` (and the release snapshot) instead of
+  copying a version from this runbook.
 - **Attribution and export:** attribution columns are migration `0283`;
   per-tenant Conveyor export bearers are configured in
   `CONVERSATION_EXPORT_CONVEYOR_TOKENS` (JSON map keyed by conveyor tenant UUID).
@@ -113,12 +244,17 @@ the release reported by `GET /api/jobs/website_chat` (last measured `cfg-2026-12
   channel `chat`, areas `faq` + `handover`.
 - **Context spaces:** `site_actions` for commercial enquiries/contact replies;
   `handover` for explicit human or non-commercial support.
-- **Surface template overlay:** `contact_card`; key regex
-  `^[a-z][a-z0-9_]{0,63}$`. Its button action is `contact_request` with context
+- **Surface templates:** per-job overlay object `surface_template`, key regex
+  `^[a-z][a-z0-9_]{0,63}$`, validated against the Basic Catalog
+  (`422 invalid_surface_template`) and managed through
+  `GET/PUT/DELETE /api/jobs/website_chat/surface-templates`. The deployed website
+  jobs carry `contact_card`; its button action is `contact_request` with context
   paths `{"name":{"@path":"/name"},"email":{"@path":"/email"},"company":{"@path":"/company"}}`;
-  the public widget renders the card (Card/Column/Text/Button, Basic Catalog subset) and posts
-  the action as the next turn. The instructions tell the model to show it once real details
-  are given and to capture the lead on the click.
+  `surface.show` renders it and the public widget renders the card
+  (Card/Column/Text/Button, Basic Catalog subset) and posts the action as the next
+  turn. The instructions tell the model to show it once real details are given and
+  to capture the lead on the click. Full contract: §2 "A2UI surfaces, actions and
+  AG-UI".
 - **Widget surface, locale and disclosure:** `webchat_surface.js` is served concatenated into
   `widget.js`; surfaces replay on connect with stable `srf_<surfaceId>` frame ids; the widget
   reads `<html lang>`/`data-lang` for locale/RTL, renders an AI-assistant disclosure
@@ -126,8 +262,11 @@ the release reported by `GET /api/jobs/website_chat` (last measured `cfg-2026-12
   and opens on `[data-open-chat]` / `.cb-open` clicks. The widget ships 10 locales —
   `en, nl, de, fr, es, pl, ar, he, zh, ru` — and renders `ar`/`he` right-to-left; the platform
   job-language vocabulary (`routes/release/settings.rs` `LANGUAGES`, web `LANGUAGE_LABEL`)
-  supports the same 10.
-- **Suggestions:** each binding's `display.suggestions` carries four opening questions.
+  supports the same 10. The admin console's AG-UI consumer
+  (`web/src/lib/surfaces/agui.ts` and `AguiRun.svelte`) parses the same AG-UI run events
+  (`ACTIVITY_SNAPSHOT` `a2ui-surface`, `TEXT_MESSAGE_*`, `RUN_ERROR`, `RUN_FINISHED`) and
+  renders replayed surfaces with the shared DOM-safe renderer.
+- **Suggestions:** each binding's `display.suggestions` carries up to four opening questions.
 
 ### Provider binding (gates)
 
@@ -228,8 +367,12 @@ agents with **HTTP 403 error code 1010**. Always send a browser `User-Agent`.
    ```
 
    Stream live frames on `GET /api/webchat/conversations/<conversation_id>/events?token=<conversation_token>`
-   (with `Authorization: Bearer <session_token>` or `?session=<session_token>`); AG-UI runs use
-   `POST /api/webchat/conversations/<conversation_id>/agui` with the same conversation token and session proof.
+   (with `Authorization: Bearer <session_token>` or `?session=<session_token>`); stored surfaces replay
+   first as `kind:"surface"` frames (`srf_<surfaceId>`). AG-UI runs use
+   `POST /api/webchat/conversations/<conversation_id>/agui?token=<conversation_token>` with the same
+   session proof, body `{"threadId":"<conversation_id>","messages":[{"role":"user","text":"<message>"}]}`,
+   and replay surfaces as `ACTIVITY_SNAPSHOT` events before the text; see §2 for the full frame, action
+   and refusal contract.
 
 ### 4.2 Agent platform reads
 
@@ -259,7 +402,7 @@ api /api/providers
 api /api/jobs/website_chat/channel-bindings
 ```
 
-Confirm the live state per tenant: the current release (`GET /api/jobs/website_chat`; last measured `cfg-2026-12-17.2`), one
+Confirm the live state per tenant: the current release (`GET /api/jobs/website_chat`), one
 active `web_chat` prod binding with that site's widget key and allowed origins,
 `own-operations` adds the five operations on nonagentic.ai (incl `early_access_request`)
 or the three CRM operations on raisemytickets.com / merqi.nl, the target selection is
@@ -290,8 +433,8 @@ provider bound with model `laya-english`.
      -H "X-Active-Tenant-Id: ${TENANT}"
    ```
 
-   The expected current release for the three website tenants is
-   read from `GET /api/jobs/website_chat` after the cut/apply (last measured `cfg-2026-12-17.2`).
+   The expected current release for the three website tenants is what
+   `GET /api/jobs/website_chat` reports after the cut/apply.
 
 #### Resolving a queued handover item
 
@@ -346,6 +489,9 @@ must not be handed over.
 | Handover recorded no CRM card | Job not mapped in `conversation_export_target`, or MCP `crm_record_handover` failed | Check the mapping row, MCP logs and the target board for `source=website_chat_handover`; failures are logged and never block the customer turn |
 | GCREDS hands over ordinary sales wording | Rule override missing or gates provider unbound on that tenant | Check `GET /api/jobs/website_chat/gates` (GCREDS enabled, `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}`) and `GET /api/providers` (gates use bound to Laya `laya-english`) |
 | `unknown_template` from `surface.show` | Template not in the release snapshot the job runs, or wrong key form | Use `contact_card`; hyphenated keys fail `valid_key`. `surface.show needs a template key` means the `template` input was missing |
+| `400 unknown_surface_action` on a card click | Surface not stored for this conversation (another conversation's surface), event name not declared, or `sourceComponentId` not the declaring component | Use the action the template's Button declared and the conversation's own token; ask the widget to re-render (it clears stale surfaces on this code) |
+| `400 a2ui_action_malformed` on a card click | Action shape/ids/keys/context size wrong (context >4096 bytes, unknown keys, control characters, missing `surfaceId`/`name`) | Send `action` with only `surfaceId`, `name`, `sourceComponentId?`, `context?`, `timestamp?`, `userMessage?`; keep `context` ≤ 4096 bytes |
+| AG-UI `400 thread_mismatch` | `threadId` is not the conversation id in the URL/token | Set `threadId` to the conversation id named by the token |
 | Stale template version or sibling departments in a job's pins | Old contaminated tag stack or job pointer | Tag the job layer on the cleaned hierarchy stack and cut/apply with `adopt_pins` for the job layer; the adoption reconciles pins and apply updates `template_layer`/`template_version` |
 | HTTP 403 with Cloudflare code 1010 | Default script `User-Agent` | Retry with a browser `User-Agent` |
 
@@ -363,9 +509,14 @@ must not be handed over.
 
 ## 7. Links
 
-- Agent repo: website-assistant follow-up PR for `stack_for`, creation/adoption pin
-  reconciliation and template-pointer updates.
-- `nonagenticai_mcp_server`: MCP builtin carebus capture/handover tools.
+- Agent repo: A2UI/AG-UI implementation (`crates/agent-api/src/interaction/{a2ui,agui,surface_template}.rs`,
+  `crates/agent-api/src/runtime/runner/surface.rs`, `crates/agent-api/src/conversations/webchat_stream.rs`),
+  public widget (`crates/agent-api/src/channels/webchat_surface.js`,
+  `webchat_widget.js`) and the console AG-UI consumer (`web/src/lib/surfaces/{agui.ts,AguiRun.svelte}`).
+- Program docs: [web-presence/website-assistant.md](../plans/web-presence/website-assistant.md),
+  [web-presence/wave1-site-channel.md](../plans/web-presence/wave1-site-channel.md),
+  [web-presence/README.md](../plans/web-presence/README.md).
+- `nonagenticai_mcp_server`: MCP builtin website CRM capture/handover tools.
 - `gitops-production`: per-tenant MCP config (`CONVEYOR_CRM_TENANTS`,
   `CONVERSATION_EXPORT_CONVEYOR_TOKENS`) and agent/edge admission.
 - `conveyor`: three website CRM boards with attribution custom fields.
