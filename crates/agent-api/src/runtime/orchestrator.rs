@@ -2077,15 +2077,9 @@ impl<P: ProcedureSource> Orchestrator<P> {
             &crate::conversations::state::load(&mut tx, &req.conversation_id).await?,
         );
         let text = assistant_turn::customer_text(&mut tx, req).await?;
-        // the web chat turn's resolved locale (None on every other channel): the assistant prompt replies in it
-        let locale: Option<String> = sqlx::query_scalar(
-            "SELECT locale FROM web_chat_session \
-              WHERE conversation_id = $1 AND locale IS NOT NULL \
-              ORDER BY created_at LIMIT 1",
-        )
-        .bind(&req.conversation_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        // the turn's resolved locale: a web chat session's locale, else the interaction seam's `locale` state
+        // (None when neither names one): the assistant prompt selects that language's variant layers and replies in it
+        let locale = crate::conversations::state::locale(&mut tx, &req.conversation_id).await?;
         let audience: String = sqlx::query_scalar("SELECT audience FROM jobs WHERE id = $1")
             .bind(job.id)
             .fetch_optional(&mut *tx)
@@ -2221,11 +2215,12 @@ impl<P: ProcedureSource> Orchestrator<P> {
         }
         // D108 (KH T5): the one system message from the case's design layers, for the conversation's channel; an
         // opted-in API key caller adds its own `[caller]` section
-        let prompt = super::prompt::assemble_with_caller(
+        let prompt = super::prompt::assemble_with_caller_locale(
             &design.as_ref().into(),
             conv.as_ref().map(|c| c.channel.as_str()),
             None,
             caller.as_deref(),
+            locale.as_deref(),
         )
         .with_locale(locale.as_deref());
         // the round's markers: kept with the loop state (the test-env trace) and, at round 0, on a `state` event

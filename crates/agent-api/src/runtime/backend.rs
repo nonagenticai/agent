@@ -652,6 +652,7 @@ pub async fn runtime_turn(
         record_caller_instructions(&mut tx, &conv.id, req).await?;
     }
     record_callback(&mut tx, &scope, &conv.id, req.id).await?;
+    record_locale(&mut tx, &scope, &conv.id, req).await?;
     tx.commit().await?;
     let outcome = match seen {
         Some((message_id, at_ms)) => rt.reply_after(&scope, &conv.id, at_ms, message_id).await?,
@@ -708,6 +709,45 @@ async fn record_callback(
         .await?;
     }
     Ok(())
+}
+
+/// The request's `locale` (a validated language tag) becomes the conversation's reserved `locale` state: prompt
+/// assembly reads it to select the job's language-variant instruction layers and the reply-language directive on
+/// non-webchat channels. The latest turn wins; a request without one clears a stale value so it cannot leak into a
+/// later turn of the same conversation.
+async fn record_locale(
+    tx: &mut PgConnection,
+    scope: &JobScope,
+    conversation_id: &str,
+    req: &InteractionRequest,
+) -> ApiResult<()> {
+    match req
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        Some(locale) => {
+            conv_state::put_value(
+                &mut *tx,
+                conversation_id,
+                conv_state::LOCALE,
+                locale,
+                "interaction",
+                None,
+            )
+            .await
+        }
+        None => {
+            sqlx::query("DELETE FROM conversation_state WHERE conversation_id = $1 AND job_id = $2 AND key = $3")
+                .bind(conversation_id)
+                .bind(scope.job_id)
+                .bind(conv_state::LOCALE)
+                .execute(&mut *tx)
+                .await?;
+            Ok(())
+        }
+    }
 }
 
 /// The API key behind a `system` party `api:<key id>` of this job, as the conversation's `caller`, `caller_label` and

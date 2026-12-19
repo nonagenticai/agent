@@ -402,6 +402,19 @@ pub fn assemble_with_caller(
     passages: Option<&[Passage]>,
     caller: Option<&str>,
 ) -> SystemMessage {
+    assemble_with_caller_locale(snapshot, channel, passages, caller, None)
+}
+
+/// [`assemble_with_caller`], narrowed to the turn's resolved `locale`: a slot that has
+/// `job/<job>/language=<tag>` variant layers uses the variant for that language (falling back to `en`, then the
+/// neutral text). With no locale, or no variant sections, the assembled message is byte-for-byte unchanged.
+pub fn assemble_with_caller_locale(
+    snapshot: &Snapshot<'_>,
+    channel: Option<&str>,
+    passages: Option<&[Passage]>,
+    caller: Option<&str>,
+    locale: Option<&str>,
+) -> SystemMessage {
     // D8: tenants refine tone / escalation / format only; a refined slot leaves the template's sections out
     let refined: BTreeMap<&str, &Refinement> = snapshot
         .refinements
@@ -420,7 +433,7 @@ pub fn assemble_with_caller(
     let mut groups: Vec<Group> = Vec::new();
     for slot in slots {
         let n = slot_index(&slot.key);
-        for s in slot.view(channel) {
+        for s in slot.view_localized(channel, locale) {
             let text = s.text.trim();
             if text.is_empty() {
                 continue;
@@ -563,7 +576,63 @@ mod tests {
                 .join("\n\n"),
             sections,
             channel_replaces: Vec::new(),
+            language_replaces: Vec::new(),
         }
+    }
+
+    fn sec_lang(layer: &str, tag: Option<&str>, text: &str, language: &str) -> InstructionSection {
+        InstructionSection {
+            layer: layer.to_owned(),
+            tag: tag.map(str::to_owned),
+            text: text.to_owned(),
+            language: Some(language.to_owned()),
+            channel: None,
+        }
+    }
+
+    #[test]
+    fn assemble_localized_picks_the_turn_language_variant_and_keeps_no_locale_unchanged() {
+        let mut identity = slot(
+            "identity",
+            vec![
+                sec("job/coach", Some("job/coach@v1"), "You are a coach."),
+                sec_lang(
+                    "job/coach/language=en",
+                    Some("job/coach@v1"),
+                    "You are a coach (EN).",
+                    "en",
+                ),
+                sec_lang(
+                    "job/coach/language=nl",
+                    Some("job/coach@v1"),
+                    "Je bent een coach (NL).",
+                    "nl",
+                ),
+            ],
+        );
+        identity.language_replaces = vec!["en".into(), "nl".into()];
+        let set = [identity];
+        let case = CaseDesign::Live {
+            release_id: Some("cfg-1".into()),
+        };
+        let sel = selection(&[CS]);
+        let snap = Snapshot {
+            case: &case,
+            selection: &sel,
+            instructions: &set,
+            refinements: &[],
+            template_errors: &[],
+        };
+        let nl = assemble_with_caller_locale(&snap, None, None, None, Some("nl")).content();
+        assert!(nl.contains("Je bent een coach (NL)."), "{nl}");
+        assert!(!nl.contains("You are a coach"), "{nl}");
+        let fr = assemble_with_caller_locale(&snap, None, None, None, Some("fr")).content();
+        assert!(fr.contains("You are a coach (EN)."), "{fr}");
+        assert!(!fr.contains("(NL)"), "{fr}");
+        // Without a locale the prompt keeps every section, byte-for-byte as before.
+        let plain = assemble(&snap, None, None).content();
+        assert!(plain.contains("You are a coach."), "{plain}");
+        assert!(plain.contains("(EN)") && plain.contains("(NL)"), "{plain}");
     }
 
     fn selection(depts: &[&str]) -> Selection {

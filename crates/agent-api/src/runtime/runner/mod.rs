@@ -1095,15 +1095,8 @@ impl Runner {
                 }
                 None => None,
             };
-            // the web chat turn's resolved locale (None on every other channel)
-            let locale: Option<String> = sqlx::query_scalar(
-                "SELECT locale FROM web_chat_session \
-                  WHERE conversation_id = $1 AND locale IS NOT NULL \
-                  ORDER BY created_at LIMIT 1",
-            )
-            .bind(&call.conversation_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+            // the turn's resolved locale: a web chat session's locale, else the interaction seam's state
+            let locale = crate::conversations::state::locale(&mut tx, &call.conversation_id).await?;
             tx.commit().await?;
             anyhow::Ok((conv, text, locale))
         }

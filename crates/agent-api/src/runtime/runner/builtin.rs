@@ -437,9 +437,10 @@ pub fn answer_body_for_locale(
     passages: &[Passage],
     locale: Option<&str>,
 ) -> Value {
-    let system = prompt::assemble(&design.into(), channel, Some(passages))
-        .with_task("answer", citations::ANSWER_TASK)
-        .with_locale(locale);
+    let system =
+        prompt::assemble_with_caller_locale(&design.into(), channel, Some(passages), None, locale)
+            .with_task("answer", citations::ANSWER_TASK)
+            .with_locale(locale);
     json!({
         "model": model,
         "messages": [system.message(), {"role": "user", "content": question}],
