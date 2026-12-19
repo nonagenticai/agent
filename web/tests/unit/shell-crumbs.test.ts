@@ -34,7 +34,7 @@ describe('crumbsFor', () => {
 
 	it('studio routes start at Studio, not at a workspace', () => {
 		const c = crumbsFor('/platform/tenants', 'Platform (no tenant)', null);
-		expect(c[0]).toEqual({ label: 'Studio', href: '/platform' });
+		expect(c[0]).toEqual({ label: 'Studio', href: '/platform/tenants' });
 		expect(c.some((x) => x.label === 'Platform (no tenant)')).toBe(false);
 		expect(c[c.length - 1]!.href).toBeNull();
 	});

@@ -17,6 +17,7 @@ describe('registry', () => {
 			'Platform knowledge', // PK T9: tenant platform exclusions
 			'Providers',
 			'Connector templates',
+			'Identity procedures',
 		]);
 	});
 });

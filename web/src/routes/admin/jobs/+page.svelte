@@ -196,6 +196,98 @@
 		await res.refresh();
 	}
 
+	// ---- Repoint (never-released jobs) and Archive (soft-retire) — tenant_admin only ----
+	let repointOpen = $state(false);
+	let repointRow = $state<JobBoardRow | null>(null);
+	let repointTemplates = $state<JobTemplateCatalogEntry[]>([]);
+	let repointProfile = $state<TenantProfile | null>(null);
+	let repointPick = $state('');
+	let repointConfirm = $state('');
+	let repointLoading = $state(false);
+	let repointBusy = $state(false);
+	let repointLoadErr = $state('');
+	let repointErr = $state<{ code: string; message: string } | null>(null);
+	const repointChosen = $derived(repointTemplates.find((t) => t.template === repointPick));
+	const companyIndustry = $derived(repointProfile?.industry ?? '');
+	/** Repointing the company's only job to another industry moves the company; the server asks for confirm_industry. */
+	const repointMovesIndustry = $derived(
+		!!repointChosen &&
+			companyIndustry !== '' &&
+			companyIndustry !== 'unassigned' &&
+			repointChosen.industry !== companyIndustry,
+	);
+	const neverReleased = (r: JobBoardRow) => !r.job.current_release && !r.last_release_at;
+
+	async function openRepoint(r: JobBoardRow) {
+		repointRow = r;
+		repointOpen = true;
+		repointPick = '';
+		repointConfirm = '';
+		repointErr = null;
+		repointLoadErr = '';
+		repointLoading = true;
+		try {
+			[repointTemplates, repointProfile] = await Promise.all([
+				api().jobTemplateOptions(),
+				api().tenantProfile(),
+			]);
+			repointPick = repointTemplates[0]?.template ?? '';
+		} catch (e) {
+			repointLoadErr = (e as Error).message;
+		}
+		repointLoading = false;
+	}
+
+	async function repoint() {
+		if (!repointRow || !repointChosen) return;
+		repointBusy = true;
+		repointErr = null;
+		try {
+			await api().repointJob(repointRow.job.key, {
+				template: repointChosen.template,
+				...(repointMovesIndustry ? { confirm_industry: repointConfirm.trim() } : {}),
+			});
+			toast(`Job ${repointRow.job.key} repointed to ${repointChosen.template}.`);
+			repointOpen = false;
+			await switchTenant(app.activeTenant);
+			await res.refresh();
+		} catch (e) {
+			repointErr =
+				e instanceof ApiError ? { code: e.code, message: e.message } : { code: 'error', message: String(e) };
+		}
+		repointBusy = false;
+	}
+
+	let archiveOpen = $state(false);
+	let archiveRow = $state<JobBoardRow | null>(null);
+	let archiveConfirm = $state('');
+	let archiveBusy = $state(false);
+	let archiveErr = $state<{ code: string; message: string } | null>(null);
+
+	function openArchive(r: JobBoardRow) {
+		archiveRow = r;
+		archiveOpen = true;
+		archiveConfirm = '';
+		archiveErr = null;
+	}
+
+	async function archive() {
+		if (!archiveRow) return;
+		archiveBusy = true;
+		archiveErr = null;
+		try {
+			await api().archiveJob(archiveRow.job.key, { confirm_key: archiveConfirm.trim() });
+			toast(`Job ${archiveRow.job.key} archived.`);
+			archiveOpen = false;
+			await switchTenant(app.activeTenant);
+			await res.refresh();
+		} catch (e) {
+			archiveErr =
+				e instanceof ApiError ? { code: e.code, message: e.message } : { code: 'error', message: String(e) };
+		}
+		archiveBusy = false;
+	}
+
 	const stageIndex = (r: JobBoardRow) => STAGES.findIndex((s) => s.key === jobStage(r));
 	const STAGE_VARIANT = { draft: 'muted', ready: 'accent', released: 'warn', serving: 'ok' } as const;
 	/** D59/D60 names of the selection keys; a region selects its sub-layers (D111), it is not a placeholder. */
@@ -262,7 +354,17 @@
 								</span>
 							{/if}
 						</div>
-						<Chip text={STAGES[si]!.label.toLowerCase()} variant={STAGE_VARIANT[stage]} />
+						<div class="t1-head-side">
+							<Chip text={STAGES[si]!.label.toLowerCase()} variant={STAGE_VARIANT[stage]} />
+							{#if sa}
+								<div class="t1-manage" data-testid="job-actions">
+									{#if neverReleased(r)}
+										<button class="btn sm" type="button" onclick={() => openRepoint(r)}> Repoint… </button>
+									{/if}
+									<button class="btn sm" type="button" onclick={() => openArchive(r)}>Archive…</button>
+								</div>
+							{/if}
+						</div>
 					</header>
 
 					<ol class="t1-track" aria-label={`Lifecycle of ${r.job.label}`}>
@@ -691,6 +793,139 @@
 	{/if}
 </Drawer>
 
+<Drawer bind:open={repointOpen} title="Repoint job">
+	{#snippet sub()}
+		{#if repointRow}
+			<span>{repointRow.job.label} · <span class="mono">{repointRow.job.key}</span></span>
+		{/if}
+	{/snippet}
+	{#if repointRow}
+		<div class="stack" data-testid="repoint-job">
+			<Callout kind="info" title="Only a job that has never released can be repointed">
+				<span>
+					Repointing moves the job's template pins, template pointer and selection to the chosen tag and
+					retakes the baseline. Unpublished draft changes, a release cut in progress or an existing release
+					must be cleared first.
+				</span>
+			</Callout>
+			{#if repointLoading}
+				<p class="muted">Loading templates…</p>
+			{:else if repointLoadErr}
+				<Callout kind="err" title="Templates unavailable"><span>{repointLoadErr}</span></Callout>
+			{:else}
+				<label class="field">
+					<span class="label">Template</span>
+					<Select
+						class="input"
+						bind:value={repointPick}
+						testid="repoint-template-select"
+						options={repointTemplates.map((t) => t.template)}
+						labelOf={(k) => {
+							const t = repointTemplates.find((x) => x.template === k);
+							return t ? `${t.recommended ? '★ ' : ''}${t.label} — ${t.template}` : k;
+						}}
+					/>
+				</label>
+				{#if repointChosen}
+					<p class="muted" data-testid="repoint-template-description">
+						{repointChosen.description ?? ''}
+						{#if repointChosen.recommended}<Chip text="Recommended for your company" variant="ok" />{/if}
+					</p>
+					<p class="muted small">
+						New tag <span class="mono">{repointChosen.template}</span> · industry
+						<span class="mono">{repointChosen.industry}</span>
+					</p>
+				{/if}
+				{#if repointMovesIndustry}
+					<Callout kind="gap" title="This moves the company's industry">
+						<span data-testid="repoint-industry-warning">
+							This is the company's only job: repointing it to {repointChosen?.industry} moves the company's industry
+							from {companyIndustry}. Type the new industry to confirm.
+						</span>
+					</Callout>
+					<label class="field">
+						<span class="label">Confirm industry</span>
+						<input
+							class="input mono"
+							bind:value={repointConfirm}
+							placeholder={repointChosen?.industry ?? ''}
+							data-testid="repoint-confirm-industry"
+						/>
+					</label>
+				{/if}
+				{#if repointErr}
+					<Callout kind="err" title="Job not repointed">
+						<span data-testid="repoint-error">
+							<span class="mono">{repointErr.code}</span> — {repointErr.message}
+						</span>
+					</Callout>
+				{/if}
+				<div class="actions">
+					<button class="btn" type="button" onclick={() => (repointOpen = false)}>Cancel</button>
+					<button
+						class="btn primary"
+						type="button"
+						data-testid="repoint-submit"
+						disabled={repointBusy ||
+							!repointChosen ||
+							(repointMovesIndustry && repointConfirm.trim() !== (repointChosen?.industry ?? ''))}
+						onclick={repoint}
+					>
+						{repointBusy ? 'Repointing…' : 'Repoint job'}
+					</button>
+				</div>
+			{/if}
+		</div>
+	{/if}
+</Drawer>
+
+<Drawer bind:open={archiveOpen} title="Archive job">
+	{#snippet sub()}
+		{#if archiveRow}
+			<span>{archiveRow.job.label} · <span class="mono">{archiveRow.job.key}</span></span>
+		{/if}
+	{/snippet}
+	{#if archiveRow}
+		<div class="stack" data-testid="archive-job">
+			<Callout kind="gap" title="Archiving is permanent">
+				<span data-testid="archive-consequences">
+					The job and its history stay for the record, but nothing will see it again: it disappears from
+					listings and every job route (404), and its runtime scopes, connector bindings, API keys and new
+					cuts stop. A queued or running release cut is failed. This cannot be undone.
+				</span>
+			</Callout>
+			<label class="field">
+				<span class="label">Type <span class="mono">{archiveRow.job.key}</span> to confirm</span>
+				<input
+					class="input mono"
+					bind:value={archiveConfirm}
+					placeholder={archiveRow.job.key}
+					data-testid="archive-confirm-key"
+				/>
+			</label>
+			{#if archiveErr}
+				<Callout kind="err" title="Job not archived">
+					<span data-testid="archive-error">
+						<span class="mono">{archiveErr.code}</span> — {archiveErr.message}
+					</span>
+				</Callout>
+			{/if}
+			<div class="actions">
+				<button class="btn" type="button" onclick={() => (archiveOpen = false)}>Cancel</button>
+				<button
+					class="btn primary"
+					type="button"
+					data-testid="archive-submit"
+					disabled={archiveBusy || archiveConfirm.trim() !== archiveRow.job.key}
+					onclick={archive}
+				>
+					{archiveBusy ? 'Archiving…' : 'Archive job'}
+				</button>
+			</div>
+		</div>
+	{/if}
+</Drawer>
+
 <style>
 	.warn-text {
 		color: var(--warn);
@@ -732,6 +967,18 @@
 	.t1-head h2 {
 		margin: 0;
 		font-size: 18px;
+	}
+	.t1-head-side {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 8px;
+	}
+	.t1-manage {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		justify-content: flex-end;
 	}
 	.t1-key {
 		color: var(--muted);

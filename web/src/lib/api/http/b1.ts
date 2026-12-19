@@ -123,6 +123,17 @@ export function httpB1(req: Req): Pick<Api, B1Method> {
 			req<R<'saveJobStaff'>>('PUT', `/api/jobs/${seg(job)}/staff`, { body: input }),
 		requestTemplateUpgrade: (job) =>
 			req<R<'requestTemplateUpgrade'>>('POST', `/api/jobs/${seg(job)}/upgrade-request`),
+		repointJob: (job, input) =>
+			req<R<'repointJob'>>('POST', `/api/jobs/${seg(job)}/repoint`, {
+				body: {
+					template: input.template,
+					...(input.confirm_industry ? { confirm_industry: input.confirm_industry } : {}),
+				},
+			}),
+		archiveJob: (job, input) =>
+			req<R<'archiveJob'>>('POST', `/api/jobs/${seg(job)}/archive`, {
+				body: { confirm_key: input.confirm_key },
+			}),
 		inviteUser: (input) => req<R<'inviteUser'>>('POST', '/api/tenant/invites', { body: input }),
 		addUserBySub: ({ sub, roles }) =>
 			req<R<'addUserBySub'>>('PUT', `/api/tenant/users/${seg(sub)}`, { body: { roles } }),
