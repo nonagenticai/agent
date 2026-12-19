@@ -39,6 +39,21 @@ export interface SurfaceState {
 	dataModel: Record<string, unknown>;
 }
 
+/** Reserved object keys are never surface ids, component ids or data keys from untrusted envelope JSON. */
+function safeKey(key: string): boolean {
+	return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
+function ownValue<T>(map: Record<string, T>, key: string): T | undefined {
+	return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
+function mergeSafe(target: Record<string, unknown>, source: JsonObject): void {
+	for (const [key, value] of Object.entries(source)) {
+		if (safeKey(key)) target[key] = value;
+	}
+}
+
 /** The surface id an A2UI envelope list names (for a stable frame id when a frame carries none). */
 export function surfaceIdFromEnvelopes(envelopes: unknown[]): string {
 	for (const entry of envelopes) {
@@ -66,7 +81,7 @@ export function applySurfaceEnvelopes(surfaces: Record<string, SurfaceState>, en
 		if (isObject(entry.createSurface)) {
 			const created = entry.createSurface;
 			const sid = typeof created.surfaceId === 'string' ? created.surfaceId : '';
-			if (!sid) continue;
+			if (!sid || !safeKey(sid)) continue;
 			const idx = indexComponents(created.components);
 			const data = created.dataModel != null ? created.dataModel : created.data;
 			let model: Record<string, unknown> = {};
@@ -82,30 +97,30 @@ export function applySurfaceEnvelopes(surfaces: Record<string, SurfaceState>, en
 		} else if (isObject(entry.updateComponents)) {
 			const upd = entry.updateComponents;
 			const sid = typeof upd.surfaceId === 'string' ? upd.surfaceId : '';
-			const target = surfaces[sid];
+			const target = ownValue(surfaces, sid);
 			if (!target) continue;
 			const next = indexComponents(upd.components);
 			for (const [cid, component] of Object.entries(next.components)) {
-				target.components[cid] = component;
+				if (safeKey(cid)) target.components[cid] = component;
 			}
 			changed = true;
 		} else if (isObject(entry.updateDataModel)) {
 			const dm = entry.updateDataModel;
 			const sid = typeof dm.surfaceId === 'string' ? dm.surfaceId : '';
-			const target = surfaces[sid];
+			const target = ownValue(surfaces, sid);
 			if (!target) continue;
 			if (typeof dm.path === 'string' && dm.path) {
 				setPointer(target.dataModel, dm.path, dm.value);
 			} else if (isObject(dm.data)) {
-				Object.assign(target.dataModel, dm.data);
+				mergeSafe(target.dataModel, dm.data);
 			} else if (isObject(dm.value)) {
-				Object.assign(target.dataModel, dm.value);
+				mergeSafe(target.dataModel, dm.value);
 			}
 			changed = true;
 		} else if (isObject(entry.deleteSurface)) {
 			const del = entry.deleteSurface;
 			const sid = typeof del.surfaceId === 'string' ? del.surfaceId : '';
-			if (sid && surfaces[sid]) {
+			if (sid && ownValue(surfaces, sid)) {
 				delete surfaces[sid];
 				changed = true;
 			}
@@ -139,9 +154,9 @@ export function renderSurface(
 	const tabsState: Record<string, number> = {};
 
 	const renderComponent = (rawId: unknown, depth: number): HTMLElement | null => {
-		if (typeof rawId !== 'string' || !rawId) return null;
+		if (typeof rawId !== 'string' || !rawId || !safeKey(rawId)) return null;
 		if (seen.has(rawId) || depth > 24) return null;
-		const component = indexed.components[rawId];
+		const component = ownValue(indexed.components, rawId);
 		if (!component) return null;
 		seen.add(rawId);
 		try {

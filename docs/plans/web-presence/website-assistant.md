@@ -52,8 +52,9 @@ website widget (site origin + public widget key)
 | `https://raisemytickets.com` | `01a27d9d-ef20-7585-8e01-49964ab2d32d` | `01a27d9f-3981-77e5-ba7c-9d366641424e` | `01a27d9f-60c3-7413-b929-a4664e54bf92` | `01a27da4-08e9-7fde-a6ac-5ec3c9e17218` | `wk_6znamm5lnkfygawxf2gzwcx3` |
 | `https://merqi.nl` | `01a27da6-ec40-712e-be2a-6ed91563e543` | `01a27da7-9969-72bc-a05d-de939984754a` | `01a27da9-1b86-71be-a64b-4441298f63b3` | `01a27dab-7548-78c7-a141-00b35c765155` | `wk_zh7hsazkvaof456tv5egr2hu` |
 
-All three jobs currently run the release read from `GET /api/jobs/website_chat`
-per tenant (last measured `cfg-2026-12-17.2`, 2026-12-17). The widget keys are public embed identifiers; no secret is recorded here.
+All three jobs run the release read from `GET /api/jobs/website_chat` per tenant; the cut id
+changes on every release, so read it per tenant before reporting it. The widget keys are public
+embed identifiers; no secret is recorded here.
 
 **Edge and widget.** The widget is served at
 `https://chat.nonagentic.ai/webchat/widget.js`. Each site's binding admits its own
@@ -99,10 +100,12 @@ three Conveyor boards hold the attribution custom fields `origin`, `landing_page
 `industry/it_services`, the selected department (`industry_dept/it_services/…`) and
 the selected department's `base_dept` when it exists (`base_dept/rmt_web` for
 rmt_web, `base_dept/merqi_web` for merqi_web; none for website_assistant), plus the
-job layer. The job layers are `job/website_chat_agent@v14` (nonagentic.ai),
-`job/rmt_web_agent@v7` (raisemytickets.com) and `job/merqi_web_agent@v6` (merqi.nl);
-the selected department layers are `industry_dept/it_services/website_assistant@v19`,
-`industry_dept/it_services/rmt_web@v3` and `industry_dept/it_services/merqi_web@v3`.
+job layer. The job-layer families are `job/website_chat_agent` (nonagentic.ai),
+`job/rmt_web_agent` (raisemytickets.com) and `job/merqi_web_agent` (merqi.nl); the
+selected departments are `industry_dept/it_services/website_assistant`,
+`industry_dept/it_services/rmt_web` and `industry_dept/it_services/merqi_web`. The
+version numbers move with every clean cut/adoption — read the current `template` and
+`pins` from `GET /api/jobs/website_chat` per tenant rather than hard-coding a version.
 A job-layer tag stack composes every active (non-retired) department of its industry
 and their `base_dept` archetypes; the retired temporary
 `industry_dept/it_services/website_assistant_tmp@v1` is excluded. Job pins are
@@ -115,7 +118,11 @@ a new job-layer tag through the normal release path, not by raw DB edits.
 **Surfaces and gates.** Per-job surface template overlay object `surface_template`;
 template `contact_card` (slots `name`, `email`, `company`; Card/Column/Text/Button
 action `contact_request`); template key regex `^[a-z][a-z0-9_]{0,63}$`; `surface.show`
-builtin routed to the prod builtin. Safety gates use provider `gates` bound to each
+builtin routed to the prod builtin. The public A2UI frame/action/AG-UI contract and
+refusal codes are in `docs/runbooks/website-assistant.md` §2; the admin console's
+AG-UI consumer (`web/src/lib/surfaces/agui.ts`, `AguiRun.svelte`) parses the same
+`ACTIVITY_SNAPSHOT` surface snapshots and renders them with the shared renderer.
+Safety gates use provider `gates` bound to each
 tenant's Laya provider (`kind: laya`, model `laya-english` on all three). The GCREDS
 rule override is live on all three tenants:
 
@@ -223,9 +230,9 @@ Scenario: all three website tenants run the current release
 | WSA-HO.1 | Every handover converges on `handover::notify_workers`; for jobs mapped in `conversation_export_target` it calls the MCP builtin `crm_record_handover` with source `website_chat_handover`, handover id, reason, visitor facts and a short transcript excerpt; unmapped jobs never write to a CRM |
 | WSA-ATTR.1 | Widget sends `page_url` and `referrer` on session create; migration `0283` stores normalised `landing_url`, `referrer_url`, `utm_source`, `utm_medium`, `utm_campaign`; runtime injects `origin`, `landing_page`, `referrer` and `utm_*` into `crm_capture_lead` from the first `web_chat_session` (declared inputs only, model values dropped) |
 | WSA-EXPORT.1 | Conversation export reads per-tenant bearer tokens from `CONVERSATION_EXPORT_CONVEYOR_TOKENS` (keyed by conveyor tenant UUID) and includes origin/landing_url/referrer_url/UTM keys in the Conveyor conversation meta |
-| WSA-SURFACE.1 | Live turn returned outcome `ok` with `contact_card`; earlier `unknown_template` was on a pre-.15 release |
+| WSA-SURFACE.1 | Live turn returned outcome `ok` with `contact_card`; an earlier turn returned `unknown_template` before the template was in the release |
 | WSA-GATE.1 | Live on all three tenants: `gates` use bound to a `laya` provider with model `laya-english`; GCREDS rule `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}` is live on all three; safety gates B1/B7/B8/B9/GEMERG/F3/F5 enabled |
-| WSA-RELEASE.1 | `GET /api/jobs/website_chat` reports the current release (last measured `cfg-2026-12-17.2`) on all three tenants, each with selection `industry=it_services`, profile `internal_it`, channel `chat`, areas `faq` + `handover`, and no selection error |
+| WSA-RELEASE.1 | `GET /api/jobs/website_chat` reports a current release on all three tenants, each with selection `industry=it_services`, profile `internal_it`, channel `chat`, areas `faq` + `handover`, and no selection error (read the cut id live per tenant) |
 
 Supporting merge history is recorded in the agent, `nonagenticai_mcp_server`, conveyor
 and gitops repositories; the live facts above were read from the agent platform API
@@ -239,7 +246,8 @@ and the Conveyor boards on 2026-12-16.
   `jobs.template_layer`/`template_version` pointers by tagging each job layer and
   cutting/applying/adopting the new tag on the three jobs. The `stack_for`
   active-industry stack, creation/adoption pin reconciliation and apply pointer update
-  are delivered in the follow-up agent PR.
+  are delivered in agent PR #150; the remaining work is the data rollout on the
+  three jobs.
 - **conversation_export_target coverage** — confirm every website job has its own
   mapping row to its Conveyor tenant (nonagentic.ai is mapped; verify
   raisemytickets.com and merqi.nl before claiming export for them).
