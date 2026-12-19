@@ -731,7 +731,9 @@ export function pointer(path: unknown, model: unknown): unknown {
 			if (!Number.isFinite(idx) || idx < 0) return undefined;
 			current = current[idx];
 		} else if (typeof current === 'object') {
-			current = (current as JsonObject)[key];
+			const object = current as JsonObject;
+			if (!Object.prototype.hasOwnProperty.call(object, key)) return undefined;
+			current = object[key];
 		} else {
 			return undefined;
 		}
@@ -757,6 +759,11 @@ export function textOf(value: unknown, model: unknown): string {
 	return '';
 }
 
+/** Reserved keys never reach an object through a `@path` binding from untrusted envelope JSON. */
+function safePathKey(key: string): boolean {
+	return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
 /** Set a value at a JSON pointer, creating intermediate objects (used by preview inputs). */
 export function setPointer(model: JsonObject, path: string, value: unknown): void {
 	if (typeof path !== 'string' || path.charAt(0) !== '/') return;
@@ -764,12 +771,14 @@ export function setPointer(model: JsonObject, path: string, value: unknown): voi
 	let current: unknown = model;
 	for (let i = 0; i < parts.length - 1; i++) {
 		const key = parts[i]!.replace(/~1/g, '/').replace(/~0/g, '~');
+		if (!safePathKey(key)) return;
 		if (!isObject(current) && !Array.isArray(current)) return;
 		const container = current as JsonObject;
 		if (!isObject(container[key]) && !Array.isArray(container[key])) container[key] = {};
 		current = container[key];
 	}
 	const last = parts[parts.length - 1]!.replace(/~1/g, '/').replace(/~0/g, '~');
+	if (!safePathKey(last)) return;
 	if (isObject(current)) current[last] = value;
 }
 
@@ -788,23 +797,24 @@ export interface IndexedComponents {
 export function indexComponents(raw: unknown): IndexedComponents {
 	const components: Record<string, JsonObject> = {};
 	let root: string | null = null;
+	const safeId = (id: string) => id !== '__proto__' && id !== 'constructor' && id !== 'prototype';
 	if (Array.isArray(raw)) {
 		for (const item of raw) {
-			if (isObject(item) && typeof item.id === 'string' && item.id) {
+			if (isObject(item) && typeof item.id === 'string' && item.id && safeId(item.id)) {
 				components[item.id] = item;
 				if (item.id === 'root') root = 'root';
 			}
 		}
 	} else if (isObject(raw)) {
 		for (const [key, item] of Object.entries(raw)) {
-			if (!isObject(item)) continue;
+			if (!isObject(item) || !safeId(key)) continue;
 			const copy: JsonObject = { ...item };
 			if (!copy.id) copy.id = key;
 			components[key] = copy;
 			if (key === 'root') root = 'root';
 		}
 	}
-	if (!root && components.root) root = 'root';
+	if (!root && Object.prototype.hasOwnProperty.call(components, 'root')) root = 'root';
 	if (!root) root = Object.keys(components)[0] ?? null;
 	return { components, root };
 }
