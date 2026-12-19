@@ -207,6 +207,10 @@ pub struct InteractionRequest {
     pub input: Vec<Message>,
     /// At most 16 keys; a key at most 64 characters, a value at most 512.
     pub metadata: BTreeMap<String, String>,
+    /// The caller's language for this turn (`en`, `nl-BE`, …): selects the job's language-variant instruction
+    /// layers (`job/<job>/language=<tag>`) and the reply-language directive. Persisted on the conversation state
+    /// as the reserved `locale` key for non-webchat channels. Absent = the job's neutral/English prompt.
+    pub locale: Option<String>,
 }
 
 impl InteractionRequest {
@@ -224,6 +228,7 @@ impl InteractionRequest {
             caller_instructions: false,
             input,
             metadata: BTreeMap::new(),
+            locale: None,
         }
     }
 
@@ -238,6 +243,14 @@ impl InteractionRequest {
             ));
         }
         validate_metadata(&self.metadata)?;
+        if let Some(locale) = &self.locale
+            && !valid_locale(locale)
+        {
+            return Err(ApiError::Unprocessable(
+                "invalid_locale",
+                "locale must be a language tag such as en or nl-BE".into(),
+            ));
+        }
         if let Some(p) = &self.party {
             let id = p.id.trim();
             let name_ok = p.display_name.as_deref().is_none_or(|n| {
@@ -306,6 +319,21 @@ impl InteractionRequest {
         }
         Ok(())
     }
+}
+
+/// A BCP-47-ish language tag: 2–3 letter primary, then `-` parts of 2–8 alphanumerics (`en`, `nl-BE`).
+pub fn valid_locale(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && s.chars().count() <= 16
+        && s.split('-').enumerate().all(|(i, part)| {
+            let len = part.chars().count();
+            if i == 0 {
+                (2..=3).contains(&len) && part.chars().all(|c| c.is_ascii_alphabetic())
+            } else {
+                (2..=8).contains(&len) && part.chars().all(|c| c.is_ascii_alphanumeric())
+            }
+        })
 }
 
 /// `^[a-z][a-z0-9_]{0,31}$`.

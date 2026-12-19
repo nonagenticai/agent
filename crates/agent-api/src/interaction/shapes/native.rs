@@ -43,6 +43,9 @@ pub struct NativeBody {
     pub conversation: Option<NativeConversation>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    /// The caller's language for this turn (`en`, `nl-BE`, …): selects the job's language-variant instruction
+    /// layers and the reply-language directive (same meaning as a web chat session's locale).
+    pub locale: Option<String>,
     #[serde(default)]
     pub stream: bool,
     /// Answer asynchronously: 202 now, the result POSTed (signed) to this URL (crate::interaction::webhook).
@@ -115,6 +118,10 @@ pub fn to_request(b: NativeBody, scope: &Scope) -> (InteractionRequest, bool) {
     });
     req.instructions = b.instructions;
     req.metadata = b.metadata;
+    req.locale = b
+        .locale
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty());
     (req, b.stream)
 }
 
@@ -246,6 +253,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn locale_is_an_optional_language_tag_for_the_turn() {
+        let (r, _) = to_request(body(json!({"input": "hi"})), &scope());
+        assert_eq!(r.locale, None);
+        let (r, _) = to_request(body(json!({"input": "hi", "locale": " nl-BE "})), &scope());
+        assert_eq!(r.locale.as_deref(), Some("nl-BE"));
+        assert!(r.validate().is_ok());
+        let (r, _) = to_request(body(json!({"input": "hi", "locale": "en"})), &scope());
+        assert_eq!(r.locale.as_deref(), Some("en"));
+        assert!(r.validate().is_ok());
+        let (r, _) = to_request(body(json!({"input": "hi", "locale": "english!"})), &scope());
+        assert_eq!(r.validate().unwrap_err().code(), "invalid_locale");
+        let (r, _) = to_request(body(json!({"input": "hi", "locale": " "})), &scope());
+        assert_eq!(r.locale, None, "a blank locale is absent, not invalid");
     }
 
     #[test]

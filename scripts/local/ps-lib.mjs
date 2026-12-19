@@ -243,7 +243,8 @@ export async function customerChat(cust, what) {
 	ok(s0, `${what}: POST /api/webchat/sessions`, [201]);
 	assert(s0.json?.identified === true, `${what}: the session is not identified`);
 	const bearer = { authorization: `Bearer ${s0.json.session_token}` };
-	const send = (text, extra = {}) => edge('POST', '/api/webchat/messages', { widget_key: J.widgetKey, visitor_id: randomBytes(12).toString('hex'), messages: [{ role: 'user', text }], ...extra }, bearer);
+	// R-03: agent-api requires a caller-chosen message_id (retry dedupe key); one per send.
+	const send = (text, extra = {}) => edge('POST', '/api/webchat/messages', { widget_key: J.widgetKey, visitor_id: randomBytes(12).toString('hex'), message_id: randomUUID(), messages: [{ role: 'user', text }], ...extra }, bearer);
 	const first = await Promise.race([send('Where is my parcel?'), sleep(env.ANSWER_MS).then(() => ({ status: 0, text: `no answer within ${env.ANSWER_MS} ms` }))]);
 	const f = ok(first, `${what}: POST /api/webchat/messages`, [200]);
 	assert(f?.conversation_id && f?.token, `${what}: no conversation in ${first.text.slice(0, 300)}`);

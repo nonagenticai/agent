@@ -8,6 +8,7 @@
 //   GET|POST /api/stores, GET|PATCH|DELETE /api/stores/{id}   per-tenant store tree (409 duplicate_name)
 //   GET|PUT|DELETE /api/stores/{id}/providers, GET|PUT /api/tenant/providers, POST /api/tenant/providers/test
 //   POST /api/query                            -> deterministic cited hits (keyword match over the corpus below)
+//   POST /api/stores/{id}/documents            -> store a document; GET|DELETE /api/documents/{id} (detail with passages)
 //   GET  /api/platform/packs|exclusions        -> empty lists (platform knowledge has no packs here)
 //   GET  /api/ingest/jobs                      -> empty list
 //   /api/eval/*                                -> the tenant eval (ps-fake-eval.mjs), + POST /__eval/fail-next
@@ -299,6 +300,25 @@ const server = createServer(async (req, res) => {
 				const { text, ...row } = d;
 				return send(res, 201, { status: 'created', document: row });
 			}
+		}
+		// a document's provenance plus its passages (`GET /api/documents/{id}`): the stored text is one passage
+		if (seg[1] === 'documents' && seg[2] && m === 'GET') {
+			for (const [sid, list] of docs) {
+				if (!docStore(sid)) continue;
+				const d = list.find((x) => x.id === seg[2]);
+				if (!d) continue;
+				return send(res, 200, {
+					id: d.id,
+					store_id: d.store_id,
+					source: d.source,
+					title: d.title,
+					token_count: d.token_count,
+					chunk_count: d.chunk_count,
+					truncated: false,
+					passages: [{ ord: 0, text: d.text, token_count: d.token_count, page_start: null, page_end: null }],
+				});
+			}
+			return fail(res, 404, 'not_found', 'not found: document');
 		}
 		if (seg[1] === 'documents' && seg[2] && m === 'DELETE') {
 			for (const [sid, list] of docs) if (list.some((d) => d.id === seg[2]) && docStore(sid)) {
