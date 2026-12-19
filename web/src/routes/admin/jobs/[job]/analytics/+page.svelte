@@ -6,6 +6,7 @@
 	// customers through the next release.
 	import { onMount } from 'svelte';
 	import { api, app } from '$lib/app.svelte';
+	import { chatHref } from '$lib/release/chat-link';
 	import { Resource } from '$lib/load.svelte';
 	import { fmt } from '$lib/format';
 	import { jobPath } from '$lib/scope';
@@ -125,7 +126,7 @@
 	{#snippet empty()}
 		No conversations in the last {days} days. Once a release is applied and customers write in, this page answers:
 		are we on target, did the release help, and why do people take over. Try the
-		<a href="/chat">test chat</a> meanwhile, or check what is still missing on
+		<a href={chatHref(app.job, { env: 'test' })}>test chat</a> meanwhile, or check what is still missing on
 		<a href={href('/readiness')}>Readiness</a>.
 	{/snippet}
 	{#snippet children(a)}
@@ -341,7 +342,8 @@
 									{when(te.since)}: {fmt.pct(te.chats ? te.contained / te.chats : null, 0)} resolved, {fmt.n(
 										te.escalated,
 									)} handed over. Not counted anywhere else on this page.
-									<a href={href('/cases?env=test')}>Test cases</a> · <a href="/chat">Test chat</a>
+									<a href={href('/cases?env=test')}>Test cases</a> ·
+									<a href={chatHref(app.job, { env: 'test' })}>Test chat</a>
 								</span>
 							</p>
 							{#if te.trying.length}

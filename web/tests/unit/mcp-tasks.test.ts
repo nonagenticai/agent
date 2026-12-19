@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
 	answerContent,
 	answerProblem,
+	canAnswerTasks,
 	isTaskTerminal,
 	questionFields,
 	taskStatusWord,
 	validateAnswer,
 } from '../../src/lib/mcp-tasks/tasks';
+import type { Role } from '../../src/lib/api/types/core';
 import { httpMcpTasks } from '../../src/lib/api/http/mcp-tasks';
 
 const schema = {
@@ -46,6 +48,18 @@ describe('mcp task answer form', () => {
 		expect(taskStatusWord('input_required')).toBe('open');
 		expect(answerProblem('answered_elsewhere', 'x')).toMatch(/Someone else/);
 		expect(answerProblem('invalid_answer', 'bad')).toBe('bad');
+	});
+});
+
+describe('mcp task answer gate', () => {
+	const who = (member: boolean, roles: Role[]) => ({ member, has: (r: Role) => roles.includes(r) });
+	it('allows only the Operator role in an active tenant', () => {
+		expect(canAnswerTasks(who(true, ['operator']))).toBe(true);
+		expect(canAnswerTasks(who(true, ['operator', 'tenant_admin']))).toBe(true);
+		for (const r of ['tenant_admin', 'support_agent', 'support_manager', 'job_designer'] as Role[])
+			expect(canAnswerTasks(who(true, [r])), r).toBe(false);
+		expect(canAnswerTasks(who(true, []))).toBe(false);
+		expect(canAnswerTasks(who(false, ['operator']))).toBe(false);
 	});
 });
 

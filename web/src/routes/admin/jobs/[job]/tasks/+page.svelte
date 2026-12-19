@@ -5,6 +5,7 @@
 	import { onDestroy } from 'svelte';
 	import { page } from '$app/state';
 	import { api } from '$lib/app.svelte';
+	import { writeHint } from '$lib/auth/roles';
 	import { setQuery } from '$lib/query';
 	import { session } from '$lib/auth/session.svelte';
 	import { ApiError } from '$lib/api/errors';
@@ -98,7 +99,7 @@
 
 {#if !canWrite}
 	<Callout kind="info" title="Read only">
-		Answering or cancelling a task needs a staff role in this job.
+		{writeHint('operator')} to answer or cancel a task.
 	</Callout>
 {/if}
 {#if pollErr}

@@ -5,7 +5,7 @@
 	import { api, app, guard } from '$lib/app.svelte';
 	import { session } from '$lib/auth/session.svelte';
 	import { writeAttrs } from '$lib/auth/roles';
-	import { SUPPORT_ROLES_NOTE } from '$lib/runtime/support-D55';
+	import { OPERATOR_NOTE } from '$lib/runtime/support-D55';
 	import { jobPath } from '$lib/scope';
 	import { fmt } from '$lib/format';
 	import type { UnknownOutcome } from '$lib/api/types/runtime';
@@ -113,7 +113,7 @@
 					</button>
 				</div>
 				{#if writeAttrs(session, 'operator').disabled}<p class="muted small" data-testid="support-roles-note">
-						{SUPPORT_ROLES_NOTE}
+						{OPERATOR_NOTE}
 					</p>{/if}
 			</div>
 		</article>
