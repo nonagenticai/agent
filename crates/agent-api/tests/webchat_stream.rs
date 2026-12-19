@@ -151,6 +151,7 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         "From staff",
         Some(" Mara "),
         "m_1",
+        None,
     )
     .await;
     published(
@@ -162,6 +163,7 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         "Blank name",
         Some("  "),
         "m_2",
+        None,
     )
     .await;
     published(
@@ -173,6 +175,7 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         "",
         None,
         "m_3",
+        Some(15),
     )
     .await;
     let seen = read_until(&mut body, "m_3").await;
@@ -191,5 +194,12 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
     assert_eq!(by_id("m_1")["name"], "Mara", "{seen}");
     assert!(by_id("m_2").get("name").is_none(), "{seen}");
     assert_eq!(by_id("m_3")["kind"], "handover_notice", "{seen}");
+    assert_eq!(by_id("m_3")["eta_minutes"], 15, "{seen}");
+    assert!(
+        by_id("m_3")["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("15 minutes")),
+        "{seen}"
+    );
     assert!(by_id("m_3").get("name").is_none(), "{seen}");
 }

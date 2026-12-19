@@ -1752,8 +1752,9 @@ async fn the_answer_prompt_forbids_asking_the_customer_for_an_identifier() {
     let system = system_of(&llm);
     assert!(
         system.contains(
-            "The customer is already known. Never ask for an order number, account or customer number, email, \
-             postcode, date of birth or any reference; if something is ambiguous, name the options in plain words."
+            "The customer is already known. Never ask for an order number, account or customer number, postcode, \
+             date of birth or any reference; if something is ambiguous, name the options in plain words. When a \
+             contact or lead tool needs the visitor's email address, ask for it."
         ),
         "{system}"
     );

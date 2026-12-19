@@ -49,6 +49,18 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("column", "agent_handover_items", "closed_at", "UPDATE"),
     // 0200 (SW T1): a close records who closed the item (`handover::move_to`)
     ("column", "agent_handover_items", "closed_by", "UPDATE"),
+    // 0287: the handover CRM card outbox (`handover::notify_workers` queues and claims an attempt)
+    ("column", "agent_handover_items", "crm_attempts", "UPDATE"),
+    ("column", "agent_handover_items", "crm_claim", "UPDATE"),
+    ("column", "agent_handover_items", "crm_due_at", "UPDATE"),
+    ("column", "agent_handover_items", "crm_error", "UPDATE"),
+    (
+        "column",
+        "agent_handover_items",
+        "crm_recorded_at",
+        "UPDATE",
+    ),
+    ("column", "agent_handover_items", "crm_state", "UPDATE"),
     // 0248 (owner 2026-11-01): the identity upgrade runs in the runner's transaction and moves the conversation's
     // wire column to the subject, and fills the web chat session row (table-level: 0248 may run before 0183's columns)
     ("table", "web_chat_session", "", "SELECT"),

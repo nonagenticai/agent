@@ -2121,16 +2121,29 @@
               if (refs.length) out.attachments = refs;
               if (typeof m.id === "string" && m.id) out.id = m.id;
               if (m.kind === "handover_notice" || m.kind === "csat_request") out.kind = m.kind;
-              if (m.kind === "csat_request") out.csat = true;
+              if (m.kind === "csat_request" || m.csat) out.csat = true;
+              var cites = cleanCitations(m.citations);
+              if (cites.length) out.citations = cites;
               if (typeof m.name === "string" && m.name) out.name = m.name.slice(0, 80);
               if (typeof m.eta_minutes === "number" && isFinite(m.eta_minutes) && m.eta_minutes > 0)
                 out.eta_minutes = m.eta_minutes;
               return out;
             })
             .slice(-KEEP);
-          save();
-          render();
         }
+        /* The stored A2UI surfaces replay first, like the stream does on connect, so a reloaded tab paints the
+           cards the visitor had (a surface deleted before the reload is simply absent). */
+        if (j && Array.isArray(j.surfaces) && SURF) {
+          var nextSurfaces = {};
+          for (var si = 0; si < j.surfaces.length; si++) {
+            var sf = j.surfaces[si];
+            if (!sf || typeof sf.surfaceId !== "string" || !sf.surfaceId || !Array.isArray(sf.operations)) continue;
+            SURF.applyEnvelopes(nextSurfaces, sf.operations);
+          }
+          state.surfaces = nextSurfaces;
+        }
+        save();
+        render();
       } else if (res.status === 403 || res.status === 401) {
         /* a refused conversation token, or a session that ended or was blocked: the conversation is over */
         state.conv = null;

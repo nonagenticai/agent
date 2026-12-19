@@ -1160,7 +1160,7 @@ pub async fn resolve_scoped(
     crate::runtime::task_relay::cancel_open(st, s, &conv.id).await;
     if let Some(w) = &worker {
         let text = w.customer_text.to_string();
-        staff::notify_customer(st, s, &conv.id, DeliverKind::Text, &text).await;
+        staff::notify_customer(st, s, &conv.id, DeliverKind::Text, &text, None).await;
     }
     if csat_asked {
         staff::publish(
@@ -1171,7 +1171,15 @@ pub async fn resolve_scoped(
             json!({"conversation_id": conv.id, "case_id": item.case_id}),
         )
         .await;
-        staff::notify_customer(st, s, &conv.id, DeliverKind::CsatRequest, csat::PROMPT).await;
+        staff::notify_customer(
+            st,
+            s,
+            &conv.id,
+            DeliverKind::CsatRequest,
+            csat::PROMPT,
+            None,
+        )
+        .await;
     }
     Ok(out.view)
 }
