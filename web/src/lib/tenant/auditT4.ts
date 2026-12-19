@@ -124,6 +124,8 @@ export function sentence(e: AuditEvent): string {
 			return e.status === 'success'
 				? `put release ${o} live${d.previous ? `, replacing ${str(d.previous)}` : ' (first release)'}.`
 				: `tried to put release ${o} live; refused (${str(d.code)}${d.missing ? `: ${str(d.missing)}` : ''}). The previous release stays live.`;
+		case 'release.withdrawn':
+			return `withdrew release ${o}; it will not go live and cannot be applied.`;
 		case 'refinement.save':
 			return `saved a refinement to ${o}${d.draft_rev ? ` (revision ${str(d.draft_rev)})` : ''} to the draft — live in Production only once tested and published in a release.`;
 		case 'job.target':

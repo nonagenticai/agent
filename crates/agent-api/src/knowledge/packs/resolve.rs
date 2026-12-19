@@ -233,6 +233,7 @@ async fn newest_release(
 ) -> ApiResult<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT release_id FROM job_release WHERE job_id = $1 AND release_id <> $2 \
+            AND state <> 'withdrawn' \
           ORDER BY approved_at DESC, release_id DESC LIMIT 1",
     )
     .bind(job)

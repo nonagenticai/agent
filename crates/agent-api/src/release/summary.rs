@@ -252,9 +252,14 @@ pub async fn row_of(
     Ok(v)
 }
 
-/// `releaseList` items: every `ReleaseRow` of the job, newest first.
+/// `releaseList` items: every `ReleaseRow` of the job, newest first. A withdrawn release is left out of the list
+/// (it never went live and cannot be applied; its row stays for audit and detail reads).
 pub async fn rows(c: &mut PgConnection, job: &JobRef) -> ApiResult<Vec<Value>> {
-    let list = releases(&mut *c, job).await?;
+    let list: Vec<Release> = releases(&mut *c, job)
+        .await?
+        .into_iter()
+        .filter(|r| r.state != "withdrawn")
+        .collect();
     let mut names = Names::default();
     let mut out = Vec::with_capacity(list.len());
     for (i, r) in list.iter().enumerate() {
@@ -592,7 +597,7 @@ pub async fn status_with_draft(
 ) -> ApiResult<(Value, Option<Compiled>)> {
     let list = releases(&mut *c, job).await?;
     let current = list.iter().find(|r| r.state == "current");
-    let waiting = list.first().filter(|r| r.state == "approved");
+    let waiting = list.iter().find(|r| r.state == "approved");
     let (pins, stored): (Value, Option<Value>) = sqlx::query_as(
         "SELECT j.pins, t.selection FROM jobs j LEFT JOIN job_target t ON t.job_id = j.id WHERE j.id = $1",
     )

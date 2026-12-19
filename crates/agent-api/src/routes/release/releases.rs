@@ -9,6 +9,9 @@
 //!   `cut_not_found`.
 //! - `GET /api/jobs/{job}/releases/status` — any member: `ReleaseStatus` (static, so it wins over `{id}`); includes
 //!   the in-flight `cut`, so the page resumes polling after a reload.
+//! - `POST /api/jobs/{job}/releases/{id}/withdraw` — `release_manager`: withdraw an approved, not-applied release
+//!   (migration 0286) → 200 `{release}` with state `withdrawn`; 404 `release_not_found`; 409 `release_current`,
+//!   `release_applied`, `release_withdrawn`. Audited `release.withdrawn`.
 //! - `GET /api/jobs/{job}/releases/{id}` — any member: `ReleaseDetail`; 404 `release_not_found`.
 //! - `GET /api/jobs/{job}/releases/{id}/compare?with=current` — any member: `ReleaseCompare`.
 //! - `GET /api/jobs/{job}/releases/{id}/design` — any member: the release's `DesignState`; 422 `bundle_invalid`.
@@ -18,7 +21,7 @@
 //! neither undo nor block it.
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +34,7 @@ use crate::page::paged;
 use crate::release::approve::{self, ApproveInput};
 use crate::release::cut_worker;
 use crate::release::summary;
+use crate::release::withdraw;
 use crate::state::AppState;
 use crate::tenancy::{JobCtx, JobMember, JobRequires, role};
 
@@ -45,6 +49,10 @@ pub fn routes() -> Router<AppState> {
             get(release_cut_status),
         )
         .route("/api/jobs/{job}/releases/status", get(release_status))
+        .route(
+            "/api/jobs/{job}/releases/{id}/withdraw",
+            post(withdraw_release),
+        )
         .route("/api/jobs/{job}/releases/{id}", get(release_detail))
         .route(
             "/api/jobs/{job}/releases/{id}/compare",
@@ -192,6 +200,22 @@ async fn release_status(
     .await?;
     tx.commit().await?;
     Ok(Json(v))
+}
+
+/// Withdraw an approved-but-not-applied release (migration 0286): 200 `{release}`; 404 `release_not_found`; 409
+/// `release_current` / `release_applied` / `release_withdrawn`. Audited `release.withdrawn`.
+async fn withdraw_release(
+    JobRequires(j, _): JobRequires<role::ReleaseManager>,
+    State(st): State<AppState>,
+    ApiPath((_job, id)): ApiPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let jr = job_ref(&j);
+    let mut tx = j.begin(&st.db).await?;
+    design::ensure_job(&mut tx, &st.design, &jr).await?;
+    withdraw::withdraw(&mut tx, &j, &id).await?;
+    let release = summary::row(&mut tx, &jr, &id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"release": release})))
 }
 
 async fn release_detail(

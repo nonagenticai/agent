@@ -11,18 +11,23 @@
 //!   detectors recompute the open set against the applied release's bundle.
 //! - [`raise_upgrade`]: §5 approve step 11 (D15) — a cut that adopts newer template pins opens its conflicts at the
 //!   cut (`raised_by_cut`), before it is applied.
+//! - [`preview`]: the read-only preview of what cutting the draft with an `adopt_pins` selection would raise,
+//!   computed through the same detectors and purity without writing a release, a conflict row or an audit event.
 //!
 //! Detection is state-based (as cb): a tenant row conflicts with the bundle it now runs on, whatever happened before.
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use agent_model::compile::Selection;
 use agent_model::kinds::knowledge_pack;
 use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::bundle::OVERLAY_OBJECTS;
+use super::bundle::{BundleViolation, OVERLAY_OBJECTS};
+use super::compile::{TemplateCompiler, adopted_pins};
 use super::hash::bundle_hash;
 use super::overlay::KNOWLEDGE_PACK;
 use super::overlay::base_hash;
@@ -31,6 +36,8 @@ use super::targets::SETTING_KEYS;
 use crate::design::JobRef;
 use crate::error::{ApiError, ApiResult};
 use crate::platform::templates::TemplatePin;
+use crate::state::AppState;
+use crate::tenancy::JobCtx;
 
 /// The object a job-setting conflict names (and its `kind` for a changed base value).
 pub const JOB_SETTING: &str = "job_setting";
@@ -54,6 +61,23 @@ pub struct NewConflict {
     pub base_after: Option<Value>,
 }
 
+/// The prospective cut a preview computes conflicts for: the parts `approve` would compile and store, without a
+/// `job_release` row for detectors that read the release's bases.
+#[derive(Clone, Debug)]
+pub struct PreviewRelease {
+    pub pins: Vec<TemplatePin>,
+    pub selection: Selection,
+    pub languages: Vec<String>,
+    pub bundle: Value,
+}
+
+/// What a detector reads bases for: a stored release (`release_id`) or a preview (`preview`, no row exists).
+#[derive(Clone, Debug)]
+pub struct DetectTarget<'a> {
+    pub release_id: &'a str,
+    pub preview: Option<&'a PreviewRelease>,
+}
+
 /// A source of release conflicts (§2.7). `from` = the bundle Production ran before (`None`: nothing was live, or a
 /// cut has no current release), `to` = the bundle being applied (or cut), `release_id` = that release (its
 /// `job_release` row exists: B5 reads its pins and selection, which the bundle does not carry). LOCAL STATE ONLY: no
@@ -68,6 +92,19 @@ pub trait ConflictDetector: Send + Sync + 'static {
         to: &'a Value,
         release_id: &'a str,
     ) -> BoxFuture<'a, ApiResult<Vec<NewConflict>>>;
+
+    /// [`Self::detect`] for a prospective cut (`target.preview` = its parts; no stored release row). A detector
+    /// that reads only `from`, `to` and the job's working rows needs no override.
+    fn detect_target<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        job: &'a JobRef,
+        from: Option<&'a Value>,
+        to: &'a Value,
+        target: &'a DetectTarget<'a>,
+    ) -> BoxFuture<'a, ApiResult<Vec<NewConflict>>> {
+        self.detect(c, job, from, to, target.release_id)
+    }
 }
 
 /// The registered detectors (`AppState.conflict_detectors`).
@@ -100,6 +137,27 @@ impl ConflictDetectors {
         let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
         for d in &self.list {
             for n in d.detect(&mut *c, job, from, to, release_id).await? {
+                if seen.insert((n.kind.clone(), n.object.clone(), n.key.clone())) {
+                    out.push(n);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::detect`] for a prospective cut (no stored release row): same registration order and dedup.
+    pub async fn detect_for<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        job: &'a JobRef,
+        from: Option<&'a Value>,
+        to: &'a Value,
+        target: &'a DetectTarget<'a>,
+    ) -> ApiResult<Vec<NewConflict>> {
+        let mut out: Vec<NewConflict> = Vec::new();
+        let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+        for d in &self.list {
+            for n in d.detect_target(&mut *c, job, from, to, target).await? {
                 if seen.insert((n.kind.clone(), n.object.clone(), n.key.clone())) {
                     out.push(n);
                 }
@@ -523,7 +581,6 @@ async fn required_introduced(
     old: &[TemplatePin],
     new: &[TemplatePin],
 ) -> ApiResult<Vec<NewConflict>> {
-    use crate::knowledge::packs::template as template_packs;
     let stored: Option<Value> = sqlx::query_scalar(
         "SELECT selection FROM job_release WHERE job_id = $1 AND release_id = $2",
     )
@@ -534,11 +591,22 @@ async fn required_introduced(
     let Some(sel) = stored.and_then(|v| crate::design::read::selection_of_value(&v).ok()) else {
         return Ok(Vec::new());
     };
+    required_introduced_for(&mut *c, &sel, old, new).await
+}
+
+/// [`required_introduced`] for a selection directly (the preview has no stored release to read it from).
+async fn required_introduced_for(
+    c: &mut PgConnection,
+    sel: &Selection,
+    old: &[TemplatePin],
+    new: &[TemplatePin],
+) -> ApiResult<Vec<NewConflict>> {
+    use crate::knowledge::packs::template as template_packs;
     if sel.industry.is_empty() || sel.departments.is_empty() {
         return Ok(Vec::new());
     }
-    let before = template_packs::knowledge(&mut *c, old, &sel).await?.kinds;
-    let after = template_packs::knowledge(&mut *c, new, &sel).await?.kinds;
+    let before = template_packs::knowledge(&mut *c, old, sel).await?.kinds;
+    let after = template_packs::knowledge(&mut *c, new, sel).await?.kinds;
     let mut out = Vec::new();
     for dept in &sel.departments {
         let had: BTreeSet<String> = before
@@ -749,6 +817,168 @@ pub async fn raise_upgrade(
         n += 1;
     }
     Ok(n)
+}
+
+/// `POST /api/jobs/{job}/releases/preview-conflicts` body: the adopt selection the cut would carry.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewInput {
+    /// D15 (opt-in): template families whose newest tag the prospective cut adopts (same shape as `ApproveInput`).
+    #[serde(default)]
+    pub adopt_pins: Option<Vec<String>>,
+}
+
+/// One conflict a prospective cut would raise (the `NewConflict` columns plus its `cause`); nothing is stored.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectedConflict {
+    pub kind: String,
+    pub object: String,
+    pub key: String,
+    pub tenant_row: String,
+    pub detail: String,
+    pub base_hash_before: Option<String>,
+    pub base_hash_after: Option<String>,
+    pub base_before: Option<Value>,
+    pub base_after: Option<Value>,
+    pub cause: Value,
+}
+
+impl ProjectedConflict {
+    fn of(n: &NewConflict, cause: &Value) -> Self {
+        Self {
+            kind: n.kind.clone(),
+            object: n.object.clone(),
+            key: n.key.clone(),
+            tenant_row: n.tenant_row.clone(),
+            detail: n.detail.clone(),
+            base_hash_before: n.base_hash_before.clone(),
+            base_hash_after: n.base_hash_after.clone(),
+            base_before: n.base_before.clone(),
+            base_after: n.base_after.clone(),
+            cause: cause.clone(),
+        }
+    }
+
+    /// Informational findings that never block an approve or an apply (D112/D110).
+    fn informational(&self) -> bool {
+        self.kind == EXCLUDED_BY_RULE || self.kind == REQUIRED_KIND_INTRODUCED
+    }
+}
+
+/// The read-only preview's typed response.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConflictPreview {
+    /// The adopt selection echoed back.
+    pub adopt_pins: Vec<String>,
+    /// The template pins the cut would compile with.
+    pub pins: Vec<TemplatePin>,
+    /// Would-be conflicts against the tenant's working refinements.
+    pub conflicts: Vec<ProjectedConflict>,
+    /// Informational findings (`excluded_by_rule`, `required_kind_introduced`): never block a cut.
+    pub warnings: Vec<ProjectedConflict>,
+    /// Compile violations that would refuse the cut with 422 `bundle_incomplete` (empty when it compiles cleanly).
+    pub blocks: Vec<BundleViolation>,
+}
+
+/// What cutting the draft with `input.adopt_pins` would raise against the tenant's working refinements, computed
+/// through the cut's detectors (`raise_upgrade`'s computation plus the prospective release's bases) without writing
+/// a release, a conflict row or an audit event. Run in a READ ONLY transaction so the compile cache is not written.
+/// Refusals mirror the cut: 409 `selection_missing`, 422 hierarchy/region, 422 `unknown_layer`, 409
+/// `nothing_to_adopt`, 422 `compile_failed`.
+pub async fn preview(
+    c: &mut PgConnection,
+    st: &AppState,
+    job: &JobCtx,
+    input: &PreviewInput,
+) -> ApiResult<Value> {
+    let jr = JobRef {
+        id: job.job_id,
+        key: job.job_key.clone(),
+    };
+    let row: Option<(Value, Option<Value>)> = sqlx::query_as(
+        "SELECT j.pins, t.selection FROM jobs j LEFT JOIN job_target t ON t.job_id = j.id WHERE j.id = $1",
+    )
+    .bind(jr.id)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some((pins_value, stored)) = row else {
+        return Err(ApiError::Missing(
+            "job_not_found",
+            "That job does not exist.".into(),
+        ));
+    };
+    let job_pins: Vec<TemplatePin> = serde_json::from_value(pins_value)
+        .map_err(|e| internal(format!("jobs.pins is unreadable: {e}")))?;
+    let Some(stored) = stored else {
+        return Err(ApiError::Conflict(
+            "selection_missing",
+            "Pick a selection before previewing conflicts.".into(),
+        ));
+    };
+    let sel: Selection = serde_json::from_value(stored)
+        .map_err(|e| internal(format!("job_target.selection is unreadable: {e}")))?;
+    crate::platform::templates::hierarchy_refusal(&sel)?;
+    crate::platform::templates::region_refusal(&mut *c, &sel).await?;
+    let adopt: Vec<String> = input.adopt_pins.clone().unwrap_or_default();
+    let pins = adopted_pins(&mut *c, st.compiler.as_ref(), &job_pins, &adopt, &sel).await?;
+    let compiled = TemplateCompiler::compile(st.compiler.as_ref(), &mut *c, &sel, &pins)
+        .await
+        .map_err(ApiError::from)?;
+    let to_bundle = serde_json::to_value(&compiled.bundle)
+        .map_err(|e| internal(format!("the bundle does not serialise: {e}")))?;
+    // The base the preview diff is against is Production's current release. Before the job's first applied
+    // release there is none, so the job's own current pins compiled with the same selection are the base the
+    // tenant refinements were authored on.
+    let from_bundle: Option<Value> = match sqlx::query_scalar(
+        "SELECT bundle FROM job_release WHERE job_id = $1 AND state = 'current'",
+    )
+    .bind(jr.id)
+    .fetch_optional(&mut *c)
+    .await?
+    {
+        Some(b) => Some(b),
+        None => TemplateCompiler::compile(st.compiler.as_ref(), &mut *c, &sel, &job_pins)
+            .await
+            .map_err(ApiError::from)
+            .ok()
+            .and_then(|old| serde_json::to_value(&old.bundle).ok()),
+    };
+    let languages: Option<Vec<String>> =
+        sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
+            .bind(jr.id)
+            .fetch_one(&mut *c)
+            .await?;
+    let prospective = PreviewRelease {
+        pins: pins.clone(),
+        selection: sel.clone(),
+        languages: languages.unwrap_or_default(),
+        bundle: to_bundle.clone(),
+    };
+    let target = DetectTarget {
+        release_id: "",
+        preview: Some(&prospective),
+    };
+    let mut found = st
+        .conflict_detectors
+        .detect_for(&mut *c, &jr, from_bundle.as_ref(), &to_bundle, &target)
+        .await?;
+    found.extend(required_introduced_for(&mut *c, &sel, &job_pins, &pins).await?);
+    let cause_value = cause(&job_pins, &pins);
+    let projected: Vec<ProjectedConflict> = found
+        .iter()
+        .map(|n| ProjectedConflict::of(n, &cause_value))
+        .collect();
+    let (warnings, conflicts): (Vec<ProjectedConflict>, Vec<ProjectedConflict>) =
+        projected.into_iter().partition(|p| p.informational());
+    let out = ConflictPreview {
+        adopt_pins: adopt,
+        pins,
+        conflicts,
+        warnings,
+        blocks: compiled.violations,
+    };
+    serde_json::to_value(&out)
+        .map_err(|e| internal(format!("the conflict preview does not serialise: {e}")))
 }
 
 #[cfg(test)]

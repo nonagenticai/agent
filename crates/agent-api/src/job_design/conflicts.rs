@@ -26,13 +26,25 @@ use sqlx::PgConnection;
 use super::base::{self, Bases, entity_hash, gate_option_hash, gate_rule_hash};
 use crate::design::JobRef;
 use crate::error::ApiResult;
-use crate::release::conflicts::{ConflictDetector, NewConflict};
+use crate::release::conflicts::{ConflictDetector, DetectTarget, NewConflict};
 
 /// The detector's registry name.
 pub const NAME: &str = "job_design";
 
 /// B5's conflict source (`release::conflicts::registry`).
 pub struct JobDesignDetector;
+
+async fn detect_at(
+    c: &mut PgConnection,
+    job: &JobRef,
+    bases: &Bases,
+) -> ApiResult<Vec<NewConflict>> {
+    if !bases.template_errors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = Rows::read(c, job).await?;
+    classify(bases, &rows)
+}
 
 impl ConflictDetector for JobDesignDetector {
     fn name(&self) -> &'static str {
@@ -51,11 +63,36 @@ impl ConflictDetector for JobDesignDetector {
             let Some(bases) = base::of_release(&mut *c, job, release_id).await? else {
                 return Ok(Vec::new());
             };
-            if !bases.template_errors.is_empty() {
-                return Ok(Vec::new());
-            }
-            let rows = Rows::read(&mut *c, job).await?;
-            classify(&bases, &rows)
+            detect_at(&mut *c, job, &bases).await
+        })
+    }
+
+    fn detect_target<'a>(
+        &'a self,
+        c: &'a mut PgConnection,
+        job: &'a JobRef,
+        _from: Option<&'a Value>,
+        _to: &'a Value,
+        target: &'a DetectTarget<'a>,
+    ) -> BoxFuture<'a, ApiResult<Vec<NewConflict>>> {
+        Box::pin(async move {
+            let bases = match target.preview {
+                Some(p) => {
+                    base::for_preview(
+                        &mut *c,
+                        p.pins.clone(),
+                        p.selection.clone(),
+                        p.languages.clone(),
+                        &p.bundle,
+                    )
+                    .await?
+                }
+                None => match base::of_release(&mut *c, job, target.release_id).await? {
+                    Some(b) => b,
+                    None => return Ok(Vec::new()),
+                },
+            };
+            detect_at(&mut *c, job, &bases).await
         })
     }
 }
