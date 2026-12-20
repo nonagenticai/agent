@@ -1281,6 +1281,18 @@ async fn adopt_newer_tag_republishes_unchanged_compiled_content() {
             .any(|p| p["layer"] == head && p["version"] == newer)),
         "the new release pins {head}@v{newer}: {pins}"
     );
+    // the draft stack follows the adopted pins now, before apply, so operations/routes compile the new template
+    let job_pins: Value = sqlx::query_scalar("SELECT pins FROM jobs WHERE id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert!(
+        job_pins.as_array().is_some_and(|ps| ps
+            .iter()
+            .any(|p| p["layer"] == head && p["version"] == newer)),
+        "an adopting cut moves jobs.pins to {head}@v{newer} before apply: {job_pins}"
+    );
 
     // the same pins, no adopt: the template change is invisible and the live release is still current
     let (s, b) = approve(

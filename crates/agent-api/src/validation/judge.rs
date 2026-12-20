@@ -43,9 +43,10 @@ pub const KIND_CONCURRENCY: usize = 1;
 /// Most concurrent strata `/api/query` calls one grid run may issue (`CONCURRENCY * KIND_CONCURRENCY`).
 pub const STRATA_QUERY_LIMIT: usize = 8;
 /// One question's budget: answer + judge (B8-5). A live answer from the RAG plane plus the Laya judge takes
-/// 10–15 s in production; 20 s left every question pending on the first real grid run (2026-12-16), so the
-/// budget covers the observed latency while the request path still honours [`REQUEST_BUDGET`].
-pub const PER_QUESTION: Duration = Duration::from_secs(60);
+/// 10–15 s in production, but a question searches its activity's stage kinds and `*` kinds sequentially
+/// (`KIND_CONCURRENCY` 1) and a real grid run measured ~55 s (2026-12-20); 60 s timed out three-question
+/// grids at exactly the limit. 120 s covers that while the request path still honours [`REQUEST_BUDGET`].
+pub const PER_QUESTION: Duration = Duration::from_secs(120);
 /// A request's total budget (B8-5: Cloudflare cuts at ~100 s). The approve-triggered grid has none (no request
 /// waits for it, T12a).
 pub const REQUEST_BUDGET: Duration = Duration::from_secs(85);

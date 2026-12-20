@@ -9,11 +9,14 @@
 //!
 //! - `ready` (green, or a platform-tested instance) → proven;
 //! - `red`, or an instance that fails every call / no longer exists (`failing`) → failing → `blocked`;
-//! - `needs_ok` / `unverified` (a prod write not test-written) → attention → `current` (fixture "1 write unverified
+//! - `needs_ok` (a prod W write not yet allowed) → attention → `current` (fixture "1 write unverified
 //!   (payment.create) — needs an explicit OK for prod writes");
+//! - `unverified` (a prod X/P confirm-back write: the contract test makes no prod call by design; the runtime
+//!   confirms each call with the customer and checks it by a read-back) → accepted, never a gap;
 //! - `untested` (never run) or a stub ("stubs never count as tested") → pending → `todo`.
 //!
-//! The line is the worst of them: failing, else attention, else pending, else `done` "All green". A job with required
+//! The line is the worst of them: failing, else attention, else pending, else confirm-back, else `done` "All green".
+//! A job with required
 //! routes but none on an instance is `todo` "No contract tests — nothing connected" when one is unrouted, else
 //! `done`. A job that requires no route keeps the area and the line "Not checked yet". Any non-`done` line is a
 //! go-live gap (warning `contract_tests_pending`), never a blocking item.
@@ -60,6 +63,8 @@ impl ReadinessContributor for ContractTestsReadiness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Outcome {
     Green,
+    /// A prod X/P write confirmed with the customer and checked by a read-back (by design not prod-written).
+    ConfirmBack,
     Pending,
     Attention,
     Failing,
@@ -70,7 +75,8 @@ pub fn outcome_of(cell: &RouteCell) -> Option<Outcome> {
     cell.instance.as_ref().map(|_| match cell.state.as_str() {
         "ready" => Outcome::Green,
         "red" | "failing" => Outcome::Failing,
-        "needs_ok" | "unverified" => Outcome::Attention,
+        "needs_ok" => Outcome::Attention,
+        "unverified" => Outcome::ConfirmBack,
         _ => Outcome::Pending,
     })
 }
@@ -129,6 +135,17 @@ pub fn line(subjects: &[Subject], unrouted: bool) -> (ReadinessStatus, String) {
             (
                 ReadinessStatus::Todo,
                 format!("{} not run yet: {}", xs.len(), xs.join(", ")),
+            )
+        }
+        Outcome::ConfirmBack => {
+            let xs = named(Outcome::ConfirmBack);
+            (
+                ReadinessStatus::Done,
+                format!(
+                    "{} confirm-back write{}: each call is confirmed by the customer and checked by a read-back",
+                    xs.len(),
+                    if xs.len() == 1 { "" } else { "s" }
+                ),
             )
         }
         Outcome::Green => (ReadinessStatus::Done, "All green".to_owned()),
@@ -258,9 +275,24 @@ mod tests {
             line(&[pending.clone(), attention.clone()], false).0,
             ReadinessStatus::Current
         );
+        let confirm = s("credential.reset@prod", Outcome::ConfirmBack);
+        assert_eq!(
+            line(&[green.clone(), confirm.clone()], false),
+            (
+                ReadinessStatus::Done,
+                "1 confirm-back write: each call is confirmed by the customer and checked by a read-back"
+                    .to_owned()
+            ),
+            "a prod X/P confirm-back write is accepted, not a gap"
+        );
+        assert_eq!(
+            line(&[confirm.clone(), pending.clone()], false).0,
+            ReadinessStatus::Todo,
+            "a pending subject still dominates a confirm-back one"
+        );
         let failing = s("case.create{return}@prod", Outcome::Failing);
         assert_eq!(
-            line(&[green, pending, attention, failing], false),
+            line(&[green, pending, attention, confirm, failing], false),
             (
                 ReadinessStatus::Blocked,
                 "1 failing: case.create{return} on shop-prod".to_owned()
