@@ -103,7 +103,7 @@ impl Runner {
             )
             .bind(&call.conversation_id)
             .bind(RATE_WINDOW_SECS)
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             {
                 Ok(n) => n,
