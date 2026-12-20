@@ -372,7 +372,7 @@ async fn locked(
     let tenant = row.tenant_id;
     let service = plane.service();
     let auth = plane.auth();
-    let http = plane.http(&st.http);
+    let client = plane.http(&st.http);
     let mut renewed = None;
     let lock = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(slots::push_lock(tenant, service.target()))
@@ -426,7 +426,7 @@ async fn locked(
         }
     }
     let current = match call(
-        http,
+        client,
         service,
         base,
         auth,
@@ -452,7 +452,7 @@ async fn locked(
             .iter()
             .find(|e| e.slot == Slot::Embed.as_str())
     {
-        match pin_roots(st, http, c, plane, &current, e, &mut keys).await {
+        match pin_roots(st, client, c, plane, &current, e, &mut keys).await {
             Err(r) => return r,
             Ok(blocking) if !blocking.is_empty() => {
                 tracing::warn!(
@@ -473,7 +473,7 @@ async fn locked(
         .collect();
     let body = put_body(service, &current, &sent, &keys, &residency);
     let answer = match call(
-        http,
+        client,
         service,
         base,
         auth,
