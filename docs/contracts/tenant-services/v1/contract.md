@@ -19,6 +19,9 @@ format (`POST {base}/v1/systemone`, Bearer, default model `jev-latest`). Chat de
 render state+question+criteria to strict JSON and parse the verdict. An outage stays an outage and
 is never converted to a reject verdict.
 
+
+Token scope: a tenant override destination URL must be paired with a tenant token; the deployment/minted bundle token is sent only to the deployment standard-dependency URL. A token-only override uses the deployment URL. Never send platform-minted credentials to a tenant-chosen host.
+
 ## DTO JSON shapes
 Write body (conveyor `set` body; HTTP `PUT /api/services/{service}`):
 ```json
