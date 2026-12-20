@@ -413,11 +413,7 @@ impl OpenAiDrafter {
         Self::tenant_from(cfg, r).await
     }
 
-    async fn tenant_from(
-        cfg: &GeneratorConfig,
-        _tenant: Uuid,
-        r: Option<ResolvedLlm>,
-    ) -> ApiResult<Self> {
+    async fn tenant_from(cfg: &GeneratorConfig, r: Option<ResolvedLlm>) -> ApiResult<Self> {
         let missing = || {
             ApiError::Conflict(
                 "generator_provider_missing",

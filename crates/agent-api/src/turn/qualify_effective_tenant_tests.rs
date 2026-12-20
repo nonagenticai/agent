@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::providers::llm::Kind;
 use axum::http::HeaderMap;
 
 use super::*;
