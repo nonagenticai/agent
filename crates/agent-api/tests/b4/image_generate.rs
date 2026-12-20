@@ -472,4 +472,62 @@ async fn bad_input_is_refused_before_any_conveyor_call() {
         "no conveyor call for invalid input"
     );
     assert!(w.artifacts.uploads().is_empty());
+    // Invalid input never consumes the conversation's image budget.
+    let ok = rn
+        .handle(&op_call(&w, "valid", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(ok.state, OpState::Ok, "{ok:?}");
+}
+
+/// The per-conversation rate cap: three renders per 5-minute window; the fourth is refused `image_rate_limited`
+/// without a conveyor request, an artifact upload or a message.
+#[tokio::test]
+async fn a_conversation_is_capped_at_three_images_per_window() {
+    let w = world("image-generate-rate", Mode::Ok).await;
+    let (rn, _rx) = runner(&w);
+    for step in ["one", "two", "three"] {
+        let res = rn
+            .handle(&op_call(&w, step, json!({"prompt": PROMPT})))
+            .await
+            .unwrap();
+        assert_eq!(res.state, OpState::Ok, "{step}: {res:?}");
+    }
+    assert_eq!(
+        w.conveyor.calls.lock().unwrap().len(),
+        6,
+        "three renders = three action calls and three document reads"
+    );
+    let res = rn
+        .handle(&op_call(&w, "four", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error, "{res:?}");
+    assert_eq!(res.outcome_code.as_deref(), Some("image_rate_limited"));
+    assert!(!res.retryable, "the rate cap is never auto-retried");
+    assert_eq!(res.output, None);
+    assert_eq!(
+        w.conveyor.calls.lock().unwrap().len(),
+        6,
+        "the capped call makes no conveyor request"
+    );
+    assert_eq!(w.artifacts.uploads().len(), 3);
+    let messages: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_message WHERE role = 'agent'")
+            .fetch_one(&w.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(messages, 3);
+    let detail: Option<String> = sqlx::query_scalar(
+        "SELECT detail FROM operation_call WHERE operation = 'image.generate' \
+          AND outcome_code = 'image_rate_limited'",
+    )
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    let detail = detail.expect("the rate-cap detail");
+    assert!(
+        detail.contains("at most 3 images") && detail.contains("try again"),
+        "a documented cap with a retryable message: {detail}"
+    );
 }

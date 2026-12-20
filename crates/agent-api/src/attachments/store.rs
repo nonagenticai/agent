@@ -206,7 +206,46 @@ impl PgAttachmentStore {
         lic: &Licence,
         new: NewAttachment<'_>,
     ) -> ApiResult<AttachmentMeta> {
+        self.put_with_message(conn, lic, new, None).await
+    }
+
+    /// [`put_with`](Self::put_with) with the attachment inserted already linked to `message_id` (a message of the
+    /// same conversation): the runner's generated-image path, which has no UPDATE grant on the metadata row and so
+    /// stores the attachment linked in one INSERT instead of linking it after the fact.
+    pub async fn put_linked_with(
+        &self,
+        conn: &mut PgConnection,
+        lic: &Licence,
+        new: NewAttachment<'_>,
+        message_id: Uuid,
+    ) -> ApiResult<AttachmentMeta> {
+        self.put_with_message(conn, lic, new, Some(message_id))
+            .await
+    }
+
+    async fn put_with_message(
+        &self,
+        conn: &mut PgConnection,
+        lic: &Licence,
+        new: NewAttachment<'_>,
+        message_id: Option<Uuid>,
+    ) -> ApiResult<AttachmentMeta> {
         let a = new.accepted;
+        if let Some(mid) = message_id {
+            // the link names a message of THIS conversation (the FK on message_id is single-column)
+            let own: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM conversation_message \
+                                 WHERE message_id = $1 AND conversation_id = $2 \
+                                   AND tenant_id = app_current_tenant())",
+            )
+            .bind(mid)
+            .bind(new.conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !own {
+                return Err(not_found());
+            }
+        }
         let size = i32::try_from(a.bytes.len()).map_err(|_| {
             ApiError::TooLarge("attachment_too_large", "the attachment is too large".into())
         })?;
@@ -250,14 +289,15 @@ impl PgAttachmentStore {
         let mut sp = (&mut *conn).begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO conversation_attachment \
-                (id, conversation_id, direction, media_type, byte_size, sha256, display_name, artifact_id, width, \
-                 height, created_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                (id, conversation_id, message_id, direction, media_type, byte_size, sha256, display_name, \
+                 artifact_id, width, height, created_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              RETURNING id, artifact_id, conversation_id, message_id, direction, media_type, byte_size, display_name, \
                        width, height, created_by, created_at",
         )
         .bind(id)
         .bind(new.conversation_id)
+        .bind(message_id)
         .bind(new.direction.as_str())
         .bind(a.media_type)
         .bind(size)
@@ -274,8 +314,7 @@ impl PgAttachmentStore {
                 // the intent goes in the same transaction as the row: both commit, or neither does (then the intent
                 // stays for the sweep). false = the sweep claimed it meanwhile and may delete the bytes: keep no row.
                 let closed: Result<bool, sqlx::Error> =
-                    sqlx::query_scalar("SELECT agent_attachment_intent_close($1, $2)")
-                        .bind(lic.tenant)
+                    sqlx::query_scalar("SELECT agent_attachment_intent_close_own($1)")
                         .bind(id)
                         .fetch_one(&mut *sp)
                         .await;

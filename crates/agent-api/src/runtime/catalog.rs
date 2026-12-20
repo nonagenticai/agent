@@ -439,6 +439,8 @@ pub fn builtin_defs() -> Vec<OpDef> {
         // text-to-image through the conveyor's Jeveration action: stores the PNG as a conversation attachment and
         // posts it as an agent message. `Public` (the visitor/operator may ask for an image); `W` because it spends
         // and writes (attachment + message), keyed by the step's idempotency key so a retry never renders twice.
+        // The runner caps it at 3 images per conversation per 5 minutes (`image_rate_limited`), and the toolset gate
+        // never defers it: a job exposes it only through an explicit role/activity/job-operation grant.
         builtin(
             "image.generate",
             W,
@@ -458,6 +460,7 @@ pub fn builtin_defs() -> Vec<OpDef> {
             &[
                 "invalid_input",
                 "image_throttled",
+                "image_rate_limited",
                 "image_unavailable",
                 "image_refused",
                 "image_unconfigured",

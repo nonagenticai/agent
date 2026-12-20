@@ -200,6 +200,8 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("column", "provision_state", "target", "SELECT"),
     ("column", "provision_state", "tenant_id", "SELECT"),
     ("column", "tenants", "archived_at", "SELECT"),
+    // 0295 (image.generate): the attachment quota read (`tenant_quota`, 0224 column)
+    ("column", "tenants", "attachment_quota_bytes", "SELECT"),
     ("column", "tenants", "brand", "SELECT"),
     ("column", "tenants", "created_at", "SELECT"),
     ("column", "tenants", "description", "SELECT"),
@@ -267,11 +269,30 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "connector_template", "", "SELECT"),
     ("table", "connector_template_op", "", "SELECT"),
     ("table", "conversation", "", "SELECT"),
-    // 0295 (image.generate): the runner stores an agent-generated image as a conversation attachment
-    ("table", "conversation_attachment", "", "INSERT"),
+    // 0295 (image.generate): column-level INSERT only — no table INSERT, no UPDATE/DELETE, and never tenant_id/job_id
+    ("column", "conversation_attachment", "artifact_id", "INSERT"),
+    ("column", "conversation_attachment", "byte_size", "INSERT"),
+    (
+        "column",
+        "conversation_attachment",
+        "conversation_id",
+        "INSERT",
+    ),
+    ("column", "conversation_attachment", "created_by", "INSERT"),
+    ("column", "conversation_attachment", "direction", "INSERT"),
+    (
+        "column",
+        "conversation_attachment",
+        "display_name",
+        "INSERT",
+    ),
+    ("column", "conversation_attachment", "height", "INSERT"),
+    ("column", "conversation_attachment", "id", "INSERT"),
+    ("column", "conversation_attachment", "media_type", "INSERT"),
+    ("column", "conversation_attachment", "message_id", "INSERT"),
+    ("column", "conversation_attachment", "sha256", "INSERT"),
+    ("column", "conversation_attachment", "width", "INSERT"),
     ("table", "conversation_attachment", "", "SELECT"),
-    ("column", "conversation_attachment", "message_id", "UPDATE"),
-    ("column", "conversation_attachment", "deleted_at", "UPDATE"),
     ("table", "conversation_control", "", "SELECT"),
     ("table", "conversation_message", "", "INSERT"),
     ("table", "conversation_message", "", "SELECT"),
@@ -402,11 +423,12 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
 /// The SECURITY DEFINER functions `agent_runtime` may execute (explicitly or through PUBLIC): exactly these.
 const DEFINERS: &[&str] = &[
     "agent_all_scopes()",
-    // 0295 (image.generate): the attachment store's upload-intent and tombstone outbox functions
-    "agent_attachment_intent_open(uuid,uuid)",
-    "agent_attachment_intent_close(uuid,uuid)",
-    "agent_attachment_intent_discard(uuid,uuid)",
-    "agent_attachment_tombstone_queue(uuid,uuid)",
+    // 0295 (image.generate): tenant-bound wrappers for the attachment store's upload-intent / tombstone outbox
+    // (app_current_tenant() only, no tenant argument)
+    "agent_attachment_intent_open_own(uuid)",
+    "agent_attachment_intent_close_own(uuid)",
+    "agent_attachment_intent_discard_own(uuid)",
+    "agent_attachment_tombstone_queue_own(uuid)",
     "agent_licence_attribution(text)",
     // 0240: the MCP task poller leases due tasks across tenants (returns only tenant, job and task id)
     "agent_mcp_task_claim(integer,integer)",
@@ -583,6 +605,16 @@ async fn runtime_role_cannot_read_signup_or_licence_tables() {
         "SELECT verify_code FROM connector_bindings",
         "UPDATE connector_bindings SET enabled = false",
         "DELETE FROM channel_conversation_refs",
+        // 0295: the attachment write is column-level INSERT only — no relink/soft-delete, no tenant_id write, and no
+        // EXECUTE on the raw cross-tenant 0223 outbox functions
+        "UPDATE conversation_attachment SET message_id = NULL",
+        "UPDATE conversation_attachment SET deleted_at = now()",
+        "DELETE FROM conversation_attachment",
+        "INSERT INTO conversation_attachment (tenant_id) VALUES (gen_random_uuid())",
+        "SELECT agent_attachment_intent_open(gen_random_uuid(), gen_random_uuid())",
+        "SELECT agent_attachment_intent_close(gen_random_uuid(), gen_random_uuid())",
+        "SELECT agent_attachment_intent_discard(gen_random_uuid(), gen_random_uuid())",
+        "SELECT agent_attachment_tombstone_queue(gen_random_uuid(), gen_random_uuid())",
     ] {
         let mut tx = scoped(&rt, t, Some(j)).await;
         let err = sqlx::query(sql).execute(&mut *tx).await.unwrap_err();
@@ -621,6 +653,113 @@ async fn runtime_role_cannot_read_signup_or_licence_tables() {
             (t, j, "rt_job".to_owned(), "test".to_owned())
         ]
     );
+    rt.close().await;
+}
+
+/// 0295: the attachment outbox wrappers agent_runtime may execute are tenant-bound: they act on
+/// `app_current_tenant()` only, never on another tenant's rows, and refuse an unset tenant context (42501). The raw
+/// 0223 functions (arbitrary tenant UUID) stay `agent_app`-only (checked in
+/// `runtime_role_cannot_read_signup_or_licence_tables`).
+#[tokio::test]
+async fn attachment_outbox_helpers_are_tenant_guarded() {
+    let e = common::env().await;
+    let (t, j) = tenant_with_job(&e.owner, "attach-guard").await;
+    let (other, other_job) = tenant_with_job(&e.owner, "attach-other").await;
+    let rt = runtime_pool(&e.owner).await;
+    let att = Uuid::new_v4();
+    let artifact = Uuid::new_v4();
+    // Tenant t opens an intent (own tenant context).
+    {
+        let mut tx = scoped(&rt, t, Some(j)).await;
+        sqlx::query("SELECT agent_attachment_intent_open_own($1)")
+            .bind(att)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let row_tenant: Uuid = sqlx::query_scalar(
+        "SELECT tenant_id FROM conversation_attachment_upload_intent WHERE attachment_id = $1",
+    )
+    .bind(att)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(row_tenant, t, "the intent is the caller's tenant's row");
+    // Another tenant's context cannot close or discard t's intent: both answer nothing and leave t's row intact.
+    {
+        let mut tx = scoped(&rt, other, Some(other_job)).await;
+        let closed: bool = sqlx::query_scalar("SELECT agent_attachment_intent_close_own($1)")
+            .bind(att)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(!closed, "another tenant's context closes no row of t");
+        sqlx::query("SELECT agent_attachment_intent_discard_own($1)")
+            .bind(att)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let still: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_attachment_upload_intent \
+          WHERE tenant_id = $1 AND attachment_id = $2",
+    )
+    .bind(t)
+    .bind(att)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        still, 1,
+        "another tenant's wrapper calls never touch t's intent"
+    );
+    // Tenant t's own context closes and discards its intent and queues its tombstone.
+    {
+        let mut tx = scoped(&rt, t, Some(j)).await;
+        let closed: bool = sqlx::query_scalar("SELECT agent_attachment_intent_close_own($1)")
+            .bind(att)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(closed, "the intent opened is the one closed");
+        sqlx::query("SELECT agent_attachment_intent_discard_own($1)")
+            .bind(att)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT agent_attachment_tombstone_queue_own($1)")
+            .bind(artifact)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let tombstone_tenant: Uuid = sqlx::query_scalar(
+        "SELECT tenant_id FROM conversation_attachment_tombstone WHERE artifact_id = $1",
+    )
+    .bind(artifact)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(tombstone_tenant, t);
+    // A transaction with no tenant GUC at all is refused by every wrapper (42501).
+    for sql in [
+        "SELECT agent_attachment_intent_open_own($1)",
+        "SELECT agent_attachment_intent_close_own($1)",
+        "SELECT agent_attachment_intent_discard_own($1)",
+        "SELECT agent_attachment_tombstone_queue_own($1)",
+    ] {
+        let mut tx = rt.begin().await.unwrap();
+        let err = sqlx::query(sql)
+            .bind(Uuid::new_v4())
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{sql}: {err}");
+        tx.rollback().await.unwrap();
+    }
     rt.close().await;
 }
 
