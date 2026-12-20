@@ -957,13 +957,15 @@ impl Exec<'_> {
                         channel: None,
                         question: Some(self.question),
                     };
-                    let run = builtin::knowledge(
+                    let locale = self.design.languages.first().map(String::as_str);
+                    let run = builtin::knowledge_with_locale(
                         self.st,
                         self.tenant,
                         self.job,
                         self.design,
                         &asked,
                         &req.inputs,
+                        locale,
                     )
                     .await;
                     self.answers
