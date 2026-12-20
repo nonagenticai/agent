@@ -434,6 +434,14 @@ pub async fn resolve_endpoint(
         .or_else(|| spec(service).and_then(|s| s.formats.first().cloned()))
         .ok_or_else(|| unconfigured(service))?;
     let token = open_token(keyring, tenant, &row)?;
+    let requires_token =
+        spec(service).is_some_and(|s| s.required_fields.iter().any(|f| f == "token"));
+    if requires_token && token.is_none() {
+        return Err(ApiError::Unprocessable(
+            "token_required",
+            format!("{service} requires a token; enter it on Services."),
+        ));
+    }
     Ok(ResolvedEndpoint {
         id: row.id,
         service: service.to_string(),
@@ -527,6 +535,12 @@ fn invalid_field(field: &str, detail: impl Into<String>) -> ServiceError {
         format!("The field {field} is not valid."),
         Some((field, "invalid_field", detail.into())),
     )
+}
+
+/// Whether `field` is listed for `spec` in `required_fields` or `optional_fields`.
+fn field_allowed(spec: &ServiceSpec, field: &str) -> bool {
+    spec.required_fields.iter().any(|f| f == field)
+        || spec.optional_fields.iter().any(|f| f == field)
 }
 
 fn missing_required(field: &str, detail: impl Into<String>) -> ServiceError {
@@ -730,6 +744,20 @@ pub fn validate_write(
     let provider = read_optional_text(map, "provider")?;
     let api_format = read_optional_text(map, "api_format")?;
     let model = read_optional_text(map, "model")?;
+
+    for (field, present) in [
+        ("destination_url", destination.is_some()),
+        ("provider", provider.is_some()),
+        ("model", model.is_some()),
+        ("token", supplied_token.is_some()),
+    ] {
+        if present && !field_allowed(spec, field) {
+            return Err(invalid_field(
+                field,
+                format!("{field} is not a field of {service}"),
+            ));
+        }
+    }
 
     // Required fields (token has its own write-only semantics below).
     for req in &spec.required_fields {
@@ -1187,6 +1215,16 @@ pub async fn pinned_client(
     }
 }
 
+/// The deployment URL of a strata service (`STRATA_*_URL`), when configured.
+fn strata_deployment_url(st: &AppState, service: &str) -> Option<String> {
+    let raw = match service {
+        "strata_rag" => st.cfg.strata.rag_url.as_deref(),
+        "strata_ingest" => st.cfg.strata.ingest_url.as_deref(),
+        _ => None,
+    }?;
+    Some(raw.trim_end_matches('/').to_string())
+}
+
 /// Standard-dependency probe for a strata service: deployment URL + the tenant's standard token
 /// (static pair or minted bundle token). Returns `None` when the deployment has no URL.
 pub async fn probe_standard_dependency(st: &AppState, tenant: Uuid, service: &str) -> ProbeOutcome {
@@ -1296,6 +1334,19 @@ pub fn merge_test_draft(
         && t.chars().count() > MAX_SECRET
     {
         return Err(invalid_field("token", "token is too long"));
+    }
+    for (field, present) in [
+        ("destination_url", draft_dest.is_some()),
+        ("provider", draft_provider.is_some()),
+        ("model", draft_model.is_some()),
+        ("token", draft_token.is_some()),
+    ] {
+        if present && !field_allowed(spec, field) {
+            return Err(invalid_field(
+                field,
+                format!("{field} is not a field of {service}"),
+            ));
+        }
     }
     let draft_used = draft_dest.is_some()
         || draft_provider.is_some()
@@ -1454,7 +1505,12 @@ pub async fn probe_stored(
         .clone()
         .or_else(|| spec.formats.first().cloned())
         .unwrap_or_default();
-    let Some(dest) = row.destination_url.as_deref() else {
+    let dest = match row.destination_url.as_deref() {
+        Some(d) => Some(d.to_string()),
+        None if spec.strata_standard_dependency => strata_deployment_url(st, service),
+        None => None,
+    };
+    let Some(dest) = dest else {
         let outcome = ProbeOutcome::unconfigured();
         return Ok(probe_view(
             "tenant",
@@ -1467,11 +1523,26 @@ pub async fn probe_stored(
             outcome.detail.as_deref(),
         ));
     };
-    let outcome = probe(service, &api_format, dest, token.as_deref()).await;
+    // A tenant-chosen destination URL without a tenant token is unusable (the runtime refuses it
+    // too): no request is sent with a deployment/minted token.
+    if spec.strata_standard_dependency && row.destination_url.is_some() && token.is_none() {
+        let outcome = ProbeOutcome::unconfigured();
+        return Ok(probe_view(
+            "tenant",
+            service,
+            Some(dest.as_str()),
+            outcome.state,
+            outcome.http_status,
+            outcome.status_class,
+            outcome.latency_ms,
+            outcome.detail.as_deref(),
+        ));
+    }
+    let outcome = probe(service, &api_format, &dest, token.as_deref()).await;
     Ok(probe_view(
         "tenant",
         service,
-        Some(dest),
+        Some(dest.as_str()),
         outcome.state,
         outcome.http_status,
         outcome.status_class,
@@ -1517,7 +1588,13 @@ pub async fn probe_with_draft(
             outcome.detail.as_deref(),
         ));
     }
-    let Some(dest) = draft.destination_url.as_deref() else {
+    let deployment = if draft.spec.strata_standard_dependency {
+        strata_deployment_url(st, service)
+    } else {
+        None
+    };
+    let dest_owned = draft.destination_url.clone().or(deployment);
+    let Some(dest) = dest_owned.as_deref() else {
         let outcome = ProbeOutcome::unconfigured();
         return Ok(probe_view(
             draft.source,
@@ -1530,6 +1607,22 @@ pub async fn probe_with_draft(
             outcome.detail.as_deref(),
         ));
     };
+    if draft.spec.strata_standard_dependency
+        && draft.destination_url.is_some()
+        && draft.token.is_none()
+    {
+        let outcome = ProbeOutcome::unconfigured();
+        return Ok(probe_view(
+            draft.source,
+            service,
+            Some(dest),
+            outcome.state,
+            outcome.http_status,
+            outcome.status_class,
+            outcome.latency_ms,
+            outcome.detail.as_deref(),
+        ));
+    }
     if draft.api_format.is_empty() {
         let outcome = ProbeOutcome::unconfigured();
         return Ok(probe_view(
@@ -1671,6 +1764,26 @@ mod tests {
         let body = json!({"destination_url": "https://rag.internal"});
         let ok = validate_write("strata_rag", None, &body).unwrap();
         assert_eq!(ok.destination_url.as_deref(), Some("https://rag.internal"));
+    }
+
+    #[test]
+    fn per_service_optional_fields_refuse_unlisted_fields() {
+        let body = json!({
+            "destination_url": "https://api.example.com/v1",
+            "provider": "acme",
+            "model": "text-embedding-3-small",
+            "token": "secret"
+        });
+        let e = validate_write("embedding", None, &body).unwrap_err();
+        assert_eq!(e.code, "invalid_field");
+        assert_eq!(e.fields[0].field, "provider");
+        let docling = json!({
+            "destination_url": "https://docling.example",
+            "model": "m"
+        });
+        let e = validate_write("docling", None, &docling).unwrap_err();
+        assert_eq!(e.code, "invalid_field");
+        assert_eq!(e.fields[0].field, "model");
     }
 
     #[test]

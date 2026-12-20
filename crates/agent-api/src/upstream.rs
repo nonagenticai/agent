@@ -127,6 +127,9 @@ pub struct Call<'a> {
     timeout: Option<Duration>,
     /// Set when `auth.token` is a tenant bundle token: a 401 re-mints it and resends once ([`Call::send_any`]).
     renew: Option<Renewal>,
+    /// A client supplied by the caller (a destination-policy pinned client for a tenant override
+    /// URL); `None` uses the shared client passed to [`Call::send`].
+    client: Option<reqwest::Client>,
 }
 
 impl<'a> Call<'a> {
@@ -148,11 +151,18 @@ impl<'a> Call<'a> {
             payload: Payload::Empty,
             timeout: None,
             renew: None,
+            client: None,
         }
     }
 
     pub fn auth(mut self, auth: Auth<'a>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Use `client` for this call instead of the shared client passed to [`Call::send`].
+    pub fn client(mut self, client: Option<reqwest::Client>) -> Self {
+        self.client = client;
         self
     }
 
@@ -199,7 +209,9 @@ impl<'a> Call<'a> {
             _ => None,
         };
         let payload = std::mem::replace(&mut self.payload, Payload::Empty);
-        let first = self.exchange(http, self.auth, payload).await?;
+        let pinned = self.client.clone();
+        let client = pinned.as_ref().unwrap_or(http);
+        let first = self.exchange(client, self.auth, payload).await?;
         if first.status == StatusCode::UNAUTHORIZED
             && let (Some(renew), Some(body)) = (&self.renew, again)
             && let Some(fresh) = renew.fresh().await
@@ -209,7 +221,7 @@ impl<'a> Call<'a> {
                 token: Some(&fresh),
                 ..self.auth
             };
-            return self.exchange(http, auth, body).await;
+            return self.exchange(client, auth, body).await;
         }
         if first.status == StatusCode::UNAUTHORIZED
             && let Some(renew) = &self.renew
@@ -228,7 +240,7 @@ impl<'a> Call<'a> {
         payload: Payload,
     ) -> ApiResult<Reply> {
         let name = self.name;
-        let url = format!("{}{}", self.base.trim_end_matches('/'), self.path);
+        let url = crate::services::formats::join_url(self.base, self.path);
         let default = match payload {
             Payload::Multipart(_) => LONG_TIMEOUT,
             _ => DEFAULT_TIMEOUT,

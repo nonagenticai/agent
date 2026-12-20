@@ -164,6 +164,9 @@ fn encode_anthropic(body: &Value) -> Value {
     if let Some(t) = body.get("temperature") {
         out.insert("temperature".into(), t.clone());
     }
+    if let Some(stream) = body.get("stream") {
+        out.insert("stream".into(), stream.clone());
+    }
     Value::Object(out)
 }
 
@@ -214,6 +217,75 @@ pub fn decode_chat_response(format: &str, v: Value) -> Value {
         "anthropic_messages" => decode_anthropic(&v),
         "google_generate_content" => decode_google(&v),
         _ => v,
+    }
+}
+
+/// One parsed streaming chunk of a chat format (OpenAI `chat.completion.chunk`, an Anthropic SSE
+/// event, or a Google `generateContent` chunk).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamChunk {
+    pub text: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub done: bool,
+    pub error: bool,
+}
+
+/// Parse one SSE `data:` JSON payload for `format` into a format-neutral chunk. `error` is set
+/// when the provider reported an error object; `done` when the stream signalled its own end
+/// (Anthropic `message_stop`).
+pub fn decode_stream_chunk(format: &str, v: &Value) -> StreamChunk {
+    match format {
+        "anthropic_messages" => match v["type"].as_str() {
+            Some("message_start") => StreamChunk {
+                input_tokens: v["message"]["usage"]["input_tokens"].as_u64(),
+                ..StreamChunk::default()
+            },
+            Some("content_block_delta") => StreamChunk {
+                text: v["delta"]["text"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned),
+                ..StreamChunk::default()
+            },
+            Some("message_delta") => StreamChunk {
+                output_tokens: v["usage"]["output_tokens"].as_u64(),
+                ..StreamChunk::default()
+            },
+            Some("message_stop") => StreamChunk {
+                done: true,
+                ..StreamChunk::default()
+            },
+            Some("error") => StreamChunk {
+                error: true,
+                ..StreamChunk::default()
+            },
+            _ => StreamChunk::default(),
+        },
+        "google_generate_content" => {
+            let error = !v["error"].is_null();
+            let decoded = decode_google(v);
+            StreamChunk {
+                text: decoded["choices"][0]["message"]["content"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned),
+                input_tokens: decoded["usage"]["prompt_tokens"].as_u64(),
+                output_tokens: decoded["usage"]["completion_tokens"].as_u64(),
+                done: false,
+                error,
+            }
+        }
+        _ => StreamChunk {
+            text: v["choices"][0]["delta"]["content"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned),
+            input_tokens: v["usage"]["prompt_tokens"].as_u64(),
+            output_tokens: v["usage"]["completion_tokens"].as_u64(),
+            done: false,
+            error: !v["error"].is_null(),
+        },
     }
 }
 
@@ -282,6 +354,21 @@ mod tests {
         assert_eq!(
             join_url("https://provider.example", "/v1/chat/completions"),
             "https://provider.example/v1/chat/completions"
+        );
+        assert_eq!(
+            join_url("https://router.example/api", "/api/chat/completions"),
+            "https://router.example/api/chat/completions"
+        );
+        assert_eq!(
+            join_url(
+                "https://generativelanguage.example/v1beta",
+                "/v1beta/models"
+            ),
+            "https://generativelanguage.example/v1beta/models"
+        );
+        assert_eq!(
+            join_url("https://laya.example/v1", "/v1/systemone"),
+            "https://laya.example/v1/systemone"
         );
     }
 
@@ -355,6 +442,36 @@ mod tests {
         assert_eq!(a["system"], "be brief");
         assert_eq!(a["max_tokens"], 64);
         assert_eq!(a["messages"], json!([{"role": "user", "content": "hi"}]));
+        let stream = encode_chat_body(
+            "anthropic_messages",
+            &json!({
+                "model": "claude-test",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }),
+        );
+        assert_eq!(stream["stream"], true);
+    }
+
+    #[test]
+    fn stream_chunks_decode_for_each_chat_format() {
+        let o = decode_stream_chunk(
+            "openai_chat",
+            &json!({"choices": [{"delta": {"content": "hi"}}]}),
+        );
+        assert_eq!(o.text.as_deref(), Some("hi"));
+        let a = decode_stream_chunk(
+            "anthropic_messages",
+            &json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}),
+        );
+        assert_eq!(a.text.as_deref(), Some("hi"));
+        let g = decode_stream_chunk(
+            "google_generate_content",
+            &json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+                    "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1}}),
+        );
+        assert_eq!(g.text.as_deref(), Some("hi"));
+        assert_eq!((g.input_tokens, g.output_tokens), (Some(2), Some(1)));
     }
 
     #[test]

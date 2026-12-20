@@ -498,7 +498,7 @@ impl OpenAiDrafter {
         let payload = self.body(call, input, sample);
         let encoded = crate::services::formats::encode_chat_body(&self.api_format, &payload);
         let url = crate::services::formats::chat_url(&self.url, &self.api_format, &self.model)
-            .unwrap_or_else(|| format!("{}/chat/completions", self.url));
+            .unwrap_or_else(|| crate::services::formats::join_url(&self.url, "/chat/completions"));
         let op = format!("generator.{}", call.use_label());
         // A shed or transiently failed call (the router's 503 queue_rejected, its 502 for an
         // upstream 429/5xx) is retried: the request is rebuilt per attempt and every attempt

@@ -93,8 +93,8 @@ impl Kind {
         let base = base_url.trim_end_matches('/');
         match self {
             Kind::Openai => format!("{base}/models"),
-            Kind::Laya => format!("{base}/v1/models"),
-            Kind::W2v => format!("{base}/health"),
+            Kind::Laya => crate::services::formats::join_url(base, "/v1/models"),
+            Kind::W2v => crate::services::formats::join_url(base, "/health"),
         }
     }
 }
