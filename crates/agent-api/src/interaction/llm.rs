@@ -310,9 +310,7 @@ async fn step(
                 }
             }
             Phase::Queued(mut queue) => {
-                let Some(ev) = queue.pop_front() else {
-                    return None;
-                };
+                let ev = queue.pop_front()?;
                 let last = !matches!(ev, Ok(BackendEvent::Delta(_)));
                 return Some((
                     ev,
