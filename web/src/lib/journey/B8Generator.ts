@@ -125,11 +125,7 @@ export function operationRefusal(e: unknown): string {
 /** Upload refusals as one line the panel shows next to the file (413 too large, 422 unreadable, 409 no gates model). */
 export function uploadRefusal(e: unknown): string {
 	if (e instanceof ApiError) {
-		if (
-			e.code === 'gates_provider_missing' ||
-			e.code === 'unconfigured' ||
-			e.code === 'token_required'
-		)
+		if (e.code === 'gates_provider_missing' || e.code === 'unconfigured' || e.code === 'token_required')
 			return 'The platform tenant has no gates model bound yet — configure it in Services, then upload again.';
 		if (e.status === 413) return 'The file is too large (413). Split the export and upload the parts.';
 		if (e.status === 422) return `The file could not be read (422 ${e.code}): ${e.message}`;

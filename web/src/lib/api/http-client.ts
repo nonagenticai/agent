@@ -123,9 +123,7 @@ function queryString(q: Query | undefined): string {
  */
 export function errorOf(status: number, value: unknown): ApiError {
 	const obj =
-		value && typeof value === 'object' && !Array.isArray(value)
-			? (value as Record<string, unknown>)
-			: null;
+		value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 	const nested =
 		obj?.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
 			? (obj.error as Record<string, unknown>)
