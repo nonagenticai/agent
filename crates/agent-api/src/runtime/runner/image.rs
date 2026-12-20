@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use super::Runner;
 use super::ops::{OpOutcome, OpState, failed, outcome};
 use crate::attachments::AttachmentRef;
-use crate::attachments::store::{Direction, NewAttachment, PgAttachmentStore};
+use crate::attachments::store::{Direction, NewAttachment, PgAttachmentStore, link_to_message};
 use crate::channels::webchat::CHANNEL;
 use crate::conversations::edge_link::DeliverKind;
 use crate::conversations::{staff, store, webchat_stream};
@@ -173,7 +173,7 @@ impl Runner {
                 );
             }
         };
-        if let Err(e) = store::link_to_message(
+        if let Err(e) = link_to_message(
             &mut tx,
             &call.conversation_id,
             stored.message_id,

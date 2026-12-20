@@ -959,7 +959,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            out.bytes, b"\x89PNG-render",
+            out.bytes.as_slice(),
+            b"\x89PNG-render",
             "the document's bytes, not image_b64"
         );
         assert_eq!(out.document, DOC);
@@ -999,7 +1000,7 @@ mod tests {
             .jeveration_text_to_image("a red fox", None)
             .await
             .unwrap();
-        assert_eq!(out.bytes, b"\x89PNG-render");
+        assert_eq!(out.bytes.as_slice(), b"\x89PNG-render");
         assert_eq!(
             log.lock().unwrap()[0].body,
             json!({"input": {"prompt": "a red fox"}}),
