@@ -377,7 +377,8 @@ struct CodeRow {
     n: i64,
 }
 
-/// `operationStats`: the last 30 days per `(op, route, instance)`.
+/// `operationStats`: the last 30 days per `(op, route, instance)`. Calls never sent because the job does not
+/// offer the operation (`route = 'not_offered'`) are not calls and are left out: the call list still shows them.
 async fn operation_stats(
     JobMember(j): JobMember,
     State(st): State<AppState>,
@@ -394,6 +395,7 @@ async fn operation_stats(
                 percentile_disc(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_ms \
            FROM operation_call \
           WHERE job_id = $1 AND started_at >= now() - interval '30 days' \
+            AND route <> 'not_offered' \
           GROUP BY operation, route, instance_id \
           ORDER BY operation, route, instance_id NULLS FIRST",
     )
@@ -407,6 +409,7 @@ async fn operation_stats(
                 count(*) AS n \
            FROM operation_call \
           WHERE job_id = $1 AND started_at >= now() - interval '30 days' \
+            AND route <> 'not_offered' \
             AND state IN ('error', 'unknown_outcome') \
           GROUP BY 1, 2, 3, 4 \
           ORDER BY 1, 2, 3, n DESC, code",
