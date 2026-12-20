@@ -635,3 +635,157 @@ async fn grid_never_started_without_an_approve_and_boot_resumes_queued_grid() {
     let rows = grid_rows(&x).await;
     assert!(rows[0].2 == "done" || rows[0].2 == "failed", "{rows:?}");
 }
+
+// ---- cut judge override (`INTERNAL_LLM_JUDGE_TENANTS`) ------------------------------------------------------------
+
+#[derive(Default)]
+struct CutRec {
+    chat: std::sync::Mutex<Vec<Value>>,
+    laya: std::sync::Mutex<Vec<Value>>,
+}
+
+async fn cut_chat(
+    axum::extract::State(r): axum::extract::State<std::sync::Arc<CutRec>>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    r.chat.lock().unwrap().push(body);
+    axum::Json(json!({
+        "model": "tier-flash",
+        "choices": [{"message": {"role": "assistant", "content": "{\"choice\":\"yes\",\"confidence\":0.9}"}}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 3},
+    }))
+}
+
+async fn cut_systemone(
+    axum::extract::State(r): axum::extract::State<std::sync::Arc<CutRec>>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    r.laya.lock().unwrap().push(body.clone());
+    let mut answers = serde_json::Map::new();
+    for (key, _) in body["questions"].as_object().into_iter().flatten() {
+        answers.insert(key.clone(), json!({"choice": "yes", "confidence": 0.9}));
+    }
+    axum::Json(json!({
+        "model": "jev-test",
+        "answers": answers,
+        "usage": {"input_tokens": 11, "output_tokens": 3},
+    }))
+}
+
+async fn cut_fake() -> (String, std::sync::Arc<CutRec>) {
+    let rec = std::sync::Arc::new(CutRec::default());
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(cut_chat))
+        .route("/v1/systemone", axum::routing::post(cut_systemone))
+        .with_state(rec.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}"), rec)
+}
+
+fn cut_question() -> agent_api::validation::judge::Question {
+    agent_api::validation::judge::Question {
+        id: Uuid::new_v4(),
+        question: "How long do I have to return?".into(),
+        expected: "30 days".into(),
+        reference: "policy.returns §2".into(),
+        activity: String::new(),
+        behavior: false,
+    }
+}
+
+#[tokio::test]
+async fn listed_tenant_cut_judge_uses_the_router_not_laya() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::{Judge, Says};
+    let (base, rec) = cut_fake().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        v.insert(
+            "AGENT_PLATFORM_TENANT_ID".into(),
+            Uuid::new_v4().to_string(),
+        );
+        v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
+        v.insert("INTERNAL_LAYA_URL".into(), base.clone());
+        v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
+        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
+        v.insert(
+            "INTERNAL_LLM_MODEL_OVERRIDES".into(),
+            format!("{{\"{tenant}\": \"tier-flash\"}}"),
+        );
+    })
+    .await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    common::minter::grant_shared(tenant, "inference-router", "judge-router-token");
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: "u-val-judge".into(),
+    };
+    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
+    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+        .await
+        .expect("judged");
+    assert_eq!(judged.says, Says::Same);
+    assert!((judged.confidence - 0.9).abs() < 1e-9);
+    let usage = judged.usage.expect("usage");
+    assert_eq!(usage.model, "tier-flash");
+    assert_eq!((usage.tokens_in, usage.tokens_out), (20, 3));
+    let chat = rec.chat.lock().unwrap();
+    assert_eq!(chat.len(), 1);
+    assert_eq!(chat[0]["model"], json!("tier-flash"));
+    assert_eq!(chat[0]["temperature"], json!(0));
+    assert_eq!(chat[0]["response_format"], json!({"type": "json_object"}));
+    assert_eq!(
+        chat[0]["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
+    assert!(
+        chat[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("same answer")
+    );
+    assert!(
+        rec.laya.lock().unwrap().is_empty(),
+        "Laya /v1/systemone is not called for the cut judge of an opted-in tenant"
+    );
+}
+
+#[tokio::test]
+async fn unlisted_tenant_cut_judge_keeps_laya() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::{Judge, Says};
+    let (base, rec) = cut_fake().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
+        v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
+        v.insert("INTERNAL_LAYA_URL".into(), base.clone());
+        v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
+    })
+    .await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: "u-val-judge".into(),
+    };
+    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
+    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+        .await
+        .expect("judged");
+    assert_eq!(judged.says, Says::Same);
+    assert!(rec.chat.lock().unwrap().is_empty(), "no router judge call");
+    let laya = rec.laya.lock().unwrap();
+    assert_eq!(laya.len(), 1, "Laya judges an unlisted tenant's cut");
+    assert!(laya[0]["questions"]["same_answer"].is_object());
+    let usage = judged.usage.expect("usage");
+    assert_eq!(usage.provider_id, "internal");
+    assert_eq!(usage.model, "jev-test");
+}
