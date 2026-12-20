@@ -116,7 +116,7 @@ impl Runner {
             job_id: job.id,
             job_key: job.key.clone(),
         };
-        if channel == "staff" {
+        let published = if channel == "staff" {
             webchat_stream::published_staff_surface(
                 &self.st,
                 &scope,
@@ -125,7 +125,7 @@ impl Runner {
                 &payload,
                 "",
             )
-            .await;
+            .await
         } else {
             webchat_stream::published_surface(
                 &self.st,
@@ -136,7 +136,15 @@ impl Runner {
                 &payload,
                 "",
             )
-            .await;
+            .await
+        };
+        // Stored before published: if the surface could not be persisted (or its payload was refused), the live
+        // frame was not sent either, and the model sees the failure instead of a phantom "shown".
+        if let Err(e) = published {
+            return failed(
+                "upstream_unavailable",
+                format!("the surface could not be stored: {e}"),
+            );
         }
         let mut out = Map::new();
         out.insert("surface_id".into(), json!(template.key));
