@@ -174,6 +174,64 @@ fn check_host_addrs(host: &str, addrs: &[IpAddr]) -> Result<&'static str, Refusa
     Ok(first_reason.unwrap_or("allowed_public_unicast"))
 }
 
+/// Test-only: admit an HTTP/HTTPS loopback fake on `port`. A no-op in release builds; production
+/// always applies the contract destination policy.
+pub fn allow_test_loopback_port(port: u16) {
+    #[cfg(debug_assertions)]
+    test_loopback::allow(port);
+    #[cfg(not(debug_assertions))]
+    let _ = port;
+}
+
+/// The debug-only loopback admission used by tests' local HTTP fakes.
+#[cfg(debug_assertions)]
+mod test_loopback {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    fn ports() -> &'static Mutex<HashSet<u16>> {
+        static PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+        PORTS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub fn allow(port: u16) {
+        ports()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(port);
+    }
+
+    pub fn allowed(url: &reqwest::Url) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let host = crate::netguard::bare_host(url);
+        let loopback = host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or_else(|_| host == "localhost" || host.ends_with(".localhost"));
+        loopback
+            && url.port_or_known_default().is_some_and(|p| {
+                ports()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&p)
+            })
+    }
+}
+
+/// The destination check used by service validation, probes and runtime calls: the strict contract
+/// rules plus the debug-only test loopback admission when a test registered the port.
+pub fn check_destination_url(raw: &str) -> Result<Url, Refusal> {
+    #[cfg(debug_assertions)]
+    if let Ok(url) = Url::parse(raw.trim())
+        && test_loopback::allowed(&url)
+    {
+        return Ok(url);
+    }
+    check_url_static(raw)
+}
+
 /// The static URL rules: HTTPS only, no credentials in the URL, and an IP literal's address must pass.
 /// Hostnames are checked against their resolved addresses in [`resolve_and_check`].
 pub fn check_url_static(raw: &str) -> Result<Url, Refusal> {
@@ -262,7 +320,16 @@ pub async fn resolve_and_check(
     raw: &str,
     timeout: Duration,
 ) -> Result<(Url, SocketAddr, &'static str), Admission> {
-    let url = check_url_static(raw).map_err(|r| Admission::Refused(r.code()))?;
+    let url = check_destination_url(raw).map_err(|r| Admission::Refused(r.code()))?;
+    #[cfg(debug_assertions)]
+    if test_loopback::allowed(&url) {
+        let host = netguard::bare_host(&url);
+        let port = url.port_or_known_default().unwrap_or(80);
+        let ip = host
+            .parse::<IpAddr>()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        return Ok((url, SocketAddr::new(ip, port), "allowed_test_loopback"));
+    }
     let host = netguard::bare_host(&url);
     let port = url.port_or_known_default().unwrap_or(443);
     let (ip, reason) = match host.parse::<IpAddr>() {

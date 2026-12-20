@@ -293,23 +293,25 @@ mod tests {
         (format!("http://{addr}/v1"), seen)
     }
 
-    // Guards `client_for`'s `actor: r.actor`: the job's internal `qualify` model is called with the router identity
-    // and the resolved actor (agent's service account), not without one.
+    // Guards `client_for` over a keyed BYO service endpoint: the model is called at that endpoint with no
+    // platform/router identity headers (BYO only).
     #[tokio::test]
-    async fn the_internal_qualify_passthrough_carries_the_resolved_actor() {
+    async fn byo_qualify_passthrough_uses_the_service_endpoint_without_router_identity() {
         let (url, seen) = upstream().await;
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        crate::services::policy::allow_test_loopback_port(port);
         let tenant = Uuid::new_v4();
-        let actor = Uuid::new_v4();
+        let base = url.trim_end_matches("/v1").to_string();
         let r = ResolvedLlm {
-            provider_id: None,
-            base_url: url,
-            model: "local-llm".into(),
+            provider_id: Some(Uuid::new_v4()),
+            base_url: base,
+            model: "gpt-x".into(),
             kind: Kind::Openai,
-            funding: "local_gpu",
-            key: None,
+            funding: "tenant_byo",
+            key: Some(crate::providers::llm::LlmKey::for_test("sk-byo-key")),
             voice: None,
-            effective_tenant: Some(tenant),
-            actor: Some(actor),
+            effective_tenant: None,
+            actor: None,
             tenant_licence: None,
             api_format: "openai_chat".into(),
             service: "llm_medium".into(),
@@ -317,7 +319,8 @@ mod tests {
         let p = client_for(&Policy::default(), Duration::from_secs(5), tenant, r)
             .await
             .unwrap()
-            .expect("the internal model serves");
+            .expect("a keyed OpenAI-compatible service serves");
+        assert!(!p.effective_tenant);
         let req = InteractionRequest::new(
             &Scope {
                 tenant,
@@ -327,13 +330,6 @@ mod tests {
             vec![Message::text(Role::User, "hi")],
         );
         assert_eq!(collect(p.respond(req)).await.unwrap().text, "ok");
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [[
-                Some("agent".to_string()),
-                Some(providers_llm::tenant_level_project_id(tenant).to_string()),
-                Some(actor.to_string()),
-            ]]
-        );
+        assert_eq!(*seen.lock().unwrap(), [[None, None, None]]);
     }
 }

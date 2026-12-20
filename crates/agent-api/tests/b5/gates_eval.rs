@@ -1,8 +1,7 @@
 //! B5 T10 — the gate playground (`POST /api/jobs/{job}/gates/evaluate`), the runtime's verdict log
-//! (`job_design::gates::engine::{evaluate, log}`) and `GET /api/jobs/{job}/gates/verdicts`. The job's tenant is the
-//! platform tenant (`AGENT_PLATFORM_TENANT_ID`), so its `gates` use resolves to the internal Laya (D70), here the
-//! loopback fake of `laya.rs`. Real Postgres 18; the playground through `agent_app`, the runtime run as
-//! `agent_runtime`.
+//! (`job_design::gates::engine::{evaluate, log}`) and `GET /api/jobs/{job}/gates/verdicts`. The tenant's
+//! `decision_model` service points at the loopback fake of `laya.rs`. Real Postgres 18; the playground through
+//! `agent_app`, the runtime run as `agent_runtime`.
 use agent_api::design::{CaseDesign, DesignOf};
 use agent_api::job_design::gates::engine::{self, EvalInput, LogAt, ToolAsk, UsageBy};
 use agent_api::job_design::gates::library;
@@ -23,28 +22,28 @@ struct Ex {
     e: TestEnv,
     f: ContractJob,
     fake: Fake,
+    provider_id: String,
     designer: String,
     observer: String,
 }
 
-/// A platform-tenant job whose internal Laya is the fake in `mode`.
+/// A job whose tenant `decision_model` service is the fake Laya in `mode`.
 async fn setup(mode: &str) -> Ex {
     let fake = fake().await;
     let tenant = Uuid::new_v4();
     let url = fake.url(mode);
-    let e = common::env_with(|vars| {
-        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
-        vars.insert("INTERNAL_LAYA_URL".into(), url);
-        vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = crate::b5::support::new_job_for(&e, tenant).await;
+    let provider_id = common::services::decision_model(&e, tenant, &url, "jev-latest", TOKEN)
+        .await
+        .to_string();
     insert_user(&e.owner, DESIGNER, tenant, "job_designer").await;
     insert_user(&e.owner, OBSERVER, tenant, "").await;
     Ex {
         e,
         f,
         fake,
+        provider_id,
         designer: person(DESIGNER, &[]),
         observer: person(OBSERVER, &[]),
     }
@@ -546,8 +545,8 @@ async fn usage_recorded_once_per_laya_call() {
         [(
             "gate".to_string(),
             "gate_p1".to_string(),
-            "internal".to_string(),
-            "local_gpu".to_string(),
+            x.provider_id.clone(),
+            "tenant_byo".to_string(),
             42,
             3
         )]

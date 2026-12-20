@@ -43,6 +43,7 @@ import {
 	supportsProvider,
 } from '../../src/lib/services/catalogue';
 import { ApiError } from '../../src/lib/api/errors';
+import { errorOf } from '../../src/lib/api/http-client';
 import { session } from '../../src/lib/auth/session.svelte';
 import type { Me } from '../../src/lib/api/types/core';
 
@@ -392,6 +393,28 @@ describe('draft -> DTO builders', () => {
 		expect(errorText(e)).toBe(
 			'Required field missing (missing_required_field) — token: token_required — no token stored',
 		);
+	});
+	it('parses the top-level services error body so code and fields survive', () => {
+		const body = {
+			code: 'missing_required_field',
+			message: 'The required field token is missing.',
+			fields: [{ field: 'token', code: 'token_required', detail: 'no token stored' }],
+		};
+		const e = errorOf(422, body);
+		expect(e).toBeInstanceOf(ApiError);
+		expect(e.status).toBe(422);
+		expect(e.code).toBe('missing_required_field');
+		expect(e.message).toBe('The required field token is missing.');
+		expect(e.details.fields).toEqual(body.fields);
+		expect(errorText(e)).toBe(
+			'The required field token is missing. (missing_required_field) — token: token_required — no token stored',
+		);
+		// The legacy nested envelope keeps working unchanged.
+		const nested = errorOf(403, {
+			error: { code: 'forbidden', message: 'nope', missing_role: 'tenant_admin' },
+		});
+		expect(nested.code).toBe('forbidden');
+		expect(nested.details).toEqual({ missing_role: 'tenant_admin' });
 	});
 });
 

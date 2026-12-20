@@ -1,5 +1,5 @@
 // B8 T10a / T10b generator UI: the F-54 draft hint, the F-23 operation proposal drawer, the F-53 evidence upload and
-// the D97 tenant run page (409 generator_provider_missing → Services link, BYO funding line).
+// the D97 tenant run page (missing generator service → Services link, BYO funding line).
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../src/lib/api/errors';
 
@@ -66,12 +66,16 @@ describe('B8 generator logic', () => {
 			/422 unreadable_export/,
 		);
 		expect(uploadRefusal(new ApiError(409, 'gates_provider_missing', 'x'))).toMatch(/gates model/);
+		expect(uploadRefusal(new ApiError(503, 'unconfigured', 'x'))).toMatch(/gates model/);
+		expect(uploadRefusal(new ApiError(422, 'token_required', 'x'))).toMatch(/gates model/);
 		expect(countRows('a,b\n1,2\n3,4\n', 'x.csv')).toBe(2);
 		expect(countRows('{"a":1}\n{"a":2}\n', 'x.jsonl')).toBe(2);
 	});
 
 	it('tenant run: provider-missing detection, BYO note, route', () => {
 		expect(providerMissing(new ApiError(409, 'generator_provider_missing', 'x'))).toBe(true);
+		expect(providerMissing(new ApiError(503, 'unconfigured', 'x'))).toBe(true);
+		expect(providerMissing(new ApiError(422, 'token_required', 'x'))).toBe(true);
 		expect(providerMissing(new ApiError(409, 'other', 'x'))).toBe(false);
 		expect(PROVIDERS_LINK).toBe('/admin/services#llm_medium');
 		expect(tenantRunHref('customer_care', 12)).toBe('/admin/jobs/customer_care/discovery/runs/12');

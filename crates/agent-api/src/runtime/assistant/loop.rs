@@ -884,70 +884,56 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    // Guards `model_in`'s internal arm (`platform_client(LLM_TIMEOUT, r.effective_tenant, r.actor)`): the platform
-    // model's calls carry X-App-Id / X-Project-Id / X-Actor-Id; a tenant provider's (netguard client) none of them.
+    // Guards `model_in` over a keyed BYO service endpoint: it builds a callable model through the
+    // destination policy (loopback admitted by the test port hook) and sends no platform/router identity;
+    // a keyless resolved model builds none.
     #[tokio::test]
-    async fn chat_sends_the_router_identity_to_the_platform_model_only() {
-        use axum::http::HeaderMap;
-        type Seen = Vec<[Option<String>; 3]>;
-        let seen: std::sync::Arc<std::sync::Mutex<Seen>> = Default::default();
-        let s2 = seen.clone();
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move |h: HeaderMap| {
-                let seen = s2.clone();
-                async move {
-                    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(String::from);
-                    seen.lock().unwrap().push([
-                        get("x-app-id"),
-                        get("x-project-id"),
-                        get("x-actor-id"),
-                    ]);
-                    axum::Json(json!({"choices": [{"message": {"content": "ok"}}]}))
-                }
-            }),
-        );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let url = format!("http://{addr}/v1");
-
+    async fn model_in_builds_a_keyed_byo_model_and_none_without_a_key() {
+        let (url, seen) = upstream().await;
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        crate::services::policy::allow_test_loopback_port(port);
         let tenant = Uuid::new_v4();
-        let actor = Uuid::new_v4();
-        let b = body("m", &SystemMessage::default(), "{}", &[], &[]);
-        // the internal lane as crate::providers::llm::resolve hands it over, built by the real `model`
-        let resolved = ResolvedLlm {
-            provider_id: None,
-            base_url: format!("{url}/"),
-            model: "local-llm".into(),
+        let provider = Uuid::new_v4();
+        let keyed = ResolvedLlm {
+            provider_id: Some(provider),
+            base_url: url.clone(),
+            model: "m".into(),
             kind: Kind::Openai,
-            funding: "local_gpu",
-            key: None,
+            funding: "tenant_byo",
+            key: Some(crate::providers::llm::LlmKey::for_test("sk-byo-key")),
             voice: None,
-            effective_tenant: Some(tenant),
-            actor: Some(actor),
+            effective_tenant: None,
+            actor: None,
             tenant_licence: None,
             api_format: "openai_chat".into(),
             service: "llm_small".into(),
         };
-        let internal = model_in(&netguard::Policy::default(), tenant, resolved)
+        let m = model_in(&netguard::Policy::default(), tenant, keyed)
             .await
             .unwrap()
-            .expect("the internal model is callable");
-        assert!(internal.internal());
-        assert!(chat(&internal, &b).await.0.is_ok());
-        let byo = test_model(&url, "0199f0c2-tenant-provider", None);
-        assert!(chat(&byo, &b).await.0.is_ok());
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                [
-                    Some("agent".to_string()),
-                    Some(crate::providers::llm::tenant_level_project_id(tenant).to_string()),
-                    Some(actor.to_string()),
-                ],
-                [None, None, None],
-            ]
+            .expect("a keyed OpenAI-compatible service is callable");
+        let b = body("m", &SystemMessage::default(), "{}", &[], &[]);
+        assert!(chat(&m, &b).await.0.is_ok());
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+        let keyless = ResolvedLlm {
+            provider_id: Some(provider),
+            base_url: url,
+            model: "m".into(),
+            kind: Kind::Openai,
+            funding: "tenant_byo",
+            key: None,
+            voice: None,
+            effective_tenant: None,
+            actor: None,
+            tenant_licence: None,
+            api_format: "openai_chat".into(),
+            service: "llm_small".into(),
+        };
+        assert!(
+            model_in(&netguard::Policy::default(), tenant, keyless)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

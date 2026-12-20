@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_api::connectors::transport::Transport;
-use agent_api::netguard::Policy;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -15,7 +13,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use agent_api::knowledge::coverage;
-use agent_api::providers::llm::{INTERNAL_PROVIDER_ID, tenant_level_project_id};
 
 use crate::common;
 use crate::common::strata_fake::{self, lock};
@@ -332,47 +329,16 @@ async fn ja_files_2_mp3_queued_not_ingested() {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, llm_app).await.unwrap() });
 
-    // the API with the test-only loopback netguard policy (the fake provider is on 127.0.0.1)
-    let mut st = e.state.clone();
-    let mut cfg = (*st.cfg).clone();
-    cfg.connector_policy.allow_loopback = true;
-    st.cfg = Arc::new(cfg);
-    st.connectors = Transport::new(Policy {
-        allow_loopback: true,
-        private_targets: vec![],
-    });
-    let app = agent_api::router(st);
-
-    // bind the tenant's generator provider (tenant_byo) to the fake model
-    let (s, p) = send(
-        &app,
-        common::json(
-            "POST",
-            "/api/providers",
-            Some(&admin),
-            json!({
-                "name": "Fake Gen",
-                "kind": "openai",
-                "base_url": format!("http://{addr}/v1"),
-                "models": ["gpt-4.1"],
-                "secret": "sk-good-1",
-            }),
-        ),
+    // the runtime resolves the tenant's llm_medium service at the fake model
+    common::services::llm_medium(
+        &e,
+        tenant,
+        &format!("http://{addr}/v1"),
+        "gpt-4.1",
+        "sk-good-1",
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "create provider: {p}");
-    let pid: Uuid = p["id"].as_str().expect("provider id").parse().unwrap();
-    let (s, b) = send(
-        &app,
-        common::json(
-            "PUT",
-            "/api/providers/uses/generator",
-            Some(&admin),
-            json!({"provider_id": pid, "model": "gpt-4.1"}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "bind generator: {b}");
+    let app = e.app.clone();
 
     let session_id = insert_session(&e, tenant, &sub, None).await;
 
@@ -1522,12 +1488,11 @@ async fn chat_inline_upload_refused_while_ingest_provision_pending() {
     assert_eq!(n, 0, "no artifact row before the gate passes");
 }
 
-/// RM10: the platform-owned tenant resolves the authoring model to the internal provider on the
-/// same path as the generator (funding `local_gpu`, configured model, platform service key and
-/// inference-router identity headers) with no `llm_use_binding`; a normal tenant still requires
-/// its binding.
+/// A tenant registers its own `llm_medium` service row; the authoring turn calls that endpoint with its
+/// token and model, persists a `tenant_byo` snapshot, and sends no platform/router identity headers. A
+/// tenant without the row gets the typed 503 `unconfigured`.
 #[tokio::test]
-async fn platform_owned_tenant_resolves_internal_generator_provider() {
+async fn tenant_authoring_resolves_its_generator_service() {
     let llm = LlmFake::new();
     let llm_app = Router::new()
         .route("/v1/chat/completions", post(llm_chat))
@@ -1538,20 +1503,20 @@ async fn platform_owned_tenant_resolves_internal_generator_provider() {
     tokio::spawn(async move { axum::serve(l, llm_app).await.unwrap() });
 
     let tenant = Uuid::new_v4();
-    let actor = Uuid::new_v4();
-    let e = common::env_with(|v| {
-        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
-        v.insert("INTERNAL_LLM_URL".into(), format!("http://{addr}/v1"));
-        v.insert("INTERNAL_LLM_KEY".into(), "svc-key-1".into());
-        v.insert("INTERNAL_LLM_MODEL".into(), "internal-model-1".into());
-        v.insert("SERVICE_ACTOR_ID".into(), actor.to_string());
-    })
-    .await;
-    insert_tenant(&e.owner, tenant, &format!("Platform authoring {tenant}")).await;
+    let e = common::env_with(common::services::with_keys).await;
+    insert_tenant(&e.owner, tenant, &format!("BYO authoring {tenant}")).await;
     let sub = format!("u-admin-{}", Uuid::new_v4().simple());
     insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
     let admin = person(&sub, &[]);
     let session_id = insert_session(&e, tenant, &sub, None).await;
+    let provider = common::services::llm_medium(
+        &e,
+        tenant,
+        &format!("http://{addr}/v1"),
+        "byo-model-1",
+        "tenant-service-key-1",
+    )
+    .await;
 
     let (s, b) = send(
         &e.app,
@@ -1563,14 +1528,13 @@ async fn platform_owned_tenant_resolves_internal_generator_provider() {
         ),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "platform-owned authoring turn: {b}");
+    assert_eq!(s, StatusCode::OK, "byo authoring turn: {b}");
     let turn = &b["turn"];
-    assert_eq!(turn["provider"], json!(INTERNAL_PROVIDER_ID.to_string()));
-    assert_eq!(turn["funding"], json!("local_gpu"));
-    assert_eq!(turn["model"], json!("internal-model-1"));
+    assert_eq!(turn["provider"], json!(provider.to_string()));
+    assert_eq!(turn["funding"], json!("tenant_byo"));
+    assert_eq!(turn["model"], json!("byo-model-1"));
     assert!(llm.calls.load(Ordering::SeqCst) >= 1);
 
-    // the session snapshot and no binding row
     let (snapshot,): (Option<Value>,) =
         sqlx::query_as("SELECT provider FROM authoring_session WHERE id = $1")
             .bind(session_id)
@@ -1580,47 +1544,29 @@ async fn platform_owned_tenant_resolves_internal_generator_provider() {
     assert_eq!(
         snapshot,
         Some(json!({
-            "provider_id": INTERNAL_PROVIDER_ID.to_string(),
-            "model": "internal-model-1",
-            "funding": "local_gpu",
+            "provider_id": provider.to_string(),
+            "model": "byo-model-1",
+            "funding": "tenant_byo",
         }))
     );
-    let bindings: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM llm_use_binding WHERE tenant_id = $1")
-            .bind(tenant)
-            .fetch_one(&e.owner)
-            .await
-            .unwrap();
-    assert_eq!(
-        bindings, 0,
-        "the platform-owned tenant needs no llm_use_binding"
-    );
 
-    // the call carried the platform service key and the router identity headers
+    // the call carried the registered token and no platform/router identity headers
     let headers = llm.request_headers();
     let h = headers.last().expect("model request recorded");
-    let want_tenant = tenant.to_string();
-    let want_project = tenant_level_project_id(tenant).to_string();
-    let want_actor = actor.to_string();
     assert_eq!(
         h.get("authorization").map(String::as_str),
-        Some("Bearer svc-key-1")
+        Some("Bearer tenant-service-key-1")
     );
-    assert_eq!(
-        h.get("x-effective-tenant-id").map(String::as_str),
-        Some(want_tenant.as_str())
-    );
-    assert_eq!(h.get("x-app-id").map(String::as_str), Some("agent"));
-    assert_eq!(
-        h.get("x-project-id").map(String::as_str),
-        Some(want_project.as_str())
-    );
-    assert_eq!(
-        h.get("x-actor-id").map(String::as_str),
-        Some(want_actor.as_str())
-    );
+    for key in [
+        "x-effective-tenant-id",
+        "x-app-id",
+        "x-project-id",
+        "x-actor-id",
+    ] {
+        assert!(h.get(key).is_none(), "{key} must not reach a BYO endpoint");
+    }
 
-    // a normal (not platform-owned) tenant still requires its generator binding
+    // a tenant without the service row gets the typed 503 unconfigured
     let other = Uuid::new_v4();
     insert_tenant(&e.owner, other, &format!("Normal authoring {other}")).await;
     let other_sub = format!("u-admin-{}", Uuid::new_v4().simple());
@@ -1637,10 +1583,6 @@ async fn platform_owned_tenant_resolves_internal_generator_provider() {
         ),
     )
     .await;
-    assert_eq!(s, StatusCode::CONFLICT, "{b}");
-    assert_eq!(
-        b["error"]["code"],
-        json!("generator_provider_missing"),
-        "{b}"
-    );
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["error"]["code"], json!("unconfigured"), "{b}");
 }

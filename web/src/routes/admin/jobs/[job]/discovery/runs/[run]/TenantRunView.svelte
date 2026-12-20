@@ -2,7 +2,7 @@
 	// D97 tenant-driven generator run: the job_designer drives the run from the job's own Discovery page with the
 	// tenant's own `generator` provider. Output is refinements only (D8): Package saves them to THIS job's draft, never
 	// live (D54). Tokens are the tenant's usage (D56); with a BYO key the tenant's own key funds them. D89 U-08: with
-	// no generator model bound the draft call answers 409 `generator_provider_missing`.
+	// no usable generator service: the draft call answers 503 `unconfigured` (or 422 `token_required`).
 	import { onDestroy, onMount } from 'svelte';
 	import { api, app, guard } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';

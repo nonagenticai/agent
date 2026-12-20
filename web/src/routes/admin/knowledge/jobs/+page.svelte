@@ -1,8 +1,8 @@
 <script lang="ts">
 	// T8 Ingest jobs: how strata_ingest turns an upload, crawl or table into searchable knowledge. Every job walks
-	// fetch → read → chunk → embed → index into one knowledge store; provider slots power read and embed. The page
+	// fetch → read → chunk → embed → index into one knowledge store; tenant services power read and embed. The page
 	// leads with that pipeline (where jobs are, where they stopped), then what needs the tenant admin (a failed job:
-	// its cause, the fix, Retry), slot drift that affects finished jobs, and the full history.
+	// its cause, the fix, Retry), and the full history.
 	// Retry (failed only), Cancel (queued/running; a step in flight makes it `cancelling` until the worker finishes it),
 	// Delete (ended jobs; staged files go, indexed documents stay). A delete runs in three phases (mark `deleting`, delete
 	// the staged files, delete the rows); when a file cannot be deleted (502) the job stays `deleting` and only a second
@@ -27,9 +27,9 @@
 		IngestJobDeleting,
 		IngestStatus,
 		KnowledgeStore,
-		ProviderSlot,
 	} from '$lib/api/types/tenant';
 	import { isStillDeleting } from '$lib/api/types/tenant';
+	import type { ServiceListOut } from '$lib/api/types/services';
 	import { toast } from '$lib/ui/toaster.svelte';
 	import Select from '$lib/ui/Select.svelte';
 	import { when } from '$lib/tenant/ui';
@@ -39,7 +39,6 @@
 		actionBlock,
 		attemptNote,
 		cancelEffect,
-		driftImpact,
 		eur,
 		failureAdvice,
 		inFlight as holdsWorker,
@@ -72,16 +71,16 @@
 	];
 	let status = $state<IngestStatus | ''>('');
 	let store = $state('');
-	// The history table follows the filters; the pipeline, "needs you" and drift always see every job.
+	// The history table follows the filters; the pipeline and "needs you" always see every job.
 	const jobs = new Resource<Paged<IngestJob>>(() =>
 		api().ingestJobs({ status, store_id: store || undefined }),
 	);
 	const all = new Resource<Paged<IngestJob>>(() => api().ingestJobs({}));
 	const stores = new Resource<Paged<KnowledgeStore>>(() => api().knowledgeStores());
-	const slots = new Resource<ProviderSlot[]>(() => api().providerSlots());
+	const services = new Resource<ServiceListOut>(() => api().servicesList());
 	onMount(() => {
 		void stores.refresh();
-		void slots.refresh();
+		void services.refresh();
 		void all.refresh().then(openFromUrl);
 	});
 	$effect(() => {
@@ -91,12 +90,11 @@
 	const canWrite = $derived(canWriteFor(session, 'knowledge_manager'));
 	const storeItems = $derived(stores.value.state === 'ok' ? stores.value.data.items : []);
 	const storeKey = (id: string) => storeItems.find((s) => s.id === id)?.key ?? id;
-	const slotItems = $derived(slots.value.state === 'ok' ? slots.value.data : []);
+	const serviceItems = $derived(services.value.state === 'ok' ? services.value.data.services : []);
 	const allJobs = $derived(all.value.state === 'ok' ? all.value.data.items : []);
-	const load = $derived(pipelineLoad(allJobs, slotItems));
+	const load = $derived(pipelineLoad(allJobs, serviceItems));
 	const failed = $derived(allJobs.filter((j) => j.status === 'failed'));
 	const inFlight = $derived(allJobs.filter(holdsWorker));
-	const drift = $derived(driftImpact(allJobs, slotItems).filter((d) => d.jobs.length));
 	const docsIndexed = $derived(
 		allJobs.filter((j) => j.status === 'completed').reduce((n, j) => n + j.documents, 0),
 	);
@@ -118,7 +116,7 @@
 						? 'warn'
 						: 'muted';
 	const active = holdsWorker;
-	const advice = $derived(cur && cur.status === 'failed' ? failureAdvice(cur, slotItems) : null);
+	const advice = $derived(cur && cur.status === 'failed' ? failureAdvice(cur, serviceItems) : null);
 	const curStages = $derived(cur ? jobStages(cur) : null);
 
 	function openFromUrl() {
@@ -321,7 +319,7 @@
 		>
 			<ul class="t8-needs" data-testid="ingest-needs-you">
 				{#each failed as j (j.id)}
-					{@const a = failureAdvice(j, slotItems)}
+					{@const a = failureAdvice(j, serviceItems)}
 					<li>
 						<div class="t8-needs-head">
 							<button type="button" class="table-action" onclick={() => show(j)}>
@@ -359,17 +357,6 @@
 			</ul>
 		</Card>
 	{/if}
-
-	{#each drift as d (d.slot.slot)}
-		<Callout kind="gap" title="{d.slot.label} slot moved v{d.from} → v{d.to}">
-			{d.slot.drift!.changed_by} wrote v{d.to} on {when(d.slot.drift!.at)}. This tenant keeps reading with v{d.from}
-			until you review it; nothing is overwritten. {d.jobs.length} finished job{d.jobs.length === 1
-				? ''
-				: 's'} read with v{d.from}: {d.jobs.map((j) => j.source_label).join(', ')}. Adopting v{d.to} affects new
-			jobs only — re-run a source or re-upload a file to re-read it.
-			<a href="/admin/services#strata_ingest">Review on Services</a>
-		</Callout>
-	{/each}
 
 	<Card title="All jobs" sub="Newest first. Each cell of the track is one stage.">
 		{#snippet actions()}
@@ -543,7 +530,7 @@
 								<span>{st.kind}</span>
 								<span class="mono muted">
 									{st.slot
-										? `${st.slot} · ${st.provider ? `${st.provider} · ${st.model}` : 'no provider'}${st.slot_version ? ` v${st.slot_version}` : ''}`
+										? `${st.slot} · ${st.provider ? `${st.provider} · ${st.model}` : 'no provider'}`
 										: 'built-in'}
 								</span>
 								<Chip text={st.status} variant={variant(st.status)} />

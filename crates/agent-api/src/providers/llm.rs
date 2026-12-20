@@ -208,6 +208,11 @@ impl LlmKey {
     pub fn expose(&self) -> &str {
         &self.0
     }
+    /// A resolved key for unit tests that construct a [`ResolvedLlm`] directly.
+    #[cfg(test)]
+    pub(crate) fn for_test(key: &str) -> Self {
+        Self(key.to_string())
+    }
 }
 
 impl std::fmt::Debug for LlmKey {

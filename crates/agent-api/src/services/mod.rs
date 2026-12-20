@@ -883,7 +883,7 @@ pub fn validate_write(
                     "destination_url is too long",
                 ));
             }
-            if let Err(refusal) = policy::check_url_static(&u) {
+            if let Err(refusal) = policy::check_destination_url(&u) {
                 return Err(ServiceError::unprocessable(
                     "destination_not_allowed",
                     "The destination URL is not allowed by the destination policy.",
@@ -1157,7 +1157,7 @@ pub async fn probe(
         return ProbeOutcome::refused("insecure_scheme");
     };
     // Validate syntax/static rules before the async client build, and surface the specific reason.
-    if let Err(r) = policy::check_url_static(&url_string) {
+    if let Err(r) = policy::check_destination_url(&url_string) {
         return ProbeOutcome::refused(r.code());
     }
     let started = Instant::now();
@@ -1409,7 +1409,7 @@ pub fn merge_test_draft(
     };
     let token = draft_token.or(stored_token);
     if let Some(u) = &destination_url
-        && let Err(refusal) = policy::check_url_static(u)
+        && let Err(refusal) = policy::check_destination_url(u)
     {
         // Let the probe report `destination_not_allowed` (the request's probe state) rather than a
         // validation error: the draft is not saved.

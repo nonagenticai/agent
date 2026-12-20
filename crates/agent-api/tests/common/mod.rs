@@ -11,6 +11,7 @@ pub mod fakes;
 pub mod minter;
 pub mod platform;
 pub mod router_walk;
+pub mod services;
 pub mod state;
 pub mod strata_fake;
 
