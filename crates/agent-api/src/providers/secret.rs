@@ -22,6 +22,8 @@ pub enum SecretKind {
     SlotKey,
     /// `source.credentials_sealed`.
     SourceCred,
+    /// `tenant_service_endpoint.token_sealed` for newly written registrations.
+    ServiceToken,
 }
 
 impl SecretKind {
@@ -30,6 +32,7 @@ impl SecretKind {
             SecretKind::LlmKey => "llm_key",
             SecretKind::SlotKey => "slot_key",
             SecretKind::SourceCred => "source_cred",
+            SecretKind::ServiceToken => "service_token",
         }
     }
 }

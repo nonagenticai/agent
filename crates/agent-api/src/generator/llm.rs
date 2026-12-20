@@ -307,6 +307,7 @@ pub struct OpenAiDrafter {
     model: String,
     provider_id: String,
     funding: String,
+    api_format: String,
 }
 
 impl std::fmt::Debug for OpenAiDrafter {
@@ -363,6 +364,7 @@ impl OpenAiDrafter {
             model: model.to_owned(),
             provider_id: provider_id.to_owned(),
             funding: funding.to_owned(),
+            api_format: "openai_chat".to_string(),
         })
     }
 
@@ -383,42 +385,24 @@ impl OpenAiDrafter {
         st: &AppState,
         cfg: &GeneratorConfig,
     ) -> ApiResult<Self> {
-        let missing = || {
+        let tenant = st.cfg.platform_tenant_id.ok_or_else(|| {
             ApiError::Unavailable(
                 "unavailable",
                 "generator provider not configured".into(),
                 None,
             )
+        })?;
+        let job = JobRef {
+            id: Uuid::nil(),
+            key: String::new(),
         };
-        let (Some(pid), Some(tenant)) = (cfg.provider_id, st.cfg.platform_tenant_id) else {
-            return Err(missing());
-        };
-        let Some(r) = llm::resolve_by_id(c, st.provider_keyring.as_deref(), tenant, pid).await?
-        else {
-            tracing::warn!(provider = %pid, "generator_provider_missing: GENERATOR_PROVIDER_ID names no provider");
-            return Err(missing());
-        };
-        if r.kind != Kind::Openai {
-            return Err(missing());
-        }
-        let model = cfg.model.clone().unwrap_or_else(|| r.model.clone());
-        let token = r
-            .key
-            .as_ref()
-            .map(|k| k.expose().to_owned())
-            .unwrap_or_default();
-        Self::direct(
-            &r.base_url,
-            &token,
-            &model,
-            &pid.to_string(),
-            platform_funding(&r.base_url),
-            cfg.draft_timeout,
-        )
+        let r = llm::resolve(c, st, tenant, &job, Use::Generator, &DesignOf::Draft).await?;
+        Self::tenant_from(st, cfg, tenant, r).await
     }
 
-    /// A tenant run's drafter: the tenant's `generator` use of `job` (draft design, D89), through the netguard.
-    /// Unbound, or bound to a provider without a key: 409 `generator_provider_missing`. Run on `c` scoped to `tenant`.
+    /// A tenant run's drafter: the tenant's `llm_medium` service row (the generator tier), through the
+    /// service destination policy. A missing row propagates the typed 503 `unconfigured`. Run on `c`
+    /// scoped to `tenant`.
     pub async fn tenant(
         c: &mut PgConnection,
         st: &AppState,
@@ -433,7 +417,7 @@ impl OpenAiDrafter {
     async fn tenant_from(
         st: &AppState,
         cfg: &GeneratorConfig,
-        tenant: Uuid,
+        _tenant: Uuid,
         r: Option<ResolvedLlm>,
     ) -> ApiResult<Self> {
         let missing = || {
@@ -443,7 +427,10 @@ impl OpenAiDrafter {
             )
         };
         let Some(r) = r else { return Err(missing()) };
-        let (Some(id), Some(key), Kind::Openai) = (r.provider_id, r.key.as_ref(), r.kind) else {
+        if !crate::services::formats::is_chat_format(&r.api_format) {
+            return Err(missing());
+        }
+        let Some(key) = r.key.as_ref() else {
             return Err(missing());
         };
         let refused = |code: &'static str| {
@@ -454,19 +441,23 @@ impl OpenAiDrafter {
                 None,
             )
         };
-        let policy = &st.cfg.connector_policy;
-        let checked =
-            netguard::check_url(&r.base_url, policy, tenant).map_err(|e| refused(e.code))?;
-        let http = netguard::pinned_client(&checked, policy, tenant, cfg.draft_timeout)
-            .await
-            .map_err(|e| refused(e.code))?;
+        let base = r.base_url.trim().trim_end_matches('/').to_owned();
+        let (http, _url) = match crate::services::pinned_client(&base, cfg.draft_timeout).await {
+            Ok((http, url)) => (http, url),
+            Err(e) => return Err(refused(e.code())),
+        };
+        let provider_id = r
+            .provider_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| r.service.clone());
         Ok(Self {
             http,
-            url: r.base_url.trim().trim_end_matches('/').to_owned(),
+            url: base,
             token: key.expose().to_owned(),
             model: r.model.clone(),
-            provider_id: id.to_string(),
+            provider_id,
             funding: r.funding.to_owned(),
+            api_format: r.api_format,
         })
     }
 
@@ -511,17 +502,18 @@ impl OpenAiDrafter {
             ..LlmUsage::default()
         };
         let payload = self.body(call, input, sample);
+        let encoded = crate::services::formats::encode_chat_body(&self.api_format, &payload);
+        let url = crate::services::formats::chat_url(&self.url, &self.api_format, &self.model)
+            .unwrap_or_else(|| format!("{}/chat/completions", self.url));
         let op = format!("generator.{}", call.use_label());
         // A shed or transiently failed call (the router's 503 queue_rejected, its 502 for an
         // upstream 429/5xx) is retried: the request is rebuilt per attempt and every attempt
         // reaches the upstream metric.
         let r = crate::providers::llm::send_with_transient_retry(|| {
-            let mut req = self
-                .http
-                .post(format!("{}/chat/completions", self.url))
-                .json(&payload);
+            let mut req = self.http.post(&url).json(&encoded);
             if !self.token.is_empty() {
-                req = req.bearer_auth(&self.token);
+                req =
+                    crate::services::formats::apply_auth(req, &self.api_format, Some(&self.token));
             }
             crate::observability::upstream_http("llm", op.clone(), req.send())
         })
@@ -539,6 +531,7 @@ impl OpenAiDrafter {
             .json()
             .await
             .map_err(|_| DraftError::Unreachable("body"))?;
+        let v = crate::services::formats::decode_chat_response(&self.api_format, v);
         usage.tokens_in = v["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
         usage.tokens_out = v["usage"]["completion_tokens"].as_i64().unwrap_or(0);
         usage.latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);

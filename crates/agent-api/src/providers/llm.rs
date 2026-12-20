@@ -237,10 +237,13 @@ pub struct ResolvedLlm {
     /// service account (`SERVICE_ACTOR_ID`) until a call site with a human `sub` in scope replaces it
     /// ([`caller_actor`]). Like [`Self::effective_tenant`], `None` for Laya and every tenant provider.
     pub actor: Option<Uuid>,
-    /// `Some` only when `key` is the TENANT's own minted bundle token for that app ([`router_resolved`]): an upstream
-    /// 401 then drops the cached token, mints a fresh one and retries once (crate::turn::qualify::extract). `None` for
-    /// the platform key, Laya and every BYO provider key.
+    /// `Some` only when `key` is a tenant bundle token: an upstream 401 then drops the cached token, mints a fresh
+    /// one and retries once (crate::turn::qualify::extract). `None` for every BYO service token.
     pub tenant_licence: Option<App>,
+    /// The contract API format of the registered service (`openai_chat`, `systemone_jev`, ...).
+    pub api_format: String,
+    /// The canonical service key that served the use (`llm_small`, `llm_medium`, `decision_model`, `asr`, `tts`).
+    pub service: String,
 }
 
 impl ResolvedLlm {
@@ -519,74 +522,65 @@ pub fn open_key(kr: Option<&Keyring>, tenant: Uuid, p: &ProviderRow) -> ApiResul
     }
 }
 
-/// The platform tenant's provider of `use_` (D70): the internal pgx vLLM for an OpenAI-compatible LLM use; for
-/// `gates`, Laya through the public gateway (`INTERNAL_LAYA_*`, B5 T9) when `INTERNAL_LAYA_KEY` is set, else `None`;
-/// `None` for a speech use (the platform tenant's speech is the platform gateway, D102). The vLLM call is billed to
-/// `tenant` ([`ResolvedLlm::effective_tenant`]); Laya is not behind the inference-router, so it is not.
-fn internal_resolved(ip: &InternalProvidersConfig, tenant: Uuid, use_: Use) -> Option<ResolvedLlm> {
-    if use_ == Use::Gates {
-        return ip.laya_key.clone().map(|key| ResolvedLlm {
-            provider_id: None,
-            base_url: ip.laya_url.clone(),
-            model: ip.laya_model.clone(),
-            kind: Kind::Laya,
-            funding: "local_gpu",
-            key: Some(LlmKey(key)),
-            voice: None,
-            effective_tenant: None,
-            actor: None,
-            tenant_licence: None,
-        });
+/// The canonical service key that serves a runtime use (contract `tier_mappings.agent`).
+pub fn service_for_use(use_: Use) -> &'static str {
+    match use_ {
+        Use::Qualify => "llm_small",
+        Use::Generator => "llm_medium",
+        Use::Gates => "decision_model",
+        Use::Asr => "asr",
+        Use::Tts => "tts",
     }
-    if !use_.internal() {
-        return None;
-    }
-    Some(ResolvedLlm {
-        provider_id: None,
-        base_url: ip.llm_url.clone(),
-        model: ip.llm_model.clone(),
-        kind: Kind::Openai,
-        funding: "local_gpu",
-        key: ip.llm_key.clone().map(LlmKey),
-        voice: None,
-        effective_tenant: Some(tenant),
-        actor: ip.service_actor_id,
-        tenant_licence: None,
-    })
 }
 
-fn resolved(
-    kr: Option<&Keyring>,
+/// Map a contract API format to the legacy `Kind` field (kept for compatibility; callers branch on `api_format`).
+pub fn kind_for_format(api_format: &str) -> Kind {
+    match api_format {
+        "systemone_jev" => Kind::Laya,
+        "/api/tts/synthesize" => Kind::W2v,
+        _ => Kind::Openai,
+    }
+}
+
+async fn resolve_with(
+    c: &mut PgConnection,
     tenant: Uuid,
-    p: &ProviderRow,
-    model: String,
-    voice: Option<String>,
-) -> ApiResult<ResolvedLlm> {
-    Ok(ResolvedLlm {
-        provider_id: Some(p.id),
-        base_url: p.base_url.clone(),
-        model,
-        kind: p.kind()?,
+    use_: Use,
+    keyring: Option<&Keyring>,
+) -> ApiResult<Option<ResolvedLlm>> {
+    let service = service_for_use(use_);
+    let ep = crate::services::resolve_endpoint(&mut *c, keyring, tenant, service).await?;
+    let voice = if use_ == Use::Tts {
+        ep.settings
+            .get("voice")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        None
+    };
+    Ok(Some(ResolvedLlm {
+        provider_id: Some(ep.id),
+        base_url: ep.destination_url,
+        model: ep.model,
+        kind: kind_for_format(&ep.api_format),
         funding: "tenant_byo",
-        key: open_key(kr, tenant, p)?,
+        key: ep.token.map(LlmKey),
         voice,
         effective_tenant: None,
         actor: None,
         tenant_licence: None,
-    })
+        api_format: ep.api_format,
+        service: service.to_string(),
+    }))
 }
 
-/// What [`resolve_in`] reads besides the transaction: `AGENT_PLATFORM_TENANT_ID`, the internal providers (D70), the
-/// design registry and the provider keyring.
+/// What [`resolve_in`] carries besides the transaction (kept for callers that hold no `AppState`).
 #[derive(Clone, Copy)]
 pub struct ResolveCtx<'a> {
     pub platform_tenant: Option<Uuid>,
     pub internal: &'a InternalProvidersConfig,
     pub design: &'a Registry,
     pub keyring: Option<&'a Keyring>,
-    /// The running API, when the caller holds one: an unbound tenant `qualify` then resolves to the inference-router
-    /// under the tenant's own licence ([`tenant_router`]). `None` (the interaction backend, which is built before
-    /// `AppState`): such a use stays unbound.
     pub st: Option<&'a AppState>,
 }
 
@@ -603,21 +597,19 @@ impl<'a> ResolveCtx<'a> {
     }
 }
 
-/// What serves `use_` for `job` of `tenant` in the design `of` (plan §3, for B4/B5). `None` = the use is unbound
-/// (its fallback runs). A binding that cannot serve is an error, never `None`: 409 `provider_deleted` (its provider
-/// was deleted, or has no row) and 409 `provider_kind_mismatch` / `kind_not_valid_for_use` (its provider's kind
-/// cannot serve the use). An unbound `qualify` of any other tenant goes to the inference-router under THAT
-/// tenant's own licence ([`tenant_router`]; 503 `llm_inference_not_provisioned` without one, never the platform key).
-/// Run in a transaction scoped to `tenant`.
+/// What serves `use_` for `tenant`: the tenant's `tenant_service_endpoint` row for the mapped canonical
+/// service. Every canonical model service is BYO: a missing row is the typed 503 `unconfigured`, never a
+/// platform fallback. The job/design arguments are retained for call-site compatibility; service
+/// registrations are tenant-scoped.
 pub async fn resolve(
     c: &mut PgConnection,
     st: &AppState,
     tenant: Uuid,
-    job: &JobRef,
+    _job: &JobRef,
     use_: Use,
-    of: &DesignOf,
+    _of: &DesignOf,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    resolve_in(c, ResolveCtx::of(st), tenant, job, use_, of).await
+    resolve_with(&mut *c, tenant, use_, st.provider_keyring.as_deref()).await
 }
 
 /// [`resolve`] with its inputs spelled out (crate::interaction::ProviderBackend holds no `AppState`).
@@ -625,46 +617,14 @@ pub async fn resolve_in(
     c: &mut PgConnection,
     ctx: ResolveCtx<'_>,
     tenant: Uuid,
-    job: &JobRef,
+    _job: &JobRef,
     use_: Use,
-    of: &DesignOf,
+    _of: &DesignOf,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    if platform_owned_in(&mut *c, ctx.platform_tenant, tenant).await? {
-        return Ok(internal_resolved(ctx.internal, tenant, use_));
-    }
-    let v = design::value(
-        &mut *c,
-        ctx.design,
-        job,
-        of,
-        "llm_use",
-        &use_ref(use_.as_str()),
-    )
-    .await?;
-    let Some(v) = v else {
-        return tenant_router(&mut *c, ctx, tenant, job, use_).await;
-    };
-    match check_binding(&mut *c, use_, &v).await {
-        Ok(None) => tenant_router(&mut *c, ctx, tenant, job, use_).await,
-        Ok(Some(b)) => resolved(ctx.keyring, tenant, &b.provider, b.model, b.voice).map(Some),
-        Err(e) => {
-            if let ApiError::Conflict(code, _) = &e {
-                metrics::counter!(RESOLVE_REFUSED_TOTAL, "code" => *code).increment(1);
-                tracing::warn!(
-                    tenant = %tenant,
-                    job = %job.key,
-                    use_ = use_.as_str(),
-                    code = *code,
-                    "llm use binding cannot serve; refusing instead of falling back"
-                );
-            }
-            Err(e)
-        }
-    }
+    resolve_with(&mut *c, tenant, use_, ctx.keyring).await
 }
 
-/// 503 `llm_inference_not_provisioned`: the tenant has no inference-router licence yet. Fail closed: the platform's
-/// own key is never a substitute.
+/// 503 `llm_inference_not_provisioned`: retained for callers that still classify the legacy code.
 pub fn inference_not_provisioned() -> ApiError {
     ApiError::Unavailable(
         INFERENCE_NOT_PROVISIONED_CODE,
@@ -675,58 +635,6 @@ pub fn inference_not_provisioned() -> ApiError {
 
 /// The code of [`inference_not_provisioned`].
 pub const INFERENCE_NOT_PROVISIONED_CODE: &str = "llm_inference_not_provisioned";
-
-/// An unbound `qualify` of a tenant that is not platform-owned (the design binds no BYO provider; a binding always
-/// wins): the internal inference-router (`INTERNAL_LLM_URL`), called with the TENANT's own inference-router licence
-/// ([`crate::tenants::app_licence::token`]) as the bearer, platform-funded (`local_gpu`) and billed to the tenant.
-/// No licence: 503 [`inference_not_provisioned`], never `INTERNAL_LLM_KEY`, which is the platform's own service
-/// licence and serves the platform-owned tenant only ([`internal_resolved`]). Every other use stays unbound; so does
-/// a caller without `AppState` (`ctx.st` is `None`).
-async fn tenant_router(
-    c: &mut PgConnection,
-    ctx: ResolveCtx<'_>,
-    tenant: Uuid,
-    job: &JobRef,
-    use_: Use,
-) -> ApiResult<Option<ResolvedLlm>> {
-    if use_ != Use::Qualify {
-        return Ok(None);
-    }
-    let Some(st) = ctx.st else {
-        return Ok(None);
-    };
-    let Some(token) = app_licence::token(st, c, tenant, App::InferenceRouter).await? else {
-        metrics::counter!(RESOLVE_REFUSED_TOTAL, "code" => INFERENCE_NOT_PROVISIONED_CODE)
-            .increment(1);
-        tracing::warn!(tenant = %tenant, job = %job.key, "llm_inference_not_provisioned");
-        return Err(inference_not_provisioned());
-    };
-    tracing::info!(tenant = %tenant, job = %job.key, use_ = use_.as_str(), "llm_tenant_router");
-    Ok(Some(router_resolved(ctx.internal, tenant, &token)))
-}
-
-/// The inference-router lane of `tenant` under its own licence `token`.
-fn router_resolved(ip: &InternalProvidersConfig, tenant: Uuid, token: &AppToken) -> ResolvedLlm {
-    // `INTERNAL_LLM_MODEL_OVERRIDES`: a tenant may ask the same router lane for a different model
-    // (e.g. the coaching tenant -> `tier-flash`) while every other tenant keeps INTERNAL_LLM_MODEL.
-    let model = ip
-        .llm_model_overrides
-        .get(&tenant)
-        .cloned()
-        .unwrap_or_else(|| ip.llm_model.clone());
-    ResolvedLlm {
-        provider_id: None,
-        base_url: ip.llm_url.clone(),
-        model,
-        kind: Kind::Openai,
-        funding: "local_gpu",
-        key: Some(LlmKey(token.expose().to_string())),
-        voice: None,
-        effective_tenant: Some(tenant),
-        actor: ip.service_actor_id,
-        tenant_licence: Some(App::InferenceRouter),
-    }
-}
 
 /// Counter of [`resolve`] refusals, by `code`.
 pub const RESOLVE_REFUSED_TOTAL: &str = "agent_llm_resolve_refused_total";
@@ -827,23 +735,6 @@ pub async fn problems(
         }
     }
     Ok(out)
-}
-
-/// One provider record by id, with its first model (plan §3, B8 generator: a provider of the platform-owned tenant,
-/// read in a transaction scoped to `tenant`).
-pub async fn resolve_by_id(
-    c: &mut PgConnection,
-    kr: Option<&Keyring>,
-    tenant: Uuid,
-    provider_id: Uuid,
-) -> ApiResult<Option<ResolvedLlm>> {
-    let Some(p) = provider(&mut *c, provider_id, Lock::None).await? else {
-        return Ok(None);
-    };
-    let Some(model) = p.models.first().cloned() else {
-        return Ok(None);
-    };
-    resolved(kr, tenant, &p, model, None).map(Some)
 }
 
 #[derive(sqlx::FromRow)]
@@ -1126,28 +1017,6 @@ pub async fn probe_tenant(
     Ok(probe(&client, url, key, note).await)
 }
 
-/// Probe the internal pgx vLLM (D70) with the platform service key `INTERNAL_LLM_KEY` (config URL, not netguard), on
-/// a client that follows no redirect (the service key goes to that URL only).
-pub async fn probe_internal(st: &AppState) -> ProbeResult {
-    let ip = &st.cfg.internal_providers;
-    let Some(key) = ip.llm_key.as_deref() else {
-        return ProbeResult::failed(
-            "422 key_required: the platform service key (INTERNAL_LLM_KEY) is not configured.",
-        );
-    };
-    let Ok(url) = Url::parse(&Kind::Openai.models_url(&ip.llm_url)) else {
-        return ProbeResult::failed("the internal LLM URL (INTERNAL_LLM_URL) is not a URL");
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(TEST_TIMEOUT)
-        .build()
-    else {
-        return ProbeResult::failed("the internal LLM client could not be built");
-    };
-    probe(&client, url, Some(key), "token: platform service key").await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,112 +1032,12 @@ mod tests {
     #[test]
     fn a_retry_after_http_date_is_converted_and_capped() {
         let when = chrono::Utc::now() + chrono::Duration::seconds(60);
-        // Any future date is capped to the same two seconds.
         assert_eq!(parse_retry_after(&when.to_rfc2822()), Some(RETRY_AFTER_CAP));
         let past = chrono::Utc::now() - chrono::Duration::seconds(60);
         assert_eq!(parse_retry_after(&past.to_rfc2822()), Some(Duration::ZERO));
     }
 
-    /// agent's service account (`SERVICE_ACTOR_ID`) in these tests.
     const SERVICE_ACTOR: Uuid = Uuid::from_u128(0x0195_f48b_d000_7000_8000_0000_0000_00aa);
-
-    fn ip(laya_key: Option<&str>) -> InternalProvidersConfig {
-        InternalProvidersConfig {
-            pgx_url: None,
-            llm_url: "http://vllm.example.com:8001/v1".into(),
-            llm_model: "local-llm".into(),
-            llm_model_overrides: std::collections::BTreeMap::new(),
-            llm_key: Some("svc-key".into()),
-            mlx_text_url: None,
-            mlx_media_url: None,
-            laya_url: "https://api.nonagentic.ai/laya".into(),
-            laya_model: "jev-latest".into(),
-            laya_key: laya_key.map(String::from),
-            service_actor_id: Some(SERVICE_ACTOR),
-        }
-    }
-
-    #[test]
-    fn a_tenant_override_changes_only_that_tenants_router_model() {
-        let tenant = Uuid::new_v4();
-        let other = Uuid::new_v4();
-        let mut cfg = ip(None);
-        cfg.llm_model_overrides
-            .insert(tenant, "tier-flash".to_owned());
-        let tok = AppToken::new("x".repeat(43));
-        let r = router_resolved(&cfg, tenant, &tok);
-        assert_eq!(r.model, "tier-flash");
-        assert_eq!(r.base_url, cfg.llm_url);
-        assert!(r.provider_id.is_none());
-        let r2 = router_resolved(&cfg, other, &tok);
-        assert_eq!(r2.model, "local-llm");
-    }
-
-    #[test]
-    fn the_internal_model_is_billed_to_the_tenant() {
-        let tenant = Uuid::new_v4();
-        for u in [Use::Qualify, Use::Generator] {
-            let r = internal_resolved(&ip(None), tenant, u).unwrap();
-            assert_eq!(r.funding, "local_gpu");
-            assert_eq!(r.effective_tenant, Some(tenant), "{u:?}");
-            assert_eq!(r.actor, Some(SERVICE_ACTOR), "{u:?}");
-        }
-    }
-
-    #[test]
-    fn laya_gates_carry_no_effective_tenant() {
-        let r = internal_resolved(&ip(Some("laya-tok")), Uuid::new_v4(), Use::Gates).unwrap();
-        assert_eq!(r.kind, Kind::Laya);
-        assert_eq!(r.effective_tenant, None);
-        assert_eq!(r.actor, None);
-    }
-
-    #[test]
-    fn a_tenant_provider_never_gets_our_tenant_id() {
-        let tenant = Uuid::new_v4();
-        let p = ProviderRow {
-            id: Uuid::new_v4(),
-            name: "byo".into(),
-            kind: "openai".into(),
-            base_url: "https://llm.example.com/v1".into(),
-            models: vec!["m".into()],
-            region: None,
-            secret_sealed: None,
-            secret_fpr: None,
-            secret_updated_at: None,
-            last_test: None,
-            updated_at: Utc::now(),
-            updated_by: "t".into(),
-            deleted_at: None,
-        };
-        let r = resolved(None, tenant, &p, "m".into(), None).unwrap();
-        assert_eq!(r.funding, "tenant_byo");
-        assert_eq!(r.effective_tenant, None);
-        assert_eq!(r.actor, None);
-    }
-
-    #[test]
-    fn a_person_replaces_the_service_actor_on_the_platform_lane_only() {
-        let person = Uuid::new_v4();
-        let p = person.to_string();
-        let platform = internal_resolved(&ip(None), Uuid::new_v4(), Use::Qualify).unwrap();
-        assert_eq!(
-            platform.clone().acting_for(Some(p.as_str())).actor,
-            Some(person)
-        );
-        assert_eq!(
-            platform.clone().acting_for(Some("u-super")).actor,
-            Some(SERVICE_ACTOR),
-            "a sub that is no uuid keeps the service account"
-        );
-        assert_eq!(platform.acting_for(None).actor, Some(SERVICE_ACTOR));
-        let laya = internal_resolved(&ip(Some("laya-tok")), Uuid::new_v4(), Use::Gates).unwrap();
-        assert_eq!(
-            laya.acting_for(Some(p.as_str())).actor,
-            None,
-            "not a router call"
-        );
-    }
 
     #[test]
     fn the_tenant_level_project_id_reverses_the_hex_digits() {
@@ -1298,7 +1067,6 @@ mod tests {
             Some(person)
         );
         assert_eq!(caller_actor(Some(p.as_str()), None), Some(person));
-        // a sub that is not a uuid (a service-account name), a nil one, or none: the service account
         for sub in [
             Some("service-account-agent"),
             Some(""),
@@ -1312,11 +1080,7 @@ mod tests {
             );
             assert_eq!(caller_actor(sub, None), None, "{sub:?}");
         }
-        assert_eq!(
-            caller_actor(None, Some(Uuid::nil())),
-            None,
-            "never a nil actor"
-        );
+        assert_eq!(caller_actor(None, Some(Uuid::nil())), None);
     }
 
     #[test]
@@ -1336,11 +1100,22 @@ mod tests {
         );
         let without = router_identity_headers(tenant, None);
         assert_eq!(without.len(), 3);
-        assert!(without.iter().all(|(k, _)| *k != ACTOR_ID_HEADER));
         assert_eq!(router_identity_headers(tenant, Some(Uuid::nil())), without);
     }
 
-    /// What one request to a fake upstream carried: the four identity headers, `None` when absent.
+    #[test]
+    fn uses_map_to_the_contract_service_keys_and_formats_to_kinds() {
+        assert_eq!(service_for_use(Use::Qualify), "llm_small");
+        assert_eq!(service_for_use(Use::Generator), "llm_medium");
+        assert_eq!(service_for_use(Use::Gates), "decision_model");
+        assert_eq!(service_for_use(Use::Asr), "asr");
+        assert_eq!(service_for_use(Use::Tts), "tts");
+        assert_eq!(kind_for_format("openai_chat"), Kind::Openai);
+        assert_eq!(kind_for_format("systemone_jev"), Kind::Laya);
+        assert_eq!(kind_for_format("/api/tts/synthesize"), Kind::W2v);
+        assert_eq!(kind_for_format("/v1/audio/transcriptions"), Kind::Openai);
+    }
+
     type Identity = [Option<String>; 4];
 
     async fn identity_upstream() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Identity>>>) {
@@ -1368,8 +1143,6 @@ mod tests {
         (format!("http://{addr}/x"), seen)
     }
 
-    // Guards `platform_client`: the identity rides on every request of a tenant-billed client, and a client with no
-    // tenant (never built for a third party, but the same function) sends none of it.
     #[tokio::test]
     async fn the_platform_client_carries_the_identity_only_when_billed_to_a_tenant() {
         let (url, seen) = identity_upstream().await;

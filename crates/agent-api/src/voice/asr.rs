@@ -39,7 +39,14 @@ pub fn request_parts(c: &VoiceClient, clip: &Clip) -> (String, Vec<(&'static str
                 fields.push(("language", l.clone()));
             }
             fields.push(("response_format", "json".to_string()));
-            (format!("{}/audio/transcriptions", c.asr_url), fields)
+            let path = c
+                .asr_path
+                .clone()
+                .unwrap_or_else(|| "/audio/transcriptions".to_string());
+            (
+                format!("{}{}", c.asr_url.trim_end_matches('/'), path),
+                fields,
+            )
         }
     }
 }

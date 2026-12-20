@@ -44,6 +44,7 @@ fn model_at(url: &str, provider_id: &str, funding: &str, effective_tenant: Optio
         model: "m".into(),
         provider_id: provider_id.into(),
         funding: funding.into(),
+        api_format: "openai_chat".into(),
         effective_tenant,
         renew: None,
     }
@@ -132,6 +133,8 @@ async fn model_gives_the_platform_model_the_router_identity() {
         effective_tenant: Some(tenant),
         actor: Some(actor),
         tenant_licence: None,
+        api_format: "openai_chat".into(),
+        service: "llm_small".into(),
     };
     let m = model_in(&netguard::Policy::default(), tenant, resolved)
         .await

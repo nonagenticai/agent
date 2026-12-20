@@ -583,13 +583,9 @@ fn strata_tokens_parse() {
     .unwrap_err()
     .to_string();
     assert!(e.contains("STRATA_INGEST_URL"), "{e}");
-    // internal providers and the platform tenant
-    assert_eq!(
-        none.internal_providers.llm_url,
-        agent_api::config::DEFAULT_INTERNAL_LLM_URL
-    );
-    assert_eq!(none.internal_providers.llm_model, "local-llm");
-    assert!(none.internal_providers.llm_key.is_none() && none.platform_tenant_id.is_none());
+    // BYO: the old INTERNAL_LLM_* / INTERNAL_LAYA_* provider defaults are gone; platform tenant id remains.
+    assert!(none.internal_providers.service_actor_id.is_none());
+    assert!(none.platform_tenant_id.is_none());
     let e = config_with(&[("AGENT_PLATFORM_TENANT_ID", nil.to_string().as_str())])
         .unwrap_err()
         .to_string();
@@ -628,7 +624,6 @@ fn debug_never_prints_tokens_or_keys() {
     let shown = [
         format!("{cfg:?}"),
         format!("{:?}", cfg.strata),
-        format!("{:?}", cfg.internal_providers),
         format!("{kr:?}"),
         format!("{sealed:?}"),
         format!("{opened:?}"),

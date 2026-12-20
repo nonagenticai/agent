@@ -1,0 +1,375 @@
+//! Format adapters for tenant service endpoints (tenant-services v1 `format_definitions`).
+//!
+//! Request paths, probe paths and auth headers come from the contract catalogue. The runtime's chat
+//! formats are OpenAI chat, the inference router, Anthropic Messages and Google generateContent;
+//! `systemone_jev` is the decision-model Jev format (handled by the gates client). Speech and native
+//! formats expose their path directly.
+use serde_json::{Map, Value, json};
+
+use super::format_def;
+
+/// Whether `api_format` is a chat-completions-like LLM format (the four chat decision formats).
+pub fn is_chat_format(api_format: &str) -> bool {
+    matches!(
+        api_format,
+        "openai_chat" | "inference_router" | "anthropic_messages" | "google_generate_content"
+    )
+}
+
+/// Append `path` to `base` after trimming a trailing `/` on the base (the contract base URL rule).
+pub fn join_url(base: &str, path: &str) -> String {
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
+/// The request path of `format` from `format_definitions` (substituting `{model}` when present).
+pub fn request_path(format: &str, model: &str) -> Option<String> {
+    let def = format_def(format)?;
+    let path = def.path?;
+    Some(path.replace("{model}", model))
+}
+
+/// The probe path of `format` from `format_definitions`.
+pub fn probe_path(format: &str) -> Option<String> {
+    format_def(format)?.probe_path
+}
+
+/// The full probe URL: base URL (trailing slash trimmed) + the format's probe path.
+pub fn probe_url(base: &str, format: &str) -> Option<String> {
+    Some(join_url(base, &probe_path(format)?))
+}
+
+/// The full chat request URL for `format`.
+pub fn chat_url(base: &str, format: &str, model: &str) -> Option<String> {
+    Some(join_url(base, &request_path(format, model)?))
+}
+
+/// Apply the format's token header to a request. `None`/empty token sends no auth header.
+pub fn apply_auth(
+    mut req: reqwest::RequestBuilder,
+    format: &str,
+    token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return req;
+    };
+    let def = format_def(format);
+    let header = def
+        .as_ref()
+        .and_then(|d| d.auth_header.as_deref())
+        .unwrap_or("Authorization: Bearer");
+    match header {
+        "x-api-key" => {
+            req = req.header("x-api-key", token);
+            if format == "anthropic_messages" {
+                req = req.header("anthropic-version", "2023-06-01");
+            }
+            req
+        }
+        "x-goog-api-key" => req.header("x-goog-api-key", token),
+        _ => req.bearer_auth(token),
+    }
+}
+
+/// Encode an OpenAI-chat-style body into the wire body of `format`. OpenAI chat and the inference
+/// router take the body unchanged.
+pub fn encode_chat_body(format: &str, body: &Value) -> Value {
+    match format {
+        "anthropic_messages" => encode_anthropic(body),
+        "google_generate_content" => encode_google(body),
+        _ => body.clone(),
+    }
+}
+
+fn message_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| {
+                p.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| p.get("text").and_then(Value::as_str).map(str::to_owned))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn messages(body: &Value) -> Vec<(String, String)> {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    let role = m.get("role").and_then(Value::as_str)?;
+                    let text = message_text(m.get("content").unwrap_or(&Value::Null));
+                    Some((role.to_ascii_lowercase(), text))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn encode_anthropic(body: &Value) -> Value {
+    let all = messages(body);
+    let system = all
+        .iter()
+        .filter(|(r, _)| r == "system")
+        .map(|(_, t)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let chat: Vec<Value> = all
+        .iter()
+        .filter(|(r, _)| r != "system")
+        .map(|(r, t)| {
+            let role = if r == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            json!({"role": role, "content": t})
+        })
+        .collect();
+    let mut out = Map::new();
+    if let Some(model) = body.get("model") {
+        out.insert("model".into(), model.clone());
+    }
+    out.insert(
+        "max_tokens".into(),
+        body.get("max_tokens").cloned().unwrap_or(json!(1024)),
+    );
+    if !system.is_empty() {
+        out.insert("system".into(), json!(system));
+    }
+    out.insert("messages".into(), Value::Array(chat));
+    if let Some(t) = body.get("temperature") {
+        out.insert("temperature".into(), t.clone());
+    }
+    Value::Object(out)
+}
+
+fn encode_google(body: &Value) -> Value {
+    let all = messages(body);
+    let system = all
+        .iter()
+        .filter(|(r, _)| r == "system")
+        .map(|(_, t)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let contents: Vec<Value> = all
+        .iter()
+        .filter(|(r, _)| r != "system")
+        .map(|(r, t)| {
+            let role = if r == "assistant" { "model" } else { "user" };
+            json!({"role": role, "parts": [{"text": t}]})
+        })
+        .collect();
+    let mut out = Map::new();
+    out.insert("contents".into(), Value::Array(contents));
+    if !system.is_empty() {
+        out.insert(
+            "systemInstruction".into(),
+            json!({"parts": [{"text": system}]}),
+        );
+    }
+    let mut generation = Map::new();
+    if let Some(t) = body.get("temperature") {
+        generation.insert("temperature".into(), t.clone());
+    }
+    if let Some(m) = body.get("max_tokens") {
+        generation.insert("maxOutputTokens".into(), m.clone());
+    }
+    if body.get("response_format").is_some() {
+        generation.insert("responseMimeType".into(), json!("application/json"));
+    }
+    if !generation.is_empty() {
+        out.insert("generationConfig".into(), Value::Object(generation));
+    }
+    Value::Object(out)
+}
+
+/// Decode a provider answer into the OpenAI chat-completions shape the runtime callers parse
+/// (`choices[0].message.content`, `choices[0].finish_reason`, `usage.prompt_tokens/completion_tokens`).
+pub fn decode_chat_response(format: &str, v: Value) -> Value {
+    match format {
+        "anthropic_messages" => decode_anthropic(&v),
+        "google_generate_content" => decode_google(&v),
+        _ => v,
+    }
+}
+
+fn decode_anthropic(v: &Value) -> Value {
+    let content = v["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|b| {
+                    b.get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "text")
+                })
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    let finish = match v["stop_reason"].as_str() {
+        Some("max_tokens") => "length",
+        Some("tool_use") => "tool_calls",
+        _ => "stop",
+    };
+    json!({
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish}],
+        "usage": {
+            "prompt_tokens": v["usage"]["input_tokens"].as_i64().unwrap_or(0),
+            "completion_tokens": v["usage"]["output_tokens"].as_i64().unwrap_or(0),
+        }
+    })
+}
+
+fn decode_google(v: &Value) -> Value {
+    let content = v["candidates"][0]["content"]["parts"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    let finish = match v["candidates"][0]["finishReason"].as_str() {
+        Some("MAX_TOKENS") => "length",
+        _ => "stop",
+    };
+    json!({
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish}],
+        "usage": {
+            "prompt_tokens": v["usageMetadata"]["promptTokenCount"].as_i64().unwrap_or(0),
+            "completion_tokens": v["usageMetadata"]["candidatesTokenCount"].as_i64().unwrap_or(0),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_follow_the_contract_format_definitions() {
+        assert_eq!(
+            chat_url("https://provider.example/v1/", "openai_chat", "m").as_deref(),
+            Some("https://provider.example/v1/v1/chat/completions")
+        );
+        assert_eq!(
+            chat_url("https://router.example", "inference_router", "m").as_deref(),
+            Some("https://router.example/api/chat/completions")
+        );
+        assert_eq!(
+            chat_url("https://api.anthropic.com", "anthropic_messages", "claude").as_deref(),
+            Some("https://api.anthropic.com/v1/messages")
+        );
+        assert_eq!(
+            chat_url(
+                "https://generativelanguage.example",
+                "google_generate_content",
+                "g-1"
+            )
+            .as_deref(),
+            Some("https://generativelanguage.example/v1beta/models/g-1:generateContent")
+        );
+        assert_eq!(
+            probe_url("https://provider.example", "openai_chat").as_deref(),
+            Some("https://provider.example/v1/models")
+        );
+        assert_eq!(
+            probe_url("https://api.anthropic.com", "anthropic_messages").as_deref(),
+            Some("https://api.anthropic.com/v1/models")
+        );
+        assert_eq!(
+            probe_url(
+                "https://generativelanguage.example",
+                "google_generate_content"
+            )
+            .as_deref(),
+            Some("https://generativelanguage.example/v1beta/models")
+        );
+        assert_eq!(
+            probe_url("https://svc.example", "/api/svg").as_deref(),
+            Some("https://svc.example/health/ready")
+        );
+        assert_eq!(
+            probe_url("https://laya.example", "systemone_jev").as_deref(),
+            Some("https://laya.example/health")
+        );
+        assert_eq!(
+            probe_url("https://strata.example", "native").as_deref(),
+            Some("https://strata.example/health")
+        );
+    }
+
+    #[test]
+    fn openai_body_is_unchanged_and_anthropic_is_adapted() {
+        let body = json!({
+            "model": "claude-test",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ],
+            "max_tokens": 64,
+            "temperature": 0
+        });
+        assert_eq!(encode_chat_body("openai_chat", &body), body);
+        let a = encode_chat_body("anthropic_messages", &body);
+        assert_eq!(a["model"], "claude-test");
+        assert_eq!(a["system"], "be brief");
+        assert_eq!(a["max_tokens"], 64);
+        assert_eq!(a["messages"], json!([{"role": "user", "content": "hi"}]));
+    }
+
+    #[test]
+    fn google_body_and_answer_are_adapted() {
+        let body = json!({
+            "model": "gemini",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ],
+            "max_tokens": 64,
+            "temperature": 0
+        });
+        let g = encode_chat_body("google_generate_content", &body);
+        assert_eq!(
+            g["contents"],
+            json!([{"role": "user", "parts": [{"text": "hi"}]}])
+        );
+        assert_eq!(g["systemInstruction"]["parts"][0]["text"], "be brief");
+        assert_eq!(g["generationConfig"]["maxOutputTokens"], 64);
+        let decoded = decode_chat_response(
+            "google_generate_content",
+            json!({
+                "candidates": [{"content": {"parts": [{"text": "{\"ok\":true}"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}
+            }),
+        );
+        assert_eq!(decoded["choices"][0]["message"]["content"], "{\"ok\":true}");
+        assert_eq!(decoded["usage"]["prompt_tokens"], 7);
+        assert_eq!(decoded["usage"]["completion_tokens"], 3);
+    }
+
+    #[test]
+    fn anthropic_answer_is_decoded_to_openai_shape() {
+        let d = decode_chat_response(
+            "anthropic_messages",
+            json!({
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 11, "output_tokens": 4}
+            }),
+        );
+        assert_eq!(d["choices"][0]["message"]["content"], "hello");
+        assert_eq!(d["choices"][0]["finish_reason"], "stop");
+        assert_eq!(d["usage"]["prompt_tokens"], 11);
+    }
+}

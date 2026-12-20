@@ -641,42 +641,45 @@ pub struct LayaJudge {
     key: Option<String>,
     provider_id: String,
     funding: &'static str,
+    api_format: String,
 }
 
 impl LayaJudge {
     /// `None` when the client cannot be built (the judge is then unavailable: `pending`).
     pub async fn for_resolved(
         r: &ResolvedLlm,
-        policy: &netguard::Policy,
-        tenant: Uuid,
+        _policy: &netguard::Policy,
+        _tenant: Uuid,
     ) -> Option<Self> {
-        let url = format!(
-            "{}{}",
-            r.base_url.trim_end_matches('/'),
-            crate::job_design::gates::laya::SYSTEMONE_PATH
-        );
-        let http = if r.provider_id.is_none() {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(PER_QUESTION)
-                .build()
-                .ok()?
-        } else {
-            let checked = netguard::check_url(&url, policy, tenant).ok()?;
-            netguard::pinned_client(&checked, policy, tenant, PER_QUESTION)
+        let (http, _url, _reason) =
+            crate::services::policy::pinned_client(&r.base_url, PER_QUESTION)
                 .await
-                .ok()?
+                .ok()?;
+        let api_format = if r.api_format.is_empty() {
+            "systemone_jev".to_string()
+        } else {
+            r.api_format.clone()
+        };
+        let url = if api_format == "systemone_jev" {
+            format!(
+                "{}{}",
+                r.base_url.trim_end_matches('/'),
+                crate::job_design::gates::laya::SYSTEMONE_PATH
+            )
+        } else {
+            crate::services::formats::chat_url(&r.base_url, &api_format, &r.model)?
         };
         Some(Self {
             http,
             url,
             model: r.model.clone(),
             key: r.key.as_ref().map(|k| k.expose().to_owned()),
-            provider_id: r.provider_id.map_or_else(
-                || crate::turn::qualify::INTERNAL_PROVIDER.to_owned(),
-                |p| p.to_string(),
-            ),
+            provider_id: r
+                .provider_id
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| r.service.clone()),
             funding: r.funding,
+            api_format,
         })
     }
 
@@ -700,15 +703,39 @@ impl Judge for LayaJudge {
     ) -> BoxFuture<'a, Result<Judged, JudgeFailed>> {
         Box::pin(async move {
             let started = Instant::now();
+            let fail = |code: &'static str| JudgeFailed { code, usage: None };
+            let chat = self.api_format != "systemone_jev";
+            let payload = if chat {
+                crate::services::formats::encode_chat_body(
+                    &self.api_format,
+                    &json!({
+                        "model": self.model,
+                        "messages": [
+                            {"role": "system", "content": "You grade whether an answer matches what is expected. Reply with JSON only: {\"says\": \"same\"|\"partly\"|\"different\", \"confidence\": <0..1>}."},
+                            {"role": "user", "content": json!({"question": q.question, "expected": q.expected, "response": response}).to_string()},
+                        ],
+                        "temperature": 0,
+                        "max_tokens": 512,
+                        "response_format": {"type": "json_object"},
+                    }),
+                )
+            } else {
+                serde_json::to_value(judge_request(&self.model, q, response)).unwrap_or(Value::Null)
+            };
             let mut req = self
                 .http
                 .post(&self.url)
                 .timeout(PER_QUESTION)
-                .json(&judge_request(&self.model, q, response));
-            if let Some(k) = &self.key {
+                .json(&payload);
+            if chat {
+                req = crate::services::formats::apply_auth(
+                    req,
+                    &self.api_format,
+                    self.key.as_deref(),
+                );
+            } else if let Some(k) = &self.key {
                 req = req.bearer_auth(k);
             }
-            let fail = |code: &'static str| JudgeFailed { code, usage: None };
             let resp = req.send().await.map_err(|e| {
                 fail(if e.is_timeout() {
                     "timeout"
@@ -719,9 +746,44 @@ impl Judge for LayaJudge {
             if !resp.status().is_success() {
                 return Err(fail("status"));
             }
-            let v: Value = resp.json().await.map_err(|_| fail("bad_body"))?;
+            let raw: Value = resp.json().await.map_err(|_| fail("bad_body"))?;
             let ms = started.elapsed().as_millis();
-            match decode_judge(&v) {
+            if chat {
+                let v = crate::services::formats::decode_chat_response(&self.api_format, raw);
+                let content = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or_default();
+                let Ok(parsed) = serde_json::from_str::<Value>(content.trim()) else {
+                    return Err(JudgeFailed {
+                        code: "bad_body",
+                        usage: Some(self.usage(None, 0, 0, ms)),
+                    });
+                };
+                let says = match parsed.get("says").and_then(Value::as_str) {
+                    Some("same") => Says::Same,
+                    Some("partly") => Says::Partly,
+                    Some("different") => Says::Different,
+                    _ => {
+                        return Err(JudgeFailed {
+                            code: "bad_body",
+                            usage: Some(self.usage(None, 0, 0, ms)),
+                        });
+                    }
+                };
+                let confidence = parsed
+                    .get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                let tin = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+                let tout = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+                return Ok(Judged {
+                    says,
+                    confidence,
+                    usage: Some(self.usage(None, tin, tout, ms)),
+                });
+            }
+            match decode_judge(&raw) {
                 Some((says, confidence, tin, tout, model)) => Ok(Judged {
                     says,
                     confidence,

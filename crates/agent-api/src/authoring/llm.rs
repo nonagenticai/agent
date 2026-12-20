@@ -26,6 +26,7 @@ pub struct AuthoringLlm {
     pub model: String,
     pub provider_id: String,
     pub funding: String,
+    api_format: String,
 }
 
 impl std::fmt::Debug for AuthoringLlm {
@@ -71,11 +72,7 @@ pub struct PendingLlm {
     funding: String,
     base_url: String,
     key: String,
-    /// True for the platform-owned tenant's internal provider (config, no provider row): called
-    /// on a platform client (no netguard) with the inference-router identity headers.
-    is_internal: bool,
-    effective_tenant: Option<Uuid>,
-    actor: Option<Uuid>,
+    api_format: String,
 }
 
 impl PendingLlm {
@@ -88,104 +85,57 @@ impl PendingLlm {
         })
     }
 
-    /// Netguard check, pinned client and the ready client (the internal provider is called directly
-    /// on a platform client carrying the inference-router identity headers). Netguard refusal → 503
-    /// `unavailable`.
-    pub async fn finish(self, st: &AppState, tenant: Uuid) -> ApiResult<AuthoringLlm> {
-        let http = if self.is_internal {
-            llm::platform_client(
-                st.cfg.generator.draft_timeout,
-                self.effective_tenant,
-                self.actor,
-            )
-            .map_err(|_| unreachable("client_build"))?
-        } else {
-            let policy = &st.cfg.connector_policy;
-            let checked = netguard::check_url(&self.base_url, policy, tenant)
-                .map_err(|e| unreachable(e.code))?;
-            netguard::pinned_client(&checked, policy, tenant, st.cfg.generator.draft_timeout)
-                .await
-                .map_err(|e| unreachable(e.code))?
-        };
+    /// Service destination policy check, pinned client and the ready client.
+    pub async fn finish(self, st: &AppState, _tenant: Uuid) -> ApiResult<AuthoringLlm> {
+        let base = self.base_url.trim().trim_end_matches('/').to_owned();
+        let (http, _url) = crate::services::pinned_client(&base, st.cfg.generator.draft_timeout)
+            .await
+            .map_err(|e| unreachable(e.code()))?;
         Ok(AuthoringLlm {
             http,
-            url: self.base_url.trim().trim_end_matches('/').to_owned(),
+            url: base,
             token: self.key,
             model: self.model,
             provider_id: self.provider_id,
             funding: self.funding,
+            api_format: self.api_format,
         })
     }
 }
 
 impl AuthoringLlm {
-    /// Resolve the tenant's `generator` use, database only (no network). The platform-owned tenant
-    /// (D70) resolves through `providers::llm::resolve` to the internal provider (the same funding
-    /// and model as the generator); any other tenant resolves its tenant-wide `llm_use_binding`
-    /// (D69), the tenant-level path an authoring session uses because it has no job. Unbound or
-    /// keyless → 409 `generator_provider_missing`.
+    /// Resolve the tenant's `llm_medium` service row (the generator tier), database only (no
+    /// network). A missing row propagates the typed 503 `unconfigured`. Unbound or keyless →
+    /// 409 `generator_provider_missing`.
     pub async fn resolve_db(
         c: &mut PgConnection,
         st: &AppState,
         tenant: Uuid,
     ) -> ApiResult<PendingLlm> {
-        if llm::platform_owned(&mut *c, st, tenant).await? {
-            // The platform-owned branch of `resolve` returns before reading the job's design, so
-            // an empty ref suffices: authoring resolves at tenant level and has no job.
-            let job = JobRef {
-                id: Uuid::nil(),
-                key: String::new(),
-            };
-            let r = llm::resolve(&mut *c, st, tenant, &job, Use::Generator, &DesignOf::Draft)
-                .await?
-                .ok_or_else(provider_missing)?;
-            if r.kind != Kind::Openai {
-                return Err(provider_missing());
-            }
-            let is_internal = r.provider_id.is_none();
-            return Ok(PendingLlm {
-                provider_id: r
-                    .provider_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| llm::INTERNAL_PROVIDER_ID.to_string()),
-                model: r.model,
-                funding: r.funding.to_owned(),
-                base_url: r.base_url,
-                key: r.key.map(|k| k.expose().to_owned()).unwrap_or_default(),
-                is_internal,
-                effective_tenant: r.effective_tenant,
-                actor: r.actor,
-            });
-        }
-        let binding: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
-            "SELECT provider_id, model FROM llm_use_binding WHERE \"use\" = 'generator'",
-        )
-        .fetch_optional(&mut *c)
-        .await?;
-        let Some((Some(pid), bound_model)) = binding else {
-            return Err(provider_missing());
+        let job = JobRef {
+            id: Uuid::nil(),
+            key: String::new(),
         };
-        let r = llm::resolve_by_id(&mut *c, st.provider_keyring.as_deref(), tenant, pid)
+        let r = llm::resolve(&mut *c, st, tenant, &job, Use::Generator, &DesignOf::Draft)
             .await?
             .ok_or_else(provider_missing)?;
-        if !Use::Generator.accepts(r.kind) {
+        if !crate::services::formats::is_chat_format(&r.api_format) {
             return Err(provider_missing());
         }
-        let Kind::Openai = r.kind else {
-            return Err(provider_missing());
-        };
         let Some(key) = r.key.as_ref() else {
             return Err(provider_missing());
         };
+        let provider_id = r
+            .provider_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| r.service.clone());
         Ok(PendingLlm {
-            provider_id: pid.to_string(),
-            model: bound_model.unwrap_or(r.model),
+            provider_id,
+            model: r.model,
             funding: r.funding.to_owned(),
-            base_url: r.base_url.clone(),
+            base_url: r.base_url,
             key: key.expose().to_owned(),
-            is_internal: false,
-            effective_tenant: None,
-            actor: None,
+            api_format: r.api_format,
         })
     }
 
@@ -228,13 +178,14 @@ impl AuthoringLlm {
         if self.funding == "local_gpu" {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
+        let encoded = crate::services::formats::encode_chat_body(&self.api_format, &body);
+        let url = crate::services::formats::chat_url(&self.url, &self.api_format, &self.model)
+            .unwrap_or_else(|| format!("{}/chat/completions", self.url));
         let r = llm::send_with_transient_retry(|| {
-            let mut req = self
-                .http
-                .post(format!("{}/chat/completions", self.url))
-                .json(&body);
+            let mut req = self.http.post(&url).json(&encoded);
             if !self.token.is_empty() {
-                req = req.bearer_auth(&self.token);
+                req =
+                    crate::services::formats::apply_auth(req, &self.api_format, Some(&self.token));
             }
             crate::observability::upstream_http("llm", "authoring".to_string(), req.send())
         })
@@ -245,6 +196,7 @@ impl AuthoringLlm {
             return Err(unreachable("status"));
         }
         let v: Value = r.json().await.map_err(|_| unreachable("body"))?;
+        let v = crate::services::formats::decode_chat_response(&self.api_format, v);
         usage.tokens_in = v["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
         usage.tokens_out = v["usage"]["completion_tokens"].as_i64().unwrap_or(0);
         usage.latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);

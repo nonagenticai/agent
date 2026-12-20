@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use reqwest::Url;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::job_design::types::{EffGateQuestion, GateType};
@@ -187,7 +187,7 @@ fn transport(e: reqwest::Error) -> LayaError {
     }
 }
 
-/// A Laya endpoint with its key.
+/// A Laya (or decision-model chat) endpoint with its key.
 #[derive(Clone)]
 pub struct LayaClient {
     http: reqwest::Client,
@@ -195,6 +195,8 @@ pub struct LayaClient {
     model: String,
     /// The bearer (a licence token or provider key). Never printed.
     key: Option<String>,
+    /// `systemone_jev` or one of the four chat decision formats.
+    api_format: String,
     timeout: Duration,
 }
 
@@ -209,53 +211,71 @@ impl std::fmt::Debug for LayaClient {
 }
 
 impl LayaClient {
-    /// A client on `http` for `{base_url}/v1/systemone`.
+    /// A client on `http` for `{base_url}/v1/systemone` (the default Jev format).
     pub fn new(
         http: reqwest::Client,
         base_url: &str,
         model: &str,
         key: Option<String>,
     ) -> Result<Self, LayaError> {
-        let url = Url::parse(&format!(
-            "{}{SYSTEMONE_PATH}",
-            base_url.trim_end_matches('/')
-        ))
-        .map_err(|_| LayaError::Unreachable("the Laya base URL is not a URL".into()))?;
+        Self::new_with_format(http, base_url, model, key, "systemone_jev")
+    }
+
+    /// A client on `http` for the contract format (`systemone_jev` or a chat decision format).
+    pub fn new_with_format(
+        http: reqwest::Client,
+        base_url: &str,
+        model: &str,
+        key: Option<String>,
+        api_format: &str,
+    ) -> Result<Self, LayaError> {
+        let target = if api_format == "systemone_jev" {
+            format!("{}{SYSTEMONE_PATH}", base_url.trim_end_matches('/'))
+        } else {
+            crate::services::formats::chat_url(base_url, api_format, model).ok_or_else(|| {
+                LayaError::Unreachable(format!("{api_format} is not a decision format"))
+            })?
+        };
+        let url = Url::parse(&target)
+            .map_err(|_| LayaError::Unreachable("the Laya base URL is not a URL".into()))?;
         Ok(Self {
             http,
             url,
             model: model.to_owned(),
             key,
+            api_format: api_format.to_string(),
             timeout: gate_budget(),
         })
     }
 
-    /// The client for a resolved `gates` provider of `tenant`: the internal one (config, `provider_id: None`) on a
-    /// plain client without redirects, a tenant's own through netguard (`policy`).
+    /// The client for a resolved `gates` provider: always through the tenant-service destination policy.
     pub async fn for_resolved(
         r: &ResolvedLlm,
-        policy: &Policy,
-        tenant: Uuid,
+        _policy: &Policy,
+        _tenant: Uuid,
     ) -> Result<Self, LayaError> {
-        let target = format!("{}{SYSTEMONE_PATH}", r.base_url.trim_end_matches('/'));
-        let http = if r.provider_id.is_none() {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(gate_budget())
-                .build()
-                .map_err(|_| LayaError::Unreachable("the HTTP client could not be built".into()))?
-        } else {
-            let url = netguard::check_url(&target, policy, tenant)
-                .map_err(|e| LayaError::Unreachable(e.detail))?;
-            netguard::pinned_client(&url, policy, tenant, gate_budget())
+        let (http, _url, _reason) =
+            crate::services::policy::pinned_client(&r.base_url, gate_budget())
                 .await
-                .map_err(|e| LayaError::Unreachable(e.detail))?
+                .map_err(|e| match e {
+                    crate::services::policy::Admission::Refused(code) => {
+                        LayaError::Unreachable(format!("destination_not_allowed: {code}"))
+                    }
+                    crate::services::policy::Admission::Unreachable => {
+                        LayaError::Unreachable("unreachable".into())
+                    }
+                })?;
+        let api_format = if r.api_format.is_empty() {
+            "systemone_jev"
+        } else {
+            r.api_format.as_str()
         };
-        Self::new(
+        Self::new_with_format(
             http,
             &r.base_url,
             &r.model,
             r.key.as_ref().map(|k| k.expose().to_owned()),
+            api_format,
         )
     }
 
@@ -280,6 +300,9 @@ impl LayaClient {
         state: Value,
         questions: &[&EffGateQuestion],
     ) -> Result<LayaReply, LayaError> {
+        if self.api_format != "systemone_jev" {
+            return self.ask_chat(state, questions).await;
+        }
         let body = self.request(state, questions);
         let mut req = self
             .http
@@ -302,6 +325,84 @@ impl LayaClient {
             .map_err(|_| LayaError::Timeout)??;
         decode(&bytes, questions)
     }
+
+    /// The chat decision formats: render state + question + criteria to strict JSON and parse the
+    /// verdict. An outage stays an outage (an `Err`), never a reject verdict.
+    async fn ask_chat(
+        &self,
+        state: Value,
+        questions: &[&EffGateQuestion],
+    ) -> Result<LayaReply, LayaError> {
+        let payload = decision_chat_body(&self.model, &state, questions);
+        let encoded = crate::services::formats::encode_chat_body(&self.api_format, &payload);
+        let mut req = self
+            .http
+            .post(self.url.clone())
+            .timeout(self.timeout)
+            .json(&encoded);
+        req = crate::services::formats::apply_auth(req, &self.api_format, self.key.as_deref());
+        let call = async {
+            let resp = req.send().await.map_err(transport)?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(LayaError::Status(status.as_u16()));
+            }
+            resp.bytes().await.map_err(transport)
+        };
+        let bytes = tokio::time::timeout(self.timeout, call)
+            .await
+            .map_err(|_| LayaError::Timeout)??;
+        let raw: Value =
+            serde_json::from_slice(&bytes).map_err(|_| LayaError::BadBody("not JSON".into()))?;
+        let decoded = crate::services::formats::decode_chat_response(&self.api_format, raw);
+        let content = decoded["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| LayaError::BadBody("no answer content".into()))?;
+        let parsed: Value = serde_json::from_str(content.trim())
+            .map_err(|_| LayaError::BadBody("answer is not JSON".into()))?;
+        let mut answer_body = if parsed.get("answers").is_some_and(Value::is_object) {
+            parsed
+        } else {
+            json!({"answers": parsed})
+        };
+        answer_body["usage"] = json!({
+            "input_tokens": decoded["usage"]["prompt_tokens"].as_i64().unwrap_or(0),
+            "output_tokens": decoded["usage"]["completion_tokens"].as_i64().unwrap_or(0),
+        });
+        let bytes = serde_json::to_vec(&answer_body)
+            .map_err(|_| LayaError::BadBody("answer is not encodable".into()))?;
+        decode(&bytes, questions)
+    }
+}
+
+/// The strict-JSON decision prompt for the chat decision formats: state and every question's
+/// criteria as one user message, an explicit answer contract, `response_format: json_object`.
+fn decision_chat_body(model: &str, state: &Value, questions: &[&EffGateQuestion]) -> Value {
+    let map: BTreeMap<String, Value> = questions
+        .iter()
+        .map(|q| {
+            (
+                q.key.clone(),
+                serde_json::to_value(question(q)).unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    let system = "You are a strict classifier. Given a state and questions with their criteria, answer every \
+question. Reply with JSON only, of the form {\"answers\": {\"<question key>\": <answer>}}, where <answer> is \
+{\"noul\": <probability 0..1 or boolean>} for type noul, {\"choice\": \"<option key>\", \"probabilities\": \
+{\"<option key>\": <probability>}, \"confidence\": <0..1>} for type choice, or {\"score\": <zero-based integer>, \
+\"probabilities\": {\"<zero-based index>\": <probability>}, \"confidence\": <0..1>} for type score. Use only \
+option keys given in the question criteria.";
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json!({"state": state, "questions": map}).to_string()},
+        ],
+        "temperature": 0,
+        "max_tokens": 1024,
+        "response_format": {"type": "json_object"},
+    })
 }
 
 fn prob(v: &Value) -> Option<f64> {

@@ -412,17 +412,10 @@ pub async fn provider_clients(
 /// A client for one resolved speech provider (`None`: not usable as one — see [`provider_clients`]).
 async fn provider_client(
     st: &AppState,
-    tenant: Uuid,
+    _tenant: Uuid,
     r: &ResolvedLlm,
     stage: Stage,
 ) -> ApiResult<Option<VoiceClient>> {
-    let Some(kind) = kinds::speech_contract(r.kind) else {
-        return Ok(None);
-    };
-    // the platform tenant's speech is the platform gateway (D102): no internal speech provider resolves here
-    if r.provider_id.is_none() {
-        return Ok(None);
-    }
     let Some(key) = r.key.as_ref() else {
         return Ok(None);
     };
@@ -431,17 +424,39 @@ async fn provider_client(
         .voice
         .as_ref()
         .map_or(PROVIDER_TIMEOUT_S, |v| v.timeout_s);
-    let policy = st.connectors.policy();
+    let timeout = Duration::from_secs(timeout_s);
     let base = r.base_url.trim_end_matches('/').to_string();
-    let url = netguard::check_url(&base, policy, tenant).map_err(|e| refused(stage, &e))?;
-    let http = netguard::pinned_client(&url, policy, tenant, Duration::from_secs(timeout_s))
-        .await
-        .map_err(|e| refused(stage, &e))?;
+    let (http, _url) = match crate::services::pinned_client(&base, timeout).await {
+        Ok((http, url)) => (http, url),
+        Err(e) => {
+            tracing::warn!(
+                stage = stage.as_str(),
+                code = e.code(),
+                "voice_provider_refused"
+            );
+            return Err(VoiceError::Unavailable(stage, "unreachable".into()).into());
+        }
+    };
+    let (kind, asr_path, tts_path) = match r.api_format.as_str() {
+        "/v1/audio/transcriptions" => (
+            SpeechProviderKind::OpenaiCompatible,
+            Some("/v1/audio/transcriptions".to_string()),
+            None,
+        ),
+        "/api/tts/synthesize" => (
+            SpeechProviderKind::W2v,
+            None,
+            Some("/api/tts/synthesize".to_string()),
+        ),
+        _ => return Ok(None),
+    };
     Ok(Some(VoiceClient {
         http,
         kind,
         asr_url: base.clone(),
         tts_url: base,
+        asr_path,
+        tts_path,
         token: key.expose().to_string(),
         asr_model: r.model.clone(),
         tts_model: r.model.clone(),
@@ -470,6 +485,9 @@ pub struct VoiceClient {
     pub kind: SpeechProviderKind,
     pub asr_url: String,
     pub tts_url: String,
+    /// Explicit contract paths for tenant service formats (None keeps the legacy kind path).
+    pub asr_path: Option<String>,
+    pub tts_path: Option<String>,
     pub token: String,
     /// openai_compatible only.
     pub asr_model: String,
@@ -502,6 +520,8 @@ impl VoiceClient {
             kind: c.kind,
             asr_url: c.asr_url.clone(),
             tts_url: c.tts_url.clone(),
+            asr_path: None,
+            tts_path: None,
             token: c.token.clone(),
             asr_model: c.asr_model.clone(),
             tts_model: c.tts_model.clone(),
@@ -530,18 +550,15 @@ impl SpeechServices for VoiceClient {
 /// variables are all set (serving `VOICE_PLATFORM_TENANTS` only, tried first), else nothing (the missing names are
 /// logged, never a value) — and, for every other tenant, the job's own `asr` / `tts` providers.
 pub fn from_config(cfg: &Config) -> anyhow::Result<Arc<dyn SpeechResolver>> {
-    let platform = match &cfg.voice {
-        Some(c) => {
-            tracing::info!(kind = ?c.kind, timeout_s = c.timeout_s, tenants = c.platform_tenants.len(), "voice_platform_gateway_on");
-            let client: Arc<dyn SpeechServices> = Arc::new(VoiceClient::from_config(c)?);
-            PlatformSpeech::new(Some(client), c.platform_tenants.iter().copied())
-        }
-        None => {
-            tracing::info!(missing = ?cfg.voice_missing, "voice_platform_gateway_unconfigured");
-            PlatformSpeech::new(None, Vec::new())
-        }
-    };
-    Ok(Arc::new(ProviderSpeech::new(platform)))
+    // BYO only: every speech service is a tenant service registration; VOICE_PLATFORM_TENANTS is
+    // not a fallback. PlatformSpeech stays available as an explicit test seam.
+    if cfg.voice.is_some() {
+        tracing::info!("voice_platform_gateway_ignored_byo_only");
+    }
+    Ok(Arc::new(ProviderSpeech::new(PlatformSpeech::new(
+        None,
+        Vec::new(),
+    ))))
 }
 
 /// A transport failure: a timeout or a refused connection is `Unavailable`, anything else after the request went

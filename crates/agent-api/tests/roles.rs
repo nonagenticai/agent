@@ -307,37 +307,10 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/operations/{op}/routes/{env}",
         "integrations_manager",
     ),
-    // B3 T3 (§5.1): LLM providers and their uses
-    ("POST", "/api/providers", "integrations_manager"),
-    ("PUT", "/api/providers/{id}", "integrations_manager"),
-    ("DELETE", "/api/providers/{id}", "integrations_manager"),
-    ("POST", "/api/providers/test", "integrations_manager"),
-    ("POST", "/api/providers/{id}/test", "integrations_manager"),
-    ("PUT", "/api/providers/uses/{use}", "integrations_manager"),
-    // B3 T4 (§5.1): provider slots (D69 drafts)
-    ("PUT", "/api/providers/slots/{slot}", "integrations_manager"),
-    (
-        "POST",
-        "/api/providers/slots/{slot}/adopt-remote",
-        "integrations_manager",
-    ),
-    // B3 T4b (F-08): "Use default"; T4c (F-09): test a draft (stores nothing, but TA per §5.1)
-    (
-        "POST",
-        "/api/providers/slots/{slot}/reset",
-        "integrations_manager",
-    ),
-    (
-        "POST",
-        "/api/providers/slots/{slot}/test",
-        "integrations_manager",
-    ),
-    // B3 review I4: retry an unconfirmed (failed, dead or withheld) slot push
-    (
-        "POST",
-        "/api/providers/slots/{slot}/push",
-        "integrations_manager",
-    ),
+    // Tenant services v1 (BYO): every read/write/test route needs tenant_admin
+    ("PUT", "/api/services/{service}", "tenant_admin"),
+    ("DELETE", "/api/services/{service}", "tenant_admin"),
+    ("POST", "/api/services/{service}/test", "tenant_admin"),
     // B3 T5 (§5.2): the knowledge-store tree and documents
     ("POST", "/api/knowledge/stores", "knowledge_manager"),
     ("DELETE", "/api/knowledge/stores/{id}", "knowledge_manager"),
@@ -1548,9 +1521,14 @@ async fn every_tenant_write_names_one_role() {
             .find(|(m, p, _)| (*m, *p) == key)
             .map(|(_, _, k)| *k);
         let got = (s, b["error"]["code"].as_str(), missing_role(&b));
-        let ok = match want {
-            Some(k) => got == (StatusCode::FORBIDDEN, Some("forbidden"), Some(k)),
-            None => got.0 == StatusCode::FORBIDDEN && got.1 == Some("super_admin_required"),
+        let ok = if r.path.starts_with("/api/services") {
+            // the tenant-services routes answer the contract envelope {code, message}
+            want == Some("tenant_admin") && s == StatusCode::FORBIDDEN && b["code"] == "forbidden"
+        } else {
+            match want {
+                Some(k) => got == (StatusCode::FORBIDDEN, Some("forbidden"), Some(k)),
+                None => got.0 == StatusCode::FORBIDDEN && got.1 == Some("super_admin_required"),
+            }
         };
         if !ok {
             not_refused.push(format!(
@@ -1614,13 +1592,23 @@ async fn observer_reads_but_every_write_is_403_missing_role() {
     assert!(!rr.is_empty());
     for (r, k) in &rr {
         let (s, b) = probe(&e, r, &obs, None).await;
-        assert_eq!(
-            (s, missing_role(&b)),
-            (StatusCode::FORBIDDEN, Some(k.as_str())),
-            "{} {}: {b}",
-            r.method,
-            r.path
-        );
+        if r.path.starts_with("/api/services") {
+            assert_eq!(
+                (s, b["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("forbidden")),
+                "{} {}: {b}",
+                r.method,
+                r.path
+            );
+        } else {
+            assert_eq!(
+                (s, missing_role(&b)),
+                (StatusCode::FORBIDDEN, Some(k.as_str())),
+                "{} {}: {b}",
+                r.method,
+                r.path
+            );
+        }
     }
 }
 
@@ -1740,7 +1728,9 @@ async fn each_role_can_call_only_its_methods() {
         let tok = person(&sub, &[]);
         for (r, k) in &rr {
             let (s, b) = probe(&e, r, &tok, None).await;
-            let refused = s == StatusCode::FORBIDDEN && missing_role(&b).is_some();
+            let refused = s == StatusCode::FORBIDDEN
+                && (missing_role(&b).is_some()
+                    || (r.path.starts_with("/api/services") && b["code"] == "forbidden"));
             // D127: a tenant_admin also holds the configuration roles
             let holds = RoleSet::of(&[role])
                 .effective(None)
@@ -1768,12 +1758,10 @@ async fn sa_in_tenant_holds_all_roles() {
     assert_eq!(b["effective_roles"], json!(ALL_ROLES));
     for (r, _) in role_routes() {
         let (s, b) = probe(&e, &r, &sa, Some(t)).await;
-        assert!(
-            !(s == StatusCode::FORBIDDEN && missing_role(&b).is_some()),
-            "{} {}: {s} {b}",
-            r.method,
-            r.path
-        );
+        let refused = s == StatusCode::FORBIDDEN
+            && (missing_role(&b).is_some()
+                || (r.path.starts_with("/api/services") && b["code"] == "forbidden"));
+        assert!(!refused, "{} {}: {s} {b}", r.method, r.path);
     }
 }
 

@@ -64,7 +64,7 @@ pub use model::{
 };
 pub use surface_template::SurfaceTemplate;
 
-use crate::config::{Config, InternalProvidersConfig};
+use crate::config::Config;
 use crate::crypto::keyring::Keyring;
 use crate::design::{DesignOf, JobRef, Registry};
 use crate::error::ApiError;
@@ -110,20 +110,8 @@ pub fn from_config(
     cfg: &Config,
     deps: ProviderDeps,
 ) -> anyhow::Result<Arc<dyn InteractionBackend>> {
-    let platform = match &cfg.interaction_llm {
-        Some(c) => {
-            tracing::info!(model = %c.model, timeout_s = c.timeout_s, tenants = c.tenants.len(), "interaction_backend_llm_passthrough");
-            Some(LlmPassthrough::from_config(
-                c,
-                cfg.internal_providers.service_actor_id,
-            )?)
-        }
-        None => {
-            tracing::info!(missing = ?cfg.interaction_llm_missing, "interaction_backend_unconfigured");
-            None
-        }
-    };
-    Ok(Arc::new(ProviderBackend::new(cfg, deps, platform)))
+    // BYO only: the old INTERACTION_LLM_* platform passthrough is not a fallback for any tenant.
+    Ok(Arc::new(ProviderBackend::new(cfg, deps, None)))
 }
 
 /// B3 T4d (D101/D102): the platform passthrough for its allow-listed tenants, else the job's own `qualify` provider.
@@ -134,8 +122,6 @@ pub struct ProviderBackend {
 
 struct Inner {
     deps: ProviderDeps,
-    platform_tenant: Option<Uuid>,
-    internal: InternalProvidersConfig,
     timeout: Duration,
 }
 
@@ -150,8 +136,6 @@ impl ProviderBackend {
             platform,
             inner: Arc::new(Inner {
                 deps,
-                platform_tenant: cfg.platform_tenant_id,
-                internal: cfg.internal_providers.clone(),
                 timeout: Duration::from_secs(timeout_s),
             }),
         }
@@ -198,12 +182,12 @@ impl Inner {
             id: req.job_id,
             key: req.job_key.clone(),
         };
+        let inner_cfg = crate::config::InternalProvidersConfig::default();
         let ctx = ResolveCtx {
-            platform_tenant: self.platform_tenant,
-            internal: &self.internal,
+            platform_tenant: None,
+            internal: &inner_cfg,
             design: self.deps.design.as_ref(),
             keyring: self.deps.keyring.as_deref(),
-            // built before AppState exists: an unbound tenant use stays unbound here (no tenant licence lookup)
             st: None,
         };
         let resolved = self.resolve(ctx, req.tenant, &job).await.map_err(|e| {
@@ -242,50 +226,40 @@ impl Inner {
 /// `r` as a one-request passthrough for `tenant` (`None`: not OpenAI-compatible, or a tenant provider without a key):
 /// the internal model directly, a tenant provider only through the netguard under `policy`.
 async fn client_for(
-    policy: &Policy,
+    _policy: &Policy,
     timeout: Duration,
     tenant: Uuid,
     r: ResolvedLlm,
 ) -> Result<Option<LlmPassthrough>, BackendError> {
-    if r.kind != Kind::Openai {
+    if !matches!(r.api_format.as_str(), "openai_chat" | "inference_router") {
         return Ok(None);
     }
+    let Some(key) = r.key else {
+        return Ok(None);
+    };
     let base = r.base_url.trim_end_matches('/').to_string();
-    // only the internal model (no provider row) is billed through the router; a tenant provider never sees it
-    let effective_tenant = r.provider_id.is_none() && r.effective_tenant.is_some();
-    let (http, token) = match (r.provider_id, r.key) {
-        // the internal pgx vLLM (D70, config URL): not tenant input, so not through netguard
-        (None, key) => {
-            let http = providers_llm::platform_client(timeout, None, None).map_err(|_| {
-                BackendError::Unavailable("the model client could not be built".into())
-            })?;
-            (
-                http,
-                key.map(|k| k.expose().to_string()).unwrap_or_default(),
-            )
-        }
-        (Some(_), None) => return Ok(None),
-        (Some(_), Some(key)) => {
-            let refused = |e: crate::connectors::wire::OpError| {
-                tracing::warn!(code = e.code, "interaction_provider_refused");
-                BackendError::Unavailable("the model endpoint is unreachable".into())
-            };
-            let url = netguard::check_url(&base, policy, tenant).map_err(refused)?;
-            let http = netguard::pinned_client(&url, policy, tenant, timeout)
-                .await
-                .map_err(refused)?;
-            (http, key.expose().to_string())
-        }
+    let refused = |code: &'static str| {
+        tracing::warn!(code, "interaction_service_refused");
+        BackendError::Unavailable("the model endpoint is unreachable".into())
+    };
+    let (http, _url) = crate::services::pinned_client(&base, timeout)
+        .await
+        .map_err(|e| refused(e.code()))?;
+    // LlmPassthrough appends `/chat/completions`; derive the prefix from the contract format path.
+    let url = if r.api_format == "inference_router" {
+        format!("{base}/api")
+    } else {
+        format!("{base}/v1")
     };
     Ok(Some(LlmPassthrough {
         http,
-        url: base,
-        token,
+        url,
+        token: key.expose().to_string(),
         model: r.model,
         default_instructions: llm::DEFAULT_INSTRUCTIONS.into(),
         tenants: HashSet::from([tenant]),
-        effective_tenant,
-        actor: if effective_tenant { r.actor } else { None },
+        effective_tenant: false,
+        actor: None,
     }))
 }
 
@@ -340,6 +314,8 @@ mod tests {
             effective_tenant: Some(tenant),
             actor: Some(actor),
             tenant_licence: None,
+            api_format: "openai_chat".into(),
+            service: "llm_medium".into(),
         };
         let p = client_for(&Policy::default(), Duration::from_secs(5), tenant, r)
             .await

@@ -304,6 +304,8 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "release_pack_leaf", "", "SELECT"),
     ("table", "provider_slot", "", "SELECT"),
     ("table", "provider_slot_remote", "", "SELECT"),
+    // 0296: the runtime resolves BYO tenant service endpoints (sealed tokens are opened by the API/daemon keyring)
+    ("table", "tenant_service_endpoint", "", "SELECT"),
     ("table", "release_baseline", "", "SELECT"),
     ("table", "release_bundled_draft", "", "SELECT"),
     ("table", "release_snapshot", "", "SELECT"),

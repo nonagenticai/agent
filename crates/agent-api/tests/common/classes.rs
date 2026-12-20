@@ -91,6 +91,8 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("provider_slot", Class::Tenant),
     ("provider_slot_secret", Class::Tenant),
     ("provider_slot_remote", Class::Tenant),
+    // 0296: BYO tenant service registry (sealed write-only tokens)
+    ("tenant_service_endpoint", Class::Tenant),
     // 0052 (B3 T5): the knowledge-store tree and direct uploads
     ("knowledge_store", Class::Tenant),
     ("knowledge_upload", Class::Tenant),
