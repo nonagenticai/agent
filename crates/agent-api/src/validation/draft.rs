@@ -104,6 +104,7 @@ impl Scenario {
             expected: self.expected.clone(),
             reference: String::new(),
             activity: self.activity.clone(),
+            behavior: true,
         }
     }
 }

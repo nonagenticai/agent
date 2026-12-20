@@ -66,6 +66,10 @@ pub struct Question {
     pub reference: String,
     /// `stage:activity`, or empty.
     pub activity: String,
+    /// `expected` describes a reply's behaviour (draft validation scenarios) instead of the reference answer to a
+    /// knowledge question (cut validation). The judge then grades whether the reply does what the expected
+    /// behaviour describes, not whether it repeats the reference answer.
+    pub behavior: bool,
 }
 
 /// What the release's knowledge answered.
@@ -568,20 +572,33 @@ fn compose_answer(
 /// The judge's one Laya question (B8-2: "same answer?", yes / partly / no).
 pub const JUDGE_KEY: &str = "same_answer";
 
-/// The `POST /v1/systemone` body of one judgement.
+/// The `POST /v1/systemone` body of one judgement. A knowledge question (`behavior` false) compares the response
+/// with the reference answer; a behaviour question compares what the response does with what the expected reply
+/// describes.
 pub fn judge_request(model: &str, q: &Question, response: &str) -> Value {
+    let (instructions, yes, partly, no) = if q.behavior {
+        (
+            "Does the response do what a correct reply does, as the expected reply describes it?",
+            "The response does what the expected reply describes.",
+            "The response does only part of what the expected reply describes, or contradicts it.",
+            "The response does not do what the expected reply describes.",
+        )
+    } else {
+        (
+            "Does the response give the same answer as the expected answer to the question?",
+            "The response gives the expected answer.",
+            "The response gives part of the expected answer, or adds something that contradicts it.",
+            "The response does not give the expected answer.",
+        )
+    };
     json!({
         "model": model,
         "state": {"question": q.question, "expected": q.expected, "response": response},
         "questions": {
             JUDGE_KEY: {
                 "type": "choice",
-                "instructions": "Does the response give the same answer as the expected answer to the question?",
-                "criteria": {
-                    "yes": "The response gives the expected answer.",
-                    "partly": "The response gives part of the expected answer, or adds something that contradicts it.",
-                    "no": "The response does not give the expected answer.",
-                },
+                "instructions": instructions,
+                "criteria": {"yes": yes, "partly": partly, "no": no},
             },
         },
     })
@@ -784,6 +801,7 @@ mod tests {
             expected: "30 days".into(),
             reference: "policy.returns §2".into(),
             activity: "after_sales:return_item".into(),
+            behavior: false,
         }
     }
 
@@ -1065,5 +1083,22 @@ mod tests {
         assert!(decode_judge(&json!({"answers": {}})).is_none());
         let body = judge_request("m", &q(1), "r");
         assert_eq!(body["questions"][JUDGE_KEY]["type"], "choice");
+        assert!(
+            body["questions"][JUDGE_KEY]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("same answer")
+        );
+        let behavioral = Question {
+            behavior: true,
+            ..q(2)
+        };
+        let body = judge_request("m", &behavioral, "r");
+        assert!(
+            body["questions"][JUDGE_KEY]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("what a correct reply does")
+        );
     }
 }
