@@ -711,7 +711,8 @@ pub fn decode_openai_judge_content(content: &str) -> Option<(Says, f64)> {
     let confidence = v
         .get("confidence")
         .and_then(Value::as_f64)
-        .filter(|c| c.is_finite() && (0.0..=1.0).contains(c))?;
+        .filter(|c| c.is_finite())
+        .map(|c| c.clamp(0.0, 1.0))?;
     Some((says, confidence))
 }
 
@@ -903,6 +904,33 @@ impl OpenAiJudge {
             ms,
         )
     }
+
+    /// One judge POST, retrying a transient 429/5xx ([`llm::send_with_transient_retry`]) inside the judge's overall
+    /// 25 s deadline. No URL, key or body is logged.
+    async fn send(
+        &self,
+        body: &Value,
+        token: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<reqwest::Response, &'static str> {
+        let sent = tokio::time::timeout_at(
+            deadline,
+            llm::send_with_transient_retry(|| {
+                let mut req = self.http.post(&self.url).json(body);
+                if let Some(k) = token.filter(|k| !k.is_empty()) {
+                    req = req.bearer_auth(k);
+                }
+                req.send()
+            }),
+        )
+        .await;
+        match sent {
+            Err(_) => Err("timeout"),
+            Ok(Err(e)) if e.is_timeout() => Err("timeout"),
+            Ok(Err(_)) => Err("unreachable"),
+            Ok(Ok(r)) => Ok(r),
+        }
+    }
 }
 
 impl Judge for OpenAiJudge {
@@ -913,25 +941,16 @@ impl Judge for OpenAiJudge {
     ) -> BoxFuture<'a, Result<Judged, JudgeFailed>> {
         Box::pin(async move {
             let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + OPENAI_JUDGE_TIMEOUT;
             let body = openai_judge_request(&self.model, q, response, self.local_gpu);
             let fail = |code: &'static str| JudgeFailed { code, usage: None };
             let mut token = self.key.clone();
             let mut attempt = 0u8;
             loop {
                 attempt += 1;
-                let mut req = self.http.post(&self.url).json(&body);
-                if let Some(k) = token.as_deref().filter(|k| !k.is_empty()) {
-                    req = req.bearer_auth(k);
-                }
-                let resp = match req.send().await {
+                let resp = match self.send(&body, token.as_deref(), deadline).await {
                     Ok(r) => r,
-                    Err(e) => {
-                        return Err(fail(if e.is_timeout() {
-                            "timeout"
-                        } else {
-                            "unreachable"
-                        }));
-                    }
+                    Err(code) => return Err(fail(code)),
                 };
                 if resp.status() == reqwest::StatusCode::UNAUTHORIZED
                     && attempt == 1
@@ -1419,12 +1438,22 @@ mod tests {
         for bad in [
             "not json",
             "{\"choice\":\"maybe\",\"confidence\":0.5}",
-            "{\"choice\":\"yes\",\"confidence\":1.5}",
-            "{\"choice\":\"yes\",\"confidence\":-0.1}",
             "{\"choice\":\"yes\"}",
             "{}",
         ] {
             assert!(decode_openai_judge_content(bad).is_none(), "{bad}");
+        }
+        for (content, expected) in [
+            ("{\"choice\":\"yes\",\"confidence\":1.5}", 1.0),
+            ("{\"choice\":\"yes\",\"confidence\":-0.1}", 0.0),
+            ("{\"choice\":\"yes\",\"confidence\":42}", 1.0),
+        ] {
+            let (says, confidence) = decode_openai_judge_content(content).expect(content);
+            assert_eq!(says, Says::Same, "{content}");
+            assert!(
+                (confidence - expected).abs() < 1e-9,
+                "{content}: {confidence}"
+            );
         }
     }
 

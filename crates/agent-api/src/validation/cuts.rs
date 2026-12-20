@@ -218,6 +218,7 @@ pub async fn upstreams(
             Err(e) => return Err(e),
         },
     };
+    let resolved = resolved.map(|r| r.acting_for(Some(ctx.by.as_str())));
     tx.commit().await?;
     let judge: Arc<dyn Judge> = match resolved {
         Some(r) => judge_from_resolved(st, &r, ctx.tenant).await,

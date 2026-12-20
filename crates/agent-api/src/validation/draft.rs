@@ -430,6 +430,7 @@ pub async fn run_with(
             }
         }
     };
+    let resolved = resolved.map(|r| r.acting_for(Some(j.t.caller.sub.as_str())));
     tx.commit().await?;
     let judge = judge_of(st, j, resolved).await;
     let prober = prober.unwrap_or_else(|| {

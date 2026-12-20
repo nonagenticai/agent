@@ -641,14 +641,17 @@ async fn grid_never_started_without_an_approve_and_boot_resumes_queued_grid() {
 #[derive(Default)]
 struct CutRec {
     chat: std::sync::Mutex<Vec<Value>>,
+    headers: std::sync::Mutex<Vec<axum::http::HeaderMap>>,
     laya: std::sync::Mutex<Vec<Value>>,
 }
 
 async fn cut_chat(
     axum::extract::State(r): axum::extract::State<std::sync::Arc<CutRec>>,
+    headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> axum::Json<Value> {
     r.chat.lock().unwrap().push(body);
+    r.headers.lock().unwrap().push(headers);
     axum::Json(json!({
         "model": "tier-flash",
         "choices": [{"message": {"role": "assistant", "content": "{\"choice\":\"yes\",\"confidence\":0.9}"}}],
@@ -701,12 +704,16 @@ async fn listed_tenant_cut_judge_uses_the_router_not_laya() {
     use agent_api::validation::judge::{Judge, Says};
     let (base, rec) = cut_fake().await;
     let tenant = Uuid::new_v4();
+    let by = Uuid::new_v4().to_string();
+    let service_actor = Uuid::new_v4().to_string();
     let e = common::env_with(|v| {
         v.insert(
             "AGENT_PLATFORM_TENANT_ID".into(),
             Uuid::new_v4().to_string(),
         );
+        v.insert("SERVICE_ACTOR_ID".into(), service_actor);
         v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
+        v.insert("INTERNAL_LLM_KEY".into(), "platform-key".into());
         v.insert("INTERNAL_LAYA_URL".into(), base.clone());
         v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
         v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
@@ -723,7 +730,7 @@ async fn listed_tenant_cut_judge_uses_the_router_not_laya() {
         tenant,
         job: f.job_ref(),
         release_id: rel,
-        by: "u-val-judge".into(),
+        by: by.clone(),
     };
     let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
     let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
@@ -734,6 +741,26 @@ async fn listed_tenant_cut_judge_uses_the_router_not_laya() {
     let usage = judged.usage.expect("usage");
     assert_eq!(usage.model, "tier-flash");
     assert_eq!((usage.tokens_in, usage.tokens_out), (20, 3));
+    let headers = rec.headers.lock().unwrap();
+    assert_eq!(headers.len(), 1);
+    let hdr = |k: &str| {
+        headers[0]
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        hdr("authorization").as_deref(),
+        Some("Bearer judge-router-token"),
+        "the tenant's inference-router licence, never the platform INTERNAL_LLM_KEY"
+    );
+    let tenant_s = tenant.to_string();
+    assert_eq!(hdr("x-effective-tenant-id"), Some(tenant_s));
+    assert_eq!(
+        hdr("x-actor-id").as_deref(),
+        Some(by.as_str()),
+        "the acting person from RunCtx.by, not SERVICE_ACTOR_ID"
+    );
     let chat = rec.chat.lock().unwrap();
     assert_eq!(chat.len(), 1);
     assert_eq!(chat[0]["model"], json!("tier-flash"));
@@ -788,4 +815,135 @@ async fn unlisted_tenant_cut_judge_keeps_laya() {
     let usage = judged.usage.expect("usage");
     assert_eq!(usage.provider_id, "internal");
     assert_eq!(usage.model, "jev-test");
+}
+
+#[tokio::test]
+async fn listed_tenant_cut_judge_without_token_falls_back_to_laya() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::{Judge, Says};
+    let (base, rec) = cut_fake().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
+        v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
+        v.insert("INTERNAL_LAYA_URL".into(), base.clone());
+        v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
+        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
+    })
+    .await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    // no inference-router licence grant for this tenant: the override cannot mint and keeps Laya
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: "u-val-judge".into(),
+    };
+    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
+    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+        .await
+        .expect("judged");
+    assert_eq!(judged.says, Says::Same);
+    assert!(
+        rec.chat.lock().unwrap().is_empty(),
+        "no router judge call without a mintable tenant licence"
+    );
+    assert_eq!(
+        rec.laya.lock().unwrap().len(),
+        1,
+        "Laya remains the judges fallback"
+    );
+    let usage = judged.usage.expect("usage");
+    assert_eq!(usage.model, "jev-test");
+}
+
+struct OneBearer {
+    accept: &'static str,
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+async fn one_bearer_chat(
+    axum::extract::State(s): axum::extract::State<std::sync::Arc<OneBearer>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(_body): axum::Json<Value>,
+) -> (StatusCode, axum::Json<Value>) {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_string();
+    let ok = bearer == s.accept;
+    s.seen.lock().unwrap().push(bearer);
+    if ok {
+        (
+            StatusCode::OK,
+            axum::Json(json!({
+                "model": "tier-flash",
+                "choices": [{"message": {"role": "assistant", "content": "{\"choice\":\"yes\",\"confidence\":0.9}"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            })),
+        )
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        )
+    }
+}
+
+#[tokio::test]
+async fn listed_tenant_cut_judge_401_remints_token_and_retries_once() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::{Judge, Says};
+    use common::minter::{self, MinterFake};
+    const T1: &str = "bundle-token-one";
+    const T2: &str = "bundle-token-two";
+    let seen = std::sync::Arc::new(OneBearer {
+        accept: T2,
+        seen: Default::default(),
+    });
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(one_bearer_chat))
+        .with_state(seen.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let router = format!("http://{addr}/v1");
+    let bm: MinterFake = minter::start();
+    let tenant = Uuid::new_v4();
+    bm.grant(tenant, "inference-router", T1);
+    let e = common::env_with(|v| {
+        minter::env(&bm, v);
+        v.insert("INTERNAL_LLM_URL".into(), router);
+        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
+        v.insert(
+            "INTERNAL_LLM_MODEL_OVERRIDES".into(),
+            format!("{{\"{tenant}\": \"tier-flash\"}}"),
+        );
+    })
+    .await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: "u-val-judge".into(),
+    };
+    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
+    assert_eq!(bm.mint_count(), 1, "upstreams minted and cached T1");
+    // licences rotates the tenant's token after T1 is cached: the first judge call is refused once
+    bm.grant(tenant, "inference-router", T2);
+    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+        .await
+        .expect("retried with the fresh tenant token");
+    assert_eq!(judged.says, Says::Same);
+    assert_eq!(
+        *seen.seen.lock().unwrap(),
+        [T1.to_string(), T2.to_string()],
+        "one 401, one retry with the re-minted token"
+    );
+    assert_eq!(bm.mint_count(), 2, "one re-mint");
 }
