@@ -125,10 +125,14 @@ export function operationRefusal(e: unknown): string {
 /** Upload refusals as one line the panel shows next to the file (413 too large, 422 unreadable, 409 no gates model). */
 export function uploadRefusal(e: unknown): string {
 	if (e instanceof ApiError) {
+		if (
+			e.code === 'gates_provider_missing' ||
+			e.code === 'unconfigured' ||
+			e.code === 'token_required'
+		)
+			return 'The platform tenant has no gates model bound yet — configure it in Services, then upload again.';
 		if (e.status === 413) return 'The file is too large (413). Split the export and upload the parts.';
 		if (e.status === 422) return `The file could not be read (422 ${e.code}): ${e.message}`;
-		if (e.code === 'gates_provider_missing')
-			return 'The platform tenant has no gates model bound yet — configure it in Services, then upload again.';
 		return `${e.message} (${e.code})`;
 	}
 	return e instanceof Error ? e.message : String(e);
@@ -144,9 +148,11 @@ export function countRows(text: string, name: string): number {
 
 export const PROVIDERS_LINK = '/admin/services#llm_medium';
 
-/** 409 `generator_provider_missing`: the tenant has no `generator` model bound — drafting cannot run. */
+/** The tenant has no usable `llm_medium` service: missing (`503 unconfigured`), tokenless
+ *  (`422 token_required`) or the legacy `409 generator_provider_missing` — drafting cannot run. */
 export const providerMissing = (e: unknown): boolean =>
-	e instanceof ApiError && e.status === 409 && e.code === 'generator_provider_missing';
+	e instanceof ApiError &&
+	(e.code === 'unconfigured' || e.code === 'token_required' || e.code === 'generator_provider_missing');
 
 /** D56 for the tenant run: BYO funding means the tenant's own key pays. */
 export function fundingNote(r: Pick<GeneratorRun, 'cost' | 'tenant_name'>): string | null {

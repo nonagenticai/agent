@@ -116,23 +116,25 @@ async fn identity_upstream() -> (String, Arc<Mutex<Vec<[Option<String>; 3]>>>) {
     (format!("http://{addr}/v1"), seen)
 }
 
-// Guards `model_in`'s internal arm (`platform_client(LLM_TIMEOUT, r.effective_tenant, r.actor)`): a plain client
-// there sends the router no X-App-Id / X-Project-Id / X-Actor-Id, and the router 400s it once it enforces.
+// Guards `model_in` on a keyed BYO service endpoint: the endpoint's model, token and format reach the
+// call, and no platform/router identity header is added (BYO only).
 #[tokio::test]
-async fn model_gives_the_platform_model_the_router_identity() {
+async fn model_builds_a_keyed_byo_service_model_without_router_identity() {
     let (url, seen) = identity_upstream().await;
+    let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+    crate::services::policy::allow_test_loopback_port(port);
     let tenant = Uuid::new_v4();
-    let actor = Uuid::new_v4();
+    let provider = Uuid::new_v4();
     let resolved = ResolvedLlm {
-        provider_id: None,
+        provider_id: Some(provider),
         base_url: url,
-        model: "local-llm".into(),
+        model: "m".into(),
         kind: Kind::Openai,
-        funding: "local_gpu",
-        key: None,
+        funding: "tenant_byo",
+        key: Some(crate::providers::llm::LlmKey::for_test("sk-byo-test")),
         voice: None,
-        effective_tenant: Some(tenant),
-        actor: Some(actor),
+        effective_tenant: None,
+        actor: None,
         tenant_licence: None,
         api_format: "openai_chat".into(),
         service: "llm_small".into(),
@@ -140,15 +142,10 @@ async fn model_gives_the_platform_model_the_router_identity() {
     let m = model_in(&netguard::Policy::default(), tenant, resolved)
         .await
         .unwrap()
-        .expect("the internal model is callable");
+        .expect("a keyed OpenAI-compatible service builds a model");
     let usage = call(&m).await;
-    assert_eq!(usage.provider_id, INTERNAL_PROVIDER);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [[
-            Some("agent".to_string()),
-            Some(crate::providers::llm::tenant_level_project_id(tenant).to_string()),
-            Some(actor.to_string()),
-        ]]
-    );
+    assert_eq!(usage.provider_id, provider.to_string());
+    assert_eq!(usage.model, "m");
+    assert_eq!(usage.funding, "tenant_byo");
+    assert_eq!(*seen.lock().unwrap(), [[None, None, None]]);
 }

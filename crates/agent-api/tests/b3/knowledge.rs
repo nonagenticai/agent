@@ -1637,34 +1637,37 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
         ),
         (Some("text-embedding-3-small"), Some(false))
     );
-    // the internal tenant (D70): mlx_api, strata's own models
+    // D70 no longer switches the model card to an internal mlx_api model: platform_owned keeps the same
+    // tenant-slot / platform-default reading (no internal provider fallback).
     sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
         .bind(w.tenant)
         .execute(&w.e.owner)
         .await
         .unwrap();
-    lock(&w.fake.rag).tenant_providers.insert(
-        w.tenant,
-        json!({"embed": {"source": "default", "model": "BAAI/bge-m3", "dims": 1024},
-               "rerank": {"source": "default", "model": "bge-reranker-v2-m3"}, "chat": {"source": "default"}}),
-    );
     let (s, b) = w.read("/api/knowledge/models").await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    for (k, model) in [
-        ("embedding", "BAAI/bge-m3"),
-        ("reranker", "bge-reranker-v2-m3"),
-    ] {
-        let m = &b[k];
-        assert_eq!(
-            (
-                m["internal"].as_bool(),
-                m["kind"].as_str(),
-                m["configured"].as_bool(),
-                m["model"].as_str()
-            ),
-            (Some(true), Some("mlx_api"), Some(true), Some(model)),
-            "{m}"
-        );
-    }
-    assert_eq!(b["embedding"]["dimensions"], 1024);
+    assert_eq!(
+        (
+            b["embedding"]["model"].as_str(),
+            b["embedding"]["kind"].as_str(),
+            b["embedding"]["internal"].as_bool(),
+        ),
+        (
+            Some("text-embedding-3-small"),
+            Some("openai_compatible"),
+            Some(false)
+        ),
+        "{}",
+        b["embedding"]
+    );
+    assert_eq!(
+        (
+            b["reranker"]["model"].as_str(),
+            b["reranker"]["platform"].as_bool(),
+            b["reranker"]["internal"].as_bool(),
+        ),
+        (Some("BAAI/bge-reranker-v2-m3"), Some(true), Some(false)),
+        "{}",
+        b["reranker"]
+    );
 }

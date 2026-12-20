@@ -95,44 +95,9 @@ fn configure_provider_env(
     );
 }
 
-/// Bind the tenant's `generator` use to a new provider at `base_url`, acting as `sub`
-/// (an integrations_manager).
-async fn bind_generator_provider(e: &TestEnv, sub: &str, base_url: &str) -> Uuid {
-    let tok = person(sub, &[]);
-    let (s, b) = send(
-        &e.app,
-        req(
-            "POST",
-            "/api/providers",
-            Some(&tok),
-            json!({
-                "name": format!("Fake {sub}"),
-                "kind": "openai",
-                "base_url": base_url,
-                "models": ["gpt-test"],
-                "secret": "sk-test",
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "create provider: {b}");
-    let provider: Uuid = b["id"]
-        .as_str()
-        .expect("provider id")
-        .parse()
-        .expect("provider uuid");
-    let (s, b) = send(
-        &e.app,
-        req(
-            "PUT",
-            "/api/providers/uses/generator",
-            Some(&tok),
-            json!({"provider_id": provider, "model": "gpt-test"}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "bind generator use: {b}");
-    provider
+/// Register the tenant's `llm_medium` (`generator`) service pointing at `base_url`.
+async fn bind_generator_provider(e: &TestEnv, tenant: Uuid, base_url: &str) -> Uuid {
+    common::services::llm_medium(e, tenant, base_url, "gpt-test", "sk-test").await
 }
 
 /// One `knowledge_store` leaf of `tenant`; its id.
@@ -279,9 +244,7 @@ async fn journey_completions() -> Json<Value> {
 
 /// ja-reuse.1: platform material for the chosen department is read from the layer tree and pack cache, not
 /// invented; every suggestion is marked platform default or tenant evidence; nothing is written to the job tables.
-///
-/// With no tenant generator provider bound, slice S3's classifier answers Conflict/Unavailable or an empty list;
-/// synthesis falls back to the tenant profile's industry and department (the documented profile fallback path).
+/// The admin picks the candidate pair, so drafting needs no model call and no service row.
 #[tokio::test]
 async fn ja_reuse_1_platform_material_from_department() {
     let e = common::env().await;
@@ -376,7 +339,7 @@ async fn ja_reuse_1_platform_material_from_department() {
         &session,
         "We run a retail customer service desk",
         &[],
-        None,
+        Some(("retail", "customer_service")),
         None,
     )
     .await
@@ -1167,37 +1130,8 @@ async fn ja_reuse_1_admin_preferred_candidate_is_chosen() {
     .await;
     tag(&e, "industry_dept/telecom/support").await;
 
-    // Bind the tenant's generator use to the fake classifier provider.
-    let im = person("u-im", &[]);
-    let (s, b) = send(
-        &e.app,
-        req(
-            "POST",
-            "/api/providers",
-            Some(im.as_str()),
-            json!({
-                "name": "Fake classifier",
-                "kind": "openai",
-                "base_url": base_url,
-                "models": ["gpt-classify"],
-                "secret": "sk-test"
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "create provider: {b}");
-    let pid = b["id"].as_str().expect("provider id").to_string();
-    let (s, b) = send(
-        &e.app,
-        req(
-            "PUT",
-            "/api/providers/uses/generator",
-            Some(im.as_str()),
-            json!({"provider_id": pid, "model": "gpt-classify"}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "bind generator use: {b}");
+    // Register the tenant's llm_medium service at the fake classifier.
+    common::services::llm_medium(&e, tenant, &base_url, "gpt-classify", "sk-test").await;
 
     let session = {
         let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
@@ -1374,7 +1308,7 @@ async fn ja_reuse_1_axis_suggestion_carries_fired_rule() {
         &session,
         "We run a retail customer service desk",
         &[],
-        None,
+        Some(("retail", "customer_service")),
         None,
     )
     .await
@@ -2128,7 +2062,7 @@ async fn journey_fixture(with_provider: bool) -> JourneyFixture {
     insert_user(&e.owner, "u-plain", tenant, "tenant_user").await;
     insert_user(&e.owner, "u-im", tenant, "integrations_manager").await;
     let provider = if with_provider {
-        Some(bind_generator_provider(&e, "u-im", &format!("http://{addr}/v1")).await)
+        Some(bind_generator_provider(&e, tenant, &format!("http://{addr}/v1")).await)
     } else {
         None
     };
@@ -2368,10 +2302,10 @@ async fn journey_draft_accept_starts_tenant_generator_run() {
     assert_eq!(b["proposal"]["accepted_by"], json!("u-admin"), "{b}");
 }
 
-/// E2: without a bound tenant generator provider the accept is 409 `generator_provider_missing`;
+/// E2: without a tenant `llm_medium` service row the accept is 503 `unconfigured`;
 /// the transaction rolls back: proposal stays open, no run and no generator.start audit row.
 #[tokio::test]
-async fn journey_draft_accept_without_generator_provider_keeps_proposal_open() {
+async fn journey_draft_accept_without_generator_service_keeps_proposal_open() {
     let fx = journey_fixture(false).await;
     let session = insert_session_row(&fx.e, fx.tenant, "u-admin", "review", None).await;
     let payload = json!({
@@ -2393,12 +2327,8 @@ async fn journey_draft_accept_without_generator_provider_keeps_proposal_open() {
     )
     .await;
     let (s, b) = accept(&fx.e, proposal, &fx.jd).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{b}");
-    assert_eq!(
-        b["error"]["code"],
-        json!("generator_provider_missing"),
-        "{b}"
-    );
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["error"]["code"], json!("unconfigured"), "{b}");
     let state: String = sqlx::query_scalar("SELECT state FROM authoring_proposal WHERE id = $1")
         .bind(proposal)
         .fetch_one(&fx.e.owner)
@@ -4234,7 +4164,7 @@ async fn classifier_unavailable_propagates_instead_of_profile_fallback() {
     .execute(&e.owner)
     .await
     .unwrap();
-    bind_generator_provider(&e, "u-im", &format!("http://{addr}/v1")).await;
+    bind_generator_provider(&e, tenant, &format!("http://{addr}/v1")).await;
     let session = insert_session_row(&e, tenant, "u-im", "create", None).await;
     let model = session_model(&e, tenant, session).await;
     let t = tenant_ctx(tenant, "u-im");

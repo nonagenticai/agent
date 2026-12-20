@@ -1,4 +1,4 @@
-// B3 over HTTP (T14): LLM providers + uses, rag/ingest provider slots, knowledge stores / documents / query / model
+// B3 over HTTP (T14): knowledge stores / documents / query / model
 // card / upload, ingest jobs, a job's sources and runs, knowledge kinds + platform packs + coverage, the retrieval
 // eval, answer grounding and model changes. Verbs, paths and bodies are the B3 plan's route table (§5) as the Rust
 // route tables in `crates/agent-api/src/routes/*.rs` serve them; each route is listed in `ROUTES` and in the method's
@@ -13,22 +13,8 @@ import type { LiveMethod } from './routes';
 /** The answer type of `m`. */
 type R<M extends keyof Api> = Awaited<ReturnType<Api[M]>>;
 
-/** The 58 B3 methods (plan §5 + R10 `platformPacks`), in route-table order. */
+/** The 45 B3 methods (plan §5 + R10 `platformPacks`), in route-table order. */
 export const B3_METHODS = [
-	// §5.1 providers (T3, T4, T4b, T4c, T4d)
-	'llmProviders',
-	'createLlmProvider',
-	'updateLlmProvider',
-	'deleteLlmProvider',
-	'testLlmProvider',
-	'testLlmProviderDraft',
-	'bindLlmUse',
-	'providerSlots',
-	'saveProviderSlot',
-	'acceptSlotDrift',
-	'resetProviderSlot',
-	'testProviderSlotDraft',
-	'pushProviderSlot',
 	// §5.2 stores, documents, query, model card, upload (T5, T6)
 	'knowledgeStores',
 	'knowledgeDocuments',
@@ -96,36 +82,6 @@ const fileName = (f: unknown, fallback: string) =>
 export function httpB3(req: Req, job: () => string): Pick<Api, B3Method> {
 	const j = () => seg(job());
 	return {
-		// ---- §5.1 LLM providers + uses
-		llmProviders: () => req<R<'llmProviders'>>('GET', '/api/providers'),
-		createLlmProvider: (input) => req<R<'createLlmProvider'>>('POST', '/api/providers', { body: input }),
-		updateLlmProvider: (id, input) =>
-			req<R<'updateLlmProvider'>>('PUT', `/api/providers/${seg(id)}`, { body: input }),
-		deleteLlmProvider: async (id) => {
-			await req<unknown>('DELETE', `/api/providers/${seg(id)}`);
-		},
-		testLlmProvider: (id) => req<R<'testLlmProvider'>>('POST', `/api/providers/${seg(id)}/test`),
-		testLlmProviderDraft: (input) =>
-			req<R<'testLlmProviderDraft'>>('POST', '/api/providers/test', { body: input }),
-		bindLlmUse: (use, provider_id, model, voice) => {
-			const body: Record<string, unknown> = { provider_id, model };
-			if (voice !== undefined && voice !== null) body.voice = voice;
-			return req<R<'bindLlmUse'>>('PUT', `/api/providers/uses/${seg(use)}`, { body });
-		},
-		// ---- provider slots
-		providerSlots: () => req<R<'providerSlots'>>('GET', '/api/providers/slots'),
-		saveProviderSlot: (slot, input) =>
-			req<R<'saveProviderSlot'>>('PUT', `/api/providers/slots/${seg(slot)}`, { body: input }),
-		acceptSlotDrift: (slot) =>
-			req<R<'acceptSlotDrift'>>('POST', `/api/providers/slots/${seg(slot)}/adopt-remote`),
-		resetProviderSlot: (slot, expected_version) =>
-			req<R<'resetProviderSlot'>>('POST', `/api/providers/slots/${seg(slot)}/reset`, {
-				body: { expected_version },
-			}),
-		testProviderSlotDraft: (slot, draft) =>
-			req<R<'testProviderSlotDraft'>>('POST', `/api/providers/slots/${seg(slot)}/test`, { body: draft }),
-		pushProviderSlot: (slot) => req<R<'pushProviderSlot'>>('POST', `/api/providers/slots/${seg(slot)}/push`),
-
 		// ---- §5.2 stores, documents, query, model card, upload
 		knowledgeStores: () => req<R<'knowledgeStores'>>('GET', '/api/knowledge/stores'),
 		knowledgeDocuments: (storeId, before) =>

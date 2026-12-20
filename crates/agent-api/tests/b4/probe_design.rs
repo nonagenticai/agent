@@ -47,17 +47,13 @@ async fn setup(name: &str) -> Fx {
     let vars = r::api_vars(name).await;
     let e = common::env_with(|v| {
         v.extend(vars.clone());
-        v.insert("INTERNAL_LLM_URL".into(), url);
+        common::services::with_keys(v);
     })
     .await;
     // the newest template: seed v8's `delivery:where_is_my_order` grants the two reads (older tags predate it, R2)
     let f = crate::b4::support::new_job(&e).await;
     crate::b4::support::route_prod(&e, &f).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
+    common::services::llm_small(&e, f.tenant, &url, "m", "sk-test").await;
     platform::stub_shop(&e, f.tenant, DEMO_STUB_INSTANCE).await;
     crate::b4::support::route_instance(
         &e,

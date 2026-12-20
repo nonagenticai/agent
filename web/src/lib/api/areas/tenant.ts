@@ -42,22 +42,9 @@ import type {
 	KnowledgeQueryResult,
 	KnowledgeStore,
 	KnowledgeStoreInput,
-	LlmProvider,
-	LlmProviderInput,
-	LlmProviders,
-	LlmProviderTestInput,
-	LlmProviderTestResult,
-	LlmUse,
 	MappingTarget,
 	PreviewOptions,
 	ProvisionRow,
-	ProviderSlot,
-	ProviderSlotPush,
-	ProviderSlotReset,
-	SlotInput,
-	SlotTestInput,
-	SlotTestResult,
-	SlotKey,
 	Source,
 	SourceInput,
 	SourceMapping,
@@ -196,64 +183,6 @@ export type TenantApi = {
 	// T5
 	/** `GET /api/tenant/usage?window=&group=` — turns and tokens per job/user/project/provider; no currency. */
 	tenantUsage(opts: { window: UsageWindow; group: UsageGroup }): Promise<UsageReport>;
-	// T6
-	/** `GET /api/providers` — LLM providers + their uses (D38). Keys never come back, only `{set, fingerprint}`. */
-	llmProviders(): Promise<LlmProviders>;
-	/** `POST /api/providers` (integrations_manager). */
-	createLlmProvider(input: LlmProviderInput): Promise<LlmProvider>;
-	/** `PUT /api/providers/{id}` (integrations_manager). `secret` absent/'' keeps, null clears. */
-	updateLlmProvider(id: string, input: LlmProviderInput): Promise<LlmProvider>;
-	/** `DELETE /api/providers/{id}` (integrations_manager) — 409 `provider_in_use` while a use is bound to it. */
-	deleteLlmProvider(id: string): Promise<void>;
-	/** `POST /api/providers/{id}/test` (integrations_manager) — authenticated probe with the resolved token. */
-	testLlmProvider(id: string): Promise<{ ok: boolean; at: string; detail: string }>;
-	/**
-	 * `POST /api/providers/test` (integrations_manager) — probe unsaved drawer values. Stores nothing (no provider, key or
-	 * `last_test`); 422 `secret_required_for_new_host` when a stored key would go to another host.
-	 */
-	testLlmProviderDraft(input: LlmProviderTestInput): Promise<LlmProviderTestResult>;
-	/**
-	 * `PUT /api/providers/uses/{use}` `{provider_id, model, voice?}` (integrations_manager) — bind a use to a provider +
-	 * model (null = the use's fallback). 422 `provider_kind_mismatch` when the provider's kind cannot serve the use
-	 * (gates ← laya only, qualify / generator ← openai), `kind_not_valid_for_use` across speech and LLM (asr / tts ←
-	 * w2v or openai), `voice_only_for_tts`, `invalid_voice`, `unknown_model`. D69: design — saved to the draft of
-	 * every job (ledger `llm_use`), live per job when it publishes.
-	 */
-	bindLlmUse(
-		use: LlmUse,
-		providerId: string | null,
-		model: string | null,
-		voice?: string | null,
-	): Promise<LlmProviders>;
-	/** `GET /api/providers/slots` — rag/ingest slots (A1 manifest + A2 connections) with versions and drift. */
-	providerSlots(): Promise<ProviderSlot[]>;
-	/** `PUT /api/providers/slots/{slot}` (integrations_manager) — live-tested; 409 `VERSION_CONFLICT`. D69: saved to the draft of
-	 * every job (ledger `provider_slot`), written into the slot when a job publishes. */
-	saveProviderSlot(slot: SlotKey, input: SlotInput): Promise<ProviderSlot>;
-	/** `POST /api/providers/slots/{slot}/adopt-remote` (integrations_manager) — take the version another app wrote (D69: into
-	 * the draft). */
-	acceptSlotDrift(slot: SlotKey): Promise<ProviderSlot>;
-	/**
-	 * `POST /api/providers/slots/{slot}/reset` (integrations_manager; F-08 "Use default", B3 T4b) — the slot uses the
-	 * deployment default: kind, URL, model and token cleared (`source: 'default'`, still configured), pushed to strata
-	 * at once without any key, and every job pinning the old model gets a model change (D93, `model_change_id`).
-	 * 409 `VERSION_CONFLICT` (stale version or drift), `already_default`, `no_deployment_default`; 422
-	 * `internal_uses_mlx_api`; 404 `slot_not_found`.
-	 */
-	resetProviderSlot(slot: SlotKey, expectedVersion: number): Promise<ProviderSlotReset>;
-	/**
-	 * `POST /api/providers/slots/{slot}/test` (integrations_manager; F-09, B3 T4c) — probe the drawer's values through
-	 * the slot's service without saving anything. The token is the one typed, else the stored one for the same URL
-	 * (422 `secret_required_for_new_host`). 422 as `saveProviderSlot`; 503 `slot_test_unavailable` (the service cannot
-	 * test yet). A failing provider is `ok: false`, never an error.
-	 */
-	testProviderSlotDraft(slot: SlotKey, draft: SlotTestInput): Promise<SlotTestResult>;
-	/**
-	 * `POST /api/providers/slots/{slot}/push` (integrations_manager; B3 review I4) — queue again every published entry
-	 * of the slot's service strata has not confirmed (a failed, dead or withheld push, e.g. `withheld` on the embed
-	 * slot); answers the slot and `push_id`. 409 `nothing_to_push`; 422 `internal_uses_mlx_api`; 404 `slot_not_found`.
-	 */
-	pushProviderSlot(slot: SlotKey): Promise<ProviderSlotPush>;
 	// B3 T4a model changes (D83, D92, D93): a slot model change waits per job until a person rebuilds and accepts it.
 	/** `GET /api/knowledge/model-changes?state=` — the tenant's model changes, newest first, each with its jobs'
 	 *  states; `state` keeps the changes with a job in that state. 422 `invalid_state`. */

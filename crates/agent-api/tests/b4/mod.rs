@@ -55,7 +55,6 @@ mod photo_ref;
 mod probe_design;
 mod probe_turn;
 mod publish_coverage_warning;
-mod qualify_tenant_provider;
 mod rearm_route;
 mod resolution;
 mod route_health;
