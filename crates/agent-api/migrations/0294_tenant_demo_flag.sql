@@ -1,4 +1,4 @@
--- 0293 — the explicit demo-tenant flag (`tenants.demo`). Forward-only (pre-prod).
+-- 0294 — the explicit demo-tenant flag (`tenants.demo`). Forward-only (pre-prod).
 --
 -- A demo tenant is a showcase/sales tenant: its conversations are demonstrations and nobody staffs its handover
 -- queue. An open production handover item past its due time on a demo tenant is not a customer waiting on staff,
