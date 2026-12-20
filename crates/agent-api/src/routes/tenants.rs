@@ -16,7 +16,9 @@
 //!   default); audited `tenant.support_auto_assign`. The tenant answers carry `support_auto_assign`. SW-9 (owner
 //!   2026-10-28): `"attachment_quota_bytes"?: int | null`, the tenant's attachment storage (1 B to 1 TiB; null = the
 //!   platform default `ATTACHMENT_QUOTA_BYTES`; 422 `invalid_quota`); audited `tenant.attachment_quota`. The
-//!   single-tenant answers carry `attachment_quota_bytes` and `attachment_quota_default_bytes`.
+//!   single-tenant answers carry `attachment_quota_bytes` and `attachment_quota_default_bytes`. 0293: also
+//!   `"demo"?: bool`, the explicit demo-tenant flag (super_admin only, OFF by default); the `AgentHandoverBreached`
+//!   gauge skips demo tenants; audited `tenant.demo`. The single-tenant answers carry `demo`.
 //! - `POST /api/tenants/{id}/offboard {confirm_name}` — super_admin, or the pinned secure-apps service account
 //!   (`TENANT_OFFBOARD_SA_*`, crate::tenants::offboarder); the only route that service account opens.
 use axum::extract::State;
@@ -210,13 +212,15 @@ async fn get_tenant(
     Ok(Json(v))
 }
 
-/// `Tenant` plus `support_auto_assign` (SW-7) and the attachment quota (SW-9: `attachment_quota_bytes`, null = the
-/// default, which `attachment_quota_default_bytes` names), on the single-tenant answers only.
+/// `Tenant` plus `support_auto_assign` (SW-7), the attachment quota (SW-9: `attachment_quota_bytes`, null = the
+/// default, which `attachment_quota_default_bytes` names) and the demo flag (0293), on the single-tenant answers
+/// only.
 fn tenant_with_flag(row: &TenantRow, st: &AppState) -> Value {
     let mut v = readmodel::tenant::tenant_json(row, plan(st));
     v["support_auto_assign"] = json!(row.support_auto_assign);
     v["attachment_quota_bytes"] = json!(row.attachment_quota_bytes);
     v["attachment_quota_default_bytes"] = json!(st.cfg.attachment_quota_bytes);
+    v["demo"] = json!(row.demo);
     v
 }
 
@@ -514,6 +518,8 @@ struct PatchBody {
     /// SW-9 (owner 2026-10-28): the tenant's attachment storage quota in bytes; `null` = the platform default.
     #[serde(default, deserialize_with = "set_or_null")]
     attachment_quota_bytes: Option<Option<i64>>,
+    /// 0293: mark the tenant demo (its handover queue is not staffed; excluded from `AgentHandoverBreached`).
+    demo: Option<bool>,
 }
 
 /// A field that may be sent as a number, as `null`, or not at all (`None`, `Some(None)`, `Some(Some(n))`).
@@ -535,10 +541,11 @@ async fn patch_tenant(
         && b.status.is_none()
         && b.support_auto_assign.is_none()
         && b.attachment_quota_bytes.is_none()
+        && b.demo.is_none()
     {
         return Err(ApiError::Unprocessable(
             "invalid_input",
-            "send status, name, support_auto_assign, attachment_quota_bytes or a combination"
+            "send status, name, support_auto_assign, attachment_quota_bytes, demo or a combination"
                 .into(),
         ));
     }
@@ -554,6 +561,9 @@ async fn patch_tenant(
     }
     if let Some(quota) = b.attachment_quota_bytes {
         row = Some(lifecycle::set_attachment_quota(&st, &actor, tenant, quota).await?);
+    }
+    if let Some(enabled) = b.demo {
+        row = Some(lifecycle::set_demo(&st, &actor, tenant, enabled).await?);
     }
     let row = row.ok_or_else(|| ApiError::Internal(anyhow::anyhow!("patch changed nothing")))?;
     Ok(Json(tenant_with_flag(&row, &st)))

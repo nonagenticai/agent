@@ -387,6 +387,60 @@ pub async fn set_support_auto_assign(
     Ok(now)
 }
 
+/// 0293: switch the tenant's demo flag (`tenants.demo`, OFF by default). The ONLY writer of the column and of
+/// `demo_set_by|at`; its one caller is the super_admin `PATCH /api/tenants/{id}`. A demo tenant's open prod
+/// handover items are not counted by `AgentHandoverBreached` (a demo queue is not staffed). 409 `tenant_archived`
+/// on an archived tenant; the same value is a no-op without audit. Audited `tenant.demo` (`enabled`) in both logs,
+/// in the update's transaction.
+pub async fn set_demo(
+    st: &AppState,
+    actor: &Actor,
+    tenant: Uuid,
+    enabled: bool,
+) -> ApiResult<TenantRow> {
+    let (mut tx, row) = crate::routes::tenants::scoped(st, tenant).await?;
+    if row.status == "archived" {
+        return Err(ApiError::Conflict(
+            "tenant_archived",
+            "this tenant is archived".into(),
+        ));
+    }
+    if row.demo == enabled {
+        tx.commit().await?;
+        return Ok(row);
+    }
+    sqlx::query(
+        "UPDATE tenants SET demo = $2, demo_set_by = $3, demo_set_at = now(), updated_at = now(), \
+                updated_by = $3 WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(enabled)
+    .bind(&actor.id)
+    .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        actor,
+        Event::new("tenant.demo", "tenant", tenant.to_string()).detail("enabled", enabled),
+    )
+    .await?;
+    let now = readmodel::tenant::read(&mut tx, tenant)
+        .await?
+        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("tenant {tenant} vanished")))?;
+    enter(&mut tx).await?;
+    audit::record_platform(
+        &mut tx,
+        actor,
+        PlatformEvent::new("tenant.demo", row.name.clone())
+            .tenant(tenant)
+            .detail("enabled", enabled),
+    )
+    .await?;
+    leave(&mut tx).await?;
+    tx.commit().await?;
+    Ok(now)
+}
+
 /// The largest per-tenant attachment quota a super_admin may set: 1 TiB.
 pub const MAX_ATTACHMENT_QUOTA_BYTES: i64 = 1 << 40;
 
