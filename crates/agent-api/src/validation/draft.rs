@@ -8,8 +8,11 @@
 //!   place (B2 ledger key) its outcome depends on.
 //! - **Run** ([`run`]): every scenario is probed twice through B4's [`probe_turn`] on env test: `Live` (what Production
 //!   runs) and `Draft` (the working rows, at the revision read at the start). The replies are judged against
-//!   `expected` by the job's `gates` Laya binding ([`LayaJudge`]; the same judge a validation cut uses): a pass is a
-//!   `same` answer the judge is sure of ([`MIN_CONFIDENCE`]); `partly`, `different` or an unsure judge is a fail.
+//!   `expected` by the job's `gates` Laya binding ([`LayaJudge`]; the same judge a validation cut uses) with the
+//!   behaviour rubric ([`Question::behavior`]): a pass is a `same` answer (`yes`, the reply does what the expected
+//!   reply describes); `partly`, `different` or a judge that gave no answer is a fail. A behaviour `yes` passes
+//!   regardless of the judge's confidence: confidence is used to turn a cut question's unsure answer into a person's
+//!   `pending` row, but a draft scenario is a behaviour the judge has already answered yes to.
 //!   `diff` is `regression` (live passes, draft fails), `fixed` (the other way) or `same`; a changed result carries as
 //!   `cause` the draft ledger row at the scenario's `place`. A judge or a probe that cannot answer, or a run over the
 //!   budget ([`REQUEST_BUDGET`]: Cloudflare cuts a request at ~100 s, B8-5), is 503 `unavailable` and nothing is
@@ -50,8 +53,9 @@ use crate::usage::{self, LlmUsage, UsageEvent};
 
 /// Scenarios probed at once.
 pub const CONCURRENCY: usize = 8;
-/// One scenario's budget: both probes run together (20 s each), then two judge calls (20 s each).
-pub const PER_SCENARIO: Duration = Duration::from_secs(60);
+/// One scenario's budget: both probes run together (20 s each), then two judge calls (20 s each), with headroom for
+/// a slow qualifier or judge call before [`REQUEST_BUDGET`] ends the whole run.
+pub const PER_SCENARIO: Duration = Duration::from_secs(80);
 /// Runs the read returns, newest first.
 pub const RUNS_SHOWN: i64 = 20;
 
@@ -177,8 +181,9 @@ fn unavailable(what: &str) -> ApiError {
     )
 }
 
-/// The judge's verdict on one reply: a pass only for a `same` answer it is sure of. A judge that gave no answer is an
-/// error (a run never turns that into a pass or a fail).
+/// The judge's verdict on one reply: a pass for a `same` answer. A behaviour question (`q.behavior`) passes on
+/// `yes` regardless of confidence; a reference-answer question still needs [`MIN_CONFIDENCE`]. A judge that gave no
+/// answer is an error (a run never turns that into a pass or a fail).
 pub async fn judge_reply(
     judge: &dyn Judge,
     q: &Question,
@@ -189,7 +194,10 @@ pub async fn judge_reply(
             says,
             confidence,
             usage,
-        }) => Ok((says == Says::Same && confidence >= MIN_CONFIDENCE, usage)),
+        }) => Ok((
+            says == Says::Same && (q.behavior || confidence >= MIN_CONFIDENCE),
+            usage,
+        )),
         Err(f) => {
             tracing::warn!(code = f.code, "draft_validation_judge_failed");
             Err(unavailable("The judge did not answer"))
@@ -812,7 +820,7 @@ mod tests {
         .await
         .unwrap();
         assert!(worse.iter().all(|g| g.diff() == "regression"));
-        // an unsure judge never passes
+        // a behaviour yes is a pass even when the judge is unsure; a no is still a fail
         let unsure = grade_all(
             Arc::new(Echo),
             Arc::new(Says_("draft", 0.1)),
@@ -823,7 +831,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(unsure.iter().all(|g| !g.draft.pass && !g.live.pass));
+        assert!(unsure.iter().all(|g| g.draft.pass && !g.live.pass));
+        // a no is a fail even with full confidence
+        let no = grade_all(
+            Arc::new(Echo),
+            Arc::new(Says_("other", 0.99)),
+            &LIVE,
+            &DRAFT,
+            &scs,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(no.iter().all(|g| !g.draft.pass && !g.live.pass));
     }
 
     #[tokio::test]
