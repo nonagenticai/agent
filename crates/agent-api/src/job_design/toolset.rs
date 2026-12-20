@@ -594,6 +594,13 @@ pub fn implicit_ungoverned(role: &str, op: &str) -> bool {
 
 impl ToolsetIndex for DesignToolsets {
     fn allows(&self, d: &RuntimeDesign, role: &str, activity: Option<&str>, op: &str) -> bool {
+        // `image.generate` is a public spend (Jeveration GPU shared with vLLM/laya): never take the ungoverned
+        // defer. A role the job's design has no toolset for (or a design with no activities) cannot grant it, so
+        // the tool is neither offered nor run; it requires an explicit activity / job-operation / role grant.
+        if op == "image.generate" && !d.job_design.toolsets.governs_role(role) {
+            tracing::debug!(role, op, "toolset_refused_spend_op_ungoverned");
+            return false;
+        }
         if !self.governed(d, role, activity) {
             if d.job_design.toolsets.governs_role(role) {
                 let decision = self.decide(d, role, activity, op);
@@ -1029,6 +1036,34 @@ mod tests {
         assert!(!implicit_ungoverned("assistant", "knowledge.answer"));
         assert!(!implicit_ungoverned("qualifier", "knowledge.search"));
         assert!(!implicit_ungoverned("nobody", "rule.evaluate"));
+    }
+
+    /// `image.generate` is a public spend (shared Jeveration GPU): it never takes the ungoverned defer and runs only
+    /// where the job's design explicitly grants it (here a job operation, 0246).
+    #[test]
+    fn image_generate_is_never_deferred_without_a_toolset_grant() {
+        let job = crate::design::JobRef {
+            id: uuid::Uuid::nil(),
+            key: "care".into(),
+        };
+        let mut d = RuntimeDesign::blank(job, crate::design::DesignOf::Draft);
+        // no toolset at all: the ungoverned defer does not apply to image.generate
+        assert!(!DesignToolsets.allows(&d, ROLE_ASSISTANT, Some("returns"), "image.generate"));
+        assert!(!DesignToolsets.allows(&d, "procedure", None, "image.generate"));
+        // an ordinary operation still takes the ungoverned defer
+        assert!(DesignToolsets.allows(&d, ROLE_ASSISTANT, Some("returns"), "order.read"));
+        // explicitly granted as a job operation, the assistant may run it on its activity...
+        use crate::connectors::model::SideEffect as Se;
+        let own = BTreeMap::from([("image.generate".to_owned(), job_op(Se::W))]);
+        let toolsets = Toolsets::build(&bases(true), [], assistant_on()).with_own(&own);
+        d.job_design = Arc::new(crate::job_design::runtime::JobDesign {
+            toolsets,
+            ..Default::default()
+        });
+        assert!(DesignToolsets.allows(&d, ROLE_ASSISTANT, Some("returns"), "image.generate"));
+        // ...but never without an activity, and not for a role without the grant
+        assert!(!DesignToolsets.allows(&d, ROLE_ASSISTANT, None, "image.generate"));
+        assert!(!DesignToolsets.allows(&d, "qualifier", Some("returns"), "image.generate"));
     }
 
     #[test]
