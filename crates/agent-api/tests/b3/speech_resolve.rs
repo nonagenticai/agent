@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::common::{TestEnv, insert_user, json, person, send};
+use crate::common::{TestEnv, insert_user, person, send};
 use agent_api::connectors::transport::Transport;
 use agent_api::interaction::{
     BackendError, BackendEvent, InteractionBackend, InteractionRequest, Message, ProviderBackend,
@@ -332,7 +332,6 @@ async fn interaction_backend_resolves_qualify_service() {
     let fake = fake().await;
     let e = common::env_with(with_keys).await;
     let f = crate::common::design_contract::new_job(&e).await;
-    let st = loopback_state(&e.state);
     let key = format!("sk-llm-{}", Uuid::new_v4().simple());
     let backend = ProviderBackend::new(
         &e.state.cfg,
