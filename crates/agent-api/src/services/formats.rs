@@ -16,9 +16,26 @@ pub fn is_chat_format(api_format: &str) -> bool {
     )
 }
 
-/// Append `path` to `base` after trimming a trailing `/` on the base (the contract base URL rule).
+/// Append `path` to `base` after trimming a trailing `/` on the base (the contract base URL
+/// rule), without repeating a version/API prefix the tenant already included.
 pub fn join_url(base: &str, path: &str) -> String {
-    format!("{}{}", base.trim_end_matches('/'), path)
+    let base = base.trim_end_matches('/');
+    let normalized = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let first = normalized
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if !first.is_empty() && base.ends_with(&format!("/{first}")) {
+        let prefix = format!("/{first}");
+        format!("{base}{}", normalized.strip_prefix(&prefix).unwrap_or(""))
+    } else {
+        format!("{base}{normalized}")
+    }
 }
 
 /// The request path of `format` from `format_definitions` (substituting `{model}` when present).
@@ -255,6 +272,18 @@ fn decode_google(v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_url_does_not_repeat_a_version_prefix() {
+        assert_eq!(
+            join_url("https://provider.example/v1", "/v1/chat/completions"),
+            "https://provider.example/v1/chat/completions"
+        );
+        assert_eq!(
+            join_url("https://provider.example", "/v1/chat/completions"),
+            "https://provider.example/v1/chat/completions"
+        );
+    }
 
     #[test]
     fn paths_follow_the_contract_format_definitions() {

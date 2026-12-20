@@ -97,7 +97,7 @@ must supply a non-blank token; later blank/omitted saves preserve it. Slot sync 
 
 ## Probe mapping
 Probe is `GET` with no redirect following and the format's token header when a token exists.
-Base URL path rule: append the format path to `destination_url` after trimming a trailing `/`.
+Base URL path rule: append the format path to `destination_url` after trimming a trailing `/`. If the base already ends with the path's first segment (for example `/v1` for `/v1/chat/completions`, `/v1beta` for Google, or `/api` for inference_router), do not repeat that segment.
 
 | Service/format | Probe path |
 |---|---|
