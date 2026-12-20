@@ -113,6 +113,30 @@ async fn registry_counts_jobs_users_and_worst_badge() {
 }
 
 #[tokio::test]
+async fn webhook_delivery_rows_do_not_colour_the_provisioning_badge() {
+    let e = common::env().await;
+    let a = Uuid::new_v4();
+    insert_tenant(&e.owner, a, "Webhooks").await;
+    insert_row(&e.owner, a, "strata_rag", "ok", "succeeded").await;
+    // a failed connector webhook delivery is a drainer retry, not a failed tenant provision
+    sqlx::query(
+        "INSERT INTO provision_outbox (tenant_id, target, op, dedupe_key, status, last_error_code, created_by) \
+         VALUES ($1, $2, 'connector_webhook', 'wh1', 'failed'::provision_status, 'http_405', 'test')",
+    )
+    .bind(a)
+    .bind(Uuid::new_v4().to_string())
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    let (s, body) = send(&e.app, get("/api/tenants", Some(&super_admin()))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let ra = item(&body, a);
+    assert_eq!(ra["provisioning"], "ok", "{ra}");
+    assert_eq!(ra["provisioning_count"], 0, "{ra}");
+}
+
+#[tokio::test]
 async fn archived_hidden_unless_included() {
     let e = common::env().await;
     let (live, gone) = (Uuid::new_v4(), Uuid::new_v4());

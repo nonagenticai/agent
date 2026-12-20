@@ -326,6 +326,18 @@ pub async fn approve(
         return Err(bundle_incomplete(&compiled.violations));
     }
     run_pins_adopted(&st.pins_adopted, &mut *c, &jr, &job_pins, &pins, &compiled).await?;
+    // An adopting cut moves the working (draft) stack now, before apply: the draft's operations,
+    // routes and readiness compile against `jobs.pins`, so an adopted template that declares a new
+    // operation could otherwise never get its route before the apply it blocks (Demo Retail, 2026-12-20).
+    // Apply still writes the release's pins back, so live and working agree afterwards.
+    if pins != job_pins {
+        let pins_json = to_value("the job pins", &pins)?;
+        sqlx::query("UPDATE jobs SET pins = $2 WHERE id = $1")
+            .bind(jr.id)
+            .bind(&pins_json)
+            .execute(&mut *c)
+            .await?;
+    }
     // 5b (nothing to check or snapshot while pack resolution is off: no strata_rag configured)
     let pack_pins = if resolve::resolution_off(st) {
         Vec::new()

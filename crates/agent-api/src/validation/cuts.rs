@@ -57,6 +57,7 @@ impl RowRec {
             expected: self.expected.clone(),
             reference: self.reference.clone(),
             activity: self.activity.clone(),
+            behavior: false,
         }
     }
 
