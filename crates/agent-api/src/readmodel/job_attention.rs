@@ -111,6 +111,7 @@ pub async fn db_facts(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiR
                 count(*) FILTER (WHERE state IN ('error', 'unknown_outcome')) AS errors \
            FROM operation_call \
           WHERE job_id = $1 AND env = 'prod' AND started_at >= now() - interval '30 days' \
+            AND route <> 'not_offered' \
           GROUP BY operation, instance_id",
     )
     .bind(job.id)

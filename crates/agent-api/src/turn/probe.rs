@@ -40,9 +40,11 @@ use crate::connectors::routes_store;
 use crate::conversations::store;
 use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
+use crate::job_design::toolset::ROLE_ASSISTANT;
 use crate::licensing::gate::VerdictGate;
 use crate::providers::llm::{self, Use};
 use crate::runtime::Env;
+use crate::runtime::assistant;
 use crate::runtime::catalog::{OpDef, OperationCatalog};
 use crate::runtime::design::RuntimeDesign;
 use crate::runtime::domain::{
@@ -382,6 +384,7 @@ async fn turn(
         return Ok(answered(gate_block_text(&design, &verdict), false));
     }
     let hint = opts.gates.hinter.hint(&verdict, &design);
+    let assistant_resolved = resolved.clone();
     let model = match resolved {
         // a person runs the probe: the router attributes the call to them, not to agent's service account
         Some(r) => {
@@ -455,7 +458,7 @@ async fn turn(
         area: space.area.clone(),
         context_space: space.key.clone(),
         request_type: space.space().to_owned(),
-        activity: None,
+        activity: Some(space.activity.clone()).filter(|a| !a.is_empty()),
         object: None,
         modality: None,
         slots: d.slots,
@@ -470,12 +473,55 @@ async fn turn(
         prompt_warning: prompt.warning.clone(),
         knowledge_first: false,
     };
-    let Some((procedure, phases)) = DesignProcedures.plan(&design, &req) else {
-        // no procedure serves the request: the turn would be handed over (`out_of_scope`)
-        return Ok(answered(
-            resolution_reply(&req, None, CaseOutcome::Handover),
-            true,
-        ));
+    let (procedure, phases) = match DesignProcedures.plan(&design, &req) {
+        Some(planned) => planned,
+        // an activity served by the assistant with no procedure: answer through the assistant model, as the turn does
+        None if design.job_design.roles.enabled(ROLE_ASSISTANT) => {
+            let Some(r) = assistant_resolved else {
+                return Ok(answered(TURN_FAILED, false));
+            };
+            let Some(am) =
+                assistant::turn::model(st, tenant, r.acting_for(Some(acting.caller.sub.as_str())))
+                    .await?
+            else {
+                return Ok(answered(TURN_FAILED, false));
+            };
+            let locale = design.languages.first().map(String::as_str);
+            let prompt = crate::runtime::prompt::assemble_with_caller_locale(
+                &(&design).into(),
+                None,
+                None,
+                None,
+                locale,
+            );
+            let user = assistant::turn::user_message(&req, Some(text));
+            let body = assistant::turn::body_with_settings(
+                &am.model,
+                &prompt,
+                assistant::turn::SYSTEM,
+                &design.settings,
+                &user,
+                &[],
+                &[],
+            );
+            let (reply, usage) = assistant::turn::chat(&am, &body).await;
+            calls.push((assistant::USAGE_LABEL, usage));
+            return Ok(match reply {
+                Ok(r) => Probe {
+                    reply: r.content,
+                    ran: vec!["assistant".into()],
+                    ..Probe::default()
+                },
+                Err(_) => answered(TURN_FAILED, false),
+            });
+        }
+        None => {
+            // no procedure serves the request: the turn would be handed over (`out_of_scope`)
+            return Ok(answered(
+                resolution_reply(&req, None, CaseOutcome::Handover),
+                true,
+            ));
+        }
     };
     let checks = DesignProcedures.checks(&design, &req);
     let plan = Plan {

@@ -33,6 +33,8 @@ use crate::readiness::{
 
 /// The go-live warning of an unreviewed gate library.
 pub const GATES_UNREVIEWED: &str = "gates_unreviewed";
+/// The go-live warning of an enabled gate set with no gate provider bound (every gate would be skipped).
+pub const GATES_NO_PROVIDER: &str = "gates_no_provider";
 /// The go-live warning of a job whose procedures are all drafts.
 pub const PROCEDURE_UNPUBLISHED: &str = "procedure_unpublished";
 /// The go-live warning of a PUBLISHED version with steps outside its activity's grant.
@@ -110,6 +112,34 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
     area.template_part = plural(n, "gate question", "gate questions");
     area.ready = if reviewed { count(n) } else { 0 };
     area.total = count(n);
+    let mut go_live = Vec::new();
+    let provider_bound = sqlx::query_scalar::<_, bool>(
+        "SELECT t.platform_owned FROM jobs j JOIN tenants t ON t.id = j.tenant_id WHERE j.id = $1",
+    )
+    .bind(cx.job.id)
+    .fetch_optional(&mut *c)
+    .await?
+    .unwrap_or(false);
+    let gates_binding = if provider_bound {
+        true
+    } else {
+        design::value(
+            &mut *c,
+            cx.reg,
+            cx.job,
+            &cx.design,
+            "llm_use",
+            &crate::providers::targets::use_ref(crate::providers::llm::Use::Gates.as_str()),
+        )
+        .await?
+        .and_then(|v| {
+            v.get("provider_id")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned)
+        })
+        .is_some()
+    };
+    let unbound = asked > 0 && !gates_binding;
     let (status, detail) = if n == 0 {
         (
             AreaStatus::Todo,
@@ -121,7 +151,6 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
         (AreaStatus::Warn, "Not reviewed".to_owned())
     };
     area.status = status;
-    let mut go_live = Vec::new();
     if status == AreaStatus::Warn {
         go_live.push(gap(
             AreaKey::Gates,
@@ -136,7 +165,27 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
             job_path(job, "/gates"),
         ));
     }
-    area.summary = detail.clone();
+    if unbound {
+        go_live.push(gap(
+            AreaKey::Gates,
+            "gates_provider".to_owned(),
+            "gate provider".to_owned(),
+            "No gate provider is bound".to_owned(),
+            format!(
+                "{asked} of {n} gate questions are on, but no gate provider is bound: every gate is skipped, \
+                 so the agent will not stop for safety, credentials or escalation. Bind a Laya provider for \
+                 Gates and keep the reviewed thresholds."
+            ),
+            GATES_NO_PROVIDER,
+            "Bind a gate provider",
+            "/admin/providers".to_owned(),
+        ));
+    }
+    area.summary = if unbound {
+        format!("{detail} · no gate provider bound")
+    } else {
+        detail.clone()
+    };
     let status = if reviewed || n == 0 {
         ReadinessStatus::Done
     } else {
