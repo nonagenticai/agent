@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 use crate::netguard;
-use crate::providers::llm::{Kind, ResolvedLlm};
+use crate::providers::llm::ResolvedLlm;
 use crate::runtime::domain::Slots;
 use crate::runtime::prompt::SystemMessage;
 use crate::runtime::resolve::{HINT_SLOT, clean_hint, is_system_slot};

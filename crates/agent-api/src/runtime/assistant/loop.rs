@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 use crate::netguard;
-use crate::providers::llm::{Kind, ResolvedLlm};
+use crate::providers::llm::ResolvedLlm;
 use crate::runtime::domain::QualifiedRequest;
 use crate::runtime::prompt::SystemMessage;
 use crate::state::AppState;
@@ -449,6 +449,7 @@ pub async fn customer_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::llm::Kind;
 
     #[test]
     fn replies_parse_tool_calls_and_keep_their_ids() {

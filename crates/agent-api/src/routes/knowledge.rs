@@ -55,7 +55,6 @@ use uuid::Uuid;
 use crate::audit::{self, Event};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::knowledge::stores::{self, Counts, MAX_LABEL_CHARS, StoreRow};
-use crate::providers::llm;
 use crate::state::AppState;
 use crate::strata::rag::{
     self, DocumentsQuery, Hit, Layer, QueryReq, QueryResp, QueryTarget, RouteMode,

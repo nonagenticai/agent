@@ -300,18 +300,24 @@ pub struct EndpointRow {
     pub updated_by: String,
 }
 
-const COLUMNS: &str = "id, service, provider, api_format, destination_url, model, token_sealed, token_fpr, \
-    token_aad, settings, updated_at, updated_by";
+macro_rules! columns {
+    () => {
+        "id, service, provider, api_format, destination_url, model, token_sealed, token_fpr, \
+         token_aad, settings, updated_at, updated_by"
+    };
+}
 
 pub async fn row(
     c: &mut PgConnection,
     tenant: Uuid,
     service: &str,
 ) -> ApiResult<Option<EndpointRow>> {
-    let sql = format!(
-        "SELECT {COLUMNS} FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2"
+    const SQL: &str = concat!(
+        "SELECT ",
+        columns!(),
+        " FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2"
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(SQL)
         .bind(tenant)
         .bind(service)
         .fetch_optional(&mut *c)
@@ -323,10 +329,12 @@ pub async fn row_for_update(
     tenant: Uuid,
     service: &str,
 ) -> ApiResult<Option<EndpointRow>> {
-    let sql = format!(
-        "SELECT {COLUMNS} FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2 FOR UPDATE"
+    const SQL: &str = concat!(
+        "SELECT ",
+        columns!(),
+        " FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2 FOR UPDATE"
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(SQL)
         .bind(tenant)
         .bind(service)
         .fetch_optional(&mut *c)
@@ -334,8 +342,12 @@ pub async fn row_for_update(
 }
 
 pub async fn rows(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<EndpointRow>> {
-    let sql = format!("SELECT {COLUMNS} FROM tenant_service_endpoint WHERE tenant_id = $1");
-    Ok(sqlx::query_as(&sql).bind(tenant).fetch_all(&mut *c).await?)
+    const SQL: &str = concat!(
+        "SELECT ",
+        columns!(),
+        " FROM tenant_service_endpoint WHERE tenant_id = $1"
+    );
+    Ok(sqlx::query_as(SQL).bind(tenant).fetch_all(&mut *c).await?)
 }
 
 /// The plaintext of a row's sealed token; `None` when none is stored.
@@ -466,6 +478,7 @@ pub fn view_json(service: &str, row: Option<&EndpointRow>) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn probe_view(
     source: &str,
     service: &str,
@@ -936,7 +949,7 @@ pub async fn save_endpoint(
             (Some(sealed.sealed), Some(sealed.fingerprint), Some(aad))
         }
     };
-    let row: EndpointRow = sqlx::query_as(&format!(
+    const SQL: &str = concat!(
         "INSERT INTO tenant_service_endpoint \
             (tenant_id, service, id, provider, api_format, destination_url, model, \
              token_sealed, token_fpr, token_aad, settings, updated_by) \
@@ -947,22 +960,24 @@ pub async fn save_endpoint(
                 token_sealed = EXCLUDED.token_sealed, token_fpr = EXCLUDED.token_fpr, \
                 token_aad = EXCLUDED.token_aad, settings = EXCLUDED.settings, \
                 updated_at = clock_timestamp(), updated_by = EXCLUDED.updated_by \
-         RETURNING {COLUMNS}"
-    ))
-    .bind(tenant)
-    .bind(&write.service)
-    .bind(id)
-    .bind(&write.provider)
-    .bind(&write.api_format)
-    .bind(&write.destination_url)
-    .bind(&write.model)
-    .bind(&token_sealed)
-    .bind(&token_fpr)
-    .bind(&token_aad)
-    .bind(&write.settings)
-    .bind(by)
-    .fetch_one(&mut *c)
-    .await?;
+         RETURNING ",
+        columns!()
+    );
+    let row: EndpointRow = sqlx::query_as(SQL)
+        .bind(tenant)
+        .bind(&write.service)
+        .bind(id)
+        .bind(&write.provider)
+        .bind(&write.api_format)
+        .bind(&write.destination_url)
+        .bind(&write.model)
+        .bind(&token_sealed)
+        .bind(&token_fpr)
+        .bind(&token_aad)
+        .bind(&write.settings)
+        .bind(by)
+        .fetch_one(&mut *c)
+        .await?;
     sync_slot(c, keyring, tenant, &row, &write.token, by).await?;
     Ok(row)
 }
@@ -1107,7 +1122,7 @@ fn status_class(status: u16) -> &'static str {
 /// sends a GET with no redirects and the format's token header, and maps the answer to the contract's
 /// probe states. Never returns or logs the token.
 pub async fn probe(
-    service: &str,
+    _service: &str,
     api_format: &str,
     destination_url: &str,
     token: Option<&str>,
@@ -1177,7 +1192,7 @@ pub async fn pinned_client(
 /// Standard-dependency probe for a strata service: deployment URL + the tenant's standard token
 /// (static pair or minted bundle token). Returns `None` when the deployment has no URL.
 pub async fn probe_standard_dependency(st: &AppState, tenant: Uuid, service: &str) -> ProbeOutcome {
-    use crate::strata::{Plane, Service};
+    use crate::strata::Service;
     let svc = match service {
         "strata_rag" => Service::Rag,
         "strata_ingest" => Service::Ingest,

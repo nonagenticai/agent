@@ -356,6 +356,7 @@ pub async fn write_slot(
 /// `connections_put` push for strata. `token`: `None` keeps the slot's stored secret, `Some(None)` clears it,
 /// `Some(Some(plaintext))` seals and stores a new `provider_slot_secret`. Only the services with a slot sync
 /// target (`llm_medium`, `embedding`, `reranker`, `vlm`, `ocr`, `asr`) call this.
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_slot_from_service(
     c: &mut PgConnection,
     keyring: Option<&Keyring>,

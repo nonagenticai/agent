@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::job_design::types::{EffGateQuestion, GateType};
-use crate::netguard::{self, Policy};
+use crate::netguard::Policy;
 use crate::providers::llm::ResolvedLlm;
 
 /// The default gate-point budget when `GATE_BUDGET_SECS` is unset: 6 s. Laya answers in ~0.7 s p50 and

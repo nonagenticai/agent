@@ -271,14 +271,8 @@ pub async fn plane_in<'a>(
 ) -> ApiResult<Plane<'a>> {
     let cfg = &st.cfg.strata;
     let (cfg_base, static_tok) = match service {
-        Service::Rag => (
-            cfg.rag_url.as_deref(),
-            cfg.rag_tokens.get(tenant).map(String::as_str),
-        ),
-        Service::Ingest => (
-            cfg.ingest_url.as_deref(),
-            cfg.ingest_tokens.get(tenant).map(String::as_str),
-        ),
+        Service::Rag => (cfg.rag_url.as_deref(), cfg.rag_tokens.get(tenant)),
+        Service::Ingest => (cfg.ingest_url.as_deref(), cfg.ingest_tokens.get(tenant)),
     };
     let service_key = match service {
         Service::Rag => "strata_rag",

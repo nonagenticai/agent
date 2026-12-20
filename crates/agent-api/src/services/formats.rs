@@ -41,13 +41,13 @@ pub fn join_url(base: &str, path: &str) -> String {
 /// The request path of `format` from `format_definitions` (substituting `{model}` when present).
 pub fn request_path(format: &str, model: &str) -> Option<String> {
     let def = format_def(format)?;
-    let path = def.path?;
+    let path = def.path.as_deref()?;
     Some(path.replace("{model}", model))
 }
 
 /// The probe path of `format` from `format_definitions`.
 pub fn probe_path(format: &str) -> Option<String> {
-    format_def(format)?.probe_path
+    format_def(format)?.probe_path.clone()
 }
 
 /// The full probe URL: base URL (trailing slash trimmed) + the format's probe path.
@@ -289,7 +289,7 @@ mod tests {
     fn paths_follow_the_contract_format_definitions() {
         assert_eq!(
             chat_url("https://provider.example/v1/", "openai_chat", "m").as_deref(),
-            Some("https://provider.example/v1/v1/chat/completions")
+            Some("https://provider.example/v1/chat/completions")
         );
         assert_eq!(
             chat_url("https://router.example", "inference_router", "m").as_deref(),

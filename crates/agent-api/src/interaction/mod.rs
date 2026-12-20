@@ -68,8 +68,8 @@ use crate::config::Config;
 use crate::crypto::keyring::Keyring;
 use crate::design::{DesignOf, JobRef, Registry};
 use crate::error::ApiError;
-use crate::netguard::{self, Policy};
-use crate::providers::llm::{self as providers_llm, Kind, ResolveCtx, ResolvedLlm, Use};
+use crate::netguard::Policy;
+use crate::providers::llm::{self as providers_llm, ResolveCtx, ResolvedLlm, Use};
 use crate::tenancy::begin_scoped;
 
 /// D109/A4: whether `req` is a runtime turn: it has a party of any role (an API key caller, an email sender, a
@@ -268,6 +268,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::providers::llm::Kind;
 
     const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
 

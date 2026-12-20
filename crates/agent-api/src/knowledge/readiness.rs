@@ -67,7 +67,7 @@ use crate::platform::templates::TemplatePin;
 use crate::providers::kinds::Slot;
 use crate::providers::llm::{self, Use};
 use crate::providers::slots::{self, SlotDesign};
-use crate::providers::targets::{slot_ref, use_ref};
+use crate::providers::targets::slot_ref;
 use crate::readiness::board::{area_shell, job_path, step};
 use crate::readiness::{
     AreaKey, AreaStatus, Assessment, Blocks, Enforced, Fixer, KNOWLEDGE_DEPENDENCY, MissingItem,

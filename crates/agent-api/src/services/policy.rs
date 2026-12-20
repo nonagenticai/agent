@@ -342,17 +342,13 @@ mod tests {
                 .map(|n| n as u16);
             let expected = vector["expected"].as_str().expect("expected");
             let reason = vector["reason_code"].as_str().expect("reason_code");
-            let got = evaluate(url, &initial, connect.as_deref(), status);
+            let got = evaluate(url, &initial, connect.as_deref(), status).map_err(Refusal::code);
             match expected {
                 "allow" => {
                     assert_eq!(got, Ok(reason), "vector {id}: expected allow {reason}");
                 }
                 "refuse" => {
-                    assert_eq!(
-                        got,
-                        Err(Refusal(reason)),
-                        "vector {id}: expected refuse {reason}"
-                    );
+                    assert_eq!(got, Err(reason), "vector {id}: expected refuse {reason}");
                 }
                 other => panic!("vector {id}: unknown expected {other}"),
             }

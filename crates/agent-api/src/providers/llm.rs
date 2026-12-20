@@ -39,7 +39,7 @@ use crate::design::{self, DesignOf, JobRef, Registry};
 use crate::error::{ApiError, ApiResult};
 use crate::netguard::{self, Policy};
 use crate::state::AppState;
-use crate::tenants::app_licence::{self, App, AppToken};
+use crate::tenants::app_licence::App;
 
 /// The provider test's whole budget (connect + answer).
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(5);

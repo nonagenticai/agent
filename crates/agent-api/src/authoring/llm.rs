@@ -13,8 +13,7 @@ use uuid::Uuid;
 
 use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
-use crate::netguard;
-use crate::providers::llm::{self, Kind, Use};
+use crate::providers::llm::{self, Use};
 use crate::state::AppState;
 use crate::turn::qualify::LlmUsage;
 

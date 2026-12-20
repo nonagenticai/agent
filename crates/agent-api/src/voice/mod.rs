@@ -26,7 +26,6 @@ use crate::connectors::wire::OpError;
 use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::interaction::Scope;
-use crate::netguard;
 use crate::providers::kinds;
 use crate::providers::llm::{self, ResolvedLlm, Use};
 use crate::state::AppState;

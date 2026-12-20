@@ -22,8 +22,7 @@ use super::prompts::{self, Call};
 use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::journey::model::GeneratorStepKey;
-use crate::netguard;
-use crate::providers::llm::{self, Kind, ResolvedLlm, Use};
+use crate::providers::llm::{self, ResolvedLlm, Use};
 use crate::state::AppState;
 use crate::usage::LlmUsage;
 
@@ -397,7 +396,7 @@ impl OpenAiDrafter {
             key: String::new(),
         };
         let r = llm::resolve(c, st, tenant, &job, Use::Generator, &DesignOf::Draft).await?;
-        Self::tenant_from(st, cfg, tenant, r).await
+        Self::tenant_from(cfg, r).await
     }
 
     /// A tenant run's drafter: the tenant's `llm_medium` service row (the generator tier), through the
@@ -411,11 +410,10 @@ impl OpenAiDrafter {
         job: &JobRef,
     ) -> ApiResult<Self> {
         let r = llm::resolve(c, st, tenant, job, Use::Generator, &DesignOf::Draft).await?;
-        Self::tenant_from(st, cfg, tenant, r).await
+        Self::tenant_from(cfg, r).await
     }
 
     async fn tenant_from(
-        st: &AppState,
         cfg: &GeneratorConfig,
         _tenant: Uuid,
         r: Option<ResolvedLlm>,
