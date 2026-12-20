@@ -1449,3 +1449,96 @@ async fn support_auto_assign_flag_is_refused_on_an_archived_tenant() {
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert_eq!(b["error"]["code"], "tenant_archived", "{b}");
 }
+
+// ---- 0293: PATCH /api/tenants/{id} {"demo"} — the explicit demo-tenant flag, super_admin only -----------------------
+
+fn demo_req(t: Uuid, token: &str, on: bool) -> Request<Body> {
+    json(
+        "PATCH",
+        &format!("/api/tenants/{t}"),
+        Some(token),
+        json!({"demo": on}),
+    )
+}
+
+async fn demo_of(e: &TestEnv, t: Uuid) -> bool {
+    sqlx::query_scalar("SELECT demo FROM tenants WHERE id = $1")
+        .bind(t)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn demo_flag_is_off_by_default_and_a_super_admin_switches_it_and_audits_both_logs() {
+    let (e, _up) = setup().await;
+    let t = Uuid::new_v4();
+    insert_tenant(&e.owner, t, "Demo Flagco").await;
+    assert!(!demo_of(&e, t).await, "OFF by default");
+    let (s, b) = send(&e.app, demo_req(t, &super_admin(), true)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["demo"], true, "{b}");
+    assert!(demo_of(&e, t).await);
+    let (by, at): (Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT demo_set_by, demo_set_at FROM tenants WHERE id = $1")
+            .bind(t)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert!(by.is_some() && at.is_some(), "who and when are recorded");
+    let details: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE tenant_id = $1 AND action = 'tenant.demo' AND status = 'success'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(details["enabled"], true);
+    assert_eq!(platform_count(&e, "tenant.demo", "ok").await, 1);
+    // the same value again is a no-op without a second audit row
+    let (s, b) = send(&e.app, demo_req(t, &super_admin(), true)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(tenant_count(&e, t, "tenant.demo", "success").await, 1);
+    // and it switches back off
+    let (s, b) = send(&e.app, demo_req(t, &super_admin(), false)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["demo"], false, "{b}");
+    assert!(!demo_of(&e, t).await);
+    // the single-tenant read carries it
+    let (s, b) = send(
+        &e.app,
+        get(&format!("/api/tenants/{t}"), Some(&super_admin())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["demo"], false, "{b}");
+}
+
+#[tokio::test]
+async fn demo_flag_is_refused_to_a_tenant_admin() {
+    let (e, _up) = setup().await;
+    let t = Uuid::new_v4();
+    insert_tenant(&e.owner, t, "Demo Flagco2").await;
+    insert_user(&e.owner, "u-adm", t, "tenant_admin").await;
+    for token in [person("u-adm", &[]), person("u-x", &[])] {
+        let (s, b) = send(&e.app, demo_req(t, &token, true)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    }
+    assert!(!demo_of(&e, t).await);
+    assert_eq!(tenant_count(&e, t, "tenant.demo", "success").await, 0);
+}
+
+#[tokio::test]
+async fn demo_flag_is_refused_on_an_archived_tenant() {
+    let (e, _up) = setup().await;
+    let t = Uuid::new_v4();
+    insert_tenant(&e.owner, t, "Demo Flagco3").await;
+    sqlx::query("UPDATE tenants SET status = 'archived', archived_at = now() WHERE id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let (s, b) = send(&e.app, demo_req(t, &super_admin(), true)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "tenant_archived", "{b}");
+}
