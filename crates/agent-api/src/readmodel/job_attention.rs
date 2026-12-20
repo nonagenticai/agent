@@ -112,6 +112,8 @@ pub async fn db_facts(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiR
            FROM operation_call \
           WHERE job_id = $1 AND env = 'prod' AND started_at >= now() - interval '30 days' \
             AND route <> 'not_offered' \
+            AND (release_id IS NULL OR release_id = ( \
+                SELECT r.release_id FROM job_release r WHERE r.job_id = $1 AND r.state = 'current' LIMIT 1)) \
           GROUP BY operation, instance_id",
     )
     .bind(job.id)
