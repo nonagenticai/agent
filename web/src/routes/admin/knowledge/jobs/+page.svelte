@@ -309,7 +309,7 @@
 
 	<Card
 		title="How a source becomes knowledge"
-		sub="Slots in Read and Embed come from Providers. Click a job to see its steps."
+		sub="Slots in Read and Embed come from Services. Click a job to see its steps."
 	>
 		<Pipeline {load} onpick={show} />
 	</Card>
@@ -337,7 +337,7 @@
 						</p>
 						<ol class="t8-fix">
 							{#if a.fix}
-								<li><a href={a.fix.href}>{a.fix.label}</a> on Providers.</li>
+								<li><a href={a.fix.href}>{a.fix.label}</a> on Services.</li>
 							{:else if !a.retryReady}
 								<li>Fix the cause above.</li>
 							{/if}
@@ -367,7 +367,7 @@
 				? ''
 				: 's'} read with v{d.from}: {d.jobs.map((j) => j.source_label).join(', ')}. Adopting v{d.to} affects new
 			jobs only — re-run a source or re-upload a file to re-read it.
-			<a href="/admin/providers?tab=ingest">Review on Providers</a>
+			<a href="/admin/services#strata_ingest">Review on Services</a>
 		</Callout>
 	{/each}
 

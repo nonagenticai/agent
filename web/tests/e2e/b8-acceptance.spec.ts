@@ -769,7 +769,7 @@ test('A7 /admin/jobs/[job]/discovery (TA): 200-row CSV classifies; accept one cl
 
 // ---- A8 ----------------------------------------------------------------------------------------------------------
 
-test('A8 /admin/jobs/[job]/discovery (job_designer): no generator use -> refused with the Providers link; bind; tenant run listed, tenant_byo', async ({
+test('A8 /admin/jobs/[job]/discovery (job_designer): no generator use -> refused with the Services link; bind; tenant run listed, tenant_byo', async ({
 	page,
 }) => {
 	// start from a clean binding so the refusal is real
@@ -785,7 +785,7 @@ test('A8 /admin/jobs/[job]/discovery (job_designer): no generator use -> refused
 	);
 	expect(refused.status, text(refused.body)).toBe(409);
 	expect(errorCode(refused)).toBe('generator_provider_missing');
-	await expect(page.getByRole('link', { name: /Providers/ }).first()).toBeVisible();
+	await expect(page.getByRole('link', { name: /Services/ }).first()).toBeVisible();
 
 	// B3: bind one (an integrations manager does), then start
 	await ensureTenantGenerator();

@@ -30,13 +30,13 @@
 									title={blocking
 										? 'A job stopped because this slot is empty'
 										: 'Only needed for sources that use it'}
-									href="/admin/providers?tab={s.service === 'strata_rag' ? 'knowledge' : 'ingest'}"
+									href="/admin/services#{s.service === 'strata_rag' ? 'strata_rag' : 'strata_ingest'}"
 								>
 									{blocking ? 'empty · blocking' : 'not set'}
 								</a>
 							{:else}
 								<span class="mono t8-model">{s.model} v{s.version}</span>
-								{#if s.drift}<a class="chip warn" href="/admin/providers?tab=ingest">
+								{#if s.drift}<a class="chip warn" href="/admin/services#strata_ingest">
 										v{s.drift.remote_version} waiting
 									</a>{/if}
 							{/if}

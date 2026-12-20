@@ -321,7 +321,7 @@
 	function acceptErrorOf(e: unknown): ProposalError {
 		if (e instanceof ApiError && e.code === 'generator_provider_missing') {
 			return {
-				text: 'This tenant has no generator provider bound. Bind one in Providers before starting a journey draft.',
+				text: 'This tenant has no generator provider bound. Configure it in Services before starting a journey draft.',
 				providerMissing: true,
 			};
 		}
@@ -1162,7 +1162,7 @@
 										<div class="prop-error" role="alert" data-testid="proposal-error">
 											<span>{err.text}</span>
 											{#if err.providerMissing}
-												<a href={PROVIDERS_LINK}>Set up a generator model in Providers</a>
+												<a href={PROVIDERS_LINK}>Set up a generator model in Services</a>
 											{/if}
 										</div>
 									{/if}

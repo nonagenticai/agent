@@ -1,5 +1,5 @@
 // Search for the command palette (⌘K). Pages and settings are found here, client side (settings are pages: Team &
-// access, Providers, Channels, Connections, found by their usual names); cases come from `GET /api/search` and are
+// access, Services, Channels, Connections, found by their usual names); cases come from `GET /api/search` and are
 // merged in by `paletteRows`.
 import { navFor, type NavItem, type NavSession } from '$lib/pages';
 import type { CaseHit } from '$lib/api/types/runtime';
@@ -18,6 +18,7 @@ const OLD_TERMS: Record<string, string[]> = {
 	T2: ['tenant', 'overview'],
 	T3: ['users', 'roles', 'members'],
 	T4: ['audit'],
+	T6: ['providers', 'provider', 'models', 'llm', 'slots'],
 };
 
 /** Words people use for the settings-like pages: who can do what, model providers, channels, connections. */

@@ -11,7 +11,7 @@ export interface StageDef {
 	key: StageKey;
 	label: string;
 	what: string;
-	/** Provider slots that power this stage (configured on Providers → Ingest / Knowledge slots). */
+	/** Provider slots that power this stage (configured on Services for strata_ingest / strata_rag). */
 	slots: SlotKey[];
 }
 
@@ -158,7 +158,12 @@ export function failureAdvice(job: IngestJob, slots: ProviderSlot[]): FailureAdv
 			stage,
 			step,
 			cause: `${step?.kind ?? 'A step'} needs the ${label} slot, which is empty; it stopped${tries}.`,
-			fix: slot?.configured ? null : { label: `Set the ${label} slot`, href: `/admin/providers?tab=${tab}` },
+			fix: slot?.configured
+				? null
+				: {
+						label: `Set the ${label} slot`,
+						href: `/admin/services#${slot?.service ?? (tab === 'knowledge' ? 'strata_rag' : 'strata_ingest')}`,
+					},
 			retryReady: !!slot?.configured,
 		};
 	}

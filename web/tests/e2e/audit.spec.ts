@@ -14,7 +14,7 @@ const PAGES: { name: string; who: Who; url?: () => string; list?: () => string; 
 	{ name: 'release', who: 'admin', url: () => `${job()}/release` },
 	{ name: 'route-matrix-J6', who: 'admin', url: () => `${job()}/operations` },
 	{ name: 'case-detail-J20', who: 'admin', list: () => `${job()}/cases`, prefix: () => `${job()}/cases/` },
-	{ name: 'providers-T6', who: 'admin', url: () => '/admin/providers' },
+	{ name: 'services-T6', who: 'admin', url: () => '/admin/services' },
 	{
 		name: 'journey-designer-P8',
 		who: 'sa',
