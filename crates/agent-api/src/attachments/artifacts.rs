@@ -359,25 +359,32 @@ impl ArtifactsClient {
     }
 
     /// Commit the intent to upload attachment `att` of `tenant` (0223), before any byte leaves. Own transaction on the
-    /// pool: it survives whatever happens to the request's transaction.
-    pub async fn open_intent(&self, tenant: Uuid, att: Uuid) -> Result<(), sqlx::Error> {
-        sqlx::query("SELECT agent_attachment_intent_open($1, $2)")
-            .bind(tenant)
+    /// pool: it survives whatever happens to the request's transaction. Calls the tenant-guarded wrapper (0296) in a
+    /// tenant-scoped transaction, so a caller can only open an intent of its own `app.current_tenant`.
+    pub async fn open_intent(&self, tenant: Uuid, att: Uuid) -> ApiResult<()> {
+        let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
+        sqlx::query("SELECT agent_attachment_intent_open_own($1)")
             .bind(att)
-            .execute(&self.db)
-            .await
-            .map(|_| ())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Drop the intent of an upload that stored nothing or whose artifact is already deleted or tombstoned. Best
     /// effort: if it fails the sweep resolves the intent (finding nothing).
     pub async fn discard_intent(&self, tenant: Uuid, att: Uuid) {
-        if let Err(e) = sqlx::query("SELECT agent_attachment_intent_discard($1, $2)")
-            .bind(tenant)
-            .bind(att)
-            .execute(&self.db)
-            .await
-        {
+        let result: ApiResult<()> = async {
+            let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
+            sqlx::query("SELECT agent_attachment_intent_discard_own($1)")
+                .bind(att)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
             tracing::warn!(%tenant, attachment = %att, error = %e, "attachment_intent_discard_failed");
         }
     }
@@ -395,12 +402,32 @@ impl ArtifactsClient {
         if self.delete_for(tenant, artifact).await.is_ok() {
             return;
         }
-        if let Err(e) = sqlx::query("SELECT agent_attachment_tombstone_queue($1, $2)")
-            .bind(tenant)
-            .bind(artifact)
-            .execute(&self.db)
-            .await
-        {
+        self.queue_tombstone(tenant, artifact).await;
+    }
+
+    /// [`abandon`](Self::abandon) on an explicit licence (the runner's `agent_runtime` role cannot open the tenant's
+    /// stored licence; it presents a per-tenant minted bearer, see crate::conveyor).
+    pub async fn abandon_on(&self, lic: &Licence, artifact: Uuid) {
+        if self.delete(lic, artifact).await.is_ok() {
+            return;
+        }
+        self.queue_tombstone(lic.tenant, artifact).await;
+    }
+
+    /// Queue `artifact` for the tombstone worker's retry (best effort: a failure is logged, never returned), through
+    /// the tenant-guarded wrapper (0296) in a tenant-scoped transaction.
+    async fn queue_tombstone(&self, tenant: Uuid, artifact: Uuid) {
+        let result: ApiResult<()> = async {
+            let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
+            sqlx::query("SELECT agent_attachment_tombstone_queue_own($1)")
+                .bind(artifact)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
             tracing::error!(%tenant, %artifact, error = %e, "attachment_tombstone_queue_failed");
         }
     }

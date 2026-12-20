@@ -259,10 +259,28 @@ pub fn offered(
 
 /// The input types of a built-in the design itself knows more about than the catalogue. `surface.show` lists the
 /// job's authored templates — key, description and slots — so the model can choose one and fill it; a job with no
-/// templates offers the tool with its inputs by name only (the call then answers `unknown_template`). The list is
-/// capped so one job cannot inflate every tool spec.
+/// templates offers the tool with its inputs by name only (the call then answers `unknown_template`). `image.generate`
+/// declares its two inputs: `prompt` (string, 1–4000 characters) and an optional non-negative integer `seed`. The list
+/// is capped so one job cannot inflate every tool spec.
 fn surface_input_types(key: &str, d: &RuntimeDesign) -> BTreeMap<String, InputType> {
     let mut types = BTreeMap::new();
+    if key == "image.generate" {
+        types.insert(
+            "prompt".to_owned(),
+            InputType {
+                kind: "string".to_owned(),
+                description: "What to draw (1 to 4000 characters).".to_owned(),
+            },
+        );
+        types.insert(
+            "seed".to_owned(),
+            InputType {
+                kind: "integer".to_owned(),
+                description: "A non-negative seed for a reproducible image (optional).".to_owned(),
+            },
+        );
+        return types;
+    }
     if key != "surface.show" || d.surfaces.is_empty() {
         return types;
     }
