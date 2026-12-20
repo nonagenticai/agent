@@ -40,7 +40,7 @@ pub const DEFAULT_QUOTA_BYTES: i64 = 1024 * 1024 * 1024;
 pub enum Direction {
     Staff,
     Customer,
-    /// An image the agent generated and sent in the conversation (`image.generate`, migration 0295).
+    /// An image the agent generated and sent in the conversation (`image.generate`, migration 0296).
     Agent,
 }
 
@@ -408,7 +408,7 @@ fn meta_of(row: &sqlx::postgres::PgRow) -> Result<AttachmentMeta, sqlx::Error> {
         artifact_id: row.try_get("artifact_id")?,
         conversation_id: row.try_get("conversation_id")?,
         message_id: row.try_get("message_id")?,
-        // the CHECK allows exactly these three (0295 adds `agent`)
+        // the CHECK allows exactly these three (0296 adds `agent`)
         direction: match direction.as_str() {
             "customer" => Direction::Customer,
             "agent" => Direction::Agent,

@@ -359,7 +359,7 @@ impl ArtifactsClient {
     }
 
     /// Commit the intent to upload attachment `att` of `tenant` (0223), before any byte leaves. Own transaction on the
-    /// pool: it survives whatever happens to the request's transaction. Calls the tenant-guarded wrapper (0295) in a
+    /// pool: it survives whatever happens to the request's transaction. Calls the tenant-guarded wrapper (0296) in a
     /// tenant-scoped transaction, so a caller can only open an intent of its own `app.current_tenant`.
     pub async fn open_intent(&self, tenant: Uuid, att: Uuid) -> ApiResult<()> {
         let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
@@ -415,7 +415,7 @@ impl ArtifactsClient {
     }
 
     /// Queue `artifact` for the tombstone worker's retry (best effort: a failure is logged, never returned), through
-    /// the tenant-guarded wrapper (0295) in a tenant-scoped transaction.
+    /// the tenant-guarded wrapper (0296) in a tenant-scoped transaction.
     async fn queue_tombstone(&self, tenant: Uuid, artifact: Uuid) {
         let result: ApiResult<()> = async {
             let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;

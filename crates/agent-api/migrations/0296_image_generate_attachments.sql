@@ -1,4 +1,4 @@
--- 0295 — agent-generated images as conversation attachments (`image.generate`, Jeveration through conveyor).
+-- 0296 — agent-generated images as conversation attachments (`image.generate`, Jeveration through conveyor).
 -- Forward-only (pre-prod), drift-tolerant like 0183/0200. Alters 0205's `conversation_attachment` (and 0223's
 -- upload intents / tombstone outbox), so it applies after 0205/0223/0065.
 --

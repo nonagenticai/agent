@@ -3,7 +3,7 @@
 //!
 //! A local stub conveyor answers the action and serves the stored document's bytes; its passthrough `image_b64` is
 //! deliberately not base64, so only the document read can succeed. The in-process artifact fake receives the PNG on
-//! the tenant's minted `agent` licence (pinned). The runner runs on `agent_runtime` (the real grants of 0295): the
+//! the tenant's minted `agent` licence (pinned). The runner runs on `agent_runtime` (the real grants of 0296): the
 //! attachment row, the linked agent message and the web chat customer stream frame are all asserted.
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

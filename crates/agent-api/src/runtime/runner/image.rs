@@ -4,7 +4,7 @@
 //! The rendered PNG is stored as a conversation attachment through the one attachment store
 //! ([`crate::attachments::store`]): artifact_service holds the bytes (scanned by ClamAV, the same gate as every
 //! upload) and `conversation_attachment` holds the metadata; the attachment is inserted already linked to an `agent`
-//! message of the conversation (the runtime has no UPDATE grant on the metadata row, migration 0295), so the web
+//! message of the conversation (the runtime has no UPDATE grant on the metadata row, migration 0296), so the web
 //! chat history, the AG-UI result and the staff transcript all carry it as an [`AttachmentRef`]. After the commit the
 //! frame is published on the conversation's own stream: the web chat customer stream
 //! ([`crate::conversations::webchat_stream::published_with_attachments`]) or the staff test chat's feed
@@ -170,7 +170,7 @@ impl Runner {
             }
         };
         // 5. The artifact bearer (minted per call, never stored or logged) and the job-scoped transaction that stores
-        //    the agent message and the attachment already linked to it (no UPDATE on the metadata row: 0295).
+        //    the agent message and the attachment already linked to it (no UPDATE on the metadata row: 0296).
         let lic = match crate::conveyor::artifacts_licence(&self.st, self.scope.tenant).await {
             Ok(l) => l,
             Err(e) => return failed(e.code(), e.to_string()),

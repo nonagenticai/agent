@@ -200,7 +200,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("column", "provision_state", "target", "SELECT"),
     ("column", "provision_state", "tenant_id", "SELECT"),
     ("column", "tenants", "archived_at", "SELECT"),
-    // 0295 (image.generate): the attachment quota read (`tenant_quota`, 0224 column)
+    // 0296 (image.generate): the attachment quota read (`tenant_quota`, 0224 column)
     ("column", "tenants", "attachment_quota_bytes", "SELECT"),
     ("column", "tenants", "brand", "SELECT"),
     ("column", "tenants", "created_at", "SELECT"),
@@ -269,7 +269,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "connector_template", "", "SELECT"),
     ("table", "connector_template_op", "", "SELECT"),
     ("table", "conversation", "", "SELECT"),
-    // 0295 (image.generate): column-level INSERT only — no table INSERT, no UPDATE/DELETE, and never tenant_id/job_id
+    // 0296 (image.generate): column-level INSERT only — no table INSERT, no UPDATE/DELETE, and never tenant_id/job_id
     ("column", "conversation_attachment", "artifact_id", "INSERT"),
     ("column", "conversation_attachment", "byte_size", "INSERT"),
     (
@@ -423,7 +423,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
 /// The SECURITY DEFINER functions `agent_runtime` may execute (explicitly or through PUBLIC): exactly these.
 const DEFINERS: &[&str] = &[
     "agent_all_scopes()",
-    // 0295 (image.generate): tenant-bound wrappers for the attachment store's upload-intent / tombstone outbox
+    // 0296 (image.generate): tenant-bound wrappers for the attachment store's upload-intent / tombstone outbox
     // (app_current_tenant() only, no tenant argument)
     "agent_attachment_intent_open_own(uuid)",
     "agent_attachment_intent_close_own(uuid)",
@@ -605,7 +605,7 @@ async fn runtime_role_cannot_read_signup_or_licence_tables() {
         "SELECT verify_code FROM connector_bindings",
         "UPDATE connector_bindings SET enabled = false",
         "DELETE FROM channel_conversation_refs",
-        // 0295: the attachment write is column-level INSERT only — no relink/soft-delete, no tenant_id write, and no
+        // 0296: the attachment write is column-level INSERT only — no relink/soft-delete, no tenant_id write, and no
         // EXECUTE on the raw cross-tenant 0223 outbox functions
         "UPDATE conversation_attachment SET message_id = NULL",
         "UPDATE conversation_attachment SET deleted_at = now()",
@@ -656,7 +656,7 @@ async fn runtime_role_cannot_read_signup_or_licence_tables() {
     rt.close().await;
 }
 
-/// 0295: the attachment outbox wrappers agent_runtime may execute are tenant-bound: they act on
+/// 0296: the attachment outbox wrappers agent_runtime may execute are tenant-bound: they act on
 /// `app_current_tenant()` only, never on another tenant's rows, and refuse an unset tenant context (42501). The raw
 /// 0223 functions (arbitrary tenant UUID) stay `agent_app`-only (checked in
 /// `runtime_role_cannot_read_signup_or_licence_tables`).
