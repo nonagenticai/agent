@@ -109,11 +109,23 @@ struct Fx {
 async fn setup() -> Fx {
     let base = fake().await;
     let tenant = Uuid::new_v4();
-    let e = common::env_with(|v| {
+    setup_with(base, tenant, |v| {
         v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
-        v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
-        v.insert("INTERNAL_LAYA_URL".into(), base.clone());
+    })
+    .await
+}
+
+async fn setup_with(
+    base: String,
+    tenant: Uuid,
+    tweak: impl FnOnce(&mut HashMap<String, String>),
+) -> Fx {
+    let llm_url = format!("{base}/v1");
+    let e = common::env_with(|v| {
+        v.insert("INTERNAL_LLM_URL".into(), llm_url);
+        v.insert("INTERNAL_LAYA_URL".into(), base);
         v.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
+        tweak(v);
     })
     .await;
     let t = crate::b8::support::content(&e).await;
@@ -890,4 +902,199 @@ async fn a_saved_scenario_can_be_edited_and_removed_but_a_platform_one_is_not() 
         assert!(!text.contains("where is my parcel"), "{text}");
         assert!(!text.contains("gives the status"), "{text}");
     }
+}
+
+// ---- the validation judge override (`INTERNAL_LLM_JUDGE_TENANTS`) ------------------------------------------------
+
+/// A recording fake of the router (`/v1/chat/completions`) and Laya (`/v1/systemone`): the router answers the
+/// qualifier with [`QUALIFIED`] and records every judge request (recognised by the judge system prompt) with a
+/// `yes`; Laya records every `same_answer` judge request.
+#[derive(Default)]
+struct Recorder {
+    judge_chat: Mutex<Vec<Value>>,
+    laya_judge: Mutex<Vec<Value>>,
+}
+
+async fn recording_chat(
+    axum::extract::State(r): axum::extract::State<Arc<Recorder>>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    let is_judge = body["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|s| s.contains("strict grader"));
+    let content = if is_judge {
+        r.judge_chat.lock().unwrap().push(body);
+        r#"{"choice":"yes","confidence":0.9}"#
+    } else {
+        QUALIFIED
+    };
+    axum::Json(json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 5},
+    }))
+}
+
+async fn recording_systemone(
+    axum::extract::State(r): axum::extract::State<Arc<Recorder>>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    if body["questions"]["same_answer"].is_object() {
+        r.laya_judge.lock().unwrap().push(body.clone());
+    }
+    let expected = body["state"]["expected"].as_str().unwrap_or("");
+    let yes = !expected.contains("ALWAYS_FAIL");
+    let mut answers = serde_json::Map::new();
+    for (key, q) in body["questions"].as_object().into_iter().flatten() {
+        let a = match (key.as_str(), q["type"].as_str()) {
+            ("same_answer", _) => {
+                json!({"choice": if yes { "yes" } else { "no" }, "confidence": 0.9})
+            }
+            (_, Some("noul")) => json!({"noul": false}),
+            (_, Some("score")) => json!({"score": 0, "confidence": 1.0}),
+            _ => {
+                let first = q["criteria"]
+                    .as_object()
+                    .and_then(|c| c.keys().next().cloned())
+                    .unwrap_or_default();
+                json!({"choice": first, "confidence": 1.0})
+            }
+        };
+        answers.insert(key.clone(), a);
+    }
+    axum::Json(json!({
+        "model": "jev-test",
+        "answers": answers,
+        "usage": {"input_tokens": 11, "output_tokens": 3},
+    }))
+}
+
+async fn recording_fake() -> (String, Arc<Recorder>) {
+    let rec = Arc::new(Recorder::default());
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(recording_chat))
+        .route("/v1/systemone", axum::routing::post(recording_systemone))
+        .with_state(rec.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}"), rec)
+}
+
+fn order_activity(x: &Fx) -> String {
+    x.activities
+        .iter()
+        .map(|(k, _)| k.clone())
+        .find(|k| k == "delivery:where_is_my_order")
+        .unwrap_or_else(|| x.activities[0].0.clone())
+}
+
+#[tokio::test]
+async fn judge_tenant_routes_draft_validation_to_the_router_not_laya() {
+    let (base, rec) = recording_fake().await;
+    let tenant = Uuid::new_v4();
+    let x = setup_with(base, tenant, |v| {
+        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
+        v.insert(
+            "INTERNAL_LLM_MODEL_OVERRIDES".into(),
+            format!("{{\"{tenant}\": \"tier-flash\"}}"),
+        );
+    })
+    .await;
+    // a non-platform tenant: the probe's qualify and the judge both mint its inference-router licence
+    common::minter::grant_shared(x.f.tenant, "inference-router", "judge-router-token");
+    let a = order_activity(&x);
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    design_contract::publish(&x.e, &x.f).await;
+    let (st, v) = run(&x).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["runs"][0]["summary"]["pass"], 1, "{v}");
+    assert_eq!(usage_count(&x, "judge").await, 2);
+    let calls = rec.judge_chat.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one judge call per side (live, draft)");
+    for body in calls.iter() {
+        assert_eq!(body["model"], json!("tier-flash"));
+        assert_eq!(body["temperature"], json!(0));
+        assert_eq!(body["response_format"], json!({"type": "json_object"}));
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("what a correct reply does")
+        );
+    }
+    assert!(
+        rec.laya_judge.lock().unwrap().is_empty(),
+        "Laya /v1/systemone is not called for the judge of an opted-in tenant"
+    );
+}
+
+#[tokio::test]
+async fn unlisted_tenant_keeps_laya_for_draft_validation() {
+    let (base, rec) = recording_fake().await;
+    let tenant = Uuid::new_v4();
+    let x = setup_with(base, tenant, |v| {
+        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
+    })
+    .await;
+    let a = order_activity(&x);
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    design_contract::publish(&x.e, &x.f).await;
+    let (st, v) = run(&x).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["runs"][0]["summary"]["pass"], 1, "{v}");
+    assert_eq!(usage_count(&x, "judge").await, 2);
+    assert!(
+        rec.judge_chat.lock().unwrap().is_empty(),
+        "no router judge call for an unlisted tenant"
+    );
+    assert_eq!(
+        rec.laya_judge.lock().unwrap().len(),
+        2,
+        "Laya judges both sides for an unlisted tenant"
+    );
+}
+
+#[tokio::test]
+async fn listed_tenant_without_router_licence_falls_back_to_laya() {
+    let (base, rec) = recording_fake().await;
+    let tenant = Uuid::new_v4();
+    let x = setup_with(base, tenant, |v| {
+        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
+        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
+    })
+    .await;
+    // no inference-router licence grant: the judge override cannot mint and keeps the Laya gates judge
+    let a = order_activity(&x);
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    design_contract::publish(&x.e, &x.f).await;
+    let (st, v) = run(&x).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["runs"][0]["summary"]["pass"], 1, "{v}");
+    assert_eq!(usage_count(&x, "judge").await, 2);
+    assert!(
+        rec.judge_chat.lock().unwrap().is_empty(),
+        "no router judge call without the tenant licence"
+    );
+    assert_eq!(
+        rec.laya_judge.lock().unwrap().len(),
+        2,
+        "Laya judges both sides when the token cannot be minted"
+    );
 }
