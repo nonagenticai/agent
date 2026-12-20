@@ -215,6 +215,31 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("column", "tenants", "updated_at", "SELECT"),
     ("column", "tenants", "updated_by", "SELECT"),
     ("function", "agent_all_scopes()", "", "EXECUTE"),
+    // 0296 (image.generate): tenant-bound wrappers for the attachment store's upload-intent / tombstone outbox
+    (
+        "function",
+        "agent_attachment_intent_open_own(uuid)",
+        "",
+        "EXECUTE",
+    ),
+    (
+        "function",
+        "agent_attachment_intent_close_own(uuid)",
+        "",
+        "EXECUTE",
+    ),
+    (
+        "function",
+        "agent_attachment_intent_discard_own(uuid)",
+        "",
+        "EXECUTE",
+    ),
+    (
+        "function",
+        "agent_attachment_tombstone_queue_own(uuid)",
+        "",
+        "EXECUTE",
+    ),
     ("function", "agent_licence_attribution(text)", "", "EXECUTE"),
     // 0240: the MCP task poller's one cross-tenant claim (definer, runtime only)
     (
