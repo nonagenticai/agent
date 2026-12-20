@@ -280,6 +280,27 @@ async fn kpis_compare_two_windows() {
     // one call of one operation, failing: the pulse counts it and attention names it
     assert_eq!(b["pulse"]["op_calls_30d"], 1, "{b}");
     assert_eq!(b["pulse"]["failing_ops"][0]["op"], "refund.create", "{b}");
+    // an operation the job does not offer is never sent; it is not a failing operation
+    sqlx::query(
+        "INSERT INTO operation_call (tenant_id, job_id, call_id, operation, route, env, state, outcome_code, \
+                                     started_at, finished_at, initiator) \
+         VALUES ($1, $2, $3, 'appointment.list', 'not_offered', 'prod', 'error', 'not_offered', \
+                 now(), now(), 'runner@t15')",
+    )
+    .bind(fx.f.tenant)
+    .bind(fx.f.job.job_id)
+    .bind(format!("opc_{}", Uuid::now_v7()))
+    .execute(&fx.e.owner)
+    .await
+    .unwrap();
+    let b = ok(&fx, "/overview").await;
+    assert_eq!(b["pulse"]["op_calls_30d"], 1, "{b}");
+    assert_eq!(
+        b["pulse"]["failing_ops"].as_array().unwrap().len(),
+        1,
+        "{b}"
+    );
+    assert_eq!(b["pulse"]["failing_ops"][0]["op"], "refund.create", "{b}");
     exec(
         &fx,
         "INSERT INTO operation_call_check (tenant_id, job_id, call_id, verdict, by_sub) \

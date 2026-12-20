@@ -8,7 +8,9 @@ use agent_api::job_design::gates::engine::ToolAsk;
 use agent_api::job_design::gates::hooks::{
     GATE_BLOCKED, NOT_ENTITLED, ReplyPoint, RequestPoint, ToolPoint, failed_verdict,
 };
-use agent_api::job_design::readiness::{GATES_UNREVIEWED, GatesReadiness, ToolsetsReadiness};
+use agent_api::job_design::readiness::{
+    GATES_NO_PROVIDER, GATES_UNREVIEWED, GatesReadiness, ToolsetsReadiness,
+};
 use agent_api::job_design::toolset::{DesignToolsets, REASON_NARROWED};
 use agent_api::job_design::types::GatePoint;
 use agent_api::platform::templates;
@@ -761,8 +763,9 @@ async fn readiness_counts_gates_and_narrowings() {
     tx.commit().await.unwrap();
     assert!(gates.area.total > 0, "{:?}", gates.area);
     assert_eq!(gates.area.ready, 0, "nothing reviewed yet");
-    assert_eq!(gates.go_live.len(), 1);
+    assert_eq!(gates.go_live.len(), 2);
     assert_eq!(gates.go_live[0].cause.as_deref(), Some(GATES_UNREVIEWED));
+    assert_eq!(gates.go_live[1].cause.as_deref(), Some(GATES_NO_PROVIDER));
     assert!(gates.blocking.is_empty());
     assert!(toolsets.area.total > 0);
     assert!(
