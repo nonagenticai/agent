@@ -546,7 +546,7 @@ async fn migrated_provider_rows_keep_credential_and_map_to_tiers() {
     .unwrap();
 
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
-    let rows = services::rows(&mut *tx, tenant).await.unwrap();
+    let rows = services::rows(&mut tx, tenant).await.unwrap();
     drop(tx);
     let find = |key: &str| {
         rows.iter()
@@ -619,7 +619,7 @@ async fn migrated_provider_rows_keep_credential_and_map_to_tiers() {
     // The legacy sealed credentials still open through the runtime resolver.
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
     let ep = services::resolve_endpoint(
-        &mut *tx,
+        &mut tx,
         e.state.provider_keyring.as_deref(),
         tenant,
         "llm_small",
@@ -628,7 +628,7 @@ async fn migrated_provider_rows_keep_credential_and_map_to_tiers() {
     .unwrap();
     assert_eq!(ep.token.as_deref(), Some("legacy-openai-key"));
     let ep = services::resolve_endpoint(
-        &mut *tx,
+        &mut tx,
         e.state.provider_keyring.as_deref(),
         tenant,
         "embedding",

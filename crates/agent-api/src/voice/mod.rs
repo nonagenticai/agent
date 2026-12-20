@@ -22,7 +22,6 @@ use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
 use crate::config::{Config, SpeechProviderKind, VoiceConfig};
-use crate::connectors::wire::OpError;
 use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::interaction::Scope;
@@ -464,16 +463,6 @@ async fn provider_client(
             .clone()
             .unwrap_or_else(|| kinds::default_voice(kind).to_string()),
     }))
-}
-
-/// A tenant's speech host that netguard refuses now (or does not resolve): 503 `voice_unavailable`.
-fn refused(stage: Stage, e: &OpError) -> ApiError {
-    tracing::warn!(
-        stage = stage.as_str(),
-        code = e.code,
-        "voice_provider_refused"
-    );
-    VoiceError::Unavailable(stage, "unreachable".into()).into()
 }
 
 /// A speech gateway over HTTP: ASR and TTS in the contract of `kind`.

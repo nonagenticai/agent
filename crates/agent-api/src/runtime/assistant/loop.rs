@@ -337,7 +337,7 @@ pub async fn chat(m: &Model, body: &Value) -> (Result<Reply, &'static str>, LlmU
         ..LlmUsage::default()
     };
     let body = request_body(&m.provider_id, body);
-    let encoded = crate::services::formats::encode_chat_body(&m.api_format, &*body);
+    let encoded = crate::services::formats::encode_chat_body(&m.api_format, &body);
     let url = crate::services::formats::chat_url(&m.url, &m.api_format, &m.model)
         .unwrap_or_else(|| format!("{}/chat/completions", m.url));
     // A shed or transiently failed call (the router's 503 queue_rejected, its 502 for an upstream 429/5xx) is

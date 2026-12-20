@@ -95,7 +95,7 @@ async fn list(
     State(st): State<AppState>,
 ) -> ServiceResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
-    let rows = services::rows(&mut *tx, t.tenant)
+    let rows = services::rows(&mut tx, t.tenant)
         .await
         .map_err(ServiceError::from)?;
     tx.commit().await.map_err(ServiceError::from)?;
@@ -114,7 +114,7 @@ async fn get_one(
 ) -> ServiceResult<Json<Value>> {
     known_service(&service)?;
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
-    let row = services::row(&mut *tx, t.tenant, &service)
+    let row = services::row(&mut tx, t.tenant, &service)
         .await
         .map_err(ServiceError::from)?;
     tx.commit().await.map_err(ServiceError::from)?;
@@ -130,12 +130,12 @@ async fn put_one(
     known_service(&service)?;
     let body = parse_body(&bytes, false)?;
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
-    let existing = services::row_for_update(&mut *tx, t.tenant, &service)
+    let existing = services::row_for_update(&mut tx, t.tenant, &service)
         .await
         .map_err(ServiceError::from)?;
     let write = services::validate_write(&service, existing.as_ref(), &body)?;
     let row = services::save_endpoint(
-        &mut *tx,
+        &mut tx,
         st.provider_keyring.as_deref(),
         t.tenant,
         existing.as_ref(),
@@ -156,7 +156,7 @@ async fn delete_one(
     known_service(&service)?;
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
     services::delete_endpoint(
-        &mut *tx,
+        &mut tx,
         st.provider_keyring.as_deref(),
         t.tenant,
         &service,
@@ -178,7 +178,7 @@ async fn test_one(
     let body = parse_body(&bytes, true)?;
     let row = {
         let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
-        let r = services::row(&mut *tx, t.tenant, &service)
+        let r = services::row(&mut tx, t.tenant, &service)
             .await
             .map_err(ServiceError::from)?;
         tx.commit().await.map_err(ServiceError::from)?;

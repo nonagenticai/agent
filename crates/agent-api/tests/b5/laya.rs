@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_api::connectors::transport::Transport;
 use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::evaluate::{
     self, Outcome, RawAnswer, apply_rule, asked_for_tool, decide, evaluate,
@@ -15,7 +14,6 @@ use agent_api::job_design::gates::state;
 use agent_api::job_design::types::{
     EffGateQuestion, GateAction, GateDecision, GateFail, GatePoint, GateRule,
 };
-use agent_api::netguard::Policy;
 use agent_api::providers::llm::{self, Kind, Use};
 use agent_api::runtime::gates::VerdictCause;
 use agent_api::tenancy::begin_scoped;

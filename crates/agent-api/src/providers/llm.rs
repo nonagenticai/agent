@@ -639,28 +639,20 @@ pub const INFERENCE_NOT_PROVISIONED_CODE: &str = "llm_inference_not_provisioned"
 /// Counter of [`resolve`] refusals, by `code`.
 pub const RESOLVE_REFUSED_TOTAL: &str = "agent_llm_resolve_refused_total";
 
-/// A bound use's provider, checked.
-struct Bound {
-    provider: ProviderRow,
-    model: String,
-    voice: Option<String>,
-}
-
-/// The provider a design value of `use_` binds, checked: `None` = not bound (no provider id or no model); 409
+/// Check a design value of `use_`: `false` = not bound (no provider id or no model); 409
 /// `provider_deleted` when the provider is soft-deleted or has no row; 409 [`Use::refusal`]'s code when its kind
 /// cannot serve the use.
-async fn check_binding(c: &mut PgConnection, use_: Use, v: &Value) -> ApiResult<Option<Bound>> {
+async fn check_binding(c: &mut PgConnection, use_: Use, v: &Value) -> ApiResult<bool> {
     let Some(pid) = v
         .get("provider_id")
         .and_then(Value::as_str)
         .and_then(|s| Uuid::parse_str(s).ok())
     else {
-        return Ok(None);
+        return Ok(false);
     };
-    let Some(model) = v.get("model").and_then(Value::as_str).map(str::to_string) else {
-        return Ok(None);
-    };
-    let voice = v.get("voice").and_then(Value::as_str).map(str::to_string);
+    if v.get("model").and_then(Value::as_str).is_none() {
+        return Ok(false);
+    }
     let row = sqlx::query_as::<_, ProviderRow>(PROVIDER_ANY)
         .bind(pid)
         .fetch_optional(&mut *c)
@@ -684,11 +676,7 @@ async fn check_binding(c: &mut PgConnection, use_: Use, v: &Value) -> ApiResult<
             format!("{} is bound to {}: {why}", use_.label(), provider.name),
         ));
     }
-    Ok(Some(Bound {
-        provider,
-        model,
-        voice,
-    }))
+    Ok(true)
 }
 
 /// One live binding of a job that cannot serve (I1/I3): the providers view lists them, T12 readiness reads them.

@@ -746,14 +746,12 @@ pub fn validate_write(
             "api_format" if api_format.is_none() => {
                 return Err(missing_required("api_format", "api_format is required"));
             }
-            "model" => {
-                if model.is_none() {
-                    let defaulted = service == "decision_model"
-                        && spec.default_model.is_some()
-                        && api_format.as_deref() == spec.default_model_format.as_deref();
-                    if !defaulted {
-                        return Err(missing_required("model", "model is required"));
-                    }
+            "model" if model.is_none() => {
+                let defaulted = service == "decision_model"
+                    && spec.default_model.is_some()
+                    && api_format.as_deref() == spec.default_model_format.as_deref();
+                if !defaulted {
+                    return Err(missing_required("model", "model is required"));
                 }
             }
             _ => {}
@@ -1202,7 +1200,7 @@ pub async fn probe_standard_dependency(st: &AppState, tenant: Uuid, service: &st
         Ok(t) => t,
         Err(_) => return ProbeOutcome::unreachable(),
     };
-    let plane = match crate::strata::plane_in(st, &mut *tx, tenant, svc).await {
+    let plane = match crate::strata::plane_in(st, &mut tx, tenant, svc).await {
         Ok(p) => p,
         Err(e) if e.code() == "unavailable" => return ProbeOutcome::unconfigured(),
         Err(_) => return ProbeOutcome::unreachable(),
