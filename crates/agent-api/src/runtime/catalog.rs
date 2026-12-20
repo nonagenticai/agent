@@ -309,13 +309,14 @@ pub fn level_wire(l: IdentityLevel) -> &'static str {
 }
 
 /// The keys of the static built-in table.
-pub const BUILTIN_KEYS: [&str; 6] = [
+pub const BUILTIN_KEYS: [&str; 7] = [
     "knowledge.search",
     "knowledge.answer",
     "rule.evaluate",
     "case.create{handover}",
     "case.create{complaint}",
     "surface.show",
+    "image.generate",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -434,6 +435,34 @@ pub fn builtin_defs() -> Vec<OpDef> {
             &["template", "params"],
             &["surface_id"],
             &["unknown_template", "invalid_input", "unsupported_channel"],
+        ),
+        // text-to-image through the conveyor's Jeveration action: stores the PNG as a conversation attachment and
+        // posts it as an agent message. `Public` (the visitor/operator may ask for an image); `W` because it spends
+        // and writes (attachment + message), keyed by the step's idempotency key so a retry never renders twice.
+        builtin(
+            "image.generate",
+            W,
+            Public,
+            Key,
+            true,
+            &["prompt", "seed"],
+            &[
+                "attachment",
+                "document",
+                "message_id",
+                "width",
+                "height",
+                "seed",
+                "elapsed_ms",
+            ],
+            &[
+                "invalid_input",
+                "image_throttled",
+                "image_unavailable",
+                "image_refused",
+                "image_unconfigured",
+                "conveyor_unconfigured",
+            ],
         ),
     ]
 }

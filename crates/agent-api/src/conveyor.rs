@@ -1,11 +1,17 @@
-//! The conveyor client and the `drawing.vectorise` built-in (the customer's image → SVG).
+//! The conveyor client and its built-ins: `drawing.vectorise` (the customer's image → SVG) and the Jeveration
+//! text-to-image action behind `image.generate`.
 //!
-//! Two conveyor actions, both `POST {CONVEYOR_URL}/api/actions/<action>/invocations`:
+//! Conveyor actions, all `POST {CONVEYOR_URL}/api/actions/<action>/invocations`:
 //! - `documents.create` `{"input": {"title", "content_type", "content_base64"}}` → `201 {"output": {"id": "<uuid>"}}`;
 //!   the uploaded image is kept as a conveyor document.
 //! - `media.generate_svg` `{"input": {"document": "<uuid>"}}` → `200 {"output": {"svg", "bytes", "seconds",
 //!   "document"}}`; it renders the document to SVG, taking about 85 s, and the host renders one document at a time,
 //!   so the action's timeout must exceed that ([`DEFAULT_TIMEOUT_SECS`]).
+//! - `media.jeveration_text_to_image` `{"input": {"prompt": "...", "seed"?: <int>}}` → `200 {"output": {"image_b64",
+//!   "width", "height", "seed", "elapsed_ms", "cuda", "document"}}`; the conveyor stores the 512×512 PNG as a tenant
+//!   document (`document.id`) and the bytes are fetched from `GET /api/documents/{id}/content`
+//!   ([`ConveyorClient::jeveration_text_to_image`]). The action's timeout is 120 s and the host is single-flight with
+//!   a 5 s cooldown; a host 429 arrives as `503 action-upstream-throttled` and is never auto-retried here.
 //!
 //! Auth is the run tenant's own conveyor licence bearer ([`crate::tenants::app_licence::App::Conveyor`], minted on
 //! demand, never stored) sent as `Authorization: Bearer` with `X-Tenant-Id: <tenant uuid>`, exactly the shape
@@ -46,6 +52,22 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const NO_CUSTOMER_IMAGE: &str = "no_customer_image";
 /// The refusal code when the image exceeds [`MAX_IMAGE_BYTES`].
 pub const IMAGE_TOO_LARGE: &str = "image_too_large";
+
+/// `media.jeveration_text_to_image`'s timeout: the conveyor action budgets 120 s (warm render ~0.15–1.3 s, a cold
+/// model load up to ~120 s) inside the host's 180 s bridge ceiling. Slightly above the action so the conveyor's own
+/// typed `504 action-timeout` reaches us instead of a client-side timeout.
+pub const JEVERATION_TIMEOUT: Duration = Duration::from_secs(130);
+/// The Jeveration host's prompt cap, in characters (the action's schema refuses a longer prompt).
+pub const PROMPT_MAX_CHARS: usize = 4000;
+/// The refusal code when the image host is busy or in its cooldown (`429`, or the conveyor's
+/// `503 action-upstream-throttled`): the caller may try again in a few seconds; nothing retries automatically.
+pub const IMAGE_THROTTLED: &str = "image_throttled";
+/// The refusal code when the image host is not configured for the tenant.
+pub const IMAGE_UNCONFIGURED: &str = "image_unconfigured";
+/// The refusal code when the image host refused the request.
+pub const IMAGE_REFUSED: &str = "image_refused";
+/// The refusal code when the image host could not be reached or answered with an error.
+pub const IMAGE_UNAVAILABLE: &str = "image_unavailable";
 
 /// The upstream name of the metrics and logs.
 const NAME: &str = "conveyor";
@@ -102,6 +124,24 @@ pub struct Vectorised {
     pub document: Uuid,
     pub bytes: u64,
     pub seconds: f64,
+}
+
+/// A Jeveration text-to-image render: the PNG bytes fetched from the conveyor document it was stored as, and the
+/// render metadata. The host's passthrough `image_b64` and `cuda` fields are never read or exposed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneratedImage {
+    /// The rendered PNG bytes (the conveyor document's content).
+    pub bytes: Vec<u8>,
+    /// The conveyor document the PNG was stored as.
+    pub document: Uuid,
+    /// The width the host reported (512 for Jeveration).
+    pub width: Option<u32>,
+    /// The height the host reported (512 for Jeveration).
+    pub height: Option<u32>,
+    /// The seed the host used.
+    pub seed: Option<u64>,
+    /// What the host measured for the render, in milliseconds.
+    pub elapsed_ms: Option<f64>,
 }
 
 /// The image to vectorise: its bytes and media type.
@@ -410,6 +450,228 @@ impl ConveyorClient {
             seconds: out.seconds,
         })
     }
+
+    /// `media.jeveration_text_to_image`: a prompt (1..=[`PROMPT_MAX_CHARS`] characters) and an optional seed. The
+    /// conveyor calls the tenant's Jeveration host, stores the 512×512 PNG as a tenant document and answers its id;
+    /// the bytes are then fetched from the conveyor's document route on the same tenant bearer. The action's
+    /// passthrough `image_b64` and `cuda` are never read or returned. A busy/cooldown host (`503
+    /// action-upstream-throttled`, or `429`) is [`IMAGE_THROTTLED`]; nothing is retried here.
+    pub async fn jeveration_text_to_image(
+        &self,
+        prompt: &str,
+        seed: Option<u64>,
+    ) -> ApiResult<GeneratedImage> {
+        let prompt = prompt.trim();
+        let chars = prompt.chars().count();
+        if chars == 0 || chars > PROMPT_MAX_CHARS {
+            return Err(ApiError::Unprocessable(
+                "invalid_input",
+                format!("the prompt must be 1 to {PROMPT_MAX_CHARS} characters"),
+            ));
+        }
+        // `seed` is omitted when absent: the action's schema refuses an unknown field, and `null` is not an integer.
+        let mut input = serde_json::Map::new();
+        input.insert("prompt".into(), Value::String(prompt.to_owned()));
+        if let Some(seed) = seed {
+            input.insert("seed".into(), json!(seed));
+        }
+        let body = json!({ "input": Value::Object(input) });
+        let req = self
+            .auth()
+            .apply(
+                self.http
+                    .post(self.url("/api/actions/media.jeveration_text_to_image/invocations")),
+            )
+            .timeout(JEVERATION_TIMEOUT)
+            .json(&body);
+        let resp = crate::observability::upstream_http(
+            NAME,
+            "media.jeveration_text_to_image".into(),
+            req.send(),
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                upstream = NAME,
+                timeout = e.is_timeout(),
+                connect = e.is_connect(),
+                "upstream unreachable"
+            );
+            ApiError::Unavailable(
+                IMAGE_UNAVAILABLE,
+                "The image service could not be reached. Please try again shortly.".into(),
+                None,
+            )
+        })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|_| {
+            ApiError::Unavailable(
+                IMAGE_UNAVAILABLE,
+                "The image service's answer could not be read. Please try again shortly.".into(),
+                None,
+            )
+        })?;
+        if !status.is_success() {
+            return Err(image_action_error(status.as_u16(), &bytes));
+        }
+        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            ApiError::BadGateway(
+                "conveyor_bad_answer",
+                "the conveyor's image answer was not JSON".into(),
+            )
+        })?;
+        let out = answer.get("output").ok_or_else(|| {
+            ApiError::BadGateway(
+                "conveyor_bad_answer",
+                "the conveyor's image answer carried no output".into(),
+            )
+        })?;
+        let document = out
+            .pointer("/document/id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| {
+                ApiError::BadGateway(
+                    "conveyor_bad_answer",
+                    "the conveyor's image answer carried no readable document id".into(),
+                )
+            })?;
+        let width = out
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let height = out
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let seed = out.get("seed").and_then(Value::as_u64);
+        let elapsed_ms = out.get("elapsed_ms").and_then(Value::as_f64);
+        // The rendered bytes: the tenant document the conveyor stored them as, read back on the same bearer.
+        let req = self
+            .auth()
+            .apply(
+                self.http
+                    .get(self.url(&format!("/api/documents/{document}/content"))),
+            )
+            .timeout(DOCUMENTS_TIMEOUT);
+        let resp =
+            crate::observability::upstream_http(NAME, "documents.content".into(), req.send())
+                .await
+                .map_err(|e| {
+                    tracing::warn!(
+                        upstream = NAME,
+                        timeout = e.is_timeout(),
+                        connect = e.is_connect(),
+                        "upstream unreachable"
+                    );
+                    ApiError::Unavailable(
+                        IMAGE_UNAVAILABLE,
+                        "The image service's document could not be read. Please try again shortly."
+                            .into(),
+                        None,
+                    )
+                })?;
+        let status = resp.status();
+        if !status.is_success() {
+            tracing::warn!(status = status.as_u16(), "conveyor_document_fetch_refused");
+            return Err(match status.as_u16() {
+                404 => ApiError::BadGateway(
+                    "conveyor_bad_answer",
+                    "the conveyor's stored image document was not found".into(),
+                ),
+                503 => ApiError::Unavailable(
+                    IMAGE_UNAVAILABLE,
+                    "The image service is temporarily unavailable. Please try again shortly."
+                        .into(),
+                    None,
+                ),
+                s => ApiError::BadGateway(
+                    "conveyor_refused",
+                    format!("the conveyor refused the image document read (HTTP {s})"),
+                ),
+            });
+        }
+        let bytes = resp.bytes().await.map_err(|_| {
+            ApiError::Unavailable(
+                IMAGE_UNAVAILABLE,
+                "The image service's document could not be read. Please try again shortly.".into(),
+                None,
+            )
+        })?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(ApiError::TooLarge(
+                IMAGE_TOO_LARGE,
+                format!(
+                    "the image is {} bytes; at most {MAX_IMAGE_BYTES} are accepted",
+                    bytes.len()
+                ),
+            ));
+        }
+        Ok(GeneratedImage {
+            bytes: bytes.to_vec(),
+            document,
+            width,
+            height,
+            seed,
+            elapsed_ms,
+        })
+    }
+}
+
+/// A non-2xx conveyor action answer as the image op's coded refusal. The conveyor answers RFC 9457 problem JSON
+/// (`type` is the code, `detail` the message); the older `{error: {code, message}}` shape is read too. The
+/// upstream's own body is never echoed. A busy/cooldown host (`503 action-upstream-throttled`, `429`) is
+/// [`IMAGE_THROTTLED`], a retryable refusal the caller may repeat after a few seconds; nothing retries it here.
+fn image_action_error(status: u16, body: &[u8]) -> ApiError {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let code = v
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| v.pointer("/error/code").and_then(Value::as_str))
+        .unwrap_or("");
+    tracing::warn!(status, code, "conveyor_image_action_refused");
+    match (status, code) {
+        (503, "action-upstream-throttled") | (429, _) => ApiError::Unavailable(
+            IMAGE_THROTTLED,
+            "The image service is busy right now. Please try again in a few seconds.".into(),
+            None,
+        ),
+        (503, "action-service-unconfigured") | (_, "service_unconfigured") => {
+            ApiError::Unavailable(
+                IMAGE_UNCONFIGURED,
+                "The image service is not configured for this workspace.".into(),
+                None,
+            )
+        }
+        (503, "action-circuit-open") | (502, _) | (503, _) | (504, _) => ApiError::Unavailable(
+            IMAGE_UNAVAILABLE,
+            "The image service is temporarily unavailable. Please try again shortly.".into(),
+            None,
+        ),
+        (422, "action-external-refused") => ApiError::BadGateway(
+            IMAGE_REFUSED,
+            "The image service refused the request.".into(),
+        ),
+        (422, "action-invalid-input") => {
+            ApiError::Unprocessable("invalid_input", "the image request is not valid".into())
+        }
+        (401 | 403, _) => ApiError::Unavailable(
+            "conveyor_refused",
+            "The conveyor refused this workspace's licence.".into(),
+            None,
+        ),
+        _ => ApiError::BadGateway(
+            "conveyor_action_refused",
+            format!(
+                "the conveyor refused the image action (HTTP {status}{})",
+                if code.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {code}")
+                }
+            ),
+        ),
+    }
 }
 
 /// The per-tenant licence bearer artifact_service accepts, minted on demand: [`App::Agent`] is the bearer the
@@ -636,5 +898,267 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), "conveyor_refused");
+    }
+
+    // ---- media.jeveration_text_to_image --------------------------------------------------------------------------
+
+    const JEVERATION_ACTION: &str = "/api/actions/media.jeveration_text_to_image/invocations";
+
+    async fn serve(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// The action's answer. `image_b64` is deliberately NOT base64: the client must read the stored document's
+    /// bytes, never the passthrough field; `cuda` is host detail the client must ignore.
+    fn jeveration_output() -> Value {
+        json!({"output": {
+            "image_b64": "!!not-base64!!",
+            "width": 512, "height": 512, "seed": 42, "elapsed_ms": 145.6,
+            "cuda": {"allocated": 123},
+            "document": {"id": DOC.to_string(), "kind": "document", "title": "Generated image"}
+        }})
+    }
+
+    async fn jeveration_action(
+        State(log): State<Log>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (axum::http::StatusCode, Json<Value>) {
+        record(&log, &headers, body);
+        (axum::http::StatusCode::OK, Json(jeveration_output()))
+    }
+
+    async fn jeveration_document(
+        State(log): State<Log>,
+        headers: HeaderMap,
+        axum::extract::Path(id): axum::extract::Path<String>,
+    ) -> ([(axum::http::header::HeaderName, &'static str); 1], Vec<u8>) {
+        record(&log, &headers, json!({"document": id}));
+        (
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            b"\x89PNG-render".to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn jeveration_calls_the_action_then_reads_the_stored_document() {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(JEVERATION_ACTION, post(jeveration_action))
+            .route(
+                "/api/documents/{id}/content",
+                axum::routing::get(jeveration_document),
+            )
+            .with_state(log.clone());
+        let base = serve(app).await;
+        let out = client(base)
+            .jeveration_text_to_image("  a red fox  ", Some(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.bytes, b"\x89PNG-render",
+            "the document's bytes, not image_b64"
+        );
+        assert_eq!(out.document, DOC);
+        assert_eq!((out.width, out.height), (Some(512), Some(512)));
+        assert_eq!(out.seed, Some(42));
+        assert_eq!(out.elapsed_ms, Some(145.6));
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            2,
+            "one action invocation and one document read"
+        );
+        for c in &calls {
+            assert_eq!(c.auth.as_deref(), Some("Bearer test-token"));
+            assert_eq!(c.tenant.as_deref(), Some(&TENANT.to_string()[..]));
+        }
+        assert_eq!(
+            calls[0].body,
+            json!({"input": {"prompt": "a red fox", "seed": 42}}),
+            "the action gets the trimmed prompt and the seed only"
+        );
+        assert_eq!(calls[1].body, json!({"document": DOC.to_string()}));
+    }
+
+    #[tokio::test]
+    async fn jeveration_omits_an_absent_seed() {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(JEVERATION_ACTION, post(jeveration_action))
+            .route(
+                "/api/documents/{id}/content",
+                axum::routing::get(jeveration_document),
+            )
+            .with_state(log.clone());
+        let base = serve(app).await;
+        let out = client(base)
+            .jeveration_text_to_image("a red fox", None)
+            .await
+            .unwrap();
+        assert_eq!(out.bytes, b"\x89PNG-render");
+        assert_eq!(
+            log.lock().unwrap()[0].body,
+            json!({"input": {"prompt": "a red fox"}}),
+            "no seed field when none was given"
+        );
+    }
+
+    #[tokio::test]
+    async fn jeveration_refuses_a_bad_prompt_without_a_call() {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(JEVERATION_ACTION, post(jeveration_action))
+            .with_state(log.clone());
+        let base = serve(app).await;
+        let e = client(base.clone())
+            .jeveration_text_to_image("   ", None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "invalid_input");
+        let too_long = "a".repeat(PROMPT_MAX_CHARS + 1);
+        let e = client(base)
+            .jeveration_text_to_image(&too_long, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "invalid_input");
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "no call for an invalid prompt"
+        );
+        // the cap itself is accepted (the action's schema enforces the same bound)
+        let log2: Log = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(JEVERATION_ACTION, post(jeveration_action))
+            .route(
+                "/api/documents/{id}/content",
+                axum::routing::get(jeveration_document),
+            )
+            .with_state(log2.clone());
+        let base = serve(app).await;
+        client(base)
+            .jeveration_text_to_image(&"a".repeat(PROMPT_MAX_CHARS), None)
+            .await
+            .unwrap();
+        assert_eq!(log2.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn jeveration_throttled_is_a_clear_retryable_refusal_without_retry() {
+        for (status, body) in [
+            (
+                503u16,
+                json!({"type": "action-upstream-throttled", "title": "Service Unavailable",
+                       "status": 503, "detail": "jeveration is throttled with 429"}),
+            ),
+            (
+                429,
+                json!({"type": "usage_quota_exceeded", "detail": "cap reached"}),
+            ),
+        ] {
+            let hits = Arc::new(Mutex::new(0usize));
+            let h = hits.clone();
+            let st = axum::http::StatusCode::from_u16(status).unwrap();
+            let app = Router::new().route(
+                JEVERATION_ACTION,
+                post(move || {
+                    let h = h.clone();
+                    let body = body.clone();
+                    async move {
+                        *h.lock().unwrap() += 1;
+                        (st, Json(body))
+                    }
+                }),
+            );
+            let base = serve(app).await;
+            let e = client(base)
+                .jeveration_text_to_image("a red fox", None)
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), IMAGE_THROTTLED);
+            let (s, code) = e.status_and_code();
+            assert_eq!((s.as_u16(), code), (503, IMAGE_THROTTLED));
+            assert!(e.to_string().contains("try again"), "{e}");
+            assert_eq!(*hits.lock().unwrap(), 1, "no automatic retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn jeveration_other_failures_map_cleanly() {
+        for (status, body, code) in [
+            (
+                422,
+                json!({"type": "action-external-refused", "detail": "jeveration refused the call with 401"}),
+                IMAGE_REFUSED,
+            ),
+            (
+                503,
+                json!({"type": "action-service-unconfigured", "detail": "no endpoint"}),
+                IMAGE_UNCONFIGURED,
+            ),
+            (
+                502,
+                json!({"type": "action-upstream-failed", "detail": "jeveration answered 500"}),
+                IMAGE_UNAVAILABLE,
+            ),
+            (
+                504,
+                json!({"type": "action-timeout", "detail": "timed out"}),
+                IMAGE_UNAVAILABLE,
+            ),
+            (
+                422,
+                json!({"type": "action-invalid-input", "detail": "schema"}),
+                "invalid_input",
+            ),
+        ] {
+            let st = axum::http::StatusCode::from_u16(status).unwrap();
+            let app = Router::new().route(
+                JEVERATION_ACTION,
+                post(move || {
+                    let body = body.clone();
+                    async move { (st, Json(body)) }
+                }),
+            );
+            let base = serve(app).await;
+            let e = client(base)
+                .jeveration_text_to_image("a red fox", None)
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), code, "HTTP {status}: {e}");
+            assert!(
+                !e.to_string().contains("no endpoint") && !e.to_string().contains("schema"),
+                "the upstream detail is not echoed: {e}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn jeveration_document_fetch_failures_are_coded() {
+        for (status, code) in [
+            (404u16, "conveyor_bad_answer"),
+            (503, IMAGE_UNAVAILABLE),
+            (403, "conveyor_refused"),
+        ] {
+            let st = axum::http::StatusCode::from_u16(status).unwrap();
+            let app = Router::new()
+                .route(
+                    JEVERATION_ACTION,
+                    post(|| async { (axum::http::StatusCode::OK, Json(jeveration_output())) }),
+                )
+                .route(
+                    "/api/documents/{id}/content",
+                    axum::routing::get(move || async move { st }),
+                );
+            let base = serve(app).await;
+            let e = client(base)
+                .jeveration_text_to_image("a red fox", Some(1))
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), code, "document read HTTP {status}: {e}");
+        }
     }
 }

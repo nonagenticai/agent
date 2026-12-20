@@ -267,7 +267,11 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "connector_template", "", "SELECT"),
     ("table", "connector_template_op", "", "SELECT"),
     ("table", "conversation", "", "SELECT"),
+    // 0295 (image.generate): the runner stores an agent-generated image as a conversation attachment
+    ("table", "conversation_attachment", "", "INSERT"),
     ("table", "conversation_attachment", "", "SELECT"),
+    ("column", "conversation_attachment", "message_id", "UPDATE"),
+    ("column", "conversation_attachment", "deleted_at", "UPDATE"),
     ("table", "conversation_control", "", "SELECT"),
     ("table", "conversation_message", "", "INSERT"),
     ("table", "conversation_message", "", "SELECT"),
@@ -398,6 +402,11 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
 /// The SECURITY DEFINER functions `agent_runtime` may execute (explicitly or through PUBLIC): exactly these.
 const DEFINERS: &[&str] = &[
     "agent_all_scopes()",
+    // 0295 (image.generate): the attachment store's upload-intent and tombstone outbox functions
+    "agent_attachment_intent_open(uuid,uuid)",
+    "agent_attachment_intent_close(uuid,uuid)",
+    "agent_attachment_intent_discard(uuid,uuid)",
+    "agent_attachment_tombstone_queue(uuid,uuid)",
     "agent_licence_attribution(text)",
     // 0240: the MCP task poller leases due tasks across tenants (returns only tenant, job and task id)
     "agent_mcp_task_claim(integer,integer)",

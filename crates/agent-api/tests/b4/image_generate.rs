@@ -1,0 +1,475 @@
+//! `image.generate`: text-to-image through the conveyor's `media.jeveration_text_to_image` action, stored as a
+//! conversation attachment linked to an agent message.
+//!
+//! A local stub conveyor answers the action and serves the stored document's bytes; its passthrough `image_b64` is
+//! deliberately not base64, so only the document read can succeed. The in-process artifact fake receives the PNG on
+//! the tenant's minted `agent` licence (pinned). The runner runs on `agent_runtime` (the real grants of 0295): the
+//! attachment row, the linked agent message and the web chat customer stream frame are all asserted.
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_api::conversations::store as conv_store;
+use agent_api::runtime::design::DesignCache;
+use agent_api::runtime::domain::{OpCall, OpState, call_id};
+use agent_api::runtime::runner::Runner;
+use agent_api::runtime::{Env, Scope};
+use axum::extract::{Path as AxPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use image::{DynamicImage, ImageFormat, RgbImage};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::common::{self, artifacts_fake, minter, runtime_pool};
+use crate::redis_env as r;
+
+const CONVEYOR_TOKEN: &str = "conveyor-token-image-gen";
+const AGENT_TOKEN: &str = "agent-token-image-gen";
+const PROMPT: &str = "a red fox in snow";
+
+/// A small valid PNG (the attachment validator re-encodes it; dimensions are the stored ones).
+fn png() -> Vec<u8> {
+    let img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 8, |x, y| {
+        image::Rgb([(x * 30) as u8, (y * 30) as u8, 128])
+    }));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Ok,
+    Throttled,
+}
+
+#[derive(Clone, Debug)]
+struct Call {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    tenant: Option<String>,
+    body: Value,
+}
+
+#[derive(Clone)]
+struct Stub {
+    url: String,
+    calls: Arc<Mutex<Vec<Call>>>,
+    mode: Arc<Mutex<Mode>>,
+}
+
+impl Stub {
+    fn record(&self, method: &str, path: &str, headers: &HeaderMap, body: Value) {
+        let h = |k: &str| {
+            headers
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        self.calls.lock().unwrap().push(Call {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            auth: h("authorization"),
+            tenant: h("x-tenant-id"),
+            body,
+        });
+    }
+}
+
+async fn action(
+    State(st): State<Stub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    st.record(
+        "POST",
+        "/api/actions/media.jeveration_text_to_image/invocations",
+        &headers,
+        body.clone(),
+    );
+    if *st.mode.lock().unwrap() == Mode::Throttled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "type": "action-upstream-throttled", "title": "Service Unavailable",
+                "status": 503, "detail": "jeveration is throttled with 429"
+            })),
+        );
+    }
+    let seed = body["input"]["seed"].as_u64().unwrap_or(99);
+    // `image_b64` is not base64 on purpose: the client must read the stored document, not the passthrough field.
+    (
+        StatusCode::OK,
+        Json(json!({"output": {
+            "image_b64": "!!not-base64!!",
+            "width": 512, "height": 512, "seed": seed, "elapsed_ms": 145.6,
+            "cuda": {"allocated": 123},
+            "document": {"id": DOC.to_string(), "kind": "document", "title": "Generated image"}
+        }})),
+    )
+}
+
+async fn document(
+    State(st): State<Stub>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> impl axum::response::IntoResponse {
+    st.record(
+        "GET",
+        &format!("/api/documents/{id}/content"),
+        &headers,
+        json!({"document": id}),
+    );
+    ([(axum::http::header::CONTENT_TYPE, "image/png")], png())
+}
+
+const DOC: Uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_00aa_bbcc_ddee);
+
+async fn conveyor(mode: Mode) -> Stub {
+    let st = Stub {
+        url: String::new(),
+        calls: Arc::new(Mutex::new(Vec::new())),
+        mode: Arc::new(Mutex::new(mode)),
+    };
+    let app = Router::new()
+        .route(
+            "/api/actions/media.jeveration_text_to_image/invocations",
+            post(action),
+        )
+        .route("/api/documents/{id}/content", get(document))
+        .with_state(st.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    Stub {
+        url: format!("http://{addr}"),
+        ..st
+    }
+}
+
+struct World {
+    e: common::TestEnv,
+    artifacts: artifacts_fake::Artifacts,
+    conveyor: Stub,
+    tenant: Uuid,
+    job_id: Uuid,
+    job_key: String,
+    conv: String,
+    msg: String,
+    rt: PgPool,
+    root: agent_api::runtime::Bus,
+}
+
+async fn world(test: &str, mode: Mode) -> World {
+    let conveyor = conveyor(mode).await;
+    let artifacts = artifacts_fake::artifacts().await;
+    let e = common::env_with(|v| {
+        v.insert("ARTIFACTS_URL".into(), artifacts.url.clone());
+        v.insert("CONVEYOR_URL".into(), conveyor.url.clone());
+        v.insert("CONVEYOR_TIMEOUT_SECS".into(), "30".into());
+    })
+    .await;
+    let f = crate::b4::support::new_job(&e).await;
+    crate::b4::support::route_prod(&e, &f).await;
+    crate::b4::support::route_test(&e, &f).await;
+    let (t, job_id, job_key) = (f.tenant, f.job.job_id, f.job.job_key.clone());
+    minter::grant_shared(t, "conveyor", CONVEYOR_TOKEN);
+    minter::grant_shared(t, "agent", AGENT_TOKEN);
+    artifacts.pin(t, AGENT_TOKEN);
+    let case = "CS-1";
+    let conv = format!("conv-{case}");
+    sqlx::query(
+        "INSERT INTO conversation (tenant_id, job_id, conversation_id, env, channel, customer_id) \
+         VALUES ($1, $2, $3, 'test', 'web_chat', 'C-1')",
+    )
+    .bind(t)
+    .bind(job_id)
+    .bind(&conv)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_conversation_refs \
+            (tenant_id, job_id, conversation_id, side, item_id, channel, external_id, route, updated_at) \
+         VALUES ($1, $2, $3, 'customer', NULL, 'web_chat', 'wc-1', '{}'::jsonb, now())",
+    )
+    .bind(t)
+    .bind(job_id)
+    .bind(&conv)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let msg: String = sqlx::query_scalar(
+        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, role, text, case_id, at_ms) \
+         VALUES ($1, $2, $3, 'customer', 'draw me a fox', $4, 1) RETURNING message_id::text",
+    )
+    .bind(t)
+    .bind(job_id)
+    .bind(&conv)
+    .bind(case)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let rev: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, release_id, draft_rev, \
+                                 qualified_release_id, qualified_draft_rev, status) \
+         VALUES ($1, $2, $3, $4, 'web_chat', 'test', NULL, $5, NULL, $5, 'open')",
+    )
+    .bind(t)
+    .bind(job_id)
+    .bind(case)
+    .bind(&conv)
+    .bind(rev)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let rt = runtime_pool(&e.owner).await;
+    let root = r::root(test).await;
+    World {
+        e,
+        artifacts,
+        conveyor,
+        tenant: t,
+        job_id,
+        job_key,
+        conv,
+        msg,
+        rt,
+        root,
+    }
+}
+
+/// The runner on the runtime pool with Redis off (so the web chat publish lands in the local hub the test
+/// subscribes to; a test runs no Redis→hub bridge).
+fn runner(
+    w: &World,
+) -> (
+    Runner,
+    tokio::sync::broadcast::Receiver<agent_api::conversations::hub::Frame>,
+) {
+    let mut st = w.e.state.clone();
+    st.db = w.rt.clone();
+    st.redis = None;
+    let rx = st.events.subscribe();
+    let scope = Scope::new(w.tenant, w.job_key.clone(), Env::Test).unwrap();
+    let rn = Runner::new(w.root.scoped(&scope), st, Arc::new(DesignCache::default()))
+        .unwrap()
+        .with_consumer("image-test")
+        .with_consume(r::fast());
+    (rn, rx)
+}
+
+fn op_call(w: &World, step: &str, input: Value) -> OpCall {
+    serde_json::from_value(json!({
+        "call_id": call_id("CS-1", 0, step, 1),
+        "case_id": "CS-1", "conversation_id": w.conv, "phase": 0, "step": step, "attempt": 1,
+        "agent_role": "assistant", "operation": "image.generate", "variant": null,
+        "input": input, "idempotency_key": format!("CS-1:0:{step}"), "env": Env::Test,
+        "release_id": null, "draft_rev": null, "confirm_ref": w.msg, "initiator": "assistant@test",
+        "identity_level": 0, "deadline_ms": 0
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn image_generate_stores_an_attachment_and_returns_metadata_only() {
+    let w = world("image-generate-ok", Mode::Ok).await;
+    let (rn, mut rx) = runner(&w);
+    let res = rn
+        .handle(&op_call(&w, "draw", json!({"prompt": PROMPT, "seed": 7})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Ok, "{res:?}");
+    let out = res.output.as_ref().expect("the ok output");
+    let att = &out["attachment"];
+    let att_id = Uuid::parse_str(att["id"].as_str().expect("attachment id")).unwrap();
+    assert_eq!(att["media_type"], json!("image/png"));
+    assert_eq!(att["display_name"], json!("generated.png"));
+    let msg_id = out["message_id"].as_str().expect("message id").to_string();
+    assert_eq!(out["document"], json!(DOC.to_string()));
+    assert_eq!(out["seed"], json!(7));
+    assert_eq!(
+        out["width"],
+        json!(8),
+        "the stored (re-encoded) image dimensions"
+    );
+    assert_eq!(out["height"], json!(8));
+    assert_eq!(out["elapsed_ms"], json!(145.6));
+    // The model's view never carries the image bytes, the passthrough base64 or the host's cuda detail.
+    let rendered = serde_json::to_string(out).unwrap();
+    assert!(!rendered.contains("image_b64"), "{rendered}");
+    assert!(!rendered.contains("cuda"), "{rendered}");
+    assert!(
+        !rendered.contains(&base64::engine::general_purpose::STANDARD.encode(png())),
+        "no image bytes in the operation output"
+    );
+    assert!(rendered.len() < 2000, "metadata only: {rendered}");
+    // One action call and one document read, on the tenant's conveyor licence, no retry.
+    let calls = w.conveyor.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for c in &calls {
+        assert_eq!(
+            c.auth.as_deref(),
+            Some(format!("Bearer {CONVEYOR_TOKEN}").as_str())
+        );
+        assert_eq!(c.tenant.as_deref(), Some(w.tenant.to_string().as_str()));
+    }
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(
+        calls[0].body,
+        json!({"input": {"prompt": PROMPT, "seed": 7}})
+    );
+    assert_eq!(calls[1].method, "GET");
+    assert_eq!(calls[1].path, format!("/api/documents/{DOC}/content"));
+    // The attachment row (direction agent, created_by agent) is linked to the stored agent message.
+    let row: (String, String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT direction, created_by, media_type, display_name, message_id::text \
+           FROM conversation_attachment WHERE id = $1",
+    )
+    .bind(att_id)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            "agent".into(),
+            "agent".into(),
+            "image/png".into(),
+            "generated.png".into(),
+            Some(msg_id.clone())
+        )
+    );
+    let m: (String, String, String, String) = sqlx::query_as(
+        "SELECT role, author, text, case_id FROM conversation_message WHERE message_id = $1",
+    )
+    .bind(Uuid::parse_str(&msg_id).unwrap())
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        m,
+        ("agent".into(), "agent".into(), String::new(), "CS-1".into())
+    );
+    // artifact_service received the PNG on the tenant's minted agent licence (the fake pins it).
+    let ups = w.artifacts.uploads();
+    assert_eq!(ups.len(), 1);
+    assert_eq!(ups[0].content_type, "image/png");
+    assert_eq!(ups[0].visibility, "user");
+    assert_eq!(ups[0].tags, format!("conversation_attachment,att:{att_id}"));
+    assert!(ups[0].bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    assert_eq!(w.artifacts.bad_auth.load(Ordering::SeqCst), 0);
+    // The customer-facing transcript read carries the attachment ref (what web chat history serves).
+    let views = {
+        let mut tx = conv_store::begin_job(&w.e.owner, w.tenant, w.job_id)
+            .await
+            .unwrap();
+        let views = conv_store::last_views(&mut tx, &w.conv, 20).await.unwrap();
+        tx.commit().await.unwrap();
+        views
+    };
+    let view = views
+        .iter()
+        .map(|(v, _, _)| v)
+        .find(|v| v.message_id.to_string() == msg_id)
+        .expect("the image message in the transcript");
+    assert_eq!(view.attachments.len(), 1);
+    assert_eq!(view.attachments[0].id, att_id);
+    // The web chat customer stream received the frame with the attachment ref (empty text).
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a frame is published")
+        .expect("the hub is live");
+    assert_eq!(frame.event, "webchat");
+    assert_eq!(frame.conversation_id.as_deref(), Some(w.conv.as_str()));
+    assert_eq!(frame.data["kind"], json!("text"));
+    assert_eq!(frame.data["text"], json!(""));
+    assert_eq!(
+        frame.data["attachments"][0]["id"],
+        json!(att_id.to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_throttled_host_is_a_clear_retryable_refusal_and_stores_nothing() {
+    let w = world("image-generate-throttled", Mode::Throttled).await;
+    let (rn, mut rx) = runner(&w);
+    let res = rn
+        .handle(&op_call(&w, "draw", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error, "{res:?}");
+    assert_eq!(res.outcome_code.as_deref(), Some("image_throttled"));
+    assert!(!res.retryable, "no automatic retry of a throttled render");
+    assert_eq!(res.output, None);
+    assert_eq!(
+        w.conveyor.calls.lock().unwrap().len(),
+        1,
+        "one request, no retry"
+    );
+    assert!(w.artifacts.uploads().is_empty());
+    let attachments: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_attachment")
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(attachments, 0);
+    let messages: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_message WHERE role = 'agent'")
+            .fetch_one(&w.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(messages, 0);
+    let detail: Option<String> =
+        sqlx::query_scalar("SELECT detail FROM operation_call WHERE operation = 'image.generate'")
+            .fetch_one(&w.e.owner)
+            .await
+            .unwrap();
+    let detail = detail.expect("the refusal detail");
+    assert!(
+        detail.contains("try again"),
+        "a clear retryable message: {detail}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "nothing is published for a refused render"
+    );
+}
+
+#[tokio::test]
+async fn bad_input_is_refused_before_any_conveyor_call() {
+    let w = world("image-generate-input", Mode::Ok).await;
+    let (rn, _rx) = runner(&w);
+    let too_long = "a".repeat(4001);
+    let res = rn
+        .handle(&op_call(&w, "long", json!({"prompt": too_long})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error);
+    assert_eq!(res.outcome_code.as_deref(), Some("invalid_input"));
+    let res = rn
+        .handle(&op_call(&w, "seed", json!({"prompt": PROMPT, "seed": -3})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error);
+    assert_eq!(res.outcome_code.as_deref(), Some("invalid_input"));
+    let res = rn
+        .handle(&op_call(&w, "empty", json!({"prompt": "   "})))
+        .await
+        .unwrap();
+    assert_eq!(res.outcome_code.as_deref(), Some("invalid_input"));
+    assert!(
+        w.conveyor.calls.lock().unwrap().is_empty(),
+        "no conveyor call for invalid input"
+    );
+    assert!(w.artifacts.uploads().is_empty());
+}

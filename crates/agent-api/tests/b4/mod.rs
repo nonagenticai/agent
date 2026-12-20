@@ -34,6 +34,7 @@ mod gate_causes;
 mod handover;
 mod hours;
 mod identity_born;
+mod image_generate;
 mod inbox;
 mod inbox_requeue;
 mod interaction;

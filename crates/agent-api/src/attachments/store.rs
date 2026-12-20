@@ -40,6 +40,8 @@ pub const DEFAULT_QUOTA_BYTES: i64 = 1024 * 1024 * 1024;
 pub enum Direction {
     Staff,
     Customer,
+    /// An image the agent generated and sent in the conversation (`image.generate`, migration 0295).
+    Agent,
 }
 
 impl Direction {
@@ -47,6 +49,7 @@ impl Direction {
         match self {
             Direction::Staff => "staff",
             Direction::Customer => "customer",
+            Direction::Agent => "agent",
         }
     }
 }
@@ -56,7 +59,7 @@ impl Direction {
 pub struct NewAttachment<'a> {
     pub conversation_id: &'a str,
     pub direction: Direction,
-    /// The staff member's sub, or `customer` (the CHECK demands it for a customer upload).
+    /// The staff member's sub, `customer`, or `agent` (the CHECK demands it for `customer` and `agent` uploads).
     pub created_by: &'a str,
     pub accepted: &'a Accepted,
 }
@@ -193,6 +196,135 @@ impl PgAttachmentStore {
     pub async fn abandon(&self, tenant: Uuid, artifact_id: Uuid) {
         self.artifacts.abandon(tenant, artifact_id).await;
     }
+
+    /// Store `new` on an explicit `lic` (not the tenant's stored licence): the runner's `agent_runtime` role cannot
+    /// open `tenants.licence_token_encrypted`, so it presents a per-tenant minted bearer (crate::conveyor). Same
+    /// quota, upload intent, artifact upload, row insert and cleanup as [`AttachmentStore::put`].
+    pub async fn put_with(
+        &self,
+        conn: &mut PgConnection,
+        lic: &Licence,
+        new: NewAttachment<'_>,
+    ) -> ApiResult<AttachmentMeta> {
+        let a = new.accepted;
+        let size = i32::try_from(a.bytes.len()).map_err(|_| {
+            ApiError::TooLarge("attachment_too_large", "the attachment is too large".into())
+        })?;
+        // serialise this tenant's uploads for the rest of the transaction, then read the live total
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('attachment_quota:' || app_current_tenant()::text, 0))")
+            .execute(&mut *conn)
+            .await?;
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(byte_size), 0)::bigint FROM conversation_attachment \
+             WHERE tenant_id = app_current_tenant() AND deleted_at IS NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        // the tenant's own quota (0224, set by a platform super_admin) over the platform default
+        let quota = tenant_quota(&mut *conn, self.quota_bytes).await?;
+        if used.saturating_add(i64::from(size)) > quota {
+            metrics::counter!("agent_attachments_refused_total", "reason" => reason::QUOTA)
+                .increment(1);
+            return Err(ApiError::TooLarge(
+                "attachment_quota",
+                "the attachment storage of this workspace is full".into(),
+            ));
+        }
+        let id = Uuid::new_v4();
+        // commit the intent first (own transaction, 0223): a process that dies after the upload and before the row
+        // leaves it behind, and the sweep finds the artifact by its `att:<id>` tag
+        self.artifacts.open_intent(lic.tenant, id).await?;
+        let artifact = match self.artifacts.upload(lic, id, a).await {
+            Ok(artifact) => artifact,
+            Err(f) => {
+                // a conviction or a scanner outage stored nothing; any other failure may have (a lost answer), so
+                // the intent stays and the sweep looks
+                if f != Fail::Storage {
+                    self.artifacts.discard_intent(lic.tenant, id).await;
+                }
+                return Err(refused(f));
+            }
+        };
+        let digest = Sha256::digest(&a.bytes);
+        // the insert runs in a savepoint: a failure leaves the caller's transaction usable
+        let mut sp = (&mut *conn).begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO conversation_attachment \
+                (id, conversation_id, direction, media_type, byte_size, sha256, display_name, artifact_id, width, \
+                 height, created_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             RETURNING id, artifact_id, conversation_id, message_id, direction, media_type, byte_size, display_name, \
+                       width, height, created_by, created_at",
+        )
+        .bind(id)
+        .bind(new.conversation_id)
+        .bind(new.direction.as_str())
+        .bind(a.media_type)
+        .bind(size)
+        .bind(digest.as_slice())
+        .bind(&a.display_name)
+        .bind(artifact)
+        .bind(a.width.and_then(|w| i32::try_from(w).ok()))
+        .bind(a.height.and_then(|h| i32::try_from(h).ok()))
+        .bind(new.created_by)
+        .fetch_one(&mut *sp)
+        .await;
+        match inserted {
+            Ok(row) => {
+                // the intent goes in the same transaction as the row: both commit, or neither does (then the intent
+                // stays for the sweep). false = the sweep claimed it meanwhile and may delete the bytes: keep no row.
+                let closed: Result<bool, sqlx::Error> =
+                    sqlx::query_scalar("SELECT agent_attachment_intent_close($1, $2)")
+                        .bind(lic.tenant)
+                        .bind(id)
+                        .fetch_one(&mut *sp)
+                        .await;
+                match closed {
+                    Ok(true) => {
+                        if let Err(e) = sp.commit().await {
+                            self.artifacts.abandon_on(lic, artifact).await;
+                            self.artifacts.discard_intent(lic.tenant, id).await;
+                            return Err(e.into());
+                        }
+                        Ok(meta_of(&row)?)
+                    }
+                    Ok(false) => {
+                        let _ = sp.rollback().await;
+                        self.artifacts.abandon_on(lic, artifact).await;
+                        self.artifacts.discard_intent(lic.tenant, id).await;
+                        Err(refused(Fail::Storage))
+                    }
+                    Err(e) => {
+                        let _ = sp.rollback().await;
+                        self.artifacts.abandon_on(lic, artifact).await;
+                        self.artifacts.discard_intent(lic.tenant, id).await;
+                        Err(e.into())
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = sp.rollback().await;
+                // the bytes are stored and no row names them: delete them now, else queue the tombstone
+                self.artifacts.abandon_on(lic, artifact).await;
+                self.artifacts.discard_intent(lic.tenant, id).await;
+                match e {
+                    // an unknown (or other job's) conversation violates the FK: the uniform 404
+                    sqlx::Error::Database(d)
+                        if d.constraint() == Some("conversation_attachment_conversation") =>
+                    {
+                        Err(not_found())
+                    }
+                    e => Err(e.into()),
+                }
+            }
+        }
+    }
+
+    /// [`abandon_upload`](Self::abandon) on an explicit licence.
+    pub async fn abandon_upload_with(&self, lic: &Licence, att: Uuid, artifact_id: Uuid) {
+        self.artifacts.abandon_on(lic, artifact_id).await;
+        self.artifacts.discard_intent(lic.tenant, att).await;
+    }
 }
 
 /// The error of a [`Fail`]: 422 for a convicted file, 503 for everything the caller may retry.
@@ -237,11 +369,11 @@ fn meta_of(row: &sqlx::postgres::PgRow) -> Result<AttachmentMeta, sqlx::Error> {
         artifact_id: row.try_get("artifact_id")?,
         conversation_id: row.try_get("conversation_id")?,
         message_id: row.try_get("message_id")?,
-        // the CHECK allows exactly these two
-        direction: if direction == "customer" {
-            Direction::Customer
-        } else {
-            Direction::Staff
+        // the CHECK allows exactly these three (0295 adds `agent`)
+        direction: match direction.as_str() {
+            "customer" => Direction::Customer,
+            "agent" => Direction::Agent,
+            _ => Direction::Staff,
         },
         media_type: row.try_get("media_type")?,
         byte_size: row.try_get("byte_size")?,
@@ -314,126 +446,11 @@ impl AttachmentStore for PgAttachmentStore {
         conn: &mut PgConnection,
         new: NewAttachment<'_>,
     ) -> ApiResult<AttachmentMeta> {
-        let a = new.accepted;
-        let size = i32::try_from(a.bytes.len()).map_err(|_| {
-            ApiError::TooLarge("attachment_too_large", "the attachment is too large".into())
-        })?;
-        // serialise this tenant's uploads for the rest of the transaction, then read the live total
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('attachment_quota:' || app_current_tenant()::text, 0))")
-            .execute(&mut *conn)
-            .await?;
-        let used: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(sum(byte_size), 0)::bigint FROM conversation_attachment \
-             WHERE tenant_id = app_current_tenant() AND deleted_at IS NULL",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        // the tenant's own quota (0224, set by a platform super_admin) over the platform default
-        let quota = tenant_quota(&mut *conn, self.quota_bytes).await?;
-        if used.saturating_add(i64::from(size)) > quota {
-            metrics::counter!("agent_attachments_refused_total", "reason" => reason::QUOTA)
-                .increment(1);
-            return Err(ApiError::TooLarge(
-                "attachment_quota",
-                "the attachment storage of this workspace is full".into(),
-            ));
-        }
         // the tenant's own licence is the credential: none (or one that does not open) cannot store a file
         let Some(lic) = self.artifacts.licence(&mut *conn).await? else {
             return Err(refused(Fail::Storage));
         };
-        let id = Uuid::new_v4();
-        // commit the intent first (own transaction, 0223): a process that dies after the upload and before the row
-        // leaves it behind, and the sweep finds the artifact by its `att:<id>` tag
-        self.artifacts.open_intent(lic.tenant, id).await?;
-        let artifact = match self.artifacts.upload(&lic, id, a).await {
-            Ok(artifact) => artifact,
-            Err(f) => {
-                // a conviction or a scanner outage stored nothing; any other failure may have (a lost answer), so
-                // the intent stays and the sweep looks
-                if f != Fail::Storage {
-                    self.artifacts.discard_intent(lic.tenant, id).await;
-                }
-                return Err(refused(f));
-            }
-        };
-        let digest = Sha256::digest(&a.bytes);
-        // the insert runs in a savepoint: a failure leaves the caller's transaction usable
-        let mut sp = (&mut *conn).begin().await?;
-        let inserted = sqlx::query(
-            "INSERT INTO conversation_attachment \
-                (id, conversation_id, direction, media_type, byte_size, sha256, display_name, artifact_id, width, \
-                 height, created_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-             RETURNING id, artifact_id, conversation_id, message_id, direction, media_type, byte_size, display_name, \
-                       width, height, created_by, created_at",
-        )
-        .bind(id)
-        .bind(new.conversation_id)
-        .bind(new.direction.as_str())
-        .bind(a.media_type)
-        .bind(size)
-        .bind(digest.as_slice())
-        .bind(&a.display_name)
-        .bind(artifact)
-        .bind(a.width.and_then(|w| i32::try_from(w).ok()))
-        .bind(a.height.and_then(|h| i32::try_from(h).ok()))
-        .bind(new.created_by)
-        .fetch_one(&mut *sp)
-        .await;
-        match inserted {
-            Ok(row) => {
-                // the intent goes in the same transaction as the row: both commit, or neither does (then the intent
-                // stays for the sweep). false = the sweep claimed it meanwhile and may delete the bytes: keep no row.
-                let closed: Result<bool, sqlx::Error> =
-                    sqlx::query_scalar("SELECT agent_attachment_intent_close($1, $2)")
-                        .bind(lic.tenant)
-                        .bind(id)
-                        .fetch_one(&mut *sp)
-                        .await;
-                match closed {
-                    Ok(true) => {
-                        if let Err(e) = sp.commit().await {
-                            self.artifacts
-                                .abandon_upload(lic.tenant, id, artifact)
-                                .await;
-                            return Err(e.into());
-                        }
-                        Ok(meta_of(&row)?)
-                    }
-                    Ok(false) => {
-                        let _ = sp.rollback().await;
-                        self.artifacts
-                            .abandon_upload(lic.tenant, id, artifact)
-                            .await;
-                        Err(refused(Fail::Storage))
-                    }
-                    Err(e) => {
-                        let _ = sp.rollback().await;
-                        self.artifacts
-                            .abandon_upload(lic.tenant, id, artifact)
-                            .await;
-                        Err(e.into())
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = sp.rollback().await;
-                // the bytes are stored and no row names them: delete them now, else queue the tombstone
-                self.artifacts
-                    .abandon_upload(lic.tenant, id, artifact)
-                    .await;
-                match e {
-                    // an unknown (or other job's) conversation violates the FK: the uniform 404
-                    sqlx::Error::Database(d)
-                        if d.constraint() == Some("conversation_attachment_conversation") =>
-                    {
-                        Err(not_found())
-                    }
-                    e => Err(e.into()),
-                }
-            }
-        }
+        self.put_with(conn, &lic, new).await
     }
 
     async fn get(

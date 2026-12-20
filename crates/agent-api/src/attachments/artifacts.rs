@@ -395,6 +395,20 @@ impl ArtifactsClient {
         if self.delete_for(tenant, artifact).await.is_ok() {
             return;
         }
+        self.queue_tombstone(tenant, artifact).await;
+    }
+
+    /// [`abandon`](Self::abandon) on an explicit licence (the runner's `agent_runtime` role cannot open the tenant's
+    /// stored licence; it presents a per-tenant minted bearer, see crate::conveyor).
+    pub async fn abandon_on(&self, lic: &Licence, artifact: Uuid) {
+        if self.delete(lic, artifact).await.is_ok() {
+            return;
+        }
+        self.queue_tombstone(lic.tenant, artifact).await;
+    }
+
+    /// Queue `artifact` for the tombstone worker's retry (best effort: a failure is logged, never returned).
+    async fn queue_tombstone(&self, tenant: Uuid, artifact: Uuid) {
         if let Err(e) = sqlx::query("SELECT agent_attachment_tombstone_queue($1, $2)")
             .bind(tenant)
             .bind(artifact)
