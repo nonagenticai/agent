@@ -661,10 +661,9 @@ impl LayaJudge {
             r.api_format.clone()
         };
         let url = if api_format == "systemone_jev" {
-            format!(
-                "{}{}",
-                r.base_url.trim_end_matches('/'),
-                crate::job_design::gates::laya::SYSTEMONE_PATH
+            crate::services::formats::join_url(
+                &r.base_url,
+                crate::job_design::gates::laya::SYSTEMONE_PATH,
             )
         } else {
             crate::services::formats::chat_url(&r.base_url, &api_format, &r.model)?

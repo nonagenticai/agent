@@ -230,7 +230,7 @@ impl LayaClient {
         api_format: &str,
     ) -> Result<Self, LayaError> {
         let target = if api_format == "systemone_jev" {
-            format!("{}{SYSTEMONE_PATH}", base_url.trim_end_matches('/'))
+            crate::services::formats::join_url(base_url, SYSTEMONE_PATH)
         } else {
             crate::services::formats::chat_url(base_url, api_format, model).ok_or_else(|| {
                 LayaError::Unreachable(format!("{api_format} is not a decision format"))

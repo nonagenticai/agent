@@ -126,7 +126,7 @@ struct Answer {
 /// One call to the service (no error mapping: the drainer classifies the answer). `Err` = no answer.
 #[allow(clippy::too_many_arguments)]
 async fn call(
-    st: &AppState,
+    http: &reqwest::Client,
     service: Service,
     base: &str,
     auth: Auth<'_>,
@@ -143,7 +143,7 @@ async fn call(
         ..auth
     };
     let first = call_once(
-        st,
+        http,
         service,
         base,
         current,
@@ -163,7 +163,7 @@ async fn call(
             token: Some(token.as_str()),
             ..auth
         };
-        return call_once(st, service, base, auth, method, body, timeout, op).await;
+        return call_once(http, service, base, auth, method, body, timeout, op).await;
     }
     Ok(first)
 }
@@ -171,7 +171,7 @@ async fn call(
 /// One round trip of [`call`].
 #[allow(clippy::too_many_arguments)]
 async fn call_once(
-    st: &AppState,
+    http: &reqwest::Client,
     service: Service,
     base: &str,
     auth: Auth<'_>,
@@ -180,8 +180,8 @@ async fn call_once(
     timeout: Duration,
     op: &'static str,
 ) -> Result<Answer, String> {
-    let url = format!("{}{PROVIDERS}", base.trim_end_matches('/'));
-    let mut req = auth.apply(st.http.request(method, url)).timeout(timeout);
+    let url = crate::services::formats::join_url(base, PROVIDERS);
+    let mut req = auth.apply(http.request(method, url)).timeout(timeout);
     if let Some(b) = body {
         req = req.json(b);
     }
@@ -347,16 +347,12 @@ async fn send(st: &AppState, row: &OutboxRow) -> SendResult {
         Err(e) if e.code() == "provision_pending" => return SendResult::Wait("provision_pending"),
         Err(_) => return SendResult::Fail("strata_unconfigured"),
     };
-    let base = match service {
-        Service::Rag => st.cfg.strata.rag_url.as_deref(),
-        Service::Ingest => st.cfg.strata.ingest_url.as_deref(),
-    }
-    .unwrap_or_default();
+    let base = plane.base_url().to_string();
     let mut tx = match begin_scoped(&st.db, row.tenant_id).await {
         Ok(t) => t,
         Err(_) => return SendResult::Transport("the database is unavailable".into()),
     };
-    let r = locked(st, &mut tx, row, &plane, base, &payload).await;
+    let r = locked(st, &mut tx, row, &plane, &base, &payload).await;
     // releases the advisory lock; nothing was written in this transaction
     if tx.commit().await.is_err() {
         tracing::warn!(row = %row.id, "connections_put lock transaction did not commit");
@@ -376,6 +372,7 @@ async fn locked(
     let tenant = row.tenant_id;
     let service = plane.service();
     let auth = plane.auth();
+    let http = plane.http(&st.http);
     let mut renewed = None;
     let lock = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(slots::push_lock(tenant, service.target()))
@@ -429,7 +426,7 @@ async fn locked(
         }
     }
     let current = match call(
-        st,
+        http,
         service,
         base,
         auth,
@@ -455,7 +452,7 @@ async fn locked(
             .iter()
             .find(|e| e.slot == Slot::Embed.as_str())
     {
-        match pin_roots(st, c, plane, &current, e, &mut keys).await {
+        match pin_roots(st, http, c, plane, &current, e, &mut keys).await {
             Err(r) => return r,
             Ok(blocking) if !blocking.is_empty() => {
                 tracing::warn!(
@@ -476,7 +473,7 @@ async fn locked(
         .collect();
     let body = put_body(service, &current, &sent, &keys, &residency);
     let answer = match call(
-        st,
+        http,
         service,
         base,
         auth,
@@ -663,6 +660,7 @@ async fn roots_in_use(c: &mut PgConnection) -> ApiResult<RootSets> {
 /// the push's advisory lock.
 async fn pin_roots(
     st: &AppState,
+    http: &reqwest::Client,
     c: &mut PgConnection,
     plane: &Plane<'_>,
     current: &Value,
@@ -680,14 +678,14 @@ async fn pin_roots(
     }
     let reg = cur.filter(|c| c.get("source").and_then(Value::as_str) == Some("tenant"));
     let on_default = reg.is_none() && slots::follows_default(cur);
-    let roots = rag::stores(&st.http, plane)
+    let roots = rag::stores(http, plane)
         .await
         .map_err(|err| pin_error("listing", &err))?;
     let mut pinned = 0;
     let mut in_use: Option<RootSets> = None;
     let mut blocking = Vec::new();
     for root in roots.iter().filter(|s| s.parent_id.is_none()) {
-        let view = rag::store_providers_get(&st.http, plane, root.id)
+        let view = rag::store_providers_get(http, plane, root.id)
             .await
             .map_err(|err| pin_error(&root.name, &err))?;
         if view.pointer("/embed/source").and_then(Value::as_str) == Some("store") {
@@ -707,7 +705,7 @@ async fn pin_roots(
                 if let Some(k) = key {
                     keys.0.push((PIN_KEY.to_string(), k));
                 }
-                rag::store_providers_put(&st.http, plane, root.id, body)
+                rag::store_providers_put(http, plane, root.id, body)
                     .await
                     .map_err(|err| pin_error(&root.name, &err))?;
                 pinned += 1;

@@ -179,7 +179,7 @@ impl AuthoringLlm {
         }
         let encoded = crate::services::formats::encode_chat_body(&self.api_format, &body);
         let url = crate::services::formats::chat_url(&self.url, &self.api_format, &self.model)
-            .unwrap_or_else(|| format!("{}/chat/completions", self.url));
+            .unwrap_or_else(|| crate::services::formats::join_url(&self.url, "/chat/completions"));
         let r = llm::send_with_transient_retry(|| {
             let mut req = self.http.post(&url).json(&encoded);
             if !self.token.is_empty() {

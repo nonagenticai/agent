@@ -223,15 +223,15 @@ impl Inner {
     }
 }
 
-/// `r` as a one-request passthrough for `tenant` (`None`: not OpenAI-compatible, or a tenant provider without a key):
-/// the internal model directly, a tenant provider only through the netguard under `policy`.
+/// `r` as a one-request passthrough for `tenant` (`None`: not a chat format, or a tenant provider without a key):
+/// the internal model directly, a tenant provider only through the destination policy under `policy`.
 async fn client_for(
     _policy: &Policy,
     timeout: Duration,
     tenant: Uuid,
     r: ResolvedLlm,
 ) -> Result<Option<LlmPassthrough>, BackendError> {
-    if !matches!(r.api_format.as_str(), "openai_chat" | "inference_router") {
+    if !crate::services::formats::is_chat_format(&r.api_format) {
         return Ok(None);
     }
     let Some(key) = r.key else {
@@ -245,21 +245,17 @@ async fn client_for(
     let (http, _url) = crate::services::pinned_client(&base, timeout)
         .await
         .map_err(|e| refused(e.code()))?;
-    // LlmPassthrough appends `/chat/completions`; derive the prefix from the contract format path.
-    let url = if r.api_format == "inference_router" {
-        format!("{base}/api")
-    } else {
-        format!("{base}/v1")
-    };
+    let effective_tenant = r.provider_id.is_none() && r.effective_tenant.is_some();
     Ok(Some(LlmPassthrough {
         http,
-        url,
+        url: base,
+        api_format: r.api_format,
         token: key.expose().to_string(),
         model: r.model,
         default_instructions: llm::DEFAULT_INSTRUCTIONS.into(),
         tenants: HashSet::from([tenant]),
-        effective_tenant: false,
-        actor: None,
+        effective_tenant,
+        actor: r.actor,
     }))
 }
 

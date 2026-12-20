@@ -414,7 +414,21 @@ pub async fn sync_slot_from_service(
             .bind(slot.as_str())
             .fetch_optional(&mut *c)
             .await?;
-    slots::enqueue_push(c, tenant, slot, Some(&design), version.unwrap_or(0), None).await?;
+    // An unchanged token keeps the slot's stored secret in the row but sends no `api_key` (strata
+    // preserves the key for the same base URL); a replaced token sends the new sealed key.
+    if matches!(token, Some(Some(_))) {
+        slots::enqueue_push(c, tenant, slot, Some(&design), version.unwrap_or(0), None).await?;
+    } else {
+        slots::enqueue_push_omitting_key(
+            c,
+            tenant,
+            slot,
+            Some(&design),
+            version.unwrap_or(0),
+            None,
+        )
+        .await?;
+    }
     Ok(())
 }
 

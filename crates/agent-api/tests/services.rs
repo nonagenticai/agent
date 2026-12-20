@@ -640,6 +640,262 @@ async fn migrated_provider_rows_keep_credential_and_map_to_tiers() {
 }
 
 #[tokio::test]
+async fn optional_fields_are_enforced_and_cleared_required_token_is_typed() {
+    let (e, tenant, admin, _observer) = world().await;
+
+    // A field outside the service's required/optional fields is refused.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/embedding",
+        &admin,
+        json!({
+            "destination_url": "https://embed.example/v1",
+            "provider": "acme",
+            "model": "embed-1",
+            "token": "embed-token"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["code"], "invalid_field", "{b}");
+    assert_eq!(b["fields"][0]["field"], "provider", "{b}");
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/embedding/test",
+        &admin,
+        json!({"provider": "acme"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["code"], "invalid_field", "{b}");
+
+    // clear_token keeps its contract behavior (deletes the token) on a required-token service;
+    // runtime resolution then answers the typed token_required instead of "provider missing".
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_small",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "m",
+            "token": "token-to-clear"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_small",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "m",
+            "clear_token": true
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["token_present"], false, "{b}");
+    let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
+    let job = JobRef {
+        id: Uuid::new_v4(),
+        key: "any".into(),
+    };
+    let err = llm::resolve(
+        &mut tx,
+        &e.state,
+        tenant,
+        &job,
+        Use::Qualify,
+        &DesignOf::Live,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "token_required");
+    drop(tx);
+}
+
+#[tokio::test]
+async fn strata_override_requires_tenant_token_and_policy_checks_destination() {
+    let fake = common::strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        with_keys(v);
+        fake.env(&[tenant], v);
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, &format!("Strata {tenant}")).await;
+    common::insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    let admin = common::person(ADMIN, &[]);
+
+    // Token-only override uses the deployment URL with the tenant token (runtime and probe).
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"token": "tenant-only-token"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+    let plane = strata::plane(&e.state, tenant, Service::Rag).await.unwrap();
+    assert_eq!(plane.base_url(), fake.rag_url.trim_end_matches('/'));
+    assert_eq!(plane.bearer(), Some("tenant-only-token"));
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/strata_rag/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(
+        b["destination_url"],
+        fake.rag_url.trim_end_matches('/'),
+        "{b}"
+    );
+
+    // A tenant destination URL without a tenant token is never probed or called with a
+    // deployment/minted token: runtime answers unconfigured and probe makes no request.
+    let (s, b) = call(&e, "DELETE", "/api/services/strata_rag", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"destination_url": "https://10.0.0.5"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["token_present"], false, "{b}");
+    let err = strata::plane(&e.state, tenant, Service::Rag)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "unconfigured");
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/strata_rag/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["state"], "unconfigured", "{b}");
+    assert_eq!(b["destination_url"], "https://10.0.0.5", "{b}");
+
+    // A tenant destination URL that bypasses write validation is still refused by the destination
+    // policy at resolution (loopback is never allowed).
+    let (s, b) = call(&e, "DELETE", "/api/services/strata_rag", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"token": "tenant-only-token"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    sqlx::query(
+        "UPDATE tenant_service_endpoint SET destination_url = 'https://127.0.0.1' \
+          WHERE tenant_id = $1 AND service = 'strata_rag'",
+    )
+    .bind(tenant)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let err = strata::plane(&e.state, tenant, Service::Rag)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "loopback");
+}
+
+#[tokio::test]
+async fn slot_sync_omits_api_key_when_token_is_unchanged() {
+    let (e, tenant, admin, _observer) = world().await;
+    let body = json!({
+        "destination_url": "https://provider.example/v1",
+        "provider": "acme",
+        "api_format": "openai_chat",
+        "model": "m",
+        "token": "slot-secret"
+    });
+    let (s, b) = call(&e, "PUT", "/api/services/llm_medium", &admin, body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let slot = payload["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slot"] == "chat")
+        .unwrap();
+    assert!(slot["key_ref"].is_string(), "{slot}");
+    let secret_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT secret_id FROM provider_slot WHERE tenant_id = $1 AND slot = 'chat'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert!(secret_id.is_some());
+
+    let keep = json!({
+        "destination_url": "https://provider.example/v1",
+        "provider": "acme",
+        "api_format": "openai_chat",
+        "model": "m"
+    });
+    let (s, b) = call(&e, "PUT", "/api/services/llm_medium", &admin, keep).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let slot = payload["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slot"] == "chat")
+        .unwrap();
+    assert!(!slot["key_ref"].is_string(), "{slot}");
+    let kept_secret: Option<Uuid> = sqlx::query_scalar(
+        "SELECT secret_id FROM provider_slot WHERE tenant_id = $1 AND slot = 'chat'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(kept_secret, secret_id);
+}
+
+#[tokio::test]
 async fn strata_remains_a_standard_dependency_with_an_optional_tenant_override() {
     let fake = common::strata_fake::start().await;
     let tenant = Uuid::new_v4();
@@ -672,7 +928,7 @@ async fn strata_remains_a_standard_dependency_with_an_optional_tenant_override()
         "/api/services/strata_rag",
         &admin,
         json!({
-            "destination_url": "https://rag-override.example",
+            "destination_url": "https://10.0.0.5",
             "token": "tenant-rag-token"
         }),
     )
@@ -682,7 +938,7 @@ async fn strata_remains_a_standard_dependency_with_an_optional_tenant_override()
     assert_eq!(b["token_present"], true, "{b}");
     assert!(!b.to_string().contains("tenant-rag-token"), "{b}");
     let plane = strata::plane(&e.state, tenant, Service::Rag).await.unwrap();
-    assert_eq!(plane.base_url(), "https://rag-override.example");
+    assert_eq!(plane.base_url(), "https://10.0.0.5");
     assert_eq!(plane.bearer(), Some("tenant-rag-token"));
 
     // DELETE removes the override and restores the standard dependency.

@@ -622,7 +622,7 @@ async fn send(
 ) -> Result<reqwest::Response, reqwest::Error> {
     crate::providers::llm::send_with_transient_retry(|| async {
         let url = crate::services::formats::chat_url(&m.url, &m.api_format, &m.model)
-            .unwrap_or_else(|| format!("{}/chat/completions", m.url));
+            .unwrap_or_else(|| crate::services::formats::join_url(&m.url, "/chat/completions"));
         let encoded = crate::services::formats::encode_chat_body(&m.api_format, payload);
         let mut call = m.http.post(url).json(&encoded);
         if !token.is_empty() {

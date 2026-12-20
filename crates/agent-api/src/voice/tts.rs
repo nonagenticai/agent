@@ -23,7 +23,7 @@ pub fn request(c: &VoiceClient, text: &str, voice: Option<&str>) -> (String, ser
                     .tts_path
                     .clone()
                     .unwrap_or_else(|| "/api/tts/synthesize".to_string());
-                format!("{}{}", c.tts_url.trim_end_matches('/'), path)
+                crate::services::formats::join_url(&c.tts_url, &path)
             },
             json!({
                 "text": text,
@@ -38,7 +38,7 @@ pub fn request(c: &VoiceClient, text: &str, voice: Option<&str>) -> (String, ser
                     .tts_path
                     .clone()
                     .unwrap_or_else(|| "/audio/speech".to_string());
-                format!("{}{}", c.tts_url.trim_end_matches('/'), path)
+                crate::services::formats::join_url(&c.tts_url, &path)
             },
             json!({
                 "model": c.tts_model,
