@@ -88,6 +88,8 @@
 //! (`<tenant-uuid>:<token>,…`, no any-tenant token); a URL without its tokens fails the boot, a malformed entry fails it
 //! naming the variable and the entry's position only. Internal providers (D70): `INTERNAL_LLM_URL` (default
 //! `http://localhost:8001/v1`), `INTERNAL_LLM_MODEL` (default `local-llm`), `INTERNAL_LLM_KEY` (optional),
+//! `INTERNAL_LLM_JUDGE_TENANTS` (optional comma-separated tenant uuids: their validation judge uses the
+//! inference-router instead of the `gates` Laya provider),
 //! `INTERNAL_MLX_TEXT_URL` / `INTERNAL_MLX_MEDIA_URL` / `INTERNAL_PGX_VLLM_URL` (optional, display only),
 //! `INTERNAL_LAYA_URL` (default
 //! `https://api.nonagentic.ai/laya`), `INTERNAL_LAYA_MODEL` (default `jev-latest`), `INTERNAL_LAYA_KEY` (optional; the
@@ -408,6 +410,11 @@ pub struct InternalProvidersConfig {
     /// tenant whose traffic needs a different model (the coaching tenant: `tier-flash`) use it through its own
     /// inference-router licence without touching any other tenant's lane.
     pub llm_model_overrides: std::collections::BTreeMap<uuid::Uuid, String>,
+    /// `INTERNAL_LLM_JUDGE_TENANTS` (comma-separated tenant uuids; unset or empty: none): the tenants whose draft
+    /// validation and validation-cut judgements call the inference-router (`INTERNAL_LLM_URL`) under the tenant's
+    /// own inference-router licence (the model per [`Self::llm_model_overrides`]) instead of the `gates` Laya
+    /// provider. Unlisted tenants keep Laya.
+    pub judge_tenants: Vec<uuid::Uuid>,
     /// `INTERNAL_LLM_URL` is the inference-router. `INTERNAL_LLM_KEY`: the PLATFORM's own service licence for it
     /// (optional; the platform-owned tenant's calls, platform background work and the internal probe). Any other
     /// tenant calls the router with its own licence (crate::tenants::app_licence), never this key.
@@ -435,6 +442,7 @@ impl std::fmt::Debug for InternalProvidersConfig {
             .field("llm_url", &self.llm_url)
             .field("llm_model", &self.llm_model)
             .field("llm_model_overrides", &self.llm_model_overrides)
+            .field("judge_tenants", &self.judge_tenants)
             .field("llm_key", &self.llm_key.as_ref().map(|_| "[redacted]"))
             .field("mlx_text_url", &self.mlx_text_url)
             .field("mlx_media_url", &self.mlx_media_url)
@@ -1562,6 +1570,7 @@ fn internal_providers_from(
         )?,
         llm_model: trimmed("INTERNAL_LLM_MODEL").unwrap_or_else(|| "local-llm".into()),
         llm_model_overrides: llm_model_overrides_from(trimmed)?,
+        judge_tenants: uuid_list(trimmed, "INTERNAL_LLM_JUDGE_TENANTS")?,
         llm_key: trimmed("INTERNAL_LLM_KEY"),
         mlx_text_url: opt_url("INTERNAL_MLX_TEXT_URL")?,
         mlx_media_url: opt_url("INTERNAL_MLX_MEDIA_URL")?,
@@ -3146,6 +3155,37 @@ mod tests {
                 llm_model_overrides_from(&|k: &str| m.get(k).cloned()).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn internal_llm_judge_tenants_parses_ignores_empty_and_refuses_by_name() {
+        let t1 = "11111111-1111-4111-8111-111111111111";
+        let t2 = "22222222-2222-4222-8222-222222222222";
+        let parse = |v: Option<&str>| {
+            let map: std::collections::BTreeMap<String, String> = v
+                .map(|v| ("INTERNAL_LLM_JUDGE_TENANTS".to_string(), v.to_string()))
+                .into_iter()
+                .collect();
+            internal_providers_from(&|k: &str| map.get(k).cloned())
+        };
+        assert!(parse(None).unwrap().judge_tenants.is_empty());
+        assert!(parse(Some("")).unwrap().judge_tenants.is_empty());
+        assert!(parse(Some(" , ")).unwrap().judge_tenants.is_empty());
+        let got = parse(Some(&format!(" {t1}, {t2} ,")))
+            .unwrap()
+            .judge_tenants;
+        assert_eq!(
+            got,
+            [
+                uuid::Uuid::parse_str(t1).unwrap(),
+                uuid::Uuid::parse_str(t2).unwrap()
+            ]
+        );
+        let mixed = format!("{t1},nope");
+        for bad in ["not-a-uuid", mixed.as_str()] {
+            let e = parse(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("INTERNAL_LLM_JUDGE_TENANTS"), "{bad}: {e}");
         }
     }
 }

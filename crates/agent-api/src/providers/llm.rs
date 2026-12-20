@@ -205,6 +205,9 @@ impl Use {
 pub struct LlmKey(String);
 
 impl LlmKey {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -705,6 +708,56 @@ async fn tenant_router(
     Ok(Some(router_resolved(ctx.internal, tenant, &token)))
 }
 
+/// The validation judge override (draft validation and validation cuts): a tenant listed in
+/// `INTERNAL_LLM_JUDGE_TENANTS` judges through the internal inference-router (`INTERNAL_LLM_URL`) under the
+/// tenant's own inference-router licence ([`crate::tenants::app_licence::token`]), the same lane as an unbound
+/// `qualify` ([`router_resolved`], so `INTERNAL_LLM_MODEL_OVERRIDES` applies). `None` when the tenant is not
+/// listed or no token can be minted: the caller keeps its `gates` Laya judge. `job` is for the log only.
+pub async fn resolve_validation_judge(
+    c: &mut PgConnection,
+    st: &AppState,
+    tenant: Uuid,
+    job: &JobRef,
+) -> Option<ResolvedLlm> {
+    let ip = &st.cfg.internal_providers;
+    if !ip.judge_tenants.contains(&tenant) {
+        return None;
+    }
+    let token = match app_licence::token(st, c, tenant, App::InferenceRouter).await {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            tracing::warn!(
+                tenant = %tenant,
+                job = %job.key,
+                "validation_judge_inference_not_provisioned"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                tenant = %tenant,
+                job = %job.key,
+                code = e.code(),
+                "validation_judge_licence_unavailable"
+            );
+            return None;
+        }
+    };
+    tracing::info!(tenant = %tenant, job = %job.key, "validation_judge_tenant_router");
+    validation_judge_resolved(ip, tenant, &token)
+}
+
+/// The validation-judge pick given the tenant's minted token: `None` unless `tenant` is opted in.
+fn validation_judge_resolved(
+    ip: &InternalProvidersConfig,
+    tenant: Uuid,
+    token: &AppToken,
+) -> Option<ResolvedLlm> {
+    ip.judge_tenants
+        .contains(&tenant)
+        .then(|| router_resolved(ip, tenant, token))
+}
+
 /// The inference-router lane of `tenant` under its own licence `token`.
 fn router_resolved(ip: &InternalProvidersConfig, tenant: Uuid, token: &AppToken) -> ResolvedLlm {
     // `INTERNAL_LLM_MODEL_OVERRIDES`: a tenant may ask the same router lane for a different model
@@ -1178,6 +1231,7 @@ mod tests {
             llm_url: "http://vllm.example.com:8001/v1".into(),
             llm_model: "local-llm".into(),
             llm_model_overrides: std::collections::BTreeMap::new(),
+            judge_tenants: Vec::new(),
             llm_key: Some("svc-key".into()),
             mlx_text_url: None,
             mlx_media_url: None,
@@ -1202,6 +1256,37 @@ mod tests {
         assert!(r.provider_id.is_none());
         let r2 = router_resolved(&cfg, other, &tok);
         assert_eq!(r2.model, "local-llm");
+    }
+
+    #[test]
+    fn only_a_listed_tenant_gets_the_router_validation_judge_and_laya_stays_the_fallback() {
+        let tenant = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut cfg = ip(Some("laya-tok"));
+        cfg.llm_model_overrides
+            .insert(tenant, "tier-flash".to_owned());
+        cfg.judge_tenants.push(tenant);
+        let tok = AppToken::new("j".repeat(43));
+        let r = validation_judge_resolved(&cfg, tenant, &tok).expect("listed tenant");
+        assert_eq!(r.kind, Kind::Openai);
+        assert_eq!(r.model, "tier-flash");
+        assert_eq!(r.base_url, cfg.llm_url);
+        assert_eq!(r.funding, "local_gpu");
+        assert_eq!(r.provider_id, None);
+        assert_eq!(r.effective_tenant, Some(tenant));
+        assert_eq!(r.actor, Some(SERVICE_ACTOR));
+        assert_eq!(r.tenant_licence, Some(App::InferenceRouter));
+        assert!(validation_judge_resolved(&cfg, other, &tok).is_none());
+        // an unlisted tenant keeps the Laya gates resolution exactly as before
+        let gates = internal_resolved(&cfg, other, Use::Gates).expect("laya gates");
+        assert_eq!(gates.kind, Kind::Laya);
+        assert_eq!(gates.base_url, cfg.laya_url);
+        // a listed tenant without an override keeps the router's default model
+        cfg.judge_tenants.push(other);
+        assert_eq!(
+            validation_judge_resolved(&cfg, other, &tok).unwrap().model,
+            "local-llm"
+        );
     }
 
     #[test]
