@@ -419,7 +419,7 @@
 					</div>
 					<p class="note">
 						Never pushed per tenant: sources and connector credentials (inline per ingest job, K45). Provider
-						keys are written synchronously from the tenant's Providers page, never queued.
+						keys are written synchronously from the tenant's Services page, never queued.
 					</p>
 				</Card>
 

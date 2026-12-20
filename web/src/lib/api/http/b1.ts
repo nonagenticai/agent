@@ -30,6 +30,7 @@ import type { SupportMethod } from './support';
 import type { IamMethod } from './iam';
 import type { McpTasksMethod } from './mcp-tasks';
 import type { AuthoringMethod } from './authoring';
+import type { ServicesMethod } from './services';
 
 /** The answer type of `m`. */
 type R<M extends keyof Api> = Awaited<ReturnType<Api[M]>>;
@@ -56,6 +57,7 @@ export type B1Method = Exclude<
 	| IamMethod
 	| McpTasksMethod
 	| AuthoringMethod
+	| ServicesMethod
 >;
 
 /** agent-api's signup row (`SignupApproval`) in the platform area's `Signup` shape. */

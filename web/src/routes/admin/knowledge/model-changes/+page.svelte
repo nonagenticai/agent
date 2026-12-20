@@ -121,7 +121,7 @@
 >
 	{#snippet actions()}
 		<Freshness resource={list} />
-		<a class="btn" href="/admin/providers">Providers</a>
+		<a class="btn" href="/admin/services">Services</a>
 		<a class="btn" href="/admin/knowledge/stores">Knowledge stores</a>
 	{/snippet}
 </PageHead>

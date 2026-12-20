@@ -550,7 +550,7 @@
 				>
 					Operation calls
 				</a>{/if}
-			{#if sel.model_routes.length}<a class="btn sm" href="/admin/providers">Providers</a>{/if}
+			{#if sel.model_routes.length}<a class="btn sm" href="/admin/services">Services</a>{/if}
 			{#if sa}
 				<a class="btn sm" href="/platform/agent-roles">Agent roles</a>
 			{:else}

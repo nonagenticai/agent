@@ -30,6 +30,7 @@ import { SUPPORT_METHODS, httpSupport } from '../../src/lib/api/http/support';
 import { IAM_METHODS, httpIam } from '../../src/lib/api/http/iam';
 import { httpMcpTasks } from '../../src/lib/api/http/mcp-tasks';
 import { AUTHORING_METHODS, httpAuthoring } from '../../src/lib/api/http/authoring';
+import { SERVICES_METHODS, httpServices } from '../../src/lib/api/http/services';
 
 function walk(dir: string): string[] {
 	return readdirSync(dir).flatMap((name) => {
@@ -150,6 +151,7 @@ describe('live-client guard', () => {
 			...Object.keys(httpIam(stub, () => 'job')),
 			...Object.keys(httpMcpTasks(stub, () => 'job')),
 			...Object.keys(httpAuthoring(stub)),
+			...Object.keys(httpServices(stub)),
 		];
 		expect(new Set(keys).size, 'no method in two modules').toBe(keys.length);
 		expect(keys.sort()).toEqual(Object.keys(ROUTES).sort());
@@ -738,5 +740,17 @@ describe('Job Authoring Assistant methods', () => {
 		expect(isRouted('POST', '/api/authoring/sessions/s1/proposals')).toBe(true);
 		expect(isRouted('POST', '/api/authoring/sessions/s1/questions/q1/answer')).toBe(true);
 		expect(isRouted('GET', '/api/authoring/sessions/s1/attachments')).toBe(false);
+	});
+	it('pins the tenant services contract v1 routes and method set (httpServices)', () => {
+		expect(Object.keys(httpServices((() => Promise.resolve(undefined)) as never)).sort()).toEqual(
+			[...SERVICES_METHODS].sort(),
+		);
+		expect(ROUTES).toMatchObject({
+			servicesList: ['GET /api/services'],
+			serviceGet: ['GET /api/services/{service}'],
+			serviceSave: ['PUT /api/services/{service}'],
+			serviceDelete: ['DELETE /api/services/{service}'],
+			serviceTest: ['POST /api/services/{service}/test'],
+		});
 	});
 });

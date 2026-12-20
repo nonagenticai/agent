@@ -1,5 +1,5 @@
 // B8 T10a / T10b generator UI: the F-54 draft hint, the F-23 operation proposal drawer, the F-53 evidence upload and
-// the D97 tenant run page (409 generator_provider_missing → Providers link, BYO funding line).
+// the D97 tenant run page (409 generator_provider_missing → Services link, BYO funding line).
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../src/lib/api/errors';
 
@@ -73,7 +73,7 @@ describe('B8 generator logic', () => {
 	it('tenant run: provider-missing detection, BYO note, route', () => {
 		expect(providerMissing(new ApiError(409, 'generator_provider_missing', 'x'))).toBe(true);
 		expect(providerMissing(new ApiError(409, 'other', 'x'))).toBe(false);
-		expect(PROVIDERS_LINK).toBe('/admin/providers#uses');
+		expect(PROVIDERS_LINK).toBe('/admin/services#llm_medium');
 		expect(tenantRunHref('customer_care', 12)).toBe('/admin/jobs/customer_care/discovery/runs/12');
 		const cost = (funding: 'tenant_byo' | 'local_gpu') => ({
 			cost: { tokens: 1, funding, attributed_to: 'tenant' as const },

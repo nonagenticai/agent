@@ -228,6 +228,12 @@ export const ROUTES = {
 	jobApiKeys: ['GET /api/jobs/{job}/api-keys'],
 	createJobApiKey: ['POST /api/jobs/{job}/api-keys'],
 	revokeJobApiKey: ['DELETE /api/jobs/{job}/api-keys/{id}'],
+	// ---- tenant services contract v1 (`http/services.ts`)
+	servicesList: ['GET /api/services'],
+	serviceGet: ['GET /api/services/{service}'],
+	serviceSave: ['PUT /api/services/{service}'],
+	serviceDelete: ['DELETE /api/services/{service}'],
+	serviceTest: ['POST /api/services/{service}/test'],
 	// ---- B3 knowledge + providers (plan §5, 56 methods; `http/b3.ts`)
 	llmProviders: ['GET /api/providers'],
 	createLlmProvider: ['POST /api/providers'],

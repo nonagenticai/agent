@@ -128,7 +128,7 @@ export function uploadRefusal(e: unknown): string {
 		if (e.status === 413) return 'The file is too large (413). Split the export and upload the parts.';
 		if (e.status === 422) return `The file could not be read (422 ${e.code}): ${e.message}`;
 		if (e.code === 'gates_provider_missing')
-			return 'The platform tenant has no gates model bound yet — bind one in Providers, then upload again.';
+			return 'The platform tenant has no gates model bound yet — configure it in Services, then upload again.';
 		return `${e.message} (${e.code})`;
 	}
 	return e instanceof Error ? e.message : String(e);
@@ -142,7 +142,7 @@ export function countRows(text: string, name: string): number {
 
 // ---- D97 / D89 U-08 tenant-driven runs ----
 
-export const PROVIDERS_LINK = '/admin/providers#uses';
+export const PROVIDERS_LINK = '/admin/services#llm_medium';
 
 /** 409 `generator_provider_missing`: the tenant has no `generator` model bound — drafting cannot run. */
 export const providerMissing = (e: unknown): boolean =>

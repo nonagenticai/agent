@@ -589,7 +589,7 @@
 				</div>
 				{#if noProvider}
 					<Callout kind="gap" title="No generator model is bound">
-						<a href={PROVIDERS_LINK}>Set up a generator model in Providers</a>, then start the run again.
+						<a href={PROVIDERS_LINK}>Set up a generator model in Services</a>, then start the run again.
 					</Callout>
 				{/if}
 				<div class="field">

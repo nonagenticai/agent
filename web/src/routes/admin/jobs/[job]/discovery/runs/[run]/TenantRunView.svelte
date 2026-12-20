@@ -121,7 +121,7 @@
 			<div data-testid="provider-missing">
 				<Callout kind="err" title="No generator model set up">
 					The generator needs a model of your own to draft with.
-					<a href={PROVIDERS_LINK}>Set up a generator model in Providers</a>, then draft again.
+					<a href={PROVIDERS_LINK}>Set up a generator model in Services</a>, then draft again.
 				</Callout>
 			</div>
 		{/if}
