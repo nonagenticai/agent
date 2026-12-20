@@ -1294,7 +1294,8 @@ async fn adopt_newer_tag_republishes_unchanged_compiled_content() {
         "an adopting cut moves jobs.pins to {head}@v{newer} before apply: {job_pins}"
     );
 
-    // the same pins, no adopt: the template change is invisible and the live release is still current
+    // the same pins, no adopt: the working stack already carries the adopted pins, so the cut reuses the adopted
+    // release (the template change stays visible in the draft) instead of minting a third release
     let (s, b) = approve(
         &e,
         &f,
@@ -1302,8 +1303,9 @@ async fn adopt_newer_tag_republishes_unchanged_compiled_content() {
         json!({"apply": false, "selection_seen_at": at}),
     )
     .await;
-    assert_eq!(s, StatusCode::CONFLICT, "{b}");
-    assert_eq!(code(&b), "nothing_to_publish", "{b}");
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["created"], false, "{b}");
+    assert_eq!(b["release"]["id"], adopted.as_str(), "{b}");
     assert_eq!(
         count(&e, "SELECT count(*) FROM job_release WHERE job_id = $1", &f).await,
         2
