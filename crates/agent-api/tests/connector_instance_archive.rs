@@ -130,11 +130,15 @@ async fn insert_job(w: &World, key: &str) -> Uuid {
 /// nothing.
 async fn insert_release(w: &World, job: Uuid, release_id: &str, state: &str) {
     let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+    // `job_release_state_released_check`: current/applied_earlier rows carry released_by + released_at
+    let released = matches!(state, "current" | "applied_earlier");
     sqlx::query(
         "INSERT INTO job_release (tenant_id, job_id, release_id, hash, bundle_hash, bundle, selection, pins, \
-                provenance, requires, causes, state, approved_by, approved_at, snapshot_kinds) \
+                provenance, requires, causes, state, approved_by, approved_at, snapshot_kinds, released_by, \
+                released_at) \
          VALUES ($1, $2, $3, $4, $5, '{}', '{}', '[]', '{}', '{}', '{}', $6, 'u-rm', now(), \
-                 ARRAY['route', 'mapping_override'])",
+                 ARRAY['route', 'mapping_override'], \
+                 CASE WHEN $7 THEN 'u-rm' ELSE NULL END, CASE WHEN $7 THEN now() ELSE NULL END)",
     )
     .bind(w.t)
     .bind(job)
@@ -142,6 +146,7 @@ async fn insert_release(w: &World, job: Uuid, release_id: &str, state: &str) {
     .bind(sha('a'))
     .bind(sha('b'))
     .bind(state)
+    .bind(released)
     .execute(&w.e.owner)
     .await
     .unwrap();
@@ -546,9 +551,9 @@ async fn archive_refuses_while_referenced_except_withdrawn_release() {
     );
     assert_eq!(b["error"]["releases"], 1, "{b}");
 
-    // a current release snapshot mapping override blocks
+    // an approved release snapshot mapping override blocks
     create_instance(&w, "ref-map-release").await;
-    insert_release(&w, job_rel, "cfg-2026-12-21.3", "current").await;
+    insert_release(&w, job_rel, "cfg-2026-12-21.3", "approved").await;
     insert_mapping_snapshot(&w, job_rel, "cfg-2026-12-21.3", "ref-map-release").await;
     let (s, b) = archive(&w, &w.im, "ref-map-release", "ref-map-release").await;
     assert_eq!(
@@ -694,7 +699,20 @@ async fn rollback_to_release_with_archived_instance_is_refused() {
 #[tokio::test]
 async fn archive_wipes_credential_and_sample_keeps_history_and_audits() {
     let w = world().await;
-    create_instance(&w, "sys-wipe").await;
+    // a non-stub system: only a real system holds a credential (a stub answers 409 `not_applicable`)
+    let (s, b) = call(
+        &w,
+        &w.im,
+        "POST",
+        "/api/connections/systems",
+        json!({
+            "id": "sys-wipe", "label": "Shop sys-wipe", "template_key": "test_shop",
+            "template_version": "3", "env": "test", "base_url": "https://shop.example.com",
+            "env_ids": {}, "max_rps": null, "stub": false
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
     let secret = "svc-secret-never-audited-949";
     let (s, b) = call(
         &w,
@@ -766,7 +784,7 @@ async fn archive_wipes_credential_and_sample_keeps_history_and_audits() {
     assert_eq!(details["template"], "test_shop", "{details}");
     assert_eq!(details["version"], "3", "{details}");
     assert_eq!(details["env"], "test", "{details}");
-    assert_eq!(details["stub"], true, "{details}");
+    assert_eq!(details["stub"], false, "{details}");
     assert_eq!(details["credentials_deleted"], 1, "{details}");
     assert_eq!(details["samples_deleted"], 1, "{details}");
     assert_eq!(details["oauth_states_consumed"], 1, "{details}");
