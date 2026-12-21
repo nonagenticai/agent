@@ -8,8 +8,8 @@
 //!   `VOICE_PLATFORM_TENANTS` only (owner test tenants); every other tenant brings its own gateways as B3 provider
 //!   records bound to the uses `asr` and `tts` (crate::providers::llm, `w2v` or OpenAI-compatible), read from the
 //!   job's LIVE design (D62/D69: a binding is a draft until the job publishes it). Both bound → one [`VoiceClient`]
-//!   per use for the turn, each pinned to its provider's host (crate::netguard::pinned_client); either missing → 409
-//!   `provider_not_configured`. Tests set a fake.
+//!   per use for the turn, each pinned to its provider's host (crate::netguard::pinned_client); either missing → 503
+//!   `unconfigured`. Tests set a fake.
 //! - [`routes`]: `POST /api/jobs/{job}/voice/turns` (multipart).
 //!
 //! The recording, the transcript and the answer are customer data: never in a log line, an audit detail or a metric
@@ -123,7 +123,7 @@ pub trait SpeechServices: Send + Sync {
     ) -> BoxFuture<'static, Result<Vec<u8>, VoiceError>>;
 }
 
-/// Which speech services serve one job (`None`: 409 `provider_not_configured`). Async and per job (B3 T4d): a
+/// Which speech services serve one job (`None`: 503 `unconfigured`). Async and per job (B3 T4d): a
 /// tenant's own gateways are the job's live `asr` / `tts` bindings.
 pub trait SpeechResolver: Send + Sync {
     fn resolve<'a>(
@@ -377,7 +377,7 @@ impl SpeechServices for ProviderVoice {
 
 /// The job's own speech gateways: its LIVE `asr` and `tts` bindings (crate::providers::llm::resolve,
 /// `DesignOf::Live`), as `(asr client, tts client)`. `None` when either use is unbound, its provider is gone, has no
-/// stored key or is not a speech kind (the caller answers 409 `provider_not_configured`). Each client is pinned to
+/// stored key or is not a speech kind (the caller answers 503 `unconfigured`). Each client is pinned to
 /// its provider's host by crate::netguard (one lookup, every answer public, no redirects); a host that no longer
 /// passes is 503 `voice_unavailable` (only the netguard code is logged, never the host, key or URL).
 pub async fn provider_clients(
