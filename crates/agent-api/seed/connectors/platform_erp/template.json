@@ -37,7 +37,8 @@
         },
         {
           "field": "status",
-          "path": "$.orders[*].status"
+          "path": "$.orders[*].status",
+          "transform": "enum_map"
         },
         {
           "field": "placed_at",
@@ -112,7 +113,8 @@
       "field_map": [
         {
           "field": "status",
-          "path": "$.status"
+          "path": "$.status",
+          "transform": "enum_map"
         },
         {
           "field": "lines",
@@ -211,7 +213,8 @@
       "field_map": [
         {
           "field": "status",
-          "path": "$.status"
+          "path": "$.status",
+          "transform": "enum_map"
         },
         {
           "field": "refund_expected",
@@ -279,7 +282,8 @@
       "field_map": [
         {
           "field": "status",
-          "path": "$.status"
+          "path": "$.status",
+          "transform": "enum_map"
         },
         {
           "field": "lines",
@@ -351,7 +355,8 @@
       "field_map": [
         {
           "field": "status",
-          "path": "$.items[0].status"
+          "path": "$.items[0].status",
+          "transform": "enum_map"
         },
         {
           "field": "carrier",
@@ -422,7 +427,8 @@
       "field_map": [
         {
           "field": "status",
-          "path": "$.items[0].status"
+          "path": "$.items[0].status",
+          "transform": "enum_map"
         },
         {
           "field": "carrier",
@@ -481,7 +487,8 @@
       "field_map": [
         {
           "field": "status",
-          "path": "$.status"
+          "path": "$.status",
+          "transform": "enum_map"
         },
         {
           "field": "address",
@@ -736,7 +743,8 @@
         },
         {
           "field": "status",
-          "path": "$.status"
+          "path": "$.status",
+          "transform": "enum_map"
         },
         {
           "field": "date",
@@ -799,7 +807,8 @@
       "field_map": [
         {
           "field": "status",
-          "path": "$.status"
+          "path": "$.status",
+          "transform": "enum_map"
         },
         {
           "field": "amount",
