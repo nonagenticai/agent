@@ -18,6 +18,7 @@ use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::response::Json;
 use axum::routing::{get, post};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::services::{self, ServiceError, ServiceResult};
@@ -69,6 +70,25 @@ fn known_service(service: &str) -> ServiceResult<()> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceBody {
+    #[serde(default)]
+    destination_url: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api_format: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    clear_token: Option<bool>,
+    #[serde(default)]
+    settings: Option<Value>,
+}
+
 fn parse_body(bytes: &Bytes, allow_empty: bool) -> ServiceResult<Value> {
     if bytes.is_empty() {
         return if allow_empty {
@@ -81,10 +101,17 @@ fn parse_body(bytes: &Bytes, allow_empty: bool) -> ServiceResult<Value> {
             ))
         };
     }
-    serde_json::from_slice::<Value>(bytes).map_err(|_| {
+    let body: ServiceBody = serde_json::from_slice(bytes).map_err(|_| {
         ServiceError::unprocessable(
             "invalid_field",
-            "The request body is not valid JSON.",
+            "The request body is not valid JSON or carries an unknown field.",
+            Some(("body", "invalid_field", "malformed JSON".into())),
+        )
+    })?;
+    serde_json::to_value(body).map_err(|_| {
+        ServiceError::unprocessable(
+            "invalid_field",
+            "The request body could not be normalized.",
             Some(("body", "invalid_field", "malformed JSON".into())),
         )
     })
