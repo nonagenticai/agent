@@ -300,12 +300,13 @@ async function bindOwnKnowledge(stage, kind) {
 	// store creation enqueues an outbox store_ensure (a worker creates it in strata_rag): wait for it, then upload
 	const until = Date.now() + 90000;
 	let r;
+	let body = '';
 	for (let n = 0; ; n++) {
 		const form = new FormData();
 		form.append('language', 'en');
 		form.append('file', new Blob([`# ${kind}\n\nOur shop promise: every order arrives in a ${OWN_PHRASE} within 2 working days. Returns are free within 30 days of delivery.\n`], { type: 'text/markdown' }), `${key}.md`);
 		r = await fetch(`${API}/api/knowledge/stores/${leaf.id}/upload`, { method: 'POST', headers: { authorization: `Bearer ${await mint('ta')}` }, body: form });
-		const body = await r.clone().text();
+		body = await r.clone().text();
 		if (r.status === 409 && /provision_pending/.test(body)) {   // the signup step app_licences mints the bundle tokens: wait for it
 			if (Date.now() > until) throw gap('strata_provision_pending', `knowledge upload still 409 provision_pending after 90 s (app_licences / store provisioning incomplete): ${body.slice(0, 200)}`);
 			await sleep(2000);
@@ -316,7 +317,7 @@ async function bindOwnKnowledge(stage, kind) {
 		if (Date.now() > until) throw gap('store_not_bound', `store ${key} is still not bound in strata 90 s after creation (store_ensure outbox did not run): ${body}`);
 		await sleep(2000);
 	}
-	assert(r.ok, `upload to ${key} -> ${r.status} ${(await r.text()).slice(0, 300)}`);
+	assert(r.ok, `upload to ${key} -> ${r.status} ${body.slice(0, 300)}`);
 }
 // the tenant admin's release-target page: pick profile, area and channel from the offered options
 async function pickTarget() {
@@ -505,8 +506,17 @@ async function bearerForServices() {
 		method: 'POST',
 		headers: { authorization: `Bearer ${await mint('ta')}` },
 	});
-	assert(r.status === 201, `POST bundle-token for services -> ${r.status} ${(await r.text()).slice(0, 200)}`);
-	servicesToken = (await r.json())?.token;
+	// Read the body once: assert's message is evaluated eagerly, so r.text() there would consume the
+	// response before r.json() (Body has already been read).
+	const text = await r.text();
+	assert(r.status === 201, `POST bundle-token for services -> ${r.status} ${text.slice(0, 200)}`);
+	let body = null;
+	try {
+		body = text ? JSON.parse(text) : null;
+	} catch {
+		/* not json */
+	}
+	servicesToken = body?.token;
 	assert(servicesToken, 'bundle-token returned no token');
 	return servicesToken;
 }
