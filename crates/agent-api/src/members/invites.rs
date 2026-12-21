@@ -12,7 +12,8 @@
 //!   (when it has a never-signed-in member row) to now, audits `user.invite_resend`, COMMITs, and only then asks
 //!   Keycloak for the email ([`crate::identity::Identity::send_access`]). A failed send restores what the
 //!   transaction changed (the cooldown is not consumed), audits `user.invite_email` failed and answers 502
-//!   `keycloak_error`.
+//!   `keycloak_error`. The target is an invite id or an invited member's subject: a tenant-created first admin
+//!   whose email failed can be resent by its subject, and a row missing from older tenants is created lazily.
 //! - Revoke: `revoked` (idempotent; an accepted invite is 409 `invite_not_pending`). An invitee member row that
 //!   never signed in (`users.invited_at` set) is soft-disabled with it, so the seat goes with the invite (licences
 //!   exist per tenant only: no licence call). Audited `user.invite_revoke`.
@@ -286,8 +287,121 @@ fn superseded() -> ApiError {
     )
 }
 
+/// The member fields a lazily recorded invite row is built from: `(email, roles, invited_at, disabled, added_by)`.
+type InvitedMember = (
+    Option<String>,
+    Vec<String>,
+    Option<DateTime<Utc>>,
+    bool,
+    Option<String>,
+);
+
+/// Resolve what a resend names: a `member_invites` id, an invite already bound to the subject `target`, or an
+/// invited, enabled member with no invite row yet (a tenant-created first admin from before `create_tenant` wrote
+/// one). For the last case a pending `member_invites` row is created here, so the normal resend path owns it and
+/// the invite appears in the list from then on. The caller's tenant scope is the boundary: another tenant's member
+/// or invite is not found.
+async fn resolve_target(
+    st: &AppState,
+    tenant: Uuid,
+    target: &str,
+    actor_id: &str,
+) -> ApiResult<Uuid> {
+    let mut tx = begin_scoped(&st.db, tenant).await?;
+    if let Ok(id) = Uuid::parse_str(target) {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM member_invites WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if exists {
+            tx.commit().await?;
+            return Ok(id);
+        }
+    }
+    let bound: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM member_invites WHERE invitee_sub = $1 \
+          ORDER BY (state = 'pending') DESC, created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(target)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if let Some(id) = bound {
+        return Ok(id);
+    }
+    let mut tx = begin_scoped(&st.db, tenant).await?;
+    // T0d: the tenants row before the member rows, as every member write takes them.
+    lock_tenant_row(&mut tx, tenant).await?;
+    // A concurrent resend may have created the row while this one waited for the tenant row.
+    if let Some(id) = sqlx::query_scalar(
+        "SELECT id FROM member_invites WHERE invitee_sub = $1 \
+          ORDER BY (state = 'pending') DESC, created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(target)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        tx.commit().await?;
+        return Ok(id);
+    }
+    let member: Option<InvitedMember> = sqlx::query_as(
+        "SELECT email, roles, invited_at, disabled_at IS NOT NULL, added_by \
+               FROM users WHERE sub = $1",
+    )
+    .bind(target)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((email, roles, invited_at, disabled, added_by)) = member else {
+        return Err(invite_not_found());
+    };
+    if disabled {
+        return Err(not_pending("for a disabled member"));
+    }
+    if invited_at.is_none() {
+        return Err(not_pending("accepted"));
+    }
+    let Some(email) = email
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| !e.is_empty())
+    else {
+        return Err(invite_not_found());
+    };
+    let invited_by = added_by
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| actor_id.to_string());
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO member_invites (tenant_id, email, roles, invitee_sub, invited_by) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(tenant)
+    .bind(&email)
+    .bind(&roles)
+    .bind(target)
+    .bind(&invited_by)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        if is_unique_violation(&e) {
+            superseded()
+        } else {
+            e.into()
+        }
+    })?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Resend an invite named by `target` (an invite id or an invited member's subject; see [`resolve_target`]):
+/// 202 `MemberInvite`.
+pub async fn resend(st: &AppState, tenant: Uuid, target: &str, by: By<'_>) -> ApiResult<Value> {
+    let id = resolve_target(st, tenant, target, &by.actor.id).await?;
+    resend_invite(st, tenant, id, by).await
+}
+
 /// Resend invite `id` of `tenant` (see the module doc): 202 `MemberInvite`.
-pub async fn resend(st: &AppState, tenant: Uuid, id: Uuid, by: By<'_>) -> ApiResult<Value> {
+async fn resend_invite(st: &AppState, tenant: Uuid, id: Uuid, by: By<'_>) -> ApiResult<Value> {
     let cooldown_s = st.identity.cfg.invite_resend_cooldown_seconds;
     // A pre-check outside any lock, so a refused resend never reaches Keycloak; an invite without a subject (none
     // today; defensive) is resolved by its address before the write transaction (never hold one across HTTP).
