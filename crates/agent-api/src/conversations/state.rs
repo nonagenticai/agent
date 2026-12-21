@@ -209,10 +209,9 @@ pub fn caller_instructions(values: &BTreeMap<String, StateValue>) -> Option<Stri
 }
 
 /// The effective locale of a conversation's turn: a web chat session's resolved locale (PR 167's pipeline,
-/// `web_chat_session.locale`), else the `locale` the interaction seam recorded on this conversation's state,
-/// else the job's primary served language (`jobs.languages[1]`). The last fallback keeps an API or validation
-/// conversation deterministic when the caller sent no locale instead of letting the answer model pick a language
-/// from a multilingual knowledge store.
+/// `web_chat_session.locale`), else the `locale` the interaction seam recorded on this conversation's state.
+/// `None` when neither names one — a staff test-chat or API conversation without a locale keeps the neutral
+/// instructions and mirrors the visitor's own language, never the job's first served language.
 pub async fn locale(conn: &mut PgConnection, conversation: &str) -> ApiResult<Option<String>> {
     let session: Option<String> = sqlx::query_scalar(
         "SELECT locale FROM web_chat_session \
@@ -225,25 +224,13 @@ pub async fn locale(conn: &mut PgConnection, conversation: &str) -> ApiResult<Op
     if session.is_some() {
         return Ok(session);
     }
-    let seeded = load(conn, conversation)
+    Ok(load(conn, conversation)
         .await?
         .get(LOCALE)
         .and_then(StateValue::as_value)
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(str::to_owned);
-    if seeded.is_some() {
-        return Ok(seeded);
-    }
-    Ok(sqlx::query_scalar(
-        "SELECT NULLIF(btrim((j.languages)[1]), '') \
-           FROM conversation c JOIN jobs j ON j.id = c.job_id \
-          WHERE c.conversation_id = $1",
-    )
-    .bind(conversation)
-    .fetch_optional(&mut *conn)
-    .await?
-    .flatten())
+        .map(str::to_owned))
 }
 
 /// The verified customer of a state map: `subject` present (a plain value) with `identity_source` one of

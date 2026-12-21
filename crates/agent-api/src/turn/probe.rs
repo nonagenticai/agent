@@ -282,6 +282,13 @@ pub async fn probe_turn_with(
     Ok(probe)
 }
 
+/// The assistant probe's prompt: a probe has no web chat session and no recorded conversation locale, so it never
+/// selects a language variant or appends a reply-language directive. The job's format/assistant instructions mirror
+/// the language the visitor writes in, exactly as a no-locale staff/API turn does.
+fn assistant_probe_prompt(design: &RuntimeDesign) -> crate::runtime::prompt::SystemMessage {
+    crate::runtime::prompt::assemble(&design.into(), None, None)
+}
+
 /// A probe that answers `reply` and ran nothing.
 fn answered(reply: impl Into<String>, handover: bool) -> Probe {
     Probe {
@@ -486,14 +493,7 @@ async fn turn(
             else {
                 return Ok(answered(TURN_FAILED, false));
             };
-            let locale = design.languages.first().map(String::as_str);
-            let prompt = crate::runtime::prompt::assemble_with_caller_locale(
-                &(&design).into(),
-                None,
-                None,
-                None,
-                locale,
-            );
+            let prompt = assistant_probe_prompt(&design);
             let user = assistant::turn::user_message(&req, Some(text));
             let body = assistant::turn::body_with_settings(
                 &am.model,
@@ -957,15 +957,18 @@ impl Exec<'_> {
                         channel: None,
                         question: Some(self.question),
                     };
-                    let locale = self.design.languages.first().map(String::as_str);
-                    let run = builtin::knowledge_with_locale(
+                    // #176: a probe searches the job's primary served language (deterministic hits in a multilingual
+                    // store), but the reply is never forced into that language: the visitor's own message decides it.
+                    let search_locale = self.design.languages.first().map(String::as_str);
+                    let run = builtin::knowledge_with_locales(
                         self.st,
                         self.tenant,
                         self.job,
                         self.design,
                         &asked,
                         &req.inputs,
-                        locale,
+                        search_locale,
+                        None,
                     )
                     .await;
                     self.answers
@@ -1000,6 +1003,54 @@ impl Exec<'_> {
 mod tests {
     use super::*;
     use crate::runtime::catalog::{OpDef, OperationCatalog};
+    use agent_model::kinds::instruction::{FoldedInstruction, InstructionSection};
+
+    /// The assistant probe prompt carries no forced locale: with the job serving `nl` first and language-variant
+    /// instructions, the prompt keeps the neutral/English/Dutch text and never narrows to the first language only
+    /// (the visitor's own message decides the reply language).
+    #[test]
+    fn assistant_probe_prompt_does_not_force_the_first_served_language() {
+        let mut d = RuntimeDesign::blank(
+            JobRef {
+                id: uuid::Uuid::nil(),
+                key: "coach".into(),
+            },
+            DesignOf::Draft,
+        );
+        d.languages = vec!["nl".into(), "en".into()];
+        let sec = |layer: &str, text: &str, language: Option<&str>| InstructionSection {
+            layer: layer.into(),
+            tag: Some("job/coach@v1".into()),
+            text: text.into(),
+            language: language.map(str::to_owned),
+            channel: None,
+        };
+        d.instructions = vec![FoldedInstruction {
+            key: "identity".into(),
+            text: "You are a coach.".into(),
+            sections: vec![
+                sec("job/coach", "You are a coach.", None),
+                sec("job/coach/language=en", "You are a coach (EN).", Some("en")),
+                sec(
+                    "job/coach/language=nl",
+                    "Je bent een coach (NL).",
+                    Some("nl"),
+                ),
+            ],
+            channel_replaces: Vec::new(),
+            language_replaces: vec!["en".into(), "nl".into()],
+        }];
+        let content = assistant_probe_prompt(&d).content();
+        assert!(
+            content.contains("You are a coach.") && content.contains("(EN)"),
+            "no locale keeps the neutral and English instructions: {content}"
+        );
+        assert!(
+            content.contains("Je bent een coach (NL)."),
+            "no locale keeps the Dutch instruction too: {content}"
+        );
+        assert!(!content.contains("[locale]"), "{content}");
+    }
 
     /// A fake catalogue holding one operation definition.
     struct One(OpDef);
