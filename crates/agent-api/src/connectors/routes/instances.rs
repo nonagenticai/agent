@@ -310,13 +310,16 @@ async fn system_detail(
         } else {
             format!("{object}.{verb}:{variant}")
         };
-        if let Some((j, e, ops)) = used_by_rows.last_mut() {
-            if j.as_str() == job.as_str() && e.as_str() == env.as_str() {
+        let same_job_env = used_by_rows
+            .last()
+            .is_some_and(|(j, e, _)| j.as_str() == job.as_str() && e.as_str() == env.as_str());
+        if same_job_env {
+            if let Some((_, _, ops)) = used_by_rows.last_mut() {
                 ops.push(op);
-                continue;
             }
+        } else {
+            used_by_rows.push((job.clone(), env.clone(), vec![op]));
         }
-        used_by_rows.push((job.clone(), env.clone(), vec![op]));
     }
     let used_by: Vec<Value> = used_by_rows
         .into_iter()
