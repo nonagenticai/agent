@@ -209,12 +209,13 @@ async fn asr_tts_services_resolve_for_the_tenant() {
     let asr_key = format!("sk-asr-{}", Uuid::new_v4().simple());
     let tts_key = format!("sk-tts-{}", Uuid::new_v4().simple());
 
-    // no rows: not configured, no gateway call
-    assert!(provider_clients(&st, &scope).await.unwrap().is_none());
+    // no rows: unconfigured, no gateway call
+    let err = provider_clients(&st, &scope).await.unwrap_err();
+    assert_eq!(err.code(), "unconfigured");
     let (s, b) = send(&app, turn(&scope.job_key, &user)).await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, "provider_not_configured"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{b}"
     );
     assert!(
@@ -287,11 +288,14 @@ async fn asr_tts_services_resolve_for_the_tenant() {
         job_id: Uuid::new_v4(),
         job_key: "other".into(),
     };
-    assert!(provider_clients(&st, &other).await.unwrap().is_none());
+    assert_eq!(
+        provider_clients(&st, &other).await.unwrap_err().code(),
+        "unconfigured"
+    );
 }
 
 #[tokio::test]
-async fn unbound_tenant_voice_409_provider_not_configured() {
+async fn unbound_tenant_voice_is_503_unconfigured() {
     let fake = fake().await;
     let e = common::env_with(with_keys).await;
     let f = crate::common::design_contract::new_job(&e).await;
@@ -309,17 +313,20 @@ async fn unbound_tenant_voice_409_provider_not_configured() {
     let (s, b) = send(&app, turn(&scope.job_key, &user)).await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, "provider_not_configured"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{b}"
     );
 
-    // only asr registered: still not configured, and no gateway is called
+    // only asr registered: still unconfigured, and no gateway is called
     common::services::asr(&e, f.tenant, &fake.base, "whisper", "sk-ears-only-1").await;
-    assert!(provider_clients(&st, &scope).await.unwrap().is_none());
+    assert_eq!(
+        provider_clients(&st, &scope).await.unwrap_err().code(),
+        "unconfigured"
+    );
     let (s, b) = send(&app, turn(&scope.job_key, &user)).await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, "provider_not_configured"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{b}"
     );
     assert!(fake.hits.all().is_empty(), "{:?}", fake.hits.all());
@@ -350,9 +357,9 @@ async fn interaction_backend_resolves_qualify_service() {
     };
     let ask = |s: &Scope| InteractionRequest::new(s, vec![Message::text(Role::User, "hi")]);
 
-    // no llm_small row: not configured
+    // no llm_small row: unconfigured
     let r = collect(backend.respond(ask(&mine))).await;
-    assert!(matches!(r, Err(BackendError::NotConfigured(_))), "{r:?}");
+    assert!(matches!(r, Err(BackendError::Unconfigured(_))), "{r:?}");
     assert!(fake.hits.all().is_empty());
 
     // register the tenant's qualify service
@@ -381,7 +388,7 @@ async fn interaction_backend_resolves_qualify_service() {
         job_key: "other".into(),
     };
     let r = collect(backend.respond(ask(&other))).await;
-    assert!(matches!(r, Err(BackendError::NotConfigured(_))), "{r:?}");
+    assert!(matches!(r, Err(BackendError::Unconfigured(_))), "{r:?}");
     assert!(fake.hits.all().len() == 1);
 }
 

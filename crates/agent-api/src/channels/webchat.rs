@@ -2726,7 +2726,10 @@ async fn history(
 /// The customer-facing code of a backend failure (no operator detail).
 fn public_code(e: &BackendError) -> &'static str {
     match e {
-        BackendError::NotConfigured(_) | BackendError::NotLive(_) => "not_available",
+        BackendError::NotConfigured(_)
+        | BackendError::Unconfigured(_)
+        | BackendError::TokenRequired(_)
+        | BackendError::NotLive(_) => "not_available",
         BackendError::Unavailable(_) => "unavailable",
         BackendError::Upstream(_) => "upstream_error",
     }

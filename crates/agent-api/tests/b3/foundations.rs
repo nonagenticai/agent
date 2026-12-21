@@ -643,9 +643,10 @@ fn debug_never_prints_tokens_or_keys() {
         }
         assert!(s.contains("[redacted]"), "{s}");
     }
-    // what is not secret is still visible
+    // what is not secret is still visible; an opened secret exposes its plaintext through `expose` only
     assert!(shown[1].contains(&a.to_string()), "{}", shown[1]);
-    assert!(shown[4].contains(&sealed.fingerprint), "{}", shown[4]);
+    assert!(shown[3].contains(&sealed.fingerprint), "{}", shown[3]);
+    assert_eq!(opened.expose(), "sk-debug-secret");
 }
 
 /// I4: a passed-through refusal carries agent's message per code; strata's text (store ids, paths, strata routes)

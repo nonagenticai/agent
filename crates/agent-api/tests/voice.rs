@@ -368,7 +368,7 @@ async fn form_limits() {
 }
 
 #[tokio::test]
-async fn a_tenant_without_a_speech_provider_is_409() {
+async fn a_tenant_without_a_speech_provider_is_503_unconfigured() {
     // the platform gateway is configured but this tenant is not allow-listed
     let e = setup_listed(
         Some(Arc::new(Hello::default())),
@@ -379,7 +379,7 @@ async fn a_tenant_without_a_speech_provider_is_409() {
     let (s, b) = send(&e.app, turn(TURNS, Some(&member()), &[audio()])).await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, Some("provider_not_configured")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("unconfigured")),
         "{b}"
     );
     // no platform gateway at all (the env block unset)
@@ -387,7 +387,7 @@ async fn a_tenant_without_a_speech_provider_is_409() {
     let (s, b) = send(&e.app, turn(TURNS, Some(&member()), &[audio()])).await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, Some("provider_not_configured")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("unconfigured")),
         "{b}"
     );
 }
@@ -404,12 +404,12 @@ async fn an_unreachable_speech_service_is_503() {
 }
 
 #[tokio::test]
-async fn unconfigured_backend_is_409_provider_not_configured() {
+async fn unconfigured_backend_is_503_unconfigured() {
     let e = setup(None, Some(Speech::hearing("hi"))).await;
     let (s, b) = send(&e.app, turn(TURNS, Some(&member()), &[audio()])).await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, Some("provider_not_configured")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("unconfigured")),
         "{b}"
     );
 }
