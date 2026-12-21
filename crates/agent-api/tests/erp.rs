@@ -598,7 +598,8 @@ async fn management_api_is_tenant_and_env_scoped_and_audits_ids_only() {
 #[tokio::test]
 async fn operations_are_scoped_and_validate_state() {
     let w = world().await;
-    let _ = install(&w, &w.im_a).await;
+    let (s, b) = install(&w, &w.im_a).await;
+    assert_eq!(s, axum::http::StatusCode::OK, "{b}");
     seed_retail(&w.e, &w.im_a, "prod", "a").await;
     seed_retail(&w.e, &w.im_b, "prod", "b").await;
     seed_retail(&w.e, &w.im_a, "test", "t").await;
@@ -1072,7 +1073,8 @@ async fn run(
 #[tokio::test]
 async fn runtime_executor_runs_platform_erp_through_field_maps() {
     let w = world().await;
-    let _ = install(&w, &w.im_a).await;
+    let (s, b) = install(&w, &w.im_a).await;
+    assert_eq!(s, axum::http::StatusCode::OK, "{b}");
     seed_retail(&w.e, &w.im_a, "test", "rt").await;
     let x = ConnectorExecutor::new(w.e.state.clone());
 
@@ -1121,7 +1123,7 @@ async fn runtime_executor_runs_platform_erp_through_field_maps() {
     .await;
     assert_eq!(out.state, OpState::Ok);
     let ids = out.output["order_id"].as_array().unwrap();
-    assert!(ids.iter().any(|v| v == "RET-01"), "{ids:?}");
+    assert!(ids.iter().any(|v| v.as_str() == Some("RET-01")), "{ids:?}");
     assert_eq!(ids.len(), 3);
 
     // offering.list / party.list columnar mappings

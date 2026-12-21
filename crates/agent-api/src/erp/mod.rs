@@ -592,7 +592,7 @@ async fn hydrate_payment(
     p: &mut PaymentRow,
 ) -> Result<(), OpError> {
     if p.party_id.is_empty() && !p.order_id.is_empty() {
-        let party: Option<String> = sqlx::query_scalar(
+        let party: Option<String> = sqlx::query_scalar::<_, String>(
             "SELECT party_id FROM erp_order WHERE tenant_id = $1 AND env = $2 AND id = $3",
         )
         .bind(tenant)
@@ -600,27 +600,27 @@ async fn hydrate_payment(
         .bind(&p.order_id)
         .fetch_optional(&mut *conn)
         .await
-        .map_err(db_error)?
-        .flatten();
-        if let Some(party) = party {
+        .map_err(db_error)?;
+        if let Some(party) = party.filter(|p| !p.is_empty()) {
             p.party_id = party;
         }
     }
-    if (p.email.is_empty() || p.postcode.is_empty()) && !p.party_id.is_empty() {
-        if let Some(party) = party_by_id(conn, tenant, env, &p.party_id).await? {
-            if p.email.is_empty() {
-                p.email = party.email;
-            }
-            if p.postcode.is_empty() {
-                p.postcode = party
-                    .postal_address
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .and_then(|o| o.get("postcode"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-            }
+    if (p.email.is_empty() || p.postcode.is_empty())
+        && !p.party_id.is_empty()
+        && let Some(party) = party_by_id(conn, tenant, env, &p.party_id).await?
+    {
+        if p.email.is_empty() {
+            p.email = party.email;
+        }
+        if p.postcode.is_empty() {
+            p.postcode = party
+                .postal_address
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("postcode"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
         }
     }
     Ok(())
@@ -633,21 +633,22 @@ async fn hydrate_order(
     env: &str,
     o: &mut OrderRow,
 ) -> Result<(), OpError> {
-    if (o.email.is_empty() || o.postcode.is_empty()) && !o.party_id.is_empty() {
-        if let Some(party) = party_by_id(conn, tenant, env, &o.party_id).await? {
-            if o.email.is_empty() {
-                o.email = party.email;
-            }
-            if o.postcode.is_empty() {
-                o.postcode = party
-                    .postal_address
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .and_then(|o| o.get("postcode"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-            }
+    if (o.email.is_empty() || o.postcode.is_empty())
+        && !o.party_id.is_empty()
+        && let Some(party) = party_by_id(conn, tenant, env, &o.party_id).await?
+    {
+        if o.email.is_empty() {
+            o.email = party.email;
+        }
+        if o.postcode.is_empty() {
+            o.postcode = party
+                .postal_address
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("postcode"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
         }
     }
     Ok(())
@@ -1136,7 +1137,7 @@ async fn party_list(
     let order_id = optional_text(inputs, "order_id")?;
     let order_party = match order_id.as_deref() {
         Some(oid) => {
-            let party: Option<String> = sqlx::query_scalar(
+            let party: Option<String> = sqlx::query_scalar::<_, String>(
                 "SELECT party_id FROM erp_order WHERE tenant_id = $1 AND env = $2 AND id = $3",
             )
             .bind(tenant)
@@ -1144,10 +1145,8 @@ async fn party_list(
             .bind(oid)
             .fetch_optional(&mut *conn)
             .await
-            .map_err(db_error)?
-            .flatten()
-            .filter(|p| !p.is_empty());
-            match party {
+            .map_err(db_error)?;
+            match party.filter(|p| !p.is_empty()) {
                 Some(p) => Some(p),
                 None => return Ok(json!({"customers": []})),
             }
