@@ -19,5 +19,5 @@ mod kinds;
 mod lease_claims;
 mod release_backfill;
 mod shadow;
-mod support;
+pub(crate) mod support;
 mod validation_grid;
