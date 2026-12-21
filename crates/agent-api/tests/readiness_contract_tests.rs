@@ -151,18 +151,18 @@ async fn evaluate(w: &World) -> Evaluation {
     evaluate_with(w, &r).await
 }
 
-fn dor_tests(ev: &Evaluation) -> (ReadinessStatus, String) {
+fn dor_tests(ev: &Evaluation, job_key: &str) -> (ReadinessStatus, String) {
     let s = ev
         .definition_of_ready
         .iter()
         .find(|s| s.key == "dor_tests")
         .expect("a dor_tests line");
     assert_eq!(s.label, "Contract tests");
-    assert_eq!(s.href, format!("/admin/jobs/{JOB}/operations"));
+    assert_eq!(s.href, format!("/admin/jobs/{job_key}/operations"));
     (s.status, s.detail.clone())
 }
 
-fn tests_step(ev: &Evaluation) -> (ReadinessStatus, String) {
+fn tests_step(ev: &Evaluation, job_key: &str) -> (ReadinessStatus, String) {
     let s = ev
         .board
         .steps
@@ -170,7 +170,7 @@ fn tests_step(ev: &Evaluation) -> (ReadinessStatus, String) {
         .find(|s| s.key == "tests")
         .expect("the tests step");
     assert_eq!(s.label, "Test");
-    assert_eq!(s.href, format!("/admin/jobs/{JOB}/operations"));
+    assert_eq!(s.href, format!("/admin/jobs/{job_key}/operations"));
     (s.status, s.detail.clone())
 }
 
@@ -197,14 +197,14 @@ async fn dor_tests_pending_without_a_contract_result() {
     let w = world().await;
     let ev = evaluate(&w).await;
     assert_eq!(
-        dor_tests(&ev),
+        dor_tests(&ev, JOB),
         (
             ReadinessStatus::Todo,
             "1 not run yet: case.read on shop-prod".to_string()
         )
     );
     assert_eq!(tests_area(&ev), (AreaStatus::Todo, 0, 1));
-    assert_eq!(tests_step(&ev), dor_tests(&ev));
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
     assert_eq!(
         pending_warnings(&ev),
         1,
@@ -219,11 +219,11 @@ async fn dor_tests_green_after_a_passing_result() {
     result(&w, "green").await;
     let ev = evaluate(&w).await;
     assert_eq!(
-        dor_tests(&ev),
+        dor_tests(&ev, JOB),
         (ReadinessStatus::Done, "All green".to_string())
     );
     assert_eq!(tests_area(&ev), (AreaStatus::Ok, 1, 1));
-    assert_eq!(tests_step(&ev), dor_tests(&ev));
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
     assert_eq!(pending_warnings(&ev), 0);
 }
 
@@ -249,8 +249,9 @@ async fn dor_tests_not_applicable_when_no_operation_needs_a_test() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let job_key = f.job_ref().key;
     assert_eq!(
-        dor_tests(&ev),
+        dor_tests(&ev, &job_key),
         (
             ReadinessStatus::NotApplicable,
             agent_api::readiness::contract_tests::NOTHING_REQUIRED.to_string()
@@ -258,7 +259,7 @@ async fn dor_tests_not_applicable_when_no_operation_needs_a_test() {
     );
     assert_eq!(tests_area(&ev), (AreaStatus::NotApplicable, 0, 0));
     assert_eq!(pending_warnings(&ev), 0);
-    assert_eq!(tests_step(&ev), dor_tests(&ev));
+    assert_eq!(tests_step(&ev, &job_key), dor_tests(&ev, &job_key));
 }
 
 #[tokio::test]
@@ -268,14 +269,14 @@ async fn dor_tests_failing_after_a_failing_latest_result() {
     result(&w, "red").await;
     let ev = evaluate(&w).await;
     assert_eq!(
-        dor_tests(&ev),
+        dor_tests(&ev, JOB),
         (
             ReadinessStatus::Blocked,
             "1 failing: case.read on shop-prod".to_string()
         )
     );
     assert_eq!(tests_area(&ev), (AreaStatus::Gap, 0, 1));
-    assert_eq!(tests_step(&ev), dor_tests(&ev));
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
     assert_eq!(pending_warnings(&ev), 1);
 }
 
@@ -326,9 +327,9 @@ async fn configured_external_job_has_truthful_checklist_steps() {
         mapping.detail.contains("template mapping") && mapping.detail.contains("1 override"),
         "{mapping:?}"
     );
-    assert_eq!(tests_step(&ev), dor_tests(&ev));
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
     assert_eq!(
-        tests_step(&ev),
+        tests_step(&ev, JOB),
         (ReadinessStatus::Done, "All green".to_string())
     );
     for s in ev.board.steps.iter().chain(&ev.definition_of_ready) {
