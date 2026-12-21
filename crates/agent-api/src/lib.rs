@@ -19,6 +19,7 @@ pub mod conveyor;
 pub mod crypto;
 pub mod design;
 pub mod discovery;
+pub mod erp;
 pub mod error;
 pub mod generator;
 pub mod handover;
