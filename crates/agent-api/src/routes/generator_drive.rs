@@ -611,15 +611,15 @@ async fn platform_abandon(
         .execute(&mut *tx)
         .await?;
     drive::event(
-        &mut *tx,
+        &mut tx,
         &run,
         &who.actor,
         "generator.abandon",
         json!({"scope": "platform"}),
     )
     .await?;
-    let run = store::run(&mut *tx, id).await?;
-    let view = drive::detail(&mut *tx, &run).await?;
+    let run = store::run(&mut tx, id).await?;
+    let view = drive::detail(&mut tx, &run).await?;
     tx.commit().await?;
     Ok(Json(view))
 }
