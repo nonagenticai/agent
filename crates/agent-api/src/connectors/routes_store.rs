@@ -623,7 +623,7 @@ pub async fn view_of(
     expected: ExpectedCatalogue,
     routes: Vec<OperationRoute>,
 ) -> ApiResult<JobRouteView> {
-    let instances = inst_db::all(&mut *conn).await?;
+    let instances = inst_db::all(&mut *conn, false).await?;
     let results = inst_db::results(&mut *conn, None).await?;
     let mut templates = BTreeMap::new();
     let mut data = RouteData {

@@ -7,8 +7,10 @@
 	// D69: the system itself (connection, credential, pin) is a per-environment resource and saves live; the field
 	// mapping overrides are design — saved to the draft of every job, live when each job publishes.
 	import '$lib/phone-stack.css';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, app, guard } from '$lib/app.svelte';
+	import { ApiError } from '$lib/api/errors';
 	import { session } from '$lib/auth/session.svelte';
 	import { canWrite, writeAttrs, writeHint } from '$lib/auth/roles';
 	import { Resource } from '$lib/load.svelte';
@@ -20,6 +22,7 @@
 	import Callout from '$lib/ui/Callout.svelte';
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import Select from '$lib/ui/Select.svelte';
+	import Drawer from '$lib/ui/Drawer.svelte';
 	import Tabs from '$lib/ui/Tabs.svelte';
 	import LiveNote from '$lib/release/LiveNote.svelte';
 	import TenantDraftBar from '$lib/release/TenantDraftBar.svelte';
@@ -90,6 +93,31 @@
 	let repinning = $state(false);
 	let probeVals = $state<Record<string, string>>({});
 	let probeSaved = $state(false);
+	let archiveOpen = $state(false);
+	let archiveConfirm = $state('');
+	let archiveBusy = $state(false);
+	let archiveErr = $state<{ code: string; message: string } | null>(null);
+
+	function openArchive() {
+		archiveConfirm = '';
+		archiveErr = null;
+		archiveOpen = true;
+	}
+	async function archiveSystem() {
+		if (archiveBusy || archiveConfirm.trim() !== id) return;
+		archiveBusy = true;
+		archiveErr = null;
+		try {
+			await api().archiveConnectorInstance(id, { confirm_key: archiveConfirm.trim() });
+			toast(`System ${id} archived.`);
+			archiveOpen = false;
+			await goto('/admin/connections/systems');
+		} catch (e) {
+			archiveErr =
+				e instanceof ApiError ? { code: e.code, message: e.message } : { code: 'error', message: String(e) };
+		}
+		archiveBusy = false;
+	}
 
 	// ---- authorization-code Connect (B7): the browser leaves for the provider's consent and comes back with
 	// `?oauth=connected` or `?oauth_error=<code>` ----
@@ -1351,11 +1379,82 @@
 							<dd>{d.names[i.created_by] ?? i.created_by} · {i.created_at.slice(0, 10)}</dd>
 						</dl>
 					</Card>
+
+					{#if !i.platform && !i.archived_at}
+						<Card
+							title="Archive system"
+							sub="Remove a leftover or retired system from every listing, route and runtime read. Permanent."
+						>
+							<div class="actions">
+								<button
+									class="btn danger"
+									type="button"
+									data-testid="archive-system"
+									{...writeAttrs(session, 'integrations_manager')}
+									disabled={!writable}
+									onclick={openArchive}
+								>
+									Archive system…
+								</button>
+								{#if !writable}<span class="muted">{writeHint('integrations_manager')}</span>{/if}
+							</div>
+						</Card>
+					{/if}
 				{/if}
 			</div>
 		</Tabs>
 	{/snippet}
 </LoadState>
+
+<Drawer bind:open={archiveOpen} title="Archive system">
+	{#snippet sub()}
+		{#if res.value.state === 'ok'}
+			<span>{res.value.data.instance.label} · <span class="mono">{id}</span></span>
+		{/if}
+	{/snippet}
+	{#if res.value.state === 'ok'}
+		<div class="stack" data-testid="archive-system-panel">
+			<Callout kind="gap" title="Archiving is permanent">
+				<span data-testid="archive-system-consequences">
+					The system leaves every listing, route and runtime read (404), its sealed credential and sample
+					response are wiped, and pending sign-in attempts are cancelled. Contract results, call history and
+					audit stay. This cannot be undone.
+				</span>
+			</Callout>
+			<label class="field">
+				<span class="label">Type <span class="mono">{id}</span> to confirm</span>
+				<input
+					class="input mono"
+					bind:value={archiveConfirm}
+					placeholder={id}
+					data-testid="archive-system-confirm"
+				/>
+			</label>
+			{#if archiveErr}
+				<Callout
+					kind="err"
+					title={archiveErr.code === 'instance_in_use' ? 'System is still in use' : 'System not archived'}
+				>
+					<span data-testid="archive-system-error">
+						<span class="mono">{archiveErr.code}</span> — {archiveErr.message}
+					</span>
+				</Callout>
+			{/if}
+			<div class="actions">
+				<button class="btn" type="button" onclick={() => (archiveOpen = false)}>Cancel</button>
+				<button
+					class="btn danger"
+					type="button"
+					data-testid="archive-system-submit"
+					disabled={archiveBusy || archiveConfirm.trim() !== id}
+					onclick={archiveSystem}
+				>
+					{archiveBusy ? 'Archiving…' : 'Archive system'}
+				</button>
+			</div>
+		</div>
+	{/if}
+</Drawer>
 
 <style>
 	.t11-decide {

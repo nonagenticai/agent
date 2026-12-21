@@ -112,10 +112,12 @@ impl RouteHealth {
         if let Some(h) = self.cached(tenant, instance, now) {
             return h;
         }
-        match sqlx::query_scalar::<_, String>("SELECT status FROM connector_instance WHERE id = $1")
-            .bind(instance)
-            .fetch_optional(&mut *c)
-            .await
+        match sqlx::query_scalar::<_, String>(
+            "SELECT status FROM connector_instance WHERE id = $1 AND archived_at IS NULL",
+        )
+        .bind(instance)
+        .fetch_optional(&mut *c)
+        .await
         {
             Ok(status) => {
                 let h = Health::of_status(status.as_deref());
