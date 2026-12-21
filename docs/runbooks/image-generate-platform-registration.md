@@ -62,7 +62,9 @@ The platform routes take no `X-Active-Tenant-Id`; the release routes run as the 
 scripts/platform-image-generate.sh --check
 ```
 
-Read-only equivalents (all need `Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER`):
+Equivalent SuperAdmin reads (all need `Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER`; these four write nothing —
+the separate `operation_expectation` probe in `--check` reads the department family export, which records one
+`platform.export` audit row):
 
 ```bash
 curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
@@ -310,14 +312,16 @@ For each tenant whose job pins `job/website_chat_agent` (§ Scope):
 
    `state` becomes `succeeded` with `result.release` and `result.applied`, or `failed` with `error`
    (`bundle_incomplete`/`compile_failed`/`violations` name the blocking item — fix the platform row, do not bypass the
-   gate). A `409 nothing_to_publish` means the job already runs a release with this exact hash and pins; verify the job's
-   pins below. If `apply: true` did not apply (or you cut without it), POST
+   gate). `adopted_pins` runs in the cut worker, so a job already pinning the newest job-layer tag fails the cut with
+   `error.code: "nothing_to_adopt"` (not a POST 409); re-queue the cut without `adopt_pins`. A `409
+   nothing_to_publish` means the job already runs a release with this exact hash and pins; verify the job's pins
+   below. If `apply: true` did not apply (or you cut without it), POST
    `.../api/jobs/website_chat/releases/<release_id>/apply`.
 
-`scripts/platform-image-generate.sh --release <tenant-uuid>:website_chat` performs step 0 plus steps 1–3, handles
-`409 nothing_to_adopt` by cutting without `adopt_pins` (the job already pins the newest job tag), and prints the job's
-resulting template, current release and pins. For the legacy dev tenant also release `website_chat_validator` if it
-should stay current:
+`scripts/platform-image-generate.sh --release <tenant-uuid>:website_chat` performs step 0 plus steps 1–3, retries a
+cut that failed with `error.code: "nothing_to_adopt"` once without `adopt_pins`, and prints the job's resulting
+template, current release and pins. For the legacy dev tenant also release `website_chat_validator` if it should stay
+current:
 
 ```bash
 scripts/platform-image-generate.sh \

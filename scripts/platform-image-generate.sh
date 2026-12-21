@@ -26,8 +26,8 @@
 #            job/website_chat_agent. Tagging publishes every untagged revision in the family, so
 #            review pending drafts first (GET /api/platform/templates).
 # --release  ensure the job's assistant role switch is on, then cut + apply the job with apply:true
-#            and adopt_pins=[--adopt-pin] (a 409 nothing_to_adopt cuts without adopt_pins). Prints the
-#            resulting template, current release and pins.
+#            and adopt_pins=[--adopt-pin] (a failed cut with error.code nothing_to_adopt is retried
+#            once without adopt_pins). Prints the resulting template, current release and pins.
 #
 # Exit codes: 0 ok (--check: all present), 1 --check found missing items or an API/configuration
 # failure, 2 usage, 3 missing configuration (bearer/curl/jq).
@@ -360,7 +360,7 @@ release_one() { # tenant:job
 
   api GET "/api/jobs/$job/target" "" -H "$tenant_header"
   expect_status "200" "GET target for $job in $tenant"
-  local seen body cut_id state result release_id
+  local seen body cut_id state result release_id used_adopt=1
   seen="$(printf '%s' "$API_BODY" | jq -c '.selection_updated_at // null')"
   body="$(jq -nc --argjson seen "$seen" --arg pin "$ADOPT_PIN" \
     '{apply: true, selection_seen_at: $seen, adopt_pins: [$pin]}')"
@@ -373,20 +373,8 @@ release_one() { # tenant:job
         return 0 ;;
       cut_in_progress)
         fail "a cut is already running for $job; wait for it and retry" ;;
-      nothing_to_adopt)
-        echo "  job already pins the newest $ADOPT_PIN; cutting without adopt_pins"
-        body="$(jq -nc --argjson seen "$seen" '{apply: true, selection_seen_at: $seen}')"
-        api POST "/api/jobs/$job/releases" "$body" -H "$tenant_header"
-        if [ "$API_STATUS" = 409 ]; then
-          case "$(err_code)" in
-            nothing_to_publish)
-              echo "  already current (nothing_to_publish); verify pins with GET /api/jobs/$job"
-              return 0 ;;
-            cut_in_progress)
-              fail "a cut is already running for $job; wait for it and retry" ;;
-          esac
-        fi
-        ;;
+      *)
+        fail "queue release cut for $job in $tenant (HTTP $API_STATUS)" ;;
     esac
   fi
   expect_status "202" "queue release cut for $job in $tenant"
@@ -413,6 +401,29 @@ release_one() { # tenant:job
         echo "  job: template=$(printf '%s' "$API_BODY" | jq -r '.template') current_release=$(printf '%s' "$API_BODY" | jq -r '.current_release.id') pins=$(printf '%s' "$API_BODY" | jq -c '.pins')"
         return 0 ;;
       failed)
+        # adopted_pins runs in the cut worker, so nothing_to_adopt surfaces as a failed cut, not a POST 409.
+        if [ "$used_adopt" = 1 ] && [ "$(printf '%s' "$API_BODY" | jq -r '.error.code // empty')" = "nothing_to_adopt" ]; then
+          echo "  cut $cut_id failed nothing_to_adopt (job already pins the newest $ADOPT_PIN); retrying without adopt_pins"
+          body="$(jq -nc --argjson seen "$seen" '{apply: true, selection_seen_at: $seen}')"
+          used_adopt=0
+          api POST "/api/jobs/$job/releases" "$body" -H "$tenant_header"
+          if [ "$API_STATUS" = 409 ]; then
+            case "$(err_code)" in
+              nothing_to_publish)
+                echo "  already current (nothing_to_publish); verify pins with GET /api/jobs/$job"
+                return 0 ;;
+              cut_in_progress)
+                fail "a cut is already running for $job; wait for it and retry" ;;
+              *)
+                fail "queue release cut for $job in $tenant (HTTP $API_STATUS)" ;;
+            esac
+          fi
+          expect_status "202" "queue release cut without adopt_pins for $job in $tenant"
+          cut_id="$(printf '%s' "$API_BODY" | jq -r '.cut.id')"
+          [ -n "$cut_id" ] && [ "$cut_id" != "null" ] || fail "cut response has no id"
+          tries=0
+          continue
+        fi
         fail "cut $cut_id failed for $job: $(printf '%s' "$API_BODY" | jq -c '.error')" ;;
       queued|running)
         tries=$((tries + 1))
