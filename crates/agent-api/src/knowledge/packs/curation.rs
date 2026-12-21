@@ -5,7 +5,7 @@
 //!
 //! The platform plane is the `AGENT_PLATFORM_TENANT_ID` pair (the strata platform owner, handoff item 6). It needs no
 //! agent `tenants` row: `strata::gate` reads only the token map and the tenant-scoped provisioning state, which is
-//! empty for an id that was never provisioned (PK Q2, task-T8-report.md).
+//! empty for an id that was never provisioned (PK Q2, task-T8-report.md). Boot never creates a row for this id.
 use agent_model::kinds::{Kind, Op};
 use reqwest::Url;
 use serde_json::{Value, json};

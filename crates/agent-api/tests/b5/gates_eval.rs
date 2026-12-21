@@ -1,6 +1,6 @@
 //! B5 T10 — the gate playground (`POST /api/jobs/{job}/gates/evaluate`), the runtime's verdict log
-//! (`job_design::gates::engine::{evaluate, log}`) and `GET /api/jobs/{job}/gates/verdicts`. The job's tenant is the
-//! platform tenant (`AGENT_PLATFORM_TENANT_ID`), so its `gates` use resolves to the internal Laya (D70), here the
+//! (`job_design::gates::engine::{evaluate, log}`) and `GET /api/jobs/{job}/gates/verdicts`. The job's tenant is
+//! platform-owned (`tenants.platform_owned`), so its `gates` use resolves to the internal Laya (D70), here the
 //! loopback fake of `laya.rs`. Real Postgres 18; the playground through `agent_app`, the runtime run as
 //! `agent_runtime`.
 use agent_api::design::{CaseDesign, DesignOf};
@@ -33,12 +33,16 @@ async fn setup(mode: &str) -> Ex {
     let tenant = Uuid::new_v4();
     let url = fake.url(mode);
     let e = common::env_with(|vars| {
-        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         vars.insert("INTERNAL_LAYA_URL".into(), url);
         vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
     })
     .await;
     let f = crate::b5::support::new_job_for(&e, tenant).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     insert_user(&e.owner, DESIGNER, tenant, "job_designer").await;
     insert_user(&e.owner, OBSERVER, tenant, "").await;
     Ex {

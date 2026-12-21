@@ -1,9 +1,9 @@
 //! E2 + E3: a fresh platform is configured through the authoring routes alone. `POST /api/platform/objects` and
 //! `POST /api/platform/operations` create catalogue rows (SuperAdmin; 409 on a duplicate key, 422 on an invalid
-//! body), and the platform tenant named by `AGENT_PLATFORM_TENANT_ID` exists after boot without any content.
+//! body), and boot never creates a tenants row for `AGENT_PLATFORM_TENANT_ID` (the platform-scope tenant is
+//! registered through the normal create + licence flow).
 use crate::common;
 
-use agent_api::platform::bootstrap::ensure_platform_tenant;
 use axum::http::StatusCode;
 use common::{TestEnv, env_bare, env_bare_with, get, json, person, send, super_admin};
 use serde_json::{Value, json};
@@ -276,29 +276,21 @@ async fn a_contract_operation_cannot_be_authored_below_its_contract_level() {
 }
 
 #[tokio::test]
-async fn platform_tenant_exists_after_boot() {
+async fn platform_tenant_is_not_created_at_boot() {
     let id = Uuid::new_v4();
     let e = env_bare_with(|v| {
         v.insert("AGENT_PLATFORM_TENANT_ID".into(), id.to_string());
     })
     .await;
-    let row: (String, bool, String) =
-        sqlx::query_as("SELECT name, platform_owned, status FROM tenants WHERE id = $1")
-            .bind(id)
-            .fetch_one(&e.owner)
-            .await
-            .expect("the platform tenant row exists");
-    assert_eq!(row, ("Platform".into(), true, "active".into()));
-    // idempotent: a second ensure changes nothing and does not fail
-    let mut c = e.owner.acquire().await.unwrap();
-    ensure_platform_tenant(&mut c, Some(id)).await.unwrap();
-    drop(c);
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants")
         .fetch_one(&e.owner)
         .await
         .unwrap();
-    assert_eq!(n, 1);
-    // identity only: no layers, no rows
+    assert_eq!(
+        n, 0,
+        "boot must not create a tenants row for AGENT_PLATFORM_TENANT_ID"
+    );
+    // and no layers/content either
     let layers: i64 = sqlx::query_scalar("SELECT count(*) FROM layer")
         .fetch_one(&e.owner)
         .await

@@ -74,18 +74,22 @@ async fn setup() -> Fx {
     fixture(e, f, None).await
 }
 
-/// A platform-tenant job whose `gates` use resolves to the internal Laya: the T9 fake in `mode` (as `gates_eval`).
+/// A platform-owned job whose `gates` use resolves to the internal Laya: the T9 fake in `mode` (as `gates_eval`).
 async fn setup_laya(mode: &str) -> Fx {
     let fk = fake().await;
     let tenant = Uuid::new_v4();
     let url = fk.url(mode);
     let e = common::env_with(|vars| {
-        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         vars.insert("INTERNAL_LAYA_URL".into(), url);
         vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
     })
     .await;
     let f = crate::b5::support::new_job_for(&e, tenant).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     fixture(e, f, Some(fk)).await
 }
 

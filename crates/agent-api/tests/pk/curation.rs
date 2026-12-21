@@ -6,9 +6,9 @@
 //! unreference tombstones and tags; URL jobs go to strata_ingest with per-URL provenance; a file upload (T6b) sends
 //! `topic_keys` + `provenance` before the file parts and a licence strata refuses reads `licence_refused`.
 //!
-//! Curation never reads the platform owner's agent `tenants` row (PK Q2: production had none), so it is not asserted
-//! absent: boot bootstraps the platform tenant when `AGENT_PLATFORM_TENANT_ID` is set. Real Postgres 18 (the pk
-//! binary's container, a fresh database per test) and the strata fake.
+//! Curation never reads the platform owner's agent `tenants` row (PK Q2: production had none), and boot no longer
+//! creates one for `AGENT_PLATFORM_TENANT_ID`. Real Postgres 18 (the pk binary's container, a fresh database per test)
+//! and the strata fake.
 use crate::common;
 
 use agent_api::knowledge::packs::template as packs;

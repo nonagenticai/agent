@@ -724,17 +724,21 @@ fn any_job() -> JobRef {
 }
 
 #[tokio::test]
-async fn platform_tenant_gates_resolve_to_internal_laya_when_key_set() {
+async fn platform_owned_tenant_gates_resolve_to_internal_laya_when_key_set() {
     let f = fake().await;
     let tenant = Uuid::new_v4();
     let laya_url = format!("{}/", f.url("ok"));
     let e = common::env_with(|vars| {
-        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         vars.insert("INTERNAL_LAYA_URL".into(), laya_url);
         vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
     })
     .await;
     insert_tenant(&e.owner, tenant, &format!("Platform {tenant}")).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
     let g = llm::resolve(
         &mut tx,
@@ -780,13 +784,15 @@ async fn platform_tenant_gates_resolve_to_internal_laya_when_key_set() {
 }
 
 #[tokio::test]
-async fn platform_tenant_gates_unbound_without_key() {
+async fn platform_owned_tenant_gates_unbound_without_key() {
     let tenant = Uuid::new_v4();
-    let e = common::env_with(|vars| {
-        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
-    })
-    .await;
+    let e = common::env().await;
     insert_tenant(&e.owner, tenant, &format!("Platform {tenant}")).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
     let g = llm::resolve(
         &mut tx,

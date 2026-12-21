@@ -366,14 +366,15 @@ async fn hosting_internal_for_platform_owned_tenant() {
 }
 
 #[tokio::test]
-async fn boot_marks_platform_owned_tenant() {
+async fn boot_does_not_create_or_mark_a_platform_tenant() {
     let url = common::fresh_database().await;
     let e = common::env_for(url.clone()).await;
-    let (platform, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let (platform, other, flagged) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     insert_tenant(&e.owner, platform, &format!("Platform {platform}")).await;
     insert_tenant(&e.owner, other, &format!("Other {other}")).await;
+    insert_tenant(&e.owner, flagged, &format!("Flagged {flagged}")).await;
     sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(other)
+        .bind(flagged)
         .execute(&e.owner)
         .await
         .unwrap();
@@ -384,37 +385,44 @@ async fn boot_marks_platform_owned_tenant() {
         .await
         .unwrap();
     let owned: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT id, platform_owned FROM tenants WHERE id IN ($1, $2) ORDER BY platform_owned DESC",
+        "SELECT id, platform_owned FROM tenants WHERE id IN ($1, $2, $3) ORDER BY id",
     )
     .bind(platform)
     .bind(other)
+    .bind(flagged)
     .fetch_all(&e.owner)
     .await
     .unwrap();
-    assert_eq!(
-        owned,
-        [(platform, true), (other, false)],
-        "exactly the configured tenant is platform-owned"
+    let flag_of = |id: Uuid| owned.iter().find(|(t, _)| *t == id).unwrap().1;
+    assert!(
+        !flag_of(platform),
+        "AGENT_PLATFORM_TENANT_ID does not mark the row"
     );
-    // I2: the variable removed, the next boot clears the flag (no tenant keeps the platform key)
+    assert!(!flag_of(other));
+    assert!(
+        flag_of(flagged),
+        "boot leaves an explicit platform_owned flag as it is"
+    );
+    // a boot with the variable unset changes nothing either
     let vars = common::base_env(&url);
     assert!(!vars.contains_key("AGENT_PLATFORM_TENANT_ID"));
     let cfg = agent_api::config::Config::from_lookup(|k| vars.get(k).cloned()).unwrap();
     agent_api::state::build_for_tests(cfg, common::TEST_SECRET)
         .await
         .unwrap();
-    let flagged: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM tenants WHERE id IN ($1, $2) AND platform_owned ORDER BY id",
+    let flagged_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM tenants WHERE id IN ($1, $2, $3) AND platform_owned ORDER BY id",
     )
     .bind(platform)
     .bind(other)
+    .bind(flagged)
     .fetch_all(&e.owner)
     .await
     .unwrap();
     assert_eq!(
-        flagged,
-        Vec::<Uuid>::new(),
-        "no tenant stays platform-owned"
+        flagged_ids,
+        vec![flagged],
+        "boot does not reconcile platform_owned from AGENT_PLATFORM_TENANT_ID"
     );
 }
 
@@ -1338,12 +1346,16 @@ async fn test_internal_uses_platform_key() {
     let int_url = format!("{}/int", fake.base);
     let e = common::env_with(|vars| {
         with_keys(vars);
-        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         vars.insert("INTERNAL_LLM_URL".into(), int_url);
         vars.insert("INTERNAL_LLM_KEY".into(), SERVICE_KEY.into());
     })
     .await;
     insert_tenant(&e.owner, tenant, &format!("Platform {tenant}")).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let w = world_in(e, tenant, fake).await;
     let v = w.view().await;
     assert_eq!(v["hosting"], "internal", "{v}");
