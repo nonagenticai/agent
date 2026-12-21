@@ -1,21 +1,26 @@
 //! 0298 — connector-instance archive: `POST /api/connections/systems/{id}/archive` and the read filters.
 //! Covered: role guard (integrations_manager, tenant_admin implied), confirm key, missing/already archived 404,
-//! platform-managed 409, in-use refusals (working route, mapping override, non-withdrawn release snapshot route and
-//! mapping; a withdrawn release is ignored), list hiding / `include_archived`, every `{id}` route 404, credential +
+//! platform-managed 409, in-use refusals (working route, mapping override, current/approved release snapshot route
+//! and mapping; `applied_earlier` and `withdrawn` releases are ignored), rollback/apply to a release whose snapshot
+//! names an archived system refused 409 `release_instance_archived`, list hiding / `include_archived`, every `{id}`
+//! route 404, credential +
 //! sample wipe with contract history kept, OAuth state consumption and archived callback, terminal trigger guard,
 //! tenant-template pin/usage/recorded-response exclusion and retire unblock, cross-tenant pin read, audit vocab,
 //! and tenant erasure of an archived instance.
+use crate::b5::support as b5_support;
 use crate::common;
 
 use std::collections::HashMap;
 
 use agent_api::connectors::oauth;
 use agent_api::connectors::tenant_templates;
+use agent_api::design::DraftRef;
 use agent_api::error::ApiError;
 use agent_api::platform_db::begin_platform;
 use agent_api::tenancy::begin_scoped;
 use axum::http::StatusCode;
 use base64::Engine as _;
+use common::design_contract::{self, ContractJob};
 use common::platform::{Op, generic_rest, publish_template};
 use common::{TestEnv, get, insert_tenant, insert_user, json, person, send, sqlstate};
 use http_body_util::BodyExt;
@@ -121,7 +126,8 @@ async fn insert_job(w: &World, key: &str) -> Uuid {
     .unwrap()
 }
 
-/// A `job_release` row of `state` (`approved`/`withdrawn`) with an empty bundle; returns nothing.
+/// A `job_release` row of `state` (`approved`/`current`/`applied_earlier`/`withdrawn`) with an empty bundle; returns
+/// nothing.
 async fn insert_release(w: &World, job: Uuid, release_id: &str, state: &str) {
     let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
     sqlx::query(
@@ -516,7 +522,7 @@ async fn archive_refuses_while_referenced_except_withdrawn_release() {
     let (s, b) = archive(&w, &w.im, "ref-withdrawn", "ref-withdrawn").await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
-    // a non-withdrawn release snapshot route blocks
+    // an approved release snapshot route blocks
     create_instance(&w, "ref-release").await;
     insert_release(&w, job_rel, "cfg-2026-12-21.2", "approved").await;
     insert_route_snapshot(&w, job_rel, "cfg-2026-12-21.2", "ref-release").await;
@@ -528,9 +534,21 @@ async fn archive_refuses_while_referenced_except_withdrawn_release() {
     );
     assert_eq!(b["error"]["releases"], 1, "{b}");
 
-    // a non-withdrawn release snapshot mapping override blocks
+    // a current release snapshot route blocks too
+    create_instance(&w, "ref-current").await;
+    insert_release(&w, job_rel, "cfg-2026-12-21.4", "current").await;
+    insert_route_snapshot(&w, job_rel, "cfg-2026-12-21.4", "ref-current").await;
+    let (s, b) = archive(&w, &w.im, "ref-current", "ref-current").await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "instance_in_use"),
+        "{b}"
+    );
+    assert_eq!(b["error"]["releases"], 1, "{b}");
+
+    // a current release snapshot mapping override blocks
     create_instance(&w, "ref-map-release").await;
-    insert_release(&w, job_rel, "cfg-2026-12-21.3", "approved").await;
+    insert_release(&w, job_rel, "cfg-2026-12-21.3", "current").await;
     insert_mapping_snapshot(&w, job_rel, "cfg-2026-12-21.3", "ref-map-release").await;
     let (s, b) = archive(&w, &w.im, "ref-map-release", "ref-map-release").await;
     assert_eq!(
@@ -539,6 +557,138 @@ async fn archive_refuses_while_referenced_except_withdrawn_release() {
         "{b}"
     );
     assert_eq!(b["error"]["releases"], 1, "{b}");
+
+    // an applied_earlier release snapshot is history and does not block the archive
+    create_instance(&w, "ref-earlier").await;
+    insert_release(&w, job_rel, "cfg-2026-12-21.5", "applied_earlier").await;
+    insert_route_snapshot(&w, job_rel, "cfg-2026-12-21.5", "ref-earlier").await;
+    let (s, b) = archive(&w, &w.im, "ref-earlier", "ref-earlier").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["archived_at"].is_string(), "{b}");
+
+    // an applied_earlier mapping override snapshot is ignored too
+    create_instance(&w, "ref-map-earlier").await;
+    insert_release(&w, job_rel, "cfg-2026-12-21.6", "applied_earlier").await;
+    insert_mapping_snapshot(&w, job_rel, "cfg-2026-12-21.6", "ref-map-earlier").await;
+    let (s, b) = archive(&w, &w.im, "ref-map-earlier", "ref-map-earlier").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["archived_at"].is_string(), "{b}");
+}
+
+async fn release_state(e: &TestEnv, f: &ContractJob, id: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM job_release WHERE job_id = $1 AND release_id = $2")
+        .bind(f.job.job_id)
+        .bind(id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap()
+}
+
+/// Rolling back/away to a release whose snapshot routes to a system that was archived afterwards is refused cleanly
+/// (409 `release_instance_archived`), never resurrecting a route to a dead system; the archive itself is allowed
+/// once the only reference is a historical `applied_earlier` release.
+#[tokio::test]
+async fn rollback_to_release_with_archived_instance_is_refused() {
+    let w = world().await;
+    let e = &w.e;
+    // a fresh contract job in its own tenant (cuttable selection, routable required ops, knowledge bound)
+    let f = b5_support::new_job(e).await;
+    insert_user(&e.owner, "u-arch-im", f.tenant, "integrations_manager").await;
+    let im = person("u-arch-im", &[]);
+    let tok = design_contract::release_manager(e, &f).await;
+
+    // a tenant system on the test env
+    let (s, b) = call(
+        &w,
+        &im,
+        "POST",
+        "/api/connections/systems",
+        json!({
+            "id": "arch-sys", "label": "Archive Sys", "template_key": "test_shop",
+            "template_version": "3", "env": "test", "base_url": "", "env_ids": {},
+            "max_rps": null, "stub": true
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // R1 routes order.read (test) to that system; cut and apply it
+    design_contract::write(
+        e,
+        &f,
+        "selection",
+        &DraftRef::new(),
+        Some(design_contract::cuttable_selection()),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO operation_route (tenant_id, job_id, object, verb, variant, env, target_kind, \
+                instance_id, updated_by) \
+         VALUES ($1, $2, 'order', 'read', '*', 'test', 'instance', 'arch-sys', 'test')",
+    )
+    .bind(f.tenant)
+    .bind(f.job.job_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let r1 = design_contract::cut(e, &f, &tok, true).await;
+
+    // the route leaves the draft; R2 is cut and applied, so R1 is history (applied_earlier)
+    sqlx::query(
+        "DELETE FROM operation_route WHERE tenant_id = $1 AND job_id = $2 \
+            AND object = 'order' AND verb = 'read' AND variant = '*' AND env = 'test'",
+    )
+    .bind(f.tenant)
+    .bind(f.job.job_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let r2 = design_contract::cut(e, &f, &tok, true).await;
+    assert_eq!(release_state(e, &f, &r1).await, "applied_earlier");
+    assert_eq!(release_state(e, &f, &r2).await, "current");
+
+    // archiving succeeds: R1's reference is history, R2 does not name the system
+    let (s, b) = archive(&w, &im, "arch-sys", "arch-sys").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["archived_at"].is_string(), "{b}");
+
+    // rollback to R1 is refused cleanly with the explicit code, before anything moves
+    let path = format!("/api/jobs/{}/releases/{r1}/apply", f.job.job_key);
+    let (s, b) = send(&e.app, json("POST", &path, Some(&tok), json!({}))).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "release_instance_archived"),
+        "{b}"
+    );
+    assert_eq!(b["error"]["instances"], json!(["arch-sys"]), "{b}");
+    assert!(
+        b["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("arch-sys"),
+        "{b}"
+    );
+    let preview = format!("/api/jobs/{}/releases/{r1}/rollback-preview", f.job.job_key);
+    let (s, b) = send(&e.app, get(&preview, Some(&tok))).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "release_instance_archived"),
+        "{b}"
+    );
+    assert_eq!(b["error"]["instances"], json!(["arch-sys"]), "{b}");
+
+    // nothing moved: R2 is still current, R1 still history, no working route back to the archived system
+    assert_eq!(release_state(e, &f, &r2).await, "current");
+    assert_eq!(release_state(e, &f, &r1).await, "applied_earlier");
+    let revived: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM operation_route WHERE job_id = $1 AND target_kind = 'instance' \
+            AND instance_id = 'arch-sys'",
+    )
+    .bind(f.job.job_id)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(revived, 0);
 }
 
 #[tokio::test]

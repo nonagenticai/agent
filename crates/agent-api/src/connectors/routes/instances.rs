@@ -9,8 +9,10 @@
 //! - `POST /api/connections/systems/{id}/archive` `{confirm_key}` (integrations_manager) → the archived
 //!   `ConnectorInstance`; 422 `confirm_key_mismatch`; 404 `instance_not_found` when missing or already archived;
 //!   409 `platform_managed` for a platform connector; 409 `instance_in_use` when a working route, mapping override
-//!   or non-withdrawn release snapshot still references it. Terminal: wipes credential + sample, consumes pending
-//!   OAuth states, keeps contract results and audit (`connector.instance.archive`).
+//!   or current/approved release snapshot still references it (an `applied_earlier` or `withdrawn` release is
+//!   history and does not block the archive; rolling back to such a release is refused at apply). Terminal: wipes
+//!   credential + sample, consumes pending OAuth states, keeps contract results and audit
+//!   (`connector.instance.archive`).
 //! - `GET /api/connections/catalogue` (member) → `Paged<SystemCatalogueRow>`: platform, non-platform-connector,
 //!   non-retired templates, plus the tenant's own non-retired templates (`scope: "tenant"`, B7 T11).
 //!   `implements_required` / `required_total` rank each row by the job's required operations: the job is the web's
@@ -703,7 +705,9 @@ async fn archive_system(
         ));
     }
     // References that still need this system: working routes (any job, any env), working mapping overrides,
-    // and routes/mappings frozen in a release snapshot that was not withdrawn.
+    // and routes/mappings frozen in a current or approved release snapshot. An `applied_earlier` or `withdrawn`
+    // release is history and does not block the archive; rolling back to one that names an archived system is
+    // refused at apply (409 `release_instance_archived`).
     let route_refs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM operation_route \
           WHERE target_kind = 'instance' AND instance_id = $1",
@@ -720,7 +724,7 @@ async fn archive_system(
         "SELECT count(*) FROM release_snapshot rs \
            JOIN job_release r ON r.tenant_id = rs.tenant_id AND r.job_id = rs.job_id \
                              AND r.release_id = rs.release_id \
-          WHERE r.state <> 'withdrawn' AND ( \
+          WHERE r.state IN ('current', 'approved') AND ( \
                 (rs.kind = 'route' AND rs.snap -> 'v' -> 'target' ->> 'kind' = 'instance' \
                    AND rs.snap -> 'v' -> 'target' ->> 'instance_id' = $1) \
              OR (rs.kind = 'mapping_override' AND rs.ref ->> 'instance' = $1))",
@@ -733,7 +737,8 @@ async fn archive_system(
             "instance_in_use",
             format!(
                 "This system is still in use: {route_refs} operation route(s), {override_refs} mapping \
-                 override(s), {release_refs} release snapshot reference(s). Remove them first."
+                 override(s), {release_refs} current or approved release snapshot reference(s). Remove them \
+                 first."
             ),
         )
         .with("routes", route_refs)

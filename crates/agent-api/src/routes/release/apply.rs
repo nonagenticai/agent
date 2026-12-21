@@ -2,9 +2,10 @@
 //!
 //! - `POST /api/jobs/{job}/releases/{id}/apply` — `release_manager`: make release `id` current (a cut, a rollback to
 //!   an older release or a re-apply of a newer one); 200 `ApplyResult`. 404 `release_not_found`; 409
-//!   `tenant_suspended`, `release_not_ready` (+`blocking`); 422 `bundle_invalid`. No body.
+//!   `tenant_suspended`, `release_not_ready` (+`blocking`), `release_instance_archived` (+`instances`);
+//!   422 `bundle_invalid`. No body.
 //! - `GET /api/jobs/{job}/releases/{id}/rollback-preview` — any member: `RollbackPreview`. 404; 409
-//!   `already_current`; 422 `bundle_invalid`.
+//!   `already_current`, `release_instance_archived` (+`instances`); 422 `bundle_invalid`.
 //!
 //! Both run in one job-scoped transaction after `design::ensure_job`.
 use axum::extract::State;
