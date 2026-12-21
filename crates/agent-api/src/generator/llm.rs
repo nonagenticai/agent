@@ -335,7 +335,7 @@ pub fn platform_funding(base_url: &str) -> &'static str {
             std::net::IpAddr::V6(v) => v.is_loopback(),
         });
     if host.ends_with(".internal")
-        || host.ends_with(".svc.cluster.local")
+        || host.ends_with(".cluster.local")
         || host == "localhost"
         || private_ip
     {
@@ -661,7 +661,7 @@ mod tests {
         );
         assert_eq!(platform_funding("http://100.64.0.9:8001/v1"), "local_gpu");
         assert_eq!(
-            platform_funding("http://inference-router.inference-router.svc.cluster.local:8150/api"),
+            platform_funding("http://router.cluster.local:8150/api"),
             "local_gpu"
         );
         assert_eq!(
