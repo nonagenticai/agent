@@ -163,6 +163,44 @@ async fn image_generate_platform_rows_make_the_grant_resolvable_and_the_activity
         .expect("image.generate is expected by the activity");
     assert_eq!(op["required"], json!(false));
 
+    // §2.4b: the department operation_expectation summary row. The script finds the department through
+    // GET /api/layers, then writes the row through POST /api/layers/{id}/rows.
+    let (s, layers) = send(&e.app, get("/api/layers", Some(&super_admin()))).await;
+    assert_eq!(s, StatusCode::OK, "{layers}");
+    let dept_id = layers["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["key"] == "industry_dept/retail/customer_service")
+        .expect("the retail department layer")["id"]
+        .as_str()
+        .expect("layer id")
+        .to_owned();
+    let row_uri = format!("/api/layers/{dept_id}/rows");
+    let expect_row = json!({
+        "kind": "operation_expectation",
+        "key": "image.generate",
+        "op": "add",
+        "fields": {"label": "image.generate", "summary": "optional"}
+    });
+    let (s, b) = sa(&e, "POST", &row_uri, expect_row.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // The row route is not idempotent on add: a repeat is 409 duplicate_add (the script treats it as present).
+    let (s, b) = sa(&e, "POST", &row_uri, expect_row).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(code(&b), "duplicate_add");
+    let stored: Option<(String, Value)> = sqlx::query_as(
+        "SELECT r.op, r.fields FROM layer_row r JOIN layer l ON l.id = r.layer_id \
+          WHERE l.key = 'industry_dept/retail/customer_service' \
+            AND r.kind = 'operation_expectation' AND r.key = 'image.generate' AND r.is_current",
+    )
+    .fetch_optional(&e.owner)
+    .await
+    .unwrap();
+    let (row_op, fields) = stored.expect("stored operation_expectation row");
+    assert_eq!(row_op, "add");
+    assert_eq!(fields["summary"], "optional");
+
     // The grant route now resolves image.generate and adds the grant to the assistant role.
     let (s, b) = sa(
         &e,

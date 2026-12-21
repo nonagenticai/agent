@@ -77,9 +77,12 @@ curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
 
 ## 2. Apply the platform registration (idempotent)
 
-`scripts/platform-image-generate.sh --apply` performs the five writes below, skipping anything already present.
-Each request is the documented SuperAdmin route; the JSON payloads are the same as in the script and in the test
-`crates/agent-api/tests/image_generate_platform.rs`.
+`scripts/platform-image-generate.sh --apply` performs the six writes below, skipping anything already present:
+the `image` object, the `image.generate` operation row, the activity object binding, the activity operation
+expectation, the department `operation_expectation` row, and the assistant role grant. It verifies an existing
+object's fields and operation metadata before skipping them (a partial object fails with the missing fields instead
+of producing a later `unknown_field`). Each request is the documented SuperAdmin route; the JSON payloads are the
+same as in the script and in the test `crates/agent-api/tests/image_generate_platform.rs`.
 
 ### 2.1 Create the `image` object in `base`
 
@@ -256,6 +259,26 @@ The cut's `adopt_pins` adopts the newest job-layer tag and reconciles the job's 
 
 For each tenant whose job pins `job/website_chat_agent` (§ Scope):
 
+0. Check and enable the per-job assistant switch. The platform `agent_role.enabled` row alone does not make the
+   assistant effective: the job also needs `job_agent_role_setting.enabled = true` (`job_design/toolset.rs`
+   `RoleSettings::enabled` is platform ∧ job; `toolsets/overview` shows the toolset row effective only when both are
+   on). Read `GET /api/jobs/<job>/toolsets` as the super_admin in the tenant and look for the `role: "assistant"` entry
+   with `enabled_job: true`; if it is false, enable it (a draft design write that the cut below publishes):
+
+   ```bash
+   curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+     -H "X-Active-Tenant-Id: $TENANT" "$AGENT_API_URL/api/jobs/website_chat/toolsets"
+   curl -sS -X PUT "$AGENT_API_URL/api/jobs/website_chat/toolsets/assistant/enabled" \
+     -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+     -H "X-Active-Tenant-Id: $TENANT" \
+     -H 'Content-Type: application/json' \
+     -d '{"enabled": true}'
+   ```
+
+   Measured live 2026-12-21 the three jobs (`website_chat` on nonagentic.ai, `website_chat` and
+   `website_chat_validator` on the dev tenant) already hold `enabled = t`; always verify on the day.
+   `scripts/platform-image-generate.sh --release` performs this check/enable before cutting.
+
 1. Read the current selection timestamp (required by the cut's optimistic check):
 
    ```bash
@@ -291,8 +314,10 @@ For each tenant whose job pins `job/website_chat_agent` (§ Scope):
    pins below. If `apply: true` did not apply (or you cut without it), POST
    `.../api/jobs/website_chat/releases/<release_id>/apply`.
 
-`scripts/platform-image-generate.sh --release <tenant-uuid>:website_chat` performs steps 1–3 and prints the job's
-resulting pins/template. For the legacy dev tenant also release `website_chat_validator` if it should stay current:
+`scripts/platform-image-generate.sh --release <tenant-uuid>:website_chat` performs step 0 plus steps 1–3, handles
+`409 nothing_to_adopt` by cutting without `adopt_pins` (the job already pins the newest job tag), and prints the job's
+resulting template, current release and pins. For the legacy dev tenant also release `website_chat_validator` if it
+should stay current:
 
 ```bash
 scripts/platform-image-generate.sh \
@@ -329,8 +354,11 @@ curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
   "$AGENT_API_URL/api/jobs/website_chat/toolsets/overview?env=prod"
 ```
 
-In the `toolsets/overview` response find the `role: "assistant"`, `activity: "orientation:site_faq"` toolset: the
-`image.generate` row has `expected` (`O`), `granted: true`, `effective: true`, `reason: null` and a `builtin` route.
+In the `toolsets/overview` response find the `role: "assistant"`, `activity: "orientation:site_faq"` toolset: it has
+`role_enabled: true` (the platform role and the job's assistant switch are both on) and the `image.generate` row has
+`expected` (`O`), `granted: true`, `effective: true`, `reason: null` and a `builtin` route. If `role_enabled` is
+false, re-check step 0's `job_agent_role_setting.enabled` and confirm the release that was applied included it
+(enable before the cut, or cut again after enabling).
 
 The end-to-end image turn additionally requires the Conveyor side (the `media.jeveration_text_to_image` action and
 the `jeveration` service endpoint on the tenant) and is outside this platform registration.
