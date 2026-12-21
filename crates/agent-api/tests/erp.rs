@@ -1,4 +1,4 @@
-//! Minimal platform ERP module (0297): install, management API, tenant/env isolation and the in-process runtime
+//! Minimal platform ERP module (0299): install, management API, tenant/env isolation and the in-process runtime
 //! operations with the `platform_erp@1` template's field maps.
 use crate::common;
 

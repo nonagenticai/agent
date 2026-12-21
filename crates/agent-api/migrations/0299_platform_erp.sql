@@ -1,4 +1,4 @@
--- 0297 — minimal platform ERP module (owner ruling 2026-12-21: customer-support stays in Frappe/helpdesk,
+-- 0299 — minimal platform ERP module (owner ruling 2026-12-21: customer-support stays in Frappe/helpdesk,
 -- commerce operations are a generic platform capability).
 --
 -- One row per tenant and env for each commerce record:

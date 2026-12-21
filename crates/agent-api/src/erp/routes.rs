@@ -1,4 +1,4 @@
-//! The platform ERP management API: generic tenant data for the in-process ERP module (0297).
+//! The platform ERP management API: generic tenant data for the in-process ERP module (0299).
 //!
 //! - `POST /api/erp/install` (integrations_manager) — idempotently provisions the tenant's `platform-erp` instance
 //!   from the active `platform_erp@1` template (`env = all`, `platform = true`, `status = ok`); audited `erp.install`.

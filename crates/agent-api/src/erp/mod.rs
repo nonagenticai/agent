@@ -1,7 +1,7 @@
 //! Minimal platform ERP module (owner ruling 2026-12-21): tenant-scoped commerce records and the in-process
 //! operations a platform connector serves.
 //!
-//! Records live in eight tables (0297), keyed `(tenant_id, env, id)` and confined by RLS:
+//! Records live in eight tables (0299), keyed `(tenant_id, env, id)` and confined by RLS:
 //! `erp_party`, `erp_offering`, `erp_order`, `erp_delivery`, `erp_delivery_problem`, `erp_payment`,
 //! `erp_contract`, `erp_document`. The tenant management API is `routes.rs`; the runtime's `platform` transport
 //! ([`execute`]) reads and writes the same rows in process — no HTTP, no per-tenant code.

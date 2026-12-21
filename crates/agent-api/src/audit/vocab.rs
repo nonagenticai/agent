@@ -65,9 +65,9 @@ pub const TENANT: &[&str] = &[
     "discovery.shadow_start",         // B8
     "discovery.shadow_stop",          // B8
     "discovery.weight_set",           // B8
-    "erp.entry.delete", // 0297 (platform ERP management: collection, env; never values)
-    "erp.entry.upsert", // 0297 (platform ERP management: collection, env; never values)
-    "erp.install",      // 0297 (the tenant's platform-erp system)
+    "erp.entry.delete", // 0299 (platform ERP management: collection, env; never values)
+    "erp.entry.upsert", // 0299 (platform ERP management: collection, env; never values)
+    "erp.install",      // 0299 (the tenant's platform-erp system)
     "eval_question.create", // B3 T9 (D72)
     "eval_question.delete", // B3 T9
     "eval_question.import", // B3 T9

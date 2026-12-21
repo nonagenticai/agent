@@ -204,7 +204,7 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ("DELETE", "/api/jobs/{job}/rules/{id}", "job_designer"),
     ("PUT", "/api/jobs/{job}/rules/{id}", "job_designer"),
     ("PUT", "/api/jobs/{job}/rules/{id}/passage", "job_designer"),
-    // 0297 (platform ERP): install and entry writes are integrations_manager
+    // 0299 (platform ERP): install and entry writes are integrations_manager
     ("POST", "/api/erp/install", "integrations_manager"),
     ("PUT", "/api/erp/{collection}/{id}", "integrations_manager"),
     (

@@ -290,7 +290,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "case_event", "", "INSERT"),
     ("table", "case_event_seq_seq", "", "USAGE"),
     ("table", "channel_conversation_refs", "", "SELECT"),
-    // 0297 (platform ERP): the in-process ERP operations read and write the eight erp_* tables as agent_runtime
+    // 0299 (platform ERP): the in-process ERP operations read and write the eight erp_* tables as agent_runtime
     ("table", "erp_contract", "", "DELETE"),
     ("table", "erp_contract", "", "INSERT"),
     ("table", "erp_contract", "", "SELECT"),

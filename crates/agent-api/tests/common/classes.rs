@@ -283,7 +283,7 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("authoring_artifact", Class::Tenant),
     ("authoring_proposal", Class::Tenant),
     ("authoring_recommendation", Class::Tenant),
-    // 0297 (platform ERP): the tenant's commerce records (RLS, agent_app + agent_runtime CRUD)
+    // 0299 (platform ERP): the tenant's commerce records (RLS, agent_app + agent_runtime CRUD)
     ("erp_party", Class::Tenant),
     ("erp_offering", Class::Tenant),
     ("erp_order", Class::Tenant),
