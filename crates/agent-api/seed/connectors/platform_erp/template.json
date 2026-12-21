@@ -1,0 +1,988 @@
+{
+  "key": "platform_erp",
+  "version": "1",
+  "label": "Platform ERP",
+  "vendor": "Nonagentic",
+  "system_class": "Platform ERP",
+  "description": "Minimal in-process ERP module: orders, deliveries, payments, offerings, parties, contracts and documents; served by the platform itself with no vendor credential.",
+  "wave": "platform",
+  "platform_connector": true,
+  "transport": "platform",
+  "auth_kind": "none",
+  "auth_detail": "In-process platform ERP module; no external credential.",
+  "auth_params": {},
+  "credential_schema": [],
+  "rate_limit_model": {
+    "kind": "none",
+    "value": "none",
+    "honour_retry_after": false
+  },
+  "vendor_api_pin": "platform",
+  "webhooks": [],
+  "status": "active",
+  "ops": [
+    {
+      "object": "order",
+      "verb": "list",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/order.list",
+      "request": "",
+      "field_map": [
+        {
+          "field": "order_id",
+          "path": "$.orders[*].order_id"
+        },
+        {
+          "field": "status",
+          "path": "$.orders[*].status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "placed_at",
+          "path": "$.orders[*].placed_at"
+        },
+        {
+          "field": "total",
+          "path": "$.orders[*].total"
+        },
+        {
+          "field": "items",
+          "path": "$.orders[*].items"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "quoted",
+          "canonical": "quoted"
+        },
+        {
+          "system": "payment_due",
+          "canonical": "payment_due"
+        },
+        {
+          "system": "processing",
+          "canonical": "processing"
+        },
+        {
+          "system": "in_transit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "pickup_available",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "delivered",
+          "canonical": "delivered"
+        },
+        {
+          "system": "problem",
+          "canonical": "problem"
+        },
+        {
+          "system": "cancelled",
+          "canonical": "cancelled"
+        },
+        {
+          "system": "returned",
+          "canonical": "returned"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "order",
+      "verb": "read",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/order.read",
+      "request": "",
+      "field_map": [
+        {
+          "field": "status",
+          "path": "$.status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "lines",
+          "path": "$.lines"
+        },
+        {
+          "field": "total",
+          "path": "$.total"
+        },
+        {
+          "field": "delivery_type",
+          "path": "$.delivery_type"
+        },
+        {
+          "field": "payment_method_ref",
+          "path": "$.payment_method_ref"
+        },
+        {
+          "field": "customer_id",
+          "path": "$.party_id"
+        },
+        {
+          "field": "customer_email",
+          "path": "$.email"
+        },
+        {
+          "field": "delivery_postcode",
+          "path": "$.postcode"
+        },
+        {
+          "field": "placed_at",
+          "path": "$.placed_at"
+        },
+        {
+          "field": "delivered_at",
+          "path": "$.delivered_at"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "quoted",
+          "canonical": "quoted"
+        },
+        {
+          "system": "payment_due",
+          "canonical": "payment_due"
+        },
+        {
+          "system": "processing",
+          "canonical": "processing"
+        },
+        {
+          "system": "in_transit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "pickup_available",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "delivered",
+          "canonical": "delivered"
+        },
+        {
+          "system": "problem",
+          "canonical": "problem"
+        },
+        {
+          "system": "cancelled",
+          "canonical": "cancelled"
+        },
+        {
+          "system": "returned",
+          "canonical": "returned"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "order",
+      "verb": "cancel",
+      "variant": "*",
+      "side_effect": "X",
+      "op_kind": "standard",
+      "method": "POST",
+      "path": "/erp/order.cancel",
+      "request": "",
+      "field_map": [
+        {
+          "field": "status",
+          "path": "$.status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "refund_expected",
+          "path": "$.refund_expected"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "quoted",
+          "canonical": "quoted"
+        },
+        {
+          "system": "payment_due",
+          "canonical": "payment_due"
+        },
+        {
+          "system": "processing",
+          "canonical": "processing"
+        },
+        {
+          "system": "in_transit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "pickup_available",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "delivered",
+          "canonical": "delivered"
+        },
+        {
+          "system": "problem",
+          "canonical": "problem"
+        },
+        {
+          "system": "cancelled",
+          "canonical": "cancelled"
+        },
+        {
+          "system": "returned",
+          "canonical": "returned"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "dup_search",
+        "on": "request"
+      },
+      "verify_read": "order.read",
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "order",
+      "verb": "modify",
+      "variant": "*",
+      "side_effect": "W",
+      "op_kind": "standard",
+      "method": "POST",
+      "path": "/erp/order.modify",
+      "request": "",
+      "field_map": [
+        {
+          "field": "status",
+          "path": "$.status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "lines",
+          "path": "$.lines"
+        },
+        {
+          "field": "total",
+          "path": "$.total"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "quoted",
+          "canonical": "quoted"
+        },
+        {
+          "system": "payment_due",
+          "canonical": "payment_due"
+        },
+        {
+          "system": "processing",
+          "canonical": "processing"
+        },
+        {
+          "system": "in_transit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "pickup_available",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "delivered",
+          "canonical": "delivered"
+        },
+        {
+          "system": "problem",
+          "canonical": "problem"
+        },
+        {
+          "system": "cancelled",
+          "canonical": "cancelled"
+        },
+        {
+          "system": "returned",
+          "canonical": "returned"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "dup_search",
+        "on": "request"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "delivery",
+      "verb": "read",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/delivery.read",
+      "request": "",
+      "field_map": [
+        {
+          "field": "status",
+          "path": "$.items[0].status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "carrier",
+          "path": "$.items[0].carrier"
+        },
+        {
+          "field": "tracking_ref",
+          "path": "$.items[0].tracking"
+        },
+        {
+          "field": "tracking_url",
+          "path": "$.items[0].tracking_url"
+        },
+        {
+          "field": "expected_window",
+          "path": "$.items[0].eta"
+        },
+        {
+          "field": "address",
+          "path": "$.items[0].address"
+        },
+        {
+          "field": "events",
+          "path": "$.items[0].events"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "label_created",
+          "canonical": "created"
+        },
+        {
+          "system": "in_transit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "delayed",
+          "canonical": "problem"
+        },
+        {
+          "system": "ready_for_pickup",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "delivered",
+          "canonical": "delivered"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "delivery",
+      "verb": "read",
+      "variant": "by_tracking_ref",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/delivery.read.by_tracking_ref",
+      "request": "",
+      "field_map": [
+        {
+          "field": "status",
+          "path": "$.items[0].status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "carrier",
+          "path": "$.items[0].carrier"
+        },
+        {
+          "field": "expected_window",
+          "path": "$.items[0].eta"
+        },
+        {
+          "field": "events",
+          "path": "$.items[0].events"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "label_created",
+          "canonical": "created"
+        },
+        {
+          "system": "in_transit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "delayed",
+          "canonical": "problem"
+        },
+        {
+          "system": "ready_for_pickup",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "delivered",
+          "canonical": "delivered"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "delivery",
+      "verb": "redirect",
+      "variant": "*",
+      "side_effect": "W",
+      "op_kind": "standard",
+      "method": "POST",
+      "path": "/erp/delivery.redirect",
+      "request": "",
+      "field_map": [
+        {
+          "field": "status",
+          "path": "$.status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "address",
+          "path": "$.address"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "label_created",
+          "canonical": "created"
+        },
+        {
+          "system": "in_transit",
+          "canonical": "in_transit"
+        },
+        {
+          "system": "delayed",
+          "canonical": "problem"
+        },
+        {
+          "system": "ready_for_pickup",
+          "canonical": "pickup_available"
+        },
+        {
+          "system": "delivered",
+          "canonical": "delivered"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "dup_search",
+        "on": "request"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "delivery",
+      "verb": "report_problem",
+      "variant": "*",
+      "side_effect": "W",
+      "op_kind": "standard",
+      "method": "POST",
+      "path": "/erp/delivery.report_problem",
+      "request": "",
+      "field_map": [
+        {
+          "field": "case_id",
+          "path": "$.id"
+        },
+        {
+          "field": "status",
+          "path": "$.status"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "dup_search",
+        "on": "request"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "offering",
+      "verb": "list",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/offering.list",
+      "request": "",
+      "field_map": [
+        {
+          "field": "offering_id",
+          "path": "$.offerings[*].offering_id"
+        },
+        {
+          "field": "name",
+          "path": "$.offerings[*].name"
+        },
+        {
+          "field": "price",
+          "path": "$.offerings[*].price"
+        },
+        {
+          "field": "availability",
+          "path": "$.offerings[*].availability"
+        },
+        {
+          "field": "stock_level",
+          "path": "$.offerings[*].stock_level"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "offering",
+      "verb": "read",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/offering.read",
+      "request": "",
+      "field_map": [
+        {
+          "field": "sku",
+          "path": "$.sku"
+        },
+        {
+          "field": "name",
+          "path": "$.name"
+        },
+        {
+          "field": "description",
+          "path": "$.description"
+        },
+        {
+          "field": "price",
+          "path": "$.price"
+        },
+        {
+          "field": "availability",
+          "path": "$.availability"
+        },
+        {
+          "field": "stock_level",
+          "path": "$.stock_level"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "party",
+      "verb": "list",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/party.list",
+      "request": "",
+      "field_map": [
+        {
+          "field": "party_id",
+          "path": "$.customers[*].party_id"
+        },
+        {
+          "field": "roles",
+          "path": "$.customers[*].roles"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "party",
+      "verb": "read",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/party.read",
+      "request": "",
+      "field_map": [
+        {
+          "field": "name",
+          "path": "$.name"
+        },
+        {
+          "field": "email",
+          "path": "$.email"
+        },
+        {
+          "field": "phone",
+          "path": "$.phone"
+        },
+        {
+          "field": "postal_address",
+          "path": "$.postal_address"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "payment",
+      "verb": "list",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/payment.list",
+      "request": "",
+      "field_map": [
+        {
+          "field": "payment_id",
+          "path": "$.payment_id"
+        },
+        {
+          "field": "direction",
+          "path": "$.direction"
+        },
+        {
+          "field": "amount",
+          "path": "$.amount"
+        },
+        {
+          "field": "method_ref",
+          "path": "$.method_ref"
+        },
+        {
+          "field": "status",
+          "path": "$.status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "date",
+          "path": "$.date"
+        },
+        {
+          "field": "customer_id",
+          "path": "$.party_id"
+        },
+        {
+          "field": "customer_email",
+          "path": "$.email"
+        },
+        {
+          "field": "delivery_postcode",
+          "path": "$.postcode"
+        },
+        {
+          "field": "order_id",
+          "path": "$.order_id"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "pending",
+          "canonical": "pending"
+        },
+        {
+          "system": "captured",
+          "canonical": "captured"
+        },
+        {
+          "system": "failed",
+          "canonical": "failed"
+        },
+        {
+          "system": "refunded",
+          "canonical": "refunded"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "payment",
+      "verb": "refund",
+      "variant": "*",
+      "side_effect": "X",
+      "op_kind": "standard",
+      "method": "POST",
+      "path": "/erp/payment.refund",
+      "request": "",
+      "field_map": [
+        {
+          "field": "status",
+          "path": "$.status",
+          "transform": "enum_map"
+        },
+        {
+          "field": "amount",
+          "path": "$.amount"
+        },
+        {
+          "field": "expected_at",
+          "path": "$.expected_at"
+        }
+      ],
+      "status_map": [
+        {
+          "system": "pending",
+          "canonical": "pending"
+        },
+        {
+          "system": "succeeded",
+          "canonical": "captured"
+        },
+        {
+          "system": "failed",
+          "canonical": "failed"
+        }
+      ],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "dup_search",
+        "on": "request"
+      },
+      "verify_read": "payment.list",
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "contract",
+      "verb": "read",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/contract.read",
+      "request": "",
+      "field_map": [
+        {
+          "field": "contract_type",
+          "path": "$.contract_type"
+        },
+        {
+          "field": "status",
+          "path": "$.status"
+        },
+        {
+          "field": "terms_version",
+          "path": "$.terms_version"
+        },
+        {
+          "field": "accepted_at",
+          "path": "$.accepted_at"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "contract",
+      "verb": "read",
+      "variant": "tc",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/contract.read.tc",
+      "request": "",
+      "field_map": [
+        {
+          "field": "terms_version",
+          "path": "$.terms_version"
+        },
+        {
+          "field": "accepted_at",
+          "path": "$.accepted_at"
+        },
+        {
+          "field": "url",
+          "path": "$.url"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "document",
+      "verb": "read",
+      "variant": "*",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/document.read",
+      "request": "",
+      "field_map": [
+        {
+          "field": "kind",
+          "path": "$.kind"
+        },
+        {
+          "field": "issue_date",
+          "path": "$.issue_date"
+        },
+        {
+          "field": "url",
+          "path": "$.url"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    },
+    {
+      "object": "document",
+      "verb": "read",
+      "variant": "invoice",
+      "side_effect": "R",
+      "op_kind": "standard",
+      "method": "GET",
+      "path": "/erp/document.read.invoice",
+      "request": "",
+      "field_map": [
+        {
+          "field": "kind",
+          "path": "$.kind"
+        },
+        {
+          "field": "issue_date",
+          "path": "$.issue_date"
+        },
+        {
+          "field": "url",
+          "path": "$.url"
+        }
+      ],
+      "status_map": [],
+      "fault_map": [],
+      "pagination": null,
+      "idempotency": {
+        "kind": "nat"
+      },
+      "verify_read": null,
+      "timeout_ms": 3000,
+      "fixtures": [],
+      "input_types": {}
+    }
+  ]
+}

@@ -283,6 +283,15 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("authoring_artifact", Class::Tenant),
     ("authoring_proposal", Class::Tenant),
     ("authoring_recommendation", Class::Tenant),
+    // 0299 (platform ERP): the tenant's commerce records (RLS, agent_app + agent_runtime CRUD)
+    ("erp_party", Class::Tenant),
+    ("erp_offering", Class::Tenant),
+    ("erp_order", Class::Tenant),
+    ("erp_delivery", Class::Tenant),
+    ("erp_delivery_problem", Class::Tenant),
+    ("erp_payment", Class::Tenant),
+    ("erp_contract", Class::Tenant),
+    ("erp_document", Class::Tenant),
 ];
 
 /// The class of `table`, if listed.

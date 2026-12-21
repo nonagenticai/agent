@@ -43,6 +43,7 @@ mod design_contract_b2;
 mod design_contract_b7;
 mod design_coverage;
 mod design_engine;
+mod erp;
 mod frappe_people_ops;
 mod frappe_t1;
 mod handover;

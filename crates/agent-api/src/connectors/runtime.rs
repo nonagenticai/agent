@@ -1165,18 +1165,30 @@ impl ConnectorExecutor {
         secrets: &[String],
         env: Env,
     ) -> Result<Map<String, Value>, OpOutcome> {
-        let resp = contract::call_op(
-            &self.st.connectors,
-            &l.inst,
-            &l.tpl,
-            top,
-            canonical,
-            l.secret.as_ref(),
-            idempotency_key,
-            env.as_str(),
-        )
-        .await
-        .map_err(|e| op_error(&e, secrets))?;
+        let resp = if l.tpl.transport == Wire::Platform {
+            crate::erp::execute(
+                &self.st.db,
+                l.inst.tenant_id,
+                env.as_str(),
+                &op_key(&top.op_ref()),
+                canonical,
+            )
+            .await
+            .map_err(|e| op_error(&e, secrets))?
+        } else {
+            contract::call_op(
+                &self.st.connectors,
+                &l.inst,
+                &l.tpl,
+                top,
+                canonical,
+                l.secret.as_ref(),
+                idempotency_key,
+                env.as_str(),
+            )
+            .await
+            .map_err(|e| op_error(&e, secrets))?
+        };
         let ovr = override_map(top, &op_key(&top.op_ref()), &l.overrides);
         mapping::extract(top, &ovr, &resp).map_err(|e| op_error(&e, secrets))
     }
