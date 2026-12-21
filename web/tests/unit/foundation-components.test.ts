@@ -103,12 +103,14 @@ describe('StepFlow', () => {
 				{ key: 'a', label: 'Job template chosen', status: 'done' },
 				{ key: 'b', label: 'Routes', status: 'missing', detail: 'case.read on test', href: '/x' },
 				{ key: 'c', label: 'Rules', status: 'placeholder' },
+				{ key: 'd', label: 'Procedures', status: 'not_applicable', detail: 'Nothing required' },
 			],
 		});
 		const list = screen.getByRole('list', { name: 'Readiness' });
-		expect(list.querySelectorAll('li')).toHaveLength(3);
+		expect(list.querySelectorAll('li')).toHaveLength(4);
 		expect(screen.getByText('Missing')).toBeTruthy();
 		expect(screen.getByText('Placeholder')).toBeTruthy();
+		expect(screen.getByText('Not applicable')).toBeTruthy();
 		expect(screen.getByRole('link', { name: 'Routes' }).getAttribute('href')).toBe('/x');
 		expect(screen.getByText('case.read on test')).toBeTruthy();
 	});
