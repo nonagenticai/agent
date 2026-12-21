@@ -173,6 +173,23 @@ pub async fn knowledge_with_locale(
     input: &Map<String, Value>,
     locale: Option<&str>,
 ) -> KnowledgeRun {
+    knowledge_with_locales(st, tenant, job, design, asked, input, locale, locale).await
+}
+
+/// [`knowledge`] with separate locales: `search_locale` filters tenant hits, while `answer_locale` selects the answer
+/// prompt's language variants and forces the reply language. A probe searches in the job's primary served language
+/// but leaves the reply language to the visitor's own message (`None`).
+#[allow(clippy::too_many_arguments)]
+pub async fn knowledge_with_locales(
+    st: &AppState,
+    tenant: Uuid,
+    job: &JobRef,
+    design: &RuntimeDesign,
+    asked: &Asked<'_>,
+    input: &Map<String, Value>,
+    search_locale: Option<&str>,
+    answer_locale: Option<&str>,
+) -> KnowledgeRun {
     let mut query = text(input.get("query").or_else(|| input.get("question")));
     if query.trim().is_empty() {
         query = asked.question.unwrap_or_default().to_owned();
@@ -271,7 +288,7 @@ pub async fn knowledge_with_locale(
         }
     }
     // a live turn's locale narrows tenant hits when the job serves several languages (platform and und hits stay)
-    if let Some(locale) = locale
+    if let Some(locale) = search_locale
         && let Err(e) = kinds::filter_hits_for_locale(st, tenant, job.id, locale, &mut hits).await
     {
         tracing::warn!(job = %job.key, code = e.code(), "knowledge_locale_filter_failed");
@@ -308,7 +325,7 @@ pub async fn knowledge_with_locale(
                 &query,
                 &passages,
                 false,
-                locale,
+                answer_locale,
             )
             .await;
             usage.extend(u);
@@ -329,7 +346,7 @@ pub async fn knowledge_with_locale(
                             &query,
                             &passages,
                             true,
-                            locale,
+                            answer_locale,
                         )
                         .await;
                         usage.extend(u2);
