@@ -34,8 +34,9 @@
 //! A tenant-scope instance (B7 T11) pins the tenant's own template: create resolves the platform template first,
 //! else the tenant's; detail, re-pin, contract tests and samples read it through `instances::template_in_scope`.
 //!
-//! Every write records one audit row. Routes (`used_by`, 0094) are a later B7 task (T13): `used_by` is `[]`, and
-//! `op_readiness` is decided from the template ops and the contract results as if each op were routed here.
+//! Every write records one audit row. Routes (`used_by`, 0094) are the working `operation_route` rows targeting the
+//! instance in any env; `op_readiness` is decided per template op from those routes and its contract result: an op
+//! no route serves (its own variant, or the `*` row of its object and verb) is `unrouted`.
 use std::collections::BTreeMap;
 
 use axum::extract::State;
@@ -50,7 +51,7 @@ use crate::connectors::contract;
 use crate::connectors::custody;
 use crate::connectors::insight;
 use crate::connectors::instances::{self as db, InstanceRow, cmp_version};
-use crate::connectors::model::{ConnectorTemplate, SideEffect, TemplateStatus, Transport};
+use crate::connectors::model::{ConnectorTemplate, OpRef, SideEffect, TemplateStatus, Transport};
 use crate::connectors::opkey::op_key;
 use crate::connectors::overrides;
 use crate::connectors::places;
@@ -199,6 +200,28 @@ async fn instance_value(conn: &mut sqlx::PgConnection, id: &str) -> ApiResult<Va
     ))
 }
 
+/// One `operation_route` row pointing at the instance: `(job_key, env, object, verb, variant)`.
+type InstanceRouteRow = (String, String, String, String, String);
+
+/// Whether a template op is routed to this system: any route row targeting the instance (any env) whose
+/// `(object, verb, variant)` covers `op` — its own variant, or the `*` row of its `(object, verb)` (the same
+/// inheritance `resolve::route_readiness` applies).
+fn op_is_routed(routes: &[InstanceRouteRow], op: &OpRef) -> bool {
+    let op_variant = if op.variant.is_empty() {
+        "*"
+    } else {
+        op.variant.as_str()
+    };
+    routes.iter().any(|(_, _, object, verb, variant)| {
+        let variant = if variant.is_empty() {
+            "*"
+        } else {
+            variant.as_str()
+        };
+        object == &op.object && verb == &op.verb && (variant == "*" || variant == op_variant)
+    })
+}
+
 /// D67 per-op readiness of one system (TS `opReadinessOf`).
 fn op_readiness_of(outcome: &str, routed: bool, stub: bool, platform: bool) -> &'static str {
     if !routed {
@@ -269,19 +292,36 @@ async fn system_detail(
     let names = db::names(&mut tx, &subs).await?;
     // The jobs that route operations at this instance, from the draft routes (0094). The T11 chain's first link used
     // to read "No routes yet" on every system beside "19 of 19 routed" (register B4-2): the answer was a hardcoded [].
-    let used_by: Vec<(String, String, Vec<String>)> = sqlx::query_as(
-        "SELECT j.key, r.env, \
-                array_agg(DISTINCT CASE WHEN r.variant = '*' THEN r.object || '.' || r.verb \
-                                        ELSE r.object || '.' || r.verb || ':' || r.variant END) \
+    // The same rows decide `op_readiness`: only an op a job actually routes to this system can be ready/blocked.
+    let route_rows: Vec<InstanceRouteRow> = sqlx::query_as(
+        "SELECT j.key, r.env, r.object, r.verb, r.variant \
            FROM operation_route r \
            JOIN jobs j ON j.id = r.job_id AND j.tenant_id = r.tenant_id \
           WHERE r.target_kind = 'instance' AND r.instance_id = $1 \
-          GROUP BY j.key, r.env ORDER BY j.key, r.env",
+          ORDER BY j.key, r.env, r.object, r.verb, r.variant",
     )
     .bind(&inst.id)
     .fetch_all(&mut *tx)
     .await?;
-    let used_by: Vec<Value> = used_by
+    let mut used_by_rows: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (job, env, object, verb, variant) in &route_rows {
+        let op = if variant == "*" {
+            format!("{object}.{verb}")
+        } else {
+            format!("{object}.{verb}:{variant}")
+        };
+        let same_job_env = used_by_rows
+            .last()
+            .is_some_and(|(j, e, _)| j.as_str() == job.as_str() && e.as_str() == env.as_str());
+        if same_job_env {
+            if let Some((_, _, ops)) = used_by_rows.last_mut() {
+                ops.push(op);
+            }
+        } else {
+            used_by_rows.push((job.clone(), env.clone(), vec![op]));
+        }
+    }
+    let used_by: Vec<Value> = used_by_rows
         .into_iter()
         .map(|(job, env, ops)| json!({"job": job, "env": env, "ops": ops}))
         .collect();
@@ -307,12 +347,14 @@ async fn system_detail(
         .collect();
     let mut op_readiness = Map::new();
     for o in &tpl.ops {
-        let key = op_key(&o.op_ref());
+        let op_ref = o.op_ref();
+        let key = op_key(&op_ref);
         let outcome = results
             .iter()
             .find(|r| r.op == key)
             .map_or("not_run", |r| r.outcome.as_str());
-        let r = op_readiness_of(outcome, true, inst.stub, inst.platform);
+        let routed = op_is_routed(&route_rows, &op_ref);
+        let r = op_readiness_of(outcome, routed, inst.stub, inst.platform);
         op_readiness.insert(key, Value::from(r));
     }
     Ok(Json(json!({
@@ -998,12 +1040,34 @@ async fn system_insight(
 mod tests {
     use super::*;
 
+    fn op(object: &str, verb: &str, variant: &str) -> OpRef {
+        OpRef {
+            object: object.to_owned(),
+            verb: verb.to_owned(),
+            variant: variant.to_owned(),
+        }
+    }
+
+    fn route(job: &str, env: &str, object: &str, verb: &str, variant: &str) -> InstanceRouteRow {
+        (
+            job.to_owned(),
+            env.to_owned(),
+            object.to_owned(),
+            verb.to_owned(),
+            variant.to_owned(),
+        )
+    }
+
     #[test]
     fn readiness_matches_the_ts_rules() {
         assert_eq!(op_readiness_of("green", false, false, false), "unrouted");
+        assert_eq!(op_readiness_of("red", false, false, false), "unrouted");
         assert_eq!(op_readiness_of("green", true, true, false), "stub");
+        assert_eq!(op_readiness_of("red", true, true, false), "stub");
         assert_eq!(op_readiness_of("red", true, false, true), "ready");
         assert_eq!(op_readiness_of("red", true, false, false), "blocked");
+        assert_eq!(op_readiness_of("green", true, false, false), "ready");
+        assert_eq!(op_readiness_of("needs_ok", true, false, false), "needs_ok");
         assert_eq!(
             op_readiness_of("write_unverified", true, false, false),
             "unverified"
@@ -1012,5 +1076,59 @@ mod tests {
         assert!(check_max_rps(Some(0.0)).is_err());
         assert!(check_max_rps(Some(1001.0)).is_err());
         assert_eq!(check_max_rps(None).unwrap(), None);
+    }
+
+    #[test]
+    fn an_op_is_routed_by_its_own_variant_or_the_star_row_in_any_env() {
+        let none: &[InstanceRouteRow] = &[];
+        assert!(!op_is_routed(none, &op("party", "create", "*")));
+
+        let test_star = [route("care", "test", "party", "create", "*")];
+        assert!(op_is_routed(&test_star, &op("party", "create", "*")));
+        assert!(op_is_routed(&test_star, &op("party", "create", "ticket")));
+
+        let prod_exact = [route("care", "prod", "case", "create", "return")];
+        assert!(op_is_routed(&prod_exact, &op("case", "create", "return")));
+        assert!(!op_is_routed(
+            &prod_exact,
+            &op("case", "create", "complaint")
+        ));
+        assert!(!op_is_routed(&prod_exact, &op("case", "create", "*")));
+
+        let other = [
+            route("care", "prod", "party", "read", "*"),
+            route("care", "test", "order", "create", "*"),
+        ];
+        assert!(!op_is_routed(&other, &op("party", "create", "*")));
+    }
+
+    #[test]
+    fn a_red_result_is_unrouted_without_a_route_and_blocked_with_one() {
+        let red = "red";
+        let none: &[InstanceRouteRow] = &[];
+        assert_eq!(
+            op_readiness_of(
+                red,
+                op_is_routed(none, &op("party", "create", "*")),
+                false,
+                false,
+            ),
+            "unrouted"
+        );
+
+        let routed = [route("care", "test", "party", "create", "*")];
+        assert_eq!(
+            op_readiness_of(
+                red,
+                op_is_routed(&routed, &op("party", "create", "*")),
+                false,
+                false,
+            ),
+            "blocked"
+        );
+        // routed stub / platform / untested ops keep their existing mapping
+        assert_eq!(op_readiness_of(red, true, true, false), "stub");
+        assert_eq!(op_readiness_of(red, true, false, true), "ready");
+        assert_eq!(op_readiness_of("not_run", true, false, false), "untested");
     }
 }

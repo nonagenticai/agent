@@ -110,6 +110,7 @@ fn with_keys(vars: &mut HashMap<String, String>) {
 struct World {
     e: TestEnv,
     app: Router,
+    t: Uuid,
     im: String,
 }
 
@@ -162,6 +163,7 @@ async fn world() -> World {
     World {
         e,
         app,
+        t,
         im: person("u-im", &[]),
     }
 }
@@ -203,6 +205,38 @@ impl World {
         .await
     }
 
+    /// A working route `op` → `instance` in `env` (owner fixture; detail reads do not need a compiled job).
+    async fn route(&self, instance: &str, op: &str, env: &str) {
+        let op = agent_api::connectors::opkey::parse_op_key(op);
+        let job: Uuid = sqlx::query_scalar(
+            "INSERT INTO jobs (tenant_id, key, label, pins, created_by) \
+             VALUES ($1, 'care', 'Care', '[]', 'test') \
+             ON CONFLICT (tenant_id, key) DO UPDATE SET label = EXCLUDED.label \
+             RETURNING id",
+        )
+        .bind(self.t)
+        .fetch_one(&self.e.owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO operation_route (tenant_id, job_id, object, verb, variant, env, target_kind, instance_id, \
+                                          updated_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'instance', $7, 'test') \
+             ON CONFLICT (tenant_id, job_id, object, verb, variant, env) \
+             DO UPDATE SET target_kind = 'instance', instance_id = EXCLUDED.instance_id",
+        )
+        .bind(self.t)
+        .bind(job)
+        .bind(&op.object)
+        .bind(&op.verb)
+        .bind(&op.variant)
+        .bind(env)
+        .bind(instance)
+        .execute(&self.e.owner)
+        .await
+        .unwrap();
+    }
+
     async fn repin(&self, version: &str) -> (StatusCode, Value) {
         self.call(
             "POST",
@@ -241,6 +275,9 @@ async fn contract_test_stub_green() {
     let d = w.detail("shop-stub").await;
     assert_eq!(d["instance"]["status"], "ok");
     assert_eq!(d["instance"]["contract"][0]["op"], "order.read");
+    assert_eq!(d["op_readiness"]["order.read"], "unrouted");
+    w.route("shop-stub", "order.read", "test").await;
+    let d = w.detail("shop-stub").await;
     assert_eq!(d["op_readiness"]["order.read"], "stub");
     let n: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_event WHERE action = 'connector.contract_test.run'",
@@ -318,6 +355,9 @@ async fn read_probe_green_and_sample() {
     );
     let d = w.detail("shop-test").await;
     assert_eq!(d["instance"]["status"], "ok");
+    assert_eq!(d["op_readiness"]["offering.list"], "unrouted");
+    w.route("shop-test", "offering.list", "test").await;
+    let d = w.detail("shop-test").await;
     assert_eq!(d["op_readiness"]["offering.list"], "ready");
     let stored: Option<Value> = sqlx::query_scalar(
         "SELECT response FROM connector_contract_result WHERE op = 'offering.list'",
@@ -446,6 +486,9 @@ async fn auth_401_sets_auth_failed() {
     let d = w.detail("shop-test").await;
     assert_eq!(d["instance"]["status"], "auth_failed");
     assert_eq!(d["instance"]["last_error"]["code"], "connector_auth_failed");
+    assert_eq!(d["op_readiness"]["offering.list"], "unrouted");
+    w.route("shop-test", "offering.list", "test").await;
+    let d = w.detail("shop-test").await;
     assert_eq!(d["op_readiness"]["offering.list"], "blocked");
     // the sample refuses while auth failed, without a call
     let before = hits(&m);
@@ -533,6 +576,9 @@ async fn prod_x_op_is_write_unverified_without_a_call() {
         assert_eq!(b["at"], Value::Null);
     }
     assert_eq!(hits(&m), 0);
+    let d = w.detail("shop-prod").await;
+    assert_eq!(d["op_readiness"]["order.cancel"], "unrouted");
+    w.route("shop-prod", "order.cancel", "prod").await;
     let d = w.detail("shop-prod").await;
     assert_eq!(d["op_readiness"]["order.cancel"], "unverified");
 }
