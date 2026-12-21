@@ -72,11 +72,12 @@ Product-route writes are allowed, and only with `PROOF_PROVISION=1`:
   the qualifier's procedure and the turn hands over). It is the only knowledge write; the question,
   passage and host are still read from the live retrieval, and the journey records
   the store, kind and sha256.
-- **bind the tenant's `gates` provider slot** to the platform Laya provider (owner
-  decision 2026-11-30) when it is unbound and `PROOF_LAYA_KEY` is supplied. Gates
-  have no inference-router fallback: unbound, every question is skipped and no gate
-  can fire, so AC-1 could only be `not_covered`. The key is sent once and never
-  logged; the journey records the binding.
+- **bind the tenant's `decision_model` service** to the platform Laya provider
+  (`api_format: systemone_jev`, owner decision 2026-11-30) when it is unconfigured
+  and `PROOF_LAYA_KEY` is supplied. Gates have no inference-router fallback:
+  unconfigured, every question is skipped and no gate can fire, so AC-1 could only
+  be `not_covered`. The key is sent once and never logged; the journey records the
+  binding.
 - **cut and apply the release the published binding serves** (`PROOF_PUBLISH=1`,
   owner decision 2026-11-30). PUB-1 proves the released design through the job's
   PUBLISHED customer web-chat binding, which answers from the applied release, not

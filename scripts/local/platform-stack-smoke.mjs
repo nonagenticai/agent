@@ -484,13 +484,37 @@ async function askKnowledge(c, what) {
 // ===== step 5: test, readiness through the product API, publish =============================================================
 let testChat = null;
 const PROBE = { 'probe.case_id': 'CS-50001', 'probe.order_id': 'RET-01', 'probe.subject_object': 'RET-01', 'probe.tracking_ref': 'SHP-9101' }; // seeded demo-backends ids (seed/catalogue.rs); a made-up 'C-1' is a 404 not_found = red
+// W5 strata slot -> canonical tenant service (tenant-services v1 catalogue) and its API format
+const SLOT_SERVICES = {
+	embed: { service: 'embedding', api_format: 'openai_embeddings' },
+	rerank: { service: 'reranker', api_format: 'cohere_rerank' },
+	chat: { service: 'llm_medium', api_format: 'openai_chat', provider: 'local' },
+	ocr: { service: 'ocr', api_format: '/v1/ocr' },
+	vision: { service: 'vlm', api_format: 'openai_chat' },
+	transcribe: { service: 'asr', api_format: '/v1/audio/transcriptions' },
+};
+// The fake LLM verifies a per-tenant inference-router bundle token (minted by the fake licences admin at PS_KCADMIN)
+let servicesToken = null;
+async function bearerForServices() {
+	if (servicesToken) return servicesToken;
+	const r = await fetch(`${KCADMIN}/internal/tenants/${J.tenant}/bundle-token?app=inference-router&bundle=agent&ttl_minutes=30`, {
+		method: 'POST',
+		headers: { authorization: `Bearer ${await mint('ta')}` },
+	});
+	assert(r.status === 201, `POST bundle-token for services -> ${r.status} ${(await r.text()).slice(0, 200)}`);
+	servicesToken = (await r.json())?.token;
+	assert(servicesToken, 'bundle-token returned no token');
+	return servicesToken;
+}
 // probe.<field> -> a test identifier of the demo-backends dataset
 const resolvers = {
 	async slot_not_deployed(item) {
 		const slot = item.subject.split('.').pop();
-		const cur = ok(await api('ta', 'GET', '/api/providers/slots'), 'GET /api/providers/slots');
-		const row = itemsOf(cur?.slots ?? cur).find((x) => x.slot === slot || x.key === slot);
-		ok(await api('ta', 'PUT', `/api/providers/slots/${slot}`, { kind: ({ ocr: 'mistral_ocr', rerank: 'cohere' })[slot] ?? 'openai_compatible', base_url: LLM_URL, model: LLM_MODEL, secret: 'local-inert', expected_version: row?.version ?? 0 }), `PUT /api/providers/slots/${slot}`);
+		const target = SLOT_SERVICES[slot];
+		if (!target) throw gap('slot_not_deployed', `no canonical tenant service for W5 slot ${item.subject}`);
+		const body = { destination_url: LLM_URL, api_format: target.api_format, model: LLM_MODEL, token: await bearerForServices(), settings: {} };
+		if (target.provider) body.provider = target.provider;
+		ok(await api('ta', 'PUT', `/api/services/${target.service}`, body), `PUT /api/services/${target.service} (${slot})`);
 	},
 	async knowledge_unbound(item) {
 		const rest = item.subject.slice(item.subject.indexOf(':') + 1);
