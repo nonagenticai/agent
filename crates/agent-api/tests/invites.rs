@@ -840,3 +840,172 @@ async fn revoke_keeps_the_last_tenant_admin() {
     assert_eq!(b["error"]["code"], "last_tenant_admin");
     assert_eq!(stored(&e, id).await.0, "pending", "nothing changed");
 }
+
+// ---- tenant-created first admin resend ---------------------------------------------------------------------------
+
+/// Create a tenant through the super_admin route and return its id and first admin's Keycloak subject.
+async fn create_tenant_with_first_admin(e: &TestEnv, name: &str, email: &str) -> (Uuid, String) {
+    let (s, b) = send(
+        &e.app,
+        json(
+            "POST",
+            "/api/tenants",
+            Some(&super_admin()),
+            json!({
+                "name": name, "first_admin_email": email, "residency": "eu",
+                "first_admin_first_name": "Ada", "first_admin_last_name": "Admin",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let t: Uuid = b["tenant"]["id"].as_str().unwrap().parse().unwrap();
+    let sub: String = sqlx::query_scalar(
+        "SELECT sub FROM users WHERE tenant_id = $1 AND origin = 'tenant_create'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    (t, sub)
+}
+
+/// The attention items of the tenant as an active admin (`u-admin`, never the invited first admin: a request as
+/// that subject records its sign-in and clears `invited_at`).
+async fn home_attention(e: &TestEnv) -> Vec<Value> {
+    let (s, b) = send(&e.app, get("/api/tenant/home", Some(&admin()))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    b["attention"].as_array().unwrap().clone()
+}
+
+fn has_invite_alert(items: &[Value], sub: &str) -> bool {
+    items
+        .iter()
+        .any(|i| i["id"] == format!("invite:{sub}") && i["title"] == "Invite email not sent")
+}
+
+#[tokio::test]
+async fn resend_first_admin_invite_by_sub_clears_failed_email_alert() {
+    let up = fakes::upstream().await;
+    let e = common::env_with(|v| fakes::identity_env(&up, v)).await;
+    lock(&up.mock).email_down = true;
+    let (t, sub) = create_tenant_with_first_admin(&e, "Demo", "founder@demo.test").await;
+    insert_user(&e.owner, "u-admin", t, "tenant_admin").await;
+    // tenant creation recorded the first admin's invite as a member_invites row even though the send failed.
+    let row: (Uuid, String, i32, bool) = sqlx::query_as(
+        "SELECT id, email, send_count, last_sent_at IS NOT NULL \
+           FROM member_invites WHERE tenant_id = $1",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(row.1, "founder@demo.test");
+    assert_eq!(row.2, 0, "the failed first send is not counted");
+    assert!(!row.3);
+    let (roles, invited_by): (Vec<String>, String) =
+        sqlx::query_as("SELECT roles, invited_by FROM member_invites WHERE id = $1")
+            .bind(row.0)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(roles, common::role_keys("tenant_admin"));
+    assert_eq!(invited_by, "u-super");
+    let items = home_attention(&e).await;
+    assert!(has_invite_alert(&items, &sub), "{items:?}");
+
+    lock(&up.mock).email_down = false;
+    let before = emails(&up);
+    let (s, b) = post(&e, &format!("/api/tenant/invites/{sub}/resend"), &admin()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert_eq!(b["id"], row.0.to_string());
+    assert_eq!(b["email"], "founder@demo.test");
+    assert_eq!(b["state"], "pending");
+    assert_eq!(b["send_count"], 1);
+    assert_eq!(emails(&up), before + 1, "one email");
+    assert_eq!(lock(&up.mock).emails.last().unwrap().0, sub);
+    let stored: (i32, bool, String) = sqlx::query_as(
+        "SELECT send_count, last_sent_at IS NOT NULL, state FROM member_invites WHERE id = $1",
+    )
+    .bind(row.0)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        (stored.0, stored.1, stored.2.as_str()),
+        (1, true, "pending")
+    );
+    let rows = audit_rows(&e, "user.invite_resend").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "success");
+    assert_eq!(rows[0].1, "u-admin");
+    assert_eq!(rows[0].2["invite"], row.0.to_string());
+    assert_eq!(rows[0].2["send_count"], 1);
+    let mail = resend_email_rows(&e).await;
+    assert_eq!(mail.len(), 1, "{mail:?}");
+    assert_eq!(mail[0].0, "success");
+    assert_eq!(mail[0].2, sub);
+    let items = home_attention(&e).await;
+    assert!(
+        !has_invite_alert(&items, &sub),
+        "the alert is cleared: {items:?}"
+    );
+    // the successful send starts the normal cooldown
+    let (s, b) = post(&e, &format!("/api/tenant/invites/{sub}/resend"), &admin()).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert_eq!(b["error"]["code"], "invite_resend_cooldown");
+}
+
+#[tokio::test]
+async fn resend_legacy_first_admin_without_invite_row_clears_failed_email_alert() {
+    let up = fakes::upstream().await;
+    let e = common::env_with(|v| fakes::identity_env(&up, v)).await;
+    lock(&up.mock).email_down = true;
+    let (t, sub) = create_tenant_with_first_admin(&e, "Legacy", "legacy@demo.test").await;
+    insert_user(&e.owner, "u-admin", t, "tenant_admin").await;
+    // Simulate a tenant created before create_tenant recorded member_invites rows.
+    let deleted = sqlx::query("DELETE FROM member_invites WHERE tenant_id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(deleted, 1);
+    let items = home_attention(&e).await;
+    assert!(has_invite_alert(&items, &sub), "{items:?}");
+
+    // Still down: 502, the alert stays, and the failed try consumes no cooldown.
+    let (s, b) = post(&e, &format!("/api/tenant/invites/{sub}/resend"), &admin()).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    assert_eq!(b["error"]["code"], "keycloak_error");
+    let lazy: (i32, bool, String) = sqlx::query_as(
+        "SELECT send_count, last_sent_at IS NOT NULL, state FROM member_invites WHERE tenant_id = $1",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!((lazy.0, lazy.1, lazy.2.as_str()), (0, false, "pending"));
+    let items = home_attention(&e).await;
+    assert!(has_invite_alert(&items, &sub), "still failing: {items:?}");
+
+    // Email works again: resend succeeds at once and clears the stale alert.
+    lock(&up.mock).email_down = false;
+    let before = emails(&up);
+    let (s, b) = post(&e, &format!("/api/tenant/invites/{sub}/resend"), &admin()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert_eq!(b["send_count"], 1);
+    assert_eq!(emails(&up), before + 1, "one email");
+    assert_eq!(lock(&up.mock).emails.last().unwrap().0, sub);
+    let items = home_attention(&e).await;
+    assert!(
+        !has_invite_alert(&items, &sub),
+        "the alert is cleared: {items:?}"
+    );
+    // the invite is now an ordinary listed row
+    let (s, b) = list(&e, "?state=pending").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let items = b["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{b}");
+    assert_eq!(items[0]["email"], "legacy@demo.test");
+}
