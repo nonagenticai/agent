@@ -111,7 +111,7 @@ async fn tenant_user_reads_integrations_manager_writes() {
     assert_eq!(b["instance"]["id"], "shop-test");
     assert_eq!(b["template"]["status"], "active");
     assert_eq!(b["used_by"], json!([]));
-    assert_eq!(b["op_readiness"]["order.read"], "stub");
+    assert_eq!(b["op_readiness"]["order.read"], "unrouted");
     let (s, b) = send(&e.app, get("/api/connections/catalogue", Some(&obs))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let row = b["items"]
