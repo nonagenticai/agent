@@ -2,7 +2,9 @@
 //! staff probe run. It composes B4's [`TenantStatusGate`] (a tenant that is not `active` is refused first) with the
 //! tenant's stored licence verdict ([`super::verdict::read`]):
 //!
-//! - nonagentic's own tenant (D70, `tenants.platform_owned` or `AGENT_PLATFORM_TENANT_ID`) is always admitted;
+//! - nonagentic's own tenant (D70, `tenants.platform_owned`, set only on the row itself — never from
+//!   `AGENT_PLATFORM_TENANT_ID`) is always admitted; an ordinary tenant named by `AGENT_PLATFORM_TENANT_ID` is gated
+//!   like any other tenant;
 //! - a fresh `active` verdict is admitted;
 //! - `revoked`, `expired`, `inactive`/`tenant_suspended` and every other definite `inactive` reason (licences'
 //!   `license_inactive`, `token_not_found`, `license_not_found`, the `*_mismatch` reasons) are refused, as is a status

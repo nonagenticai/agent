@@ -110,3 +110,28 @@ async fn home_activity_counts_ai_agent_outcomes() {
     assert_eq!(a["turns"], 0);
     assert!(a["notable"][0]["id"].is_string());
 }
+
+/// The tenant licence attention item is for an active tenant with no licence row yet, and clears as soon as the
+/// normal create/reconciler flow stores one.
+#[tokio::test]
+async fn licence_attention_tracks_the_tenant_licence_only() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let items = home(&e).await["attention"].as_array().unwrap().clone();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["code"] == "licence:tenant" && i["kind"] == "licence"),
+        "an active tenant without a licence shows the licence item: {items:?}"
+    );
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-alpha' WHERE id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let items = home(&e).await["attention"].as_array().unwrap().clone();
+    assert!(
+        !items.iter().any(|i| i["kind"] == "licence"),
+        "a licensed normal tenant has no licence attention: {items:?}"
+    );
+}

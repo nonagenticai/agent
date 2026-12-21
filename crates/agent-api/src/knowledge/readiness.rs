@@ -160,7 +160,7 @@ fn gap(
 
 // ---- shared reads ---------------------------------------------------------------------------------------------------
 
-/// D70: the job's tenant is nonagentic's own (`tenants.platform_owned`, reconciled at boot).
+/// D70: the job's tenant is nonagentic's own (`tenants.platform_owned`).
 async fn platform_owned(c: &mut PgConnection, job: &JobRef) -> ApiResult<bool> {
     let owned: Option<bool> = sqlx::query_scalar(
         "SELECT t.platform_owned FROM jobs j JOIN tenants t ON t.id = j.tenant_id WHERE j.id = $1",

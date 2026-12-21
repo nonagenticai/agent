@@ -1540,7 +1540,6 @@ async fn platform_owned_tenant_resolves_internal_generator_provider() {
     let tenant = Uuid::new_v4();
     let actor = Uuid::new_v4();
     let e = common::env_with(|v| {
-        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         v.insert("INTERNAL_LLM_URL".into(), format!("http://{addr}/v1"));
         v.insert("INTERNAL_LLM_KEY".into(), "svc-key-1".into());
         v.insert("INTERNAL_LLM_MODEL".into(), "internal-model-1".into());
@@ -1548,6 +1547,11 @@ async fn platform_owned_tenant_resolves_internal_generator_provider() {
     })
     .await;
     insert_tenant(&e.owner, tenant, &format!("Platform authoring {tenant}")).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let sub = format!("u-admin-{}", Uuid::new_v4().simple());
     insert_user(&e.owner, &sub, tenant, "tenant_admin").await;
     let admin = person(&sub, &[]);

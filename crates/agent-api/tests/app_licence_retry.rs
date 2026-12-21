@@ -159,6 +159,13 @@ async fn fx(accept: &str, static_rag: bool, platform: bool) -> Fx {
     })
     .await;
     let f = design_contract::new_job_for(&e, tenant).await;
+    if platform {
+        sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+            .bind(tenant)
+            .execute(&e.owner)
+            .await
+            .unwrap();
+    }
     Fx { e, bm, seen, f }
 }
 

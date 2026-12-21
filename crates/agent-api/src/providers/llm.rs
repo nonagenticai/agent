@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -488,21 +488,15 @@ pub async fn providers(c: &mut PgConnection) -> ApiResult<Vec<ProviderRow>> {
         .await?)
 }
 
-/// D70: the tenant is nonagentic's own (`tenants.platform_owned`, set at boot for `AGENT_PLATFORM_TENANT_ID`, or
-/// that id itself).
-pub async fn platform_owned(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResult<bool> {
-    platform_owned_in(c, st.cfg.platform_tenant_id, tenant).await
+/// D70: the tenant is nonagentic's own (`tenants.platform_owned`). Only the column says so: boot never changes it,
+/// and `AGENT_PLATFORM_TENANT_ID` names the platform-scope tenant (knowledge plane, platform generator runs) without
+/// making that ordinary registered tenant platform-owned.
+pub async fn platform_owned(c: &mut PgConnection, _st: &AppState, tenant: Uuid) -> ApiResult<bool> {
+    platform_owned_in(c, tenant).await
 }
 
-/// [`platform_owned`] with `AGENT_PLATFORM_TENANT_ID` given.
-async fn platform_owned_in(
-    c: &mut PgConnection,
-    platform_tenant: Option<Uuid>,
-    tenant: Uuid,
-) -> ApiResult<bool> {
-    if platform_tenant == Some(tenant) {
-        return Ok(true);
-    }
+/// The column read behind [`platform_owned`].
+async fn platform_owned_in(c: &mut PgConnection, tenant: Uuid) -> ApiResult<bool> {
     let owned: Option<bool> =
         sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
             .bind(tenant)
@@ -579,8 +573,9 @@ fn resolved(
     })
 }
 
-/// What [`resolve_in`] reads besides the transaction: `AGENT_PLATFORM_TENANT_ID`, the internal providers (D70), the
-/// design registry and the provider keyring.
+/// What [`resolve_in`] reads besides the transaction: the internal providers (D70), the design registry and the
+/// provider keyring. `platform_tenant` is kept for callers that pass the configured platform-scope id; it no longer
+/// confers D70 platform ownership (only `tenants.platform_owned` does).
 #[derive(Clone, Copy)]
 pub struct ResolveCtx<'a> {
     pub platform_tenant: Option<Uuid>,
@@ -603,6 +598,41 @@ impl<'a> ResolveCtx<'a> {
             keyring: st.provider_keyring.as_deref(),
             st: Some(st),
         }
+    }
+}
+
+/// What serves `use_` from the tenant's tenant-level `llm_use_binding` alone (no job design). A platform-owned
+/// tenant resolves its internal provider first, as [`resolve`] does. Used where no job exists (the platform
+/// generator's evidence classifier).
+pub async fn resolve_tenant_use(
+    c: &mut PgConnection,
+    st: &AppState,
+    tenant: Uuid,
+    use_: Use,
+) -> ApiResult<Option<ResolvedLlm>> {
+    if platform_owned(&mut *c, st, tenant).await? {
+        return Ok(internal_resolved(&st.cfg.internal_providers, tenant, use_));
+    }
+    let row: Option<(Option<Uuid>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT provider_id, model, voice FROM llm_use_binding WHERE \"use\" = $1")
+            .bind(use_.as_str())
+            .fetch_optional(&mut *c)
+            .await?;
+    let Some((Some(pid), Some(model), voice)) = row else {
+        return Ok(None);
+    };
+    let v = json!({"provider_id": pid.to_string(), "model": model, "voice": voice});
+    match check_binding(&mut *c, use_, &v).await? {
+        Ok(Some(b)) => resolved(
+            st.provider_keyring.as_deref(),
+            tenant,
+            &b.provider,
+            b.model,
+            b.voice,
+        )
+        .map(Some),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -632,7 +662,7 @@ pub async fn resolve_in(
     use_: Use,
     of: &DesignOf,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    if platform_owned_in(&mut *c, ctx.platform_tenant, tenant).await? {
+    if platform_owned_in(&mut *c, tenant).await? {
         return Ok(internal_resolved(ctx.internal, tenant, use_));
     }
     let v = design::value(
