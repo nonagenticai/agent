@@ -20,8 +20,8 @@
 //! routes but none on an instance is `todo` "No contract tests — nothing connected" when one is unrouted, else
 //! `not_applicable` "Nothing required — no required operation needs a contract test". A job that requires no route
 //! (and has no external-system procedure step) reports the area and both the `tests` step and `dor_tests` as
-//! `not_applicable`. Any line other than `done` / `not_applicable` is a go-live gap (warning
-//! `contract_tests_pending`), never a blocking item.
+//! `not_applicable`. The `tests` step and `dor_tests` always carry the same status and detail. Any line other than
+//! `done` / `not_applicable` is a go-live gap (warning `contract_tests_pending`), never a blocking item.
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -271,10 +271,10 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             enforced_from: Enforced::M4,
         }]
     };
-    let mut steps = vec![step(key, "dor_tests", status, detail.clone())];
-    if status == ReadinessStatus::NotApplicable {
-        steps.push(step(key, "tests", status, detail));
-    }
+    let steps = vec![
+        step(key, "tests", status, detail.clone()),
+        step(key, "dor_tests", status, detail),
+    ];
     Ok(Assessment {
         area,
         blocking: Vec::new(),
