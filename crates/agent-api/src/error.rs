@@ -59,6 +59,7 @@ pub enum ApiError {
 /// `RAISE EXCEPTION '<code>'` (SQLSTATE P0001) messages of this crate's definer functions and triggers: such a
 /// message is the 409 code itself. Any other P0001 is a 500.
 pub const KNOWN_DB_CODES: &[&str] = &[
+    "connector_instance_archived",
     "connector_template_not_found",
     "job_archived",
     "job_not_repointable",

@@ -363,6 +363,8 @@ export interface ConnectorInstance {
 	sample: { op: string; fetched_at: Iso; body: unknown } | null;
 	created_by: Sub;
 	created_at: Iso;
+	/** Set when the system was archived (terminal; only returned by the list with `include_archived=true`). */
+	archived_at: Iso | null;
 }
 
 /** Catalogue row for "Pick system": templates a tenant may instantiate and how many required ops they cover. */

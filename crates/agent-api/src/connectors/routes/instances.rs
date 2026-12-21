@@ -2,8 +2,15 @@
 //! Shapes = `web/src/lib/api/types/connectors.ts`; refusals = the plan's Route table and the fixture
 //! (`web/src/lib/api/areas/connectors.ts`).
 //!
-//! - `GET /api/connections/systems` (member) → `Paged<ConnectorInstance>`, prod, test, all, then id.
+//! - `GET /api/connections/systems[?include_archived=true]` (member) → `Paged<ConnectorInstance>`, prod, test,
+//!   all, then id. Archived systems are listed only with `include_archived=true`.
 //! - `GET /api/connections/systems/{id}` (member) → `SystemDetail`. 404 `instance_not_found`, `template_not_found`.
+//!   An archived system is 404 on every route that takes `{id}`.
+//! - `POST /api/connections/systems/{id}/archive` `{confirm_key}` (integrations_manager) → the archived
+//!   `ConnectorInstance`; 422 `confirm_key_mismatch`; 404 `instance_not_found` when missing or already archived;
+//!   409 `platform_managed` for a platform connector; 409 `instance_in_use` when a working route, mapping override
+//!   or non-withdrawn release snapshot still references it. Terminal: wipes credential + sample, consumes pending
+//!   OAuth states, keeps contract results and audit (`connector.instance.archive`).
 //! - `GET /api/connections/catalogue` (member) → `Paged<SystemCatalogueRow>`: platform, non-platform-connector,
 //!   non-retired templates, plus the tenant's own non-retired templates (`scope: "tenant"`, B7 T11).
 //!   `implements_required` / `required_total` rank each row by the job's required operations: the job is the web's
@@ -57,10 +64,11 @@ use crate::connectors::places;
 use crate::connectors::resolve::ExpectedOperation;
 use crate::connectors::routes_store::{self, DesignOf};
 use crate::connectors::tenant_templates;
+use crate::connectors::wire::AuthKind;
 use crate::design::{self, DraftWrite, Label};
-use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::netguard;
-use crate::page::paged;
+use crate::page::{flag, paged};
 use crate::state::AppState;
 use crate::tenancy::{Member, Requires, TenantCtx, role};
 
@@ -73,6 +81,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/connections/systems/{id}",
             get(system_detail).patch(update_system),
+        )
+        .route(
+            "/api/connections/systems/{id}/archive",
+            post(archive_system),
         )
         .route(
             "/api/connections/systems/{id}/credential",
@@ -142,6 +154,17 @@ struct ContractBody {
 #[derive(Deserialize)]
 struct SampleBody {
     op: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveBody {
+    confirm_key: String,
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    include_archived: Option<String>,
 }
 
 fn invalid(msg: impl Into<String>) -> ApiError {
@@ -219,23 +242,27 @@ fn op_readiness_of(outcome: &str, routed: bool, stub: bool, platform: bool) -> &
     }
 }
 
-async fn list_systems(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
+async fn list_systems(
+    Member(t): Member,
+    State(st): State<AppState>,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> ApiResult<Json<Value>> {
+    let include_archived = flag(q.include_archived.as_deref(), "include_archived")?;
     let mut tx = t.begin(&st.db).await?;
-    let rows = db::all(&mut tx).await?;
+    let rows = db::all(&mut tx, include_archived).await?;
     let results = db::results(&mut tx, None).await?;
     let samples = db::samples(&mut tx, None).await?;
     let ovr = overrides::working(&mut tx, None).await?;
-    // the list is small; each instance's pinned template carries the auth kind the payload reports
+    // the list is small; each instance's pinned template carries the auth kind the payload reports. An archived
+    // system may outlive a deleted draft tenant template: the listing still answers (`none`).
     let mut items = Vec::with_capacity(rows.len());
     for i in &rows {
-        let tpl = db::pinned_template(&mut tx, i).await?;
-        items.push(db::instance_json(
-            i,
-            tpl.auth_kind,
-            &results,
-            &samples,
-            &ovr,
-        ));
+        let auth_kind = match db::pinned_template(&mut tx, i).await {
+            Ok(tpl) => tpl.auth_kind,
+            Err(_) if i.archived_at.is_some() => AuthKind::None,
+            Err(e) => return Err(e),
+        };
+        items.push(db::instance_json(i, auth_kind, &results, &samples, &ovr));
     }
     tx.commit().await?;
     Ok(Json(paged(items, None)))
@@ -638,6 +665,133 @@ async fn update_system(
     )
     .await?;
     let out = instance_value(&mut tx, &inst.id).await?;
+    tx.commit().await?;
+    Ok(Json(out))
+}
+
+/// `POST /api/connections/systems/{id}/archive` (owner 2026-12-21): soft-retire a tenant system. The row, its
+/// contract results and the tenant's call history stay; the credential and sample are wiped, pending
+/// authorization-code connect states consumed, and every later read or mutation of the id is 404. Terminal: the
+/// trigger refuses any later change of the row.
+async fn archive_system(
+    Requires(t, _): Requires<role::IntegrationsManager>,
+    State(st): State<AppState>,
+    ApiPath(p): ApiPath<IdPath>,
+    ApiJson(b): ApiJson<ArchiveBody>,
+) -> ApiResult<Json<Value>> {
+    let mut tx = t.begin(&st.db).await?;
+    let inst: InstanceRow = db::require(&mut tx, &p.id).await?;
+    if b.confirm_key != inst.id {
+        return Err(ApiError::Unprocessable(
+            "confirm_key_mismatch",
+            format!("send confirm_key={} to archive this system", inst.id),
+        ));
+    }
+    // Lock the live row: a concurrent archive that commits first makes this 404.
+    let platform: Option<bool> = sqlx::query_scalar(
+        "SELECT platform FROM connector_instance WHERE id = $1 AND archived_at IS NULL FOR UPDATE",
+    )
+    .bind(&inst.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(platform) = platform else {
+        return Err(db::instance_not_found(&inst.id));
+    };
+    if platform || inst.platform {
+        return Err(platform_managed(
+            "Platform connectors are provisioned by Agent and cannot be archived.",
+        ));
+    }
+    // References that still need this system: working routes (any job, any env), working mapping overrides,
+    // and routes/mappings frozen in a release snapshot that was not withdrawn.
+    let route_refs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM operation_route \
+          WHERE target_kind = 'instance' AND instance_id = $1",
+    )
+    .bind(&inst.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let override_refs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM field_mapping_override WHERE instance_id = $1")
+            .bind(&inst.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let release_refs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM release_snapshot rs \
+           JOIN job_release r ON r.tenant_id = rs.tenant_id AND r.job_id = rs.job_id \
+                             AND r.release_id = rs.release_id \
+          WHERE r.state <> 'withdrawn' AND ( \
+                (rs.kind = 'route' AND rs.snap -> 'v' -> 'target' ->> 'kind' = 'instance' \
+                   AND rs.snap -> 'v' -> 'target' ->> 'instance_id' = $1) \
+             OR (rs.kind = 'mapping_override' AND rs.ref ->> 'instance' = $1))",
+    )
+    .bind(&inst.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if route_refs > 0 || override_refs > 0 || release_refs > 0 {
+        return Err(ApiError::Conflict(
+            "instance_in_use",
+            format!(
+                "This system is still in use: {route_refs} operation route(s), {override_refs} mapping \
+                 override(s), {release_refs} release snapshot reference(s). Remove them first."
+            ),
+        )
+        .with("routes", route_refs)
+        .with("overrides", override_refs)
+        .with("releases", release_refs));
+    }
+    let contract_results: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM connector_contract_result WHERE instance_id = $1")
+            .bind(&inst.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    sqlx::query(
+        "UPDATE connector_instance SET archived_at = now(), archived_by = $2, updated_at = now() \
+          WHERE id = $1",
+    )
+    .bind(&inst.id)
+    .bind(&t.caller.sub)
+    .execute(&mut *tx)
+    .await?;
+    let credentials_deleted = sqlx::query("DELETE FROM connector_credential WHERE instance_id = $1")
+        .bind(&inst.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+    let samples_deleted = sqlx::query("DELETE FROM connector_sample WHERE instance_id = $1")
+        .bind(&inst.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+    let oauth_consumed: i32 = sqlx::query_scalar("SELECT agent_connector_oauth_state_consume($1)")
+        .bind(&inst.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    audit::record(
+        &mut tx,
+        &t.actor(),
+        Event::new(
+            "connector.instance.archive",
+            "connector_instance",
+            inst.id.clone(),
+        )
+        .detail("label", inst.label.as_str())
+        .detail("template", inst.template_key.as_str())
+        .detail("version", inst.template_version.as_str())
+        .detail("env", inst.env.as_str())
+        .detail("stub", inst.stub)
+        .detail("credentials_deleted", credentials_deleted)
+        .detail("samples_deleted", samples_deleted)
+        .detail("oauth_states_consumed", i64::from(oauth_consumed))
+        .detail("contract_results_kept", contract_results),
+    )
+    .await?;
+    let archived = db::one_any(&mut tx, &inst.id)
+        .await?
+        .ok_or_else(|| db::instance_not_found(&inst.id))?;
+    let tpl = db::pinned_template(&mut tx, &archived).await?;
+    let results = db::results(&mut tx, Some(&archived.id)).await?;
+    let out = db::instance_json(&archived, tpl.auth_kind, &results, &[], &[]);
     tx.commit().await?;
     Ok(Json(out))
 }
