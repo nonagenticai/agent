@@ -219,6 +219,9 @@ BUNDLE_MINTER_CLIENT_SECRET=local-inert
 BUNDLE_MINTER_CLIENT_ID=agent-bundle-minter
 LICENSE_BUNDLE_KEY=agent
 BUNDLE_TOKEN_TTL_MINUTES=15
+# LOCAL-HARNESS ONLY (debug builds): tenant services reach the loopback fakes through the
+# debug-only destination-policy loopback admission; ignored in release builds.
+TENANT_SERVICES_TEST_LOOPBACK_PORTS=$LLM_PORT_USED
 ENV
   harness_env_append "$LOCAL/api.env" api
   cat > "$LOCAL/daemon.env" <<ENV
@@ -236,6 +239,8 @@ BUNDLE_MINTER_CLIENT_SECRET=local-inert
 BUNDLE_MINTER_CLIENT_ID=agent-bundle-minter
 LICENSE_BUNDLE_KEY=agent
 BUNDLE_TOKEN_TTL_MINUTES=15
+# LOCAL-HARNESS ONLY (debug builds): as in api.env, admit the loopback fake LLM port.
+TENANT_SERVICES_TEST_LOOPBACK_PORTS=$LLM_PORT_USED
 ENV
   harness_env_append "$LOCAL/daemon.env" daemon
   cat > "$LOCAL/edge.env" <<ENV

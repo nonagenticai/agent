@@ -183,11 +183,27 @@ pub fn allow_test_loopback_port(port: u16) {
     let _ = port;
 }
 
-/// The debug-only loopback admission used by tests' local HTTP fakes.
+/// The debug-only loopback admission used by tests' local HTTP fakes. A local harness may list
+/// its fake ports in the debug-only environment variable `TENANT_SERVICES_TEST_LOOPBACK_PORTS`
+/// (comma-separated); release builds compile this module out and never read it.
 #[cfg(debug_assertions)]
 mod test_loopback {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
+
+    /// Debug-only env var naming loopback ports admitted for a local harness, e.g. `9653,9654`.
+    const ENV_PORTS: &str = "TENANT_SERVICES_TEST_LOOPBACK_PORTS";
+
+    fn env_ports() -> &'static HashSet<u16> {
+        static PORTS: OnceLock<HashSet<u16>> = OnceLock::new();
+        PORTS.get_or_init(|| {
+            std::env::var(ENV_PORTS)
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u16>().ok())
+                .collect()
+        })
+    }
 
     fn ports() -> &'static Mutex<HashSet<u16>> {
         static PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
@@ -212,10 +228,11 @@ mod test_loopback {
             .unwrap_or_else(|_| host == "localhost" || host.ends_with(".localhost"));
         loopback
             && url.port_or_known_default().is_some_and(|p| {
-                ports()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(&p)
+                env_ports().contains(&p)
+                    || ports()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&p)
             })
     }
 }
