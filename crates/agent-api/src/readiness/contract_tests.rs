@@ -18,24 +18,32 @@
 //! The line is the worst of them: failing, else attention, else pending, else confirm-back, else `done` "All green".
 //! A job with required
 //! routes but none on an instance is `todo` "No contract tests — nothing connected" when one is unrouted, else
-//! `done`. A job that requires no route keeps the area and the line "Not checked yet". Any non-`done` line is a
-//! go-live gap (warning `contract_tests_pending`), never a blocking item.
+//! `not_applicable` "Nothing required — no required operation needs a contract test". A job that requires no route
+//! (and has no external-system procedure step) reports the area and both the `tests` step and `dor_tests` as
+//! `not_applicable`. Any line other than `done` / `not_applicable` is a go-live gap (warning
+//! `contract_tests_pending`), never a blocking item.
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use sqlx::PgConnection;
 
-use super::board::{area_shell, job_path, split_route, step};
+use super::board::{NOT_CHECKED, area_shell, job_path, split_route, step};
 use super::{
     AreaKey, AreaStatus, Assessment, Blocks, Enforced, Fixer, Readiness, ReadinessContributor,
     ReadinessCx, ReadinessGap, ReadinessStatus,
 };
 use crate::connectors::opkey::parse_op_key;
 use crate::connectors::places;
-use crate::connectors::readiness::{RouteCell, cell_of};
+use crate::connectors::readiness::{RouteCell, cell_of, procedure_ops, runtime_target};
 use crate::connectors::resolve::RouteData;
 use crate::connectors::routes_store::{self, ExpectedCatalogue};
 use crate::error::ApiResult;
+use crate::job_design::runtime as job_runtime;
+use crate::runtime::routes::ResolvedTarget;
+use crate::runtime::scope::Env;
+
+/// The summary / step detail when no required operation needs a contract test.
+pub const NOTHING_REQUIRED: &str = "Nothing required — no required operation needs a contract test";
 
 /// Register the contract-tests contributor (one line in crate::readiness::registry).
 pub fn register(r: &mut Readiness) {
@@ -105,10 +113,7 @@ pub fn line(subjects: &[Subject], unrouted: bool) -> (ReadinessStatus, String) {
                 "No contract tests \u{2014} nothing connected".to_owned(),
             )
         } else {
-            (
-                ReadinessStatus::Done,
-                "No required operation reaches a connected system: nothing to test".to_owned(),
-            )
+            (ReadinessStatus::NotApplicable, NOTHING_REQUIRED.to_owned())
         };
     };
     match worst {
@@ -158,19 +163,68 @@ fn area_status(s: ReadinessStatus) -> AreaStatus {
         ReadinessStatus::Current | ReadinessStatus::Placeholder => AreaStatus::Warn,
         ReadinessStatus::Todo => AreaStatus::Todo,
         ReadinessStatus::Missing | ReadinessStatus::Blocked => AreaStatus::Gap,
+        ReadinessStatus::NotApplicable => AreaStatus::NotApplicable,
     }
+}
+
+/// Whether a procedure of the design checked has a step (or tool requirement) that needs an external system: its
+/// runtime target is an instance or a route it still lacks, never a built-in or the agent's own case store.
+async fn has_external_steps(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<bool> {
+    let procs = job_runtime::read(&mut *c, cx.reg, cx.compiler, cx.job, &cx.design)
+        .await?
+        .procedures;
+    let ops = procedure_ops(&procs);
+    if ops.is_empty() {
+        return Ok(false);
+    }
+    let routes = places::design_routes(&mut *c, cx.reg, cx.job, &cx.design).await?;
+    Ok(ops.keys().any(|op| {
+        matches!(
+            runtime_target(&routes, Env::Prod, op),
+            ResolvedTarget::Instance { .. } | ResolvedTarget::NotOffered
+        )
+    }))
 }
 
 async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessment> {
     let key = cx.job.key.as_str();
     let mut area = area_shell(AreaKey::Tests, key);
     if cx.requires.routes.is_empty() {
+        if !has_external_steps(&mut *c, cx).await? {
+            area.status = AreaStatus::NotApplicable;
+            area.template_part = "No required operations in Production".to_owned();
+            area.summary = NOTHING_REQUIRED.to_owned();
+            return Ok(Assessment {
+                area,
+                blocking: Vec::new(),
+                testing: Vec::new(),
+                go_live: Vec::new(),
+                steps: vec![
+                    step(
+                        key,
+                        "tests",
+                        ReadinessStatus::NotApplicable,
+                        NOTHING_REQUIRED,
+                    ),
+                    step(
+                        key,
+                        "dor_tests",
+                        ReadinessStatus::NotApplicable,
+                        NOTHING_REQUIRED,
+                    ),
+                ],
+            });
+        }
+        // External-system procedure steps exist: do not read as "nothing required"; keep the old unchecked state.
         return Ok(Assessment {
             area,
             blocking: Vec::new(),
             testing: Vec::new(),
             go_live: Vec::new(),
-            steps: Vec::new(),
+            steps: vec![
+                step(key, "tests", ReadinessStatus::Todo, NOT_CHECKED),
+                step(key, "dor_tests", ReadinessStatus::Todo, NOT_CHECKED),
+            ],
         });
     }
     // the routes of the design checked, over the tenant's instances and their latest contract results (live, D69)
@@ -180,7 +234,11 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
         .await?
         .data;
     let (subjects, unrouted) = subjects_of(&base, &cx.requires.routes);
-    let (status, detail) = line(&subjects, unrouted);
+    let (mut status, mut detail) = line(&subjects, unrouted);
+    if status == ReadinessStatus::NotApplicable && has_external_steps(&mut *c, cx).await? {
+        status = ReadinessStatus::Done;
+        detail = "No required operation reaches a connected system: nothing to test".to_owned();
+    }
     let green = subjects
         .iter()
         .filter(|s| s.outcome == Outcome::Green)
@@ -188,9 +246,15 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
     area.ready = u32::try_from(green).unwrap_or(u32::MAX);
     area.total = u32::try_from(subjects.len()).unwrap_or(u32::MAX);
     area.status = area_status(status);
+    if status == ReadinessStatus::NotApplicable {
+        area.template_part = "No required operation reaches an external system".to_owned();
+    }
     area.summary = detail.clone();
     let href = job_path(key, "/operations");
-    let go_live = if status == ReadinessStatus::Done {
+    let go_live = if matches!(
+        status,
+        ReadinessStatus::Done | ReadinessStatus::NotApplicable
+    ) {
         Vec::new()
     } else {
         vec![ReadinessGap {
@@ -207,12 +271,16 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             enforced_from: Enforced::M4,
         }]
     };
+    let mut steps = vec![step(key, "dor_tests", status, detail.clone())];
+    if status == ReadinessStatus::NotApplicable {
+        steps.push(step(key, "tests", status, detail));
+    }
     Ok(Assessment {
         area,
         blocking: Vec::new(),
         testing: Vec::new(),
         go_live,
-        steps: vec![step(key, "dor_tests", status, detail)],
+        steps,
     })
 }
 
@@ -256,7 +324,14 @@ mod tests {
     #[test]
     fn the_worst_subject_decides() {
         assert_eq!(line(&[], true).0, ReadinessStatus::Todo);
-        assert_eq!(line(&[], false).0, ReadinessStatus::Done);
+        assert_eq!(
+            line(&[], false),
+            (ReadinessStatus::NotApplicable, NOTHING_REQUIRED.to_owned())
+        );
+        assert_eq!(
+            area_status(ReadinessStatus::NotApplicable),
+            AreaStatus::NotApplicable
+        );
         let green = s("case.read@prod", Outcome::Green);
         assert_eq!(
             line(std::slice::from_ref(&green), false),

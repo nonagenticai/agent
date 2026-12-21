@@ -210,6 +210,50 @@ async fn dor_tests_green_after_a_passing_result() {
 }
 
 #[tokio::test]
+async fn dor_tests_not_applicable_when_no_operation_needs_a_test() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    let mut r = Readiness::default();
+    r.register(Arc::new(ContractTestsReadiness));
+    let st = &e.state;
+    let jr = f.job_ref();
+    let mut tx = f.job.begin(&st.db).await.unwrap();
+    let checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, ReadOf::Draft)
+        .await
+        .unwrap();
+    assert!(
+        checked.requires.routes.is_empty(),
+        "the empty template requires no Production route: {:?}",
+        checked.requires.routes
+    );
+    let ev = r
+        .evaluate(&mut tx, &st.design, st.compiler.as_ref(), &checked)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        dor_tests(&ev),
+        (
+            ReadinessStatus::NotApplicable,
+            agent_api::readiness::contract_tests::NOTHING_REQUIRED.to_string()
+        )
+    );
+    assert_eq!(tests_area(&ev), (AreaStatus::NotApplicable, 0, 0));
+    assert_eq!(pending_warnings(&ev), 0);
+    let step = ev
+        .board
+        .steps
+        .iter()
+        .find(|s| s.key == "tests")
+        .expect("the tests step");
+    assert_eq!(step.status, ReadinessStatus::NotApplicable);
+    assert_eq!(
+        step.detail,
+        agent_api::readiness::contract_tests::NOTHING_REQUIRED
+    );
+}
+
+#[tokio::test]
 async fn dor_tests_failing_after_a_failing_latest_result() {
     let w = world().await;
     result(&w, "green").await;

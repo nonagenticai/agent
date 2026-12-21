@@ -26,7 +26,7 @@ use crate::design::{self, Registry};
 use crate::error::ApiResult;
 use crate::job_design::op_label;
 use crate::job_design::runtime as job_runtime;
-use crate::readiness::board::{area_shell, job_path, split_route, step};
+use crate::readiness::board::{NOT_CHECKED, area_shell, job_path, split_route, step};
 use crate::readiness::{
     AreaKey, AreaStatus, Assessment, MissingItem, Readiness, ReadinessContributor, ReadinessCx,
     ReadinessStatus,
@@ -427,7 +427,7 @@ pub fn procedure_ops(procs: &[TemplateProcedure]) -> BTreeMap<String, Vec<String
 
 /// What the runtime answers for `op` over `routes` of `env` (`EffectiveRoutes`): the stored row (own variant, else
 /// `*`), else the R10 defaults (the built-ins, `case.create{handover|complaint}`), else not offered.
-fn runtime_target(routes: &[OperationRoute], env: Env, op: &str) -> ResolvedTarget {
+pub(crate) fn runtime_target(routes: &[OperationRoute], env: Env, op: &str) -> ResolvedTarget {
     let mine: Vec<OperationRoute> = routes
         .iter()
         .filter(|r| r.env == env.as_str())
@@ -603,16 +603,6 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             testing.push(item);
         }
     }
-    if missing.is_empty() && testing.is_empty() && checked.is_empty() && draft.is_empty() {
-        // nothing required and nothing routed anywhere yet: the area and its steps stay "Not checked yet"
-        return Ok(Assessment {
-            area: area_shell(AreaKey::Routes, key),
-            blocking: missing,
-            testing,
-            go_live: Vec::new(),
-            steps: Vec::new(),
-        });
-    }
     let slots = |xs: &[MissingItem]| {
         xs.iter()
             .map(|m| m.slot.as_str())
@@ -620,35 +610,76 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             .join(", ")
     };
     let n = required.len();
+    let nothing_required = required.is_empty()
+        && cx.requires.test_routes.is_empty()
+        && missing.is_empty()
+        && testing.is_empty();
+    let needs_external = !cx.requires.test_routes.is_empty()
+        || !missing.is_empty()
+        || !testing.is_empty()
+        || required.iter().any(|slot| {
+            matches!(
+                route_cell(&base, &checked, slot).and_then(|c| c.target),
+                Some(RouteTarget::Instance { .. })
+            )
+        })
+        || cx.requires.test_routes.iter().any(|slot| {
+            matches!(
+                route_cell(&base, &draft, slot).and_then(|c| c.target),
+                Some(RouteTarget::Instance { .. })
+            )
+        });
     let mut area = area_shell(AreaKey::Routes, key);
-    area.template_part = format!(
-        "{n} required operations in Production{}",
-        if testing.is_empty() {
-            ""
-        } else {
-            " (+ Test env for testing)"
-        }
-    );
+    area.template_part = if n == 0 {
+        "No required operations in Production".to_string()
+    } else {
+        format!(
+            "{n} required operations in Production{}",
+            if testing.is_empty() {
+                ""
+            } else {
+                " (+ Test env for testing)"
+            }
+        )
+    };
     area.ready = u32::try_from(n.saturating_sub(missing.len())).unwrap_or(u32::MAX);
     area.total = u32::try_from(n).unwrap_or(u32::MAX);
-    area.status = if !missing.is_empty() {
+    area.status = if nothing_required {
+        AreaStatus::NotApplicable
+    } else if !missing.is_empty() {
         AreaStatus::Gap
     } else if !testing.is_empty() {
         AreaStatus::Warn
     } else {
         AreaStatus::Ok
     };
-    area.summary = if !missing.is_empty() {
+    area.summary = if nothing_required {
+        "Nothing required — no operation needs a route".to_string()
+    } else if !missing.is_empty() {
         format!("Unrouted on prod: {}", slots(&missing))
     } else if !testing.is_empty() {
-        format!(
-            "Production routed \u{b7} Test env misses {} (blocks testing only)",
-            slots(&testing)
-        )
+        if n == 0 {
+            format!(
+                "Nothing required in Production \u{b7} Test env misses {} (blocks testing only)",
+                slots(&testing)
+            )
+        } else {
+            format!(
+                "Production routed \u{b7} Test env misses {} (blocks testing only)",
+                slots(&testing)
+            )
+        }
     } else {
         "Every required operation has a tested route".to_string()
     };
-    let routes_step = if !missing.is_empty() {
+    let routes_step = if nothing_required {
+        step(
+            key,
+            "routes",
+            ReadinessStatus::NotApplicable,
+            "Nothing required — no operation needs a route",
+        )
+    } else if !missing.is_empty() {
         step(
             key,
             "routes",
@@ -656,12 +687,17 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             format!("Unrouted on prod: {}", slots(&missing)),
         )
     } else if !testing.is_empty() {
+        let prefix = if n == 0 {
+            "Nothing required in Production"
+        } else {
+            "Production routed"
+        };
         step(
             key,
             "routes",
             ReadinessStatus::Done,
             format!(
-                "Production routed \u{b7} Test env: {} unrouted (blocks testing, not publishing)",
+                "{prefix} \u{b7} Test env: {} unrouted (blocks testing, not publishing)",
                 slots(&testing)
             ),
         )
@@ -673,7 +709,14 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             "Every required operation has a tested route or a fallback",
         )
     };
-    let dor_step = if !missing.is_empty() {
+    let dor_step = if nothing_required {
+        step(
+            key,
+            "dor_routes",
+            ReadinessStatus::NotApplicable,
+            "Nothing required — no required operation in Production",
+        )
+    } else if !missing.is_empty() {
         step(
             key,
             "dor_routes",
@@ -685,24 +728,55 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
                 .join("; "),
         )
     } else if !testing.is_empty() {
+        let prefix = if n == 0 {
+            "Nothing required in Production"
+        } else {
+            "All routed on prod"
+        };
         step(
             key,
             "dor_routes",
             ReadinessStatus::Done,
             format!(
-                "All routed on prod; Test env still misses {} (testing only)",
+                "{prefix}; Test env still misses {} (testing only)",
                 slots(&testing)
             ),
         )
     } else {
         step(key, "dor_routes", ReadinessStatus::Done, "All routed")
     };
+    let mut steps = vec![routes_step, dor_step];
+    steps.push(step(
+        key,
+        "operations",
+        if required.is_empty() {
+            ReadinessStatus::NotApplicable
+        } else {
+            ReadinessStatus::Todo
+        },
+        if required.is_empty() {
+            "Nothing required — this job requires no operations"
+        } else {
+            NOT_CHECKED
+        },
+    ));
+    let (external_status, external_detail) = if needs_external {
+        (ReadinessStatus::Todo, NOT_CHECKED)
+    } else {
+        (
+            ReadinessStatus::NotApplicable,
+            "Nothing required — no external systems are needed",
+        )
+    };
+    for step_key in ["systems", "instances", "mapping"] {
+        steps.push(step(key, step_key, external_status, external_detail));
+    }
     Ok(Assessment {
         area,
         blocking: missing,
         testing,
         go_live: Vec::new(),
-        steps: vec![routes_step, dor_step],
+        steps,
     })
 }
 
