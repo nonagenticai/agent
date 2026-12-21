@@ -623,7 +623,7 @@ pub async fn resolve_tenant_use(
     };
     let v = json!({"provider_id": pid.to_string(), "model": model, "voice": voice});
     match check_binding(&mut *c, use_, &v).await? {
-        Ok(Some(b)) => resolved(
+        Some(b) => resolved(
             st.provider_keyring.as_deref(),
             tenant,
             &b.provider,
@@ -631,8 +631,7 @@ pub async fn resolve_tenant_use(
             b.voice,
         )
         .map(Some),
-        Ok(None) => Ok(None),
-        Err(e) => Err(e),
+        None => Ok(None),
     }
 }
 
