@@ -4,10 +4,11 @@
 //! Create, in this order: validate (422) → name taken (409) → resolve the first admin in Keycloak (an email: the
 //! existing identity or a new one; a sub: it must exist) → a member elsewhere is 409 `user_exists` (no licences call; the
 //! portal identity stays, harmless) → ONE mixed-role transaction: the tenant (no licence yet, L1), its first admin
-//! (every role, D88; origin `tenant_create`), the tenant audit rows, the provisioning hook, the platform audit row
-//! → COMMIT. Only then (L10) the tenant licence is minted and stored (conditional UPDATE, L4); a licences refusal is
-//! platform-audited `license.issue_failed` and leaves the row for the provisioning tick (L7): the create still
-//! answers 201. A failure before COMMIT minted nothing, so there is nothing to give back.
+//! (every role, D88; origin `tenant_create`, plus its pending `member_invites` row when the identity is new), the
+//! tenant audit rows, the provisioning hook, the platform audit row → COMMIT. Only then (L10) the tenant licence is
+//! minted and stored (conditional UPDATE, L4); a licences refusal is platform-audited `license.issue_failed` and
+//! leaves the row for the provisioning tick (L7): the create still answers 201. A failure before COMMIT minted
+//! nothing, so there is nothing to give back.
 //!
 //! Offboard: archive, disable every member, cancel pending data-plane rows, store the `OffboardResult` and audit
 //! both logs in one transaction; after COMMIT revoke the tenant licence, reading the body (a 200 can be a no-op). A
@@ -203,6 +204,25 @@ pub async fn create_tenant(st: &AppState, actor: &Actor, input: CreateInput) -> 
             e.into()
         }
     })?;
+    if !existed {
+        // The first admin's invite is a real `member_invites` row (0040), like any other invite: the invites
+        // list shows it, and `POST .../resend` can send the access email again when the first send failed.
+        let invite_email = email
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_lowercase();
+        sqlx::query(
+            "INSERT INTO member_invites (tenant_id, email, roles, invitee_sub, invited_by) \
+             VALUES ($1, $2, agent_role_keys(), $3, $4)",
+        )
+        .bind(id)
+        .bind(&invite_email)
+        .bind(&sub)
+        .bind(&actor.id)
+        .execute(&mut *tx)
+        .await?;
+    }
     audit::record(
         &mut tx,
         actor,
@@ -243,6 +263,26 @@ pub async fn create_tenant(st: &AppState, actor: &Actor, input: CreateInput) -> 
     };
     let sent = st.identity.send_access(&sub, existed).await;
     members::access_email_outcome(st, id, actor, &sub, "first_admin", &sent).await;
+    if sent.is_ok() && !existed {
+        // Invite bookkeeping as `POST /api/tenant/invites` writes it on success: the cooldown starts now; a
+        // failed send leaves the invite unsent so it can be resent at once. Never fail the create after COMMIT.
+        let marked = async {
+            let mut tx = begin_scoped(&st.db, id).await?;
+            sqlx::query(
+                "UPDATE member_invites SET send_count = send_count + 1, last_sent_at = now(), updated_at = now() \
+                  WHERE invitee_sub = $1 AND state = 'pending'",
+            )
+            .bind(&sub)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, ApiError>(())
+        }
+        .await;
+        if let Err(e) = marked {
+            tracing::warn!(tenant = %id, error = %e, "first_admin_invite_mark_sent_failed");
+        }
+    }
     Ok(Created {
         tenant: id,
         licence_id,
