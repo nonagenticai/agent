@@ -371,7 +371,8 @@ pub async fn pinned_by(
 ) -> ApiResult<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM connector_instance \
-          WHERE template_scope = 'tenant' AND template_key = $1 AND template_version = $2 ORDER BY id",
+          WHERE template_scope = 'tenant' AND template_key = $1 AND template_version = $2 \
+            AND archived_at IS NULL ORDER BY id",
     )
     .bind(key)
     .bind(version)
@@ -394,7 +395,8 @@ pub struct PinRow {
 pub async fn pins(conn: &mut PgConnection) -> ApiResult<Vec<PinRow>> {
     Ok(sqlx::query_as::<_, PinRow>(
         "SELECT template_key, template_version, id, label, env, status FROM connector_instance \
-          WHERE template_scope = 'tenant' ORDER BY template_key, template_version, id",
+          WHERE template_scope = 'tenant' AND archived_at IS NULL \
+          ORDER BY template_key, template_version, id",
     )
     .fetch_all(&mut *conn)
     .await?)
@@ -431,11 +433,12 @@ pub async fn recorded_responses(
     let rows: Vec<(String, Value, i32)> = sqlx::query_as(
         "SELECT r.op, r.response, 0 FROM connector_contract_result r \
            JOIN connector_instance i ON i.tenant_id = r.tenant_id AND i.id = r.instance_id \
-          WHERE i.template_scope = 'tenant' AND i.template_key = $1 AND r.response IS NOT NULL \
+          WHERE i.template_scope = 'tenant' AND i.template_key = $1 AND i.archived_at IS NULL \
+            AND r.response IS NOT NULL \
          UNION ALL \
          SELECT s.op, s.body, 1 FROM connector_sample s \
            JOIN connector_instance i ON i.tenant_id = s.tenant_id AND i.id = s.instance_id \
-          WHERE i.template_scope = 'tenant' AND i.template_key = $1 \
+          WHERE i.template_scope = 'tenant' AND i.template_key = $1 AND i.archived_at IS NULL \
           ORDER BY 3",
     )
     .bind(key)

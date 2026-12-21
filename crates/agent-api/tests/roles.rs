@@ -242,6 +242,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/connections/systems/{id}/samples",
         "integrations_manager",
     ),
+    // 0298: archiving (soft-retiring) a tenant system is an integrations_manager write
+    (
+        "POST",
+        "/api/connections/systems/{id}/archive",
+        "integrations_manager",
+    ),
     // B7 T9/T10 + 0263: connector outbound webhook subscriptions are job-scoped integrations_manager writes
     (
         "POST",

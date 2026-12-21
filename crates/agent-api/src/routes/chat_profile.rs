@@ -49,7 +49,8 @@ pub struct TestParty {
 /// The connector instances an env reaches (`all` serves both).
 async fn systems(conn: &mut PgConnection, env: &'static str) -> ApiResult<Vec<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT id FROM connector_instance WHERE env = $1 OR env = 'all' ORDER BY id",
+        "SELECT id FROM connector_instance \
+          WHERE (env = $1 OR env = 'all') AND archived_at IS NULL ORDER BY id",
     )
     .bind(env)
     .fetch_all(conn)

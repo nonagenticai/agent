@@ -35,6 +35,8 @@ pub struct InstanceRow {
     pub last_error: Option<Value>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub archived_by: Option<String>,
     pub cred_updated_at: Option<DateTime<Utc>>,
     pub cred_fingerprint: Option<String>,
     pub cred_version: Option<i32>,
@@ -92,7 +94,8 @@ macro_rules! instance_select {
         concat!(
             "SELECT i.tenant_id, i.id, i.label, i.template_scope, i.template_key, i.template_version, i.env, \
                     i.base_url, i.env_ids, i.max_rps::float8 AS max_rps, i.stub, i.platform, i.status, \
-                    i.last_error, i.created_by, i.created_at, c.updated_at AS cred_updated_at, \
+                    i.last_error, i.created_by, i.created_at, i.archived_at, i.archived_by, \
+                    c.updated_at AS cred_updated_at, \
                     c.fingerprint::text AS cred_fingerprint, c.credential_version AS cred_version \
                FROM connector_instance i \
                LEFT JOIN connector_credential c ON c.tenant_id = i.tenant_id AND c.instance_id = i.id ",
@@ -125,17 +128,32 @@ pub fn template_not_found(key: &str, version: &str) -> ApiError {
     )
 }
 
-/// Every instance of the tenant: prod, test, all, then id.
-pub async fn all(conn: &mut PgConnection) -> ApiResult<Vec<InstanceRow>> {
+/// Every instance of the tenant: prod, test, all, then id. Archived instances only when `include_archived`.
+pub async fn all(conn: &mut PgConnection, include_archived: bool) -> ApiResult<Vec<InstanceRow>> {
     Ok(sqlx::query_as::<_, InstanceRow>(instance_select!(
-        "ORDER BY CASE i.env WHEN 'prod' THEN 0 WHEN 'test' THEN 1 ELSE 2 END, i.id"
+        "WHERE ($1::bool OR i.archived_at IS NULL) \
+         ORDER BY CASE i.env WHEN 'prod' THEN 0 WHEN 'test' THEN 1 ELSE 2 END, i.id"
     ))
+    .bind(include_archived)
     .fetch_all(&mut *conn)
     .await?)
 }
 
-/// One instance, or `None` (an id that cannot exist is `None` without a query).
+/// One live (non-archived) instance, or `None` (an id that cannot exist is `None` without a query).
 pub async fn one(conn: &mut PgConnection, id: &str) -> ApiResult<Option<InstanceRow>> {
+    if !valid_id(id) {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as::<_, InstanceRow>(instance_select!(
+        "WHERE i.id = $1 AND i.archived_at IS NULL"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// One instance in any archive state, or `None` (for building the archive response).
+pub async fn one_any(conn: &mut PgConnection, id: &str) -> ApiResult<Option<InstanceRow>> {
     if !valid_id(id) {
         return Ok(None);
     }
@@ -450,6 +468,7 @@ pub fn instance_json(
         "sample": sample,
         "created_by": i.created_by,
         "created_at": i.created_at,
+        "archived_at": i.archived_at,
     })
 }
 
