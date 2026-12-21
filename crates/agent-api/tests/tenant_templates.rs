@@ -727,6 +727,32 @@ async fn tenant_scope_instance_contract_test_hits_mock() {
     let (s, b) = w.read(&w.a_im, "/api/connections/systems/acme-test").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["instance"]["status"], "ok");
+    assert_eq!(b["op_readiness"]["case.read"], "unrouted");
+    let t: Uuid =
+        sqlx::query_scalar("SELECT tenant_id FROM connector_instance WHERE id = 'acme-test'")
+            .fetch_one(&w.e.owner)
+            .await
+            .unwrap();
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, key, label, pins, created_by) \
+         VALUES ($1, 'care', 'Care', '[]', 'test') RETURNING id",
+    )
+    .bind(t)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operation_route (tenant_id, job_id, object, verb, variant, env, target_kind, instance_id, \
+                                      updated_by) \
+         VALUES ($1, $2, 'case', 'read', '*', 'test', 'instance', 'acme-test', 'test')",
+    )
+    .bind(t)
+    .bind(job)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let (s, b) = w.read(&w.a_im, "/api/connections/systems/acme-test").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["op_readiness"]["case.read"], "ready");
     // a sample of the read op goes to the system too
     let (s, b) = w
