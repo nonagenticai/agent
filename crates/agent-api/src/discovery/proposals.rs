@@ -9,7 +9,7 @@
 //! | `new_activity` / `enable_activity` | import cluster | `tenant_extension` / `enable_activity` suggestion | J4 `activity` row through [`refine`]: extension / un-hide |
 //! | `new_activity` / `enable_activity` | live hand-overs | a person's `agent_should_handle` verdict with a draftable proposal, not drafted yet | B4's `handover::feedback::draft` (the same J4 write) |
 //! | `knowledge_gap` | knowledge searches | >= [`MIN_SIGNAL`] "I don't know" replies on a stage that has an unbound kind with a tenant store named like it | J10 `knowledge` row: the kind is bound to that store |
-//! | `operation_route` | unrouted calls | an expected operation called >= [`MIN_SIGNAL`] times with no route; a routed sibling of its object exists | J6 `route` rows, test + prod, copying the sibling's instance |
+//! | `operation_route` | unrouted calls | an expected operation called >= [`MIN_SIGNAL`] times in Production with no route on an env; on every unrouted env a routed sibling of its object exists to a serving instance that implements it | J6 `route` rows, test + prod, copying the sibling's instance |
 //!
 //! **Ids** are stable: `p-cl-<import>-<cluster>`, `p-ho-<kind>-<activity>`, `p-kg-<stage>-<kind>`, `p-rt-<op>`.
 //!
@@ -74,10 +74,10 @@ pub enum Action {
         kind: String,
         store: String,
     },
-    /// Route `op` like its sibling on each env (`None` = no sibling there).
+    /// Route `op` like its sibling on each env in `copies`.
     Route {
         op: OpRef,
-        copies: Vec<(&'static str, Option<RouteTarget>)>,
+        copies: Vec<(&'static str, RouteTarget)>,
     },
 }
 
@@ -496,6 +496,19 @@ fn like(data: &RouteData, op: &OpRef, env: &str) -> Option<RouteTarget> {
     })
 }
 
+/// The unrouted envs of `op` and the sibling target to copy on each; `None` when every env is routed or an
+/// unrouted env has no sibling route to a serving instance that implements `op` (accept would refuse it).
+fn route_copies(data: &RouteData, op: &OpRef) -> Option<Vec<(&'static str, RouteTarget)>> {
+    let mut copies = Vec::new();
+    for env in ["test", "prod"] {
+        if routed(data, op, env) {
+            continue;
+        }
+        copies.push((env, like(data, op, env)?));
+    }
+    (!copies.is_empty()).then_some(copies)
+}
+
 async fn route_candidates(
     c: &mut PgConnection,
     reg: &Registry,
@@ -504,6 +517,10 @@ async fn route_candidates(
     let calls = case_signals::unrouted_calls(&mut *c, job, WINDOW_DAYS).await?;
     let mut per_op: BTreeMap<OpRef, i64> = BTreeMap::new();
     for u in calls {
+        // Discovery reads Production traffic only (the signal's window says `prod`); test calls are draft runs.
+        if u.env != "prod" {
+            continue;
+        }
         let op = parse_op_key(&u.operation);
         if op.object.is_empty() {
             continue;
@@ -526,14 +543,9 @@ async fn route_candidates(
         if !expected {
             continue;
         }
-        let copies: Vec<(&'static str, Option<RouteTarget>)> = ["test", "prod"]
-            .into_iter()
-            .filter(|env| !routed(data, &op, env))
-            .map(|env| (env, like(data, &op, env)))
-            .collect();
-        if copies.is_empty() {
+        let Some(copies) = route_copies(data, &op) else {
             continue;
-        }
+        };
         let key = op_key(&op);
         let mut keys = Vec::new();
         for (env, _) in &copies {
@@ -554,7 +566,7 @@ async fn route_candidates(
                 evidence: evidence(
                     "live",
                     n,
-                    "conversations",
+                    "calls",
                     &window_text(),
                     None,
                     Vec::new(),
@@ -880,7 +892,7 @@ async fn accept_routes(
     st: &AppState,
     job: &JobCtx,
     op: &OpRef,
-    copies: &[(&'static str, Option<RouteTarget>)],
+    copies: &[(&'static str, RouteTarget)],
 ) -> ApiResult<Vec<String>> {
     let reg = &st.design;
     let key = op_key(op);
@@ -962,6 +974,9 @@ pub async fn reject(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::connectors::resolve::RouteInstance;
 
     #[test]
     fn ids_are_url_safe() {
@@ -973,5 +988,288 @@ mod tests {
     fn variants_compare_star_and_empty_alike() {
         assert!(same_variant("", "*"));
         assert!(!same_variant("return", "*"));
+    }
+
+    fn op(object: &str, verb: &str, variant: &str) -> OpRef {
+        OpRef {
+            object: object.to_owned(),
+            verb: verb.to_owned(),
+            variant: variant.to_owned(),
+        }
+    }
+
+    fn route(
+        object: &str,
+        verb: &str,
+        variant: &str,
+        env: &str,
+        target: RouteTarget,
+    ) -> OperationRoute {
+        OperationRoute {
+            object: object.to_owned(),
+            verb: verb.to_owned(),
+            variant: variant.to_owned(),
+            env: env.to_owned(),
+            target,
+            updated_by: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn instance(id: &str, env: &str, stub: bool) -> RouteInstance {
+        RouteInstance {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            env: env.to_owned(),
+            stub,
+            platform: false,
+            template_key: "shop".to_owned(),
+            template_version: "1".to_owned(),
+            status: "ok".to_owned(),
+        }
+    }
+
+    fn target(id: &str) -> RouteTarget {
+        RouteTarget::Instance {
+            instance_id: id.to_owned(),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn route_copies_need_a_routable_sibling_on_every_unrouted_env() {
+        let op = op("order", "list", "*");
+        // test has a sibling route order.read to shop-test implementing order.list; prod routes order.list itself
+        let data = RouteData {
+            routes: vec![
+                route("order", "read", "*", "test", target("shop-test")),
+                route("order", "list", "*", "prod", RouteTarget::AgentCases),
+            ],
+            instances: vec![instance("shop-test", "test", true)],
+            implements: BTreeMap::from([(
+                "shop-test".to_owned(),
+                vec!["order.read".to_owned(), "order.list".to_owned()],
+            )]),
+            ..RouteData::default()
+        };
+        assert_eq!(
+            route_copies(&data, &op),
+            Some(vec![("test", target("shop-test"))])
+        );
+
+        // no sibling on prod either: not every unrouted env can be routed, so no proposal
+        let data = RouteData {
+            routes: vec![route("order", "read", "*", "test", target("shop-test"))],
+            instances: vec![instance("shop-test", "test", true)],
+            implements: BTreeMap::from([(
+                "shop-test".to_owned(),
+                vec!["order.read".to_owned(), "order.list".to_owned()],
+            )]),
+            ..RouteData::default()
+        };
+        assert_eq!(route_copies(&data, &op), None);
+
+        // both envs unrouted and both have a sibling instance: both are copied
+        let data = RouteData {
+            routes: vec![
+                route("order", "read", "*", "test", target("shop-test")),
+                route("order", "read", "*", "prod", target("shop-prod")),
+            ],
+            instances: vec![
+                instance("shop-test", "test", true),
+                instance("shop-prod", "all", false),
+            ],
+            implements: BTreeMap::from([
+                (
+                    "shop-test".to_owned(),
+                    vec!["order.read".to_owned(), "order.list".to_owned()],
+                ),
+                (
+                    "shop-prod".to_owned(),
+                    vec!["order.read".to_owned(), "order.list".to_owned()],
+                ),
+            ]),
+            ..RouteData::default()
+        };
+        assert_eq!(
+            route_copies(&data, &op),
+            Some(vec![
+                ("test", target("shop-test")),
+                ("prod", target("shop-prod")),
+            ])
+        );
+
+        // only a non-instance sibling on test: cannot copy an instance from it
+        let data = RouteData {
+            routes: vec![
+                route("order", "read", "*", "test", RouteTarget::AgentCases),
+                route("order", "list", "*", "prod", RouteTarget::AgentCases),
+            ],
+            instances: vec![instance("shop-test", "test", true)],
+            implements: BTreeMap::from([(
+                "shop-test".to_owned(),
+                vec!["order.read".to_owned(), "order.list".to_owned()],
+            )]),
+            ..RouteData::default()
+        };
+        assert_eq!(route_copies(&data, &op), None);
+
+        // a sibling instance that does not implement the operation cannot supply its route
+        let data = RouteData {
+            routes: vec![
+                route("order", "read", "*", "test", target("shop-test")),
+                route("order", "list", "*", "prod", RouteTarget::AgentCases),
+            ],
+            instances: vec![instance("shop-test", "test", true)],
+            implements: BTreeMap::from([("shop-test".to_owned(), vec!["order.read".to_owned()])]),
+            ..RouteData::default()
+        };
+        assert_eq!(route_copies(&data, &op), None);
+    }
+
+    #[test]
+    fn route_copies_respect_env_serving_stub_and_draft_rules() {
+        let op = op("order", "list", "*");
+        let base = |routes: Vec<OperationRoute>,
+                    instances: Vec<RouteInstance>,
+                    draft: Vec<String>| RouteData {
+            routes,
+            instances,
+            implements: BTreeMap::from([
+                (
+                    "shop-test".to_owned(),
+                    vec!["order.read".to_owned(), "order.list".to_owned()],
+                ),
+                (
+                    "shop-prod".to_owned(),
+                    vec!["order.read".to_owned(), "order.list".to_owned()],
+                ),
+            ]),
+            draft_instances: draft,
+            ..RouteData::default()
+        };
+        // prod is the only unrouted env (test routes order.list already)
+        // a stub instance cannot serve Production
+        assert_eq!(
+            route_copies(
+                &base(
+                    vec![
+                        route("order", "read", "*", "prod", target("shop-prod")),
+                        route("order", "list", "*", "test", target("shop-test")),
+                    ],
+                    vec![
+                        instance("shop-test", "test", true),
+                        instance("shop-prod", "prod", true),
+                    ],
+                    vec![],
+                ),
+                &op,
+            ),
+            None
+        );
+        // a draft template instance cannot serve Production
+        assert_eq!(
+            route_copies(
+                &base(
+                    vec![
+                        route("order", "read", "*", "prod", target("shop-prod")),
+                        route("order", "list", "*", "test", target("shop-test")),
+                    ],
+                    vec![
+                        instance("shop-test", "test", true),
+                        instance("shop-prod", "prod", false),
+                    ],
+                    vec!["shop-prod".to_owned()],
+                ),
+                &op,
+            ),
+            None
+        );
+        // a serving, non-stub, non-draft instance with env all serves Production
+        assert_eq!(
+            route_copies(
+                &base(
+                    vec![
+                        route("order", "read", "*", "prod", target("shop-prod")),
+                        route("order", "list", "*", "test", target("shop-test")),
+                    ],
+                    vec![
+                        instance("shop-test", "test", true),
+                        instance("shop-prod", "all", false),
+                    ],
+                    vec![],
+                ),
+                &op,
+            ),
+            Some(vec![("prod", target("shop-prod"))])
+        );
+        // an instance serving test only does not serve Production
+        assert_eq!(
+            route_copies(
+                &base(
+                    vec![
+                        route("order", "read", "*", "prod", target("shop-prod")),
+                        route("order", "list", "*", "test", target("shop-test")),
+                    ],
+                    vec![
+                        instance("shop-test", "test", true),
+                        instance("shop-prod", "test", false),
+                    ],
+                    vec![],
+                ),
+                &op,
+            ),
+            None
+        );
+        // both envs already routed: nothing to propose
+        assert_eq!(
+            route_copies(
+                &base(
+                    vec![
+                        route("order", "list", "*", "prod", target("shop-prod")),
+                        route("order", "list", "*", "test", target("shop-test")),
+                    ],
+                    vec![
+                        instance("shop-test", "test", true),
+                        instance("shop-prod", "prod", false),
+                    ],
+                    vec![],
+                ),
+                &op,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn route_copies_match_variants() {
+        let op = op("delivery", "read", "by_tracking_ref");
+        let data = RouteData {
+            routes: vec![
+                route("delivery", "list", "*", "test", target("shop-test")),
+                route(
+                    "delivery",
+                    "read",
+                    "by_tracking_ref",
+                    "prod",
+                    RouteTarget::Builtin,
+                ),
+            ],
+            instances: vec![instance("shop-test", "test", true)],
+            implements: BTreeMap::from([(
+                "shop-test".to_owned(),
+                vec!["delivery.read".to_owned()],
+            )]),
+            ..RouteData::default()
+        };
+        assert_eq!(
+            route_copies(&data, &op),
+            Some(vec![("test", target("shop-test"))])
+        );
+    }
+
+    #[test]
+    fn signal_window_names_production() {
+        assert_eq!(window_text(), "last 30 days \u{b7} prod");
     }
 }
