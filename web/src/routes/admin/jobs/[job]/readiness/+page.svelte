@@ -68,6 +68,7 @@
 		if (mine.length) return { text: 'Test env gap', variant: 'warn' };
 		if (a.status === 'warn') return { text: 'Before go-live', variant: 'warn' };
 		if (a.status === 'todo') return { text: 'Not started', variant: 'muted' };
+		if (a.status === 'not_applicable') return { text: 'Not applicable', variant: 'muted' };
 		return { text: 'Ready', variant: 'ok' };
 	}
 	const METER: Record<Tone, string> = { ok: 's-ok', warn: 's-warn', err: 's-err', muted: 's-muted' };

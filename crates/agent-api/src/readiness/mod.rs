@@ -13,8 +13,9 @@
 //!   `knowledge_unbound`), per department (D115).
 //!
 //! An area with no contributor yet is `todo` / "Not checked yet" and never blocks; so is a checklist step no
-//! contributor reports. B2 owns the steps `template`, `go_live` and `operate`, and the rules contributor
-//! (crate::release::readiness_rules).
+//! contributor reports. When a check has nothing to require (no rule slots, no required operations, no external
+//! systems, no procedures) its area and steps report `not_applicable` instead of an unchecked `todo`. B2 owns the
+//! steps `template`, `go_live` and `operate`, and the rules contributor (crate::release::readiness_rules).
 //!
 //! Contributors read LOCAL STATE ONLY (no upstream HTTP: approve and apply make no network call) and read design only
 //! through the read API (`crate::design::value` …) with [`ReadinessCx::design`].
@@ -108,6 +109,8 @@ pub enum ReadinessStatus {
     Missing,
     Placeholder,
     Blocked,
+    /// Nothing is required for this check, so it neither passes nor needs action.
+    NotApplicable,
 }
 
 /// One checklist step (`ReadinessStep`, 10 §5.2) or definition-of-ready line (`dor_*`).
@@ -168,6 +171,8 @@ pub enum AreaStatus {
     Gap,
     Warn,
     Todo,
+    /// Nothing is required for this area, so it neither passes nor needs action.
+    NotApplicable,
 }
 
 /// One board row (`ReadinessArea`).

@@ -435,6 +435,85 @@ async fn area_without_contributor_is_todo() {
 }
 
 #[tokio::test]
+async fn empty_job_reports_not_applicable_areas_and_steps() {
+    let e = common::env().await;
+    let f = common::design_contract::new_job(&e).await;
+    let fx = Fx { e, f };
+    let st = &fx.e.state;
+    let ev = evaluate(&fx, st.readiness.as_ref(), ReadOf::Draft).await;
+    let board = &ev.board;
+    let area = |key: agent_api::readiness::AreaKey| {
+        board
+            .areas
+            .iter()
+            .find(|a| a.key == key)
+            .unwrap_or_else(|| panic!("area {key:?}"))
+    };
+    for key in [
+        agent_api::readiness::AreaKey::Rules,
+        agent_api::readiness::AreaKey::Routes,
+        agent_api::readiness::AreaKey::Tests,
+        agent_api::readiness::AreaKey::Procedures,
+        agent_api::readiness::AreaKey::Gates,
+        agent_api::readiness::AreaKey::Toolsets,
+    ] {
+        let a = area(key);
+        assert_eq!(
+            a.status,
+            agent_api::readiness::AreaStatus::NotApplicable,
+            "{a:?}"
+        );
+        assert!(a.summary.starts_with("Nothing required"), "{a:?}");
+        assert_eq!((a.ready, a.total), (0, 0), "{a:?}");
+    }
+    let step = |key: &str| {
+        board
+            .steps
+            .iter()
+            .chain(&ev.definition_of_ready)
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("step {key}"))
+    };
+    for key in [
+        "operations",
+        "systems",
+        "instances",
+        "mapping",
+        "routes",
+        "rules",
+        "tests",
+        "dor_routes",
+        "dor_rules",
+        "dor_tests",
+        "dor_gates",
+    ] {
+        let s = step(key);
+        assert_eq!(
+            s.status,
+            ReadinessStatus::NotApplicable,
+            "step {key}: {s:?}"
+        );
+        assert!(
+            s.detail.starts_with("Nothing required"),
+            "step {key}: {s:?}"
+        );
+    }
+    for area in [
+        agent_api::readiness::AreaKey::Rules,
+        agent_api::readiness::AreaKey::Routes,
+        agent_api::readiness::AreaKey::Tests,
+        agent_api::readiness::AreaKey::Procedures,
+        agent_api::readiness::AreaKey::Gates,
+    ] {
+        assert!(
+            board.gaps.iter().all(|g| g.area != area),
+            "no gap for an empty area {area:?}: {:?}",
+            board.gaps
+        );
+    }
+}
+
+#[tokio::test]
 async fn of_release_reads_release_snapshot_not_draft() {
     let fx = setup().await;
     insert_approved(&fx).await;
