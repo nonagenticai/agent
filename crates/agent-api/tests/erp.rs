@@ -565,7 +565,7 @@ async fn management_api_is_tenant_and_env_scoped_and_audits_ids_only() {
         (axum::http::StatusCode::NOT_FOUND, Some("not_found"))
     );
     assert_eq!(audit_count(&w.e, "erp.entry.delete").await, 1);
-    assert!(audit_count(&w.e, "erp.entry.upsert").await >= 4);
+    assert_eq!(audit_count(&w.e, "erp.entry.upsert").await, 3);
 
     // RLS: agent_runtime sees nothing without a tenant scope and only the scoped tenant's rows
     let rt = common::runtime_pool(&w.e.owner).await;

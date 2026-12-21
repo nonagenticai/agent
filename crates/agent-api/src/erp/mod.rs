@@ -459,11 +459,10 @@ async fn party_by_id(
     env: &str,
     id: &str,
 ) -> Result<Option<PartyRow>, OpError> {
-    sqlx::query_as::<_, PartyRow>(concat!(
-        "SELECT ",
-        "id, name, email, phone, postal_address, locale, roles, extra",
-        " FROM erp_party WHERE tenant_id = $1 AND env = $2 AND id = $3"
-    ))
+    sqlx::query_as::<_, PartyRow>(
+        "SELECT id, name, email, phone, postal_address, locale, roles, extra \
+           FROM erp_party WHERE tenant_id = $1 AND env = $2 AND id = $3",
+    )
     .bind(tenant)
     .bind(env)
     .bind(id)
@@ -478,11 +477,11 @@ async fn offering_by_id(
     env: &str,
     id: &str,
 ) -> Result<Option<OfferingRow>, OpError> {
-    sqlx::query_as::<_, OfferingRow>(concat!(
-        "SELECT ",
-        "id, sku, name, description, category, brand, price, availability, stock_level, warranty_months, extra",
-        " FROM erp_offering WHERE tenant_id = $1 AND env = $2 AND id = $3"
-    ))
+    sqlx::query_as::<_, OfferingRow>(
+        "SELECT id, sku, name, description, category, brand, price, availability, stock_level, \
+                warranty_months, extra \
+           FROM erp_offering WHERE tenant_id = $1 AND env = $2 AND id = $3",
+    )
     .bind(tenant)
     .bind(env)
     .bind(id)
@@ -675,9 +674,7 @@ pub async fn execute(
         )
     })?;
     let body = dispatch(&mut tx, tenant, env, op, inputs).await?;
-    tx.commit()
-        .await
-        .map_err(|e| db_error(sqlx::Error::from(e)))?;
+    tx.commit().await.map_err(db_error)?;
     Ok(RawResponse {
         status: 200,
         body,
