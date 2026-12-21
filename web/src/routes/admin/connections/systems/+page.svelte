@@ -44,16 +44,22 @@
 	import type { ConnectorInstance, Env, JobOperations, SystemCatalogueRow } from '$lib/api/types/connectors';
 	import type { Paged } from '$lib/api/types/core';
 
-	const systems = new Resource<Paged<ConnectorInstance>>(() => api().connectorInstances());
+	const showArchived = $derived(url.url.searchParams.get('archived') === '1');
+	const systems = new Resource<Paged<ConnectorInstance>>(() =>
+		api().connectorInstances({ include_archived: showArchived }),
+	);
 	const catalogue = new Resource<Paged<SystemCatalogueRow>>(() => api().systemCatalogue());
 	/** Job fit is job-scoped (`/api/jobs/{job}/operations`): with 0 jobs do not call the empty-job URL. */
 	const ops = new Resource<JobOperations | null>(() =>
 		app.job ? api().jobOperations() : Promise.resolve(null),
 	);
 	onMount(() => {
-		void systems.refresh();
 		void catalogue.refresh();
 		void ops.refresh();
+	});
+	$effect(() => {
+		void showArchived;
+		void systems.refresh();
 	});
 	const writable = $derived(canWrite(session, 'integrations_manager'));
 	const dataOf = <T,>(r: Resource<T>): T | null =>
@@ -193,7 +199,9 @@
 	];
 	const statusVariant = (s: ConnectorInstance['status']) =>
 		s === 'ok' ? 'ok' : s === 'untested' || s === 'draft_template' ? 'warn' : 'err';
-	const connectedKeys = $derived(new Set(instances.map((i) => `${i.template_key}@${i.template_version}`)));
+	const connectedKeys = $derived(
+		new Set(instances.filter((i) => !i.archived_at).map((i) => `${i.template_key}@${i.template_version}`)),
+	);
 
 	// ---- catalogue search & sort (URL-backed: a reload keeps both, B4-3) ----
 	const catQ = $derived(url.url.searchParams.get('cq') ?? '');
@@ -227,6 +235,15 @@
 	sub="The systems of record your agents act on — your shop, payments, helpdesk. Each one is a platform connector template pinned at a version, pointed at your account with a sealed credential, per environment."
 >
 	{#snippet actions()}
+		<button
+			class="btn sm"
+			type="button"
+			data-testid="toggle-archived"
+			aria-pressed={showArchived}
+			onclick={() => void setQuery({ archived: showArchived ? '' : '1' })}
+		>
+			{showArchived ? 'Hide archived' : 'Show archived'}
+		</button>
 		<a class="btn" href="/admin/connections/templates">Your templates</a>
 	{/snippet}
 </PageHead>
@@ -362,10 +379,23 @@
 							<article class="t10-sys" class:bad data-testid="system-{i.id}">
 								<header>
 									<div class="t10-name">
-										<a href={sysHref(i.id)}>{i.label}</a>
+										{#if i.archived_at}
+											<span>{i.label}</span>
+										{:else}
+											<a href={sysHref(i.id)}>{i.label}</a>
+										{/if}
 										<span class="mono muted">{i.id}</span>
 									</div>
-									<Chip text={STATUS_TEXT[i.status]} variant={statusVariant(i.status)} />
+									<span class="row">
+										{#if i.archived_at}
+											<Chip
+												text="archived"
+												variant="muted"
+												title={`Archived ${i.archived_at.slice(0, 10)}`}
+											/>
+										{/if}
+										<Chip text={STATUS_TEXT[i.status]} variant={statusVariant(i.status)} />
+									</span>
 								</header>
 								<dl class="t10-facts">
 									<dt>Template</dt>

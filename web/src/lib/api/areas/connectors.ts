@@ -76,10 +76,21 @@ export type ConnectorsApi = {
 	runTemplateSandbox(key: string, version: string): Promise<TierResult>;
 
 	// ---- tenant systems (D69: instances + credentials are per-environment resources, live on save) ----
-	/** `GET /api/connections/systems` — the active tenant's connector instances (prod, test, platform). */
-	connectorInstances(): Promise<Paged<ConnectorInstance>>;
+	/**
+	 * `GET /api/connections/systems` — the active tenant's connector instances (prod, test, platform); archived
+	 * instances are hidden unless `?include_archived=true`.
+	 */
+	connectorInstances(opts?: { include_archived?: boolean }): Promise<Paged<ConnectorInstance>>;
 	/** `GET /api/connections/systems/{id}` — one instance with its pinned template, newer version and users. */
 	connectorInstance(id: string): Promise<SystemDetail>;
+	/**
+	 * `POST /api/connections/systems/{id}/archive` (integrations_manager) `{confirm_key}` — soft-retire a system
+	 * (terminal; audit `connector.instance.archive`). Wipes the credential and sample, consumes pending OAuth
+	 * states and keeps contract/call history. 404 `instance_not_found` (missing or already archived); 409
+	 * `platform_managed` on a platform connector; 409 `instance_in_use` while a route, mapping override or
+	 * non-withdrawn release snapshot references it; 422 `confirm_key_mismatch` when `confirm_key` is not the id.
+	 */
+	archiveConnectorInstance(id: string, input: { confirm_key: string }): Promise<ConnectorInstance>;
 	/**
 	 * `GET /api/connections/systems/{id}/insight` — T11: per-op status/fault maps as the pin applies them (faults
 	 * classified reply/escalate against `error_state_def`), the 30-day canonical outcome mix, rate limit, inert
