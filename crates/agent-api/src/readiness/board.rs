@@ -12,6 +12,21 @@ use super::{
 /// The summary of an area or the detail of a step no contributor reports yet.
 pub const NOT_CHECKED: &str = "Not checked yet";
 
+/// The detail of a checklist step that has no contributor because the job requires nothing for it.
+fn nothing_required_detail(key: &str) -> Option<&'static str> {
+    match key {
+        "operations" => Some("Nothing required — this job requires no operations"),
+        "systems" | "instances" | "mapping" => {
+            Some("Nothing required — no external systems are needed")
+        }
+        "tests" | "dor_tests" => {
+            Some("Nothing required — no required operation needs a contract test")
+        }
+        "routes" | "dor_routes" => Some("Nothing required — no required operation in Production"),
+        _ => None,
+    }
+}
+
 /// The checklist steps in fixture order: `(key, label, path)`; a path `job:<sub>` is job-relative
 /// (`jobPath(job, sub)`), see [`step_href`].
 pub const STEPS: [(&str, &str, &str); 10] = [
@@ -465,7 +480,15 @@ fn merge_steps(
                 .iter()
                 .find(|s| s.key == *key)
                 .cloned()
-                .unwrap_or_else(|| step(job, key, ReadinessStatus::Todo, NOT_CHECKED)),
+                .unwrap_or_else(|| {
+                    if checked.requires.routes.is_empty()
+                        && checked.requires.test_routes.is_empty()
+                        && let Some(detail) = nothing_required_detail(key)
+                    {
+                        return step(job, key, ReadinessStatus::NotApplicable, detail);
+                    }
+                    step(job, key, ReadinessStatus::Todo, NOT_CHECKED)
+                }),
         })
         .collect()
 }
