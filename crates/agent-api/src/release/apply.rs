@@ -23,6 +23,10 @@
 //! 12. the published-row marks;
 //! 13. audit: `release.apply`, `job.draft_published` ×n, `release.rollback|reapply`, `job.change_rolled_back` /
 //!     `job.change_reapplied` ×n.
+//!
+//! A release whose stored snapshot references a connector instance that has since been archived is refused with 409
+//! `release_instance_archived` (both [`apply`] and [`rollback_preview`]); archived systems are terminal, so such a
+//! release can never become live again.
 use std::collections::BTreeSet;
 
 use agent_model::compile::Selection;
@@ -100,6 +104,40 @@ fn bundle_invalid(id: &str) -> ApiError {
         "bundle_invalid",
         format!("{id} has no stored bundle; it cannot be applied."),
     )
+}
+
+/// Tenant systems the release snapshot still names that are now archived: routes whose target is an archived
+/// `connector_instance`, or mapping overrides of one. Applying (or rolling back) to such a release would put a dead
+/// system back into production use, so it is refused with 409 `release_instance_archived`.
+async fn refuse_archived_instances(c: &mut PgConnection, job: &JobRef, id: &str) -> ApiResult<()> {
+    let archived: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT ci.id FROM release_snapshot rs \
+           JOIN connector_instance ci \
+             ON ci.tenant_id = rs.tenant_id \
+            AND ci.id = CASE \
+                 WHEN rs.kind = 'route' AND rs.snap -> 'v' -> 'target' ->> 'kind' = 'instance' \
+                   THEN rs.snap -> 'v' -> 'target' ->> 'instance_id' \
+                 WHEN rs.kind = 'mapping_override' THEN rs.ref ->> 'instance' \
+               END \
+          WHERE rs.job_id = $1 AND rs.release_id = $2 AND ci.archived_at IS NOT NULL \
+          ORDER BY ci.id",
+    )
+    .bind(job.id)
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?;
+    if archived.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::Conflict(
+        "release_instance_archived",
+        format!(
+            "{id} references archived system(s) {}; it cannot be applied. Apply a release that does not \
+             reference an archived system.",
+            archived.join(", ")
+        ),
+    )
+    .with("instances", json!(archived)))
 }
 
 /// The job-layer pin of a release (`job/<key>@vN`), the `jobs.template_layer`/`template_version` pointer an apply
@@ -283,6 +321,7 @@ pub async fn apply(
             format!("{id} was withdrawn; it cannot be applied."),
         ));
     }
+    refuse_archived_instances(&mut *c, &jr, id).await?;
     let computed = bundle_hash(&row.bundle).ok();
     if computed.as_deref() != Some(row.bundle_hash.as_str()) {
         let e = Event::new("release.integrity_error", "release", id.to_string());
@@ -722,6 +761,7 @@ pub async fn rollback_preview(
             format!("{id} is already live in Production."),
         ));
     }
+    refuse_archived_instances(&mut *c, job, id).await?;
     let cur = current(&mut *c, job).await?;
     let order = release_order(&mut *c, job).await?;
     let direction = direction_of(&order, &row, cur.as_ref());

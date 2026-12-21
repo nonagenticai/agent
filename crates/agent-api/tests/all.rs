@@ -29,6 +29,7 @@ mod channel_bindings;
 mod channel_internal;
 mod channel_staff_state;
 mod channel_webhook_status;
+mod connector_instance_archive;
 mod connector_instances;
 mod connector_platform_routes;
 mod connector_runtime;

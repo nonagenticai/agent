@@ -341,7 +341,8 @@ async fn tenant_instances(
         set_tenant(&mut *conn, id).await?;
         let rows: Vec<InstanceRow> = sqlx::query_as(
             "SELECT id, label, env, stub, template_key FROM connector_instance \
-              WHERE template_scope = 'platform' AND template_key = ANY($1) ORDER BY id",
+              WHERE template_scope = 'platform' AND template_key = ANY($1) \
+                AND archived_at IS NULL ORDER BY id",
         )
         .bind(keys)
         .fetch_all(&mut *conn)

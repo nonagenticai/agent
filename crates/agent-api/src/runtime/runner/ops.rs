@@ -307,11 +307,12 @@ pub async fn input_types(
 
 /// Is instance `id` a stub (3 s timeout) rather than a live system (20 s)? Unknown → live.
 pub async fn is_stub(c: &mut PgConnection, id: &str) -> ApiResult<bool> {
-    let stub: Option<bool> =
-        sqlx::query_scalar("SELECT stub FROM connector_instance WHERE id = $1")
-            .bind(id.to_owned())
-            .fetch_optional(&mut *c)
-            .await?;
+    let stub: Option<bool> = sqlx::query_scalar(
+        "SELECT stub FROM connector_instance WHERE id = $1 AND archived_at IS NULL",
+    )
+    .bind(id.to_owned())
+    .fetch_optional(&mut *c)
+    .await?;
     Ok(stub.unwrap_or(false))
 }
 
