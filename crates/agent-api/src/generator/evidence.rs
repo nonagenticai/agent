@@ -1,15 +1,16 @@
 //! B8 T10a / F-53: ticket evidence uploaded to a PLATFORM run (`uploadGeneratorEvidence`). The file is parsed and
 //! scrubbed with the discovery parser (`discovery::rows`: card, password and one-time-code rows are never stored;
 //! excerpts are redacted and at most 1 KiB), stored as `generator_evidence` + `generator_evidence_row`, and one
-//! background task classifies it: Laya (the platform-owned tenant's internal `gates` provider) answers, per row,
-//! which of the run's journey activities the message asks for (accepted `activity` items, else the department's
-//! grid), and one drafter call groups the uncovered rows into clusters. The clusters are rule 7's information
-//! findings on the Validate step (`findings::evidence_findings`), never red.
+//! background task classifies it: Laya (the platform tenant's internal `gates` provider when it is platform-owned,
+//! else its tenant-level `gates` binding) answers, per row, which of the run's journey activities the message asks
+//! for (accepted `activity` items, else the department's grid), and one drafter call groups the uncovered rows
+//! into clusters. The clusters are rule 7's information findings on the Validate step (`findings::evidence_findings`),
+//! never red.
 //!
 //! The task is caused by the upload request, resumed at boot ([`boot`]) and never created on its own. Every Laya
 //! call and the cluster call is one `usage_event` (source `generator`, use `evidence_classify` / `evidence_cluster`)
-//! on a connection scoped to the platform-owned tenant, attributed to the uploader. No `gates` provider: the upload
-//! is refused with 409 `gates_provider_missing`, and an evidence parked by a vanished provider stays `classifying`.
+//! on a connection scoped to the platform tenant, attributed to the uploader. No `gates` provider: the upload is
+//! refused with 409 `gates_provider_missing`, and an evidence parked by a vanished provider stays `classifying`.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,7 +28,6 @@ use super::prompts::Call;
 use super::run::RunRow;
 use super::{drive, store};
 use crate::audit::Actor;
-use crate::design::{DesignOf, JobRef};
 use crate::discovery::classify::{self as dclassify, Activity, NONE_KEY, QUESTION_KEY};
 use crate::discovery::rows::{self, Collected, Format};
 use crate::discovery::worker::{Bucket, Uncovered};
@@ -141,8 +141,9 @@ pub async fn collect(up: Upload) -> ApiResult<(String, Format, Collected)> {
     }
 }
 
-/// 409 `gates_provider_missing` unless the platform-owned tenant has a `gates` provider that can serve. Returns it.
-pub async fn gates_provider(st: &AppState, run: &RunRow) -> ApiResult<ResolvedLlm> {
+/// 409 `gates_provider_missing` unless the platform tenant has a `gates` provider that can serve (an internal one
+/// for a platform-owned tenant, else its tenant-level `gates` binding). Returns it.
+pub async fn gates_provider(st: &AppState, _run: &RunRow) -> ApiResult<ResolvedLlm> {
     let missing = || {
         ApiError::Conflict(
             "gates_provider_missing",
@@ -152,11 +153,7 @@ pub async fn gates_provider(st: &AppState, run: &RunRow) -> ApiResult<ResolvedLl
     };
     let tenant = st.cfg.platform_tenant_id.ok_or_else(missing)?;
     let mut tx = tenancy::begin_scoped(&st.db, tenant).await?;
-    let job = JobRef {
-        id: Uuid::nil(),
-        key: run.job_key.clone(),
-    };
-    let r = llm::resolve(&mut tx, st, tenant, &job, Use::Gates, &DesignOf::Draft).await;
+    let r = llm::resolve_tenant_use(&mut tx, st, tenant, Use::Gates).await;
     tx.commit().await?;
     match r {
         Ok(Some(r)) => Ok(r),

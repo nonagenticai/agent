@@ -147,6 +147,23 @@ async fn start_platform(
         .ok_or_else(crate::knowledge::packs::curation::platform_tenant_unset)?;
     let mut tx = begin_platform(&st.db).await?;
     tenancy::set_tenant(&mut tx, tenant).await?;
+    // The platform-scope tenant is an ordinary registered tenant (never seeded at boot): its row holds the
+    // generator_run FK. Say so plainly instead of surfacing a foreign-key failure from the insert below.
+    let registered: Option<String> =
+        sqlx::query_scalar("SELECT status FROM agent_platform_tenant_rollup() WHERE id = $1")
+            .bind(tenant)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if registered.is_none() {
+        return Err(ApiError::Missing(
+            "tenant_not_found",
+            format!("No tenant {tenant}: AGENT_PLATFORM_TENANT_ID must name a registered tenant."),
+        ));
+    }
+    // The platform-scope tenant is ordinary (never platform-owned), so licence gate 2 applies to its platform
+    // runs like any other tenant's. `start` ignores the `TenantCtx` extractor's error for the super_admin platform
+    // door (a platform start names no active tenant header), so enforce the gate against the platform tenant here.
+    crate::licensing::gate::check_request(st, tenant).await?;
     let who = Who::of(sa);
     let industry = input.industry.trim();
     let department = input.department.trim();

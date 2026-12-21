@@ -707,10 +707,6 @@ async fn listed_tenant_cut_judge_uses_the_router_not_laya() {
     let by = Uuid::new_v4().to_string();
     let service_actor = Uuid::new_v4().to_string();
     let e = common::env_with(|v| {
-        v.insert(
-            "AGENT_PLATFORM_TENANT_ID".into(),
-            Uuid::new_v4().to_string(),
-        );
         v.insert("SERVICE_ACTOR_ID".into(), service_actor);
         v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
         v.insert("INTERNAL_LLM_KEY".into(), "platform-key".into());
@@ -789,13 +785,17 @@ async fn unlisted_tenant_cut_judge_keeps_laya() {
     let (base, rec) = cut_fake().await;
     let tenant = Uuid::new_v4();
     let e = common::env_with(|v| {
-        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
         v.insert("INTERNAL_LAYA_URL".into(), base.clone());
         v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
     })
     .await;
     let f = design_contract::new_job_for(&e, tenant).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let rel = design_contract::publish(&e, &f).await;
     let ctx = RunCtx {
         tenant,
@@ -824,7 +824,6 @@ async fn listed_tenant_cut_judge_without_token_falls_back_to_laya() {
     let (base, rec) = cut_fake().await;
     let tenant = Uuid::new_v4();
     let e = common::env_with(|v| {
-        v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
         v.insert("INTERNAL_LAYA_URL".into(), base.clone());
         v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
@@ -832,6 +831,11 @@ async fn listed_tenant_cut_judge_without_token_falls_back_to_laya() {
     })
     .await;
     let f = design_contract::new_job_for(&e, tenant).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     // no inference-router licence grant for this tenant: the override cannot mint and keeps Laya
     let rel = design_contract::publish(&e, &f).await;
     let ctx = RunCtx {

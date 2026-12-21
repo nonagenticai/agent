@@ -145,12 +145,11 @@ struct Fx {
     laya: Arc<LayaSeen>,
 }
 
-/// A platform-tenant job: its `gates` use resolves to the internal Laya, the fake.
+/// A platform-owned job: its `gates` use resolves to the internal Laya, the fake.
 async fn setup() -> Fx {
     let (base, laya) = laya_fake().await;
     let tenant = Uuid::new_v4();
     let e = common::env_with(|vars| {
-        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
         vars.insert("INTERNAL_LAYA_URL".into(), base);
         vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
     })
@@ -158,6 +157,11 @@ async fn setup() -> Fx {
     let t = crate::b8::support::content(&e).await;
     let f = design_contract::new_job_for_on(&e, tenant, t).await;
     crate::b8::support::route_content_ops(&e, &f).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     Fx { e, f, laya }
 }
 

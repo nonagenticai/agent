@@ -95,8 +95,10 @@
 //! `https://api.nonagentic.ai/laya`), `INTERNAL_LAYA_MODEL` (default `jev-latest`), `INTERNAL_LAYA_KEY` (optional; the
 //! platform tenant's gates, B5 T9). `SERVICE_ACTOR_ID` (optional, a non-nil uuid, else the boot fails by name): agent's
 //! service-account `sub`, the `X-Actor-Id` of inference-router and strata_rag calls no person acts in.
-//! `AGENT_PLATFORM_TENANT_ID` (optional
-//! uuid, not nil): the D70 platform-owned tenant.
+//! `AGENT_PLATFORM_TENANT_ID` (optional uuid, not nil): the platform-scope tenant (platform knowledge plane and
+//! platform generator runs; platform authoring registers it as an ordinary licensed tenant through the normal
+//! create + licence flow — boot never creates or marks a tenant for it, and the id alone does not confer D70
+//! platform ownership).
 //! Licence verdicts (B7 T2, crate::licensing::verdict): `LICENSE_INTROSPECT_URL` (optional; the FULL licences
 //! endpoint, `<licences>/license/introspect`). Unset: no verdict is written and the refresher idles (logged at boot);
 //! not an http(s) URL fails the boot by name.
@@ -218,7 +220,9 @@ pub struct Config {
     pub bundle_minter: Option<BundleMinterConfig>,
     /// The platform's internal providers (D70).
     pub internal_providers: InternalProvidersConfig,
-    /// `AGENT_PLATFORM_TENANT_ID`: the D70 platform-owned tenant (`None` = unset).
+    /// `AGENT_PLATFORM_TENANT_ID`: the platform-scope tenant (platform knowledge plane, platform generator runs;
+    /// `None` = unset). It is an ordinary tenant registered through the normal create + licence flow, not a
+    /// platform-owned row set at boot.
     pub platform_tenant_id: Option<uuid::Uuid>,
     /// `LICENSE_INTROSPECT_URL`: licences' `POST /license/introspect` (B7 T2). `None` = verdicts are not refreshed.
     pub license_introspect_url: Option<String>,

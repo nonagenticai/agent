@@ -1,9 +1,10 @@
 //! B8 T13 — draft validation (J17 "Test the draft"): scenarios compiled from the `use_case_card` rows of the job's
 //! pinned stack (B8-4), probed on Production and on the draft through B4's `probe_turn`, judged by the job's `gates`
-//! Laya. Real Postgres 18, the real router. The tenant is the platform tenant (D70), so `qualify` and `gates` resolve to
-//! the internal endpoints, here ONE fake: `/v1/chat/completions` (a fixed order-status qualification) and
-//! `/v1/systemone` (the judge). The judge's answer follows the scenario's `expected` text, per call number (the run
-//! judges the live reply first, then the draft's): `REGRESS` yes then no, `FIXED` no then yes, `ALWAYS_FAIL` no, else yes.
+//! Laya. Real Postgres 18, the real router. The default fixture's tenant is platform-owned (`tenants.platform_owned`),
+//! so `qualify` and `gates` resolve to the internal endpoints, here ONE fake: `/v1/chat/completions` (a fixed
+//! order-status qualification) and `/v1/systemone` (the judge). The judge's answer follows the scenario's `expected`
+//! text, per call number (the run judges the live reply first, then the draft's): `REGRESS` yes then no, `FIXED` no
+//! then yes, `ALWAYS_FAIL` no, else yes.
 use crate::common::platform;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -131,6 +132,13 @@ async fn setup_with(
     let t = crate::b8::support::content(&e).await;
     let f = design_contract::new_job_for_on(&e, tenant, t).await;
     crate::b8::support::route_content_ops(&e, &f).await;
+    if e.state.cfg.platform_tenant_id == Some(tenant) {
+        sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+            .bind(tenant)
+            .execute(&e.owner)
+            .await
+            .unwrap();
+    }
     insert_user(&e.owner, DESIGNER, tenant, "job_designer").await;
     insert_user(&e.owner, "u-dv-observer", tenant, "").await;
     // the stub instance answers `order.read` for the qualified order-status request
