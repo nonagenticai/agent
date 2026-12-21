@@ -7,10 +7,122 @@
 use crate::common;
 use crate::redis_env;
 
-use agent_api::conversations::{csat, store};
+use agent_api::conversations::{csat, state as conv_state, store};
 use axum::http::StatusCode;
 use common::conv::{self, Ctx, code};
 use serde_json::json;
+
+/// Locale resolution is explicit only: a web chat session's locale, else the locale the interaction seam recorded on
+/// the conversation state. A staff/API conversation with neither resolves `None` even when the job's primary served
+/// language (`jobs.languages[1]`) starts with `nl`; falling back to the job language forced Dutch replies to English
+/// visitors.
+#[tokio::test]
+async fn locale_resolution_is_none_without_session_or_recorded_locale() {
+    let c = conv::setup().await;
+    sqlx::query("UPDATE jobs SET languages = ARRAY['nl', 'en'] WHERE id = $1")
+        .bind(c.job)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+
+    // an API conversation with no web chat session and no recorded locale
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    let cref = agent_api::interaction::ConversationRef {
+        channel: "api".into(),
+        id: "api-no-locale".into(),
+        route: Default::default(),
+    };
+    let api =
+        store::upsert_customer_conversation(&mut tx, c.job, "api", &cref, "caller-1", None, "prod")
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    assert_eq!(
+        conv_state::locale(&mut tx, &api.id).await.unwrap(),
+        None,
+        "the job's primary language is not a conversation locale"
+    );
+    tx.commit().await.unwrap();
+
+    // the recorded interaction locale still resolves
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    conv_state::put_value(
+        &mut tx,
+        &api.id,
+        conv_state::LOCALE,
+        "fr",
+        "interaction",
+        None,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    assert_eq!(
+        conv_state::locale(&mut tx, &api.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fr")
+    );
+    tx.commit().await.unwrap();
+
+    // a web chat session's locale wins over the recorded state
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    let wcref = agent_api::interaction::ConversationRef {
+        channel: "web_chat".into(),
+        id: "wc-locale-1".into(),
+        route: [("binding_id".to_string(), c.wc.to_string())].into(),
+    };
+    let wc = store::upsert_customer_conversation(
+        &mut tx,
+        c.job,
+        "web_chat",
+        &wcref,
+        "visitor-1",
+        None,
+        "prod",
+    )
+    .await
+    .unwrap();
+    conv_state::put_value(
+        &mut tx,
+        &wc.id,
+        conv_state::LOCALE,
+        "fr",
+        "interaction",
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO web_chat_session \
+            (tenant_id, job_id, binding_id, token_hash, conversation_id, origin, ip_hash, expires_at, locale) \
+         VALUES ($1, $2, $3, $4, $5, 'test', $6, now() + interval '1 day', 'de')",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(c.wc)
+    .bind(vec![7u8; 32])
+    .bind(&wc.id)
+    .bind(vec![8u8; 32])
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    assert_eq!(
+        conv_state::locale(&mut tx, &wc.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("de"),
+        "the web chat session locale wins over recorded state"
+    );
+    tx.commit().await.unwrap();
+}
 
 #[tokio::test]
 async fn inbound_of_a_job_without_a_live_release_is_409_and_stores_nothing() {

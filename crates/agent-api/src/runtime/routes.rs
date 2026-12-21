@@ -9,6 +9,7 @@
 //! | `case.comment` | `agent_cases` (the agent-owned case timeline; a stored instance route overrides) |
 //! | `interaction.send` | `builtin` (`interaction_send`: the conversation's own channel; a stored instance route overrides) |
 //! | `drawing.vectorise` | `builtin` (`drawing`: the conversation image, vectorised through conveyor) |
+//! | `image.generate` | `builtin` (`image`: a text-to-image render through conveyor, stored as a conversation attachment) |
 //! //! | anything else | `not_offered` |
 //!
 //! B7's `operation_route` rows (0094) are consulted BEFORE these
@@ -123,10 +124,11 @@ impl DefaultRoutes {
     }
 }
 
-/// The built-in family (`knowledge`, `rule`, `credential`, `drawing`, `surface`) of operation `op`, if it is a
-/// built-in: `knowledge.search`, `knowledge.answer`, `rule.evaluate` (any variant, the rule id), the plain
+/// The built-in family (`knowledge`, `rule`, `credential`, `drawing`, `image`, `surface`) of operation `op`, if it
+/// is a built-in: `knowledge.search`, `knowledge.answer`, `rule.evaluate` (any variant, the rule id), the plain
 /// `credential.verify` (the conversation's KYC identity satisfies it; it never asks for a typed factor, owner KYC
-/// ruling 2026-10-26), `drawing.vectorise` (the customer's image → SVG, through the conveyor) and
+/// ruling 2026-10-26), `drawing.vectorise` (the customer's image → SVG, through the conveyor),
+/// `image.generate` (a text-to-image render through the conveyor, stored as a conversation attachment) and
 /// `surface.show` (one authored surface template on the conversation's own stream).
 pub fn builtin_family(op: &str) -> Option<&'static str> {
     let family = op.split('.').next().unwrap_or_default();
@@ -138,6 +140,8 @@ pub fn builtin_family(op: &str) -> Option<&'static str> {
         ("credential", "verify") => Some("credential"),
         // the customer's image in this conversation → SVG, through the conveyor (crate::conveyor)
         ("drawing", "vectorise") => Some("drawing"),
+        // text-to-image through the conveyor's Jeveration action, stored as a conversation attachment
+        ("image", "generate") => Some("image"),
         // web presence: one authored surface template rendered on the conversation's own stream
         ("surface", "show") => Some("surface"),
         _ => None,
@@ -214,6 +218,11 @@ mod tests {
             r.default_target(&q("drawing.vectorise", Env::Prod)),
             builtin("drawing")
         );
+        // a text-to-image render runs in agent itself, through conveyor
+        assert_eq!(
+            r.default_target(&q("image.generate", Env::Prod)),
+            builtin("image")
+        );
         // a variant of a built-in is not a built-in
         assert_eq!(
             r.default_target(&q("credential.verify{x}", Env::Test)),
@@ -221,6 +230,10 @@ mod tests {
         );
         assert_eq!(
             r.default_target(&q("drawing.vectorise{x}", Env::Test)),
+            ResolvedTarget::NotOffered
+        );
+        assert_eq!(
+            r.default_target(&q("image.generate{x}", Env::Test)),
             ResolvedTarget::NotOffered
         );
         // anything else is not offered by default

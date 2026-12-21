@@ -137,23 +137,9 @@ pub async fn build(cfg: Config) -> Result<AppState> {
         .await
         .context("connect MIGRATE_DATABASE_URL (migration owner)")?;
     sqlx::migrate!("./migrations").run(&owner).await?;
-    // E3: the platform tenant's identity row (no content), before the platform-owned flag is reconciled onto it.
-    crate::platform::bootstrap::ensure_platform_tenant(
-        &mut *owner.acquire().await?,
-        cfg.platform_tenant_id,
-    )
-    .await
-    .context("ensure the platform tenant (AGENT_PLATFORM_TENANT_ID)")?;
-    // B3 T3 (D70): reconcile the platform-owned flag on every boot: exactly the `AGENT_PLATFORM_TENANT_ID` tenant
-    // has it, and none does when the variable is unset (a NULL binding clears every flag).
-    sqlx::query(
-        "UPDATE tenants SET platform_owned = (id IS NOT DISTINCT FROM $1) \
-          WHERE platform_owned IS DISTINCT FROM (id IS NOT DISTINCT FROM $1)",
-    )
-    .bind(cfg.platform_tenant_id)
-    .execute(&owner)
-    .await
-    .context("reconcile the platform-owned tenant (AGENT_PLATFORM_TENANT_ID)")?;
+    // Boot never creates or modifies tenant rows: tenants (including the platform-scope tenant named by
+    // `AGENT_PLATFORM_TENANT_ID` when platform authoring is used) are registered through the normal create +
+    // licence flow.
     owner.close().await;
     let db = transaction_safe(PgPoolOptions::new())
         .max_connections(10)

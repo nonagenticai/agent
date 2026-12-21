@@ -111,6 +111,8 @@ fn instance_of(
         last_error: None,
         created_by: "platform".into(),
         created_at: Utc::now(),
+        archived_at: None,
+        archived_by: None,
         cred_updated_at: None,
         cred_fingerprint: Some("sandbox0".into()),
         cred_version: Some(cred_version),

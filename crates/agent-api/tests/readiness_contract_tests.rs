@@ -122,9 +122,7 @@ async fn result(w: &World, outcome: &str) {
     .unwrap();
 }
 
-async fn evaluate(w: &World) -> Evaluation {
-    let mut r = Readiness::default();
-    r.register(Arc::new(ContractTestsReadiness));
+async fn evaluate_with(w: &World, r: &Readiness) -> Evaluation {
     let st = &w.e.state;
     let jr = w.f.job_ref();
     let mut tx = w.f.job.begin(&st.db).await.unwrap();
@@ -147,14 +145,32 @@ async fn evaluate(w: &World) -> Evaluation {
     ev
 }
 
-fn dor_tests(ev: &Evaluation) -> (ReadinessStatus, String) {
+async fn evaluate(w: &World) -> Evaluation {
+    let mut r = Readiness::default();
+    r.register(Arc::new(ContractTestsReadiness));
+    evaluate_with(w, &r).await
+}
+
+fn dor_tests(ev: &Evaluation, job_key: &str) -> (ReadinessStatus, String) {
     let s = ev
         .definition_of_ready
         .iter()
         .find(|s| s.key == "dor_tests")
         .expect("a dor_tests line");
     assert_eq!(s.label, "Contract tests");
-    assert_eq!(s.href, format!("/admin/jobs/{JOB}/operations"));
+    assert_eq!(s.href, format!("/admin/jobs/{job_key}/operations"));
+    (s.status, s.detail.clone())
+}
+
+fn tests_step(ev: &Evaluation, job_key: &str) -> (ReadinessStatus, String) {
+    let s = ev
+        .board
+        .steps
+        .iter()
+        .find(|s| s.key == "tests")
+        .expect("the tests step");
+    assert_eq!(s.label, "Test");
+    assert_eq!(s.href, format!("/admin/jobs/{job_key}/operations"));
     (s.status, s.detail.clone())
 }
 
@@ -181,13 +197,14 @@ async fn dor_tests_pending_without_a_contract_result() {
     let w = world().await;
     let ev = evaluate(&w).await;
     assert_eq!(
-        dor_tests(&ev),
+        dor_tests(&ev, JOB),
         (
             ReadinessStatus::Todo,
             "1 not run yet: case.read on shop-prod".to_string()
         )
     );
     assert_eq!(tests_area(&ev), (AreaStatus::Todo, 0, 1));
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
     assert_eq!(
         pending_warnings(&ev),
         1,
@@ -202,11 +219,47 @@ async fn dor_tests_green_after_a_passing_result() {
     result(&w, "green").await;
     let ev = evaluate(&w).await;
     assert_eq!(
-        dor_tests(&ev),
+        dor_tests(&ev, JOB),
         (ReadinessStatus::Done, "All green".to_string())
     );
     assert_eq!(tests_area(&ev), (AreaStatus::Ok, 1, 1));
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
     assert_eq!(pending_warnings(&ev), 0);
+}
+
+#[tokio::test]
+async fn dor_tests_not_applicable_when_no_operation_needs_a_test() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    let mut r = Readiness::default();
+    r.register(Arc::new(ContractTestsReadiness));
+    let st = &e.state;
+    let jr = f.job_ref();
+    let mut tx = f.job.begin(&st.db).await.unwrap();
+    let checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, ReadOf::Draft)
+        .await
+        .unwrap();
+    assert!(
+        checked.requires.routes.is_empty(),
+        "the empty template requires no Production route: {:?}",
+        checked.requires.routes
+    );
+    let ev = r
+        .evaluate(&mut tx, &st.design, st.compiler.as_ref(), &checked)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let job_key = f.job_ref().key;
+    assert_eq!(
+        dor_tests(&ev, &job_key),
+        (
+            ReadinessStatus::NotApplicable,
+            agent_api::readiness::contract_tests::NOTHING_REQUIRED.to_string()
+        )
+    );
+    assert_eq!(tests_area(&ev), (AreaStatus::NotApplicable, 0, 0));
+    assert_eq!(pending_warnings(&ev), 0);
+    assert_eq!(tests_step(&ev, &job_key), dor_tests(&ev, &job_key));
 }
 
 #[tokio::test]
@@ -216,12 +269,96 @@ async fn dor_tests_failing_after_a_failing_latest_result() {
     result(&w, "red").await;
     let ev = evaluate(&w).await;
     assert_eq!(
-        dor_tests(&ev),
+        dor_tests(&ev, JOB),
         (
             ReadinessStatus::Blocked,
             "1 failing: case.read on shop-prod".to_string()
         )
     );
     assert_eq!(tests_area(&ev), (AreaStatus::Gap, 0, 1));
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
     assert_eq!(pending_warnings(&ev), 1);
+}
+
+#[tokio::test]
+async fn configured_external_job_has_truthful_checklist_steps() {
+    let w = world().await;
+    result(&w, "green").await;
+    sqlx::query(
+        "INSERT INTO field_mapping_override (tenant_id, instance_id, op, field, default_path, path, updated_by) \
+         VALUES ($1, 'shop-prod', 'case.read', 'status', '$.status', '$.data.status', 'test')",
+    )
+    .bind(w.t)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let ev = evaluate_with(&w, w.e.state.readiness.as_ref()).await;
+    let step = |key: &str| {
+        ev.board
+            .steps
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("step {key}"))
+    };
+    assert_eq!(step("operations").status, ReadinessStatus::Done);
+    assert!(
+        step("operations")
+            .detail
+            .contains("3 required operations in Production"),
+        "{:?}",
+        step("operations")
+    );
+    let systems = step("systems");
+    assert_eq!(systems.status, ReadinessStatus::Done, "{systems:?}");
+    assert!(
+        systems.detail.contains("1 system selected") && systems.detail.contains("demo_retail@3"),
+        "{systems:?}"
+    );
+    let instances = step("instances");
+    assert_eq!(instances.status, ReadinessStatus::Done, "{instances:?}");
+    assert!(
+        instances.detail.contains("1 instance configured")
+            && instances.detail.contains("shop-prod"),
+        "{instances:?}"
+    );
+    let mapping = step("mapping");
+    assert_eq!(mapping.status, ReadinessStatus::Done, "{mapping:?}");
+    assert!(
+        mapping.detail.contains("template mapping") && mapping.detail.contains("1 override"),
+        "{mapping:?}"
+    );
+    assert_eq!(tests_step(&ev, JOB), dor_tests(&ev, JOB));
+    assert_eq!(
+        tests_step(&ev, JOB),
+        (ReadinessStatus::Done, "All green".to_string())
+    );
+    for s in ev.board.steps.iter().chain(&ev.definition_of_ready) {
+        assert!(
+            !(s.status == ReadinessStatus::Todo && s.detail == "Not checked yet"),
+            "no silent unchecked step: {s:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failing_instance_is_named_in_checklist_steps() {
+    let w = world().await;
+    sqlx::query(
+        "UPDATE connector_instance SET status = 'auth_failed' WHERE tenant_id = $1 AND id = 'shop-prod'",
+    )
+    .bind(w.t)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let ev = evaluate_with(&w, w.e.state.readiness.as_ref()).await;
+    for key in ["systems", "instances", "mapping"] {
+        let s = ev
+            .board
+            .steps
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("step {key}"));
+        assert_eq!(s.status, ReadinessStatus::Missing, "step {key}: {s:?}");
+        assert!(s.detail.contains("shop-prod"), "step {key}: {s:?}");
+    }
 }

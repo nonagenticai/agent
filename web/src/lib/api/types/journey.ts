@@ -726,7 +726,7 @@ export interface DiscoveryExample {
 export interface DiscoveryEvidence {
 	source: DiscoverySignal;
 	count: number;
-	unit: 'tickets' | 'conversations' | 'searches';
+	unit: 'tickets' | 'conversations' | 'searches' | 'calls';
 	/** `zendesk-export-2026-09.csv` / `last 30 days · prod`. */
 	window: string;
 	/** Share of the source's volume (0–1), when it has one. */

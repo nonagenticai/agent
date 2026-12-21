@@ -47,6 +47,7 @@ async fn put(fx: &Fx, conv: &str, direction: Direction, a: Accepted) -> Uuid {
     let by = match direction {
         Direction::Customer => "customer",
         Direction::Staff => "staff-1",
+        Direction::Agent => "agent",
     };
     let id = Uuid::new_v4();
     sqlx::query(

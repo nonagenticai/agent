@@ -635,3 +635,273 @@ async fn grid_never_started_without_an_approve_and_boot_resumes_queued_grid() {
     let rows = grid_rows(&x).await;
     assert!(rows[0].2 == "done" || rows[0].2 == "failed", "{rows:?}");
 }
+
+// ---- cut judge on the tenant's BYO `decision_model` service -------------------------------------------------------
+
+#[derive(Default)]
+struct CutRec {
+    chat: std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>,
+    laya: std::sync::Mutex<Vec<Value>>,
+}
+
+async fn cut_chat(
+    axum::extract::State(r): axum::extract::State<std::sync::Arc<CutRec>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    r.chat.lock().unwrap().push((headers, body));
+    axum::Json(json!({
+        "model": "tier-flash",
+        "choices": [{"message": {"role": "assistant", "content": "{\"choice\":\"yes\",\"confidence\":0.9}"}}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 3},
+    }))
+}
+
+async fn cut_systemone(
+    axum::extract::State(r): axum::extract::State<std::sync::Arc<CutRec>>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    r.laya.lock().unwrap().push(body.clone());
+    let mut answers = serde_json::Map::new();
+    for (key, _) in body["questions"].as_object().into_iter().flatten() {
+        answers.insert(key.clone(), json!({"choice": "yes", "confidence": 0.9}));
+    }
+    axum::Json(json!({
+        "model": "jev-test",
+        "answers": answers,
+        "usage": {"input_tokens": 11, "output_tokens": 3},
+    }))
+}
+
+async fn cut_fake() -> (String, std::sync::Arc<CutRec>) {
+    let rec = std::sync::Arc::new(CutRec::default());
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(cut_chat))
+        .route("/v1/systemone", axum::routing::post(cut_systemone))
+        .with_state(rec.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}"), rec)
+}
+
+fn cut_question() -> agent_api::validation::judge::Question {
+    agent_api::validation::judge::Question {
+        id: Uuid::new_v4(),
+        question: "How long do I have to return?".into(),
+        expected: "30 days".into(),
+        reference: "policy.returns §2".into(),
+        activity: String::new(),
+        behavior: false,
+    }
+}
+
+#[tokio::test]
+async fn cut_judge_uses_tenant_decision_model_openai_service() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::{Judge, Says};
+    let (base, rec) = cut_fake().await;
+    let tenant = Uuid::new_v4();
+    let by = Uuid::new_v4().to_string();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    let service = common::services::put(
+        &e,
+        tenant,
+        "decision_model",
+        Some("acme"),
+        "openai_chat",
+        &format!("{base}/v1"),
+        "tier-flash",
+        "tenant-judge-token",
+    )
+    .await;
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: by.clone(),
+    };
+    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
+    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+        .await
+        .expect("judged");
+    assert_eq!(judged.says, Says::Same);
+    assert!((judged.confidence - 0.9).abs() < 1e-9);
+    let usage = judged.usage.expect("usage");
+    assert_eq!(usage.provider_id, service.to_string());
+    assert_eq!(usage.funding, "tenant_byo");
+    assert_eq!(usage.model, "tier-flash");
+    assert_eq!((usage.tokens_in, usage.tokens_out), (20, 3));
+    let calls = rec.chat.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let hdr = |k: &str| {
+        calls[0]
+            .0
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        hdr("authorization").as_deref(),
+        Some("Bearer tenant-judge-token")
+    );
+    assert!(
+        hdr("x-effective-tenant-id").is_none(),
+        "a BYO decision_model never receives platform identity headers"
+    );
+    let body = &calls[0].1;
+    assert_eq!(body["model"], json!("tier-flash"));
+    assert_eq!(body["temperature"], json!(0));
+    assert_eq!(body["response_format"], json!({"type": "json_object"}));
+    assert!(body.get("chat_template_kwargs").is_none());
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("same answer")
+    );
+    assert!(
+        rec.laya.lock().unwrap().is_empty(),
+        "Laya /v1/systemone is not called for an openai_chat decision_model"
+    );
+}
+
+#[tokio::test]
+async fn cut_judge_systemone_decision_model_uses_laya() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::{Judge, Says};
+    let (base, rec) = cut_fake().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    let service =
+        common::services::decision_model(&e, tenant, &base, "jev-test", "laya-token").await;
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: "u-val-judge".into(),
+    };
+    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
+    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+        .await
+        .expect("judged");
+    assert_eq!(judged.says, Says::Same);
+    assert!(rec.chat.lock().unwrap().is_empty(), "no chat judge call");
+    let laya = rec.laya.lock().unwrap();
+    assert_eq!(laya.len(), 1, "the systemone_jev service judges the cut");
+    assert!(laya[0]["questions"]["same_answer"].is_object());
+    let usage = judged.usage.expect("usage");
+    assert_eq!(usage.provider_id, service.to_string());
+    assert_eq!(usage.funding, "tenant_byo");
+    assert_eq!(usage.model, "jev-test");
+    assert_eq!((usage.tokens_in, usage.tokens_out), (11, 3));
+}
+
+#[tokio::test]
+async fn cut_judge_without_decision_model_is_unconfigured() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: "u-val-judge".into(),
+    };
+    let err = cuts::upstreams(&e.state, &ctx)
+        .await
+        .err()
+        .expect("no decision_model row is unconfigured");
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured")
+    );
+}
+
+struct OneBearer {
+    accept: &'static str,
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+async fn one_bearer_chat(
+    axum::extract::State(s): axum::extract::State<std::sync::Arc<OneBearer>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(_body): axum::Json<Value>,
+) -> (StatusCode, axum::Json<Value>) {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_string();
+    let ok = bearer == s.accept;
+    s.seen.lock().unwrap().push(bearer);
+    if ok {
+        (
+            StatusCode::OK,
+            axum::Json(json!({
+                "model": "tier-flash",
+                "choices": [{"message": {"role": "assistant", "content": "{\"choice\":\"yes\",\"confidence\":0.9}"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            })),
+        )
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        )
+    }
+}
+
+#[tokio::test]
+async fn cut_judge_401_on_byo_token_is_not_reminted() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::Judge;
+    let seen = std::sync::Arc::new(OneBearer {
+        accept: "other-token",
+        seen: Default::default(),
+    });
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(one_bearer_chat))
+        .with_state(seen.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    common::services::put(
+        &e,
+        tenant,
+        "decision_model",
+        Some("acme"),
+        "openai_chat",
+        &format!("http://{addr}/v1"),
+        "tier-flash",
+        "tenant-token",
+    )
+    .await;
+    let rel = design_contract::publish(&e, &f).await;
+    let ctx = RunCtx {
+        tenant,
+        job: f.job_ref(),
+        release_id: rel,
+        by: "u-val-judge".into(),
+    };
+    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
+    let err = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+        .await
+        .expect_err("401 is a judge failure");
+    assert_eq!(err.code, "status");
+    assert_eq!(
+        *seen.seen.lock().unwrap(),
+        ["tenant-token".to_string()],
+        "a BYO service token is sent once and never re-minted"
+    );
+}

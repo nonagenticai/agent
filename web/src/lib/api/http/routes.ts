@@ -92,6 +92,7 @@ export const ROUTES = {
 	// ---- B7 tenant systems + platform connector templates (T18 subset; `http/b7.ts`)
 	connectorInstances: ['GET /api/connections/systems'],
 	connectorInstance: ['GET /api/connections/systems/{id}'],
+	archiveConnectorInstance: ['POST /api/connections/systems/{id}/archive'],
 	systemCatalogue: ['GET /api/connections/catalogue'],
 	createConnectorInstance: ['POST /api/connections/systems'],
 	updateConnectorInstance: ['PATCH /api/connections/systems/{id}'],

@@ -3,7 +3,8 @@
 //! - `GET /api/tenant/invites?state=pending|accepted|expired|revoked&before=&limit=` — any member:
 //!   `Paged<MemberInvite>`, newest first (`expired` computed on read). 422 `invalid_state`. (Registered with B1's
 //!   `POST /api/tenant/invites` in crate::routes::users.)
-//! - `POST /api/tenant/invites/{invite_id}/resend` — tenant_admin: 202 `MemberInvite`. 404 `invite_not_found`; 409
+//! - `POST /api/tenant/invites/{invite_id}/resend` — tenant_admin: 202 `MemberInvite`. `{invite_id}` is an invite
+//!   id or an invited member's subject (a tenant-created first admin). 404 `invite_not_found`; 409
 //!   `invite_not_pending` | `invite_superseded`; 429 `invite_resend_cooldown` (`retry_after_s`); 502 `keycloak_error`.
 //! - `POST /api/tenant/invites/{invite_id}/revoke` — tenant_admin: `MemberInvite` (idempotent). 404, 409
 //!   `invite_not_pending` (accepted).
@@ -74,6 +75,7 @@ struct TenantPath {
 }
 
 /// An invite id from the path: a uuid, else 404 `invite_not_found` (an id that cannot exist is not found).
+/// Resend instead passes the segment to `invites::resend`, which also accepts an invited member's subject.
 fn invite_id(raw: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(raw)
         .map_err(|_| ApiError::Missing("invite_not_found", "no such invite in this tenant".into()))
@@ -104,12 +106,11 @@ async fn resend_invite(
     State(st): State<AppState>,
     ApiPath(p): ApiPath<InvitePath>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let id = invite_id(&p.invite_id)?;
     let actor = t.actor();
     let v = invites::resend(
         &st,
         t.tenant,
-        id,
+        &p.invite_id,
         By {
             actor: &actor,
             platform: false,
@@ -172,12 +173,11 @@ async fn platform_resend_invite(
             "this tenant is archived".into(),
         ));
     }
-    let id = invite_id(&p.invite_id)?;
     let actor = Actor::person(&c);
     let v = invites::resend(
         &st,
         tenant,
-        id,
+        &p.invite_id,
         By {
             actor: &actor,
             platform: true,

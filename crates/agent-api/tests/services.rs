@@ -539,7 +539,7 @@ async fn migrated_provider_rows_keep_credential_and_map_to_tiers() {
 
     // Re-run the expand migration's backfill (the migration itself already ran at boot, before these rows).
     sqlx::raw_sql(include_str!(
-        "../migrations/0296_tenant_service_endpoint.sql"
+        "../migrations/0300_tenant_service_endpoint.sql"
     ))
     .execute(&e.owner)
     .await

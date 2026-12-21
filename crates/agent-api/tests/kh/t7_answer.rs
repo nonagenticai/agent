@@ -1581,6 +1581,58 @@ async fn the_probe_answers_a_knowledge_turn_and_meters_it() {
     assert_eq!(w.answer_usage().await, vec![("validation".to_string(), 1)]);
 }
 
+/// The probe searches in the job's primary served language (deterministic hits in a multilingual store, #176) but
+/// never forces the reply into that language: a `nl`-first job probed with an English scenario message carries no
+/// `[locale]` reply-language directive (the visitor's own message decides the language).
+#[tokio::test]
+async fn the_probe_searches_in_the_primary_language_without_forcing_the_reply_language() {
+    let llm = fake_model(turn_model(SHIP_ANSWER)).await;
+    let w = e2e("kh7-probe-locale", &llm).await;
+    sqlx::query("UPDATE jobs SET languages = ARRAY['nl', 'en'] WHERE id = $1")
+        .bind(w.f.job.job_id)
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+    let rev: i64 = sqlx::query_scalar("SELECT draft_rev FROM jobs WHERE id = $1")
+        .bind(w.f.job.job_id)
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+    let text = "What are your shipping times?";
+    let probe = probe_turn_with(
+        &w.e.state,
+        &w.f.job.t,
+        &w.f.job_ref(),
+        CaseDesign::Draft { draft_rev: rev },
+        text,
+        &ProbeOpts::new(&w.e.state),
+    )
+    .await
+    .expect("probe");
+    assert_eq!(probe.reply, "Your parcel ships within 2 days.", "{probe:?}");
+    assert_eq!(probe.ran, vec![builtin::ANSWER_OP.to_string()], "{probe:?}");
+    let bodies = llm.bodies.lock().unwrap().clone();
+    let answers: Vec<&Value> = bodies
+        .iter()
+        .filter(|b| {
+            b["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("[task answer]"))
+        })
+        .collect();
+    assert_eq!(answers.len(), 1, "one synthesis call");
+    let system = answers[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        !system.contains("[locale]") && !system.contains("Reply in Dutch"),
+        "the probe never forces the job's first language: {system}"
+    );
+    assert_eq!(
+        w.queries().len(),
+        1,
+        "the primary-language search still ran"
+    );
+}
+
 // ---- knowledge usage (KC): score floor, precedence, refusal, KYC prompt, failures, isolation ----------------------
 
 /// The `[passages]` block of the system message the answer model saw (the one call of `llm`).

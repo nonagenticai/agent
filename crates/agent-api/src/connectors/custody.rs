@@ -279,7 +279,8 @@ pub async fn seal_credential(
 ) -> ApiResult<SealedCredential> {
     let keyring = configured(keyring)?;
     let exists: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM connector_instance WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        "SELECT 1 FROM connector_instance \
+          WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL FOR UPDATE",
     )
     .bind(tenant)
     .bind(instance_id)

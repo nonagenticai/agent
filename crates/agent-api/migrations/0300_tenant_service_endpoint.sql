@@ -1,4 +1,4 @@
--- 0296 — BYO tenant service registry (tenant-services v1; docs/contracts/tenant-services/v1).
+-- 0300 — BYO tenant service registry (tenant-services v1; docs/contracts/tenant-services/v1).
 --
 -- `tenant_service_endpoint` is the one tenant-owned registration per canonical service key
 -- (`llm_small`, `llm_medium`, `llm_large`, `decision_model`, `embedding`, `reranker`, `vlm`, `ocr`,
@@ -177,6 +177,8 @@ AS $$
     'conversation_attachment', 'conversation_attachment_tombstone', 'conversation_attachment_upload_intent',
     'conversation_control', 'conversation_state', 'discovery_cluster', 'discovery_decision',
     'discovery_observation', 'discovery_row', 'discovery_weight', 'draft_ledger', 'draft_test_run',
+    'erp_party', 'erp_offering', 'erp_order', 'erp_delivery', 'erp_delivery_problem', 'erp_payment',
+    'erp_contract', 'erp_document',
     'field_mapping_override', 'gate_answer', 'generator_cost_line', 'generator_item', 'generator_stage',
     'generator_step', 'handover_policy', 'interaction_deliveries', 'job_agent_role_setting', 'job_api_keys',
     'job_embedding_pin', 'job_gate_option_refinement', 'job_gate_question', 'job_gate_question_setting',

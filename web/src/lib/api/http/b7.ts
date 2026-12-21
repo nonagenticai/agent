@@ -18,6 +18,7 @@ type R<M extends keyof Api> = Awaited<ReturnType<Api[M]>>;
 export const B7_METHODS = [
 	'connectorInstances',
 	'connectorInstance',
+	'archiveConnectorInstance',
 	'systemCatalogue',
 	'createConnectorInstance',
 	'updateConnectorInstance',
@@ -83,8 +84,15 @@ export function httpB7(req: Req, job: () => string | null = () => null): Pick<Ap
 	};
 	return {
 		// ---- tenant systems
-		connectorInstances: () => req<R<'connectorInstances'>>('GET', '/api/connections/systems'),
+		connectorInstances: (opts = {}) =>
+			req<R<'connectorInstances'>>('GET', '/api/connections/systems', {
+				query: { include_archived: opts.include_archived || null },
+			}),
 		connectorInstance: (id) => req<R<'connectorInstance'>>('GET', `/api/connections/systems/${seg(id)}`),
+		archiveConnectorInstance: (id, input) =>
+			req<R<'archiveConnectorInstance'>>('POST', `/api/connections/systems/${seg(id)}/archive`, {
+				body: { confirm_key: input.confirm_key },
+			}),
 		systemCatalogue: () => {
 			const j = job();
 			return req<R<'systemCatalogue'>>(

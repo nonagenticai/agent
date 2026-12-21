@@ -204,6 +204,14 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ("DELETE", "/api/jobs/{job}/rules/{id}", "job_designer"),
     ("PUT", "/api/jobs/{job}/rules/{id}", "job_designer"),
     ("PUT", "/api/jobs/{job}/rules/{id}/passage", "job_designer"),
+    // 0299 (platform ERP): install and entry writes are integrations_manager
+    ("POST", "/api/erp/install", "integrations_manager"),
+    ("PUT", "/api/erp/{collection}/{id}", "integrations_manager"),
+    (
+        "DELETE",
+        "/api/erp/{collection}/{id}",
+        "integrations_manager",
+    ),
     // B7 T9/T10 (connectors): every tenant write is integrations_manager (D88)
     ("POST", "/api/connections/systems", "integrations_manager"),
     (
@@ -240,6 +248,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/api/connections/systems/{id}/samples",
+        "integrations_manager",
+    ),
+    // 0298: archiving (soft-retiring) a tenant system is an integrations_manager write
+    (
+        "POST",
+        "/api/connections/systems/{id}/archive",
         "integrations_manager",
     ),
     // B7 T9/T10 + 0263: connector outbound webhook subscriptions are job-scoped integrations_manager writes

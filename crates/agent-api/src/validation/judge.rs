@@ -5,9 +5,10 @@
 //!    kind when the question names no activity or its stage has none) → `response` + `cited`.
 //! 2. **Citation check first**: no citation → `rejected / missing_citation`; citations but none of the reference's
 //!    document → `rejected / wrong_citation`. The judge is not asked then.
-//! 3. **Judge** ([`Judge`]; live: [`LayaJudge`] on the job's `gates` binding, one choice question "same answer?"):
+//! 3. **Judge** ([`Judge`]; the tenant's `decision_model` service: [`LayaJudge`] for `systemone_jev`, one choice
+//!    question "same answer?", or [`OpenAiJudge`] for a chat format):
 //!    `yes` → `pass`, `no` → `rejected / incorrect`; `partly`, a confidence below [`MIN_CONFIDENCE`], an unbound
-//!    `gates` use or any Laya error → `pending` (needs a person), never `pass`.
+//!    judge or any judge error → `pending` (needs a person), never `pass`.
 //!
 //! [`grade`] runs the questions with a concurrency, a per-question timeout and an optional total budget: a question
 //! not started inside the budget is [`Outcome::NotReached`] (its row stays as it was; a re-run fills it).
@@ -27,7 +28,7 @@ use crate::error::ApiResult;
 use crate::knowledge::kinds;
 use crate::knowledge::stores::LeafSetAnswer;
 use crate::netguard;
-use crate::providers::llm::ResolvedLlm;
+use crate::providers::llm::{self, Kind, ResolvedLlm};
 use crate::state::AppState;
 use crate::strata::rag::{Hit, QueryReq};
 use crate::usage::LlmUsage;
@@ -572,11 +573,10 @@ fn compose_answer(
 /// The judge's one Laya question (B8-2: "same answer?", yes / partly / no).
 pub const JUDGE_KEY: &str = "same_answer";
 
-/// The `POST /v1/systemone` body of one judgement. A knowledge question (`behavior` false) compares the response
-/// with the reference answer; a behaviour question compares what the response does with what the expected reply
-/// describes.
-pub fn judge_request(model: &str, q: &Question, response: &str) -> Value {
-    let (instructions, yes, partly, no) = if q.behavior {
+/// The instruction and the three choice criteria of one judgement: the behaviour rubric for a draft scenario, the
+/// reference-answer rubric for a cut question.
+fn judge_rubric(q: &Question) -> (&'static str, &'static str, &'static str, &'static str) {
+    if q.behavior {
         (
             "Does the response do what a correct reply does, as the expected reply describes it?",
             "The response does what the expected reply describes.",
@@ -590,7 +590,14 @@ pub fn judge_request(model: &str, q: &Question, response: &str) -> Value {
             "The response gives part of the expected answer, or adds something that contradicts it.",
             "The response does not give the expected answer.",
         )
-    };
+    }
+}
+
+/// The `POST /v1/systemone` body of one judgement. A knowledge question (`behavior` false) compares the response
+/// with the reference answer; a behaviour question compares what the response does with what the expected reply
+/// describes.
+pub fn judge_request(model: &str, q: &Question, response: &str) -> Value {
+    let (instructions, yes, partly, no) = judge_rubric(q);
     json!({
         "model": model,
         "state": {"question": q.question, "expected": q.expected, "response": response},
@@ -630,6 +637,102 @@ pub fn decode_judge(v: &Value) -> Option<(Says, f64, u64, u64, Option<String>)> 
         tok("output_tokens"),
         v.get("model").and_then(Value::as_str).map(str::to_string),
     ))
+}
+
+/// The OpenAI-compatible judge's request timeout: fits inside a draft scenario's budget (`PER_SCENARIO` 80 s) and
+/// the cut run's request budget (`REQUEST_BUDGET` 85 s).
+pub const OPENAI_JUDGE_TIMEOUT: Duration = Duration::from_secs(25);
+/// The judge answer's token cap: the JSON is ~20 tokens; 512 leaves headroom for any reasoning the model still
+/// emits, and a ceiling costs nothing when the model stops at EOS.
+pub const OPENAI_JUDGE_MAX_TOKENS: u64 = 512;
+
+/// The `POST {base}/chat/completions` body of one OpenAI-compatible judgement: the same rubric as
+/// [`judge_request`], JSON mode, temperature 0, and (on the platform's own model) Qwen3 thinking off.
+pub fn openai_judge_request(model: &str, q: &Question, response: &str, local_gpu: bool) -> Value {
+    let (instructions, yes, partly, no) = judge_rubric(q);
+    let system = format!(
+        "You are a strict grader. {instructions} Answer with a JSON object only: \
+         {{\"choice\": \"yes\" | \"partly\" | \"no\", \"confidence\": <number from 0 to 1>}}. \
+         Criteria: yes: {yes} partly: {partly} no: {no}"
+    );
+    let user = format!(
+        "Question:\n{}\n\nExpected:\n{}\n\nResponse:\n{}",
+        q.question, q.expected, response
+    );
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "max_tokens": OPENAI_JUDGE_MAX_TOKENS,
+    });
+    if local_gpu {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
+    body
+}
+
+/// The outermost JSON object of a judge reply, tolerating a ```json fence or surrounding text.
+fn judge_json_slice(content: &str) -> Option<&str> {
+    let mut s = content.trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        s = rest.trim_start();
+        if let Some(stripped) = s.strip_suffix("```") {
+            s = stripped.trim_end();
+        }
+    }
+    let start = s.find('{')?;
+    let end = s.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    s.get(start..=end)
+}
+
+/// Decode an OpenAI-compatible judge reply's content: `{"choice": "yes"|"partly"|"no", "confidence": 0..1}`.
+pub fn decode_openai_judge_content(content: &str) -> Option<(Says, f64)> {
+    let raw = judge_json_slice(content)?;
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let choice = v.get("choice")?.as_str()?.trim().to_ascii_lowercase();
+    let says = match choice.as_str() {
+        "yes" => Says::Same,
+        "partly" => Says::Partly,
+        "no" => Says::Different,
+        _ => return None,
+    };
+    let confidence = v
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite())
+        .map(|c| c.clamp(0.0, 1.0))?;
+    Some((says, confidence))
+}
+
+/// A judge call's usage (metered as `validation` / `judge`).
+fn call_usage(
+    provider_id: &str,
+    model: Option<String>,
+    fallback_model: &str,
+    funding: &'static str,
+    tin: u64,
+    tout: u64,
+    ms: u128,
+) -> LlmUsage {
+    LlmUsage {
+        provider_id: provider_id.to_owned(),
+        model: model.unwrap_or_else(|| fallback_model.to_owned()),
+        funding: funding.to_owned(),
+        tokens_in: i64::try_from(tin).unwrap_or(i64::MAX),
+        tokens_out: i64::try_from(tout).unwrap_or(i64::MAX),
+        latency_ms: i64::try_from(ms).unwrap_or(i64::MAX),
+    }
 }
 
 /// The Laya judge on a resolved `gates` provider (B5's network rules: the internal provider on a plain client
@@ -683,14 +786,15 @@ impl LayaJudge {
     }
 
     fn usage(&self, model: Option<String>, tin: u64, tout: u64, ms: u128) -> LlmUsage {
-        LlmUsage {
-            provider_id: self.provider_id.clone(),
-            model: model.unwrap_or_else(|| self.model.clone()),
-            funding: self.funding.to_owned(),
-            tokens_in: i64::try_from(tin).unwrap_or(i64::MAX),
-            tokens_out: i64::try_from(tout).unwrap_or(i64::MAX),
-            latency_ms: i64::try_from(ms).unwrap_or(i64::MAX),
-        }
+        call_usage(
+            &self.provider_id,
+            model,
+            &self.model,
+            self.funding,
+            tin,
+            tout,
+            ms,
+        )
     }
 }
 
@@ -794,6 +898,153 @@ impl Judge for LayaJudge {
                 }),
             }
         })
+    }
+}
+
+/// The OpenAI-compatible judge on a resolved tenant `decision_model` service: JSON-mode chat completion with the
+/// same rubric as [`judge_request`]. No URL, key or body is ever logged or returned.
+pub struct OpenAiJudge {
+    http: reqwest::Client,
+    url: String,
+    model: String,
+    key: Option<String>,
+    provider_id: String,
+    funding: &'static str,
+    local_gpu: bool,
+    api_format: String,
+}
+
+impl OpenAiJudge {
+    /// `None` when the destination client cannot be built or the service format has no chat path (the judge is then
+    /// unavailable: `pending`). The service destination passes the tenant-services destination policy.
+    pub async fn for_resolved(
+        r: &ResolvedLlm,
+        _policy: &netguard::Policy,
+        _tenant: Uuid,
+    ) -> Option<Self> {
+        let api_format = if r.api_format.is_empty() {
+            "openai_chat".to_string()
+        } else {
+            r.api_format.clone()
+        };
+        let url = crate::services::formats::chat_url(&r.base_url, &api_format, &r.model)?;
+        let (http, _url, _reason) =
+            crate::services::policy::pinned_client(&r.base_url, OPENAI_JUDGE_TIMEOUT)
+                .await
+                .ok()?;
+        Some(Self {
+            http,
+            url,
+            model: r.model.clone(),
+            key: r.key.as_ref().map(|k| k.expose().to_owned()),
+            provider_id: r
+                .provider_id
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| r.service.clone()),
+            funding: r.funding,
+            local_gpu: r.funding == "local_gpu",
+            api_format,
+        })
+    }
+
+    fn usage(&self, model: Option<String>, tin: u64, tout: u64, ms: u128) -> LlmUsage {
+        call_usage(
+            &self.provider_id,
+            model,
+            &self.model,
+            self.funding,
+            tin,
+            tout,
+            ms,
+        )
+    }
+
+    /// One judge POST, retrying a transient 429/5xx ([`llm::send_with_transient_retry`]) inside the judge's overall
+    /// 25 s deadline. No URL, key or body is logged.
+    async fn send(
+        &self,
+        body: &Value,
+        token: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<reqwest::Response, &'static str> {
+        let sent = tokio::time::timeout_at(
+            deadline,
+            llm::send_with_transient_retry(|| {
+                let req = self.http.post(&self.url).json(body);
+                let req = crate::services::formats::apply_auth(req, &self.api_format, token);
+                req.send()
+            }),
+        )
+        .await;
+        match sent {
+            Err(_) => Err("timeout"),
+            Ok(Err(e)) if e.is_timeout() => Err("timeout"),
+            Ok(Err(_)) => Err("unreachable"),
+            Ok(Ok(r)) => Ok(r),
+        }
+    }
+}
+
+impl Judge for OpenAiJudge {
+    fn judge<'a>(
+        &'a self,
+        q: &'a Question,
+        response: &'a str,
+    ) -> BoxFuture<'a, Result<Judged, JudgeFailed>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + OPENAI_JUDGE_TIMEOUT;
+            let body = crate::services::formats::encode_chat_body(
+                &self.api_format,
+                &openai_judge_request(&self.model, q, response, self.local_gpu),
+            );
+            let fail = |code: &'static str| JudgeFailed { code, usage: None };
+            let resp = match self.send(&body, self.key.as_deref(), deadline).await {
+                Ok(r) => r,
+                Err(code) => return Err(fail(code)),
+            };
+            if !resp.status().is_success() {
+                return Err(fail("status"));
+            }
+            let raw: Value = resp.json().await.map_err(|_| fail("bad_body"))?;
+            let ms = started.elapsed().as_millis();
+            let v = crate::services::formats::decode_chat_response(&self.api_format, raw);
+            let tok = |k: &str| v["usage"][k].as_u64().unwrap_or(0);
+            let model = v["model"].as_str().map(str::to_string);
+            let content = v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or_default();
+            let usage = self.usage(model, tok("prompt_tokens"), tok("completion_tokens"), ms);
+            match decode_openai_judge_content(content) {
+                Some((says, confidence)) => Ok(Judged {
+                    says,
+                    confidence,
+                    usage: Some(usage),
+                }),
+                None => Err(JudgeFailed {
+                    code: "bad_body",
+                    usage: Some(usage),
+                }),
+            }
+        })
+    }
+}
+
+/// The judge of one resolved provider: Laya → [`LayaJudge`], OpenAI-compatible → [`OpenAiJudge`], a speech kind or
+/// a client that cannot be built → [`NoJudge`] (every judgement `pending`).
+pub async fn judge_from_resolved(st: &AppState, r: &ResolvedLlm, tenant: Uuid) -> Arc<dyn Judge> {
+    match r.kind {
+        Kind::Laya => match LayaJudge::for_resolved(r, &st.cfg.connector_policy, tenant).await {
+            Some(j) => Arc::new(j),
+            None => Arc::new(NoJudge),
+        },
+        Kind::Openai => {
+            match OpenAiJudge::for_resolved(r, &st.cfg.connector_policy, tenant).await {
+                Some(j) => Arc::new(j),
+                None => Arc::new(NoJudge),
+            }
+        }
+        Kind::W2v => Arc::new(NoJudge),
     }
 }
 
@@ -1160,6 +1411,172 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("what a correct reply does")
+        );
+    }
+
+    #[test]
+    fn openai_judge_request_carries_the_rubric_json_mode_and_internal_thinking_off() {
+        let behavioral = Question {
+            behavior: true,
+            ..q(3)
+        };
+        let body = openai_judge_request("tier-flash", &behavioral, "the reply", true);
+        assert_eq!(body["model"], json!("tier-flash"));
+        assert_eq!(body["temperature"], json!(0));
+        assert_eq!(body["response_format"], json!({"type": "json_object"}));
+        assert_eq!(body["max_tokens"], json!(OPENAI_JUDGE_MAX_TOKENS));
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+        assert_eq!(body["messages"][1]["role"], json!("user"));
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("what a correct reply does"), "{system}");
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("How long do I have to return?"), "{user}");
+        assert!(user.contains("30 days"), "{user}");
+        assert!(user.contains("the reply"), "{user}");
+        let plain = openai_judge_request("m", &q(4), "r", false);
+        assert!(plain.get("chat_template_kwargs").is_none());
+        assert!(
+            plain["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("same answer")
+        );
+    }
+
+    #[test]
+    fn openai_judge_content_decodes_choices_fences_and_rejects_garbage() {
+        for (content, says, confidence) in [
+            (r#"{"choice":"yes","confidence":0.9}"#, Says::Same, 0.9),
+            (
+                r#"{"choice": "partly", "confidence": 0.5}"#,
+                Says::Partly,
+                0.5,
+            ),
+            (r#"{"choice":"no","confidence":1}"#, Says::Different, 1.0),
+            (
+                "```json\n{\"choice\":\"yes\",\"confidence\":0.7}\n```",
+                Says::Same,
+                0.7,
+            ),
+            (
+                "Sure:\n{\"choice\":\"no\",\"confidence\":0.8}\nThanks",
+                Says::Different,
+                0.8,
+            ),
+        ] {
+            let (s, c) = decode_openai_judge_content(content).expect(content);
+            assert_eq!(s, says, "{content}");
+            assert!((c - confidence).abs() < 1e-9, "{content}: {c}");
+        }
+        for bad in [
+            "not json",
+            "{\"choice\":\"maybe\",\"confidence\":0.5}",
+            "{\"choice\":\"yes\"}",
+            "{}",
+        ] {
+            assert!(decode_openai_judge_content(bad).is_none(), "{bad}");
+        }
+        for (content, expected) in [
+            ("{\"choice\":\"yes\",\"confidence\":1.5}", 1.0),
+            ("{\"choice\":\"yes\",\"confidence\":-0.1}", 0.0),
+            ("{\"choice\":\"yes\",\"confidence\":42}", 1.0),
+        ] {
+            let (says, confidence) = decode_openai_judge_content(content).expect(content);
+            assert_eq!(says, Says::Same, "{content}");
+            assert!(
+                (confidence - expected).abs() < 1e-9,
+                "{content}: {confidence}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_judge_posts_json_mode_to_chat_completions_and_meters_usage() {
+        let seen: Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>> = Arc::default();
+        let seen2 = seen.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let seen = seen2.clone();
+                    async move {
+                        seen.lock().unwrap().push((headers, body));
+                        axum::Json(json!({
+                            "model": "tier-flash",
+                            "choices": [{"message": {"role": "assistant", "content":
+                                "{\"choice\":\"partly\",\"confidence\":0.42}"}}],
+                            "usage": {"prompt_tokens": 41, "completion_tokens": 7},
+                        }))
+                    }
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        crate::services::policy::allow_test_loopback_port(addr.port());
+        let tenant = Uuid::new_v4();
+        let provider_id = Uuid::new_v4();
+        let r = ResolvedLlm {
+            provider_id: Some(provider_id),
+            base_url: format!("http://{addr}/v1"),
+            model: "tier-flash".into(),
+            kind: Kind::Openai,
+            funding: "tenant_byo",
+            key: Some(llm::LlmKey::new("judge-token")),
+            voice: None,
+            effective_tenant: None,
+            actor: None,
+            tenant_licence: None,
+            api_format: "openai_chat".into(),
+            service: "decision_model".into(),
+        };
+        let judge = OpenAiJudge::for_resolved(&r, &netguard::Policy::default(), tenant)
+            .await
+            .expect("client builds");
+        let behavior = Question {
+            behavior: true,
+            ..q(5)
+        };
+        let got = judge
+            .judge(&behavior, "You have 30 days.")
+            .await
+            .expect("judged");
+        assert_eq!(got.says, Says::Partly);
+        assert!((got.confidence - 0.42).abs() < 1e-9);
+        let u = got.usage.expect("usage");
+        assert_eq!(u.provider_id, provider_id.to_string());
+        assert_eq!(u.model, "tier-flash");
+        assert_eq!(u.funding, "tenant_byo");
+        assert_eq!((u.tokens_in, u.tokens_out), (41, 7));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let hdr = |k: &str| {
+            seen[0]
+                .0
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        assert_eq!(hdr("authorization").as_deref(), Some("Bearer judge-token"));
+        assert!(
+            hdr("x-effective-tenant-id").is_none(),
+            "a BYO service never receives platform identity headers"
+        );
+        let body = &seen[0].1;
+        assert_eq!(body["model"], json!("tier-flash"));
+        assert_eq!(body["temperature"], json!(0));
+        assert_eq!(body["response_format"], json!({"type": "json_object"}));
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(
+            body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("How long do I have to return?")
         );
     }
 }

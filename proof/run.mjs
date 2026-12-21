@@ -651,8 +651,10 @@ async function regionLayerProof(journey) {
  * (a draft with `auth_kind: oauth2_authorization_code`, an authorization_url, one read op), published only when
  * validate+T1 pass, and pinned by a TEST system with `config.client_id` / `secret.client_secret`. Then
  * POST /api/connections/systems/{id}/oauth/start must answer an RFC 7636 authorize URL, and the PUBLIC callback
- * with a bogus state must 303 to `?oauth_error=…` with an empty body (never JSON). A template or instance the API
- * refuses to delete is disclosed; the bearer, the secret and the state are never echoed.
+ * with a bogus state must 303 to `?oauth_error=…` with an empty body (never JSON). A finally-teardown archives the
+ * proof system (tenant token) and retires the proof template; any refusal is recorded in `detail.cleanup` (a
+ * draft that was never published has no DELETE or retire route and is disclosed there). The bearer, the secret
+ * and the state are never echoed.
  */
 async function oauthProof(journey) {
   const tenant = env('PROOF_TENANT', journey.tenant);
@@ -670,141 +672,212 @@ async function oauthProof(journey) {
     idempotency: { kind: 'none' },
     timeout_ms: 10000,
   };
-  const detail = { template: `${key}@${version}`, created: false, published: false, instance: null, checks: {} };
-  const created = await callJson(token, null, 'POST', '/api/platform/connector-templates', {
-    key,
-    version,
-    label: 'Proof OAuth2 authorization-code connector',
-    transport: 'rest',
-    auth_kind: 'oauth2_authorization_code',
-    system_class: 'Proof',
-    description: 'Proof-only authorization-code template authored by RV-OAUTH.',
-    auth_detail: 'authorization code: the person consents once, the instance stores access/refresh tokens',
-    auth_params: { authorization_url: 'https://login.example.com/authorize' },
-    credential_schema: [
-      { name: 'client_id', label: 'Client ID', secret: false },
-      { name: 'client_secret', label: 'Client secret', secret: true },
-    ],
-    rate_limit_model: {},
-    webhooks: [],
-    ops: [op],
-  });
-  if (created.status !== 201) {
-    // The platform refusing the template is the register's "cannot pass validate" case: record the exact refusal.
-    return {
-      id: 'RV-OAUTH',
-      status: created.status === 422 ? 'not_covered' : 'fail',
-      detail: {
-        ...detail,
+  const detail = {
+    template: `${key}@${version}`,
+    created: false,
+    published: false,
+    instance: null,
+    checks: {},
+    cleanup: {},
+  };
+
+  const teardown = async () => {
+    const cleanup = {};
+    try {
+      if (detail.instance) {
+        const archived = await callJson(
+          token,
+          tenant,
+          'POST',
+          `/api/connections/systems/${encodeURIComponent(detail.instance)}/archive`,
+          { confirm_key: detail.instance },
+        );
+        cleanup.instance =
+          archived.status === 200
+            ? 'archived'
+            : {
+                status: archived.status,
+                error: archived.json?.error?.code ?? archived.text.slice(0, 200),
+              };
+      }
+      if (detail.published) {
+        const retired = await callJson(
+          token,
+          null,
+          'POST',
+          `/api/platform/connector-templates/${encodeURIComponent(key)}/${encodeURIComponent(version)}/retire`,
+        );
+        cleanup.template =
+          retired.status === 200
+            ? 'retired'
+            : {
+                status: retired.status,
+                error: retired.json?.error?.code ?? retired.text.slice(0, 200),
+              };
+      } else if (detail.created) {
+        cleanup.template = 'skipped: the draft was never published (the template API has no DELETE route)';
+      }
+    } catch (error) {
+      cleanup.error = error.message;
+    }
+    detail.cleanup = cleanup;
+    detail.cleanup_note =
+      'teardown archives the proof system and retires the proof template; any refusal is recorded in cleanup';
+  };
+
+  const body = async () => {
+    const created = await callJson(token, null, 'POST', '/api/platform/connector-templates', {
+      key,
+      version,
+      label: 'Proof OAuth2 authorization-code connector',
+      transport: 'rest',
+      auth_kind: 'oauth2_authorization_code',
+      system_class: 'Proof',
+      description: 'Proof-only authorization-code template authored by RV-OAUTH.',
+      auth_detail: 'authorization code: the person consents once, the instance stores access/refresh tokens',
+      auth_params: { authorization_url: 'https://login.example.com/authorize' },
+      credential_schema: [
+        { name: 'client_id', label: 'Client ID', secret: false },
+        { name: 'client_secret', label: 'Client secret', secret: true },
+      ],
+      rate_limit_model: {},
+      webhooks: [],
+      ops: [op],
+    });
+    if (created.status !== 201) {
+      // The platform refusing the template is the register's "cannot pass validate" case: record the exact refusal.
+      return {
+        status: created.status === 422 ? 'not_covered' : 'fail',
         reason: `POST /api/platform/connector-templates answered ${created.status}: ${created.text.slice(0, 600)}`,
-      },
-    };
-  }
-  detail.created = true;
-  const published = await callJson(
-    token,
-    null,
-    'POST',
-    `/api/platform/connector-templates/${encodeURIComponent(key)}/${encodeURIComponent(version)}/publish`,
-  );
-  if (published.status !== 200) {
-    return {
-      id: 'RV-OAUTH',
-      status: published.status === 422 ? 'not_covered' : 'fail',
-      detail: {
-        ...detail,
+      };
+    }
+    detail.created = true;
+    const published = await callJson(
+      token,
+      null,
+      'POST',
+      `/api/platform/connector-templates/${encodeURIComponent(key)}/${encodeURIComponent(version)}/publish`,
+    );
+    if (published.status !== 200) {
+      return {
+        status: published.status === 422 ? 'not_covered' : 'fail',
         reason: `publish answered ${published.status}: ${published.text.slice(0, 600)}`,
-        cleanup: 'the template API has no DELETE route: the draft stays in the catalog (disclosed)',
-      },
-    };
-  }
-  detail.published = true;
+      };
+    }
+    detail.published = true;
 
-  const id = `proof_oauth_${stamp}`;
-  const instance = await callJson(token, tenant, 'POST', '/api/connections/systems', {
-    id,
-    label: 'Proof OAuth2 test system',
-    template_key: key,
-    template_version: version,
-    env: 'test',
-    base_url: 'https://api.example.com',
-    env_ids: { client_id: 'proof-client-id' },
-    max_rps: 1,
-  });
-  if (instance.status !== 201) {
-    return {
-      id: 'RV-OAUTH',
-      status: 'fail',
-      detail: { ...detail, reason: `POST /api/connections/systems answered ${instance.status}: ${instance.text.slice(0, 400)}` },
-    };
-  }
-  detail.instance = id;
-  // The secret is byte-for-byte disposable and never echoed; only its presence is proven by the start below.
-  const secret = `proof-${stamp}-${process.pid}`;
-  const credential = await callJson(token, tenant, 'PUT', `/api/connections/systems/${encodeURIComponent(id)}/credential`, {
-    client_secret: secret,
-  });
-  if (credential.status !== 200) {
-    return {
-      id: 'RV-OAUTH',
-      status: 'fail',
-      detail: { ...detail, reason: `PUT credential answered ${credential.status}: ${credential.text.slice(0, 400)}` },
-    };
-  }
+    const id = `proof_oauth_${stamp}`;
+    const instance = await callJson(token, tenant, 'POST', '/api/connections/systems', {
+      id,
+      label: 'Proof OAuth2 test system',
+      template_key: key,
+      template_version: version,
+      env: 'test',
+      base_url: 'https://api.example.com',
+      env_ids: { client_id: 'proof-client-id' },
+      max_rps: 1,
+    });
+    if (instance.status !== 201) {
+      return {
+        status: 'fail',
+        reason: `POST /api/connections/systems answered ${instance.status}: ${instance.text.slice(0, 400)}`,
+      };
+    }
+    detail.instance = id;
+    // The secret is byte-for-byte disposable and never echoed; only its presence is proven by the start below.
+    const secret = `proof-${stamp}-${process.pid}`;
+    const credential = await callJson(
+      token,
+      tenant,
+      'PUT',
+      `/api/connections/systems/${encodeURIComponent(id)}/credential`,
+      { client_secret: secret },
+    );
+    if (credential.status !== 200) {
+      return {
+        status: 'fail',
+        reason: `PUT credential answered ${credential.status}: ${credential.text.slice(0, 400)}`,
+      };
+    }
 
-  const started = await callJson(token, tenant, 'POST', `/api/connections/systems/${encodeURIComponent(id)}/oauth/start`);
-  if (started.status !== 200) {
-    return {
-      id: 'RV-OAUTH',
-      status: 'fail',
-      detail: { ...detail, reason: `oauth/start answered ${started.status}: ${started.text.slice(0, 400)}` },
+    const started = await callJson(
+      token,
+      tenant,
+      'POST',
+      `/api/connections/systems/${encodeURIComponent(id)}/oauth/start`,
+    );
+    if (started.status !== 200) {
+      return {
+        status: 'fail',
+        reason: `oauth/start answered ${started.status}: ${started.text.slice(0, 400)}`,
+      };
+    }
+    let authorize;
+    try {
+      authorize = new URL(String(started.json?.authorize_url ?? ''));
+    } catch {
+      return { status: 'fail', reason: 'oauth/start returned no parseable authorize_url' };
+    }
+    const challenge = authorize.searchParams.get('code_challenge') ?? '';
+    const checks = {
+      response_type_code: authorize.searchParams.get('response_type') === 'code',
+      code_challenge_method_s256: authorize.searchParams.get('code_challenge_method') === 'S256',
+      code_challenge_length: challenge.length >= 43 && challenge.length <= 128,
+      state_present: Boolean(authorize.searchParams.get('state')),
+      state_matches_response: authorize.searchParams.get('state') === started.json?.state,
+      redirect_uri_is_callback: (authorize.searchParams.get('redirect_uri') ?? '').endsWith(
+        '/api/connectors/oauth/callback',
+      ),
     };
-  }
-  let authorize;
+    detail.checks.authorize = checks;
+    detail.checks.authorize_url_origin = `${authorize.origin}${authorize.pathname}`;
+
+    // The PUBLIC callback with an unknown state: every outcome is a 303 to the connections UI, never a JSON body.
+    const callback = await fetch(`${AGENT_URL}/api/connectors/oauth/callback?state=bogus&code=x`, {
+      redirect: 'manual',
+    });
+    const callbackBody = await callback.text();
+    const location = callback.headers.get('location') ?? '';
+    const callbackChecks = {
+      status_303: callback.status === 303,
+      oauth_error_in_location: location.includes('oauth_error='),
+      body_empty: callbackBody === '',
+      body_not_json: !callbackBody.trim().startsWith('{'),
+    };
+    detail.checks.callback = {
+      status: callback.status,
+      location_has_oauth_error: callbackChecks.oauth_error_in_location,
+      ...callbackChecks,
+    };
+    const violations = [
+      ...Object.entries(checks)
+        .filter(([, ok]) => !ok)
+        .map(([name]) => `authorize: ${name}`),
+      ...Object.entries(callbackChecks)
+        .filter(([, ok]) => !ok)
+        .map(([name]) => `callback: ${name}`),
+    ];
+    return {
+      status: violations.length ? 'fail' : 'pass',
+      violations,
+      reason: violations.length ? violations.join('; ') : undefined,
+    };
+  };
+
+  let out;
   try {
-    authorize = new URL(String(started.json?.authorize_url ?? ''));
-  } catch {
-    return { id: 'RV-OAUTH', status: 'fail', detail: { ...detail, reason: 'oauth/start returned no parseable authorize_url' } };
+    out = await body();
+  } finally {
+    await teardown();
   }
-  const challenge = authorize.searchParams.get('code_challenge') ?? '';
-  const checks = {
-    response_type_code: authorize.searchParams.get('response_type') === 'code',
-    code_challenge_method_s256: authorize.searchParams.get('code_challenge_method') === 'S256',
-    code_challenge_length: challenge.length >= 43 && challenge.length <= 128,
-    state_present: Boolean(authorize.searchParams.get('state')),
-    state_matches_response: authorize.searchParams.get('state') === started.json?.state,
-    redirect_uri_is_callback: (authorize.searchParams.get('redirect_uri') ?? '').endsWith('/api/connectors/oauth/callback'),
-  };
-  detail.checks.authorize = checks;
-  detail.checks.authorize_url_origin = `${authorize.origin}${authorize.pathname}`;
-
-  // The PUBLIC callback with an unknown state: every outcome is a 303 to the connections UI, never a JSON body.
-  const callback = await fetch(`${AGENT_URL}/api/connectors/oauth/callback?state=bogus&code=x`, {
-    redirect: 'manual',
-  });
-  const callbackBody = await callback.text();
-  const location = callback.headers.get('location') ?? '';
-  const callbackChecks = {
-    status_303: callback.status === 303,
-    oauth_error_in_location: location.includes('oauth_error='),
-    body_empty: callbackBody === '',
-    body_not_json: !callbackBody.trim().startsWith('{'),
-  };
-  detail.checks.callback = {
-    status: callback.status,
-    location_has_oauth_error: callbackChecks.oauth_error_in_location,
-    ...callbackChecks,
-  };
-  const violations = [
-    ...Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => `authorize: ${name}`),
-    ...Object.entries(callbackChecks).filter(([, ok]) => !ok).map(([name]) => `callback: ${name}`),
-  ];
-  detail.cleanup =
-    'the platform has no DELETE route for connector templates or tenant systems: the published proof template and its TEST system stay (disclosed)';
   return {
     id: 'RV-OAUTH',
-    status: violations.length ? 'fail' : 'pass',
-    detail: { ...detail, violations, reason: violations.length ? violations.join('; ') : undefined },
+    status: out.status,
+    detail: {
+      ...detail,
+      ...(out.violations !== undefined ? { violations: out.violations } : {}),
+      ...(out.reason ? { reason: out.reason } : {}),
+    },
   };
 }
 

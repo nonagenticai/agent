@@ -66,6 +66,7 @@ async fn setup() -> Fx {
     })
     .await;
     insert_tenant(&e.owner, platform, "Platform").await;
+    common::licence_active(&e.owner, platform).await;
     let f = journey_job(&e).await;
     insert_user(&e.owner, "u-jd", f.tenant, "job_designer").await;
     insert_user(&e.owner, "u-op", f.tenant, "operator").await;
@@ -1843,6 +1844,7 @@ async fn setup_laya() -> (Fx, Arc<LayaSeen>) {
     })
     .await;
     insert_tenant(&e.owner, platform, "Platform").await;
+    common::licence_active(&e.owner, platform).await;
     let f = journey_job(&e).await;
     common::services::decision_model(
         &e,
@@ -2031,4 +2033,80 @@ async fn fake_llm_clusters() -> (String, Arc<Seen>) {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     (format!("http://{addr}/v1"), seen)
+}
+
+async fn platform_start_req(x: &Fx) -> (StatusCode, Value) {
+    let mut r = common::json(
+        "POST",
+        "/api/generator/runs",
+        Some(&super_admin()),
+        json!({"scope":"platform","industry":"retail","department":"customer_service","job":"gen_probe","description":"a shop"}),
+    );
+    r.headers_mut().insert(
+        "x-active-tenant-id",
+        x.platform.to_string().parse().unwrap(),
+    );
+    send(&x.e.app, r).await
+}
+
+/// The platform-scope generator runs for an ordinary registered, licensed tenant: boot creates nothing, the row
+/// stays `platform_owned = false`, and the licence gate applies to it like any other tenant.
+#[tokio::test]
+async fn platform_start_works_for_an_ordinary_licensed_tenant() {
+    let platform = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        v.insert("AGENT_PLATFORM_TENANT_ID".into(), platform.to_string());
+        v.insert("LICENSE_GATE_2_ENABLED".into(), "true".into());
+        v.insert(
+            "LICENSE_INTROSPECT_URL".into(),
+            format!("{}/license/introspect", common::NO_UPSTREAM),
+        );
+    })
+    .await;
+    insert_tenant(&e.owner, platform, "Platform").await;
+    common::licence_active(&e.owner, platform).await;
+    let f = journey_job(&e).await;
+    let x = Fx { e, platform, f };
+    let (s, b) = platform_start_req(&x).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["id"].is_i64(), "{b}");
+    let owned: bool = sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
+        .bind(platform)
+        .fetch_one(&x.e.owner)
+        .await
+        .unwrap();
+    assert!(
+        !owned,
+        "the configured tenant is ordinary, never platform-owned"
+    );
+    // the licence gate admits a fresh active verdict and refuses a tenant without one
+    sqlx::query("DELETE FROM tenant_licence_verdict WHERE tenant_id = $1")
+        .bind(platform)
+        .execute(&x.e.owner)
+        .await
+        .unwrap();
+    let (s, b) = platform_start_req(&x).await;
+    assert_eq!(s, StatusCode::PAYMENT_REQUIRED, "{b}");
+    assert_eq!(code(&b), "license_required", "{b}");
+}
+
+#[tokio::test]
+async fn platform_start_requires_a_registered_platform_tenant() {
+    let platform = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        v.insert("AGENT_PLATFORM_TENANT_ID".into(), platform.to_string());
+    })
+    .await;
+    let (s, b) = send(
+        &e.app,
+        common::json(
+            "POST",
+            "/api/generator/runs",
+            Some(&super_admin()),
+            json!({"scope":"platform","industry":"retail","department":"customer_service","job":"gen_probe","description":"a shop"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(code(&b), "tenant_not_found", "{b}");
 }

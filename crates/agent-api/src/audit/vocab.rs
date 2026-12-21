@@ -27,14 +27,15 @@ pub const TENANT: &[&str] = &[
     "chat.card_redacted",           // B4 T9 (N-03; once per conversation per hour)
     "connector.contract_test.run",  // B7 T10
     "connector.credential.set", // B7 T9 (details: instance, credential_version, fingerprint only)
-    "connector.instance.create", // B7 T9
-    "connector.instance.repin", // B7 T9
-    "connector.instance.update", // B7 T9
+    "connector.instance.archive", // 0298 (a system is soft-retired; credential/sample wiped, history kept)
+    "connector.instance.create",  // B7 T9
+    "connector.instance.repin",   // B7 T9
+    "connector.instance.update",  // B7 T9
     "connector.mapping_override.revert", // B7 T12 (design: draft seam)
     "connector.mapping_override.save", // B7 T12 (design: draft seam)
-    "connector.route.clear",    // B7 T13 (design: job draft seam, kind route)
-    "connector.route.set",      // B7 T13 (design: job draft seam, kind route)
-    "connector.sample.fetch",   // B7 T10
+    "connector.route.clear",      // B7 T13 (design: job draft seam, kind route)
+    "connector.route.set",        // B7 T13 (design: job draft seam, kind route)
+    "connector.sample.fetch",     // B7 T10
     "connector.tenant_template.contract_test", // B7 T11 (tenant T1 run; result, not design)
     "connector.tenant_template.create", // B7 T11 (design: draft seam)
     "connector.tenant_template.draft", // B7 T11 (design: draft seam)
@@ -64,11 +65,14 @@ pub const TENANT: &[&str] = &[
     "discovery.shadow_start",         // B8
     "discovery.shadow_stop",          // B8
     "discovery.weight_set",           // B8
-    "eval_question.create",           // B3 T9 (D72)
-    "eval_question.delete",           // B3 T9
-    "eval_question.import",           // B3 T9
-    "eval_question.update",           // B3 T9
-    "eval_run.start",                 // B3 T9
+    "erp.entry.delete", // 0299 (platform ERP management: collection, env; never values)
+    "erp.entry.upsert", // 0299 (platform ERP management: collection, env; never values)
+    "erp.install",      // 0299 (the tenant's platform-erp system)
+    "eval_question.create", // B3 T9 (D72)
+    "eval_question.delete", // B3 T9
+    "eval_question.import", // B3 T9
+    "eval_question.update", // B3 T9
+    "eval_run.start",   // B3 T9
     "execute", // B4 operation calls (one row per request; listed by B1 for the dedupe index)
     "generator.advance",
     "generator.evidence_upload",

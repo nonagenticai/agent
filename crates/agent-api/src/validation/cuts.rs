@@ -8,6 +8,8 @@
 //!   upsert every graded result (a person's verdict is never overwritten by the judge), meter each judge call
 //!   (`usage_event` source `validation`, use `judge`, attributed to the person who ran or approved) and record the
 //!   cut run. A question whose answer failed or that was not reached keeps its row (a re-run fills it).
+//! - **Judge**: the tenant's `decision_model` service registration: `systemone_jev` uses [`LayaJudge`], a chat
+//!   format uses [`OpenAiJudge`]; a missing registration is the typed 503 `unconfigured`.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -17,10 +19,11 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::judge::{
-    self, Answerer, Judge, KnowledgeAnswerer, LayaJudge, Limits, NoJudge, Outcome, Question,
+    self, Answerer, Judge, KnowledgeAnswerer, Limits, NoJudge, Outcome, Question,
+    judge_from_resolved,
 };
 use crate::design::{DesignOf, JobRef};
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use crate::providers::llm::{self, Use};
 use crate::release::summary::release_not_found;
 use crate::state::AppState;
@@ -206,18 +209,11 @@ pub async fn upstreams(
         .await?
         .unwrap_or_default();
     let of = DesignOf::Release(ctx.release_id.clone());
-    let resolved = match llm::resolve(&mut tx, st, ctx.tenant, &ctx.job, Use::Gates, &of).await {
-        Ok(r) => r,
-        // a binding that cannot serve is a judge that cannot answer: pending (B8-2), not a failed run
-        Err(ApiError::Conflict(..)) => None,
-        Err(e) => return Err(e),
-    };
+    let resolved = llm::resolve(&mut tx, st, ctx.tenant, &ctx.job, Use::Gates, &of).await?;
+    let resolved = resolved.map(|r| r.acting_for(Some(ctx.by.as_str())));
     tx.commit().await?;
     let judge: Arc<dyn Judge> = match resolved {
-        Some(r) => match LayaJudge::for_resolved(&r, &st.cfg.connector_policy, ctx.tenant).await {
-            Some(j) => Arc::new(j),
-            None => Arc::new(NoJudge),
-        },
+        Some(r) => judge_from_resolved(st, &r, ctx.tenant).await,
         None => Arc::new(NoJudge),
     };
     Ok((

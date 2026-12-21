@@ -106,15 +106,43 @@ struct Fx {
     activities: Vec<(String, String)>,
 }
 
+#[derive(Clone, Copy)]
+enum JudgeMode {
+    Systemone,
+    OpenAiChat,
+    Missing,
+}
+
 async fn setup() -> Fx {
     let base = fake().await;
-    let tenant = Uuid::new_v4();
+    setup_with_base(base, Uuid::new_v4(), JudgeMode::Systemone).await
+}
+
+async fn setup_with_base(base: String, tenant: Uuid, mode: JudgeMode) -> Fx {
     let e = common::env_with(common::services::with_keys).await;
     let t = crate::b8::support::content(&e).await;
     let f = design_contract::new_job_for_on(&e, tenant, t).await;
     crate::b8::support::route_content_ops(&e, &f).await;
     common::services::llm_small(&e, tenant, &base, "m", "sk-llm").await;
-    common::services::decision_model(&e, tenant, &base, "jev-test", TOKEN).await;
+    match mode {
+        JudgeMode::Systemone => {
+            common::services::decision_model(&e, tenant, &base, "jev-test", TOKEN).await;
+        }
+        JudgeMode::OpenAiChat => {
+            common::services::put(
+                &e,
+                tenant,
+                "decision_model",
+                Some("acme"),
+                "openai_chat",
+                &format!("{base}/v1"),
+                "tier-flash",
+                "tenant-judge-token",
+            )
+            .await;
+        }
+        JudgeMode::Missing => {}
+    }
     insert_user(&e.owner, DESIGNER, tenant, "job_designer").await;
     insert_user(&e.owner, "u-dv-observer", tenant, "").await;
     // the stub instance answers `order.read` for the qualified order-status request
@@ -886,4 +914,180 @@ async fn a_saved_scenario_can_be_edited_and_removed_but_a_platform_one_is_not() 
         assert!(!text.contains("where is my parcel"), "{text}");
         assert!(!text.contains("gives the status"), "{text}");
     }
+}
+
+// ---- draft validation judge on the tenant's BYO `decision_model` service -------------------------------------------
+
+#[derive(Default)]
+struct Recorder {
+    judge_chat: Mutex<Vec<(axum::http::HeaderMap, Value)>>,
+    laya_judge: Mutex<Vec<(axum::http::HeaderMap, Value)>>,
+}
+
+async fn recording_chat(
+    axum::extract::State(r): axum::extract::State<Arc<Recorder>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    let is_judge = body["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|s| s.contains("strict grader"));
+    let content = if is_judge {
+        r.judge_chat.lock().unwrap().push((headers, body));
+        r#"{"choice":"yes","confidence":0.9}"#
+    } else {
+        QUALIFIED
+    };
+    axum::Json(json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 5},
+    }))
+}
+
+async fn recording_systemone(
+    axum::extract::State(r): axum::extract::State<Arc<Recorder>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    if body["questions"]["same_answer"].is_object() {
+        r.laya_judge.lock().unwrap().push((headers, body.clone()));
+    }
+    let expected = body["state"]["expected"].as_str().unwrap_or("");
+    let yes = !expected.contains("ALWAYS_FAIL");
+    let mut answers = serde_json::Map::new();
+    for (key, q) in body["questions"].as_object().into_iter().flatten() {
+        let a = match (key.as_str(), q["type"].as_str()) {
+            ("same_answer", _) => {
+                json!({"choice": if yes { "yes" } else { "no" }, "confidence": 0.9})
+            }
+            (_, Some("noul")) => json!({"noul": false}),
+            (_, Some("score")) => json!({"score": 0, "confidence": 1.0}),
+            _ => {
+                let first = q["criteria"]
+                    .as_object()
+                    .and_then(|c| c.keys().next().cloned())
+                    .unwrap_or_default();
+                json!({"choice": first, "confidence": 1.0})
+            }
+        };
+        answers.insert(key.clone(), a);
+    }
+    axum::Json(json!({
+        "model": "jev-test",
+        "answers": answers,
+        "usage": {"input_tokens": 11, "output_tokens": 3},
+    }))
+}
+
+async fn recording_fake() -> (String, Arc<Recorder>) {
+    let rec = Arc::new(Recorder::default());
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(recording_chat))
+        .route("/v1/systemone", axum::routing::post(recording_systemone))
+        .with_state(rec.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}"), rec)
+}
+
+fn order_activity(x: &Fx) -> String {
+    x.activities
+        .iter()
+        .map(|(k, _)| k.clone())
+        .find(|k| k == "delivery:where_is_my_order")
+        .unwrap_or_else(|| x.activities[0].0.clone())
+}
+
+#[tokio::test]
+async fn openai_chat_decision_model_judges_draft_validation_without_laya() {
+    let (base, rec) = recording_fake().await;
+    let x = setup_with_base(base, Uuid::new_v4(), JudgeMode::OpenAiChat).await;
+    let a = order_activity(&x);
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    design_contract::publish(&x.e, &x.f).await;
+    let (st, v) = run(&x).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["runs"][0]["summary"]["pass"], 1, "{v}");
+    assert_eq!(usage_count(&x, "judge").await, 2);
+    let calls = rec.judge_chat.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one judge call per side (live, draft)");
+    for (headers, body) in calls.iter() {
+        assert_eq!(body["model"], json!("tier-flash"));
+        assert_eq!(body["temperature"], json!(0));
+        assert_eq!(body["response_format"], json!({"type": "json_object"}));
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("what a correct reply does")
+        );
+        let hdr = |k: &str| {
+            headers
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            hdr("authorization").as_deref(),
+            Some("Bearer tenant-judge-token")
+        );
+        assert!(
+            hdr("x-effective-tenant-id").is_none(),
+            "a BYO decision_model never receives platform identity headers"
+        );
+    }
+    assert!(
+        rec.laya_judge.lock().unwrap().is_empty(),
+        "Laya /v1/systemone is not called for an openai_chat decision_model"
+    );
+}
+
+#[tokio::test]
+async fn systemone_decision_model_keeps_laya_for_draft_validation() {
+    let (base, rec) = recording_fake().await;
+    let x = setup_with_base(base, Uuid::new_v4(), JudgeMode::Systemone).await;
+    let a = order_activity(&x);
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    design_contract::publish(&x.e, &x.f).await;
+    let (st, v) = run(&x).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["runs"][0]["summary"]["pass"], 1, "{v}");
+    assert_eq!(usage_count(&x, "judge").await, 2);
+    assert!(
+        rec.judge_chat.lock().unwrap().is_empty(),
+        "no chat judge call for a systemone_jev decision_model"
+    );
+    assert_eq!(
+        rec.laya_judge.lock().unwrap().len(),
+        2,
+        "Laya judges both sides for a systemone_jev decision_model"
+    );
+}
+
+#[tokio::test]
+async fn draft_validation_without_decision_model_is_unconfigured() {
+    let base = fake().await;
+    let x = setup_with_base(base, Uuid::new_v4(), JudgeMode::Missing).await;
+    let a = order_activity(&x);
+    add_cards(
+        &x,
+        &[(&a, vec![scenario("s1", "gives the order status", None)])],
+    )
+    .await;
+    design_contract::publish(&x.e, &x.f).await;
+    let (st, v) = run(&x).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "unconfigured", "{v}");
+    assert_eq!(usage_count(&x, "judge").await, 0);
 }

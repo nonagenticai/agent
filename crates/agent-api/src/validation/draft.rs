@@ -8,7 +8,9 @@
 //!   place (B2 ledger key) its outcome depends on.
 //! - **Run** ([`run`]): every scenario is probed twice through B4's [`probe_turn`] on env test: `Live` (what Production
 //!   runs) and `Draft` (the working rows, at the revision read at the start). The replies are judged against
-//!   `expected` by the job's `gates` Laya binding ([`LayaJudge`]; the same judge a validation cut uses) with the
+//!   `expected` by the tenant's `decision_model` service registration ([`crate::validation::judge::LayaJudge`] for
+//!   `systemone_jev`, [`crate::validation::judge::OpenAiJudge`] for a chat format; the same judge a validation cut
+//!   uses), with the
 //!   behaviour rubric ([`Question::behavior`]): a pass is a `same` answer (`yes`, the reply does what the expected
 //!   reply describes); `partly`, `different` or a judge that gave no answer is a fail. A behaviour `yes` passes
 //!   regardless of the judge's confidence: confidence is used to turn a cut question's unsure answer into a person's
@@ -37,7 +39,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::judge::{
-    Judge, Judged, LayaJudge, MIN_CONFIDENCE, NoJudge, Question, REQUEST_BUDGET, Says,
+    Judge, Judged, MIN_CONFIDENCE, NoJudge, Question, REQUEST_BUDGET, Says, judge_from_resolved,
 };
 use crate::audit::{self, Event};
 use crate::design::{self, CaseDesign, DesignOf, Env, JobRef, LedgerRow, ledger};
@@ -380,17 +382,15 @@ fn design_changed() -> ApiError {
     )
 }
 
-/// The `gates` judge of the job's draft: Laya on its binding, [`NoJudge`] when unbound or unreachable.
+/// The judge of the job's draft: the tenant's `decision_model` service (Laya for `systemone_jev`, OpenAI-compatible
+/// for a chat format), [`NoJudge`] when unreachable.
 async fn judge_of(
     st: &AppState,
     j: &JobCtx,
     resolved: Option<crate::providers::llm::ResolvedLlm>,
 ) -> Arc<dyn Judge> {
     match resolved {
-        Some(r) => match LayaJudge::for_resolved(&r, &st.cfg.connector_policy, j.t.tenant).await {
-            Some(l) => Arc::new(l),
-            None => Arc::new(NoJudge),
-        },
+        Some(r) => judge_from_resolved(st, &r, j.t.tenant).await,
         None => Arc::new(NoJudge),
     }
 }
@@ -420,12 +420,8 @@ pub async fn run_with(
     let draft = design::case_design(&mut tx, &job, Env::Test).await?;
     let base = summary::current_ref(&mut tx, &job).await?.map(|r| r.id);
     let resolved =
-        match llm::resolve(&mut tx, st, j.t.tenant, &job, Use::Gates, &DesignOf::Draft).await {
-            Ok(r) => r,
-            // a binding that cannot serve is a judge that cannot answer
-            Err(ApiError::Conflict(..)) => None,
-            Err(e) => return Err(e),
-        };
+        llm::resolve(&mut tx, st, j.t.tenant, &job, Use::Gates, &DesignOf::Draft).await?;
+    let resolved = resolved.map(|r| r.acting_for(Some(j.t.caller.sub.as_str())));
     tx.commit().await?;
     let judge = judge_of(st, j, resolved).await;
     let prober = prober.unwrap_or_else(|| {

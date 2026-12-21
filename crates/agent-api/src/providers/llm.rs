@@ -205,6 +205,9 @@ impl Use {
 pub struct LlmKey(String);
 
 impl LlmKey {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -493,21 +496,15 @@ pub async fn providers(c: &mut PgConnection) -> ApiResult<Vec<ProviderRow>> {
         .await?)
 }
 
-/// D70: the tenant is nonagentic's own (`tenants.platform_owned`, set at boot for `AGENT_PLATFORM_TENANT_ID`, or
-/// that id itself).
-pub async fn platform_owned(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResult<bool> {
-    platform_owned_in(c, st.cfg.platform_tenant_id, tenant).await
+/// D70: the tenant is nonagentic's own (`tenants.platform_owned`). Only the column says so: boot never changes it,
+/// and `AGENT_PLATFORM_TENANT_ID` names the platform-scope tenant (knowledge plane, platform generator runs) without
+/// making that ordinary registered tenant platform-owned.
+pub async fn platform_owned(c: &mut PgConnection, _st: &AppState, tenant: Uuid) -> ApiResult<bool> {
+    platform_owned_in(c, tenant).await
 }
 
-/// [`platform_owned`] with `AGENT_PLATFORM_TENANT_ID` given.
-async fn platform_owned_in(
-    c: &mut PgConnection,
-    platform_tenant: Option<Uuid>,
-    tenant: Uuid,
-) -> ApiResult<bool> {
-    if platform_tenant == Some(tenant) {
-        return Ok(true);
-    }
+/// The column read behind [`platform_owned`].
+async fn platform_owned_in(c: &mut PgConnection, tenant: Uuid) -> ApiResult<bool> {
     let owned: Option<bool> =
         sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
             .bind(tenant)
