@@ -66,7 +66,7 @@
 //! all-or-nothing too: on only when `VOICE_ASR_URL`, `VOICE_TTS_URL` and `VOICE_TOKEN` are all set (else the missing
 //! names are logged at boot), and then it serves ONLY the tenants in `VOICE_PLATFORM_TENANTS` (comma-separated
 //! uuids), tried first; every other tenant's voice turn uses its job's own `asr` + `tts` providers (B3 T4d,
-//! crate::voice::ProviderSpeech), else 409 `provider_not_configured`. `VOICE_PROVIDER_KIND` `w2v` (default) or `openai_compatible`; `VOICE_ASR_MODEL` (default
+//! crate::voice::ProviderSpeech), else 503 `unconfigured`. `VOICE_PROVIDER_KIND` `w2v` (default) or `openai_compatible`; `VOICE_ASR_MODEL` (default
 //! `whisper-1`) and `VOICE_TTS_MODEL` (default `tts-1`, both openai_compatible only); `VOICE_TTS_VOICE` (default
 //! `af_heart` for w2v, `alloy` for openai_compatible); `VOICE_TIMEOUT_S` (default 60, at least 1). A malformed kind,
 //! URL, timeout or tenant uuid fails the boot by name.
