@@ -142,8 +142,8 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
     let unbound = asked > 0 && !gates_binding;
     let (status, detail) = if n == 0 {
         (
-            AreaStatus::Todo,
-            "The template has no gate questions".to_owned(),
+            AreaStatus::NotApplicable,
+            "Nothing required — this template has no gate questions".to_owned(),
         )
     } else if reviewed {
         (AreaStatus::Ok, format!("Reviewed; {asked} of {n} asked"))
@@ -186,7 +186,9 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
     } else {
         detail.clone()
     };
-    let status = if reviewed || n == 0 {
+    let status = if n == 0 {
+        ReadinessStatus::NotApplicable
+    } else if reviewed {
         ReadinessStatus::Done
     } else {
         ReadinessStatus::Todo
@@ -310,22 +312,26 @@ async fn assess_procedures(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiRes
     go_live.extend(procedures::tool_unrouted(&mut *c, cx.reg, cx.job, &cx.design).await?);
     let (n, p) = (names.len(), published.len());
     let mut area = area_shell(AreaKey::Procedures, job);
-    area.template_part = plural(n, "procedure", "procedures");
+    area.template_part = if n == 0 {
+        "No procedures".to_owned()
+    } else {
+        plural(n, "procedure", "procedures")
+    };
     area.ready = count(p);
     area.total = count(n);
-    area.status = if n > 0 && p == 0 {
+    area.status = if n == 0 {
+        AreaStatus::NotApplicable
+    } else if p == 0 {
         AreaStatus::Gap
     } else if !go_live.is_empty() {
         AreaStatus::Warn
-    } else if n > 0 {
+    } else {
         AreaStatus::Ok
-    } else {
-        AreaStatus::Todo
     };
-    area.summary = if n > 0 {
-        format!("{p} of {n} published; drafts do not run")
+    area.summary = if n == 0 {
+        "Nothing required — this job has no procedures".to_owned()
     } else {
-        "No procedures yet".to_owned()
+        format!("{p} of {n} published; drafts do not run")
     };
     Ok(Assessment {
         area,
@@ -369,15 +375,21 @@ async fn assess_toolsets(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResul
     area.template_part = plural(n, "agent role with grants", "agent roles with grants");
     area.ready = count(on);
     area.total = count(n);
-    area.status = if on > 0 {
+    area.status = if n == 0 {
+        AreaStatus::NotApplicable
+    } else if on > 0 {
         AreaStatus::Ok
     } else {
         AreaStatus::Todo
     };
-    area.summary = format!(
-        "{on} of {n} roles on · {} by you",
-        plural(narrowed, "narrowing", "narrowings")
-    );
+    area.summary = if n == 0 {
+        "Nothing required — no agent roles are defined".to_owned()
+    } else {
+        format!(
+            "{on} of {n} roles on · {} by you",
+            plural(narrowed, "narrowing", "narrowings")
+        )
+    };
     Ok(Assessment {
         area,
         blocking: Vec::new(),
