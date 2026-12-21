@@ -476,7 +476,7 @@ async fn route_proposal_counts_production_calls_only_and_accepts_a_routable_op()
     seed_unrouted(&x, "order.list", "prod", 2).await;
     let s = route_state(&x).await;
     assert!(
-        !proposal_ids(&s).contains(&"p-rt-order.list"),
+        !proposal_ids(&s).contains(&"p-rt-order-list"),
         "test calls must not make a route proposal: {}",
         s["proposals"]
     );
@@ -484,8 +484,8 @@ async fn route_proposal_counts_production_calls_only_and_accepts_a_routable_op()
     // one more prod call reaches MIN_SIGNAL; evidence counts the prod calls only and says what it measured
     seed_unrouted(&x, "order.list", "prod", 1).await;
     let s = route_state(&x).await;
-    let p = find_proposal(&s, "p-rt-order.list")
-        .unwrap_or_else(|| panic!("no p-rt-order.list: {}", s["proposals"]));
+    let p = find_proposal(&s, "p-rt-order-list")
+        .unwrap_or_else(|| panic!("no p-rt-order-list: {}", s["proposals"]));
     assert_eq!(p["kind"], "operation_route");
     assert_eq!(p["evidence"]["source"], "live");
     assert_eq!(p["evidence"]["count"], 3);
@@ -501,8 +501,8 @@ async fn route_proposal_counts_production_calls_only_and_accepts_a_routable_op()
     assert_eq!(p["change"]["draft"], "routed like its sibling on test");
 
     // accepting the proposal writes only the test route, copying the test sibling's instance
-    let s = ok(route_accept(&x, "p-rt-order.list").await);
-    let p = find_proposal(&s, "p-rt-order.list").expect("decided proposal stays visible");
+    let s = ok(route_accept(&x, "p-rt-order-list").await);
+    let p = find_proposal(&s, "p-rt-order-list").expect("decided proposal stays visible");
     assert_eq!(p["status"], "draft");
     assert_eq!(
         route_rows(&x, "order", "list").await,
@@ -531,11 +531,11 @@ async fn route_proposal_copies_a_production_sibling_for_production() {
     insert_route(&x, "order", "read", "prod", "instance", Some("shop-prod")).await;
     seed_unrouted(&x, "order.list", "prod", 3).await;
     let s = route_state(&x).await;
-    let p = find_proposal(&s, "p-rt-order.list").expect("prod route proposal");
+    let p = find_proposal(&s, "p-rt-order-list").expect("prod route proposal");
     assert_eq!(p["change"]["keys"], json!(["route:order.list:prod"]));
     assert_eq!(p["change"]["draft"], "routed like its sibling on prod");
-    let s = ok(route_accept(&x, "p-rt-order.list").await);
-    let p = find_proposal(&s, "p-rt-order.list").unwrap();
+    let s = ok(route_accept(&x, "p-rt-order-list").await);
+    let p = find_proposal(&s, "p-rt-order-list").unwrap();
     assert_eq!(p["status"], "draft");
     assert_eq!(
         route_rows(&x, "order", "list").await,
@@ -557,7 +557,7 @@ async fn route_proposal_is_not_emitted_without_a_copyable_sibling() {
     seed_unrouted(&x, "order.list", "prod", 3).await;
     let s = route_state(&x).await;
     assert!(
-        !proposal_ids(&s).contains(&"p-rt-order.list"),
+        !proposal_ids(&s).contains(&"p-rt-order-list"),
         "no sibling route exists to copy: {}",
         s["proposals"]
     );
@@ -567,7 +567,7 @@ async fn route_proposal_is_not_emitted_without_a_copyable_sibling() {
     insert_route(&x, "order", "read", "test", "instance", Some("shop-test")).await;
     let s = route_state(&x).await;
     assert!(
-        !proposal_ids(&s).contains(&"p-rt-order.list"),
+        !proposal_ids(&s).contains(&"p-rt-order-list"),
         "an unrouted env without a sibling cannot be accepted: {}",
         s["proposals"]
     );
@@ -587,7 +587,7 @@ async fn route_proposal_requires_a_sibling_instance_implementing_the_op() {
     insert_route(&x, "order", "read", "test", "agent_cases", None).await;
     let s = route_state(&x).await;
     assert!(
-        !proposal_ids(&s).contains(&"p-rt-order.list"),
+        !proposal_ids(&s).contains(&"p-rt-order-list"),
         "agent_cases sibling cannot supply a target: {}",
         s["proposals"]
     );
@@ -618,7 +618,7 @@ async fn route_proposal_requires_a_sibling_instance_implementing_the_op() {
     .await;
     let s = route_state(&x).await;
     assert!(
-        !proposal_ids(&s).contains(&"p-rt-order.list"),
+        !proposal_ids(&s).contains(&"p-rt-order-list"),
         "a sibling instance not implementing the op cannot supply a target: {}",
         s["proposals"]
     );
@@ -626,6 +626,6 @@ async fn route_proposal_requires_a_sibling_instance_implementing_the_op() {
     // the same sibling pointing at the implementing test instance makes the proposal acceptable again
     insert_route(&x, "order", "read", "test", "instance", Some("shop-test")).await;
     let s = route_state(&x).await;
-    let p = find_proposal(&s, "p-rt-order.list").expect("routable proposal");
+    let p = find_proposal(&s, "p-rt-order-list").expect("routable proposal");
     assert_eq!(p["evidence"]["count"], 3);
 }
