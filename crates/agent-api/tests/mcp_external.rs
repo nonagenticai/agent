@@ -315,6 +315,8 @@ fn instance(base: &str, tenant: Uuid) -> InstanceRow {
         last_error: None,
         created_by: "u".into(),
         created_at: chrono::Utc::now(),
+        archived_at: None,
+        archived_by: None,
         cred_updated_at: None,
         cred_fingerprint: Some("fp".into()),
         cred_version: Some(1),
