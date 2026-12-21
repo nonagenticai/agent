@@ -56,6 +56,20 @@ the three dedicated tenants above.
 
 What the assistant should do for each visitor intent:
 
+**Assistant prompt and instruction overrides (live on all three).** Each website job carries
+three design overrides: the `escalation` and `format` instruction overrides
+(`PUT /api/jobs/website_chat/instructions/{escalation,format}`) and the assistant role's own
+`system_prompt` (`PUT /api/jobs/website_chat/toolsets/assistant/enabled`). The escalation
+override states that a message giving a visitor name, email or company with commercial intent
+(demo, pricing, pilot, early access, adopting the product, discussing it for the team, or a
+follow-up request) belongs to the `site_actions` context, never the general FAQ space and never
+handover; it also requires `tool_crm_capture_lead` to be called through the tool-calling
+interface in the same turn before any reply claims the details were captured. The format
+override sets light-Markdown output and the `[n]` citation rule (English for
+raisemytickets.com; the visitor's language for nonagentic.ai and merqi.nl). The assistant
+`system_prompt` repeats the mandatory lead-capture sequence and the final check. These
+overrides are part of the draft: they become live only after a release cut and apply.
+
 - **Commercial enquiry** — ask for name, email and company, then call
   `crm_capture_lead`. The tool creates a `crm_lead` plus `crm_contact`,
   `crm_company`, trace links and the `conversation` field on that site's board. It
@@ -223,8 +237,9 @@ Changes follow draft → release cut → apply. All three tenants run the releas
 reported by `GET /api/jobs/website_chat`; read the current cut id per tenant before
 comparing or reporting it, never from a copied value.
 
-- **Tool operations (MCP builtin):** tenant template `platform_mcp@3`, system
-  `platform_mcp_prod`.
+- **Tool operations (MCP builtin):** system `platform_mcp_prod`. `nonagentic.ai` uses tenant
+  template `platform_mcp@6` (v6 also carries the `early_access_request` operation);
+  raisemytickets.com and merqi.nl use `platform_mcp@3`.
   - nonagentic.ai (5): `crm_capture_lead`, `crm_add_note`,
     `crm_link_contact_company`, `ebook_request`, `early_access_request`.
   - raisemytickets.com / merqi.nl (3): `crm_capture_lead`, `crm_add_note`,
@@ -244,6 +259,14 @@ comparing or reporting it, never from a copied value.
   channel `chat`, areas `faq` + `handover`.
 - **Context spaces:** `site_actions` for commercial enquiries/contact replies;
   `handover` for explicit human or non-commercial support.
+- **Knowledge source refresh:** the website knowledge sources (7 on nonagentic.ai, 1 sitemap on
+  raisemytickets.com, 8 language sources on merqi.nl) are refreshed manually because scheduled
+  resync is switched off by policy D82 (`SOURCE_SCHEDULE_ENABLED`). After a site content change,
+  POST `/api/jobs/website_chat/sources/{id}/resync` for each source and then GET
+  `/api/jobs/website_chat/sources/{id}/runs` (the runs read refreshes the run from strata_ingest)
+  until every run is `completed`; confirm `/api/jobs/website_chat/knowledge/coverage` reports
+  `gaps: 0`. A source row can remain `running` after an agent-api restart while its ingest jobs
+  have already finished; the runs read finalises it.
 - **Surface templates:** per-job overlay object `surface_template`, key regex
   `^[a-z][a-z0-9_]{0,63}$`, validated against the Basic Catalog
   (`422 invalid_surface_template`) and managed through
@@ -474,7 +497,7 @@ curl -sS -X POST https://agent.nonagentic.ai/api/jobs/website_chat/handover/<ite
 `GET /api/jobs/website_chat/gates/verdicts` reports per gate question `gate`,
 `question`, `answer`, `confidence`, `below_threshold`, `action` and
 `conversation_id` — never the customer or reply text. With the GCREDS override
-live, GCREDS fires only on `yes` with no confidence floor; ordinary sales wording
+live, GCREDS fires only on `yes` when the yes/no margin is at least 0.6; ordinary sales wording
 must not be handed over.
 
 ## 5. Troubleshooting

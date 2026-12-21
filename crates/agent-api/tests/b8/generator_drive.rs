@@ -2127,3 +2127,58 @@ async fn platform_start_requires_a_registered_platform_tenant() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     assert_eq!(code(&b), "tenant_not_found", "{b}");
 }
+
+#[tokio::test]
+async fn platform_abandon_closes_an_open_run_and_later_drive_is_409() {
+    let x = setup().await;
+    let id = run_id(&start(&x).await);
+    let (s, b) = sa(
+        &x,
+        "POST",
+        &format!("/api/platform/generator/runs/{id}/abandon"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "abandoned", "{b}");
+    let (s, b) = sa(
+        &x,
+        "POST",
+        &format!("/api/platform/generator/runs/{id}/advance"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "run_abandoned"),
+        "{b}"
+    );
+    let (s, b) = sa(
+        &x,
+        "POST",
+        &format!("/api/platform/generator/runs/{id}/abandon"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "run_abandoned"),
+        "{b}"
+    );
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM platform_audit WHERE action = 'generator.abandon'",
+    )
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "abandon is platform-audited once");
+    let (s, _) = call(
+        &x,
+        "POST",
+        &format!("/api/platform/generator/runs/{id}/abandon"),
+        &person("u-jd", &[]),
+        json!(null),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}

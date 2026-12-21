@@ -11,12 +11,14 @@ use std::collections::HashMap;
 use axum::Router;
 use axum::extract::State;
 use axum::response::Json;
-use axum::routing::get;
+use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row};
 
+use crate::audit::{self, Event};
+use crate::auth::Role;
 use crate::conversations::routes::case_row;
 use crate::conversations::{iso, store};
 use crate::design::{DesignOf, JobRef};
@@ -24,13 +26,14 @@ use crate::error::{ApiError, ApiPath, ApiQuery, ApiResult};
 use crate::job_design::gates::library;
 use crate::job_design::gates::stats::Stats;
 use crate::state::AppState;
-use crate::tenancy::JobMember;
+use crate::tenancy::{JobMember, missing_any_role};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/jobs/{job}/cases", get(cases))
         .route("/api/jobs/{job}/caseload", get(caseload))
         .route("/api/jobs/{job}/cases/{id}", get(case_detail))
+        .route("/api/jobs/{job}/cases/{id}/close", post(close_case))
 }
 
 /// The eight `agent_case.status` values (0060).
@@ -215,6 +218,89 @@ async fn caseload(
         "env_counts": {"prod": prod, "test": test},
         "fleet": fleet,
     })))
+}
+
+/// `POST /api/jobs/{job}/cases/{id}/close` — `support_manager` or `tenant_admin`: close a non-resolved
+/// case as resolved with outcome `closed_by_staff` (an already resolved case answers 200 unchanged). 404
+/// `case_not_found`; 409 `case_has_open_handover` while a handover item is open; 409 `case_already_closed`
+/// for a case cancelled offboard. Records a `state` timeline event and audits `case.close`.
+async fn close_case(
+    JobMember(j): JobMember,
+    State(st): State<AppState>,
+    ApiPath((_, id)): ApiPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    if !(j.t.effective.has(Role::TenantAdmin) || j.t.effective.has(Role::SupportManager)) {
+        return Err(missing_any_role(&[Role::SupportManager, Role::TenantAdmin]));
+    }
+    let mut tx = j.begin(&st.db).await?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM agent_case WHERE job_id = $1 AND case_id = $2 FOR UPDATE",
+    )
+    .bind(j.job_id)
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(status) = status else {
+        return Err(ApiError::Missing(
+            "case_not_found",
+            "No such case in this job.".into(),
+        ));
+    };
+    if status == "resolved" {
+        let case = case_row(&mut tx, &j, &id).await?;
+        tx.commit().await?;
+        return Ok(Json(case));
+    }
+    if status == "cancelled_offboard" {
+        return Err(ApiError::Conflict(
+            "case_already_closed",
+            "This case was cancelled offboard and cannot be closed here.".into(),
+        ));
+    }
+    let open_handover: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM agent_handover_items \
+          WHERE case_id = $1 AND state NOT IN ('resolved', 'returned_to_agent') \
+          LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if open_handover.is_some() {
+        return Err(ApiError::Conflict(
+            "case_has_open_handover",
+            "Resolve the open handover before closing the case.".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE agent_case SET status = 'resolved', outcome = 'closed_by_staff', \
+                resolved_at = now(), updated_at = now() \
+          WHERE job_id = $1 AND case_id = $2",
+    )
+    .bind(j.job_id)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO case_event (tenant_id, job_id, case_id, kind, body, by_sub) \
+         VALUES (app_current_tenant(), $1, $2, 'state', $3, $4)",
+    )
+    .bind(j.job_id)
+    .bind(&id)
+    .bind(json!({"status": "resolved", "note": "closed_by_staff", "outcome": "closed_by_staff"}))
+    .bind(&j.t.caller.sub)
+    .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new("case.close", "case", id.clone())
+            .job(&j.job_key)
+            .detail("outcome", "closed_by_staff"),
+    )
+    .await?;
+    let case = case_row(&mut tx, &j, &id).await?;
+    tx.commit().await?;
+    Ok(Json(case))
 }
 
 // ---- caseDetail -------------------------------------------------------------------------------------------------
