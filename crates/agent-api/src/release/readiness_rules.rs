@@ -124,43 +124,50 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
     area.ready = u32::try_from(ready).unwrap_or(u32::MAX);
     area.total = u32::try_from(n).unwrap_or(u32::MAX);
     area.status = if n == 0 {
-        AreaStatus::Todo
+        AreaStatus::NotApplicable
     } else if ready < n {
         AreaStatus::Warn
     } else {
         AreaStatus::Ok
     };
-    area.summary = if ready < n {
+    area.summary = if n == 0 {
+        "Nothing required — this template has no rule slots".to_string()
+    } else if ready < n {
         format!("Placeholder: {}", placeholders.join(", "))
-    } else if n > 0 {
-        "Every rule has a value".to_string()
     } else {
-        "The template has no rule slots yet".to_string()
+        "Every rule has a value".to_string()
     };
 
-    let rules_step = if !placeholders.is_empty() {
+    let rules_step = if n == 0 {
+        step(
+            job,
+            "rules",
+            ReadinessStatus::NotApplicable,
+            "Nothing required — this template has no rule slots",
+        )
+    } else if !placeholders.is_empty() {
         step(
             job,
             "rules",
             ReadinessStatus::Placeholder,
             format!("Placeholder: {} has no value yet", placeholders.join(", ")),
         )
-    } else if n > 0 {
+    } else {
         step(
             job,
             "rules",
             ReadinessStatus::Done,
             format!("{n} rules with values ({})", all.join(", ")),
         )
-    } else {
+    };
+    let dor_step = if n == 0 {
         step(
             job,
-            "rules",
-            ReadinessStatus::Todo,
-            "The job template has no rule slots yet",
+            "dor_rules",
+            ReadinessStatus::NotApplicable,
+            "Nothing required — this template has no rule slots",
         )
-    };
-    let dor_step = if !placeholders.is_empty() {
+    } else if !placeholders.is_empty() {
         step(
             job,
             "dor_rules",

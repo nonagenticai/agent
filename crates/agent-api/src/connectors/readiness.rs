@@ -9,7 +9,7 @@
 //! Owner ruling R5 (2026-10-21): routing is a HARD publish blocker. A job whose bundle uses at least one Production
 //! operation that does not run there is refused even when it has no route rows at all (Production would answer every
 //! such call `no_route`); a job that uses no operation (`requires.routes` empty) publishes.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -427,7 +427,7 @@ pub fn procedure_ops(procs: &[TemplateProcedure]) -> BTreeMap<String, Vec<String
 
 /// What the runtime answers for `op` over `routes` of `env` (`EffectiveRoutes`): the stored row (own variant, else
 /// `*`), else the R10 defaults (the built-ins, `case.create{handover|complaint}`), else not offered.
-fn runtime_target(routes: &[OperationRoute], env: Env, op: &str) -> ResolvedTarget {
+pub(crate) fn runtime_target(routes: &[OperationRoute], env: Env, op: &str) -> ResolvedTarget {
     let mine: Vec<OperationRoute> = routes
         .iter()
         .filter(|r| r.env == env.as_str())
@@ -526,9 +526,11 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
         places::design_routes(&mut *c, cx.reg, job, &design::DesignOf::Draft).await?
     };
     let row = routes_store::job_row(&mut *c, job.id).await?;
-    let base = routes_store::view_of(&mut *c, row, ExpectedCatalogue::default(), Vec::new())
-        .await?
-        .data;
+    let view =
+        routes_store::view_of(&mut *c, row, ExpectedCatalogue::default(), Vec::new()).await?;
+    let instances = view.instances;
+    let templates = view.templates;
+    let base = view.data;
     let href = job_path(key, "/operations");
     let split = |r: &str| {
         let (op, env) = split_route(r);
@@ -603,16 +605,6 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             testing.push(item);
         }
     }
-    if missing.is_empty() && testing.is_empty() && checked.is_empty() && draft.is_empty() {
-        // nothing required and nothing routed anywhere yet: the area and its steps stay "Not checked yet"
-        return Ok(Assessment {
-            area: area_shell(AreaKey::Routes, key),
-            blocking: missing,
-            testing,
-            go_live: Vec::new(),
-            steps: Vec::new(),
-        });
-    }
     let slots = |xs: &[MissingItem]| {
         xs.iter()
             .map(|m| m.slot.as_str())
@@ -620,35 +612,61 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             .join(", ")
     };
     let n = required.len();
+    let nothing_required = required.is_empty()
+        && cx.requires.test_routes.is_empty()
+        && missing.is_empty()
+        && testing.is_empty();
     let mut area = area_shell(AreaKey::Routes, key);
-    area.template_part = format!(
-        "{n} required operations in Production{}",
-        if testing.is_empty() {
-            ""
-        } else {
-            " (+ Test env for testing)"
-        }
-    );
+    area.template_part = if n == 0 {
+        "No required operations in Production".to_string()
+    } else {
+        format!(
+            "{n} required operations in Production{}",
+            if testing.is_empty() {
+                ""
+            } else {
+                " (+ Test env for testing)"
+            }
+        )
+    };
     area.ready = u32::try_from(n.saturating_sub(missing.len())).unwrap_or(u32::MAX);
     area.total = u32::try_from(n).unwrap_or(u32::MAX);
-    area.status = if !missing.is_empty() {
+    area.status = if nothing_required {
+        AreaStatus::NotApplicable
+    } else if !missing.is_empty() {
         AreaStatus::Gap
     } else if !testing.is_empty() {
         AreaStatus::Warn
     } else {
         AreaStatus::Ok
     };
-    area.summary = if !missing.is_empty() {
+    area.summary = if nothing_required {
+        "Nothing required — no operation needs a route".to_string()
+    } else if !missing.is_empty() {
         format!("Unrouted on prod: {}", slots(&missing))
     } else if !testing.is_empty() {
-        format!(
-            "Production routed \u{b7} Test env misses {} (blocks testing only)",
-            slots(&testing)
-        )
+        if n == 0 {
+            format!(
+                "Nothing required in Production \u{b7} Test env misses {} (blocks testing only)",
+                slots(&testing)
+            )
+        } else {
+            format!(
+                "Production routed \u{b7} Test env misses {} (blocks testing only)",
+                slots(&testing)
+            )
+        }
     } else {
         "Every required operation has a tested route".to_string()
     };
-    let routes_step = if !missing.is_empty() {
+    let routes_step = if nothing_required {
+        step(
+            key,
+            "routes",
+            ReadinessStatus::NotApplicable,
+            "Nothing required — no operation needs a route",
+        )
+    } else if !missing.is_empty() {
         step(
             key,
             "routes",
@@ -656,12 +674,17 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             format!("Unrouted on prod: {}", slots(&missing)),
         )
     } else if !testing.is_empty() {
+        let prefix = if n == 0 {
+            "Nothing required in Production"
+        } else {
+            "Production routed"
+        };
         step(
             key,
             "routes",
             ReadinessStatus::Done,
             format!(
-                "Production routed \u{b7} Test env: {} unrouted (blocks testing, not publishing)",
+                "{prefix} \u{b7} Test env: {} unrouted (blocks testing, not publishing)",
                 slots(&testing)
             ),
         )
@@ -673,7 +696,14 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
             "Every required operation has a tested route or a fallback",
         )
     };
-    let dor_step = if !missing.is_empty() {
+    let dor_step = if nothing_required {
+        step(
+            key,
+            "dor_routes",
+            ReadinessStatus::NotApplicable,
+            "Nothing required — no required operation in Production",
+        )
+    } else if !missing.is_empty() {
         step(
             key,
             "dor_routes",
@@ -685,24 +715,221 @@ async fn assess(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Assessm
                 .join("; "),
         )
     } else if !testing.is_empty() {
+        let prefix = if n == 0 {
+            "Nothing required in Production"
+        } else {
+            "All routed on prod"
+        };
         step(
             key,
             "dor_routes",
             ReadinessStatus::Done,
             format!(
-                "All routed on prod; Test env still misses {} (testing only)",
+                "{prefix}; Test env still misses {} (testing only)",
                 slots(&testing)
             ),
         )
     } else {
         step(key, "dor_routes", ReadinessStatus::Done, "All routed")
     };
+    let operations_step = if required.is_empty() {
+        step(
+            key,
+            "operations",
+            ReadinessStatus::NotApplicable,
+            "Nothing required — this job requires no operations",
+        )
+    } else {
+        let names: Vec<&str> = required.iter().map(|r| split_route(r).0).collect();
+        step(
+            key,
+            "operations",
+            ReadinessStatus::Done,
+            format!(
+                "{n} required operation{} in Production: {}",
+                if n == 1 { "" } else { "s" },
+                names.join(", ")
+            ),
+        )
+    };
+    // What the required Production routes say about the external systems they need: resolved instances,
+    // configured templates, mapping overrides, or the instance/route problem that stops the step being done.
+    let mut routed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut problems: Vec<(ReadinessStatus, String)> = Vec::new();
+    for slot in &required {
+        let (op, _) = split_route(slot);
+        let cell = route_cell(&base, &checked, slot);
+        match cell.as_ref().and_then(|c| c.target.as_ref()) {
+            Some(RouteTarget::Instance { instance_id, .. }) => {
+                let Some(inst) = instances.iter().find(|i| i.id == *instance_id) else {
+                    problems.push((
+                        ReadinessStatus::Missing,
+                        format!("Missing instance {instance_id} for {op}"),
+                    ));
+                    continue;
+                };
+                if inst.status == "auth_failed"
+                    || inst.status == "invalid_target"
+                    || cell.as_ref().is_some_and(|c| c.state == "failing")
+                {
+                    let why = cell
+                        .as_ref()
+                        .map(|c| c.why.as_str())
+                        .filter(|w| !w.is_empty())
+                        .unwrap_or("the instance fails every call");
+                    problems.push((
+                        ReadinessStatus::Missing,
+                        format!("Instance {instance_id} is failing for {op}: {why}"),
+                    ));
+                    continue;
+                }
+                if inst.stub || cell.as_ref().is_some_and(|c| c.state == "stub") {
+                    problems.push((
+                        ReadinessStatus::Todo,
+                        format!(
+                            "Instance {instance_id} is a stub for {op} (stubs never count as ready)"
+                        ),
+                    ));
+                    continue;
+                }
+                routed
+                    .entry(instance_id.clone())
+                    .or_default()
+                    .push(op.to_string());
+            }
+            Some(RouteTarget::NotOffered) => {
+                problems.push((
+                    ReadinessStatus::Todo,
+                    format!("Required operation {op} is switched off (not offered)"),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                let default = runtime_target(&checked, Env::Prod, op);
+                if matches!(
+                    default,
+                    ResolvedTarget::NotOffered | ResolvedTarget::Instance { .. }
+                ) {
+                    problems.push((
+                        ReadinessStatus::Todo,
+                        format!("No system configured for required operation {op}"),
+                    ));
+                }
+            }
+        }
+    }
+    let mut systems: BTreeSet<String> = BTreeSet::new();
+    let mut template_mappings = 0usize;
+    for (id, ops) in &routed {
+        if let Some(inst) = instances.iter().find(|i| i.id == *id) {
+            systems.insert(format!("{}@{}", inst.template_key, inst.template_version));
+        }
+        match templates.get(id) {
+            Some(tpl) => {
+                for op in ops {
+                    let want = parse_op_key(op);
+                    for top in &tpl.ops {
+                        let variant_ok = top.variant.is_empty()
+                            || top.variant == "*"
+                            || want.variant == "*"
+                            || top.variant == want.variant;
+                        if top.object == want.object && top.verb == want.verb && variant_ok {
+                            template_mappings += top.field_map.len();
+                        }
+                    }
+                }
+            }
+            None => problems.push((
+                ReadinessStatus::Missing,
+                format!("Instance {id} has no pinned template"),
+            )),
+        }
+    }
+    let (systems_step, instances_step, mapping_step) = if routed.is_empty() && problems.is_empty() {
+        let detail = "Nothing required — no external systems are needed";
+        (
+            step(key, "systems", ReadinessStatus::NotApplicable, detail),
+            step(key, "instances", ReadinessStatus::NotApplicable, detail),
+            step(key, "mapping", ReadinessStatus::NotApplicable, detail),
+        )
+    } else if !problems.is_empty() {
+        let status = if problems.iter().any(|(s, _)| *s == ReadinessStatus::Missing) {
+            ReadinessStatus::Missing
+        } else {
+            ReadinessStatus::Todo
+        };
+        let detail = problems
+            .iter()
+            .map(|(_, d)| d.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        (
+            step(key, "systems", status, detail.clone()),
+            step(key, "instances", status, detail.clone()),
+            step(key, "mapping", status, detail),
+        )
+    } else {
+        let system_list = systems.iter().cloned().collect::<Vec<_>>().join(", ");
+        let instance_list = routed.keys().cloned().collect::<Vec<_>>().join(", ");
+        let overrides =
+            design::values_of_kind(&mut *c, cx.reg, job, &cx.design, "mapping_override")
+                .await?
+                .iter()
+                .filter(|r| {
+                    r.snap.is_some()
+                        && r.r#ref
+                            .get("instance")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| routed.contains_key(id))
+                })
+                .count();
+        (
+            step(
+                key,
+                "systems",
+                ReadinessStatus::Done,
+                format!(
+                    "{} system{} selected: {system_list}",
+                    systems.len(),
+                    if systems.len() == 1 { "" } else { "s" }
+                ),
+            ),
+            step(
+                key,
+                "instances",
+                ReadinessStatus::Done,
+                format!(
+                    "{} instance{} configured: {instance_list}",
+                    routed.len(),
+                    if routed.len() == 1 { "" } else { "s" }
+                ),
+            ),
+            step(
+                key,
+                "mapping",
+                ReadinessStatus::Done,
+                format!(
+                    "{template_mappings} template mapping{} in use · {overrides} override{}",
+                    if template_mappings == 1 { "" } else { "s" },
+                    if overrides == 1 { "" } else { "s" }
+                ),
+            ),
+        )
+    };
+    let steps = vec![
+        routes_step,
+        dor_step,
+        operations_step,
+        systems_step,
+        instances_step,
+        mapping_step,
+    ];
     Ok(Assessment {
         area,
         blocking: missing,
         testing,
         go_live: Vec::new(),
-        steps: vec![routes_step, dor_step],
+        steps,
     })
 }
 

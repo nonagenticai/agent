@@ -1,5 +1,6 @@
 <script lang="ts" module>
-	export type StepStatus = 'done' | 'current' | 'todo' | 'missing' | 'placeholder' | 'blocked';
+	export type StepStatus =
+		'done' | 'current' | 'todo' | 'missing' | 'placeholder' | 'blocked' | 'not_applicable';
 	export interface Step {
 		key: string;
 		label: string;
@@ -16,6 +17,7 @@
 		missing: ['Missing', 'err'],
 		placeholder: ['Placeholder', 'warn'],
 		blocked: ['Blocked', 'err'],
+		not_applicable: ['Not applicable', 'muted'],
 	};
 </script>
 

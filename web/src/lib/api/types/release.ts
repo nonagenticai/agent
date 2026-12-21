@@ -467,7 +467,8 @@ export interface RefineResult {
 
 // ---- readiness (J3) and business rules (J9) ---------------------------------------------------------------------
 
-export type ReadinessStatus = 'done' | 'current' | 'todo' | 'missing' | 'placeholder' | 'blocked';
+export type ReadinessStatus =
+	'done' | 'current' | 'todo' | 'missing' | 'placeholder' | 'blocked' | 'not_applicable';
 
 export interface ReadinessStep {
 	key: string;
@@ -672,7 +673,7 @@ export interface ReadinessArea {
 	tenant_part: string;
 	ready: number;
 	total: number;
-	status: 'ok' | 'gap' | 'warn' | 'todo';
+	status: 'ok' | 'gap' | 'warn' | 'todo' | 'not_applicable';
 	summary: string;
 	enforced_from: 'M1' | 'M4';
 	/** Page id + label where it is fixed (`J6 Operations & routes`). */
