@@ -199,6 +199,10 @@ impl Inner {
             );
             if status == axum::http::StatusCode::NOT_FOUND {
                 BackendError::NotConfigured("the job has no provider".into())
+            } else if code == "unconfigured" {
+                BackendError::Unconfigured(e.to_string())
+            } else if code == "token_required" {
+                BackendError::TokenRequired(e.to_string())
             } else {
                 BackendError::Unavailable("the job's provider could not be read".into())
             }

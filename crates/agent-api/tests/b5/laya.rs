@@ -147,9 +147,18 @@ async fn malformed(
     (StatusCode::OK, format!("{{\"answers\": [{TOKEN}"))
 }
 
+/// A benign OpenAI-compatible chat-completions answer for the tenant's `llm_small` row in a probe fixture.
+async fn chat(axum::Json(_b): axum::Json<Value>) -> axum::Json<Value> {
+    axum::Json(json!({
+        "choices": [{"message": {"role": "assistant", "content": "{\"context_space\": null, \"slots\": {}}"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    }))
+}
+
 pub async fn fake() -> Fake {
     let seen = Seen::default();
     let app = Router::new()
+        .route("/chat/v1/chat/completions", post(chat))
         .route("/ok/v1/systemone", post(ok))
         .route("/bool/v1/systemone", post(as_bool))
         .route("/slow/v1/systemone", post(slow))

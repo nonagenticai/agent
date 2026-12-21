@@ -1761,9 +1761,9 @@ mod tests {
         let body = json!({});
         let e = validate_write("strata_rag", None, &body).unwrap_err();
         assert_eq!(e.code, "missing_required_field");
-        let body = json!({"destination_url": "https://rag.internal"});
+        let body = json!({"destination_url": "https://rag.example"});
         let ok = validate_write("strata_rag", None, &body).unwrap();
-        assert_eq!(ok.destination_url.as_deref(), Some("https://rag.internal"));
+        assert_eq!(ok.destination_url.as_deref(), Some("https://rag.example"));
     }
 
     #[test]

@@ -82,6 +82,7 @@ async fn setup_laya(mode: &str) -> Fx {
     let e = common::env_with(common::services::with_keys).await;
     let f = crate::b5::support::new_job_for(&e, tenant).await;
     common::services::decision_model(&e, tenant, &url, "jev-latest", TOKEN).await;
+    common::services::llm_small(&e, tenant, &format!("{}/chat", fk.base), "m", "sk-llm-test").await;
     fixture(e, f, Some(fk)).await
 }
 
