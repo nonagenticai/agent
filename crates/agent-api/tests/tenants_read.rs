@@ -417,6 +417,39 @@ async fn licence_never_returns_the_token() {
 }
 
 #[tokio::test]
+async fn licence_read_reports_the_stored_verdict_kid() {
+    let e = common::env().await;
+    let a = Uuid::new_v4();
+    insert_tenant(&e.owner, a, "Alpha").await;
+    sqlx::query(
+        "UPDATE tenants SET licence_id = 'lic-tenant-kid', \
+                licence_token_encrypted = 'v2:v1:c2VhbGVk' WHERE id = $1",
+    )
+    .bind(a)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tenant_licence_verdict \
+            (tenant_id, status, reason, licence_id, plan, kid, platform_owned, checked_at) \
+         VALUES ($1, 'active', NULL, 'lic-tenant-kid', 'byo', 'v1', false, now())",
+    )
+    .bind(a)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, body) = send(
+        &e.app,
+        get(&format!("/api/tenants/{a}/licence"), Some(&super_admin())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["licence"]["kid"], "v1", "{body}");
+    assert_eq!(body["verdict"]["kid"], "v1", "{body}");
+    assert_eq!(body["verdict"]["status"], "active", "{body}");
+}
+
+#[tokio::test]
 async fn footprint_history_filters_lifecycle_actions() {
     let e = common::env().await;
     let a = Uuid::new_v4();

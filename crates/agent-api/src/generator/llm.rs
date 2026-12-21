@@ -334,7 +334,11 @@ pub fn platform_funding(base_url: &str) -> &'static str {
             std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.octets()[0] == 100,
             std::net::IpAddr::V6(v) => v.is_loopback(),
         });
-    if host.ends_with(".internal") || host == "localhost" || private_ip {
+    if host.ends_with(".internal")
+        || host.ends_with(".svc.cluster.local")
+        || host == "localhost"
+        || private_ip
+    {
         "local_gpu"
     } else {
         "platform_external"
@@ -656,6 +660,10 @@ mod tests {
             "local_gpu"
         );
         assert_eq!(platform_funding("http://100.64.0.9:8001/v1"), "local_gpu");
+        assert_eq!(
+            platform_funding("http://inference-router.inference-router.svc.cluster.local:8150/api"),
+            "local_gpu"
+        );
         assert_eq!(
             platform_funding("https://api.openai.com/v1"),
             "platform_external"

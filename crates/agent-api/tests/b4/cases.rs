@@ -486,3 +486,63 @@ async fn gate_event_projects_verdicts_from_the_gate_log() {
     assert_eq!(detail["envelope"]["gates"][0]["keys"][0], "B1");
     assert_eq!(detail["envelope"]["gates"][0]["verdict"], "handover");
 }
+
+#[tokio::test]
+async fn support_manager_closes_a_case_and_open_handover_blocks_it() {
+    let c = conv::setup().await;
+    cases(&c, 2).await;
+    let (s, b) = c
+        .call(
+            "POST",
+            "/api/jobs/j1/cases/CS-1/close",
+            "u-agent",
+            json!({}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, b) = c
+        .call("POST", "/api/jobs/j1/cases/CS-1/close", "u-mgr", json!({}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "resolved", "{b}");
+    assert_eq!(b["outcome"], "closed_by_staff", "{b}");
+    // idempotent
+    let (s, b) = c
+        .call("POST", "/api/jobs/j1/cases/CS-1/close", "u-mgr", json!({}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        c.texts("SELECT kind FROM case_event WHERE case_id = 'CS-1' AND kind = 'state'")
+            .await,
+        ["state"]
+    );
+    assert_eq!(
+        c.texts("SELECT outcome FROM agent_case WHERE case_id = 'CS-1'")
+            .await,
+        ["closed_by_staff"]
+    );
+    assert_eq!(
+        c.texts("SELECT count(*)::text FROM audit_event WHERE action = 'case.close'")
+            .await,
+        ["1"]
+    );
+    // an open handover blocks the close (manual handover on CS-2)
+    let (s, b) = hand_over(&c, "CS-2", "customer_asked").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = c
+        .call("POST", "/api/jobs/j1/cases/CS-2/close", "u-mgr", json!({}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "case_has_open_handover"),
+        "{b}"
+    );
+    let (s, b) = c
+        .call("POST", "/api/jobs/j1/cases/CS-9/close", "u-mgr", json!({}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::NOT_FOUND, "case_not_found"),
+        "{b}"
+    );
+}
