@@ -481,11 +481,11 @@ fn merge_steps(
                 .find(|s| s.key == *key)
                 .cloned()
                 .unwrap_or_else(|| {
-                    if checked.requires.routes.is_empty() && checked.requires.test_routes.is_empty()
+                    if checked.requires.routes.is_empty()
+                        && checked.requires.test_routes.is_empty()
+                        && let Some(detail) = nothing_required_detail(key)
                     {
-                        if let Some(detail) = nothing_required_detail(key) {
-                            return step(job, key, ReadinessStatus::NotApplicable, detail);
-                        }
+                        return step(job, key, ReadinessStatus::NotApplicable, detail);
                     }
                     step(job, key, ReadinessStatus::Todo, NOT_CHECKED)
                 }),
