@@ -43,6 +43,15 @@ pub async fn platform_run(c: &mut PgConnection, id: i64) -> ApiResult<RunRow> {
     Ok(run)
 }
 
+/// A tenant run of `j` without the open check: detail reads stay available for packaged/abandoned runs.
+pub async fn tenant_run_read(c: &mut PgConnection, j: &JobCtx, id: i64) -> ApiResult<RunRow> {
+    let run = store::run(c, id).await?;
+    if run.scope != "tenant" || run.tenant_id != j.t.tenant || run.job_id != Some(j.job_id) {
+        return Err(store::run_not_found(&id.to_string()));
+    }
+    Ok(run)
+}
+
 pub async fn tenant_run(c: &mut PgConnection, j: &JobCtx, id: i64) -> ApiResult<RunRow> {
     let run = store::lock_run(c, id).await?;
     if run.scope != "tenant" || run.tenant_id != j.t.tenant || run.job_id != Some(j.job_id) {

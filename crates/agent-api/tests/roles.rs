@@ -563,6 +563,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "operator",
     ),
     ("DELETE", "/api/jobs/{job}/dead-letters/{id}", "operator"),
+    // Conversation export outbox: operator replay of a failed row
+    (
+        "POST",
+        "/api/jobs/{job}/conversation-export/outbox/{id}/replay",
+        "operator",
+    ),
     // B4 T16: saveHandoverPolicy, handoverFeedback, draftHandoverProposal (handoverFeedback: any staff role that works
     // a conversation since SW T4, see ANY_OF; an observer is refused with support_agent)
     ("PUT", "/api/jobs/{job}/handover/policy", "support_manager"),
@@ -777,6 +783,11 @@ const R1_B1: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/api/jobs/{job}/generator/runs/{id}/package",
+        "job_designer",
+    ),
+    (
+        "POST",
+        "/api/jobs/{job}/generator/runs/{id}/abandon",
         "job_designer",
     ),
     (

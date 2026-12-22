@@ -1400,6 +1400,7 @@ async fn tenant_step_without_job_designer_403_missing_role() {
         ("PUT", "/stages/purchase", json!({"out_of_scope": true})),
         ("POST", "/advance", json!(null)),
         ("POST", "/package", json!(null)),
+        ("POST", "/abandon", json!(null)),
     ] {
         let (s, b) = call(&x, m, &tpath(&x, id, tail), &op, body).await;
         assert_eq!(
@@ -2126,4 +2127,45 @@ async fn platform_start_requires_a_registered_platform_tenant() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     assert_eq!(code(&b), "tenant_not_found", "{b}");
+}
+
+#[tokio::test]
+async fn tenant_abandon_closes_an_open_run_audits_and_later_mutations_are_409() {
+    let x = setup().await;
+    let id = tenant_run(&x, x.f.tenant, x.f.job.job_id, &x.f.job.job_key).await;
+    let (s, b) = call(&x, "POST", &tpath(&x, id, "/abandon"), &jd(), json!(null)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "abandoned", "{b}");
+    // the abandoned run stays readable
+    let (s, d) = send(&x.e.app, get(&tpath(&x, id, ""), Some(&jd()))).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["status"], "abandoned", "{d}");
+    // later mutations answer 409 run_abandoned
+    for (m, tail, body) in [
+        ("POST", "/advance", json!(null)),
+        ("POST", "/package", json!(null)),
+        ("POST", "/abandon", json!(null)),
+        ("POST", "/draft", json!({})),
+        ("POST", "/items/x/decision", json!({"decision": "accepted"})),
+        ("PUT", "/stages/purchase", json!({"out_of_scope": true})),
+    ] {
+        let (s, b) = call(&x, m, &tpath(&x, id, tail), &jd(), body).await;
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::CONFLICT, "run_abandoned"),
+            "{tail}: {b}"
+        );
+    }
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE tenant_id = $1 AND action = 'generator.abandon'",
+    )
+    .bind(x.f.tenant)
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "abandon is tenant-audited once");
+    let op = person("u-op", &[]);
+    let (s, b) = call(&x, "POST", &tpath(&x, id, "/abandon"), &op, json!(null)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["error"]["missing_role"], "job_designer", "{b}");
 }

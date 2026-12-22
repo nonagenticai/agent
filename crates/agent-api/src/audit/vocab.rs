@@ -56,24 +56,26 @@ pub const TENANT: &[&str] = &[
     "conversation.take",    // SW T2 (item_id, assignee)
     "conversation_attachment.download_staff", // SW-9 (attachment id, media_type, byte_size; never the name)
     "conversation_attachment.upload", // SW-9 (attachment id or direction, media_type, byte_size; never content or names)
-    "dead_letter.discard",            // B4 T14 (discardDeadLetter: env)
-    "dead_letter.replay",             // B4 T14 (replayDeadLetter: env, stream, new_entry_id)
-    "discovery.import_delete",        // B8
-    "discovery.import_upload",        // B8
-    "discovery.proposal_accept",      // B8
-    "discovery.proposal_reject",      // B8
-    "discovery.shadow_start",         // B8
-    "discovery.shadow_stop",          // B8
-    "discovery.weight_set",           // B8
-    "erp.entry.delete", // 0299 (platform ERP management: collection, env; never values)
-    "erp.entry.upsert", // 0299 (platform ERP management: collection, env; never values)
-    "erp.install",      // 0299 (the tenant's platform-erp system)
-    "eval_question.create", // B3 T9 (D72)
-    "eval_question.delete", // B3 T9
-    "eval_question.import", // B3 T9
-    "eval_question.update", // B3 T9
-    "eval_run.start",   // B3 T9
+    "conversation_export.replay", // failed conversation_export_outbox row returned to pending (ids, attempts)
+    "dead_letter.discard",        // B4 T14 (discardDeadLetter: env)
+    "dead_letter.replay",         // B4 T14 (replayDeadLetter: env, stream, new_entry_id)
+    "discovery.import_delete",    // B8
+    "discovery.import_upload",    // B8
+    "discovery.proposal_accept",  // B8
+    "discovery.proposal_reject",  // B8
+    "discovery.shadow_start",     // B8
+    "discovery.shadow_stop",      // B8
+    "discovery.weight_set",       // B8
+    "erp.entry.delete",           // 0299 (platform ERP management: collection, env; never values)
+    "erp.entry.upsert",           // 0299 (platform ERP management: collection, env; never values)
+    "erp.install",                // 0299 (the tenant's platform-erp system)
+    "eval_question.create",       // B3 T9 (D72)
+    "eval_question.delete",       // B3 T9
+    "eval_question.import",       // B3 T9
+    "eval_question.update",       // B3 T9
+    "eval_run.start",             // B3 T9
     "execute", // B4 operation calls (one row per request; listed by B1 for the dedupe index)
+    "generator.abandon", // B8 tenant generator run abandon
     "generator.advance",
     "generator.evidence_upload",
     "generator.item_decide",
