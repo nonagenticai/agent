@@ -290,7 +290,7 @@ async fn get_licence(
            FROM tenant_app_licence WHERE tenant_id = $1 ORDER BY app_key",
     )
     .bind(tenant)
-    .fetch_all(&mut tx)
+    .fetch_all(&mut *tx)
     .await?;
     let app_licences: Vec<Value> = rows
         .iter()

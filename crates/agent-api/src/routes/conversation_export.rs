@@ -84,7 +84,7 @@ async fn list_outbox(
         "SELECT {COLUMNS} FROM conversation_export_outbox WHERE job_id = $1 ORDER BY id DESC LIMIT 200"
     )))
     .bind(j.job_id)
-    .fetch_all(&mut tx)
+    .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(Json(json!({
@@ -108,7 +108,7 @@ async fn replay(
     )))
     .bind(id)
     .bind(j.job_id)
-    .fetch_optional(&mut tx)
+    .fetch_optional(&mut *tx)
     .await?;
     let row = row.ok_or_else(row_not_found)?;
     if row.state != "failed" {
@@ -127,7 +127,7 @@ async fn replay(
     )
     .bind(id)
     .bind(j.job_id)
-    .execute(&mut tx)
+    .execute(&mut *tx)
     .await?;
     audit::record(
         &mut tx,
@@ -148,7 +148,7 @@ async fn replay(
     )))
     .bind(id)
     .bind(j.job_id)
-    .fetch_one(&mut tx)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(Json(row.view()))

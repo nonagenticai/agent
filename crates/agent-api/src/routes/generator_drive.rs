@@ -567,7 +567,7 @@ async fn tenant_abandon(
     let run = drive::tenant_run(&mut tx, &j, id).await?;
     sqlx::query("UPDATE generator_run SET status = 'abandoned', updated_at = now() WHERE id = $1")
         .bind(id)
-        .execute(&mut tx)
+        .execute(&mut *tx)
         .await?;
     drive::event(
         &mut tx,
