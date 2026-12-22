@@ -1126,6 +1126,25 @@ fn rag(
             ok(200, json!({"items": items, "next": null}))
         }
         ("POST", ["api", "stores", id, "documents"]) => ingest_json(g, tenant, id, &b),
+        ("GET", ["api", "documents", id]) => {
+            let Some((_, d)) = g
+                .documents
+                .iter()
+                .find(|(t, d)| *t == tenant && d["id"].as_str() == Some(*id))
+            else {
+                return err(404, "not_found", &format!("not found: document {id}"));
+            };
+            let passages = d.get("passages").cloned().unwrap_or_else(|| json!([]));
+            ok(
+                200,
+                json!({
+                    "id": d["id"], "store_id": d["store_id"], "source": d["source"],
+                    "title": d["title"], "token_count": d["token_count"],
+                    "chunk_count": d["chunk_count"], "truncated": false,
+                    "passages": passages,
+                }),
+            )
+        }
         ("DELETE", ["api", "documents", id]) => {
             let before = g.documents.len();
             g.documents

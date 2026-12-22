@@ -8,9 +8,9 @@
 //!
 //! This company offers signed-out Sessions only (`auth.disabled`), so the token endpoint refuses
 //! every refresh with `invalid_grant` and revocation always succeeds (RFC 7009) — there is no
-//! refreshable credential to revoke. Conversations (§8), tasks and feedback (§9) build on
-//! [`session::authenticate_session`] and are the next unit; the documents here already name their
-//! endpoints so a Personal Agent can discover them.
+//! refreshable credential to revoke. Conversations (§8), tasks and feedback (§9) are implemented
+//! in [`conversations`] and [`tasks`] over [`session::authenticate_session`]; the documents here
+//! name their endpoints so a Personal Agent can discover them.
 use std::collections::HashSet;
 use std::net::SocketAddr;
 

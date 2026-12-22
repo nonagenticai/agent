@@ -180,6 +180,7 @@ describe('live-client guard', () => {
 			'chatProfile',
 			'checkUnknownOutcome',
 			'claimStuck',
+			'closeCase',
 			'deadLetters',
 			'discardDeadLetter',
 			'handOverCase',

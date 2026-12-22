@@ -33,7 +33,7 @@ the routes write the revisions, audit rows, hashes and tags the model relies on.
   | tenant | tenant UUID | job(s) |
   |---|---|---|
   | nonagentic.ai | `01a27d3f-14d0-7071-9340-623d880bb12a` | `website_chat` |
-  | NonAgentic (legacy dev) | `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` | `website_chat`, `website_chat_validator` |
+  | NonAgentic (legacy, archived) | `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` | archived: `website_chat`, `website_chat_validator` |
 
   `raisemytickets.com` and `merqi.nl` run `website_chat` on `job/rmt_web_agent` + `industry_dept/it_services/rmt_web`
   and `job/merqi_web_agent` + `industry_dept/it_services/merqi_web`; they are separate templates and are not changed
@@ -277,9 +277,11 @@ For each tenant whose job pins `job/website_chat_agent` (§ Scope):
      -d '{"enabled": true}'
    ```
 
-   Measured live 2026-12-21 the three jobs (`website_chat` on nonagentic.ai, `website_chat` and
-   `website_chat_validator` on the dev tenant) already hold `enabled = t`; always verify on the day.
-   `scripts/platform-image-generate.sh --release` performs this check/enable before cutting.
+   Measured live 2026-12-21 the site website jobs (`website_chat` on nonagentic.ai; the legacy
+   NonAgentic tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` and its `website_chat` /
+   `website_chat_validator` jobs are archived and not a release target) hold `enabled = t`; always
+   verify on the day. `scripts/platform-image-generate.sh --release` performs this check/enable
+   before cutting.
 
 1. Read the current selection timestamp (required by the cut's optimistic check):
 
@@ -320,14 +322,12 @@ For each tenant whose job pins `job/website_chat_agent` (§ Scope):
 
 `scripts/platform-image-generate.sh --release <tenant-uuid>:website_chat` performs step 0 plus steps 1–3, retries a
 cut that failed with `error.code: "nothing_to_adopt"` once without `adopt_pins`, and prints the job's resulting
-template, current release and pins. For the legacy dev tenant also release `website_chat_validator` if it should stay
-current:
+template, current release and pins (the legacy NonAgentic tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` and its
+`website_chat`/`website_chat_validator` jobs are archived and are never released):
 
 ```bash
 scripts/platform-image-generate.sh \
-  --release 01a27d3f-14d0-7071-9340-623d880bb12a:website_chat \
-  --release abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441:website_chat \
-  --release abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441:website_chat_validator
+  --release 01a27d3f-14d0-7071-9340-623d880bb12a:website_chat
 ```
 
 ## 5. Verify

@@ -27,7 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor, PlatformEvent};
@@ -140,7 +140,11 @@ async fn list_tenants(
         }
         return Ok(Json(Value::Array(out)));
     }
-    let items = rows.iter().map(|r| r.registry_json(plan(&st))).collect();
+    let verdicts = readmodel::tenant::stored_verdicts(&st.db).await?;
+    let items = rows
+        .iter()
+        .map(|r| r.registry_json_with(plan(&st), verdicts.get(&r.t.id)))
+        .collect();
     Ok(Json(paged(items, None)))
 }
 
@@ -283,6 +287,28 @@ async fn get_licence(
     let tenant = tenant_id(&p.tenant_id)?;
     let (mut tx, row) = scoped(&st, tenant).await?;
     let stored = crate::licensing::verdict::read(&mut tx, tenant).await?;
+    // The tenant's per-app licence status rows (inference-router, strata-rag, strata-ingest): ids and the last
+    // provisioning/smoke error so an operator sees why an app licence is missing (never a token; none is stored).
+    let rows = sqlx::query(
+        "SELECT app_key, licence_id, token_id, provisioned_at, last_smoke_at, last_error \
+           FROM tenant_app_licence WHERE tenant_id = $1 ORDER BY app_key",
+    )
+    .bind(tenant)
+    .fetch_all(&mut *tx)
+    .await?;
+    let app_licences: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "app_key": r.get::<String, _>("app_key"),
+                "licence_id": r.get::<Option<String>, _>("licence_id"),
+                "token_id": r.get::<Option<String>, _>("token_id"),
+                "provisioned_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("provisioned_at"),
+                "last_smoke_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_smoke_at"),
+                "last_error": r.get::<Option<String>, _>("last_error"),
+            })
+        })
+        .collect();
     tx.commit().await?;
     let tenant_plan = plan(&st);
     let mut licence = readmodel::tenant::tenant_licence(&row, tenant_plan);
@@ -322,6 +348,7 @@ async fn get_licence(
     Ok(Json(json!({
         "licence": licence,
         "verdict": verdict,
+        "app_licences": app_licences,
     })))
 }
 
@@ -385,7 +412,13 @@ async fn get_footprint(
         .await?
         .ok_or_else(|| tenant_not_found(tenant))?;
     Ok(Json(
-        platform::footprint(&st.db, &row, readmodel::agent_status::bus_up(&st).await).await?,
+        platform::footprint(
+            &st.db,
+            &row,
+            readmodel::agent_status::bus_up(&st).await,
+            st.bundle_minter.bundle(),
+        )
+        .await?,
     ))
 }
 
@@ -393,9 +426,14 @@ async fn get_footprint(
 
 /// The `Tenant` answer of `tenant`, read now.
 async fn tenant_answer(st: &AppState, tenant: Uuid) -> ApiResult<Value> {
-    let (tx, row) = scoped(st, tenant).await?;
+    let (mut tx, row) = scoped(st, tenant).await?;
+    let stored = crate::licensing::verdict::read(&mut tx, tenant).await?;
     tx.commit().await?;
-    Ok(readmodel::tenant::tenant_json(&row, plan(st)))
+    Ok(readmodel::tenant::tenant_json_with(
+        &row,
+        plan(st),
+        stored.as_ref(),
+    ))
 }
 
 /// A lower-cased email address, else 422 `invalid_email`.
@@ -465,13 +503,16 @@ async fn create(
     )
     .await?;
     let (mut tx, row) = scoped(&st, created.tenant).await?;
+    let stored = crate::licensing::verdict::read(&mut tx, created.tenant).await?;
     let provisioning = platform_rows(&mut tx, 50).await?;
     tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "tenant": readmodel::tenant::tenant_json(&row, plan(&st)),
-            "licence": created.licence_id.map(|id| json!({"id": id, "kid": null})),
+            "tenant": readmodel::tenant::tenant_json_with(&row, plan(&st), stored.as_ref()),
+            "licence": created
+                .licence_id
+                .map(|id| json!({"id": id, "kid": stored.as_ref().and_then(|v| v.kid.as_deref())})),
             "provisioning": provisioning,
             "invited": created.invited,
         })),
@@ -534,13 +575,19 @@ async fn import(
     };
     let mut tx = begin_scoped(&st.db, id).await?;
     let exists = readmodel::tenant::read(&mut tx, id).await?;
+    let stored = if exists.is_some() {
+        crate::licensing::verdict::read(&mut tx, id).await?
+    } else {
+        None
+    };
     tx.commit().await?;
     if let Some(row) = exists {
         return Ok((
             StatusCode::OK,
-            Json(
-                json!({"tenant": readmodel::tenant::tenant_json(&row, plan(&st)), "imported": false}),
-            ),
+            Json(json!({
+                "tenant": readmodel::tenant::tenant_json_with(&row, plan(&st), stored.as_ref()),
+                "imported": false,
+            })),
         ));
     }
     let created = lifecycle::create_tenant(

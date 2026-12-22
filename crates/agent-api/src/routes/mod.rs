@@ -11,6 +11,7 @@ pub mod bus_flow;
 pub mod cases;
 pub mod chat;
 pub mod chat_profile;
+pub mod conversation_export;
 pub mod customer_context;
 pub mod discovery;
 pub mod generator;
@@ -119,6 +120,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(crate::party::routes::routes())
         .merge(crate::iam::routes::routes())
         .merge(cases::routes())
+        .merge(conversation_export::routes())
         .merge(agents::routes())
         .merge(streams::routes())
         .merge(bus_flow::routes())

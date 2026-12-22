@@ -58,6 +58,12 @@ export interface McpToolInfo {
 }
 
 export interface McpToolList {
+	/** `server_catalog`: the MCP server's catalog for the tenant (every tool it offers), NOT the job's own operations. */
+	scope: 'server_catalog';
+	/** The job whose tenancy authorised the read. */
+	job: string;
 	tools: McpToolInfo[];
 	available: boolean;
+	/** Why the catalog could not be read (`available: false`). */
+	reason?: string;
 }

@@ -378,7 +378,7 @@ async fn attention(e: &TestEnv, t: Uuid) -> Vec<Value> {
         .await
         .unwrap()
         .unwrap();
-    let items = agent_api::readmodel::home::attention(&mut tx, &row, 3600)
+    let items = agent_api::readmodel::home::attention(&mut tx, &e.state, &row, 3600)
         .await
         .unwrap();
     tx.commit().await.unwrap();

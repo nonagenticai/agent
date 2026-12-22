@@ -111,6 +111,10 @@ pub struct Mock {
     pub ensure_calls: Vec<(String, String, Value)>,
     /// The ensure status (0 = 200). 403 models a caller without the `bundle-provisioner` role.
     pub ensure_status: u16,
+    /// The `detail.error` of a non-2xx ensure (`bundle_not_ensurable_by_caller` when empty).
+    pub ensure_error: Option<String>,
+    /// How long a bundle ensure waits before answering (a slow or timed-out ensure).
+    pub ensure_delay_ms: u64,
     /// Apps the ensure answers as `refused` (app, reason).
     pub ensure_refused: Vec<(String, String)>,
 }
@@ -459,8 +463,15 @@ async fn ensure_bundle(
     Path((id, key)): Path<(String, String)>,
     Json(b): Json<Value>,
 ) -> Response {
-    let mut g = lock(&m);
-    g.ensure_calls.push((id.clone(), key.clone(), b));
+    let delay = {
+        let mut g = lock(&m);
+        g.ensure_calls.push((id.clone(), key.clone(), b));
+        g.ensure_delay_ms
+    };
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+    let g = lock(&m);
     match g.ensure_status {
         0 | 200 => Json(json!({
             "tenant_id": id,
@@ -470,11 +481,17 @@ async fn ensure_bundle(
             "refused": g.ensure_refused.iter().map(|(a, r)| json!({"app": a, "reason": r})).collect::<Vec<_>>(),
         }))
         .into_response(),
-        s => (
-            StatusCode::from_u16(s).unwrap(),
-            Json(json!({"detail": {"error": "bundle_not_ensurable_by_caller"}})),
-        )
-            .into_response(),
+        s => {
+            let error = g
+                .ensure_error
+                .clone()
+                .unwrap_or_else(|| "bundle_not_ensurable_by_caller".into());
+            (
+                StatusCode::from_u16(s).unwrap(),
+                Json(json!({"detail": {"error": error}})),
+            )
+                .into_response()
+        }
     }
 }
 

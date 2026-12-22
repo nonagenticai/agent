@@ -754,6 +754,9 @@ pub struct LicensesAdminConfig {
     pub plan_code: String,
     /// `LICENSE_SUBJECT_REALM` (default `portal`): the realm the holder lives in.
     pub subject_realm: String,
+    /// `LICENSES_ADMIN_ENSURE_TIMEOUT_MS` (default 30000, 100 to 120000): the per-request timeout of a bundle
+    /// ensure, which creates the closure apps' dependency licences and can take longer than the shared 10 s.
+    pub ensure_timeout: std::time::Duration,
 }
 
 /// What tenant admin and the signup approval share (B1 T4): the portal-realm admin SA, the licences admin SA,
@@ -1229,6 +1232,7 @@ fn inert_identity() -> IdentityConfig {
             app_key: "agent".into(),
             plan_code: "byo".into(),
             subject_realm: "portal".into(),
+            ensure_timeout: std::time::Duration::from_secs(30),
         },
         licence_keys: LicenceKeys {
             set: KeySet {
@@ -1309,7 +1313,7 @@ impl RuntimeConfig {
 
 /// Identity, signup and token-verifier variables the runner does NOT read (B4 F1): set or not, they never reach it.
 /// [`RunnerConfig::ignored`] names the ones still set, so a deploy that carries them shows up in the boot log.
-pub const RUNNER_UNREAD_VARS: [&str; 28] = [
+pub const RUNNER_UNREAD_VARS: [&str; 29] = [
     "KEYCLOAK_ADMIN_TOKEN_URL",
     "KEYCLOAK_ADMIN_CLIENT_ID",
     "KEYCLOAK_ADMIN_CLIENT_SECRET",
@@ -1319,6 +1323,7 @@ pub const RUNNER_UNREAD_VARS: [&str; 28] = [
     "LICENSES_ADMIN_CLIENT_ID",
     "LICENSES_ADMIN_CLIENT_SECRET",
     "LICENSES_ADMIN_URL",
+    "LICENSES_ADMIN_ENSURE_TIMEOUT_MS",
     "LICENSE_TOKEN_ENC_KEYS",
     "LICENSE_TOKEN_ENC_KEY_CURRENT",
     "LICENSE_TOKEN_ENC_KEY",
@@ -1688,6 +1693,11 @@ fn identity_from(trimmed: &impl Fn(&str) -> Option<String>) -> Result<IdentityCo
     if !(100..=8_000).contains(&licences_revoke_timeout_ms) {
         anyhow::bail!("LICENCES_REVOKE_TIMEOUT_MS must be 100 to 8000");
     }
+    let licences_admin_ensure_timeout_ms: u64 =
+        number(trimmed, "LICENSES_ADMIN_ENSURE_TIMEOUT_MS", 30_000)?;
+    if !(100..=120_000).contains(&licences_admin_ensure_timeout_ms) {
+        anyhow::bail!("LICENSES_ADMIN_ENSURE_TIMEOUT_MS must be 100 to 120000");
+    }
     Ok(IdentityConfig {
         keycloak_admin: KeycloakAdminConfig {
             creds: ClientCredentials {
@@ -1708,6 +1718,7 @@ fn identity_from(trimmed: &impl Fn(&str) -> Option<String>) -> Result<IdentityCo
             app_key: or("LICENSE_APP_KEY", "agent"),
             plan_code: or("LICENSE_PLAN_CODE", "byo"),
             subject_realm: or("LICENSE_SUBJECT_REALM", "portal"),
+            ensure_timeout: std::time::Duration::from_millis(licences_admin_ensure_timeout_ms),
         },
         licence_keys,
         public_url,

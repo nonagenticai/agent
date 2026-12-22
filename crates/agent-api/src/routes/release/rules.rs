@@ -1,7 +1,7 @@
 //! Business rules (B2 T9, J9; spec B2 §4), the HTTP side of crate::release::rules:
 //!
 //! - `GET /api/jobs/{job}/rules` — any member: `Paged<BusinessRule>`.
-//! - `GET /api/jobs/{job}/rules/passages` — any member: `PolicyPassage[]` (`[]` until B3).
+//! - `GET /api/jobs/{job}/rules/passages` — any member: `PolicyPassage[]` from the bound `policy.*` stores.
 //! - `PUT /api/jobs/{job}/rules/{id}` `{values}` — job_designer: the rule (a draft `rule_values` write).
 //! - `PUT /api/jobs/{job}/rules/{id}/passage` `{passage_id}` — job_designer: the rule (a draft `rule_passage` write).
 //! - `POST /api/jobs/{job}/rules/{id}/evaluate` `{facts, values?, as_of?}` — any member: a `RuleEvaluation` dry run
@@ -129,10 +129,7 @@ async fn rule_passages(
     State(st): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     let jr = job_ref(&j);
-    let mut tx = j.begin(&st.db).await?;
-    design::ensure_job(&mut tx, &st.design, &jr).await?;
-    let items = rules::passages(&mut tx, &jr).await?;
-    tx.commit().await?;
+    let items = rules::passages(&st, &j, &jr).await?;
     Ok(Json(Value::Array(items)))
 }
 
@@ -177,6 +174,8 @@ async fn link_rule_passage(
     ApiJson(body): ApiJson<PassageBody>,
 ) -> ApiResult<Json<Value>> {
     let jr = job_ref(&j);
+    // the passage list comes from strata_rag: read it before the write transaction opens (no tx across strata)
+    let passages = rules::passages(&st, &j, &jr).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &jr).await?;
     let rule = rules::link_passage(
@@ -186,6 +185,7 @@ async fn link_rule_passage(
         &j,
         &id,
         body.passage_id.as_deref(),
+        &passages,
     )
     .await?;
     tx.commit().await?;

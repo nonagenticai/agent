@@ -12,7 +12,8 @@ Three public sites each run a dedicated website assistant: `nonagentic.ai`,
 Visitors chat through `https://chat.nonagentic.ai/webchat/widget.js`, turn questions
 into Conveyor CRM leads with attribution, and hand human requests to the CRM as a
 handover card. There is no Frappe Helpdesk ticket in the website-chat path: Frappe
-Helpdesk belongs to the RaiseMyTickets Demo only.
+Helpdesk belongs to the RaiseMyTickets Demo tenant (`01a26e61-15a7-7428-9ee5-3103170ebf17`)
+only; the legacy RaiseMyTickets tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` is archived.
 
 ## User story
 
@@ -62,11 +63,15 @@ origins: `https://nonagentic.ai`, `http://localhost:5173` and `https://commonpra
 for nonagentic.ai; `https://raisemytickets.com` and `https://www.raisemytickets.com` for
 raisemytickets.com; `https://merqi.nl` and `https://www.merqi.nl` for merqi.nl.
 
-**Legacy dev/demo tenant.** Agent tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441`
-("NonAgentic") is dev/demo only. Its old website-chat binding
-(`wk_bgoiqpi2n2tmrr63hfzpmcx5`, env `test`) is disabled and no public site uses it.
-Jobs `site_author` and `site_author_msp` are archived; `site_authoring` is kept.
-The legacy `website_chat` / `website_chat_validator` jobs remain dev/demo only.
+**Legacy and production tenants (live 2026-12-22).** Agent tenant
+`abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` ("NonAgentic") is archived. Its old
+website-chat binding (`wk_bgoiqpi2n2tmrr63hfzpmcx5`, env `test`) is disabled and
+its `website_chat` / `website_chat_validator` jobs are archived; no public site
+uses them. Jobs `site_author` and `site_author_msp` are archived;
+`site_authoring` moved to the new dedicated production tenant "NonAgentic Studio"
+and is production chat-bridge infrastructure. The Frappe Helpdesk webhook binding
+is on the RaiseMyTickets Demo tenant `01a26e61-15a7-7428-9ee5-3103170ebf17`; the
+legacy RaiseMyTickets tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` is archived.
 
 **Tools and MCP.** Website chat calls the MCP builtin surface through system
 `platform_mcp_prod`; `nonagentic.ai` uses tenant template `platform_mcp@6` and the other two
@@ -86,7 +91,9 @@ scheduled resync is off by policy D82.
 **Handover.** A handover (explicit human request or non-commercial support) records
 a CRM card on the site's own board through the MCP builtin `crm_record_handover`
 with source `website_chat_handover`; it does not create a Frappe Helpdesk ticket.
-Frappe Helpdesk remains a separate product surface for the RaiseMyTickets Demo.
+Frappe Helpdesk remains a separate product surface for the RaiseMyTickets Demo
+tenant (`01a26e61-15a7-7428-9ee5-3103170ebf17`; legacy RaiseMyTickets tenant
+`cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` archived).
 
 **Attribution.** The widget sends `page_url` and `referrer` when opening a webchat
 session. Migration `0283_webchat_session_attribution.sql` stores the normalised
@@ -145,7 +152,7 @@ Scenario: each site has its own tenant, job, board and widget key
   Given the three dedicated website tenants nonagentic.ai, raisemytickets.com and merqi.nl
   When a visitor opens a session on each site's public widget key
   Then the turn runs that site's own website_chat job and writes to that site's own Conveyor tenant
-  And the legacy NonAgentic dev tenant's disabled binding is not used
+  And the archived legacy NonAgentic tenant's disabled binding is not used
 
 @verify=WSA-CRM.1
 Scenario: a commercial enquiry captures a CRM lead on the site's own board
@@ -227,7 +234,7 @@ Scenario: all three website tenants run the current release
 
 | Scenario | Measurement and outcome |
 |---|---|
-| WSA-TENANT.1 | Live agent platform tenants `nonagentic.ai`, `raisemytickets.com` and `merqi.nl` each have one `website_chat` job with an active `web_chat` prod binding for its own origin and public widget key (`wk_rbxp6oszn6ah4ie4ze3qnd6i`, `wk_6znamm5lnkfygawxf2gzwcx3`, `wk_zh7hsazkvaof456tv5egr2hu`); legacy `NonAgentic` binding is disabled and `site_author`/`site_author_msp` are archived, `site_authoring` active |
+| WSA-TENANT.1 | Live agent platform tenants `nonagentic.ai`, `raisemytickets.com` and `merqi.nl` each have one `website_chat` job with an active `web_chat` prod binding for its own origin and public widget key (`wk_rbxp6oszn6ah4ie4ze3qnd6i`, `wk_6znamm5lnkfygawxf2gzwcx3`, `wk_zh7hsazkvaof456tv5egr2hu`); legacy `NonAgentic` tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` is archived with its `website_chat`/`website_chat_validator` jobs and disabled binding; `site_author`/`site_author_msp` are archived and `site_authoring` is production chat-bridge infrastructure in the new dedicated production tenant "NonAgentic Studio"; Frappe Helpdesk webhook binding is on RaiseMyTickets Demo `01a26e61-15a7-7428-9ee5-3103170ebf17` (legacy RaiseMyTickets `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` archived) |
 | WSA-CRM.1 | On the three boards (`website-assistant`, `raisemytickets-web`, `merqi-web`), `crm_capture_lead` creates `crm_lead` + linked `crm_contact` + `crm_company` + 2 traces + `conversation` with `source=website_chat`, idempotent on the same `message_id`; every board holds the attribution fields `origin`, `landing_page`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign` |
 | WSA-CRM.2 | `crm_lead.READY` gate verified end to end on the original Website Assistant board: evidence comments, `human_approval` decided by the `conveyor-approver` human member, post-gate move to Active, run succeeded; transcript exported to the same Conveyor tenant as 2 ordered turns |
 | WSA-CRM.3 | Live multi-turn proof: name-only turn asks for email/company without capture; follow-up creates lead + contact + company |
@@ -257,12 +264,13 @@ and the Conveyor boards on 2026-12-16.
   mapping row to its Conveyor tenant (nonagentic.ai is mapped; verify
   raisemytickets.com and merqi.nl before claiming export for them).
 - **Inert legacy test systems / cleanup** — old temporary `platform_mcp_v2`/`v3`
-  systems in the legacy dev tenant remain inert test rows; the legacy NonAgentic
-  binding stays disabled.
+  systems in the archived legacy NonAgentic tenant (`abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441`)
+  remain inert test rows; its binding stays disabled.
 
 ## Out of scope
 
 - Frappe Helpdesk for website chat: website chat has no helpdesk path. Frappe
-  Helpdesk is only the RaiseMyTickets Demo surface.
+  Helpdesk is only the RaiseMyTickets Demo surface (`01a26e61-15a7-7428-9ee5-3103170ebf17`;
+  legacy RaiseMyTickets tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` archived).
 - Per-tenant Helpdesk credentials and webhooks for website chat.
 - Any change to care-bus, order, delivery or CRM-read tool permissions.

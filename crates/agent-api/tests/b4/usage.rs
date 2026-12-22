@@ -804,3 +804,70 @@ async fn rollup_is_tenant_and_job_scoped_and_not_directly_writable() {
         }
     }
 }
+
+#[tokio::test]
+async fn usage_lists_generator_runs_and_tokens() {
+    let f = fixture(common::env().await).await;
+    let db = &f.e.owner;
+    let run_id: i64 = sqlx::query_scalar(
+        "INSERT INTO generator_run (tenant_id, scope, industry, department, job_key, job_id, status, current_step, \
+                                    output, funding, started_by) \
+         VALUES ($1, 'tenant', 'retail', 'customer_service', 'returns_agent', $2, 'running', 'journey', \
+                 ARRAY['refinements for the job (D8)'], 'tenant_byo', 'u-admin') RETURNING id",
+    )
+    .bind(f.tenant)
+    .bind(f.returns)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO generator_cost_line (run_id, step, provider_id, model, tokens, funding) \
+         VALUES ($1, 'journey', 'internal', 'local-llm', 500, 'tenant_byo')",
+    )
+    .bind(run_id)
+    .execute(db)
+    .await
+    .unwrap();
+    let mut generator_event = turn(f.tenant, f.returns, "u-admin", "tenant_byo", 500);
+    generator_event.job = None;
+    generator_event.source = "generator";
+    generator_event.use_ = "journey";
+    seed(db, generator_event).await;
+    // another tenant's generator run never shows in this tenant's report
+    let other = Uuid::new_v4();
+    insert_tenant(db, other, &format!("Other generator {other}")).await;
+    let ojob = insert_job(db, other, "returns_agent", "Other returns").await;
+    sqlx::query(
+        "INSERT INTO generator_run (tenant_id, scope, industry, department, job_key, job_id, status, current_step, \
+                                    funding, started_by) \
+         VALUES ($1, 'tenant', 'retail', 'customer_service', 'returns_agent', $2, 'running', 'journey', \
+                 'tenant_byo', 'u-other')",
+    )
+    .bind(other)
+    .bind(ojob)
+    .execute(db)
+    .await
+    .unwrap();
+
+    let b = report(&f.e, "7", "job").await;
+    let gens = b["generator"].as_array().unwrap();
+    assert_eq!(gens.len(), 1, "{b}");
+    let g = &gens[0];
+    assert_eq!(g["id"], serde_json::json!(run_id));
+    assert_eq!(g["job"], "returns_agent");
+    assert_eq!(g["output"], "refinements for the job (D8)");
+    assert_eq!(g["status"], "running");
+    assert_eq!(g["tokens"], 500);
+    assert_eq!(g["funding"], "tenant_byo");
+    assert_eq!(g["project"], f.tenant.to_string());
+    assert_eq!(g["activity"], "generator");
+    assert!(g["started_at"].is_string());
+    let src = b["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "generator")
+        .unwrap();
+    assert_eq!(src["tokens"], 500);
+    assert!(src["tokens"].as_i64().unwrap() > 0);
+}

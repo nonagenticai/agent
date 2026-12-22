@@ -49,11 +49,11 @@ and a `0286 → 0289` upgrade are fine (verified in Session 13 on a scratch Post
 
 ## Delivery state
 
-Frozen bin dirs named `target/local/bins-ja-*` below live in the main checkout's shared cargo target dir
-(`target/local/`); the worktree has no `target/`.
+Frozen bin dirs named `target/local/bins-ja-*` below are historical build artefacts from the
+retired local-compile workflow; local Rust compilation is retired and `preflight.yml` is the
+compile/lint verdict.
 
-- 2026-12-17 Session 1: worktree `.worktrees/job-authoring-assistant` (branch
-  `lane/job-authoring-assistant`, local only). S0: docs, migration 0287, `authoring/types.rs`,
+- 2026-12-17 Session 1: historical branch `lane/job-authoring-assistant` (since merged, local only). S0: docs, migration 0287, `authoring/types.rs`,
   `authoring/store.rs`, `authoring/llm.rs` (tenant generator provider client), prompt contract,
   route/test skeleton and registrations. Slices S1–S6 implemented in parallel in one shared
   worktree (web area `admin/assistant` wired; web `format:check`, `ci:verify` 0 errors, `npm test`

@@ -306,7 +306,7 @@ export interface LiveAgent {
 	status: 'ok' | 'warn' | 'idle';
 }
 
-/** `GET /api/jobs/{job}/events/backlog` (stand-in for the SSE replay on connect): recent entries, oldest first. */
+/** `GET /api/jobs/{job}/events?after_ms=` (the JSON backlog form of the SSE feed; `Accept: application/json`): recent entries, oldest first. */
 export interface BusBacklog {
 	items: BusEvent[];
 	agents: LiveAgent[];

@@ -3,10 +3,11 @@
 # ⛔ Why this file replaces `.github/workflows/rust.yml` and `web.yml` rather than extending them:
 #   1. A public repo CANNOT consume a private reusable workflow (the estate's `gitops-production`
 #      rust-service/ts-service archetypes): the run dies at startup with zero jobs, no error.
-#   2. A public repo CANNOT use the ARC self-hosted pools: a fork PR can edit `runs-on`, so a
-#      self-hosted runner open to a public repo is untrusted code inside the estate network, and
-#      a job that asks for one sits QUEUED forever. GitHub-hosted runners are free and unlimited
-#      on public repos.
+#   2. A public repo CANNOT run a FORK PR on the ARC self-hosted pools: a fork PR can edit
+#      `runs-on`, so a self-hosted runner open to a public repo is untrusted code inside the
+#      estate network. Same-repo events (pushes and PRs from this repository) do use the
+#      trusted `arc-large` pool; fork PRs run on GitHub-hosted `ubuntu-latest`. GitHub-hosted
+#      runners are free and unlimited on public repos.
 #   3. Required status checks are repo-wide. A path-filtered job that does not run on a PR never
 #      reports, and a required context that never reports blocks every merge — hence one file,
 #      every job on every PR, no `paths:`.
