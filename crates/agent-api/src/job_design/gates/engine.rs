@@ -264,14 +264,16 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     };
     // T12: an unbound point (no `gates` provider, or none reachable from this process) runs no gate and logs nothing
     let has_provider = !matches!(bound, Ok(None));
+    let state = input.state;
     let (mut result, call) = match bound {
-        Err(e) => (PointResult::failed(&sel.asked, &e), None),
-        Ok(None) => (
-            evaluate::evaluate(None, input.state, &sel.asked).await,
-            None,
-        ),
+        Err(e) => {
+            let mut r = PointResult::failed(&sel.asked, &e);
+            evaluate::apply_deterministic(&sel.asked, &state, &mut r);
+            (r, None)
+        }
+        Ok(None) => (evaluate::evaluate(None, state, &sel.asked).await, None),
         Ok(Some(b)) => (
-            evaluate::evaluate(Some(&b.client), input.state, &sel.asked).await,
+            evaluate::evaluate(Some(&b.client), state, &sel.asked).await,
             Some(b),
         ),
     };
