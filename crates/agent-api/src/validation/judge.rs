@@ -19,16 +19,17 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::design::{self, DesignOf, JobRef};
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::knowledge::kinds;
 use crate::knowledge::stores::LeafSetAnswer;
 use crate::netguard;
-use crate::providers::llm::{self, Kind, ResolvedLlm};
+use crate::providers::llm::{self, Kind, ResolvedLlm, Use};
 use crate::state::AppState;
 use crate::strata::rag::{Hit, QueryReq};
 use crate::usage::LlmUsage;
@@ -1038,6 +1039,36 @@ impl Judge for OpenAiJudge {
             }
         })
     }
+}
+
+/// The model that judges validation questions: the tenant's `llm_small` chat service when it is a chat format
+/// ([`OpenAiJudge`]; an instruction model grades a rubric more reliably than the Laya classifier), else the
+/// tenant's `decision_model` (Laya for `systemone_jev`, a chat format otherwise). Resolved in the caller's
+/// transaction; an unconfigured or unusable `llm_small` falls back to `decision_model`.
+pub async fn resolve_judge_model(
+    c: &mut PgConnection,
+    st: &AppState,
+    tenant: Uuid,
+    job: &JobRef,
+    of: &DesignOf,
+    actor: Option<&str>,
+) -> ApiResult<Option<ResolvedLlm>> {
+    let qualify = match llm::resolve(&mut *c, st, tenant, job, Use::Qualify, of).await {
+        Ok(Some(r)) if crate::services::formats::is_chat_format(&r.api_format) => {
+            Some(r.acting_for(actor))
+        }
+        Ok(_) => None,
+        Err(ApiError::Unavailable(..) | ApiError::Unprocessable(..) | ApiError::Conflict(..)) => {
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    if qualify.is_some() {
+        return Ok(qualify);
+    }
+    Ok(llm::resolve(c, st, tenant, job, Use::Gates, of)
+        .await?
+        .map(|r| r.acting_for(actor)))
 }
 
 /// The judge of one resolved provider: Laya → [`LayaJudge`], OpenAI-compatible → [`OpenAiJudge`], a speech kind or

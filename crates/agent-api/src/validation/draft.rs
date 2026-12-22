@@ -48,7 +48,6 @@ use crate::design::{self, CaseDesign, DesignOf, Env, JobRef, LedgerRow, ledger};
 use crate::error::{ApiError, ApiResult};
 use crate::generator::run::iso;
 use crate::journey::job as journey;
-use crate::providers::llm::{self, Use};
 use crate::release::summary;
 use crate::state::AppState;
 use crate::tenancy::JobCtx;
@@ -469,34 +468,15 @@ pub async fn run_with(
     let live = design::case_design(&mut tx, &job, Env::Production).await?;
     let draft = design::case_design(&mut tx, &job, Env::Test).await?;
     let base = summary::current_ref(&mut tx, &job).await?.map(|r| r.id);
-    let actor = Some(j.t.caller.sub.as_str());
-    // A behaviour scenario is judged by the tenant's chat model (`llm_small`) when it is a chat format; the Laya
-    // classifier stays the fallback (and judges a reference-answer cut grid).
-    let qualify = match llm::resolve(
+    let resolved = super::judge::resolve_judge_model(
         &mut tx,
         st,
         j.t.tenant,
         &job,
-        Use::Qualify,
         &DesignOf::Draft,
+        Some(j.t.caller.sub.as_str()),
     )
-    .await
-    {
-        Ok(Some(r)) if crate::services::formats::is_chat_format(&r.api_format) => {
-            Some(r.acting_for(actor))
-        }
-        Ok(_) => None,
-        Err(ApiError::Unavailable(..) | ApiError::Unprocessable(..) | ApiError::Conflict(..)) => {
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    let resolved = match qualify {
-        Some(r) => Some(r),
-        None => llm::resolve(&mut tx, st, j.t.tenant, &job, Use::Gates, &DesignOf::Draft)
-            .await?
-            .map(|r| r.acting_for(actor)),
-    };
+    .await?;
     tx.commit().await?;
     let judge = judge_of(st, j, resolved).await;
     let prober = prober.unwrap_or_else(|| {

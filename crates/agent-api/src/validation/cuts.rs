@@ -8,8 +8,9 @@
 //!   upsert every graded result (a person's verdict is never overwritten by the judge), meter each judge call
 //!   (`usage_event` source `validation`, use `judge`, attributed to the person who ran or approved) and record the
 //!   cut run. A question whose answer failed or that was not reached keeps its row (a re-run fills it).
-//! - **Judge**: the tenant's `decision_model` service registration: `systemone_jev` uses [`LayaJudge`], a chat
-//!   format uses [`OpenAiJudge`]; a missing registration is the typed 503 `unconfigured`.
+//! - **Judge**: the tenant's `llm_small` chat service when it is a chat format ([`OpenAiJudge`]), else the
+//!   `decision_model` registration (`systemone_jev` uses [`LayaJudge`], a chat format uses [`OpenAiJudge`]); a
+//!   missing registration is the typed 503 `unconfigured`.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,7 +25,6 @@ use super::judge::{
 };
 use crate::design::{DesignOf, JobRef};
 use crate::error::ApiResult;
-use crate::providers::llm::{self, Use};
 use crate::release::summary::release_not_found;
 use crate::state::AppState;
 use crate::usage::{self, UsageEvent};
@@ -209,8 +209,15 @@ pub async fn upstreams(
         .await?
         .unwrap_or_default();
     let of = DesignOf::Release(ctx.release_id.clone());
-    let resolved = llm::resolve(&mut tx, st, ctx.tenant, &ctx.job, Use::Gates, &of).await?;
-    let resolved = resolved.map(|r| r.acting_for(Some(ctx.by.as_str())));
+    let resolved = judge::resolve_judge_model(
+        &mut tx,
+        st,
+        ctx.tenant,
+        &ctx.job,
+        &of,
+        Some(ctx.by.as_str()),
+    )
+    .await?;
     tx.commit().await?;
     let judge: Arc<dyn Judge> = match resolved {
         Some(r) => judge_from_resolved(st, &r, ctx.tenant).await,
