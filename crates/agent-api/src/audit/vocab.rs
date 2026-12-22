@@ -75,7 +75,6 @@ pub const TENANT: &[&str] = &[
     "eval_question.update", // B3 T9
     "eval_run.start",   // B3 T9
     "execute", // B4 operation calls (one row per request; listed by B1 for the dedupe index)
-    "generator.abandon",
     "generator.advance",
     "generator.evidence_upload",
     "generator.item_decide",

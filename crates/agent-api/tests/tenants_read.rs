@@ -445,8 +445,34 @@ async fn licence_read_reports_the_stored_verdict_kid() {
     .await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["licence"]["kid"], "v1", "{body}");
+    assert_eq!(body["licence"]["plan"], "byo", "{body}");
+    assert_eq!(body["licence"]["introspect_status"], "active", "{body}");
     assert_eq!(body["verdict"]["kid"], "v1", "{body}");
     assert_eq!(body["verdict"]["status"], "active", "{body}");
+    let (detail_status, detail) = send(
+        &e.app,
+        get(&format!("/api/tenants/{a}"), Some(&super_admin())),
+    )
+    .await;
+    assert_eq!(detail_status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["licence"]["kid"], "v1", "{detail}");
+    sqlx::query(
+        "UPDATE tenant_licence_verdict SET status = 'expired', plan = 'commercial' \
+          WHERE tenant_id = $1",
+    )
+    .bind(a)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, body) = send(
+        &e.app,
+        get(&format!("/api/tenants/{a}/licence"), Some(&super_admin())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["licence"]["introspect_status"], "inactive", "{body}");
+    assert_eq!(body["licence"]["plan"], "commercial", "{body}");
+    assert_eq!(body["verdict"]["status"], "expired", "{body}");
 }
 
 #[tokio::test]
