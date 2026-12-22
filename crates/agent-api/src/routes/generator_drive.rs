@@ -78,6 +78,10 @@ pub fn routes() -> Router<AppState> {
             post(tenant_advance),
         )
         .route(
+            "/api/jobs/{job}/generator/runs/{id}/abandon",
+            post(tenant_abandon),
+        )
+        .route(
             "/api/jobs/{job}/generator/runs/{id}/package",
             post(tenant_package),
         )
@@ -605,6 +609,33 @@ async fn platform_tag(
     tx.commit().await?;
     Ok(Json(view))
 }
+/// Abandon an open tenant run. The run stays as history: later draft/advance/package calls answer
+/// 409 `run_abandoned` through [`drive::tenant_run`] (`assert_open`).
+async fn tenant_abandon(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, id)): ApiPath<(String, i64)>,
+) -> ApiResult<Json<Value>> {
+    let mut tx = j.begin(&st.db).await?;
+    let run = drive::tenant_run(&mut tx, &j, id).await?;
+    sqlx::query("UPDATE generator_run SET status = 'abandoned', updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    drive::event(
+        &mut tx,
+        &run,
+        &j.t.actor(),
+        "generator.abandon",
+        json!({"scope": "tenant"}),
+    )
+    .await?;
+    let run = store::run(&mut tx, id).await?;
+    let view = drive::detail(&mut tx, &run).await?;
+    tx.commit().await?;
+    Ok(Json(view))
+}
+
 async fn tenant_package(
     JobRequires(j, _): JobRequires<role::JobDesigner>,
     State(st): State<AppState>,

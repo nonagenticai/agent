@@ -2127,3 +2127,47 @@ async fn platform_start_requires_a_registered_platform_tenant() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     assert_eq!(code(&b), "tenant_not_found", "{b}");
 }
+
+#[tokio::test]
+async fn tenant_abandon_closes_an_open_run_and_later_drive_is_409() {
+    let x = setup().await;
+    let id = tenant_run(&x, x.f.tenant, x.f.job.job_id, &x.f.job.job_key).await;
+    let (s, b) = call(&x, "POST", &tpath(&x, id, "/abandon"), &jd(), json!(null)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "abandoned", "{b}");
+    let (s, b) = call(&x, "POST", &tpath(&x, id, "/advance"), &jd(), json!(null)).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "run_abandoned"),
+        "{b}"
+    );
+    let (s, b) = call(&x, "POST", &tpath(&x, id, "/abandon"), &jd(), json!(null)).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "run_abandoned"),
+        "{b}"
+    );
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE tenant_id = $1 AND action = 'generator.abandon' \
+           AND resource_type = 'generator_run' AND resource_id = $2",
+    )
+    .bind(x.f.tenant)
+    .bind(id.to_string())
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "abandon is tenant-audited once");
+    let (s, _) = call(
+        &x,
+        "POST",
+        &tpath(&x, id, "/abandon"),
+        &person("u-op", &[]),
+        json!(null),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "a non-job_designer cannot abandon"
+    );
+}

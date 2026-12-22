@@ -2002,3 +2002,65 @@ async fn selection_options_come_from_the_database() {
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b["templates"].is_array(), "{b}");
 }
+
+#[tokio::test]
+async fn board_row_carries_selection_and_live_runtime() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    let (s, body) = create(
+        &e,
+        t,
+        json!({"layer": "job/customer_care_agent", "version": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let job_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE tenant_id = $1 AND key = 'customer_care_agent'",
+    )
+    .bind(t)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    for (n, status, reason, days) in [
+        (1, "open", None::<&str>, 1),
+        (2, "handover", Some("customer_asked"), 1),
+        (3, "resolved", None, 10),
+    ] {
+        sqlx::query(
+            "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, \
+                                     status, escalation_reason, started_at) \
+             VALUES ($1, $2, 'CS-' || $3::int8, 'conv-' || $3::int8, 'web_chat', 'prod', 0, $4, $5, \
+                     now() - make_interval(days => $6))",
+        )
+        .bind(t)
+        .bind(job_id)
+        .bind(n)
+        .bind(status)
+        .bind(reason)
+        .bind(days)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+    let admin = person("u-admin", &[]);
+    let (s, body) = send(&e.app, get("/api/jobs?view=board", Some(&admin))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let row = &body["items"][0];
+    assert!(
+        row["selection"].is_object(),
+        "selection from job_target: {row}"
+    );
+    assert!(row["selection"]["industry"].is_string(), "{row}");
+    assert!(row["selection"]["departments"].is_array(), "{row}");
+    assert!(row["live"].is_object(), "live runtime: {row}");
+    assert_eq!(row["live"]["open_cases"], 2, "{row}");
+    assert_eq!(row["live"]["handovers_7d"], 1, "{row}");
+    assert_eq!(
+        row["live"]["containment_prev_7d"].as_f64(),
+        Some(1.0),
+        "{row}"
+    );
+    assert!(row["live"]["last_case_at"].is_string(), "{row}");
+    assert!(row["live"]["agents_online"].is_number(), "{row}");
+    assert_eq!(row["cases_7d"], 2, "{row}");
+}
