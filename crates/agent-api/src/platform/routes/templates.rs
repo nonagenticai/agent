@@ -4,7 +4,8 @@
 //!   TenantPinLag[]}`: one summary per template family (a head: scope ≠ profile, family = key), by key; tags newest
 //!   first; `draft_revisions` = the family's untagged current rows (B6-5, `by_name` = `agent_actor_name`); pins and
 //!   `tenant_lag` from every tenant's `jobs.pins` (R3: tenants through `agent_list_tenants()` as `agent_platform`,
-//!   then each tenant's jobs as `agent_app` under RLS). `generator` = `null` until B8.
+//!   then each tenant's jobs as `agent_app` under RLS). `generator` = `{run, step, validation_red}` while an open
+//!   platform generator run names the family, else `null`.
 //! - `GET /api/platform/templates/{layer}/{tag}` (templateTagDetail; `layer` = dotted slug, `tag` = `v{n}`) →
 //!   `TemplateTagDetail`: items / diff vs the previous tag / versions / previous / stack / composed_on_by / catch_up
 //!   over the tag members (`agent_model::tags`, region-keyed contents, D111). 404 `layer_not_found`, `tag_not_found`.
@@ -368,6 +369,7 @@ impl Family {
         &self,
         names: &BTreeMap<String, String>,
         pins: &[PinView],
+        generator: Value,
     ) -> serde_json::Map<String, Value> {
         let latest = self
             .latest()
@@ -391,7 +393,7 @@ impl Family {
             json!(rollout_label(self.head.rollout_wave)),
         );
         m.insert("latest".into(), json!(latest));
-        m.insert("generator".into(), Value::Null);
+        m.insert("generator".into(), generator);
         m.insert("pinned_jobs".into(), json!(pins.len()));
         m.insert(
             "behind_jobs".into(),
@@ -416,6 +418,27 @@ async fn load_family(conn: &mut PgConnection, head: Layer) -> ApiResult<Family> 
 
 // ---- handlers -----------------------------------------------------------------------------------------------------
 
+/// The active platform generator run working on template family `family` (`{run: "#<id>", step, validation_red}`),
+/// or `null` when none is open. `run` is the newest open run naming the family (`store::open_runs_on`).
+async fn active_generator(conn: &mut PgConnection, family: &str) -> ApiResult<Value> {
+    let ids = crate::generator::store::open_runs_on(&mut *conn, family).await?;
+    let Some(&id) = ids.last() else {
+        return Ok(Value::Null);
+    };
+    let d = crate::generator::store::detail(&mut *conn, id).await?;
+    let all = crate::generator::findings::all(&mut *conn, &d, false).await?;
+    let red: Vec<String> = all
+        .iter()
+        .filter(|f| f.severity == crate::journey::model::Severity::Red)
+        .map(|f| f.message.clone())
+        .collect();
+    Ok(json!({
+        "run": format!("#{id}"),
+        "step": d.run.current_step,
+        "validation_red": red,
+    }))
+}
+
 async fn template_catalog(
     SuperAdmin(_c): SuperAdmin,
     State(st): State<AppState>,
@@ -438,6 +461,13 @@ async fn template_catalog(
             retired_versions(&mut tx, &f.head.key).await?,
         );
     }
+    let mut generators: BTreeMap<String, Value> = BTreeMap::new();
+    for f in &families {
+        let g = active_generator(&mut tx, &f.head.key).await?;
+        if !g.is_null() {
+            generators.insert(f.head.key.clone(), g);
+        }
+    }
     let jobs = tenant_job_pins(&mut tx).await?;
     drop(tx);
 
@@ -447,7 +477,11 @@ async fn template_catalog(
     for f in &families {
         let latest = f.latest().map(|t| t.version);
         let pins = pins_of(&jobs, &f.head.key, latest);
-        let mut m = f.head_view(&names, &pins);
+        let mut m = f.head_view(
+            &names,
+            &pins,
+            generators.get(&f.head.key).cloned().unwrap_or(Value::Null),
+        );
         let mut tag_list: Vec<TagView> = f
             .tags
             .iter()
@@ -538,6 +572,7 @@ async fn template_tag_detail(
     let mut subs = f.subs();
     subs.insert(tag.tagged_by.clone());
     let names = names(&mut tx, &subs).await?;
+    let generator = active_generator(&mut tx, &family).await?;
     let jobs = tenant_job_pins(&mut tx).await?;
     drop(tx);
 
@@ -610,7 +645,7 @@ async fn template_tag_detail(
         .map(|d| draft_view(d, &names))
         .collect::<ApiResult<Vec<_>>>()?;
     Ok(Json(json!({
-        "layer": Value::Object(f.head_view(&names, &pins)),
+        "layer": Value::Object(f.head_view(&names, &pins, generator)),
         "tag": tag_view(&tag, f.item_count(version), &names),
         "versions": versions,
         "previous": previous,

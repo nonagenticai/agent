@@ -8,7 +8,7 @@
 //!   `tenant_not_found`.
 //!
 //! Names are resolved per run tenant under that tenant's own scope (`begin_scoped`), never as `agent_platform`.
-//! `provisional_tags` is empty until B6's provisional `v0` tag writer exists (T10, after KH).
+//! `provisional_tags` lists the provisional `@v0` tags the run wrote (`tagged_by = generator:<id>`).
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::State;
@@ -72,6 +72,7 @@ async fn list_runs(
         details.push(store::detail(&mut tx, r.id).await?);
     }
     let tenants = store::tenant_names(&mut tx).await?;
+    let provisional = store::provisional_tags_by_run(&mut tx).await?;
     tx.commit().await?;
     let mut wanted: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
     for r in &runs {
@@ -97,7 +98,10 @@ async fn list_runs(
             if let Some(o) = v.as_object_mut() {
                 o.insert("started_by_name".into(), json!(name));
                 o.insert("tagged".into(), json!(d.run.tagged));
-                o.insert("provisional_tags".into(), json!(Vec::<String>::new()));
+                o.insert(
+                    "provisional_tags".into(),
+                    json!(provisional.get(&d.run.id).cloned().unwrap_or_default()),
+                );
             }
             v
         })
@@ -120,12 +124,16 @@ async fn get_run(
     // the hydration plus the grid's findings and rule 7's evidence (an open platform run at Validate or later)
     let f = findings::all(&mut tx, &d, false).await?;
     let tenants = store::tenant_names(&mut tx).await?;
+    let provisional = store::provisional_tags_by_run(&mut tx).await?;
     tx.commit().await?;
-    Ok(Json(run::detail_json_with(
-        &d,
-        tenant_name(&tenants, &d.run),
-        Some(f),
-    )))
+    let mut v = run::detail_json_with(&d, tenant_name(&tenants, &d.run), Some(f));
+    if let Some(o) = v.as_object_mut() {
+        o.insert(
+            "provisional_tags".into(),
+            json!(provisional.get(&d.run.id).cloned().unwrap_or_default()),
+        );
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

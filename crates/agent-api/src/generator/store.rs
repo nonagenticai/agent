@@ -133,6 +133,29 @@ pub async fn open_runs_on(c: &mut PgConnection, family: &str) -> ApiResult<Vec<i
     .await?)
 }
 
+/// Provisional `@v0` tags cut by each generator run (`layer_tag.tagged_by = 'generator:<run id>'`), keyed by run
+/// id and ordered by family (the `family@v0` strings a run list reports).
+pub async fn provisional_tags_by_run(
+    c: &mut PgConnection,
+) -> ApiResult<std::collections::BTreeMap<i64, Vec<String>>> {
+    let rows: Vec<(String, i32, String)> = sqlx::query_as(
+        "SELECT family, version, tagged_by FROM layer_tag \
+          WHERE provisional AND tagged_by LIKE 'generator:%' \
+          ORDER BY family, version",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out: std::collections::BTreeMap<i64, Vec<String>> = std::collections::BTreeMap::new();
+    for (family, version, by) in rows {
+        if let Some(Ok(id)) = by.strip_prefix("generator:").map(str::parse::<i64>) {
+            out.entry(id)
+                .or_default()
+                .push(format!("{family}@v{version}"));
+        }
+    }
+    Ok(out)
+}
+
 /// What start stores of a run.
 #[derive(Debug)]
 pub struct NewRun<'a> {
