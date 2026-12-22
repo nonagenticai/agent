@@ -582,7 +582,7 @@ async fn legacy_backfill_preserves_tokens_and_0302_drops_legacy_tables() {
     assert_eq!(policies, 1);
 
     let mut conn = owner.acquire().await.unwrap();
-    let rows = services::rows(&mut *conn, tenant).await.unwrap();
+    let rows = services::rows(&mut conn, tenant).await.unwrap();
     let find = |key: &str| {
         rows.iter()
             .find(|r| r.service == key)
@@ -652,11 +652,11 @@ async fn legacy_backfill_preserves_tokens_and_0302_drops_legacy_tables() {
     }
 
     // The backfilled legacy sealed credentials still open through the runtime resolver (token_aad preserved).
-    let ep = services::resolve_endpoint(&mut *conn, Some(&kr), tenant, "llm_small")
+    let ep = services::resolve_endpoint(&mut conn, Some(&kr), tenant, "llm_small")
         .await
         .unwrap();
     assert_eq!(ep.token.as_deref(), Some("legacy-openai-key"));
-    let ep = services::resolve_endpoint(&mut *conn, Some(&kr), tenant, "embedding")
+    let ep = services::resolve_endpoint(&mut conn, Some(&kr), tenant, "embedding")
         .await
         .unwrap();
     assert_eq!(ep.token.as_deref(), Some("legacy-slot-key"));
@@ -1514,13 +1514,13 @@ async fn drop_0302_copies_the_slot_baseline_remaps_outbox_refs_and_restores_mode
         .expect("0300 + 0302");
 
     let mut conn = owner.acquire().await.unwrap();
-    let ep = services::row(&mut *conn, tenant, "embedding")
+    let ep = services::row(&mut conn, tenant, "embedding")
         .await
         .unwrap()
         .expect("embedding endpoint");
     assert_eq!(ep.model.as_deref(), Some("current-desired-model"));
     assert_eq!(ep.version, 4);
-    let resolved = services::resolve_endpoint(&mut *conn, Some(&kr), tenant, "embedding")
+    let resolved = services::resolve_endpoint(&mut conn, Some(&kr), tenant, "embedding")
         .await
         .unwrap();
     assert_eq!(resolved.token.as_deref(), Some("legacy-embed-key"));
@@ -1568,7 +1568,7 @@ async fn drop_0302_copies_the_slot_baseline_remaps_outbox_refs_and_restores_mode
     assert_eq!(result["withheld"][0]["key_ref"], json!(ep.id));
 
     let (desired, desired_refs) =
-        agent_api::knowledge::generations::tenant_models(&mut *conn, tenant)
+        agent_api::knowledge::generations::tenant_models(&mut conn, tenant)
             .await
             .unwrap();
     assert_eq!(desired.embed.as_deref(), Some("current-desired-model"));
@@ -1577,7 +1577,7 @@ async fn drop_0302_copies_the_slot_baseline_remaps_outbox_refs_and_restores_mode
         json!({"source": "tenant", "slot_version": 4})
     );
     let (effective, effective_refs) =
-        agent_api::knowledge::generations::effective_models(&mut *conn, tenant)
+        agent_api::knowledge::generations::effective_models(&mut conn, tenant)
             .await
             .unwrap();
     assert_eq!(
