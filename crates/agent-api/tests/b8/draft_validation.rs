@@ -31,9 +31,48 @@ struct Judge {
     calls: Mutex<HashMap<String, usize>>,
 }
 
-async fn chat() -> axum::Json<Value> {
+/// The next answer for a scenario's `expected` text, per call number (live reply first, then draft).
+fn judge_verdict(j: &Judge, expected: &str) -> bool {
+    let n = {
+        let mut m = j.calls.lock().unwrap();
+        let c = m.entry(expected.to_owned()).or_default();
+        *c += 1;
+        *c - 1
+    };
+    if expected.contains("ALWAYS_FAIL") {
+        false
+    } else if expected.contains("REGRESS") {
+        n % 2 == 0
+    } else if expected.contains("FIXED") {
+        n % 2 == 1
+    } else {
+        true
+    }
+}
+
+async fn chat(
+    axum::extract::State(j): axum::extract::State<Arc<Judge>>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    let system = body["messages"][0]["content"].as_str().unwrap_or("");
+    let content = if system.contains("strict grader") {
+        // The chat judge prompt (openai_judge_request): `Expected:` between `Question:` and `Response:`.
+        let user = body["messages"][1]["content"].as_str().unwrap_or("");
+        let expected = user
+            .split("Expected:\n")
+            .nth(1)
+            .and_then(|s| s.split("\n\nResponse:\n").next())
+            .unwrap_or("");
+        if judge_verdict(&j, expected) {
+            r#"{"choice":"yes","confidence":0.9}"#
+        } else {
+            r#"{"choice":"no","confidence":0.9}"#
+        }
+    } else {
+        QUALIFIED
+    };
     axum::Json(json!({
-        "choices": [{"message": {"role": "assistant", "content": QUALIFIED}}],
+        "choices": [{"message": {"role": "assistant", "content": content}}],
         "usage": {"prompt_tokens": 9, "completion_tokens": 5},
     }))
 }
@@ -43,21 +82,7 @@ async fn systemone(
     axum::Json(body): axum::Json<Value>,
 ) -> axum::Json<Value> {
     let expected = body["state"]["expected"].as_str().unwrap_or("").to_owned();
-    let n = {
-        let mut m = j.calls.lock().unwrap();
-        let c = m.entry(expected.clone()).or_default();
-        *c += 1;
-        *c - 1
-    };
-    let yes = if expected.contains("ALWAYS_FAIL") {
-        false
-    } else if expected.contains("REGRESS") {
-        n % 2 == 0
-    } else if expected.contains("FIXED") {
-        n % 2 == 1
-    } else {
-        true
-    };
+    let yes = judge_verdict(&j, &expected);
     // the judge asks `same_answer`; the job's gate points (P1) ask their library questions of the same endpoint, and
     // a reply that leaves one unanswered fails the point (the closed ones hand the turn over). Answer each as
     // "nothing fires": a noul false, a choice's first option, a score of the lowest level.
@@ -1050,7 +1075,7 @@ async fn openai_chat_decision_model_judges_draft_validation_without_laya() {
 }
 
 #[tokio::test]
-async fn systemone_decision_model_keeps_laya_for_draft_validation() {
+async fn systemone_decision_model_prefers_the_llm_small_chat_judge_for_draft_validation() {
     let (base, rec) = recording_fake().await;
     let x = setup_with_base(base, Uuid::new_v4(), JudgeMode::Systemone).await;
     let a = order_activity(&x);
@@ -1064,14 +1089,23 @@ async fn systemone_decision_model_keeps_laya_for_draft_validation() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["runs"][0]["summary"]["pass"], 1, "{v}");
     assert_eq!(usage_count(&x, "judge").await, 2);
-    assert!(
-        rec.judge_chat.lock().unwrap().is_empty(),
-        "no chat judge call for a systemone_jev decision_model"
-    );
+    let calls = rec.judge_chat.lock().unwrap();
     assert_eq!(
-        rec.laya_judge.lock().unwrap().len(),
+        calls.len(),
         2,
-        "Laya judges both sides for a systemone_jev decision_model"
+        "llm_small judges both sides when decision_model is the Laya classifier"
+    );
+    for (headers, body) in calls.iter() {
+        assert_eq!(body["model"], json!("m"));
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(auth.as_deref(), Some("Bearer sk-llm"));
+    }
+    assert!(
+        rec.laya_judge.lock().unwrap().is_empty(),
+        "Laya /v1/systemone is only used for gates when llm_small serves the judge"
     );
 }
 

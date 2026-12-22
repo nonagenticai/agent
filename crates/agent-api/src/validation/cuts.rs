@@ -8,9 +8,10 @@
 //!   upsert every graded result (a person's verdict is never overwritten by the judge), meter each judge call
 //!   (`usage_event` source `validation`, use `judge`, attributed to the person who ran or approved) and record the
 //!   cut run. A question whose answer failed or that was not reached keeps its row (a re-run fills it).
-//! - **Judge**: the tenant's `llm_small` chat service when it is a chat format ([`OpenAiJudge`]), else the
-//!   `decision_model` registration (`systemone_jev` uses [`LayaJudge`], a chat format uses [`OpenAiJudge`]); a
-//!   missing registration is the typed 503 `unconfigured`.
+//! - **Judge**: the tenant's `decision_model` registration (`systemone_jev` uses [`LayaJudge`], a chat format
+//!   uses [`OpenAiJudge`]); when `decision_model` is Laya, the tenant's `llm_small` chat service ([`OpenAiJudge`])
+//!   is preferred, with `decision_model` as the fallback. A missing `decision_model` is the typed 503
+//!   `unconfigured`.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -19,10 +20,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::judge::{
-    self, Answerer, Judge, KnowledgeAnswerer, Limits, NoJudge, Outcome, Question,
-    judge_from_resolved,
-};
+use super::judge::{self, Answerer, Judge, KnowledgeAnswerer, Limits, Outcome, Question};
 use crate::design::{DesignOf, JobRef};
 use crate::error::ApiResult;
 use crate::release::summary::release_not_found;
@@ -209,7 +207,7 @@ pub async fn upstreams(
         .await?
         .unwrap_or_default();
     let of = DesignOf::Release(ctx.release_id.clone());
-    let resolved = judge::resolve_judge_model(
+    let choice = judge::resolve_judge_models(
         &mut tx,
         st,
         ctx.tenant,
@@ -219,10 +217,7 @@ pub async fn upstreams(
     )
     .await?;
     tx.commit().await?;
-    let judge: Arc<dyn Judge> = match resolved {
-        Some(r) => judge_from_resolved(st, &r, ctx.tenant).await,
-        None => Arc::new(NoJudge),
-    };
+    let judge = judge::judge_from_choice(st, &choice, ctx.tenant).await;
     Ok((
         Arc::new(KnowledgeAnswerer {
             st: st.clone(),

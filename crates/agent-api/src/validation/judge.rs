@@ -6,7 +6,8 @@
 //! 2. **Citation check first**: no citation → `rejected / missing_citation`; citations but none of the reference's
 //!    document → `rejected / wrong_citation`. The judge is not asked then.
 //! 3. **Judge** ([`Judge`]; the tenant's `decision_model` service: [`LayaJudge`] for `systemone_jev`, one choice
-//!    question "same answer?", or [`OpenAiJudge`] for a chat format):
+//!    question "same answer?", or [`OpenAiJudge`] for a chat format; when `decision_model` is Laya, validation uses
+//!    the tenant's `llm_small` chat service ([`OpenAiJudge`]) instead, falling back to Laya if it cannot serve):
 //!    `yes` → `pass`, `no` → `rejected / incorrect`; `partly`, a confidence below [`MIN_CONFIDENCE`], an unbound
 //!    judge or any judge error → `pending` (needs a person), never `pass`.
 //!
@@ -1041,19 +1042,36 @@ impl Judge for OpenAiJudge {
     }
 }
 
-/// The model that judges validation questions: the tenant's `llm_small` chat service when it is a chat format
-/// ([`OpenAiJudge`]; an instruction model grades a rubric more reliably than the Laya classifier), else the
-/// tenant's `decision_model` (Laya for `systemone_jev`, a chat format otherwise). Resolved in the caller's
-/// transaction; an unconfigured or unusable `llm_small` falls back to `decision_model`.
-pub async fn resolve_judge_model(
+/// The services that can judge validation questions, resolved in the caller's transaction:
+/// - `gates`: the tenant's `decision_model` (its resolution error, e.g. `unconfigured`, is the route's response);
+/// - `chat`: the tenant's `llm_small` chat service when `decision_model` is Laya (`systemone_jev`): an
+///   instruction model grades a behaviour rubric more reliably than the Laya classifier. An `llm_small` that is
+///   unconfigured, has no token or cannot be read is simply absent here; `decision_model` stays the fallback.
+pub struct JudgeChoice {
+    pub chat: Option<ResolvedLlm>,
+    pub gates: Option<ResolvedLlm>,
+}
+
+/// Resolve [`JudgeChoice`]: `decision_model` first (a chat format is the judge; a Laya model prefers the tenant's
+/// `llm_small` chat service and keeps Laya as the fallback).
+pub async fn resolve_judge_models(
     c: &mut PgConnection,
     st: &AppState,
     tenant: Uuid,
     job: &JobRef,
     of: &DesignOf,
     actor: Option<&str>,
-) -> ApiResult<Option<ResolvedLlm>> {
-    let qualify = match llm::resolve(&mut *c, st, tenant, job, Use::Qualify, of).await {
+) -> ApiResult<JudgeChoice> {
+    let gates = llm::resolve(&mut *c, st, tenant, job, Use::Gates, of)
+        .await?
+        .map(|r| r.acting_for(actor));
+    if gates
+        .as_ref()
+        .is_some_and(|r| crate::services::formats::is_chat_format(&r.api_format))
+    {
+        return Ok(JudgeChoice { chat: None, gates });
+    }
+    let chat = match llm::resolve(&mut *c, st, tenant, job, Use::Qualify, of).await {
         Ok(Some(r)) if crate::services::formats::is_chat_format(&r.api_format) => {
             Some(r.acting_for(actor))
         }
@@ -1063,12 +1081,26 @@ pub async fn resolve_judge_model(
         }
         Err(e) => return Err(e),
     };
-    if qualify.is_some() {
-        return Ok(qualify);
+    Ok(JudgeChoice { chat, gates })
+}
+
+/// The judge for a resolved [`JudgeChoice`]: the chat model when one was chosen and its client can be built,
+/// else the `decision_model` judge (Laya or a chat format), else [`NoJudge`].
+pub async fn judge_from_choice(
+    st: &AppState,
+    choice: &JudgeChoice,
+    tenant: Uuid,
+) -> Arc<dyn Judge> {
+    if let Some(r) = choice.chat.as_ref() {
+        if let Some(j) = OpenAiJudge::for_resolved(r, &st.cfg.connector_policy, tenant).await {
+            return Arc::new(j);
+        }
+        tracing::warn!(tenant = %tenant, "validation_chat_judge_unusable; using decision_model");
     }
-    Ok(llm::resolve(c, st, tenant, job, Use::Gates, of)
-        .await?
-        .map(|r| r.acting_for(actor)))
+    match choice.gates.as_ref() {
+        Some(r) => judge_from_resolved(st, r, tenant).await,
+        None => Arc::new(NoJudge),
+    }
 }
 
 /// The judge of one resolved provider: Laya → [`LayaJudge`], OpenAI-compatible → [`OpenAiJudge`], a speech kind or
