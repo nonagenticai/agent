@@ -163,7 +163,7 @@ async fn home_activity_uses_live_usage_and_cases() {
     sqlx::query(
         "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, status, \
                                  started_at) \
-         VALUES ($1, $2, 'CS-1', 'conv-1', 'web_chat', 'prod', 0, 'resolved', now())",
+         VALUES ($1, $2, 'CS-1', 'conv-1', 'web_chat', 'prod', NULL, 'resolved', now())",
     )
     .bind(t)
     .bind(job)
@@ -286,7 +286,7 @@ async fn home_attention_emits_documented_kinds_from_live_state() {
     sqlx::query(
         "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, status, \
                                  alert, started_at) \
-         VALUES ($1, $2, 'CS-1', 'conv-1', 'web_chat', 'prod', 0, 'open', 'unknown_outcome', now())",
+         VALUES ($1, $2, 'CS-1', 'conv-1', 'web_chat', 'prod', NULL, 'open', 'unknown_outcome', now())",
     )
     .bind(t)
     .bind(job)

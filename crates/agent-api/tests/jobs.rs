@@ -2029,7 +2029,7 @@ async fn board_row_carries_selection_and_live_runtime() {
         sqlx::query(
             "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, \
                                      status, escalation_reason, started_at) \
-             VALUES ($1, $2, 'CS-' || $3::int8, 'conv-' || $3::int8, 'web_chat', 'prod', 0, $4, $5, \
+             VALUES ($1, $2, 'CS-' || $3::int8, 'conv-' || $3::int8, 'web_chat', 'prod', NULL, $4, $5, \
                      now() - make_interval(days => $6))",
         )
         .bind(t)

@@ -690,7 +690,7 @@ async fn licence_summaries_use_the_stored_verdict() {
             "POST",
             "/api/tenants/import",
             Some(&sa),
-            json!({"id": a.to_string(), "name": "Alpha", "first_admin": "u-admin"}),
+            json!({"id": a.to_string(), "name": "Alpha", "residency": "eu", "first_admin": "u-admin"}),
         ),
     )
     .await;
@@ -750,7 +750,7 @@ async fn portfolio_and_footprint_use_live_read_models() {
         sqlx::query(
             "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, \
                                      status, started_at) \
-             VALUES ($1, $2, 'CS-' || $3::int8, 'conv-' || $3::int8, 'web_chat', 'prod', 0, $4, \
+             VALUES ($1, $2, 'CS-' || $3::int8, 'conv-' || $3::int8, 'web_chat', 'prod', NULL, $4, \
                      now() - make_interval(days => $5))",
         )
         .bind(t)
