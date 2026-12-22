@@ -123,21 +123,33 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
     let gates_binding = if provider_bound {
         true
     } else {
-        design::value(
-            &mut *c,
-            cx.reg,
-            cx.job,
-            &cx.design,
-            "llm_use",
-            &crate::providers::targets::use_ref(crate::providers::llm::Use::Gates.as_str()),
+        // The tenant-services registry (#196) is the canonical binding: a registered decision_model serves the
+        // gates use. Migrated tenants may still carry a legacy llm_use binding; keep honouring it.
+        let registered = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM tenant_service_endpoint \
+              WHERE service = 'decision_model' AND destination_url IS NOT NULL AND model IS NOT NULL)",
         )
-        .await?
-        .and_then(|v| {
-            v.get("provider_id")
-                .and_then(|x| x.as_str())
-                .map(str::to_owned)
-        })
-        .is_some()
+        .fetch_one(&mut *c)
+        .await?;
+        if registered {
+            true
+        } else {
+            design::value(
+                &mut *c,
+                cx.reg,
+                cx.job,
+                &cx.design,
+                "llm_use",
+                &crate::providers::targets::use_ref(crate::providers::llm::Use::Gates.as_str()),
+            )
+            .await?
+            .and_then(|v| {
+                v.get("provider_id")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_owned)
+            })
+            .is_some()
+        }
     };
     let unbound = asked > 0 && !gates_binding;
     let (status, detail) = if n == 0 {
