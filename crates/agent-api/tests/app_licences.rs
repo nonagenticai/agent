@@ -537,8 +537,8 @@ async fn a_forbidden_ensure_is_terminal_and_a_refusal_is_a_visible_retry_before_
     let rows = status_rows(&f).await;
     assert_eq!(
         rows.len(),
-        3,
-        "the refusal is recorded on every pending app: {rows:?}"
+        2,
+        "the refusal is recorded on every pending app (inference-router is skipped as NotConfigured since BYO services): {rows:?}"
     );
     for (app, licence, _, provisioned, last_error) in &rows {
         assert!(licence.is_none() && !*provisioned, "{app}");
@@ -585,7 +585,7 @@ async fn a_tenant_owner_only_403_is_explained_and_recorded_on_every_pending_app(
         err.message
     );
     let rows = status_rows(&f).await;
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
     for (app, licence, _, provisioned, last_error) in &rows {
         assert!(licence.is_none() && !*provisioned, "{app}");
         let text = last_error.as_deref().expect("the error is surfaced");
@@ -630,7 +630,7 @@ async fn a_timed_out_ensure_is_retried_with_a_bounded_state_and_audited() {
     assert_eq!((err.code, err.retry), ("bundle_ensure_failed", true));
     assert!(err.message.contains("timed out"), "{}", err.message);
     let rows = status_rows(&f).await;
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
     for (app, licence, _, provisioned, last_error) in &rows {
         assert!(licence.is_none() && !*provisioned, "{app}");
         let text = last_error.as_deref().expect("the error is surfaced");
