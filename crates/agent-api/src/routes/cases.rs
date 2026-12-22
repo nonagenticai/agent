@@ -223,7 +223,8 @@ async fn caseload(
 /// `POST /api/jobs/{job}/cases/{id}/close` — `support_manager` or `tenant_admin`: close a non-resolved
 /// case as resolved with outcome `closed_by_staff` (an already resolved case answers 200 unchanged). 404
 /// `case_not_found`; 409 `case_has_open_handover` while a handover item is open; 409 `case_already_closed`
-/// for a case cancelled offboard. Records a `state` timeline event and audits `case.close`.
+/// for a case with a terminal outcome (`not_eligible`, `failed`, `cancelled_offboard`). Records a `state`
+/// timeline event, audits `case.close`, and cancels any unfinished MCP task of the conversation.
 async fn close_case(
     JobMember(j): JobMember,
     State(st): State<AppState>,
@@ -251,12 +252,22 @@ async fn close_case(
         tx.commit().await?;
         return Ok(Json(case));
     }
-    if status == "cancelled_offboard" {
+    if matches!(
+        status.as_str(),
+        "not_eligible" | "failed" | "cancelled_offboard"
+    ) {
         return Err(ApiError::Conflict(
             "case_already_closed",
-            "This case was cancelled offboard and cannot be closed here.".into(),
+            "This case already has a terminal outcome and cannot be closed here.".into(),
         ));
     }
+    let conversation_id: String = sqlx::query_scalar(
+        "SELECT conversation_id FROM agent_case WHERE job_id = $1 AND case_id = $2",
+    )
+    .bind(j.job_id)
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
     let open_handover: Option<String> = sqlx::query_scalar(
         "SELECT id FROM agent_handover_items \
           WHERE job_id = $1 AND case_id = $2 \
@@ -275,7 +286,8 @@ async fn close_case(
     }
     sqlx::query(
         "UPDATE agent_case SET status = 'resolved', outcome = 'closed_by_staff', \
-                resolved_at = now(), updated_at = now() \
+                resolved_at = now(), updated_at = now(), \
+                duration_ms = GREATEST(0, (EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::bigint) \
           WHERE job_id = $1 AND case_id = $2",
     )
     .bind(j.job_id)
@@ -302,6 +314,8 @@ async fn close_case(
     .await?;
     let case = case_row(&mut tx, &j, &id).await?;
     tx.commit().await?;
+    let scope = crate::interaction::Scope::from(&j);
+    crate::runtime::task_relay::cancel_open(&st, &scope, &conversation_id).await;
     Ok(Json(case))
 }
 
