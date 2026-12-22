@@ -4,13 +4,22 @@
 //! conversation. Real Postgres 18. Bytes are only ever read through the store's `get` (here: through the route).
 use crate::common;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
+use std::sync::Arc;
 
+use agent_api::attachments::artifacts::ArtifactsClient;
 use agent_api::attachments::store::{AttachmentStore, Direction, NewAttachment, PgAttachmentStore};
 use agent_api::attachments::validate;
+use agent_api::channels::bindings::Binding;
+use agent_api::channels::core::{CoreLink, InternalKey};
+use agent_api::channels::webchat::{self, WebChat, WebChatConfig};
+use agent_api::channels::{ChannelKind, EdgeState, Registry, Side, router};
+use agent_api::interaction::{Scope, Unconfigured};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::conv::{self, Ctx, EDGE_KEY, code};
+use common::{minter, person};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -480,4 +489,181 @@ async fn the_generic_upload_serves_a_channel_without_a_web_chat_session() {
         assert_eq!(s, StatusCode::OK, "{conv}");
         assert_eq!(h["content-type"], "image/png");
     }
+}
+
+/// One agent-edge replica in front of the agent-api at `core`, serving the job's web chat binding (`wk_test`).
+fn edge_replica(c: &Ctx, core: &Arc<CoreLink>) -> EdgeState {
+    let mut st = EdgeState::new(Registry::default(), Arc::new(Unconfigured));
+    st.core = Some(core.clone());
+    st.bindings.replace_core(vec![Binding {
+        id: Some(c.wc),
+        kind: ChannelKind::WebChat,
+        side: Side::Customer,
+        external_id: "wk_test".into(),
+        scope: Scope {
+            tenant: c.t,
+            job_id: c.job,
+            job_key: "j1".into(),
+        },
+        env: "prod".into(),
+        settings: json!({}),
+        credential: None,
+    }]);
+    st.webchat = Some(Arc::new(WebChat::new(WebChatConfig {
+        bindings: BTreeMap::new(),
+        allowed_origins: BTreeSet::new(),
+        public_url: "https://chat.nonagentic.ai".into(),
+    })));
+    st
+}
+
+/// A real core on a port and one agent-edge replica in front of it.
+async fn edge_and_core(c: &Ctx) -> axum::Router {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let app = c.e.app.clone();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let key = InternalKey::new(EDGE_KEY).unwrap();
+    let core = Arc::new(CoreLink::new(format!("http://{addr}"), key).unwrap());
+    router(edge_replica(c, &core))
+}
+
+/// The live blocker: the runner uploads an agent image with the tenant's minted `App::Agent` bearer and
+/// `X-Visibility: user`, so artifact_service's visibility scope answers 404 to the standalone stored licence that
+/// web chat/staff downloads used. The download now presents the minted bearer first (and keeps the stored licence as
+/// the fallback for rows uploaded through it), while visibility and tenant scoping stay enforced by artifact_service.
+#[tokio::test]
+async fn an_agent_attachment_uploaded_on_the_bundle_bearer_downloads_through_webchat_and_staff() {
+    const AGENT_TOKEN: &str = "agent-bundle-token-sw9-regression";
+    const AGENT_SUBJECT: &str = "subject-bundle-agent-sw9-regression";
+    let c = conv::setup().await;
+    minter::grant_shared(c.t, "agent", AGENT_TOKEN);
+    c.artifacts.allow(c.t, AGENT_TOKEN, AGENT_SUBJECT);
+    let (conv_id, session) = open(&c, "wc-agent-att").await;
+    let msg_id: Uuid = sqlx::query_scalar(
+        "SELECT message_id FROM conversation_message WHERE conversation_id = $1 AND tenant_id = $2 \
+         ORDER BY at_ms, message_id LIMIT 1",
+    )
+    .bind(&conv_id)
+    .bind(c.t)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+
+    // Store the generated image exactly as `image.generate` does: the minted App::Agent bearer, linked to its
+    // agent message, direction `agent`, X-Visibility: user at artifact_service.
+    let bundle = agent_api::conveyor::artifacts_licence(&c.e.state, c.t)
+        .await
+        .unwrap();
+    let accepted = validate::accept(&png(), "generated.png").unwrap();
+    let mut tx = agent_api::conversations::store::begin_job(&c.e.state.db, c.t, c.job)
+        .await
+        .unwrap();
+    let meta = PgAttachmentStore::for_state(&c.e.state)
+        .put_linked_with(
+            &mut tx,
+            &bundle,
+            NewAttachment {
+                conversation_id: &conv_id,
+                direction: Direction::Agent,
+                created_by: "agent",
+                accepted: &accepted,
+            },
+            msg_id,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(c.artifacts.uploads()[0].visibility, "user");
+
+    // Reproduction of the live failure: artifact_service answers 404 to the tenant's standalone stored licence
+    // (different subject) and 200 only to the minted bundle bearer.
+    let client = ArtifactsClient::for_state(&c.e.state);
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    assert_eq!(
+        client.download(&stored, meta.artifact_id).await.unwrap(),
+        None,
+        "standalone stored licence cannot see a bundle-uploaded user-visibility artifact"
+    );
+    assert_eq!(
+        client
+            .download(&bundle, meta.artifact_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(accepted.bytes.as_slice())
+    );
+
+    // Core's internal attachment door (web chat / Telegram delivery) now serves it.
+    let (s, _, bytes) = fetch(&c, &fetch_path(&c, &conv_id, &meta.id.to_string())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(bytes, accepted.bytes);
+
+    // The staff/console download route reads it through the same store.
+    let staff_req = Request::get(format!(
+        "/api/jobs/j1/conversations/{conv_id}/attachments/{}",
+        meta.id
+    ))
+    .header("authorization", format!("Bearer {}", person("u-obs", &[])))
+    .body(Body::empty())
+    .unwrap();
+    let (s, _, bytes) = raw(&c, staff_req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(bytes, accepted.bytes);
+
+    // The public web chat route (edge verifies token + session, proxies core) serves it too.
+    let edge = edge_and_core(&c).await;
+    let key = InternalKey::new(EDGE_KEY).unwrap();
+    let wire = webchat::new_conversation_id();
+    let conv_token = webchat::issue_token(&key, &wire, &format!("{conv_id}~{}", c.wc));
+    let public_url = format!(
+        "/api/webchat/conversations/{wire}/attachments/{}?token={conv_token}",
+        meta.id
+    );
+    let resp = edge
+        .clone()
+        .oneshot(
+            Request::get(&public_url)
+                .header("authorization", format!("Bearer {session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "image/png");
+    let public_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    assert_eq!(public_bytes, accepted.bytes);
+
+    // Permissions stay scoped: another conversation's session is refused by the public route, and another
+    // tenant's minted bearer (even with the same licence subject) gets artifact_service's uniform 404.
+    let (_, other_session) = open(&c, "wc-agent-att-other").await;
+    let resp = edge
+        .oneshot(
+            Request::get(&public_url)
+                .header("authorization", format!("Bearer {other_session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let beta = Uuid::new_v4();
+    minter::grant_shared(beta, "agent", "other-tenant-agent-token");
+    c.artifacts
+        .allow(beta, "other-tenant-agent-token", AGENT_SUBJECT);
+    let other = agent_api::conveyor::artifacts_licence(&c.e.state, beta)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.download(&other, meta.artifact_id).await.unwrap(),
+        None,
+        "another tenant's bearer cannot read this tenant's artifact"
+    );
 }

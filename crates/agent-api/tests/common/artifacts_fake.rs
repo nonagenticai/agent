@@ -6,9 +6,11 @@
 //! - `GET /projects/{p}/artifacts?tags=<tag>&limit=<n>` (artifact_service `list_artifacts`): a JSON array of the
 //!   stored artifacts carrying that tag, each `{"id", "tags", ...}` (the sweep of upload intents finds orphans by
 //!   `att:<id>`); counted in [`Artifacts::lists`].
-//! - Auth: `Authorization: Bearer <the pinned licence>` AND `X-Tenant-Id: <the pinned tenant uuid>`; anything else is
-//!   401 (bad token) / 403 (another tenant) and counted in [`Artifacts::bad_auth`] (a test asserts it is 0 on the happy paths). The project must be the
-//!   fixed attachments project.
+//! - Auth: `Authorization: Bearer <a known licence>` AND `X-Tenant-Id: <that licence's tenant uuid>`; anything else
+//!   is 401 (bad token) / 403 (another tenant) and counted in [`Artifacts::bad_auth`] (a test asserts it is 0 on the
+//!   happy paths). The project must be the fixed attachments project. Each known licence has a subject, exactly as
+//!   artifact_service's introspected licence does: a `visibility=user` artifact is readable/deletable only by the
+//!   subject that uploaded it, and visible/listable only inside its own tenant (a non-visible row is the uniform 404).
 //! - [`Mode`]: how the next uploads answer (infected 422 `detail.code=malware`, scanner down 503
 //!   `detail.code=scan_unavailable`, a bare 422 / 503 / 500).
 use std::collections::HashMap;
@@ -55,14 +57,39 @@ pub struct Upload {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct Token {
+    tenant: Uuid,
+    token: String,
+    subject: String,
+}
+
+#[derive(Clone)]
+struct Stored {
+    content_type: String,
+    bytes: Vec<u8>,
+    /// `None` for fixtures inserted with [`Artifacts::put`]: visible to any tenant (a `visibility=tenant` row).
+    tenant: Option<Uuid>,
+    visibility: String,
+    /// The licence subject that created a `visibility=user` row.
+    subject: String,
+}
+
+impl Stored {
+    fn visible_to(&self, tenant: Uuid, subject: &str) -> bool {
+        self.tenant.is_none_or(|t| t == tenant)
+            && (self.visibility != "user" || self.subject == subject)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
-    /// artifact id → (content type, bytes)
-    store: HashMap<Uuid, (String, Vec<u8>)>,
+    /// artifact id → the stored bytes and their visibility scope
+    store: HashMap<Uuid, Stored>,
     uploads: Vec<Upload>,
     deletes: Vec<Uuid>,
-    /// The (tenant, licence token) every request must carry.
-    pin: Option<(Uuid, String)>,
+    /// Every licence token the fake accepts, with its tenant and licence subject.
+    tokens: Vec<Token>,
 }
 
 #[derive(Clone, Default)]
@@ -85,8 +112,26 @@ pub struct Artifacts {
 }
 
 impl Artifacts {
+    /// Accept only `token` for `tenant` (a fresh standalone licence). Its subject is stable per token.
     pub fn pin(&self, tenant: Uuid, token: &str) {
-        self.inner.lock().unwrap().pin = Some((tenant, token.to_string()));
+        let mut g = self.inner.lock().unwrap();
+        g.tokens.clear();
+        g.tokens.push(Token {
+            tenant,
+            token: token.to_string(),
+            subject: format!("subject:{token}"),
+        });
+    }
+    /// Accept an additional `token` of `tenant` with licence subject `subject`, keeping the pinned ones (a tenant's
+    /// minted bundle bearer sits beside its standalone stored licence with a different subject).
+    pub fn allow(&self, tenant: Uuid, token: &str, subject: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.tokens.retain(|t| t.token != token);
+        g.tokens.push(Token {
+            tenant,
+            token: token.to_string(),
+            subject: subject.to_string(),
+        });
     }
     pub fn set_mode(&self, m: Mode) {
         *self.mode.lock().unwrap() = m;
@@ -103,24 +148,37 @@ impl Artifacts {
             .unwrap()
             .store
             .get(&artifact)
-            .map(|(_, b)| b.clone())
+            .map(|s| s.bytes.clone())
     }
     pub fn holds(&self, artifact: Uuid) -> bool {
         self.inner.lock().unwrap().store.contains_key(&artifact)
     }
-    /// Put bytes in as if an earlier upload had stored them.
+    /// Put bytes in as if an earlier upload had stored them (tenant-visible).
     pub fn put(&self, artifact: Uuid, content_type: &str, bytes: &[u8]) {
-        self.inner
-            .lock()
-            .unwrap()
-            .store
-            .insert(artifact, (content_type.to_string(), bytes.to_vec()));
+        self.inner.lock().unwrap().store.insert(
+            artifact,
+            Stored {
+                content_type: content_type.to_string(),
+                bytes: bytes.to_vec(),
+                tenant: None,
+                visibility: "tenant".to_string(),
+                subject: String::new(),
+            },
+        );
     }
     /// Put bytes in as if an earlier upload had stored them, tagged like the real one (`tags` comma-separated).
     pub fn put_tagged(&self, artifact: Uuid, content_type: &str, bytes: &[u8], tags: &str) {
         let mut g = self.inner.lock().unwrap();
-        g.store
-            .insert(artifact, (content_type.to_string(), bytes.to_vec()));
+        g.store.insert(
+            artifact,
+            Stored {
+                content_type: content_type.to_string(),
+                bytes: bytes.to_vec(),
+                tenant: None,
+                visibility: "tenant".to_string(),
+                subject: String::new(),
+            },
+        );
         g.uploads.push(Upload {
             artifact,
             content_type: content_type.to_string(),
@@ -133,50 +191,46 @@ impl Artifacts {
         self.inner.lock().unwrap().store.len()
     }
 
-    fn authorised(&self, h: &HeaderMap, project: &str) -> bool {
-        let ok = {
+    /// The caller's `(tenant, licence subject)` for an authenticated request, or the 401/403 answer.
+    fn caller(&self, h: &HeaderMap, project: &str) -> Result<(Uuid, String), Response> {
+        let auth = h
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        let tenant_hdr = h
+            .get("x-tenant-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let found = {
             let g = self.inner.lock().unwrap();
-            match &g.pin {
-                Some((tenant, token)) => {
-                    h.get("authorization").and_then(|v| v.to_str().ok())
-                        == Some(format!("Bearer {token}").as_str())
-                        && h.get("x-tenant-id").and_then(|v| v.to_str().ok())
-                            == Some(tenant.to_string().as_str())
-                }
-                None => false,
+            auth.and_then(|tok| {
+                g.tokens
+                    .iter()
+                    .find(|t| t.token == tok)
+                    .map(|t| (t.tenant, t.subject.clone()))
+            })
+        };
+        match found {
+            Some((tenant, subject)) if project == PROJECT && tenant_hdr == Some(tenant) => {
+                Ok((tenant, subject))
             }
-        } && project == PROJECT;
-        if !ok {
-            self.bad_auth.fetch_add(1, Ordering::SeqCst);
-        }
-        ok
-    }
-}
-
-/// 401 `TENANT_PROOF_REQUIRED` for a bad (or missing) token, 403 `TENANT_PROOF_MISMATCH` for another tenant.
-fn forbidden(a: &Artifacts, h: &HeaderMap) -> Response {
-    let token_ok = {
-        let g = a.inner.lock().unwrap();
-        match &g.pin {
-            Some((_, token)) => {
-                h.get("authorization").and_then(|v| v.to_str().ok())
-                    == Some(format!("Bearer {token}").as_str())
+            Some(_) => {
+                self.bad_auth.fetch_add(1, Ordering::SeqCst);
+                Err((
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({"error": {"code": "TENANT_PROOF_MISMATCH", "status": 403}})),
+                )
+                    .into_response())
             }
-            None => false,
+            None => {
+                self.bad_auth.fetch_add(1, Ordering::SeqCst);
+                Err((
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": {"code": "TENANT_PROOF_REQUIRED", "status": 401}})),
+                )
+                    .into_response())
+            }
         }
-    };
-    if token_ok {
-        (
-            StatusCode::FORBIDDEN,
-            axum::Json(json!({"error": {"code": "TENANT_PROOF_MISMATCH", "status": 403}})),
-        )
-            .into_response()
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(json!({"error": {"code": "TENANT_PROOF_REQUIRED", "status": 401}})),
-        )
-            .into_response()
     }
 }
 
@@ -187,16 +241,23 @@ async fn upload(
     mut mp: Multipart,
 ) -> Response {
     a.upload_attempts.fetch_add(1, Ordering::SeqCst);
-    if !a.authorised(&h, &project) {
-        return forbidden(&a, &h);
-    }
+    let (tenant, subject) = match a.caller(&h, &project) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let raw_visibility = h
+        .get("x-visibility")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("tenant")
+        .trim()
+        .to_lowercase();
     let mut up = Upload {
         artifact: Uuid::new_v4(),
-        visibility: h
-            .get("x-visibility")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("tenant")
-            .to_string(),
+        visibility: if raw_visibility == "user" {
+            "user".to_string()
+        } else {
+            "tenant".to_string()
+        },
         ..Upload::default()
     };
     while let Ok(Some(field)) = mp.next_field().await {
@@ -263,8 +324,16 @@ async fn upload(
     let id = up.artifact;
     {
         let mut g = a.inner.lock().unwrap();
-        g.store
-            .insert(id, (up.content_type.clone(), up.bytes.clone()));
+        g.store.insert(
+            id,
+            Stored {
+                content_type: up.content_type.clone(),
+                bytes: up.bytes.clone(),
+                tenant: Some(tenant),
+                visibility: up.visibility.clone(),
+                subject,
+            },
+        );
         g.uploads.push(up.clone());
     }
     axum::Json(json!({
@@ -279,10 +348,17 @@ async fn download(
     Path((project, id)): Path<(String, Uuid)>,
     h: HeaderMap,
 ) -> Response {
-    if !a.authorised(&h, &project) {
-        return forbidden(&a, &h);
-    }
-    let found = a.inner.lock().unwrap().store.get(&id).cloned();
+    let (tenant, subject) = match a.caller(&h, &project) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let found = {
+        let g = a.inner.lock().unwrap();
+        g.store
+            .get(&id)
+            .filter(|s| s.visible_to(tenant, &subject))
+            .map(|s| (s.content_type.clone(), s.bytes.clone()))
+    };
     match found {
         Some((ct, bytes)) => ([(header::CONTENT_TYPE, ct)], bytes).into_response(),
         None => (
@@ -299,9 +375,10 @@ async fn list(
     Query(q): Query<HashMap<String, String>>,
     h: HeaderMap,
 ) -> Response {
-    if !a.authorised(&h, &project) {
-        return forbidden(&a, &h);
-    }
+    let (tenant, subject) = match a.caller(&h, &project) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     a.lists.fetch_add(1, Ordering::SeqCst);
     if a.list_fails.load(Ordering::SeqCst) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -311,7 +388,11 @@ async fn list(
     let found: Vec<serde_json::Value> = g
         .uploads
         .iter()
-        .filter(|u| g.store.contains_key(&u.artifact))
+        .filter(|u| {
+            g.store
+                .get(&u.artifact)
+                .is_some_and(|s| s.visible_to(tenant, &subject))
+        })
         .filter(|u| want.is_empty() || u.tags.split(',').any(|t| t.trim() == want))
         .map(|u| {
             let tags: Vec<&str> = u.tags.split(',').map(str::trim).collect();
@@ -326,15 +407,20 @@ async fn remove(
     Path((project, id)): Path<(String, Uuid)>,
     h: HeaderMap,
 ) -> Response {
-    if !a.authorised(&h, &project) {
-        return forbidden(&a, &h);
-    }
+    let (tenant, subject) = match a.caller(&h, &project) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     if a.delete_fails.load(Ordering::SeqCst) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let mut g = a.inner.lock().unwrap();
     g.deletes.push(id);
-    if g.store.remove(&id).is_some() {
+    let visible = g
+        .store
+        .get(&id)
+        .is_some_and(|s| s.visible_to(tenant, &subject));
+    if visible && g.store.remove(&id).is_some() {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (
