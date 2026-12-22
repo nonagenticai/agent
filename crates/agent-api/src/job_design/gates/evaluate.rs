@@ -596,8 +596,7 @@ fn has_phrase(hay: &str, phrase: &str) -> bool {
 /// collapsed to one space.
 fn normalise(text: &str) -> String {
     text.to_lowercase()
-        .replace('\u{2019}', "'")
-        .replace('\u{2018}', "'")
+        .replace(['\u{2019}', '\u{2018}'], "'")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -659,7 +658,7 @@ fn luhn_ok(digits: &str) -> bool {
         sum += d;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// Card-number-like digit runs: 13–19 digits, either passing the Luhn checksum or printed in card groups (spaces or
@@ -824,11 +823,7 @@ pub fn credential_secret_signal(text: &str) -> bool {
         if next_idx < words.len() {
             let next = words[next_idx];
             let otp_like = !matches!(key, "password" | "passwd" | "passcode" | "pwd");
-            if next == ":" || next == "=" {
-                if next_idx + 1 < words.len() && credential_value(words[next_idx + 1]) {
-                    return true;
-                }
-            } else if next == "is" || next == "was" {
+            if matches!(next, ":" | "=" | "is" | "was") {
                 if next_idx + 1 < words.len() && credential_value(words[next_idx + 1]) {
                     return true;
                 }
