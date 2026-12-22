@@ -5,8 +5,8 @@
 //!    kind when the question names no activity or its stage has none) → `response` + `cited`.
 //! 2. **Citation check first**: no citation → `rejected / missing_citation`; citations but none of the reference's
 //!    document → `rejected / wrong_citation`. The judge is not asked then.
-//! 3. **Judge** ([`Judge`]; live: [`LayaJudge`] on the job's `gates` binding, one choice question "same answer?",
-//!    or [`OpenAiJudge`] on the inference-router for a tenant listed in `INTERNAL_LLM_JUDGE_TENANTS`):
+//! 3. **Judge** ([`Judge`]; the tenant's `decision_model` service: [`LayaJudge`] for `systemone_jev`, one choice
+//!    question "same answer?", or [`OpenAiJudge`] for a chat format):
 //!    `yes` → `pass`, `no` → `rejected / incorrect`; `partly`, a confidence below [`MIN_CONFIDENCE`], an unbound
 //!    judge or any judge error → `pending` (needs a person), never `pass`.
 //!
@@ -31,7 +31,6 @@ use crate::netguard;
 use crate::providers::llm::{self, Kind, ResolvedLlm};
 use crate::state::AppState;
 use crate::strata::rag::{Hit, QueryReq};
-use crate::tenants::app_licence::Renewal;
 use crate::usage::LlmUsage;
 
 /// A cut run's question concurrency (B8-5).
@@ -745,42 +744,44 @@ pub struct LayaJudge {
     key: Option<String>,
     provider_id: String,
     funding: &'static str,
+    api_format: String,
 }
 
 impl LayaJudge {
     /// `None` when the client cannot be built (the judge is then unavailable: `pending`).
     pub async fn for_resolved(
         r: &ResolvedLlm,
-        policy: &netguard::Policy,
-        tenant: Uuid,
+        _policy: &netguard::Policy,
+        _tenant: Uuid,
     ) -> Option<Self> {
-        let url = format!(
-            "{}{}",
-            r.base_url.trim_end_matches('/'),
-            crate::job_design::gates::laya::SYSTEMONE_PATH
-        );
-        let http = if r.provider_id.is_none() {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(PER_QUESTION)
-                .build()
-                .ok()?
-        } else {
-            let checked = netguard::check_url(&url, policy, tenant).ok()?;
-            netguard::pinned_client(&checked, policy, tenant, PER_QUESTION)
+        let (http, _url, _reason) =
+            crate::services::policy::pinned_client(&r.base_url, PER_QUESTION)
                 .await
-                .ok()?
+                .ok()?;
+        let api_format = if r.api_format.is_empty() {
+            "systemone_jev".to_string()
+        } else {
+            r.api_format.clone()
+        };
+        let url = if api_format == "systemone_jev" {
+            crate::services::formats::join_url(
+                &r.base_url,
+                crate::job_design::gates::laya::SYSTEMONE_PATH,
+            )
+        } else {
+            crate::services::formats::chat_url(&r.base_url, &api_format, &r.model)?
         };
         Some(Self {
             http,
             url,
             model: r.model.clone(),
             key: r.key.as_ref().map(|k| k.expose().to_owned()),
-            provider_id: r.provider_id.map_or_else(
-                || crate::turn::qualify::INTERNAL_PROVIDER.to_owned(),
-                |p| p.to_string(),
-            ),
+            provider_id: r
+                .provider_id
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| r.service.clone()),
             funding: r.funding,
+            api_format,
         })
     }
 
@@ -805,15 +806,39 @@ impl Judge for LayaJudge {
     ) -> BoxFuture<'a, Result<Judged, JudgeFailed>> {
         Box::pin(async move {
             let started = Instant::now();
+            let fail = |code: &'static str| JudgeFailed { code, usage: None };
+            let chat = self.api_format != "systemone_jev";
+            let payload = if chat {
+                crate::services::formats::encode_chat_body(
+                    &self.api_format,
+                    &json!({
+                        "model": self.model,
+                        "messages": [
+                            {"role": "system", "content": "You grade whether an answer matches what is expected. Reply with JSON only: {\"says\": \"same\"|\"partly\"|\"different\", \"confidence\": <0..1>}."},
+                            {"role": "user", "content": json!({"question": q.question, "expected": q.expected, "response": response}).to_string()},
+                        ],
+                        "temperature": 0,
+                        "max_tokens": 512,
+                        "response_format": {"type": "json_object"},
+                    }),
+                )
+            } else {
+                serde_json::to_value(judge_request(&self.model, q, response)).unwrap_or(Value::Null)
+            };
             let mut req = self
                 .http
                 .post(&self.url)
                 .timeout(PER_QUESTION)
-                .json(&judge_request(&self.model, q, response));
-            if let Some(k) = &self.key {
+                .json(&payload);
+            if chat {
+                req = crate::services::formats::apply_auth(
+                    req,
+                    &self.api_format,
+                    self.key.as_deref(),
+                );
+            } else if let Some(k) = &self.key {
                 req = req.bearer_auth(k);
             }
-            let fail = |code: &'static str| JudgeFailed { code, usage: None };
             let resp = req.send().await.map_err(|e| {
                 fail(if e.is_timeout() {
                     "timeout"
@@ -824,9 +849,44 @@ impl Judge for LayaJudge {
             if !resp.status().is_success() {
                 return Err(fail("status"));
             }
-            let v: Value = resp.json().await.map_err(|_| fail("bad_body"))?;
+            let raw: Value = resp.json().await.map_err(|_| fail("bad_body"))?;
             let ms = started.elapsed().as_millis();
-            match decode_judge(&v) {
+            if chat {
+                let v = crate::services::formats::decode_chat_response(&self.api_format, raw);
+                let content = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or_default();
+                let Ok(parsed) = serde_json::from_str::<Value>(content.trim()) else {
+                    return Err(JudgeFailed {
+                        code: "bad_body",
+                        usage: Some(self.usage(None, 0, 0, ms)),
+                    });
+                };
+                let says = match parsed.get("says").and_then(Value::as_str) {
+                    Some("same") => Says::Same,
+                    Some("partly") => Says::Partly,
+                    Some("different") => Says::Different,
+                    _ => {
+                        return Err(JudgeFailed {
+                            code: "bad_body",
+                            usage: Some(self.usage(None, 0, 0, ms)),
+                        });
+                    }
+                };
+                let confidence = parsed
+                    .get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                let tin = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+                let tout = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+                return Ok(Judged {
+                    says,
+                    confidence,
+                    usage: Some(self.usage(None, tin, tout, ms)),
+                });
+            }
+            match decode_judge(&raw) {
                 Some((says, confidence, tin, tout, model)) => Ok(Judged {
                     says,
                     confidence,
@@ -841,8 +901,8 @@ impl Judge for LayaJudge {
     }
 }
 
-/// The OpenAI-compatible judge on a resolved inference-router (or tenant) provider: JSON-mode chat completion with
-/// the same rubric as [`judge_request`]. No URL, key or body is ever logged or returned.
+/// The OpenAI-compatible judge on a resolved tenant `decision_model` service: JSON-mode chat completion with the
+/// same rubric as [`judge_request`]. No URL, key or body is ever logged or returned.
 pub struct OpenAiJudge {
     http: reqwest::Client,
     url: String,
@@ -851,45 +911,39 @@ pub struct OpenAiJudge {
     provider_id: String,
     funding: &'static str,
     local_gpu: bool,
-    /// A tenant bundle token (`ResolvedLlm::tenant_licence`) is re-minted once on a 401, like the qualifier's.
-    renew: Option<Renewal>,
+    api_format: String,
 }
 
 impl OpenAiJudge {
-    /// `None` when the client cannot be built or a tenant provider has no key (the judge is then unavailable:
-    /// `pending`). A tenant provider goes through the netguard; the internal router is called directly.
+    /// `None` when the destination client cannot be built or the service format has no chat path (the judge is then
+    /// unavailable: `pending`). The service destination passes the tenant-services destination policy.
     pub async fn for_resolved(
         r: &ResolvedLlm,
-        policy: &netguard::Policy,
-        tenant: Uuid,
-        renew: Option<Renewal>,
+        _policy: &netguard::Policy,
+        _tenant: Uuid,
     ) -> Option<Self> {
-        let url = format!(
-            "{}{}",
-            r.base_url.trim_end_matches('/'),
-            "/chat/completions"
-        );
-        let http = if r.provider_id.is_none() {
-            llm::platform_client(OPENAI_JUDGE_TIMEOUT, r.effective_tenant, r.actor).ok()?
+        let api_format = if r.api_format.is_empty() {
+            "openai_chat".to_string()
         } else {
-            r.key.as_ref()?;
-            let checked = netguard::check_url(&url, policy, tenant).ok()?;
-            netguard::pinned_client(&checked, policy, tenant, OPENAI_JUDGE_TIMEOUT)
-                .await
-                .ok()?
+            r.api_format.clone()
         };
+        let url = crate::services::formats::chat_url(&r.base_url, &api_format, &r.model)?;
+        let (http, _url, _reason) =
+            crate::services::policy::pinned_client(&r.base_url, OPENAI_JUDGE_TIMEOUT)
+                .await
+                .ok()?;
         Some(Self {
             http,
             url,
             model: r.model.clone(),
             key: r.key.as_ref().map(|k| k.expose().to_owned()),
-            provider_id: r.provider_id.map_or_else(
-                || crate::turn::qualify::INTERNAL_PROVIDER.to_owned(),
-                |p| p.to_string(),
-            ),
+            provider_id: r
+                .provider_id
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| r.service.clone()),
             funding: r.funding,
             local_gpu: r.funding == "local_gpu",
-            renew,
+            api_format,
         })
     }
 
@@ -916,10 +970,8 @@ impl OpenAiJudge {
         let sent = tokio::time::timeout_at(
             deadline,
             llm::send_with_transient_retry(|| {
-                let mut req = self.http.post(&self.url).json(body);
-                if let Some(k) = token.filter(|k| !k.is_empty()) {
-                    req = req.bearer_auth(k);
-                }
+                let req = self.http.post(&self.url).json(body);
+                let req = crate::services::formats::apply_auth(req, &self.api_format, token);
                 req.send()
             }),
         )
@@ -942,51 +994,37 @@ impl Judge for OpenAiJudge {
         Box::pin(async move {
             let started = Instant::now();
             let deadline = tokio::time::Instant::now() + OPENAI_JUDGE_TIMEOUT;
-            let body = openai_judge_request(&self.model, q, response, self.local_gpu);
+            let body = crate::services::formats::encode_chat_body(
+                &self.api_format,
+                &openai_judge_request(&self.model, q, response, self.local_gpu),
+            );
             let fail = |code: &'static str| JudgeFailed { code, usage: None };
-            let mut token = self.key.clone();
-            let mut attempt = 0u8;
-            loop {
-                attempt += 1;
-                let resp = match self.send(&body, token.as_deref(), deadline).await {
-                    Ok(r) => r,
-                    Err(code) => return Err(fail(code)),
-                };
-                if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                    && attempt == 1
-                    && let Some(renew) = &self.renew
-                {
-                    tracing::warn!(
-                        tenant = %renew.tenant(),
-                        "validation_judge_tenant_token_refused"
-                    );
-                    if let Some(fresh) = renew.fresh().await {
-                        token = Some(fresh);
-                        continue;
-                    }
-                }
-                if !resp.status().is_success() {
-                    return Err(fail("status"));
-                }
-                let v: Value = resp.json().await.map_err(|_| fail("bad_body"))?;
-                let ms = started.elapsed().as_millis();
-                let tok = |k: &str| v["usage"][k].as_u64().unwrap_or(0);
-                let model = v["model"].as_str().map(str::to_string);
-                let content = v["choices"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap_or_default();
-                let usage = self.usage(model, tok("prompt_tokens"), tok("completion_tokens"), ms);
-                return match decode_openai_judge_content(content) {
-                    Some((says, confidence)) => Ok(Judged {
-                        says,
-                        confidence,
-                        usage: Some(usage),
-                    }),
-                    None => Err(JudgeFailed {
-                        code: "bad_body",
-                        usage: Some(usage),
-                    }),
-                };
+            let resp = match self.send(&body, self.key.as_deref(), deadline).await {
+                Ok(r) => r,
+                Err(code) => return Err(fail(code)),
+            };
+            if !resp.status().is_success() {
+                return Err(fail("status"));
+            }
+            let raw: Value = resp.json().await.map_err(|_| fail("bad_body"))?;
+            let ms = started.elapsed().as_millis();
+            let v = crate::services::formats::decode_chat_response(&self.api_format, raw);
+            let tok = |k: &str| v["usage"][k].as_u64().unwrap_or(0);
+            let model = v["model"].as_str().map(str::to_string);
+            let content = v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or_default();
+            let usage = self.usage(model, tok("prompt_tokens"), tok("completion_tokens"), ms);
+            match decode_openai_judge_content(content) {
+                Some((says, confidence)) => Ok(Judged {
+                    says,
+                    confidence,
+                    usage: Some(usage),
+                }),
+                None => Err(JudgeFailed {
+                    code: "bad_body",
+                    usage: Some(usage),
+                }),
             }
         })
     }
@@ -1001,8 +1039,7 @@ pub async fn judge_from_resolved(st: &AppState, r: &ResolvedLlm, tenant: Uuid) -
             None => Arc::new(NoJudge),
         },
         Kind::Openai => {
-            let renew = r.tenant_licence.map(|app| Renewal::new(st, tenant, app));
-            match OpenAiJudge::for_resolved(r, &st.cfg.connector_policy, tenant, renew).await {
+            match OpenAiJudge::for_resolved(r, &st.cfg.connector_policy, tenant).await {
                 Some(j) => Arc::new(j),
                 None => Arc::new(NoJudge),
             }
@@ -1481,20 +1518,24 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        crate::services::policy::allow_test_loopback_port(addr.port());
         let tenant = Uuid::new_v4();
+        let provider_id = Uuid::new_v4();
         let r = ResolvedLlm {
-            provider_id: None,
+            provider_id: Some(provider_id),
             base_url: format!("http://{addr}/v1"),
             model: "tier-flash".into(),
             kind: Kind::Openai,
-            funding: "local_gpu",
-            key: Some(llm::LlmKey::new("router-token")),
+            funding: "tenant_byo",
+            key: Some(llm::LlmKey::new("judge-token")),
             voice: None,
-            effective_tenant: Some(tenant),
+            effective_tenant: None,
             actor: None,
             tenant_licence: None,
+            api_format: "openai_chat".into(),
+            service: "decision_model".into(),
         };
-        let judge = OpenAiJudge::for_resolved(&r, &netguard::Policy::default(), tenant, None)
+        let judge = OpenAiJudge::for_resolved(&r, &netguard::Policy::default(), tenant)
             .await
             .expect("client builds");
         let behavior = Question {
@@ -1508,9 +1549,9 @@ mod tests {
         assert_eq!(got.says, Says::Partly);
         assert!((got.confidence - 0.42).abs() < 1e-9);
         let u = got.usage.expect("usage");
-        assert_eq!(u.provider_id, "internal");
+        assert_eq!(u.provider_id, provider_id.to_string());
         assert_eq!(u.model, "tier-flash");
-        assert_eq!(u.funding, "local_gpu");
+        assert_eq!(u.funding, "tenant_byo");
         assert_eq!((u.tokens_in, u.tokens_out), (41, 7));
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -1521,17 +1562,16 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned)
         };
-        assert_eq!(hdr("authorization").as_deref(), Some("Bearer router-token"));
-        let tenant_s = tenant.to_string();
-        assert_eq!(hdr("x-effective-tenant-id"), Some(tenant_s));
+        assert_eq!(hdr("authorization").as_deref(), Some("Bearer judge-token"));
+        assert!(
+            hdr("x-effective-tenant-id").is_none(),
+            "a BYO service never receives platform identity headers"
+        );
         let body = &seen[0].1;
         assert_eq!(body["model"], json!("tier-flash"));
         assert_eq!(body["temperature"], json!(0));
         assert_eq!(body["response_format"], json!({"type": "json_object"}));
-        assert_eq!(
-            body["chat_template_kwargs"],
-            json!({"enable_thinking": false})
-        );
+        assert!(body.get("chat_template_kwargs").is_none());
         assert!(
             body["messages"][1]["content"]
                 .as_str()

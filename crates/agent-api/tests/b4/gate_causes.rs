@@ -75,22 +75,18 @@ async fn fake_llm() -> (String, Arc<Mutex<usize>>) {
     (format!("http://{addr}/v1"), calls)
 }
 
-/// A platform-owned tenant's job (its `qualify` use is the fake model) on a job layer of the test's own with the `returns` space.
+/// A job whose tenant `llm_small` service is the fake model, on a job layer of the test's own with the `returns` space.
 async fn setup(name: &str) -> Fx {
     let (url, llm_calls) = fake_llm().await;
     let vars = r::api_vars(name).await;
     let redis = (vars[0].1.clone(), vars[1].1.clone());
     let e = common::env_with(|v| {
         v.extend(vars.clone());
-        v.insert("INTERNAL_LLM_URL".into(), url);
+        common::services::with_keys(v);
     })
     .await;
     let f = crate::b4::it_desk_identity::own_job(&e, "returns_desk", &RETURNS, false).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
+    common::services::llm_small(&e, f.tenant, &url, "m", "sk-test").await;
     Fx {
         e,
         f,

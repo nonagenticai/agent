@@ -300,12 +300,13 @@ async function bindOwnKnowledge(stage, kind) {
 	// store creation enqueues an outbox store_ensure (a worker creates it in strata_rag): wait for it, then upload
 	const until = Date.now() + 90000;
 	let r;
+	let body = '';
 	for (let n = 0; ; n++) {
 		const form = new FormData();
 		form.append('language', 'en');
 		form.append('file', new Blob([`# ${kind}\n\nOur shop promise: every order arrives in a ${OWN_PHRASE} within 2 working days. Returns are free within 30 days of delivery.\n`], { type: 'text/markdown' }), `${key}.md`);
 		r = await fetch(`${API}/api/knowledge/stores/${leaf.id}/upload`, { method: 'POST', headers: { authorization: `Bearer ${await mint('ta')}` }, body: form });
-		const body = await r.clone().text();
+		body = await r.clone().text();
 		if (r.status === 409 && /provision_pending/.test(body)) {   // the signup step app_licences mints the bundle tokens: wait for it
 			if (Date.now() > until) throw gap('strata_provision_pending', `knowledge upload still 409 provision_pending after 90 s (app_licences / store provisioning incomplete): ${body.slice(0, 200)}`);
 			await sleep(2000);
@@ -316,7 +317,7 @@ async function bindOwnKnowledge(stage, kind) {
 		if (Date.now() > until) throw gap('store_not_bound', `store ${key} is still not bound in strata 90 s after creation (store_ensure outbox did not run): ${body}`);
 		await sleep(2000);
 	}
-	assert(r.ok, `upload to ${key} -> ${r.status} ${(await r.text()).slice(0, 300)}`);
+	assert(r.ok, `upload to ${key} -> ${r.status} ${body.slice(0, 300)}`);
 }
 // the tenant admin's release-target page: pick profile, area and channel from the offered options
 async function pickTarget() {
@@ -484,13 +485,55 @@ async function askKnowledge(c, what) {
 // ===== step 5: test, readiness through the product API, publish =============================================================
 let testChat = null;
 const PROBE = { 'probe.case_id': 'CS-50001', 'probe.order_id': 'RET-01', 'probe.subject_object': 'RET-01', 'probe.tracking_ref': 'SHP-9101' }; // seeded demo-backends ids (seed/catalogue.rs); a made-up 'C-1' is a 404 not_found = red
+// Canonical tenant services the local harness registers against the fake LLM (tenant-services v1 catalogue)
+const TENANT_SERVICES = {
+	llm_small: { api_format: 'openai_chat', provider: 'local' },
+	llm_medium: { api_format: 'openai_chat', provider: 'local' },
+	decision_model: { api_format: 'systemone_jev', provider: 'local' },
+	embedding: { api_format: 'openai_embeddings' },
+	reranker: { api_format: 'cohere_rerank' },
+	ocr: { api_format: '/v1/ocr' },
+	vlm: { api_format: 'openai_chat' },
+	asr: { api_format: '/v1/audio/transcriptions' },
+};
+// W5 strata slot -> canonical tenant service (tenant-services v1 catalogue)
+const SLOT_SERVICES = { embed: 'embedding', rerank: 'reranker', chat: 'llm_medium', ocr: 'ocr', vision: 'vlm', transcribe: 'asr' };
+// The fake LLM verifies a per-tenant inference-router bundle token (minted by the fake licences admin at PS_KCADMIN)
+let servicesToken = null;
+async function bearerForServices() {
+	if (servicesToken) return servicesToken;
+	const r = await fetch(`${KCADMIN}/internal/tenants/${J.tenant}/bundle-token?app=inference-router&bundle=agent&ttl_minutes=30`, {
+		method: 'POST',
+		headers: { authorization: `Bearer ${await mint('ta')}` },
+	});
+	// Read the body once: assert's message is evaluated eagerly, so r.text() there would consume the
+	// response before r.json() (Body has already been read).
+	const text = await r.text();
+	assert(r.status === 201, `POST bundle-token for services -> ${r.status} ${text.slice(0, 200)}`);
+	let body = null;
+	try {
+		body = text ? JSON.parse(text) : null;
+	} catch {
+		/* not json */
+	}
+	servicesToken = body?.token;
+	assert(servicesToken, 'bundle-token returned no token');
+	return servicesToken;
+}
+async function ensureService(service) {
+	const target = TENANT_SERVICES[service];
+	assert(target, `no canonical tenant service spec for ${service}`);
+	const body = { destination_url: LLM_URL, api_format: target.api_format, model: LLM_MODEL, token: await bearerForServices(), settings: {} };
+	if (target.provider) body.provider = target.provider;
+	ok(await api('ta', 'PUT', `/api/services/${service}`, body), `PUT /api/services/${service}`);
+}
 // probe.<field> -> a test identifier of the demo-backends dataset
 const resolvers = {
 	async slot_not_deployed(item) {
 		const slot = item.subject.split('.').pop();
-		const cur = ok(await api('ta', 'GET', '/api/providers/slots'), 'GET /api/providers/slots');
-		const row = itemsOf(cur?.slots ?? cur).find((x) => x.slot === slot || x.key === slot);
-		ok(await api('ta', 'PUT', `/api/providers/slots/${slot}`, { kind: ({ ocr: 'mistral_ocr', rerank: 'cohere' })[slot] ?? 'openai_compatible', base_url: LLM_URL, model: LLM_MODEL, secret: 'local-inert', expected_version: row?.version ?? 0 }), `PUT /api/providers/slots/${slot}`);
+		const service = SLOT_SERVICES[slot];
+		if (!service || !TENANT_SERVICES[service]) throw gap('slot_not_deployed', `no canonical tenant service for W5 slot ${item.subject}`);
+		await ensureService(service);
 	},
 	async knowledge_unbound(item) {
 		const rest = item.subject.slice(item.subject.indexOf(':') + 1);
@@ -544,6 +587,10 @@ const resolvers = {
 };
 await step(5, 'test chat answers in the Test env; readiness is cleared through the product API; the job is published', async () => {
 	assert(J.job, 'step 1 made no job');
+	// BYO model services: qualify (llm_small) answers the test chat and the knowledge question,
+	// generator (llm_medium) serves drafting, decision_model judges gates.
+	for (const service of ['llm_small', 'llm_medium', 'decision_model']) await ensureService(service);
+	note(`tenant services registered: llm_small, llm_medium, decision_model -> ${LLM_URL}`);
 	// test: the staff test chat on the draft (Test env)
 	const custs = await demoCustomers();
 	if (!custs.length) throw gap('no_test_customers', 'the external system holds no customer for this tenant (admin/reset seeded none)');

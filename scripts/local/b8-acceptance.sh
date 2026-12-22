@@ -189,10 +189,10 @@ STRATA_RAG_URL=http://127.0.0.1:${STRATA_PORT}
 STRATA_INGEST_URL=http://127.0.0.1:${STRATA_PORT}
 STRATA_RAG_TOKENS=${STRATA_RAG_TOKENS}
 STRATA_INGEST_TOKENS=${STRATA_RAG_TOKENS}
-# the platform tenant's gates (Laya) and so evidence classification: the fake LLM answers /v1/systemone
-INTERNAL_LAYA_URL=http://127.0.0.1:${LLM_PORT}
-INTERNAL_LAYA_KEY=b8-fake-laya-key
+# Gates are BYO through the tenant decision_model service (PUT /api/services/decision_model); the fake LLM answers /v1/systemone
 CONNECTOR_PRIVATE_TARGETS='${targets}'
+# LOCAL-HARNESS ONLY (debug builds): admit the loopback fake LLM to the tenant-services destination policy
+TENANT_SERVICES_TEST_LOOPBACK_PORTS=${LLM_PORT}
 ENV
   )
   say "wrote $LOCAL/api.env (holds generated keys; not for git)"

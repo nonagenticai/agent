@@ -528,11 +528,13 @@ async fn a_partial_answer_keeps_the_agents_values_and_asks_the_customer_for_the_
 async fn without_a_model_the_customer_is_asked_as_before() {
     let (w, seen, conv, case) = world("iam-b2-no-model").await;
     let f = &w.f;
-    sqlx::query("UPDATE tenants SET platform_owned = false WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = 'llm_small'",
+    )
+    .bind(f.tenant)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
     started(&w, &case, "t-no-model").await;
     waiting(&w, "t-no-model").await;
 
@@ -552,11 +554,13 @@ async fn without_a_model_the_customer_is_asked_as_before() {
 async fn a_question_another_relay_is_answering_is_not_asked_of_the_customer() {
     let (w, _seen, conv, case) = world("iam-b2-claimed").await;
     let f = &w.f;
-    sqlx::query("UPDATE tenants SET platform_owned = false WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = 'llm_small'",
+    )
+    .bind(f.tenant)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
     started(&w, &case, "t-claimed").await;
     waiting(&w, "t-claimed").await;
     let claim = |age: &'static str| {
@@ -588,11 +592,13 @@ async fn a_question_another_relay_is_answering_is_not_asked_of_the_customer() {
 async fn a_second_task_in_one_sweep_waits_for_the_agents_turn() {
     let (w, _seen, conv, case) = world("iam-b2-budget").await;
     let f = &w.f;
-    sqlx::query("UPDATE tenants SET platform_owned = false WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = 'llm_small'",
+    )
+    .bind(f.tenant)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
     for id in ["t-first", "t-second"] {
         started(&w, &case, id).await;
         waiting(&w, id).await;

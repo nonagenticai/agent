@@ -18,6 +18,7 @@ import { httpSupport } from './http/support';
 import { httpIam } from './http/iam';
 import { httpMcpTasks } from './http/mcp-tasks';
 import { httpAuthoring } from './http/authoring';
+import { httpServices } from './http/services';
 
 /** `job` is the app's active job: the job the job-scoped B2, B3, B4, B5, B8 and B12 routes act in, and the key B7 `systemCatalogue`
  *  sends as `X-Job` (none when empty). */
@@ -39,5 +40,6 @@ export function createLiveClient(req: Req, job: () => string): Api {
 		...httpIam(req, () => job() || null),
 		...httpMcpTasks(req, () => job() || null),
 		...httpAuthoring(req),
+		...httpServices(req),
 	} as Api;
 }

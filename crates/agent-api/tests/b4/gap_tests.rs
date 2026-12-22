@@ -1,7 +1,7 @@
 //! B4 audit gaps (#35, #44, #45): tests the B4 audits found missing. Each test names the mutation it catches.
 //!
-//! 1. (#35) A provisioned tenant that binds its own `qualify` provider runs the binding, never the
-//!    tenant router lane (`providers::llm::resolve_in` / `tenant_router`).
+//! 1. (#35) A BYO tenant with an `llm_small` service row resolves that row, and a tenant without one is
+//!    the typed 503 `unconfigured` (never a platform fallback).
 //! 2. (#44) Cross-tenant: the F2 conversation replay (`sse_hub::conversation_events` / `messages_since`) and the
 //!    runner's `ops::party_email` never read another tenant's (or job's) rows.
 //! 3. (#45) A PROD case with a LIVE `tenant_calendar` snapshot: the handover hours and SLA targets read the released
@@ -11,14 +11,12 @@
 //!    through to the working rows, i.e. prod runs the DRAFT policy (reported as a defect, not fixed here).
 //!
 //! Real Postgres 18 (one container for the `b4` binary, a fresh database per test).
-use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::get as route_get;
 use axum::{Json, Router};
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
@@ -28,33 +26,22 @@ use uuid::Uuid;
 use crate::b4::events::Feed;
 use crate::common::conv::{self, Ctx};
 use crate::common::design_contract::{self, ContractJob, cuttable_selection, new_job};
-use crate::common::{self, TestEnv, get, insert_tenant, insert_user, json, person, send};
+use crate::common::{self, TestEnv, insert_tenant, insert_user, person};
 use crate::redis_env as r;
-use agent_api::connectors::transport::Transport;
 use agent_api::conversations::hub::Frame;
 use agent_api::conversations::store;
-use agent_api::design::{CaseDesign, DesignOf, DraftRef, JobRef};
+use agent_api::design::{CaseDesign, DesignOf, JobRef};
 use agent_api::handover::policy;
-use agent_api::netguard::Policy;
 use agent_api::providers::llm::{self, ResolveCtx, Use};
 use agent_api::runtime::runner::{agent_cases, ops};
 use agent_api::tenancy::begin_scoped;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-// ==== 1. (#35) a fallback-listed tenant's own qualify binding wins ===================================================
+// ==== 1. (#35) a BYO tenant's own qualify service wins ==============================================================
 
 /// The key the mock provider accepts.
 const GOOD: &str = "sk-good-1";
-
-fn with_keys(vars: &mut HashMap<String, String>) {
-    let key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
-    vars.insert(
-        "PROVIDER_SECRET_KEYS".to_string(),
-        format!(r#"{{"p1":"{key}"}}"#),
-    );
-    vars.insert("PROVIDER_SECRET_KEY_CURRENT".to_string(), "p1".to_string());
-}
 
 async fn openai_models() -> (StatusCode, Json<Value>) {
     (
@@ -72,82 +59,36 @@ async fn fake_provider() -> String {
     format!("http://{addr}/ok")
 }
 
-fn loopback_app(e: &TestEnv) -> Router {
-    let mut st = e.state.clone();
-    st.connectors = Transport::new(Policy {
-        allow_loopback: true,
-        private_targets: vec![],
-    });
-    agent_api::router(st)
-}
-
-async fn member(e: &TestEnv, tenant: Uuid, role: &str) -> String {
-    let sub = format!("u-{}-{}", role.replace(',', "-"), Uuid::new_v4().simple());
-    insert_user(&e.owner, &sub, tenant, role).await;
-    person(&sub, &[])
-}
-
-/// Approve and apply the job's draft as release manager `tok` (pattern tests/b3/llm_providers.rs `publish`).
-async fn publish(app: &Router, f: &ContractJob, tok: &str) {
-    let job = &f.job.job_key;
-    let (s, b) = send(app, get(&format!("/api/jobs/{job}/target"), Some(tok))).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    let body = json!({"apply": true, "selection_seen_at": b["selection_updated_at"].clone()});
-    let (s, b) = send(
-        app,
-        json(
-            "POST",
-            &format!("/api/jobs/{job}/releases"),
-            Some(tok),
-            body,
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::ACCEPTED, "queue a cut: {s}: {b}");
-    let cut = b["cut"]["id"].as_str().expect("cut id");
-    let done = design_contract::wait_cut(app, f, tok, cut).await;
-    assert_eq!(done["state"], "succeeded", "{done}");
-    assert_eq!(done["result"]["applied"], true, "{done}");
-}
-
-/// Resolve `use_` of the job in the live design with `ctx`.
+/// Resolve `use_` with `ctx` (the tenant-service registry is tenant-scoped).
 async fn resolve_live(
     e: &TestEnv,
     ctx: ResolveCtx<'_>,
     f: &ContractJob,
     use_: Use,
-) -> Option<llm::ResolvedLlm> {
+) -> Result<Option<llm::ResolvedLlm>, agent_api::error::ApiError> {
     let mut tx = begin_scoped(&e.state.db, f.tenant).await.unwrap();
-    let r = llm::resolve_in(&mut tx, ctx, f.tenant, &f.job_ref(), use_, &DesignOf::Live)
-        .await
-        .unwrap();
+    let r = llm::resolve_in(&mut tx, ctx, f.tenant, &f.job_ref(), use_, &DesignOf::Live).await;
     drop(tx);
     r
 }
 
-/// Mutation caught: `resolve_in` consulting `tenant_router` before (or instead of) the design's binding — e.g.
-/// `Ok(Some(_)) => tenant_router(..)`, or an early return for a provisioned tenant —
-/// makes the bound resolve come back as the internal router (`provider_id: None`, `local_gpu`).
+/// A tenant with no service row is the typed `unconfigured` (never the old platform/router fallback);
+/// registering `llm_small` resolves that endpoint for `qualify`, while an unregistered service stays
+/// unconfigured.
 #[tokio::test]
-async fn fallback_listed_tenant_with_own_qualify_binding_uses_the_binding() {
+async fn tenant_qualify_service_resolves_and_unregistered_uses_are_unconfigured() {
     let base = fake_provider().await;
-    let e = common::env_with(with_keys).await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = new_job(&e).await;
-    let app = loopback_app(&e);
-    let im = member(&e, f.tenant, "integrations_manager").await;
     design_contract::write(
         &e,
         &f,
         "selection",
-        &DraftRef::new(),
+        &agent_api::design::DraftRef::new(),
         Some(cuttable_selection()),
     )
     .await;
     design_contract::route_required_prod_ops(&e, &f).await;
-    let rm = member(&e, f.tenant, "tenant_admin").await;
-
-    // the tenant holds its own inference-router licence (the fake bundle minter hands the token out on demand)
-    common::minter::grant_shared(f.tenant, "inference-router", "tenant-router-token");
     let ip = e.state.cfg.internal_providers.clone();
     let ctx = ResolveCtx {
         platform_tenant: e.state.cfg.platform_tenant_id,
@@ -157,51 +98,27 @@ async fn fallback_listed_tenant_with_own_qualify_binding_uses_the_binding() {
         st: Some(&e.state),
     };
 
-    // control: unbound, qualify runs on the router under the tenant's own token
-    let unbound = resolve_live(&e, ctx, &f, Use::Qualify)
+    let err = resolve_live(&e, ctx, &f, Use::Qualify)
         .await
-        .expect("a provisioned tenant's unbound qualify uses the router");
-    assert_eq!((unbound.provider_id, unbound.funding), (None, "local_gpu"));
-    assert_eq!(
-        unbound.key.as_ref().map(|k| k.expose()),
-        Some("tenant-router-token")
-    );
+        .expect_err("no service row is unconfigured");
+    assert_eq!(err.code(), "unconfigured");
 
-    // the tenant binds its own qualify provider and publishes it
-    let (s, b) = send(
-        &app,
-        json(
-            "POST",
-            "/api/providers",
-            Some(&im),
-            json!({"name": "Own", "kind": "openai", "base_url": base, "models": ["gpt-4.1-mini"], "secret": GOOD}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "{b}");
-    let p: Uuid = b["id"].as_str().unwrap().parse().unwrap();
-    let (s, b) = send(
-        &app,
-        json(
-            "PUT",
-            "/api/providers/uses/qualify",
-            Some(&im),
-            json!({"provider_id": p, "model": "gpt-4.1-mini"}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    publish(&app, &f, &rm).await;
-
+    let p = common::services::llm_small(&e, f.tenant, &base, "gpt-4.1-mini", GOOD).await;
     let bound = resolve_live(&e, ctx, &f, Use::Qualify)
         .await
-        .expect("the binding serves");
-    assert_eq!(bound.provider_id, Some(p), "the tenant binding wins");
+        .expect("the service row resolves")
+        .expect("a row serves qualify");
+    assert_eq!(bound.provider_id, Some(p), "the tenant's service row");
     assert_eq!(bound.funding, "tenant_byo");
     assert_eq!(bound.model, "gpt-4.1-mini");
     assert_eq!(bound.base_url, base);
-    // the router lane is qualify-only: an unbound gates use stays unbound for the same listed tenant
-    assert!(resolve_live(&e, ctx, &f, Use::Gates).await.is_none());
+    assert_eq!(bound.key.as_ref().map(|k| k.expose()), Some(GOOD));
+
+    // gates is a different service and stays unconfigured
+    let err = resolve_live(&e, ctx, &f, Use::Gates)
+        .await
+        .expect_err("gates is unconfigured");
+    assert_eq!(err.code(), "unconfigured");
 }
 
 // ==== 2. (#44) cross-tenant: F2 replay and party_email ===============================================================

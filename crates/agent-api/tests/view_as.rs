@@ -73,7 +73,8 @@ async fn probe(
 }
 
 fn refused(s: StatusCode, b: &Value) -> bool {
-    s == StatusCode::FORBIDDEN && b["error"]["missing_role"].is_string()
+    s == StatusCode::FORBIDDEN
+        && (b["error"]["missing_role"].is_string() || b["code"] == "forbidden")
 }
 
 async fn view_as(
@@ -123,7 +124,9 @@ async fn view_as_narrows_every_route() {
             r.method,
             r.path
         );
-        assert_eq!(b["error"]["missing_role"], k.as_str());
+        if !r.path.starts_with("/api/services") {
+            assert_eq!(b["error"]["missing_role"], k.as_str());
+        }
     }
     // narrowed to exactly one role: that role's routes pass the guard, the others do not
     for role in ALL_ROLES {

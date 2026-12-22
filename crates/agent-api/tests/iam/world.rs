@@ -1,6 +1,7 @@
-//! The shared world of the IAM acceptance tests: a platform-owned tenant whose job runs on the real runtime roles.
+//! The shared world of the IAM acceptance tests: a tenant whose job runs on the real runtime roles.
 //!
-//! - the language model: [`Llm`], an OpenAI-compatible `POST /v1/chat/completions` on loopback (`INTERNAL_LLM_URL`).
+//! - the language model: [`Llm`], an OpenAI-compatible `POST /v1/chat/completions` on loopback registered as the
+//!   tenant's `llm_small` service.
 //!   A request whose one system message carries `[task assistant]` is the assistant loop's and is answered by the
 //!   test's [`Script`]; any other request is the qualifier's and is answered with [`SPACE`]. Every body is kept.
 //! - the tenant's external system: [`System`], an HTTP server on loopback behind a real, non-stub connector instance
@@ -653,9 +654,10 @@ where
 }
 
 impl World {
-    /// A platform-owned tenant with one job (b5 template + the world's operations), the connector template
-    /// published, an integrations manager, the fake model answering `script`. `webhooks`: async interactions with
-    /// signed callbacks on (a local receiver allowed). No operation is routed yet: [`World::wire`].
+    /// A tenant with one job (b5 template + the world's operations), the connector template published, an
+    /// integrations manager, the fake model answering `script` through the tenant's `llm_small` service. `webhooks`:
+    /// async interactions with signed callbacks on (a local receiver allowed). No operation is routed yet:
+    /// [`World::wire`].
     pub async fn build(name: &str, script: Script, webhooks: bool) -> World {
         let llm = Llm::start(script).await;
         let sys = System::start().await;
@@ -663,7 +665,6 @@ impl World {
         let url = llm.url.clone();
         let mut e = common::env_with(|v| {
             v.extend(vars);
-            v.insert("INTERNAL_LLM_URL".into(), url);
             conv::with_keys(v);
             provider_keys(v);
             if webhooks {
@@ -694,11 +695,7 @@ impl World {
         let tenant = Uuid::new_v4();
         let f = design_contract::new_job_for_on(&e, tenant, template.clone()).await;
         b5_support::route_activity_ops(&e, &f).await;
-        sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-            .bind(f.tenant)
-            .execute(&e.owner)
-            .await
-            .unwrap();
+        common::services::llm_small(&e, f.tenant, &url, "m", "sk-iam-key").await;
         platform::publish_template(&e, TEMPLATE, "1", &template_ops())
             .await
             .unwrap_or_else(|m| panic!("connector template: {m}"));

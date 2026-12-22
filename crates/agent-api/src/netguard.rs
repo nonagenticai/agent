@@ -155,7 +155,7 @@ pub fn check_target(raw: &str) -> Option<OpError> {
 }
 
 /// `u.hostname` without IPv6 brackets, lower-cased (the TS `host`).
-fn bare_host(u: &Url) -> String {
+pub(crate) fn bare_host(u: &Url) -> String {
     u.host_str()
         .unwrap_or_default()
         .trim_start_matches('[')

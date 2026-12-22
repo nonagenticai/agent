@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 use crate::netguard;
-use crate::providers::llm::{Kind, ResolvedLlm};
+use crate::providers::llm::ResolvedLlm;
 use crate::runtime::domain::Slots;
 use crate::runtime::prompt::SystemMessage;
 use crate::runtime::resolve::{HINT_SLOT, clean_hint, is_system_slot};
@@ -361,6 +361,8 @@ pub struct Model {
     model: String,
     provider_id: String,
     funding: String,
+    /// The API format of the tenant service endpoint (`openai_chat`, `anthropic_messages`, ...).
+    pub api_format: String,
     /// The tenant the platform model bills (`X-Effective-Tenant-Id`); `None` for a tenant's own provider.
     effective_tenant: Option<Uuid>,
     /// Set only when `token` is the tenant's own minted bundle token ([`ResolvedLlm::tenant_licence`]) and the model
@@ -394,53 +396,39 @@ pub async fn model(st: &AppState, tenant: Uuid, r: ResolvedLlm) -> ApiResult<Opt
 
 /// [`model`] under the outbound `policy` (`CONNECTOR_PRIVATE_TARGETS`) a tenant provider is reached through.
 pub async fn model_in(
-    policy: &netguard::Policy,
-    tenant: Uuid,
+    _policy: &netguard::Policy,
+    _tenant: Uuid,
     r: ResolvedLlm,
 ) -> ApiResult<Option<Model>> {
-    if r.kind != Kind::Openai {
-        return Ok(None);
-    }
-    let url = r.base_url.trim_end_matches('/').to_string();
+    let base = r.base_url.trim_end_matches('/').to_string();
     let refused = |code: &'static str| {
-        tracing::warn!(code, "qualify_provider_refused");
+        tracing::warn!(code, "qualify_service_refused");
         ApiError::Unavailable(
             "llm_unavailable",
             "The qualifier model is unreachable.".into(),
             None,
         )
     };
-    let (http, token, provider_id, effective_tenant) = match (r.provider_id, r.key) {
-        (None, key) => {
-            // the router identity (X-App-Id, X-Project-Id, X-Actor-Id) rides on every request of this client
-            let http =
-                crate::providers::llm::platform_client(LLM_TIMEOUT, r.effective_tenant, r.actor)
-                    .map_err(|_| refused("client_build"))?;
-            let token = key.map(|k| k.expose().to_string()).unwrap_or_default();
-            (
-                http,
-                token,
-                INTERNAL_PROVIDER.to_string(),
-                r.effective_tenant,
-            )
-        }
-        (Some(_), None) => return Ok(None),
-        (Some(id), Some(key)) => {
-            let checked = netguard::check_url(&url, policy, tenant).map_err(|e| refused(e.code))?;
-            let http = netguard::pinned_client(&checked, policy, tenant, LLM_TIMEOUT)
-                .await
-                .map_err(|e| refused(e.code))?;
-            (http, key.expose().to_string(), id.to_string(), None)
-        }
+    let Some(key) = r.key else {
+        return Ok(None);
     };
+    let (http, _url) = match crate::services::pinned_client(&base, LLM_TIMEOUT).await {
+        Ok((http, url)) => (http, url),
+        Err(e) => return Err(refused(e.code())),
+    };
+    let provider_id = r
+        .provider_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| r.service.clone());
     Ok(Some(Model {
         http,
-        url,
-        token,
+        url: base,
+        token: key.expose().to_string(),
         model: r.model,
         provider_id,
         funding: r.funding.to_string(),
-        effective_tenant,
+        api_format: r.api_format,
+        effective_tenant: r.effective_tenant,
         renew: None,
     }))
 }
@@ -633,12 +621,12 @@ async fn send(
     token: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
     crate::providers::llm::send_with_transient_retry(|| async {
-        let mut call = m
-            .http
-            .post(format!("{}/chat/completions", m.url))
-            .json(payload);
+        let url = crate::services::formats::chat_url(&m.url, &m.api_format, &m.model)
+            .unwrap_or_else(|| crate::services::formats::join_url(&m.url, "/chat/completions"));
+        let encoded = crate::services::formats::encode_chat_body(&m.api_format, payload);
+        let mut call = m.http.post(url).json(&encoded);
         if !token.is_empty() {
-            call = call.bearer_auth(token);
+            call = crate::services::formats::apply_auth(call, &m.api_format, Some(token));
         }
         if let Some(t) = m.effective_tenant {
             call = call.header(
@@ -710,6 +698,7 @@ pub async fn extract(
         Ok(r) => match r.json::<Value>().await {
             Err(_) => Err(failed("body")),
             Ok(v) => {
+                let v = crate::services::formats::decode_chat_response(&m.api_format, v);
                 let message_id = draft.and_then(|d| d.message_id.as_deref()).unwrap_or("");
                 Ok(read_answer(&v, &mut usage, max_tokens, message_id).0)
             }

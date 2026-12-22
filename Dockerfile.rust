@@ -12,6 +12,9 @@ ARG PACKAGE=agent-api
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# crates/agent-api/src/services/mod.rs embeds the tenant-services v1 contract via include_str!
+# at /src/docs/contracts/tenant-services/v1/{catalogue,destination-policy}.json.
+COPY docs/contracts/tenant-services/v1 ./docs/contracts/tenant-services/v1
 RUN test -n "$PACKAGE" \
  && cargo build --release --locked -p "$PACKAGE" \
  && mkdir /out \

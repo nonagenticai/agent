@@ -28,45 +28,21 @@ async function inferenceToken(): Promise<string> {
 	return body.token!;
 }
 
-/** The tenant's generator use bound to the fake LLM (authoring resolves the tenant `generator` provider). Idempotent. */
+/** The tenant's `llm_medium` (`generator`) service bound to the fake LLM. Idempotent. */
 async function ensureGenerator(): Promise<void> {
 	const admin = await Api.as('admin');
-	const uses = ok(await admin.get('/api/providers'), 'GET /api/providers');
 	const secret = await inferenceToken();
-	const bound = (uses.uses ?? []).find((u: any) => (u.use ?? u.use_name) === 'generator' && u.provider_id);
-	const providers: any[] = uses.providers ?? [];
-	const mine = bound ? providers.find((p) => p.id === bound.provider_id) : null;
-	if (mine && String(mine.name).startsWith('ja-e2e-generator')) {
-		// a fresh bundle token each run (the minted token expires); the stack's fake LLM refuses any other bearer
-		ok(
-			await admin.put(`/api/providers/${mine.id}`, {
-				name: mine.name,
-				kind: 'openai',
-				base_url: process.env.PS_E2E_LLM,
-				models: ['local-llm'],
-				secret,
-			}),
-			'refresh the tenant generator provider secret',
-		);
-	} else {
-		const made = ok(
-			await admin.post('/api/providers', {
-				name: `ja-e2e-generator-${Date.now()}`,
-				kind: 'openai',
-				base_url: process.env.PS_E2E_LLM,
-				models: ['local-llm'],
-				secret,
-			}),
-			'create the tenant generator provider',
-		);
-		ok(
-			await admin.put('/api/providers/uses/generator', {
-				provider_id: made.id,
-				model: 'local-llm',
-			}),
-			'bind the generator use',
-		);
-	}
+	ok(
+		await admin.put('/api/services/llm_medium', {
+			destination_url: process.env.PS_E2E_LLM,
+			provider: 'local',
+			api_format: 'openai_chat',
+			model: 'local-llm',
+			token: secret,
+			settings: {},
+		}),
+		'save the tenant llm_medium service',
+	);
 	await admin.dispose();
 }
 

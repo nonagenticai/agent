@@ -122,9 +122,21 @@ function queryString(q: Query | undefined): string {
  * refusal (`isLicenceRefusal`: a 402 licence code, or a gate-marked 403) is a `LicenceError` (still an `ApiError`).
  */
 export function errorOf(status: number, value: unknown): ApiError {
-	const err = (value as { error?: Record<string, unknown> } | undefined)?.error;
-	if (err && typeof err.code === 'string') {
-		const { code, message, ...details } = err;
+	const obj =
+		value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+	const nested =
+		obj?.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+			? (obj.error as Record<string, unknown>)
+			: null;
+	// Most routes wrap the error object as `{error: {code, message, …}}`; the tenant-services
+	// contract returns it at the top level as `{code, message, fields?}`.
+	const err = nested && typeof nested.code === 'string' ? nested : obj;
+	const code = err?.code;
+	if (typeof code === 'string') {
+		const message = err?.message;
+		const details: Record<string, unknown> = { ...(err ?? {}) };
+		delete details.code;
+		delete details.message;
 		const text = typeof message === 'string' ? message : `Request failed (${status})`;
 		if (isLicenceRefusal(status, code, details)) return new LicenceError(code, text, details, status);
 		return new ApiError(status, code, text, details);

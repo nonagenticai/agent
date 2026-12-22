@@ -67,7 +67,7 @@ use crate::platform::templates::TemplatePin;
 use crate::providers::kinds::Slot;
 use crate::providers::llm::{self, Use};
 use crate::providers::slots::{self, SlotDesign};
-use crate::providers::targets::{slot_ref, use_ref};
+use crate::providers::targets::slot_ref;
 use crate::readiness::board::{area_shell, job_path, step};
 use crate::readiness::{
     AreaKey, AreaStatus, Assessment, Blocks, Enforced, Fixer, KNOWLEDGE_DEPENDENCY, MissingItem,
@@ -159,17 +159,6 @@ fn gap(
 }
 
 // ---- shared reads ---------------------------------------------------------------------------------------------------
-
-/// D70: the job's tenant is nonagentic's own (`tenants.platform_owned`).
-async fn platform_owned(c: &mut PgConnection, job: &JobRef) -> ApiResult<bool> {
-    let owned: Option<bool> = sqlx::query_scalar(
-        "SELECT t.platform_owned FROM jobs j JOIN tenants t ON t.id = j.tenant_id WHERE j.id = $1",
-    )
-    .bind(job.id)
-    .fetch_optional(&mut *c)
-    .await?;
-    Ok(owned.unwrap_or(false))
-}
 
 /// One knowledge kind as the checked design holds it.
 struct KindView {
@@ -288,7 +277,7 @@ fn missing_slot(required: &str) -> MissingItem {
 
 /// The required slots of `cx` with nothing deployed behind them (module doc), in `requires` order.
 async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec<MissingItem>> {
-    if cx.requires.slots.is_empty() || platform_owned(&mut *c, cx.job).await? {
+    if cx.requires.slots.is_empty() {
         return Ok(Vec::new());
     }
     let views = kind_views(&mut *c, cx).await?;
@@ -329,65 +318,38 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
     Ok(out)
 }
 
-/// The LLM go-live gaps of `cx.design`: `key_required` (bound to a provider without a key) and the bindings `resolve`
-/// would refuse. An unbound `qualify` is no gap: it runs on the inference-router under the tenant's own licence.
+/// The LLM go-live gaps: a configured model service whose token is missing (`key_required`), read from the
+/// tenant's `tenant_service_endpoint` rows. There is no platform fallback to exempt.
 async fn llm_gaps(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec<ReadinessGap>> {
-    if platform_owned(&mut *c, cx.job).await? {
-        // D70: the internal pgx vLLM serves the platform tenant's uses
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
-    let q = design::value(
-        &mut *c,
-        cx.reg,
-        cx.job,
-        &cx.design,
-        "llm_use",
-        &use_ref(Use::Qualify.as_str()),
-    )
-    .await?;
-    let bound = q.as_ref().and_then(|v| {
-        let pid = v.get("provider_id").and_then(Value::as_str)?;
-        v.get("model").and_then(Value::as_str)?;
-        Some(pid)
-    });
-    // bound to a provider without a key: `qualify::model` builds no model and every turn answers `TURN_FAILED`
-    // . A deleted or unknown provider is `llm::problems`' gap.
-    let keyless = match bound {
-        Some(pid) => match Uuid::parse_str(pid) {
-            Ok(id) => llm::provider(&mut *c, id, llm::Lock::None)
-                .await?
-                .filter(|p| p.secret_sealed.is_none()),
-            Err(_) => None,
-        },
-        None => None,
+    let tenant: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
+        .bind(cx.job.id)
+        .fetch_optional(&mut *c)
+        .await?;
+    let Some(tenant) = tenant else {
+        return Ok(out);
     };
-    if let Some(p) = keyless {
-        out.push(gap(
-            AreaKey::Providers,
-            "key_required:qualify".to_string(),
-            Use::Qualify.as_str().to_string(),
-            "The LLM provider has no key".to_string(),
-            format!(
-                "{}: key required. Until a key is stored, turns cannot be answered, every customer message gets \
-                 \"the assistant is unavailable\".",
-                p.name
-            ),
-            "Store the provider\u{2019}s key".to_string(),
-            "/admin/providers".to_string(),
-        ));
-    }
-    for p in llm::problems(&mut *c, cx.reg, cx.job, &cx.design).await? {
-        let label = Use::parse(p.use_name).map_or(p.use_name, Use::label);
-        out.push(gap(
-            AreaKey::Providers,
-            format!("{}:llm-use:{}", p.code, p.use_name),
-            p.use_name.to_string(),
-            format!("{label} cannot use its provider"),
-            p.message,
-            "Bind another provider".to_string(),
-            "/admin/providers".to_string(),
-        ));
+    for u in Use::ALL {
+        let key = llm::service_for_use(u);
+        let Some(row) = crate::services::row(&mut *c, tenant, key).await? else {
+            continue;
+        };
+        let needs_token = crate::services::spec(key)
+            .is_some_and(|s| s.required_fields.iter().any(|f| f == "token"));
+        if needs_token && row.token_sealed.is_none() {
+            out.push(gap(
+                AreaKey::Providers,
+                format!("key_required:{key}"),
+                u.as_str().to_string(),
+                format!("{} has no token", u.label()),
+                format!(
+                    "{key}: token required. Until a token is stored, {} calls cannot run.",
+                    u.label()
+                ),
+                "Store the service token".to_string(),
+                "/admin/services".to_string(),
+            ));
+        }
     }
     Ok(out)
 }

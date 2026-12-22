@@ -106,40 +106,9 @@ async fn fake_llm() -> (String, u16, Arc<Fake>) {
     fake_llm_with(Vec::new()).await
 }
 
-/// Bind the tenant's `generator` use to a provider pointing at the fake LLM (through the tenant's
-/// private-target allow-list).
+/// Register the tenant's `llm_medium` (`generator`) service pointing at the fake LLM.
 async fn bind_generator(e: &common::TestEnv, tenant: Uuid, base_url: &str) {
-    common::insert_user(&e.owner, "u-im", tenant, "integrations_manager").await;
-    let token = common::person("u-im", &[]);
-    let (s, b) = common::send(
-        &e.app,
-        common::json(
-            "POST",
-            "/api/providers",
-            Some(token.as_str()),
-            json!({
-                "name": "Fake generator",
-                "kind": "openai",
-                "base_url": base_url,
-                "models": ["gpt-4.1"],
-                "secret": "sk-test",
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "{b}");
-    let provider: Uuid = b["id"].as_str().expect("provider id").parse().unwrap();
-    let (s, b) = common::send(
-        &e.app,
-        common::json(
-            "PUT",
-            "/api/providers/uses/generator",
-            Some(token.as_str()),
-            json!({"provider_id": provider, "model": "gpt-4.1"}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    common::services::llm_medium(e, tenant, base_url, "gpt-4.1", "sk-test").await;
 }
 
 async fn count(e: &common::TestEnv, sql: &'static str, tenant: Uuid) -> i64 {
@@ -840,10 +809,10 @@ async fn classify_unusable_answers_invented_only_and_metering() {
     }
 }
 
-/// M10: with no provider bound to the `generator` use, classify answers 409
-/// `generator_provider_missing` and makes no model call.
+/// M10: with no `llm_medium` service row, classify answers the typed 503 `unconfigured` and makes no
+/// model call.
 #[tokio::test]
-async fn classify_without_generator_provider_is_409() {
+async fn classify_without_generator_service_is_503_unconfigured() {
     let w = classify_world(Vec::new(), false).await;
     let err = classify(
         &w.e.state.db,
@@ -855,10 +824,10 @@ async fn classify_without_generator_provider_is_409() {
         &[],
     )
     .await
-    .expect_err("no generator provider is bound");
+    .expect_err("no generator service is registered");
     assert_eq!(
         err.status_and_code(),
-        (StatusCode::CONFLICT, "generator_provider_missing"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{err}"
     );
     assert_eq!(usage_count(&w.e, w.tenant).await, 0);

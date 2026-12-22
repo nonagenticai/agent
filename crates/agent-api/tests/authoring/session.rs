@@ -11,8 +11,6 @@ use std::sync::{Arc, Mutex};
 
 use agent_api::authoring::engine::SOURCE_LANGUAGE_RULE;
 use agent_api::authoring::{prompts, store};
-use agent_api::connectors::transport::Transport;
-use agent_api::netguard::Policy;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Request, StatusCode};
@@ -188,7 +186,7 @@ struct World {
     tenant: Uuid,
     admin: String,
     admin_sub: String,
-    provider_id: String,
+    provider_url: String,
     fake: Arc<Fake>,
 }
 
@@ -231,45 +229,8 @@ async fn world_with(
     .await
     .unwrap();
 
-    let mut st = e.state.clone();
-    let mut cfg = (*st.cfg).clone();
-    cfg.connector_policy.allow_loopback = true;
-    st.cfg = Arc::new(cfg);
-    st.connectors = Transport::new(Policy {
-        allow_loopback: true,
-        private_targets: vec![],
-    });
-    let app = agent_api::router(st);
-
-    let (s, p) = common::send(
-        &app,
-        common::json(
-            "POST",
-            "/api/providers",
-            Some(&admin),
-            json!({
-                "name": "Fake Gen",
-                "kind": "openai",
-                "base_url": url,
-                "models": ["gpt-authoring"],
-                "secret": "sk-good-1",
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "create provider: {p}");
-    let pid = p["id"].as_str().expect("provider id").to_string();
-    let (s, b) = common::send(
-        &app,
-        common::json(
-            "PUT",
-            "/api/providers/uses/generator",
-            Some(&admin),
-            json!({"provider_id": pid, "model": "gpt-authoring"}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "bind generator use: {b}");
+    let app = e.app.clone();
+    common::services::llm_medium(&e, tenant, &url, "gpt-authoring", "sk-good-1").await;
 
     World {
         e,
@@ -277,7 +238,7 @@ async fn world_with(
         tenant,
         admin,
         admin_sub: sub,
-        provider_id: pid,
+        provider_url: url,
         fake,
     }
 }
@@ -3572,7 +3533,7 @@ async fn sse_turn_event_matches_json_mode_shape() {
 // H8 — provider/model failure paths.
 
 #[tokio::test]
-async fn missing_generator_provider_is_409_and_releases_the_turn_slot() {
+async fn missing_generator_service_is_503_and_releases_the_turn_slot() {
     let engine = vec![json!({
         "reply": "Back.",
         "tool_calls": [],
@@ -3582,17 +3543,10 @@ async fn missing_generator_provider_is_409_and_releases_the_turn_slot() {
     let w = world(engine, vec![]).await;
     let id = w.create_session("No provider", "create").await;
     let sid: Uuid = id.parse().expect("session id");
-    sqlx::query("DELETE FROM llm_use_binding WHERE \"use\" = 'generator'")
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
+    common::services::remove(&w.e, w.tenant, "llm_medium").await;
     let (s, b) = w.send_message(&id, "hello", vec![]).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{b}");
-    assert_eq!(
-        b["error"]["code"],
-        json!("generator_provider_missing"),
-        "{b}"
-    );
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["error"]["code"], json!("unconfigured"), "{b}");
     let started: Option<String> =
         sqlx::query_scalar("SELECT turn_started_at::text FROM authoring_session WHERE id = $1")
             .bind(sid)
@@ -3601,21 +3555,21 @@ async fn missing_generator_provider_is_409_and_releases_the_turn_slot() {
             .unwrap();
     assert!(
         started.is_none(),
-        "the turn slot is released after a provider-missing error"
+        "the turn slot is released after an unconfigured-service error"
     );
 
-    // Rebind the provider: the slot is free, so the next request is accepted and answered.
-    let (s, b) = common::send(
-        &w.app,
-        common::json(
-            "PUT",
-            "/api/providers/uses/generator",
-            Some(&w.admin),
-            json!({"provider_id": w.provider_id.clone(), "model": "gpt-authoring"}),
-        ),
+    // Re-register the service: the slot is free, so the next request is accepted and answered.
+    common::services::put(
+        &w.e,
+        w.tenant,
+        "llm_medium",
+        Some("acme"),
+        "openai_chat",
+        &w.provider_url,
+        "gpt-authoring",
+        "sk-good-1",
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
     let (s, b) = w.send_message(&id, "hello again", vec![]).await;
     assert_eq!(s, StatusCode::OK, "a subsequent request is accepted: {b}");
 }

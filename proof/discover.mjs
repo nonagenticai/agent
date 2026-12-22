@@ -26,9 +26,9 @@
  *   - upload the one disclosed link fixture (`proof/fixtures/link-fixture.md`) into
  *     the `PROOF_FIXTURE_STORE` leaf and bind it to `PROOF_FIXTURE_KIND` — owner
  *     decision 2026-11-30, so AW-2 can be proven live (no corpus carries a host),
- *   - bind the tenant's `gates` provider slot to the platform Laya provider when
- *     it is unbound and `PROOF_LAYA_KEY` is supplied — owner decision 2026-11-30,
- *     so AC-1 can fire a real gate.
+ *   - bind the tenant's `decision_model` service (gates) to the platform Laya
+ *     provider when it is unconfigured and `PROOF_LAYA_KEY` is supplied — owner
+ *     decision 2026-11-30, so AC-1 can fire a real gate.
  * The uploaded fixture is the only knowledge write, and every write is recorded in
  * the journey. No tenant is created and no row is inserted directly.
  *
@@ -297,37 +297,29 @@ async function ensureLinkFixture(job) {
 }
 
 /**
- * Bind the tenant's `gates` provider slot (owner decision 2026-11-30). Gates have no inference-router fallback:
- * with no Laya provider bound, every gate question is skipped and no gate can fire. The key is operator-supplied
- * (`PROOF_LAYA_KEY`), sent once and never logged.
+ * Bind the tenant's `decision_model` service (gates) (owner decision 2026-11-30). Gates have no inference-router
+ * fallback: with no `decision_model` service, every gate question is skipped and no gate can fire. The key is
+ * operator-supplied (`PROOF_LAYA_KEY`), sent once and never logged.
  */
 async function ensureGatesProvider() {
-  const uses = (await api('GET', '/api/providers')).json?.uses ?? [];
-  const bound = uses.find((u) => u.use === 'gates' && u.provider_id);
-  if (bound) return { bound: true, provider_id: bound.provider_id, model: bound.model, created: false };
+  const view = (await api('GET', '/api/services/decision_model')).json ?? {};
+  if (view.source === 'tenant') {
+    return { bound: true, service: 'decision_model', provider: view.provider ?? null, model: view.model, created: false };
+  }
   if (!PROVISION || !LAYA_KEY) {
-    console.log('[discover] gates are unbound and PROOF_LAYA_KEY is not supplied: no gate can fire');
-    return { bound: false, reason: 'no Laya provider bound' };
+    console.log('[discover] decision_model is unconfigured and PROOF_LAYA_KEY is not supplied: no gate can fire');
+    return { bound: false, service: 'decision_model', reason: 'no decision_model service bound' };
   }
-  const providers = itemsOf((await api('GET', '/api/providers')).json?.providers);
-  let provider = providers.find((p) => p.kind === 'laya' && p.base_url === LAYA_URL);
-  let created = false;
-  if (!provider) {
-    provider = (
-      await api('POST', '/api/providers', {
-        name: 'Laya gates (platform)',
-        kind: 'laya',
-        base_url: LAYA_URL,
-        models: [LAYA_MODEL],
-        secret: LAYA_KEY,
-      })
-    ).json;
-    created = true;
-    console.log(`[discover] created the Laya gates provider ${provider.id}`);
-  }
-  await api('PUT', '/api/providers/uses/gates', { provider_id: provider.id, model: LAYA_MODEL });
-  console.log(`[discover] bound gates -> ${provider.id} (${LAYA_MODEL})`);
-  return { bound: true, provider_id: provider.id, model: LAYA_MODEL, created };
+  await api('PUT', '/api/services/decision_model', {
+    destination_url: LAYA_URL,
+    provider: 'laya',
+    api_format: 'systemone_jev',
+    model: LAYA_MODEL,
+    token: LAYA_KEY,
+    settings: {},
+  });
+  console.log(`[discover] bound decision_model -> Laya (${LAYA_MODEL})`);
+  return { bound: true, service: 'decision_model', provider: 'laya', model: LAYA_MODEL, created: true };
 }
 
 // ---- steps --------------------------------------------------------------------
@@ -595,8 +587,8 @@ async function main() {
   for (const change of applied) console.log(`[discover] pinned ${change}`);
   if (applied.length) Object.assign(kinds, (await api('GET', `/api/jobs/${job.key}/knowledge-kinds`)).json ?? {});
 
-  // Owner-approved provisioning (2026-11-30): the disclosed link fixture and the gates provider. Both are
-  // idempotent; every write is recorded in the journey.
+  // Owner-approved provisioning (2026-11-30): the disclosed link fixture and the gates decision_model service.
+  // Both are idempotent; every write is recorded in the journey.
   const fixture = PROVISION ? await ensureLinkFixture(job.key) : null;
   const gates = await ensureGatesProvider();
   // After the provisioning writes (they generate the newer tags the cut adopts) and before the journey is written.

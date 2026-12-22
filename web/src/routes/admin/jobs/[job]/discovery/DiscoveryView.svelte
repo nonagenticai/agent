@@ -177,7 +177,7 @@
 	}
 
 	let runOpen = $state(false);
-	// 409 generator_provider_missing on start: the tenant has no generator model bound
+	// missing/unconfigured generator service on start: the tenant has no usable llm_medium row
 	let noProvider = $state(false);
 	let runDesc = $state('');
 	// The usage range before the first LLM call (D56: usage on the tenant's own funding lane, never a bill).
@@ -589,7 +589,7 @@
 				</div>
 				{#if noProvider}
 					<Callout kind="gap" title="No generator model is bound">
-						<a href={PROVIDERS_LINK}>Set up a generator model in Providers</a>, then start the run again.
+						<a href={PROVIDERS_LINK}>Set up a generator model in Services</a>, then start the run again.
 					</Callout>
 				{/if}
 				<div class="field">

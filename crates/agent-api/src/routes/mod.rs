@@ -28,7 +28,6 @@ pub mod knowledge;
 pub mod knowledge_eval;
 pub mod knowledge_kinds;
 pub mod licensing;
-pub mod llm_providers;
 pub mod mcp_tasks;
 pub mod me;
 pub mod model_changes;
@@ -38,10 +37,10 @@ pub mod overview;
 pub mod platform;
 pub mod platform_exclusions;
 pub mod platform_knowledge;
-pub mod provider_slots;
 pub mod release;
 pub mod roles;
 pub mod search;
+pub mod services;
 pub mod signups;
 pub mod sources;
 pub mod streams;
@@ -91,9 +90,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(surfaces::routes())
         .merge(job_design::routes())
         .merge(journey::routes())
-        .merge(llm_providers::routes())
         .merge(mcp_tasks::routes())
-        .merge(provider_slots::routes())
         .merge(knowledge::routes())
         .merge(model_changes::routes())
         .merge(ingest::routes())
@@ -103,6 +100,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(platform_knowledge::routes())
         .merge(grounding::routes())
         .merge(sources::routes())
+        .merge(services::routes())
         .merge(crate::platform::routes::routes())
         .merge(crate::provision::routes::routes())
         .merge(crate::connectors::routes::routes())

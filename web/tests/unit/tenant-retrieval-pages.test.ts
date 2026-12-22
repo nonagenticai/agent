@@ -15,7 +15,7 @@ describe('registry', () => {
 			'Retrieval eval',
 			'Model changes',
 			'Platform knowledge', // PK T9: tenant platform exclusions
-			'Providers',
+			'Services',
 			'Connector templates',
 			'Identity procedures',
 		]);

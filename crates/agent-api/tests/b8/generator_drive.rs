@@ -2,7 +2,7 @@
 //! routes. Real Postgres 18 through the HTTP router; model calls go to a fake OpenAI-compatible server (the drafter is
 //! injected into `drive::draft`) and the evidence classifier to a fake Laya. Runs are started through the API
 //! (platform) or written with `store::insert_run` through the owner pool (tenant: starting one needs a bound
-//! `generator` provider, which `tenant_run_without_generator_use_409_generator_provider_missing` covers).
+//! `llm_medium` service row, which `tenant_run_without_generator_use_is_503_unconfigured` covers).
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -62,6 +62,7 @@ async fn setup() -> Fx {
     let platform = Uuid::new_v4();
     let e = common::env_with(|v| {
         v.insert("AGENT_PLATFORM_TENANT_ID".into(), platform.to_string());
+        common::services::with_keys(v);
     })
     .await;
     insert_tenant(&e.owner, platform, "Platform").await;
@@ -388,7 +389,7 @@ async fn platform_start_needs_a_hierarchy_and_a_super_admin() {
 }
 
 #[tokio::test]
-async fn tenant_run_without_generator_use_409_generator_provider_missing() {
+async fn tenant_run_without_generator_use_is_503_unconfigured() {
     let x = setup().await;
     let (s, b) = call(
         &x,
@@ -400,7 +401,7 @@ async fn tenant_run_without_generator_use_409_generator_provider_missing() {
     .await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, "generator_provider_missing"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{b}"
     );
     let (s, b) = call(
@@ -1248,7 +1249,7 @@ async fn draft_hint_too_long_422() {
         (StatusCode::UNPROCESSABLE_ENTITY, "hint_too_long"),
         "{b}"
     );
-    // within the limit and no provider configured: 503
+    // within the limit and no provider configured: 503 unconfigured
     let (s, b) = sa(
         &x,
         "POST",
@@ -1258,7 +1259,7 @@ async fn draft_hint_too_long_422() {
     .await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{b}"
     );
 }
@@ -1462,13 +1463,13 @@ async fn other_tenant_other_job_and_platform_runs_are_404_run_not_found() {
 }
 
 #[tokio::test]
-async fn tenant_draft_unbound_generator_409_generator_provider_missing() {
+async fn tenant_draft_unbound_generator_is_503_unconfigured() {
     let x = setup().await;
     let id = tenant_run(&x, x.f.tenant, x.f.job.job_id, &x.f.job.job_key).await;
     let (s, b) = call(&x, "POST", &tpath(&x, id, "/draft"), &jd(), json!({})).await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, "generator_provider_missing"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{b}"
     );
 }
@@ -1785,11 +1786,11 @@ async fn evidence_only_on_platform_runs_and_needs_a_gates_binding() {
         "{b}"
     );
     let p = run_id(&start(&x).await);
-    // no INTERNAL_LAYA_URL in this environment: the platform tenant has no gates provider
+    // no decision_model service row in this environment: the platform tenant is unconfigured
     let (s, b) = upload(&x, p, "t.csv", "text\nwhere is my parcel\n").await;
     assert_eq!(
         (s, code(&b)),
-        (StatusCode::CONFLICT, "gates_provider_missing"),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured"),
         "{b}"
     );
 }
@@ -1837,40 +1838,22 @@ async fn setup_laya() -> (Fx, Arc<LayaSeen>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    let base = format!("http://{addr}");
-    let private = format!(
-        r#"[{{"host":"127.0.0.1","port":{},"scheme":"http","tenants":["{platform}"]}}]"#,
-        addr.port()
-    );
     let e = common::env_with(|v| {
         v.insert("AGENT_PLATFORM_TENANT_ID".into(), platform.to_string());
-        v.insert("CONNECTOR_PRIVATE_TARGETS".into(), private);
+        common::services::with_keys(v);
     })
     .await;
     insert_tenant(&e.owner, platform, "Platform").await;
     common::licence_active(&e.owner, platform).await;
-    // an ordinary licensed platform tenant with its own Laya bound to the `gates` use
-    let provider = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, updated_by) \
-         VALUES ($1, $2, 'Laya', 'laya', $3, ARRAY['laya-test'], 'test')",
-    )
-    .bind(platform)
-    .bind(provider)
-    .bind(&base)
-    .execute(&e.owner)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO llm_use_binding (tenant_id, \"use\", provider_id, model, updated_by) \
-         VALUES ($1, 'gates', $2, 'laya-test', 'test')",
-    )
-    .bind(platform)
-    .bind(provider)
-    .execute(&e.owner)
-    .await
-    .unwrap();
     let f = journey_job(&e).await;
+    common::services::decision_model(
+        &e,
+        platform,
+        &format!("http://{addr}"),
+        "jev-test",
+        "laya-token-evidence",
+    )
+    .await;
     (Fx { e, platform, f }, seen)
 }
 

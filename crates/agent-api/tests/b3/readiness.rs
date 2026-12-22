@@ -1,7 +1,7 @@
 //! B3 T12: the `providers` and `knowledge` readiness contributors (crate::knowledge::readiness; plan B3 T12, D67/D68/D93,
-//! §0 R9/R10/R11): `slot_not_deployed` blocking per required W5 slot on the job's pinned model set, the internal
-//! tenant never blocking, the go-live gaps `key_required`, refused LLM bindings, `knowledge_unbound`,
-//! `store_unbound`, `knowledge_pack_unavailable` and `knowledge_coverage_gap`, each read in the design checked.
+//! §0 R9/R10/R11): `slot_not_deployed` blocking per required W5 slot on the job's pinned model set, the go-live
+//! gaps `key_required` (a tokenless `llm_small` service row), `knowledge_unbound`, `store_unbound`,
+//! `knowledge_pack_unavailable` and `knowledge_coverage_gap`, each read in the design checked.
 //! Real Postgres 18 (one container for this binary, a fresh database per test); every fact is local state, so no
 //! strata fake runs.
 use crate::common;
@@ -26,7 +26,7 @@ struct W {
 
 /// A fresh tenant with one job (seed template v4), its baseline taken before any fixture row below is written.
 async fn world() -> W {
-    let e = common::env().await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = design_contract::new_job(&e).await;
     let w = W { e, f };
     let st = &w.e.state;
@@ -241,36 +241,21 @@ impl W {
         .unwrap();
     }
 
-    /// `qualify` bound to a provider of kind openai (soft-deleted when `deleted`; with a stored key when `keyed` —
-    /// readiness reads only whether one is stored, so the sealed value is a `v2:` placeholder the check constraint
-    /// accepts). Its id.
-    async fn bind_qualify(&self, deleted: bool, keyed: bool) -> Uuid {
-        let pid = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, updated_by, deleted_at, \
-                                       secret_sealed, secret_fpr, secret_updated_at) \
-             VALUES ($1, $2, $3, 'openai', 'https://llm.example/v1', ARRAY['m1'], 't12', \
-                     CASE WHEN $4 THEN now() END, CASE WHEN $5 THEN 'v2:placeholder' END, \
-                     CASE WHEN $5 THEN 'fpr' END, CASE WHEN $5 THEN now() END)",
+    /// The tenant's `llm_small` (`qualify`) service row at an HTTPS endpoint; the token is cleared when `keyed`
+    /// is false (readiness reads only whether one is stored). Returns the row id.
+    async fn bind_qualify(&self, keyed: bool) -> Uuid {
+        let id = common::services::llm_small(
+            &self.e,
+            self.tenant(),
+            "https://llm.example/v1",
+            "m1",
+            "sk-t12",
         )
-        .bind(self.tenant())
-        .bind(pid)
-        .bind(format!("t12 provider {}", pid.simple()))
-        .bind(deleted)
-        .bind(keyed)
-        .execute(&self.e.owner)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO llm_use_binding (tenant_id, \"use\", provider_id, model, updated_by) \
-             VALUES ($1, 'qualify', $2, 'm1', 't12')",
-        )
-        .bind(self.tenant())
-        .bind(pid)
-        .execute(&self.e.owner)
-        .await
-        .unwrap();
-        pid
+        .await;
+        if !keyed {
+            common::services::clear_token(&self.e, self.tenant(), "llm_small").await;
+        }
+        id
     }
 
     async fn platform_owned(&self) {
@@ -364,7 +349,7 @@ async fn deployment_default_counts_as_deployed() {
 }
 
 #[tokio::test]
-async fn internal_tenant_slots_never_block() {
+async fn platform_owned_tenant_is_not_exempt_from_slot_deployment() {
     let w = world().await;
     w.observe("embed", "unconfigured").await;
     w.observe("vision", "unconfigured").await;
@@ -373,9 +358,13 @@ async fn internal_tenant_slots_never_block() {
     assert_eq!(slots_of(&before), slots, "a customer tenant is blocked");
     w.platform_owned().await;
     let a = w.assess(AreaKey::Providers, ReadOf::Draft, &slots).await;
-    assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
+    assert_eq!(
+        slots_of(&a),
+        slots,
+        "BYO has no platform exemption: an undeployed slot still blocks"
+    );
     assert!(a.go_live.is_empty(), "{:?}", keys(&a.go_live));
-    assert_eq!(a.area.status, AreaStatus::Ok);
+    assert_eq!(a.area.status, AreaStatus::Gap);
 }
 
 #[tokio::test]
@@ -411,8 +400,8 @@ async fn readiness_reads_pinned_model_set_not_tenant_slot() {
     assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
 }
 
-/// An unbound `qualify` is no gap: it runs on the inference-router under the tenant's own licence, so neither
-/// `llm_unbound` nor `no_llm_provider` exists any more; binding a keyed provider leaves the board clean too.
+/// An absent `llm_small` service row is no gap (the tenant simply has no model configured); a row with its token
+/// stored leaves the board clean too.
 #[tokio::test]
 async fn unbound_qualify_is_no_gap() {
     let w = world().await;
@@ -421,64 +410,37 @@ async fn unbound_qualify_is_no_gap() {
     assert!(a.blocking.is_empty());
     assert_eq!(a.area.status, AreaStatus::Ok);
 
-    w.bind_qualify(false, true).await;
+    w.bind_qualify(true).await;
     let a = w.assess(AreaKey::Providers, ReadOf::Draft, &[]).await;
     assert!(a.go_live.is_empty(), "{:?}", keys(&a.go_live));
     assert_eq!(a.area.status, AreaStatus::Ok);
 }
 
-/// `qualify` bound to a provider WITHOUT a key: `qualify::model` builds no model, so every turn answers
-/// `TURN_FAILED` — readiness says so (a go-live gap, not a block) instead of reading the binding as ready. Storing a
-/// key clears it.
+/// The tenant's `llm_small` row has no stored token: readiness reports the go-live gap `key_required:llm_small`
+/// (not a block); storing the token clears it.
 #[tokio::test]
-async fn key_required_when_qualify_provider_has_no_key() {
+async fn key_required_when_qualify_service_has_no_token() {
     let w = world().await;
-    let pid = w.bind_qualify(false, false).await;
+    w.bind_qualify(false).await;
     let a = w.assess(AreaKey::Providers, ReadOf::Draft, &[]).await;
-    assert_eq!(keys(&a.go_live), ["key_required:qualify"]);
-    let g = find(&a.go_live, "key_required:qualify");
+    assert_eq!(keys(&a.go_live), ["key_required:llm_small"]);
+    let g = find(&a.go_live, "key_required:llm_small");
     assert_eq!(g.area, AreaKey::Providers);
     assert_eq!(g.subject, "qualify");
-    assert_eq!(g.title, "The LLM provider has no key");
+    assert_eq!(g.title, "Turn qualification has no token");
     assert_eq!(
         g.why,
-        format!(
-            "t12 provider {}: key required. Until a key is stored, turns cannot be answered, every customer message \
-             gets \"the assistant is unavailable\".",
-            pid.simple()
-        )
+        "llm_small: token required. Until a token is stored, Turn qualification calls cannot run."
     );
-    assert_eq!(g.href, "/admin/providers");
+    assert_eq!(g.fix_label, "Store the service token");
+    assert_eq!(g.href, "/admin/services");
     assert!(a.blocking.is_empty());
     assert_eq!(a.area.status, AreaStatus::Warn);
 
-    sqlx::query(
-        "UPDATE llm_provider SET secret_sealed = 'v2:placeholder', secret_fpr = 'fpr', secret_updated_at = now() \
-         WHERE id = $1",
-    )
-        .bind(pid)
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
+    w.bind_qualify(true).await;
     let a = w.assess(AreaKey::Providers, ReadOf::Draft, &[]).await;
     assert!(a.go_live.is_empty(), "{:?}", keys(&a.go_live));
     assert_eq!(a.area.status, AreaStatus::Ok);
-}
-
-#[tokio::test]
-async fn deleted_provider_binding_is_go_live_gap_in_the_design_checked() {
-    let w = world().await;
-    // keyless: a deleted provider is provider_deleted only, never also key_required
-    w.bind_qualify(true, false).await;
-    let draft = w.assess(AreaKey::Providers, ReadOf::Draft, &[]).await;
-    assert_eq!(keys(&draft.go_live), ["provider_deleted:llm-use:qualify"]);
-    let g = find(&draft.go_live, "provider_deleted:llm-use:qualify");
-    assert_eq!(g.subject, "qualify");
-    assert!(g.why.contains("which was deleted"), "{}", g.why);
-    assert!(draft.blocking.is_empty());
-    // the live design (the baseline, taken before the binding) has no binding at all: no gap
-    let live = w.assess(AreaKey::Providers, ReadOf::Release, &[]).await;
-    assert!(live.go_live.is_empty(), "{:?}", keys(&live.go_live));
 }
 
 // ---- knowledge ------------------------------------------------------------------------------------------------------

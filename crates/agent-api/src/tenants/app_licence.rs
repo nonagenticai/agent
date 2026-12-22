@@ -626,9 +626,8 @@ fn smoke_url(st: &AppState, app: App) -> Option<reqwest::Url> {
     let endpoint =
         |raw: &str, segments: &[&str]| BaseUrl::parse(raw).ok().map(|base| base.endpoint(segments));
     match app {
-        App::InferenceRouter => {
-            endpoint(&st.cfg.internal_providers.llm_url, &["chat", "completions"])
-        }
+        // BYO services removed the platform inference-router provider configuration.
+        App::InferenceRouter => None,
         // strata_rag src/api/mod.rs:39-40 `GET /api/stores` (list the tenant's stores).
         App::StrataRag => st
             .cfg
@@ -658,7 +657,7 @@ async fn smoke_request(
 ) -> Result<u16, ProvisionError> {
     let mut req = match app {
         App::InferenceRouter => st.http.post(url.clone()).json(&serde_json::json!({
-            "model": st.cfg.internal_providers.llm_model,
+            "model": "default",
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 1,
         })),

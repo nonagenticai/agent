@@ -51,7 +51,7 @@ struct Fx {
     f: ContractJob,
     designer: String,
     admin: String,
-    /// The fake Laya the job's `gates` use resolves to (a platform-tenant job), if any.
+    /// The fake Laya the job's `decision_model` service points at, if any.
     fake: Option<Fake>,
 }
 
@@ -74,22 +74,15 @@ async fn setup() -> Fx {
     fixture(e, f, None).await
 }
 
-/// A platform-owned job whose `gates` use resolves to the internal Laya: the T9 fake in `mode` (as `gates_eval`).
+/// A job whose tenant `decision_model` service is the fake Laya in `mode` (as `gates_eval`).
 async fn setup_laya(mode: &str) -> Fx {
     let fk = fake().await;
     let tenant = Uuid::new_v4();
     let url = fk.url(mode);
-    let e = common::env_with(|vars| {
-        vars.insert("INTERNAL_LAYA_URL".into(), url);
-        vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = crate::b5::support::new_job_for(&e, tenant).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
+    common::services::decision_model(&e, tenant, &url, "jev-latest", TOKEN).await;
+    common::services::llm_small(&e, tenant, &format!("{}/chat", fk.base), "m", "sk-llm-test").await;
     fixture(e, f, Some(fk)).await
 }
 
