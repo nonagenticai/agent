@@ -564,6 +564,7 @@ async fn gate_handover(
         VerdictCause::Fired => "a request gate fired",
         VerdictCause::Unavailable => "the gate service did not answer",
     };
+    let notice = gate_handover_notice(design, verdict);
     handover_turn(
         st,
         bus,
@@ -574,8 +575,24 @@ async fn gate_handover(
         trigger,
         Some(verdict.event_body("P1")),
         msgs,
+        notice.as_deref(),
     )
     .await
+}
+
+/// F-16 on a P1 handover: a deciding gate question with an authored customer reply (the emergency script of
+/// B1/GEMERG, a barrier's notice) speaks to the customer instead of the generic handover notice. `None` when no
+/// deciding question carries one (the handover-policy notice then stands).
+pub(crate) fn gate_handover_notice(
+    design: &RuntimeDesign,
+    verdict: &GateVerdict,
+) -> Option<String> {
+    verdict
+        .deciding
+        .iter()
+        .find_map(|k| design.job_design.gates.question(k))
+        .and_then(|q| q.customer_reply.clone())
+        .filter(|t| !t.trim().is_empty())
 }
 
 /// [`gate_handover`]'s body for any reason: the case of the turn's messages (with a `gate` event when `gate` is
@@ -591,6 +608,7 @@ async fn handover_turn(
     trigger: &str,
     gate: Option<serde_json::Value>,
     msgs: &[(Uuid, String)],
+    gate_notice: Option<&str>,
 ) -> ApiResult<()> {
     let title = msgs.first().map(|(_, t)| t.as_str()).unwrap_or_default();
     let ids: Vec<Uuid> = msgs.iter().map(|(id, _)| *id).collect();
@@ -664,12 +682,15 @@ async fn handover_turn(
         crate::sse_hub::publish(st, &scope, ctx.job_id, &conv.id, "handover", v).await;
     }
     handover::notify_workers(st, ctx.tenant, ctx.job_id, &item_id).await;
-    let notice = match &closed {
-        Some((x, _)) => out_of_hours_text(x.out_of_hours, &x.next_open_local),
-        None => crate::channels::connector::outbound_text(
-            &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
-        )
-        .unwrap_or_default(),
+    let notice = match gate_notice {
+        Some(t) => t.to_owned(),
+        None => match &closed {
+            Some((x, _)) => out_of_hours_text(x.out_of_hours, &x.next_open_local),
+            None => crate::channels::connector::outbound_text(
+                &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
+            )
+            .unwrap_or_default(),
+        },
     };
     reply(st, bus, ctx, &notice, false).await
 }
@@ -1156,6 +1177,7 @@ async fn resume_input(
                     "a required answer was not given",
                     None,
                     msgs,
+                    None,
                 )
                 .await?;
                 Ok(true)
@@ -1271,6 +1293,7 @@ async fn resume_task(
                         "a task's question was not answered",
                         None,
                         msgs,
+                        None,
                     )
                     .await?;
                     Ok(true)
@@ -1494,6 +1517,40 @@ mod tests {
         assert_eq!(
             gate_block_text(&design_with_gates(Vec::new()), &block(&["GCREDS"])),
             DEFAULT_BLOCK_REPLY
+        );
+    }
+
+    #[test]
+    fn gate_handover_uses_the_deciding_questions_customer_reply() {
+        let script = "Please reach out for help now: call 112 or 113 Zelfmoordpreventie.";
+        let design = design_with_gates(vec![gate_question("B1", Some(script))]);
+        let verdict = GateVerdict {
+            decision: Decision::Handover,
+            cause: VerdictCause::Fired,
+            deciding: vec!["B1".into()],
+            evaluation_id: None,
+            answers: Vec::new(),
+        };
+        assert_eq!(
+            gate_handover_notice(&design, &verdict).as_deref(),
+            Some(script)
+        );
+    }
+
+    #[test]
+    fn gate_handover_without_a_customer_reply_keeps_the_policy_notice() {
+        let design = design_with_gates(vec![gate_question("B1", None)]);
+        let verdict = GateVerdict {
+            decision: Decision::Handover,
+            cause: VerdictCause::Fired,
+            deciding: vec!["B1".into()],
+            evaluation_id: None,
+            answers: Vec::new(),
+        };
+        assert_eq!(gate_handover_notice(&design, &verdict), None);
+        assert_eq!(
+            gate_handover_notice(&design_with_gates(Vec::new()), &verdict),
+            None
         );
     }
 

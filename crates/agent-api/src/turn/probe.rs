@@ -33,7 +33,7 @@ use std::time::Duration;
 use agent_model::kinds::catalog::SideEffect;
 use serde_json::{Map, Value, json};
 
-use super::drain::{KNOWN_CUSTOMER_IDENTITY, LicenceGate, gate_block_text};
+use super::drain::{KNOWN_CUSTOMER_IDENTITY, LicenceGate, gate_block_text, gate_handover_notice};
 use super::qualify::{self, Draft, LlmUsage, Outcome};
 use super::{REFUSAL_TEXT, TURN_FAILED};
 use crate::connectors::routes_store;
@@ -388,10 +388,12 @@ async fn turn(
             eta
         }
         .await;
-        let notice = crate::channels::connector::outbound_text(
-            &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
-        )
-        .unwrap_or_default();
+        let notice = gate_handover_notice(&design, &verdict).unwrap_or_else(|| {
+            crate::channels::connector::outbound_text(
+                &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
+            )
+            .unwrap_or_default()
+        });
         return Ok(answered(notice, true));
     }
     if verdict.decision == Decision::Block {
