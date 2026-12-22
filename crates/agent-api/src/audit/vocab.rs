@@ -8,6 +8,7 @@ pub const TENANT: &[&str] = &[
     "app_licence.provisioned",                 // app licences (license_id, app)
     "canned_reply.create",                     // SW T7 (title length only; never the text)
     "canned_reply.delete",                     // SW T7
+    "case.close",                              // closing a case from the admin action
     "case.csat",                               // B12
     "case.csat_comment",                       // B12 (the follow-up comment recorded: channel)
     "case.handover",                           // B12
@@ -74,6 +75,7 @@ pub const TENANT: &[&str] = &[
     "eval_question.update", // B3 T9
     "eval_run.start",   // B3 T9
     "execute", // B4 operation calls (one row per request; listed by B1 for the dedupe index)
+    "generator.abandon",
     "generator.advance",
     "generator.evidence_upload",
     "generator.item_decide",
@@ -227,6 +229,7 @@ pub const PLATFORM: &[&str] = &[
     "department.update",         // label and/or areas (the release target's area choices)
     "dimension.create",          // B6b T12e
     "dimension.value_add",       // B6b T10
+    "generator.abandon",
     "generator.advance",
     "generator.evidence_upload",
     "generator.item_decide",
