@@ -8,9 +8,10 @@
 //!   place (B2 ledger key) its outcome depends on.
 //! - **Run** ([`run`]): every scenario is probed twice through B4's [`probe_turn`] on env test: `Live` (what Production
 //!   runs) and `Draft` (the working rows, at the revision read at the start). The replies are judged against
-//!   `expected` by the tenant's `decision_model` service registration ([`crate::validation::judge::LayaJudge`] for
-//!   `systemone_jev`, [`crate::validation::judge::OpenAiJudge`] for a chat format; the same judge a validation cut
-//!   uses), with the
+//!   `expected` by the tenant's `decision_model` service when it is a chat format (the OpenAI-compatible
+//!   [`crate::validation::judge::OpenAiJudge`]); when `decision_model` is the Laya classifier (`systemone_jev`),
+//!   the tenant's `llm_small` chat service is used instead (its instruction-following handles a behaviour rubric
+//!   better than Laya), with `decision_model` ([`crate::validation::judge::LayaJudge`]) as the fallback, with the
 //!   behaviour rubric ([`Question::behavior`]): a pass is a `same` answer (`yes`, the reply does what the expected
 //!   reply describes); `partly`, `different` or a judge that gave no answer is a fail. A behaviour `yes` passes
 //!   regardless of the judge's confidence: confidence is used to turn a cut question's unsure answer into a person's
@@ -38,15 +39,12 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use super::judge::{
-    Judge, Judged, MIN_CONFIDENCE, NoJudge, Question, REQUEST_BUDGET, Says, judge_from_resolved,
-};
+use super::judge::{Judge, Judged, MIN_CONFIDENCE, Question, REQUEST_BUDGET, Says};
 use crate::audit::{self, Event};
 use crate::design::{self, CaseDesign, DesignOf, Env, JobRef, LedgerRow, ledger};
 use crate::error::{ApiError, ApiResult};
 use crate::generator::run::iso;
 use crate::journey::job as journey;
-use crate::providers::llm::{self, Use};
 use crate::release::summary;
 use crate::state::AppState;
 use crate::tenancy::JobCtx;
@@ -430,19 +428,6 @@ fn design_changed() -> ApiError {
     )
 }
 
-/// The judge of the job's draft: the tenant's `decision_model` service (Laya for `systemone_jev`, OpenAI-compatible
-/// for a chat format), [`NoJudge`] when unreachable.
-async fn judge_of(
-    st: &AppState,
-    j: &JobCtx,
-    resolved: Option<crate::providers::llm::ResolvedLlm>,
-) -> Arc<dyn Judge> {
-    match resolved {
-        Some(r) => judge_from_resolved(st, &r, j.t.tenant).await,
-        None => Arc::new(NoJudge),
-    }
-}
-
 /// `runDraftValidation`: the module doc. Returns the new [`read`].
 pub async fn run(st: &AppState, j: &JobCtx) -> ApiResult<Value> {
     run_with(st, j, None, REQUEST_BUDGET).await
@@ -467,11 +452,17 @@ pub async fn run_with(
     let live = design::case_design(&mut tx, &job, Env::Production).await?;
     let draft = design::case_design(&mut tx, &job, Env::Test).await?;
     let base = summary::current_ref(&mut tx, &job).await?.map(|r| r.id);
-    let resolved =
-        llm::resolve(&mut tx, st, j.t.tenant, &job, Use::Gates, &DesignOf::Draft).await?;
-    let resolved = resolved.map(|r| r.acting_for(Some(j.t.caller.sub.as_str())));
+    let choice = super::judge::resolve_judge_models(
+        &mut tx,
+        st,
+        j.t.tenant,
+        &job,
+        &DesignOf::Draft,
+        Some(j.t.caller.sub.as_str()),
+    )
+    .await?;
     tx.commit().await?;
-    let judge = judge_of(st, j, resolved).await;
+    let judge = super::judge::judge_from_choice(st, &choice, j.t.tenant).await;
     let prober = prober.unwrap_or_else(|| {
         Arc::new(Probes {
             st: st.clone(),

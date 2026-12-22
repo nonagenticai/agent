@@ -302,16 +302,19 @@ comparing or reporting it, never from a copied value.
 ### Decision model (gates)
 
 - Each tenant's gates use the tenant `decision_model` service bound to Laya
-  (`api_format: systemone_jev`, model `laya-english`); the tenant's LLM calls use its
-  `llm_medium` service.
+  (`api_format: systemone_jev`, model `laya-english`; `laya-multilingual` on the
+  coaching tenant). Chat turns use the tenant's `llm_small` service
+  (`inference_router`, `local-llm`); Platform Authoring's generator uses
+  `llm_medium` on the same endpoint.
 - The GCREDS rule override is **live on all three tenants**:
 
   ```json
   {"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}
   ```
 
-  It fires only on `yes` when the yes/no margin is at least 0.6 (Laya answered `yes` on ordinary wording with a thin margin), and has no `unsure` fail-closed branch. Safety gates `B1`,
-  `B7`, `B8`, `B9`, `GEMERG`, `F3` and `F5` stay active.
+  It fires only on `yes` when the yes/no margin is at least 0.6 (Laya answered `yes` on ordinary wording with a thin margin), and has no `unsure` fail-closed branch. Request-side safety gates `B1`, `B7`, `B8`, `B9` and `GEMERG` stay active; B1 and GCREDS also carry the deterministic safety net (self-harm wording always hands over, a benign email or question never trips GCREDS).
+- The R1 reply gates `F1`, `F2`, `F3`, `F5` and `F7` are disabled on every active job (2026-12-22): the Laya classifier mis-fired on ordinary grounded replies and the block path stores nothing for the customer (agent issue #227). Re-enable them when an instruction-model R1 judge with the reply context exists; `GCOMMIT` stays annotate-only.
+- Validation (draft and cut grids) judges with the tenant's `llm_small` chat model (`OpenAiJudge`) when it is a chat format; `decision_model` (Laya) is the fallback.
 
 ### MCP server (`nonagenticai_mcp_server`)
 

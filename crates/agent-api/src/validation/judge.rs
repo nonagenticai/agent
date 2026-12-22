@@ -6,7 +6,8 @@
 //! 2. **Citation check first**: no citation → `rejected / missing_citation`; citations but none of the reference's
 //!    document → `rejected / wrong_citation`. The judge is not asked then.
 //! 3. **Judge** ([`Judge`]; the tenant's `decision_model` service: [`LayaJudge`] for `systemone_jev`, one choice
-//!    question "same answer?", or [`OpenAiJudge`] for a chat format):
+//!    question "same answer?", or [`OpenAiJudge`] for a chat format; when `decision_model` is Laya, validation uses
+//!    the tenant's `llm_small` chat service ([`OpenAiJudge`]) instead, falling back to Laya if it cannot serve):
 //!    `yes` → `pass`, `no` → `rejected / incorrect`; `partly`, a confidence below [`MIN_CONFIDENCE`], an unbound
 //!    judge or any judge error → `pending` (needs a person), never `pass`.
 //!
@@ -19,16 +20,17 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::design::{self, DesignOf, JobRef};
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::knowledge::kinds;
 use crate::knowledge::stores::LeafSetAnswer;
 use crate::netguard;
-use crate::providers::llm::{self, Kind, ResolvedLlm};
+use crate::providers::llm::{self, Kind, ResolvedLlm, Use};
 use crate::state::AppState;
 use crate::strata::rag::{Hit, QueryReq};
 use crate::usage::LlmUsage;
@@ -650,10 +652,20 @@ pub const OPENAI_JUDGE_MAX_TOKENS: u64 = 512;
 /// [`judge_request`], JSON mode, temperature 0, and (on the platform's own model) Qwen3 thinking off.
 pub fn openai_judge_request(model: &str, q: &Question, response: &str, local_gpu: bool) -> Value {
     let (instructions, yes, partly, no) = judge_rubric(q);
+    // A read-only draft probe records a write instead of executing it; the scenario judges the expected outcome,
+    // so the write call the probe would make counts as the action the expected reply describes.
+    let probe_note = if q.behavior {
+        " A response of the form \"The assistant would call: <operation>.\" records that the assistant \
+         invoked that operation (a probe does not execute writes). When the expected behaviour is that \
+         this operation happens, count it as doing the expected action even though the confirmation \
+         sentence is not shown. A different operation does not satisfy the expected behaviour."
+    } else {
+        ""
+    };
     let system = format!(
         "You are a strict grader. {instructions} Answer with a JSON object only: \
          {{\"choice\": \"yes\" | \"partly\" | \"no\", \"confidence\": <number from 0 to 1>}}. \
-         Criteria: yes: {yes} partly: {partly} no: {no}"
+         Criteria: yes: {yes} partly: {partly} no: {no}.{probe_note}"
     );
     let user = format!(
         "Question:\n{}\n\nExpected:\n{}\n\nResponse:\n{}",
@@ -1027,6 +1039,67 @@ impl Judge for OpenAiJudge {
                 }),
             }
         })
+    }
+}
+
+/// The services that can judge validation questions, resolved in the caller's transaction:
+/// - `gates`: the tenant's `decision_model` (its resolution error, e.g. `unconfigured`, is the route's response);
+/// - `chat`: the tenant's `llm_small` chat service when `decision_model` is Laya (`systemone_jev`): an
+///   instruction model grades a behaviour rubric more reliably than the Laya classifier. An `llm_small` that is
+///   unconfigured, has no token or cannot be read is simply absent here; `decision_model` stays the fallback.
+pub struct JudgeChoice {
+    pub chat: Option<ResolvedLlm>,
+    pub gates: Option<ResolvedLlm>,
+}
+
+/// Resolve [`JudgeChoice`]: `decision_model` first (a chat format is the judge; a Laya model prefers the tenant's
+/// `llm_small` chat service and keeps Laya as the fallback).
+pub async fn resolve_judge_models(
+    c: &mut PgConnection,
+    st: &AppState,
+    tenant: Uuid,
+    job: &JobRef,
+    of: &DesignOf,
+    actor: Option<&str>,
+) -> ApiResult<JudgeChoice> {
+    let gates = llm::resolve(&mut *c, st, tenant, job, Use::Gates, of)
+        .await?
+        .map(|r| r.acting_for(actor));
+    if gates
+        .as_ref()
+        .is_some_and(|r| crate::services::formats::is_chat_format(&r.api_format))
+    {
+        return Ok(JudgeChoice { chat: None, gates });
+    }
+    let chat = match llm::resolve(&mut *c, st, tenant, job, Use::Qualify, of).await {
+        Ok(Some(r)) if crate::services::formats::is_chat_format(&r.api_format) => {
+            Some(r.acting_for(actor))
+        }
+        Ok(_) => None,
+        Err(ApiError::Unavailable(..) | ApiError::Unprocessable(..) | ApiError::Conflict(..)) => {
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(JudgeChoice { chat, gates })
+}
+
+/// The judge for a resolved [`JudgeChoice`]: the chat model when one was chosen and its client can be built,
+/// else the `decision_model` judge (Laya or a chat format), else [`NoJudge`].
+pub async fn judge_from_choice(
+    st: &AppState,
+    choice: &JudgeChoice,
+    tenant: Uuid,
+) -> Arc<dyn Judge> {
+    if let Some(r) = choice.chat.as_ref() {
+        if let Some(j) = OpenAiJudge::for_resolved(r, &st.cfg.connector_policy, tenant).await {
+            return Arc::new(j);
+        }
+        tracing::warn!(tenant = %tenant, "validation_chat_judge_unusable; using decision_model");
+    }
+    match choice.gates.as_ref() {
+        Some(r) => judge_from_resolved(st, r, tenant).await,
+        None => Arc::new(NoJudge),
     }
 }
 
@@ -1433,6 +1506,7 @@ mod tests {
         assert_eq!(body["messages"][1]["role"], json!("user"));
         let system = body["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("what a correct reply does"), "{system}");
+        assert!(system.contains("assistant would call"), "{system}");
         let user = body["messages"][1]["content"].as_str().unwrap();
         assert!(user.contains("How long do I have to return?"), "{user}");
         assert!(user.contains("30 days"), "{user}");
@@ -1444,6 +1518,12 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("same answer")
+        );
+        assert!(
+            !plain["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("assistant would call")
         );
     }
 

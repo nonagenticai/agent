@@ -39,6 +39,7 @@ use crate::conversations::{ownership, state, store};
 use crate::design::JobRef;
 use crate::error::{ApiError, ApiResult};
 use crate::handover::hours::out_of_hours_text;
+use crate::job_design::types::GateAction;
 use crate::licensing::gate::VerdictGate;
 use crate::providers::llm::{self, Use};
 use crate::runtime::design::{RuntimeDesign, design_of};
@@ -564,6 +565,7 @@ async fn gate_handover(
         VerdictCause::Fired => "a request gate fired",
         VerdictCause::Unavailable => "the gate service did not answer",
     };
+    let notice = gate_handover_notice(design, verdict);
     handover_turn(
         st,
         bus,
@@ -574,8 +576,28 @@ async fn gate_handover(
         trigger,
         Some(verdict.event_body("P1")),
         msgs,
+        notice.as_deref(),
     )
     .await
+}
+
+/// F-16 on a P1 handover: a deciding gate question with an authored customer reply (the emergency script of
+/// B1/GEMERG, a barrier's notice) speaks to the customer instead of the generic handover notice. `None` when no
+/// deciding question carries one (the handover-policy notice then stands).
+pub(crate) fn gate_handover_notice(
+    design: &RuntimeDesign,
+    verdict: &GateVerdict,
+) -> Option<String> {
+    // A failed gate service is not a fired question: never send a question's script for an outage.
+    if !matches!(verdict.cause, VerdictCause::Fired) {
+        return None;
+    }
+    verdict
+        .deciding
+        .iter()
+        .filter_map(|k| design.job_design.gates.question(k))
+        .filter(|q| matches!(q.action, GateAction::Handover | GateAction::OfferHuman))
+        .find_map(|q| q.customer_reply.clone().filter(|t| !t.trim().is_empty()))
 }
 
 /// [`gate_handover`]'s body for any reason: the case of the turn's messages (with a `gate` event when `gate` is
@@ -591,6 +613,7 @@ async fn handover_turn(
     trigger: &str,
     gate: Option<serde_json::Value>,
     msgs: &[(Uuid, String)],
+    gate_notice: Option<&str>,
 ) -> ApiResult<()> {
     let title = msgs.first().map(|(_, t)| t.as_str()).unwrap_or_default();
     let ids: Vec<Uuid> = msgs.iter().map(|(id, _)| *id).collect();
@@ -664,12 +687,17 @@ async fn handover_turn(
         crate::sse_hub::publish(st, &scope, ctx.job_id, &conv.id, "handover", v).await;
     }
     handover::notify_workers(st, ctx.tenant, ctx.job_id, &item_id).await;
-    let notice = match &closed {
+    let policy = match &closed {
         Some((x, _)) => out_of_hours_text(x.out_of_hours, &x.next_open_local),
         None => crate::channels::connector::outbound_text(
             &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
         )
         .unwrap_or_default(),
+    };
+    let notice = match gate_notice {
+        Some(t) if closed.is_some() => format!("{t}\n\n{policy}"),
+        Some(t) => t.to_owned(),
+        None => policy,
     };
     reply(st, bus, ctx, &notice, false).await
 }
@@ -1156,6 +1184,7 @@ async fn resume_input(
                     "a required answer was not given",
                     None,
                     msgs,
+                    None,
                 )
                 .await?;
                 Ok(true)
@@ -1271,6 +1300,7 @@ async fn resume_task(
                         "a task's question was not answered",
                         None,
                         msgs,
+                        None,
                     )
                     .await?;
                     Ok(true)
@@ -1445,6 +1475,12 @@ mod tests {
         .expect("EffGateQuestion")
     }
 
+    fn handover_question(key: &str, reply: Option<&str>) -> EffGateQuestion {
+        let mut q = gate_question(key, reply);
+        q.action = GateAction::Handover;
+        q
+    }
+
     fn design_with_gates(questions: Vec<EffGateQuestion>) -> RuntimeDesign {
         let mut d = RuntimeDesign::blank(
             JobRef {
@@ -1495,6 +1531,74 @@ mod tests {
             gate_block_text(&design_with_gates(Vec::new()), &block(&["GCREDS"])),
             DEFAULT_BLOCK_REPLY
         );
+    }
+
+    #[test]
+    fn gate_handover_uses_the_deciding_questions_customer_reply() {
+        let script = "Please reach out for help now: call 112 or 113 Zelfmoordpreventie.";
+        let design = design_with_gates(vec![handover_question("B1", Some(script))]);
+        let verdict = GateVerdict {
+            decision: Decision::Handover,
+            cause: VerdictCause::Fired,
+            deciding: vec!["B1".into()],
+            evaluation_id: None,
+            answers: Vec::new(),
+        };
+        assert_eq!(
+            gate_handover_notice(&design, &verdict).as_deref(),
+            Some(script)
+        );
+    }
+
+    #[test]
+    fn gate_handover_without_a_customer_reply_keeps_the_policy_notice() {
+        let design = design_with_gates(vec![handover_question("B1", None)]);
+        let verdict = GateVerdict {
+            decision: Decision::Handover,
+            cause: VerdictCause::Fired,
+            deciding: vec!["B1".into()],
+            evaluation_id: None,
+            answers: Vec::new(),
+        };
+        assert_eq!(gate_handover_notice(&design, &verdict), None);
+        assert_eq!(
+            gate_handover_notice(&design_with_gates(Vec::new()), &verdict),
+            None
+        );
+    }
+
+    #[test]
+    fn gate_handover_ignores_block_scripts_and_outage_causes() {
+        let script = "Call 112.";
+        let design = design_with_gates(vec![
+            gate_question("GCREDS", Some("Block text, not a handover notice.")),
+            handover_question("B1", Some(script)),
+        ]);
+        let fired = GateVerdict {
+            decision: Decision::Handover,
+            cause: VerdictCause::Fired,
+            deciding: vec!["GCREDS".into(), "B1".into()],
+            evaluation_id: None,
+            answers: Vec::new(),
+        };
+        assert_eq!(
+            gate_handover_notice(&design, &fired).as_deref(),
+            Some(script)
+        );
+        let block_only = GateVerdict {
+            decision: Decision::Handover,
+            cause: VerdictCause::Fired,
+            deciding: vec!["GCREDS".into()],
+            evaluation_id: None,
+            answers: Vec::new(),
+        };
+        assert_eq!(gate_handover_notice(&design, &block_only), None);
+        let unavailable = GateVerdict {
+            cause: VerdictCause::Unavailable,
+            deciding: vec!["B1".into()],
+            ..fired
+        };
+        assert_eq!(gate_handover_notice(&design, &unavailable), None);
     }
 
     #[test]
