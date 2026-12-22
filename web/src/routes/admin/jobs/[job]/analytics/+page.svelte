@@ -144,7 +144,7 @@
 		<section class="j2-hero" data-testid="j2-verdict" aria-label="North star">
 			<div class="j2-ns">
 				<div class="j2-ns-head">
-					<span class="j2-eyebrow">North star · {ns.label}</span>
+					<span class="j2-eyebrow">{ns.label.trim() ? `North star · ${ns.label}` : 'North star'}</span>
 					<Chip text={TARGET_CHIP[state].text} variant={TARGET_CHIP[state].variant} />
 				</div>
 				<div class="j2-ns-row">

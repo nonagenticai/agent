@@ -47,7 +47,7 @@ async fn inbox(
     let row = tenant::read(&mut tx, t.tenant)
         .await?
         .ok_or_else(|| ApiError::Missing("tenant_not_found", format!("no tenant {}", t.tenant)))?;
-    let mut items: Vec<Value> = home::attention(&mut tx, &row, lifespan).await?;
+    let mut items: Vec<Value> = home::attention(&mut tx, &st, &row, lifespan).await?;
     let all: Vec<JobRow> = jobs::list(&mut tx).await?;
     tx.commit().await?;
 

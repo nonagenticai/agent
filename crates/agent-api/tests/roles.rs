@@ -787,6 +787,11 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/api/jobs/{job}/generator/runs/{id}/abandon",
+        "job_designer",
+    ),
+    (
+        "POST",
         "/api/jobs/{job}/generator/runs/{id}/package",
         "job_designer",
     ),

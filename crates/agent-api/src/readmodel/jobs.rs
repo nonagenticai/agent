@@ -144,10 +144,54 @@ pub async fn release_lane(conn: &mut PgConnection, job_id: Uuid) -> ApiResult<(V
     Ok((current, waiting))
 }
 
-/// X7 `jobs::board_extras`: readiness, the waiting release, the last release and the last 7 days of cases.
-/// `readiness` is the draft's blocking readiness gaps (`missing` = their subjects); `live` stays `null`: the board
-/// lists every job, and the per-job agent heartbeat read belongs to the job dashboard (`/api/jobs/{job}/status`).
-pub async fn board_extras(conn: &mut PgConnection, st: &AppState, j: &JobRow) -> ApiResult<Value> {
+/// How many live agent processes (heartbeats) serve this job in Production: distinct consumers across the runtime
+/// roles whose `serving` map names the job's Production scope. `0` while the bus is not configured or not answering.
+async fn agents_online(st: &AppState, j: &JobRow) -> usize {
+    let Some(root) = st.redis.as_ref() else {
+        return 0;
+    };
+    let Ok(scope) = crate::runtime::scope::Scope::new(
+        j.tenant_id,
+        j.key.clone(),
+        crate::runtime::scope::Env::Prod,
+    ) else {
+        return 0;
+    };
+    let key = scope.to_string();
+    let mut consumers = std::collections::BTreeSet::new();
+    let roles = [
+        crate::runtime::bus::groups::INTERACTION,
+        crate::runtime::bus::groups::ORCHESTRATOR,
+        crate::runtime::bus::groups::RUNNER,
+        crate::runtime::reply_gate::ROLE,
+    ];
+    for role in roles {
+        let beats = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::bus_admin::beats(root, role),
+        )
+        .await;
+        if let Ok(Ok(list)) = beats {
+            for b in list {
+                if b.serving.contains_key(&key) {
+                    consumers.insert(b.consumer);
+                }
+            }
+        }
+    }
+    consumers.len()
+}
+
+/// X7 `jobs::board_extras`: readiness, the waiting release, the last release, the last 7 days of cases, the job's
+/// `selection` (`job_target.selection`) and its `live` runtime numbers (open cases, handovers, previous-week
+/// containment, last case, online agents; `null` while no agent has ever served the job). `readiness` is the draft's
+/// blocking readiness gaps (`missing` = their subjects).
+pub async fn board_extras(
+    conn: &mut PgConnection,
+    st: &AppState,
+    j: &JobRow,
+    on_bus: bool,
+) -> ApiResult<Value> {
     let job = JobRef {
         id: j.id,
         key: j.key.clone(),
@@ -165,14 +209,57 @@ pub async fn board_extras(conn: &mut PgConnection, st: &AppState, j: &JobRow) ->
     };
     let w = analytics::window(&mut *conn, 7).await?;
     let o = analytics::outcomes(&mut *conn, j.id, w.from, w.to).await?;
+    let prev = analytics::outcomes(&mut *conn, j.id, w.prev_from, w.prev_to).await?;
+
+    let selection: Option<Option<Value>> =
+        sqlx::query_scalar("SELECT selection FROM job_target WHERE job_id = $1")
+            .bind(j.id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let selection = selection.flatten().unwrap_or(Value::Null);
+
+    let agents = if on_bus {
+        agents_online(st, j).await
+    } else {
+        0
+    };
+    let (open_cases, handovers_7d, last_case_at, any_case): (
+        i64,
+        i64,
+        Option<DateTime<Utc>>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status IN ('open', 'identity_required', 'confirmation_required', 'handover')), \
+                count(*) FILTER (WHERE (started_at AT TIME ZONE 'UTC')::date BETWEEN $2 AND $3 \
+                                     AND (status = 'handover' OR escalation_reason IS NOT NULL)), \
+                max(started_at), \
+                count(*) > 0 \
+           FROM agent_case WHERE job_id = $1 AND env = 'prod'",
+    )
+    .bind(j.id)
+    .bind(w.from)
+    .bind(w.to)
+    .fetch_one(&mut *conn)
+    .await?;
+    let live = if any_case || !current.is_null() || agents > 0 {
+        json!({
+            "agents_online": agents,
+            "open_cases": open_cases,
+            "handovers_7d": handovers_7d,
+            "containment_prev_7d": ratio(prev.contained, prev.cases),
+            "last_case_at": last_case_at.map(iso),
+        })
+    } else {
+        Value::Null
+    };
     Ok(json!({
         "readiness": {"ready": missing.is_empty(), "missing": missing},
-        "selection": null,
+        "selection": selection,
         "approved_waiting": approved_waiting,
         "last_release_at": current["released_at"],
         "cases_7d": o.cases,
         "containment_7d": ratio(o.contained, o.cases),
-        "live": null,
+        "live": live,
     }))
 }
 
@@ -299,7 +386,7 @@ pub async fn board_row(
     j: &JobRow,
     on_bus: bool,
 ) -> ApiResult<Value> {
-    let mut row = board_extras(&mut *conn, st, j).await?;
+    let mut row = board_extras(&mut *conn, st, j, on_bus).await?;
     row["job"] = summary(&mut *conn, j, on_bus).await?;
     row["newer"] = Value::Array(newer(&mut *conn, j).await?);
     let requested: Option<DateTime<Utc>> = sqlx::query_scalar(

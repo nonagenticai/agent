@@ -59,6 +59,7 @@ export const B8_METHODS = [
 	'resolveGeneratorProposal',
 	'setGeneratorStageScope',
 	'advanceGeneratorRun',
+	'abandonGeneratorRun',
 	'tagGeneratorRun',
 	'uploadGeneratorEvidence',
 	'jobGeneratorRun',
@@ -66,6 +67,7 @@ export const B8_METHODS = [
 	'decideJobGeneratorItem',
 	'setJobGeneratorStageScope',
 	'advanceJobGeneratorRun',
+	'abandonJobGeneratorRun',
 	'packageJobGeneratorRun',
 	// J17 validation grid
 	'validationCuts',
@@ -338,6 +340,8 @@ export function httpB8(req: Req, job: () => string): Pick<Api, B8Method> {
 			),
 		advanceGeneratorRun: (id) =>
 			req<R<'advanceGeneratorRun'>>('POST', `/api/platform/generator/runs/${run(id)}/advance`),
+		abandonGeneratorRun: (id) =>
+			req<R<'abandonGeneratorRun'>>('POST', `/api/platform/generator/runs/${run(id)}/abandon`),
 		tagGeneratorRun: (id) => req<R<'tagGeneratorRun'>>('POST', `/api/platform/generator/runs/${run(id)}/tag`),
 		uploadGeneratorEvidence: (id, input) => {
 			const { blob, name } = partOf(input.file);
@@ -370,6 +374,8 @@ export function httpB8(req: Req, job: () => string): Pick<Api, B8Method> {
 			),
 		advanceJobGeneratorRun: (id) =>
 			req<R<'advanceJobGeneratorRun'>>('POST', `/api/jobs/${j()}/generator/runs/${run(id)}/advance`),
+		abandonJobGeneratorRun: (id) =>
+			req<R<'abandonJobGeneratorRun'>>('POST', `/api/jobs/${j()}/generator/runs/${run(id)}/abandon`),
 		packageJobGeneratorRun: (id) =>
 			req<R<'packageJobGeneratorRun'>>('POST', `/api/jobs/${j()}/generator/runs/${run(id)}/package`),
 

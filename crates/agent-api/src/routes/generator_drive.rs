@@ -82,12 +82,12 @@ pub fn routes() -> Router<AppState> {
             post(tenant_advance),
         )
         .route(
-            "/api/jobs/{job}/generator/runs/{id}/package",
-            post(tenant_package),
-        )
-        .route(
             "/api/jobs/{job}/generator/runs/{id}/abandon",
             post(tenant_abandon),
+        )
+        .route(
+            "/api/jobs/{job}/generator/runs/{id}/package",
+            post(tenant_package),
         )
 }
 

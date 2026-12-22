@@ -37,6 +37,8 @@ export type RuntimeApi = {
 	caseDetail(id: string): Promise<CaseDetail>;
 	/** `POST /api/jobs/{job}/cases/{id}/handover` (support_agent) — routes `case.create{handover}` to agent_cases. */
 	handOverCase(id: string, reason: string): Promise<CaseRow>;
+	/** `POST /api/jobs/{job}/cases/{id}/close` (support_manager or tenant_admin) — close a non-resolved case as resolved with outcome `closed_by_staff`; 409 `case_has_open_handover` / `case_already_closed`. */
+	closeCase(id: string): Promise<CaseRow>;
 	/** `GET /api/jobs/{job}/operation-calls?op=&case_id=&route=&outcome=&env=&instance=&handling=&before=` — J22,
 	 * newest first. */
 	operationCalls(filter?: OperationCallFilter): Promise<Paged<OperationCall>>;

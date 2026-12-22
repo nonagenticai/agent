@@ -310,6 +310,7 @@ export const ROUTES = {
 	searchCases: ['GET /api/search?q='],
 	caseDetail: ['GET /api/jobs/{job}/cases/{id}'],
 	handOverCase: ['POST /api/jobs/{job}/cases/{id}/handover'],
+	closeCase: ['POST /api/jobs/{job}/cases/{id}/close'],
 	// ---- B4 T21a: T13 operation calls (J20/J22), T14 bus admin (J23/J24), T11 tenant usage, T15 J1/J2
 	// (`http/b4.ts`)
 	operationCalls: [
@@ -505,6 +506,7 @@ export const ROUTES = {
 	resolveGeneratorProposal: ['POST /api/platform/object-proposals/{run}:{item}'],
 	setGeneratorStageScope: ['PUT /api/platform/generator/runs/{id}/stages/{stage}'],
 	advanceGeneratorRun: ['POST /api/platform/generator/runs/{id}/advance'],
+	abandonGeneratorRun: ['POST /api/platform/generator/runs/{id}/abandon'],
 	tagGeneratorRun: ['POST /api/platform/generator/runs/{id}/tag'],
 	uploadGeneratorEvidence: ['POST /api/platform/generator/runs/{id}/evidence'], // multipart
 	jobGeneratorRun: ['GET /api/jobs/{job}/generator/runs/{id}'],
@@ -512,6 +514,7 @@ export const ROUTES = {
 	decideJobGeneratorItem: ['POST /api/jobs/{job}/generator/runs/{id}/items/{item}/decision'],
 	setJobGeneratorStageScope: ['PUT /api/jobs/{job}/generator/runs/{id}/stages/{stage}'],
 	advanceJobGeneratorRun: ['POST /api/jobs/{job}/generator/runs/{id}/advance'],
+	abandonJobGeneratorRun: ['POST /api/jobs/{job}/generator/runs/{id}/abandon'],
 	packageJobGeneratorRun: ['POST /api/jobs/{job}/generator/runs/{id}/package'],
 	validationCuts: ['GET /api/jobs/{job}/validation'],
 	runValidationCut: ['POST /api/jobs/{job}/validation/{release}/run'],

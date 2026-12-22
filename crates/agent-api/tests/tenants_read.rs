@@ -5,7 +5,7 @@ use crate::redis_env;
 
 use axum::http::StatusCode;
 use common::{get, insert_tenant, insert_user, person, send, super_admin};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -563,8 +563,15 @@ async fn footprint_history_filters_lifecycle_actions() {
     assert_eq!(failed["ok"], false);
     assert_eq!(body["tenant_id"], a.to_string());
     assert_eq!(body["portfolio"]["tenant_id"], a.to_string());
-    assert_eq!(body["slots"], serde_json::json!([]));
-    assert!(body["bundle"].is_null());
+    let slots = body["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 6, "the six carrier slots are listed");
+    assert!(slots.iter().all(|s| s["configured"] == false), "{slots:?}");
+    assert_eq!(body["llm_providers"], json!([]));
+    assert_eq!(body["bundle"]["key"], "agent");
+    assert_eq!(
+        body["bundle"]["apps"],
+        json!(["inference-router", "strata-rag", "strata-ingest"])
+    );
     let (s, body) = send(
         &e.app,
         get(
@@ -630,4 +637,234 @@ async fn platform_reads_need_super_admin() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "tenant_not_found");
+}
+
+#[tokio::test]
+async fn licence_summaries_use_the_stored_verdict() {
+    let e = common::env().await;
+    let a = Uuid::new_v4();
+    insert_tenant(&e.owner, a, "Alpha").await;
+    insert_user(&e.owner, "u-admin", a, "tenant_admin").await;
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-a' WHERE id = $1")
+        .bind(a)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO tenant_licence_verdict \
+            (tenant_id, status, reason, licence_id, plan, kid, platform_owned) \
+         VALUES ($1, 'inactive', 'license_unavailable', 'lic-a', 'byo', 'k1', true)",
+    )
+    .bind(a)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let sa = super_admin();
+    let (s, body) = send(&e.app, get("/api/tenants", Some(&sa))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let row = item(&body, a);
+    assert_eq!(row["licence"]["status"], "inactive", "{row}");
+    assert_eq!(row["licence"]["plan"], "byo", "{row}");
+    assert_eq!(row["licence"]["kid"], "k1", "{row}");
+    assert_eq!(row["licence"]["platform_owned"], true, "{row}");
+
+    let (s, body) = send(
+        &e.app,
+        get("/api/tenant/overview", Some(&person("u-admin", &[]))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant"]["licence"]["status"], "inactive", "{body}");
+    assert_eq!(body["tenant"]["licence"]["plan"], "byo", "{body}");
+    assert_eq!(body["tenant"]["licence"]["kid"], "k1", "{body}");
+    assert_eq!(body["tenant"]["licence"]["platform_owned"], true, "{body}");
+    assert_eq!(body["licence"]["status"], "inactive", "{body}");
+    assert_eq!(body["licence"]["kid"], "k1", "{body}");
+    assert_eq!(body["licence"]["plan"], "byo", "{body}");
+    assert_eq!(body["licence"]["platform_owned"], true, "{body}");
+
+    // importing an existing tenant answers the same stored summary
+    let (s, body) = send(
+        &e.app,
+        common::json(
+            "POST",
+            "/api/tenants/import",
+            Some(&sa),
+            json!({"id": a.to_string(), "name": "Alpha", "first_admin": "u-admin"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant"]["licence"]["status"], "inactive", "{body}");
+    assert_eq!(body["tenant"]["licence"]["plan"], "byo", "{body}");
+    assert_eq!(body["tenant"]["licence"]["kid"], "k1", "{body}");
+    assert_eq!(body["tenant"]["licence"]["platform_owned"], true, "{body}");
+}
+
+#[tokio::test]
+async fn portfolio_and_footprint_use_live_read_models() {
+    let e = common::env().await;
+    let offered = common::platform::offering(&e).await;
+    let t = Uuid::new_v4();
+    insert_tenant(&e.owner, t, "Live Co").await;
+    let hash = format!("sha256:{}", "b".repeat(64));
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, key, label, pins, created_by) \
+         VALUES ($1, 'live_agent', 'Live agent', $2, 'test') RETURNING id",
+    )
+    .bind(t)
+    .bind(json!([{"layer": offered.job_layer, "version": offered.version - 1}]))
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO job_release (tenant_id, job_id, release_id, hash, bundle_hash, bundle, selection, pins, \
+                                  provenance, requires, causes, state, approved_by, approved_at, released_by, \
+                                  released_at, snapshot_kinds) \
+         VALUES ($1, $2, 'cfg-2026-12-01.1', $3, $3, '{}', '{}', '[]', '{}', '{}', '{}', 'current', 'u-rm', \
+                 now(), 'u-rm', now(), '{}')",
+    )
+    .bind(t)
+    .bind(job)
+    .bind(&hash)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE jobs SET current_release_id = 'cfg-2026-12-01.1' WHERE id = $1")
+        .bind(job)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let run_id: i64 = sqlx::query_scalar(
+        "INSERT INTO generator_run (tenant_id, scope, industry, department, job_key, job_id, status, \
+                                    current_step, funding, started_by) \
+         VALUES ($1, 'tenant', 'retail', 'customer_service', 'live_agent', $2, 'running', 'journey', \
+                 'tenant_byo', 'u-jd') RETURNING id",
+    )
+    .bind(t)
+    .bind(job)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    for (n, status, days_ago) in [(1, "resolved", 1), (2, "open", 1), (3, "resolved", 10)] {
+        sqlx::query(
+            "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, \
+                                     status, started_at) \
+             VALUES ($1, $2, 'CS-' || $3::int8, 'conv-' || $3::int8, 'web_chat', 'prod', 0, $4, \
+                     now() - make_interval(days => $5))",
+        )
+        .bind(t)
+        .bind(job)
+        .bind(n)
+        .bind(status)
+        .bind(days_ago)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+    for (tokens, days_ago) in [(60i64, 1i32), (40, 2)] {
+        sqlx::query(
+            "INSERT INTO usage_event (tenant_id, job_id, event_key, occurred_at, source, use, actor, \
+                                      provider_id, model, funding, tokens_in, tokens_out) \
+             VALUES ($1, $2, $3, now() - make_interval(days => $4), 'turn', 'qualify', 'callers:web_chat', \
+                     'internal', 'local-llm', 'local_gpu', $5, 0)",
+        )
+        .bind(t)
+        .bind(job)
+        .bind(Uuid::now_v7())
+        .bind(days_ago)
+        .bind(tokens)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+
+    let (s, body) = send(
+        &e.app,
+        get("/api/tenants?view=portfolio", Some(&super_admin())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let p = portfolio_of(body.as_array().unwrap(), t);
+    let j = &p["jobs"][0];
+    assert_eq!(j["key"], "live_agent");
+    assert_eq!(j["release"]["id"], "cfg-2026-12-01.1", "{j}");
+    assert_eq!(j["release"]["hash"], hash, "{j}");
+    assert!(
+        j["behind"].as_array().unwrap().iter().any(|b| {
+            b["layer"].as_str() == Some(offered.job_layer)
+                && b["pinned"] == offered.version - 1
+                && b["latest"] == offered.version
+        }),
+        "{j}"
+    );
+    assert_eq!(j["generator"]["run"], json!(run_id), "{j}");
+    assert_eq!(j["generator"]["status"], "running", "{j}");
+    assert_eq!(j["generator"]["step"], "journey", "{j}");
+    assert_eq!(j["cases_7d"], 2, "{j}");
+    assert_eq!(j["containment_7d"].as_f64(), Some(0.5), "{j}");
+    assert_eq!(p["usage_30d"]["turns"], 2, "{p}");
+    assert_eq!(p["usage_30d"]["tokens"], 100, "{p}");
+    assert!(p["usage_30d"]["last_day"].is_string(), "{p}");
+    assert!(
+        p["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "pins_behind"),
+        "{p}"
+    );
+    assert!(
+        p["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "generator"),
+        "{p}"
+    );
+
+    sqlx::query(
+        "INSERT INTO provider_slot (tenant_id, slot, service, configured, kind, model, version, updated_by) \
+         VALUES ($1, 'embed', 'strata_rag', true, 'openai', 'bge-m3', 2, 'test')",
+    )
+    .bind(t)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, last_test, updated_by) \
+         VALUES ($1, $2, 'My LLM', 'openai', 'https://llm.example/v1', ARRAY['m'], $3, 'test')",
+    )
+    .bind(t)
+    .bind(Uuid::new_v4())
+    .bind(json!({"ok": true, "at": "2026-12-01T00:00:00Z", "detail": "ok", "models": ["m"]}))
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, fp) = send(
+        &e.app,
+        get(&format!("/api/tenants/{t}/footprint"), Some(&super_admin())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{fp}");
+    let slots = fp["slots"].as_array().unwrap();
+    let embed = slots
+        .iter()
+        .find(|s| s["slot"] == "embed")
+        .unwrap_or_else(|| panic!("no embed slot: {fp}"));
+    assert_eq!(embed["service"], "strata_rag", "{embed}");
+    assert_eq!(embed["configured"], true, "{embed}");
+    assert_eq!(embed["model"], "bge-m3", "{embed}");
+    assert_eq!(embed["version"], 2, "{embed}");
+    assert_eq!(embed["drift"], false, "{embed}");
+    let providers = fp["llm_providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1, "{fp}");
+    assert_eq!(providers[0]["name"], "My LLM");
+    assert_eq!(providers[0]["token_mode"], "tenant_key");
+    assert_eq!(providers[0]["test_ok"], true);
+    assert_eq!(fp["bundle"]["key"], "agent");
+    assert_eq!(
+        fp["bundle"]["apps"],
+        json!(["inference-router", "strata-rag", "strata-ingest"])
+    );
 }
