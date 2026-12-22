@@ -148,6 +148,13 @@ impl ProbeOpts {
         self.allow_writes = allow;
         self
     }
+
+    /// A different per-probe budget (validation runs many probes at once and needs headroom over the runtime's
+    /// 20 s default; bounded by the caller's own scenario budget).
+    pub fn with_budget(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
+    }
 }
 
 /// How a probe handles one non-read (`W`/`X`/`P` or unknown) step.

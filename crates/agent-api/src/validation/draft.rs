@@ -260,6 +260,11 @@ pub trait Prober: Send + Sync {
     ) -> futures_util::future::BoxFuture<'a, ApiResult<probe::Probe>>;
 }
 
+/// Validation probes run in pairs per scenario at `CONCURRENCY` scenarios at once (up to 16 model turns in
+/// flight); the runtime's 20 s probe budget is too tight under that contention, so a draft-validation probe gets
+/// 30 s — still inside [`PER_SCENARIO`] with room for the two judge calls.
+pub const PROBE_BUDGET: Duration = Duration::from_secs(30);
+
 /// B4's [`probe_turn`](probe::probe_turn) as `acting` on `job`.
 pub struct Probes {
     pub st: AppState,
@@ -273,12 +278,13 @@ impl Prober for Probes {
         design: CaseDesign,
         text: &'a str,
     ) -> futures_util::future::BoxFuture<'a, ApiResult<probe::Probe>> {
-        Box::pin(probe::probe_turn(
+        Box::pin(probe::probe_turn_with(
             &self.st,
             &self.acting,
             &self.job,
             design,
             text,
+            &probe::ProbeOpts::new(&self.st).with_budget(PROBE_BUDGET),
         ))
     }
 }
