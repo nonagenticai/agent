@@ -2,7 +2,7 @@
 //! Real Postgres 18 + Redis, the real router for the fixtures, a job created from `job/customer_care_agent@v4` with
 //! its target selection saved (the pinned template compiles: spaces, procedures, the demo operations), the tenant's
 //! stub instance on the platform template `test_shop@1` (B7's executor answers `order.read` from its fixtures),
-//! and an OpenAI-compatible fake on 127.0.0.1 as the tenant's internal (platform-owned, D70) `qualify` model.
+//! and an OpenAI-compatible fake on 127.0.0.1 registered as the tenant's `llm_small` (`qualify`) service.
 use crate::common::platform;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -117,6 +117,8 @@ struct Fx {
     e: TestEnv,
     f: ContractJob,
     llm: Llm,
+    /// The tenant's `llm_small` service row id.
+    provider_id: String,
     /// A release manager (`tenant_admin`) of the tenant.
     tok: String,
     /// The state's `AGENT_PREFIX`: every Redis key it writes starts with it.
@@ -140,7 +142,7 @@ async fn setup_with(
     let url = llm.url.clone();
     let e = common::env_with(|v| {
         v.extend(vars.clone());
-        v.insert("INTERNAL_LLM_URL".into(), url);
+        common::services::with_keys(v);
         for (k, val) in extra {
             v.insert((*k).to_string(), val.clone());
         }
@@ -148,11 +150,9 @@ async fn setup_with(
     .await;
     let f = crate::b4::support::new_job(&e).await;
     crate::b4::support::route_prod(&e, &f).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&e.owner)
+    let provider_id = common::services::llm_small(&e, f.tenant, &url, "m", "sk-test")
         .await
-        .unwrap();
+        .to_string();
     platform::stub_shop(&e, f.tenant, DEMO_STUB_INSTANCE).await;
     // the operations the plans of this file name: the order read, and the case create a returns plan requires
     // (its `case.create{return}` write is only predicted, never sent)
@@ -168,6 +168,7 @@ async fn setup_with(
         e,
         f,
         llm,
+        provider_id,
         tok,
         prefix,
     };
@@ -526,13 +527,9 @@ async fn probe_emits_one_usage_row() {
     )
     .await;
     assert_eq!(fx.llm.calls(), 1);
-    // the internal (platform-owned, `local_gpu`) qualify call names the billed tenant (agent#71): guards
-    // turn/qualify.rs `model` (the internal arm's `r.effective_tenant`) and `extract` (the header line)
+    // a BYO service call carries no platform billing identity
     assert_ne!(fx.f.tenant, uuid::Uuid::nil());
-    assert_eq!(
-        *fx.llm.tenants.lock().unwrap(),
-        [Some(fx.f.tenant.to_string())]
-    );
+    assert_eq!(*fx.llm.tenants.lock().unwrap(), [None]);
     let rows: Vec<(String, String, String, String, String, i64, i64, i32, bool)> = sqlx::query_as(
         "SELECT source, use, actor, provider_id, funding, tokens_in, tokens_out, calls, \
                     conversation_id IS NULL AND case_id IS NULL \
@@ -549,8 +546,8 @@ async fn probe_emits_one_usage_row() {
             "validation".to_string(),
             "qualify".to_string(),
             actor,
-            "internal".to_string(),
-            "local_gpu".to_string(),
+            fx.provider_id.clone(),
+            "tenant_byo".to_string(),
             9,
             5,
             1,
@@ -563,10 +560,9 @@ async fn probe_emits_one_usage_row() {
     );
 }
 
-// Guards turn/probe.rs `turn` (`r.acting_for(Some(caller.sub))`): the staff member running the probe is the
-// router's X-Actor-Id, not agent's service account; a sub that is no uuid falls back to `SERVICE_ACTOR_ID`.
+// A BYO probe call carries no platform/router identity headers (no X-App-Id / X-Project-Id / X-Actor-Id).
 #[tokio::test]
-async fn probe_names_the_acting_person_to_the_router() {
+async fn probe_sends_no_platform_identity_to_a_byo_service() {
     let service = uuid::Uuid::new_v4();
     let fx = setup_with(
         "t9a-actor",
@@ -590,17 +586,11 @@ async fn probe_names_the_acting_person_to_the_router() {
     )
     .await
     .unwrap_or_else(|e| panic!("probe: {:?}", e.status_and_code()));
-    // the fixture's caller (`u-designer`) has no uuid sub: the service account
     run(&fx, design, "Where is my order RET-01?", &opts).await;
-    let project = agent_api::providers::llm::tenant_level_project_id(fx.f.tenant).to_string();
-    let id = |actor: uuid::Uuid| {
-        [
-            Some("agent".to_string()),
-            Some(project.clone()),
-            Some(actor.to_string()),
-        ]
-    };
-    assert_eq!(*fx.llm.ids.lock().unwrap(), [id(person), id(service)]);
+    assert_eq!(
+        *fx.llm.ids.lock().unwrap(),
+        [[None, None, None], [None, None, None]]
+    );
 }
 
 #[tokio::test]

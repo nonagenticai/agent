@@ -1,7 +1,7 @@
 <script lang="ts">
 	// T8: the strata_ingest pipeline as the page's mental model — five stages left to right, ending in a knowledge
-	// store. Each stage shows the provider slot that powers it (empty / drifted slots flagged), the jobs in it now
-	// and the jobs that stopped there.
+	// store. Each stage shows the service that powers it (unconfigured services flagged), the jobs in it now and
+	// the jobs that stopped there.
 	import type { IngestJob } from '$lib/api/types/tenant';
 	import type { StageLoad } from '$lib/tenant/ingest-T8';
 
@@ -28,17 +28,14 @@
 								<a
 									class="chip {blocking ? 'err' : 'muted'}"
 									title={blocking
-										? 'A job stopped because this slot is empty'
+										? 'A job stopped because this service is not configured'
 										: 'Only needed for sources that use it'}
-									href="/admin/providers?tab={s.service === 'strata_rag' ? 'knowledge' : 'ingest'}"
+									href="/admin/services#{s.service}"
 								>
 									{blocking ? 'empty · blocking' : 'not set'}
 								</a>
 							{:else}
-								<span class="mono t8-model">{s.model} v{s.version}</span>
-								{#if s.drift}<a class="chip warn" href="/admin/providers?tab=ingest">
-										v{s.drift.remote_version} waiting
-									</a>{/if}
+								<span class="mono t8-model">{s.model ?? s.label}</span>
 							{/if}
 						</li>
 					{/each}

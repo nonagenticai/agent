@@ -77,10 +77,11 @@ export interface Journey {
     title: string | null;
     sha256: string;
   } | null;
-  /** The gates provider binding discovery found or made. */
+  /** The gates `decision_model` service binding discovery found or made. */
   gates?: {
     bound: boolean;
-    provider_id?: string;
+    service?: string;
+    provider?: string | null;
     model?: string | null;
     created?: boolean;
     reason?: string;

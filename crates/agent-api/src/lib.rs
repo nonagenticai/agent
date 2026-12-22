@@ -52,6 +52,7 @@ pub mod release;
 pub mod routes;
 pub mod runtime;
 pub mod service_token;
+pub mod services;
 pub mod signup;
 pub mod site_channel;
 pub mod sse_hub;

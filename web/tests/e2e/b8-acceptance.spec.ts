@@ -186,55 +186,37 @@ async function ensureRelease(): Promise<string> {
 	return S.release;
 }
 
-/** The tenant's generator use bound to the fake LLM (B3). Idempotent. */
+/** The tenant's `llm_medium` (`generator`) service bound to the fake LLM. Idempotent. */
 async function ensureTenantGenerator(): Promise<void> {
 	const ta = await Api.as('ta');
-	const uses = await ta.get('/api/providers');
-	const bound = (uses.body?.uses ?? []).find(
-		(u: any) => (u.use ?? u.use_name) === 'generator' && u.provider_id,
+	ok(
+		await ta.put('/api/services/llm_medium', {
+			destination_url: `${LLM}/v1`,
+			provider: 'local',
+			api_format: 'openai_chat',
+			model: 'fake-gen',
+			token: 'b8-fake-key',
+			settings: {},
+		}),
+		'save the tenant llm_medium service',
 	);
-	if (!bound) {
-		const existing = (uses.body?.providers ?? []).find((x: any) => x.name === 'b8-tenant-generator');
-		const made =
-			existing ??
-			ok(
-				await ta.post('/api/providers', {
-					name: 'b8-tenant-generator',
-					kind: 'openai',
-					base_url: `${LLM}/v1`,
-					models: ['fake-gen'],
-					secret: 'b8-fake-key', // the drafter refuses a provider without a key
-				}),
-				'create the tenant provider',
-			);
-		ok(
-			await ta.put('/api/providers/uses/generator', { provider_id: made.id, model: 'fake-gen' }),
-			'bind the generator use',
-		);
-	}
 	await ta.dispose();
 }
 
-/** The tenant's `gates` use (Laya: the validation judge) bound to the fake LLM. Idempotent. */
+/** The tenant's `decision_model` (`gates`) service bound to the fake Laya. Idempotent. */
 async function ensureTenantGates(): Promise<void> {
 	const ta = await Api.as('ta');
-	const uses = await ta.get('/api/providers');
-	const bound = (uses.body?.uses ?? []).find((u: any) => (u.use ?? u.use_name) === 'gates' && u.provider_id);
-	if (!bound) {
-		const made = ok(
-			await ta.post('/api/providers', {
-				name: 'b8-tenant-gates',
-				kind: 'laya',
-				base_url: LLM,
-				models: ['laya-fake-1'],
-			}),
-			'create the tenant gates provider',
-		);
-		ok(
-			await ta.put('/api/providers/uses/gates', { provider_id: made.id, model: 'laya-fake-1' }),
-			'bind the gates use',
-		);
-	}
+	ok(
+		await ta.put('/api/services/decision_model', {
+			destination_url: LLM,
+			provider: 'local',
+			api_format: 'systemone_jev',
+			model: 'laya-fake-1',
+			token: 'b8-fake-laya-key',
+			settings: {},
+		}),
+		'save the tenant decision_model service',
+	);
 	await ta.dispose();
 }
 
@@ -769,12 +751,12 @@ test('A7 /admin/jobs/[job]/discovery (TA): 200-row CSV classifies; accept one cl
 
 // ---- A8 ----------------------------------------------------------------------------------------------------------
 
-test('A8 /admin/jobs/[job]/discovery (job_designer): no generator use -> refused with the Providers link; bind; tenant run listed, tenant_byo', async ({
+test('A8 /admin/jobs/[job]/discovery (job_designer): no generator service -> refused with the Services link; bind; tenant run listed, tenant_byo', async ({
 	page,
 }) => {
-	// start from a clean binding so the refusal is real
+	// start from a clean registration so the refusal is real
 	const ta = await Api.as('ta');
-	ok(await ta.put('/api/providers/uses/generator', { provider_id: null, model: null }), 'unbind generator');
+	ok(await ta.del('/api/services/llm_medium'), 'delete the tenant llm_medium service');
 	await signIn(page, 'jd', `/admin/jobs/${S.job}/discovery`);
 	await page.getByRole('button', { name: 'Start a run' }).click();
 	await page
@@ -783,9 +765,9 @@ test('A8 /admin/jobs/[job]/discovery (job_designer): no generator use -> refused
 	const refused = await viaUi(page, 'POST', /\/api\/generator\/runs$/, () =>
 		page.getByRole('button', { name: 'Start run' }).click(),
 	);
-	expect(refused.status, text(refused.body)).toBe(409);
-	expect(errorCode(refused)).toBe('generator_provider_missing');
-	await expect(page.getByRole('link', { name: /Providers/ }).first()).toBeVisible();
+	expect(refused.status, text(refused.body)).toBe(503);
+	expect(errorCode(refused)).toBe('unconfigured');
+	await expect(page.getByRole('link', { name: /Services/ }).first()).toBeVisible();
 
 	// B3: bind one (an integrations manager does), then start
 	await ensureTenantGenerator();

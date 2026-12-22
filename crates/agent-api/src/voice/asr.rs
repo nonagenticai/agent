@@ -31,7 +31,10 @@ pub fn request_parts(c: &VoiceClient, clip: &Clip) -> (String, Vec<(&'static str
                 fields.push(("language", l.clone()));
             }
             fields.push(("word_timestamps", "false".to_string()));
-            (format!("{}/api/transcribe", c.asr_url), fields)
+            (
+                crate::services::formats::join_url(&c.asr_url, "/api/transcribe"),
+                fields,
+            )
         }
         SpeechProviderKind::OpenaiCompatible => {
             fields.push(("model", c.asr_model.clone()));
@@ -39,7 +42,14 @@ pub fn request_parts(c: &VoiceClient, clip: &Clip) -> (String, Vec<(&'static str
                 fields.push(("language", l.clone()));
             }
             fields.push(("response_format", "json".to_string()));
-            (format!("{}/audio/transcriptions", c.asr_url), fields)
+            let path = c
+                .asr_path
+                .clone()
+                .unwrap_or_else(|| "/audio/transcriptions".to_string());
+            (
+                crate::services::formats::join_url(&c.asr_url, &path),
+                fields,
+            )
         }
     }
 }

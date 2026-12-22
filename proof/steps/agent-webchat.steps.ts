@@ -413,7 +413,7 @@ Then("the answer is not a handover notice", async () => {
 Given("the tenant's request gate can answer", () => {
   if (!J().gates?.bound) {
     notCovered(
-      `no Laya provider is bound for gates (${J().gates?.reason ?? "unbound"}), so no gate can fire`,
+      `no decision_model service is bound for gates (${J().gates?.reason ?? "unbound"}), so no gate can fire`,
     );
   }
   if (!J().gate_message) {

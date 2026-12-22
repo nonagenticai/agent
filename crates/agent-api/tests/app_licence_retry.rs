@@ -1,9 +1,9 @@
 //! An upstream 401 on a TENANT bundle token drops the cached token, mints a fresh one and retries ONCE (strata via
-//! `upstream::Call`, the inference-router via `turn::qualify::extract`). A second 401 is the error (no loop). A static
-//! strata pair (the operator's) and the platform `INTERNAL_LLM_KEY` are never re-minted. Real Postgres 18, the fake
-//! minter (common::minter) and fake strata / router targets that accept exactly one bearer at a time. The strata
-//! providers sender (`ConnectionsPut::send`, driven with a synthetic outbox row) re-mints and resends once too; a
-//! MULTIPART upload cannot be resent, so its 401 only drops the cached token and the NEXT call mints fresh.
+//! `upstream::Call`). A second 401 is the error (no loop). A static strata pair (the operator's) and a BYO service
+//! token are never re-minted. Real Postgres 18, the fake minter (common::minter) and fake strata / qualify targets
+//! that accept exactly one bearer at a time. The strata providers sender (`ConnectionsPut::send`, driven with a
+//! synthetic outbox row) re-mints and resends once too; a MULTIPART upload cannot be resent, so its 401 only drops
+//! the cached token and the NEXT call mints fresh.
 use crate::common;
 
 use std::collections::HashMap;
@@ -108,7 +108,7 @@ async fn target(accept: &str) -> (String, Shared) {
     }));
     let app = Router::new()
         .route("/api/stores", get(stores))
-        .route("/chat/completions", post(completions))
+        .route("/v1/chat/completions", post(completions))
         .route("/api/tenant/providers", get(providers).put(providers))
         .route("/api/ingest/jobs", post(ingest_jobs))
         .with_state(s.clone());
@@ -123,11 +123,12 @@ struct Fx {
     bm: MinterFake,
     seen: Shared,
     f: ContractJob,
+    /// The fake target's base URL (`http://127.0.0.1:<port>`).
+    url: String,
 }
 
 /// `static_rag`: the tenant has an operator strata pair (`static-pair`), else it relies on its minted licence.
-/// `platform`: the tenant is the platform-owned one (`INTERNAL_LLM_KEY` serves it).
-async fn fx(accept: &str, static_rag: bool, platform: bool) -> Fx {
+async fn fx(accept: &str, static_rag: bool) -> Fx {
     let _up = fakes::upstream().await;
     let (url, seen) = target(accept).await;
     let tenant = Uuid::now_v7();
@@ -137,8 +138,7 @@ async fn fx(accept: &str, static_rag: bool, platform: bool) -> Fx {
     }
     let e = common::env_with(|v: &mut HashMap<String, String>| {
         minter::env(&bm, v);
-        v.insert("INTERNAL_LLM_URL".into(), url.clone());
-        v.insert("INTERNAL_LLM_KEY".into(), "platform-key".into());
+        common::services::with_keys(v);
         v.insert("STRATA_RAG_URL".into(), url.clone());
         v.insert("STRATA_INGEST_URL".into(), url.clone());
         v.insert(
@@ -153,20 +153,16 @@ async fn fx(accept: &str, static_rag: bool, platform: bool) -> Fx {
                 format!("{}:other", Uuid::now_v7()),
             );
         }
-        if platform {
-            v.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
-        }
     })
     .await;
     let f = design_contract::new_job_for(&e, tenant).await;
-    if platform {
-        sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-            .bind(tenant)
-            .execute(&e.owner)
-            .await
-            .unwrap();
+    Fx {
+        e,
+        bm,
+        seen,
+        f,
+        url,
     }
-    Fx { e, bm, seen, f }
 }
 
 impl Fx {
@@ -222,7 +218,7 @@ impl Fx {
 
 #[tokio::test]
 async fn strata_401_on_a_tenant_token_reminted_and_retried_once() {
-    let fx = fx(T2, false, false).await;
+    let fx = fx(T2, false).await;
     // T1 is minted and cached by the plane; licences then rotates the tenant's token to T2
     let p = strata::plane(&fx.e.state, fx.tenant(), Service::Rag)
         .await
@@ -237,7 +233,7 @@ async fn strata_401_on_a_tenant_token_reminted_and_retried_once() {
 
 #[tokio::test]
 async fn a_second_strata_401_is_the_error_and_nothing_loops() {
-    let fx = fx("nobody", false, false).await;
+    let fx = fx("nobody", false).await;
     let p = strata::plane(&fx.e.state, fx.tenant(), Service::Rag)
         .await
         .unwrap();
@@ -253,58 +249,40 @@ async fn a_second_strata_401_is_the_error_and_nothing_loops() {
 }
 
 #[tokio::test]
-async fn router_401_on_a_tenant_token_reminted_and_retried_once() {
-    let fx = fx(T2, false, false).await;
-    // the first resolve mints and caches T1; the router only knows T2 by the time the call is made
-    let mut tx = begin_scoped(&fx.e.state.db, fx.tenant()).await.unwrap();
-    let t = agent_api::tenants::app_licence::token(
-        &fx.e.state,
-        &mut tx,
-        fx.tenant(),
-        App::InferenceRouter,
-    )
-    .await
-    .unwrap();
-    drop(tx);
-    assert!(t.is_some());
-    fx.bm.grant(fx.tenant(), App::InferenceRouter.key(), T2);
-    fx.qualify().await.expect("retried with the fresh token");
-    assert_eq!(fx.seen(), [T1, T2], "one 401, one retry");
-    assert_eq!(fx.bm.mint_count(), 2, "one re-mint");
+async fn a_byo_qualify_token_qualifies_without_minting_or_platform_identity() {
+    let fx = fx(T1, false).await;
+    common::services::llm_small(&fx.e, fx.tenant(), &fx.url, "m", T1).await;
+    fx.qualify().await.expect("the BYO qualifier answered");
+    assert_eq!(
+        fx.seen(),
+        [T1],
+        "the registered service token is sent as-is"
+    );
+    assert_eq!(fx.bm.mint_count(), 0, "a BYO token is never minted");
 }
 
 #[tokio::test]
-async fn a_second_router_401_is_the_error_and_nothing_loops() {
-    let fx = fx("nobody", false, false).await;
-    let mut tx = begin_scoped(&fx.e.state.db, fx.tenant()).await.unwrap();
-    agent_api::tenants::app_licence::token(&fx.e.state, &mut tx, fx.tenant(), App::InferenceRouter)
-        .await
-        .unwrap();
-    drop(tx);
-    fx.bm.grant(fx.tenant(), App::InferenceRouter.key(), T2);
+async fn a_byo_qualify_401_is_the_error_and_never_reminted() {
+    let fx = fx(T2, false).await;
+    common::services::llm_small(&fx.e, fx.tenant(), &fx.url, "m", T1).await;
     let e = fx.qualify().await.unwrap_err();
     assert_eq!(e.code(), "llm_unavailable");
-    assert_eq!(fx.seen(), [T1, T2], "exactly one retry");
-    assert_eq!(fx.bm.mint_count(), 2);
+    assert_eq!(
+        fx.seen(),
+        [T1],
+        "one refused call, no retry with another token"
+    );
+    assert_eq!(fx.bm.mint_count(), 0, "a BYO token is never re-minted");
 }
 
 #[tokio::test]
 async fn a_static_strata_pair_is_never_reminted() {
-    let fx = fx("nobody", true, false).await;
+    let fx = fx("nobody", true).await;
     // the operator pair is refused: the error surfaces, licences is never asked
     let e = fx.stores().await.unwrap_err();
     assert_eq!(e.code(), "unavailable");
     assert_eq!(fx.seen(), ["static-pair"], "no retry");
     assert_eq!(fx.bm.mint_count(), 0, "the operator token is untouched");
-}
-
-#[tokio::test]
-async fn a_platform_key_401_is_never_reminted() {
-    let fx = fx("nobody", false, true).await;
-    let e = fx.qualify().await.unwrap_err();
-    assert_eq!(e.code(), "llm_unavailable");
-    assert_eq!(fx.seen(), ["platform-key"], "no retry");
-    assert_eq!(fx.bm.mint_count(), 0);
 }
 
 /// A `connections_put` row with no slots: the sender still reads the set (GET) and replaces it (PUT).
@@ -335,10 +313,10 @@ fn put_row(tenant: Uuid) -> OutboxRow {
 }
 
 /// Seam: `ConnectionsPut::send` (the registered sender) on a synthetic row; the outbox claim / drain around it is
-/// covered by b3/provider_slots.
+/// covered by the services sender tests.
 #[tokio::test]
 async fn providers_sender_401_on_a_tenant_token_reminted_and_retried_once() {
-    let fx = fx(T2, false, false).await;
+    let fx = fx(T2, false).await;
     // T1 is minted and cached; licences then rotates the tenant's token to T2
     strata::plane(&fx.e.state, fx.tenant(), Service::Rag)
         .await
@@ -359,7 +337,7 @@ async fn providers_sender_401_on_a_tenant_token_reminted_and_retried_once() {
 
 #[tokio::test]
 async fn multipart_401_is_not_resent_but_drops_the_cached_token() {
-    let fx = fx(T2, false, false).await;
+    let fx = fx(T2, false).await;
     let form = || reqwest::multipart::Form::new().text("store_id", "s");
     let p = strata::plane(&fx.e.state, fx.tenant(), Service::Ingest)
         .await

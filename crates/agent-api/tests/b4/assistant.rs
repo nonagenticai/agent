@@ -1,9 +1,9 @@
 //! B4 T7a — the `assistant` role runtime (crate::runtime::assistant, F-40, plan R14): an orchestrator with an
 //! assistant attached plans a request without procedure as an assistant case; each tool call the model makes runs
 //! through the real runner (steps 1–11) and its answer goes back to the model. Real Postgres 18 + Redis, both the
-//! orchestrator and the runner connected as `agent_runtime`, an OpenAI-compatible fake model on 127.0.0.1 (the
-//! platform-owned tenant's internal `qualify` binding) that answers scripted replies — tool calls, then a final
-//! message — and keeps every request body. Executors are registered fakes that count their calls.
+//! orchestrator and the runner connected as `agent_runtime`, an OpenAI-compatible fake model on 127.0.0.1
+//! registered as the tenant's `llm_small` (`qualify`) service that answers scripted replies — tool calls, then a
+//! final message — and keeps every request body. Executors are registered fakes that count their calls.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,7 @@ use agent_api::runtime::runner::ops::{
 };
 use agent_api::runtime::{Env, Envelope, Scope};
 use agent_model::kinds::catalog::SideEffect;
+use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
@@ -143,28 +144,29 @@ fn offered(body: &Value) -> Vec<String> {
 struct Ax {
     fx: Fx,
     llm: Llm,
+    /// The tenant's `llm_small` service row id when `setup` bound one.
+    provider_id: Option<String>,
 }
 
-/// A job of its own tenant with the target selection saved (the demo operations are in its catalogue), the fake
-/// model as `INTERNAL_LLM_URL`; `platform` = the tenant is platform-owned (its `qualify` use resolves to the
-/// internal model). A test-env scope on a fresh Redis prefix and the `agent_runtime` pool.
-async fn setup(test: &str, platform: bool) -> Ax {
+/// A job of its own tenant with the target selection saved (the demo operations are in its catalogue); when
+/// `bound`, the tenant's `llm_small` (`qualify`) service points at the fake model. A test-env scope on a fresh
+/// Redis prefix and the `agent_runtime` pool.
+async fn setup(test: &str, bound: bool) -> Ax {
     let llm = Llm::start().await;
     let url = llm.url.clone();
-    let e = common::env_with(|v| {
-        v.insert("INTERNAL_LLM_URL".into(), url);
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = crate::b4::support::new_job(&e).await;
     crate::b4::support::route_prod(&e, &f).await;
     crate::b4::support::route_test(&e, &f).await;
-    if platform {
-        sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-            .bind(f.tenant)
-            .execute(&e.owner)
-            .await
-            .unwrap();
-    }
+    let provider_id = if bound {
+        Some(
+            common::services::llm_small(&e, f.tenant, &url, "m", "sk-test")
+                .await
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let sub = format!("u-b4-assistant-{}", f.tenant.simple());
     insert_user(&e.owner, &sub, f.tenant, "tenant_admin").await;
     let tok = person(&sub, &[]);
@@ -183,6 +185,7 @@ async fn setup(test: &str, platform: bool) -> Ax {
             rt,
         },
         llm,
+        provider_id,
     }
 }
 
@@ -750,33 +753,33 @@ async fn assistant_budget_exhausted_hands_over() {
 }
 
 #[tokio::test]
-async fn assistant_unbound_llm_hands_over_out_of_scope() {
-    // not platform-owned, nothing bound to `qualify`, no inference-router licence: fail closed, no model, a person
-    // takes the case (the platform key is never a substitute)
+async fn assistant_without_a_qualify_service_is_unconfigured() {
+    // nothing registered for `llm_small`: fail closed with the typed 503 `unconfigured`, no model call
     let ax = setup("t7a-unbound", false).await;
     let fx = &ax.fx;
     let o = orchestrator(fx, assistant(fx, &["order.read"]));
     conversation(fx, "CS-1").await;
-    start(fx, &o, &request("CS-1", 3, None)).await;
-    let res = resolution(fx, "CS-1").await;
-    assert_eq!(res.outcome, CaseOutcome::Handover, "{res:?}");
-    assert_eq!(res.code.as_deref(), Some("llm_unavailable"));
-    assert_eq!(
-        handovers(fx, "CS-1").await,
-        [(
-            "tool_failed".to_owned(),
-            "the tenant's language model access is not provisioned".to_owned()
-        )]
-    );
+    let req = request("CS-1", 3, None);
+    insert_case(fx, &req.case_id, &current_design(fx).await).await;
+    let err = o
+        .on_qualified(qualified(&req))
+        .await
+        .expect_err("no qualify service is unconfigured");
+    let api = err
+        .downcast_ref::<agent_api::error::ApiError>()
+        .expect("the orchestrator error carries the ApiError");
+    assert_eq!(api.code(), "unconfigured");
+    assert_eq!(api.status_and_code().0, StatusCode::SERVICE_UNAVAILABLE);
     assert!(ax.llm.requests().is_empty(), "no model call");
     assert!(calls(fx, "CS-1").await.is_empty());
+    assert!(handovers(fx, "CS-1").await.is_empty(), "no handover queued");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM usage_event WHERE tenant_id = $1")
         .bind(fx.d.f.tenant)
         .fetch_one(&fx.d.e.owner)
         .await
         .unwrap();
     assert_eq!(n, 0, "nothing metered");
-    assert_eq!(status(fx, "CS-1").await.0, "handover");
+    assert_ne!(status(fx, "CS-1").await.0, "handover");
 }
 
 #[tokio::test]
@@ -854,8 +857,8 @@ async fn assistant_usage_row_per_llm_call() {
                 "staff_test".to_owned(),
                 "assistant".to_owned(),
                 "u-staff-assist".to_owned(),
-                "internal".to_owned(),
-                "local_gpu".to_owned(),
+                ax.provider_id.clone().expect("bound qualify service"),
+                "tenant_byo".to_owned(),
                 20,
                 5,
                 Some("CS-1".to_owned())

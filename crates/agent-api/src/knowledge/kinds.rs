@@ -221,7 +221,10 @@ pub fn hit_language(
 }
 
 /// Keep the hits written in `locale`: platform pack hits and `und`/unknown-language hits always stay, a tenant hit
-/// stays when its document language's primary tag matches the locale.
+/// stays when its document language's primary tag matches the locale. When no tenant hit matches the locale (a job
+/// serves several languages while its tenant documents exist only in another one, e.g. a web chat session whose
+/// default locale is the job's primary served language), the tenant hits are left in rather than dropping all
+/// tenant knowledge and answering from the platform pack alone.
 pub fn filter_hits_by_language(
     hits: &mut Vec<rag::Hit>,
     locale: &str,
@@ -231,7 +234,7 @@ pub fn filter_hits_by_language(
     let Some(target) = language_tag(locale) else {
         return;
     };
-    hits.retain(|h| match h.layer {
+    let keeps = |h: &rag::Hit| match h.layer {
         rag::Layer::Platform => true,
         rag::Layer::Tenant => {
             let language = hit_language(h, uploads, sources);
@@ -240,7 +243,14 @@ pub fn filter_hits_by_language(
                 Some(tag) => tag == "und" || tag == target,
             }
         }
-    });
+    };
+    let has_matching_tenant = hits
+        .iter()
+        .any(|h| matches!(h.layer, rag::Layer::Tenant) && keeps(h));
+    if !has_matching_tenant {
+        return;
+    }
+    hits.retain(keeps);
 }
 
 /// Filter a live answer's hits to `locale` when the job serves more than one language (`jobs.languages`): platform
@@ -1837,5 +1847,35 @@ mod tests {
         filter_hits_by_language(&mut hits, "EN", &uploads, &sources);
         let ids: Vec<u128> = hits.iter().map(|h| h.chunk_id.as_u128()).collect();
         assert_eq!(ids, [1, 3, 5, 6]);
+    }
+
+    #[test]
+    fn live_hits_keep_tenant_knowledge_when_no_tenant_hit_matches_the_locale() {
+        let upload = Uuid::from_u128(5);
+        let mut uploads: HashMap<Uuid, String> = HashMap::new();
+        uploads.insert(upload, "en".into());
+        let sources: HashMap<Uuid, String> = HashMap::new();
+        let hit = |id: u128, source_id: Option<String>, platform: bool| -> rag::Hit {
+            let mut v = json!({
+                "chunk_id": Uuid::from_u128(id), "document_id": Uuid::from_u128(1000 + id),
+                "text": "text", "source": "s", "title": "t", "scores": {"dense": 0.8},
+            });
+            if let Some(sid) = source_id {
+                v["source_id"] = json!(sid);
+            }
+            if platform {
+                v["layer"] = json!("platform");
+                v["pack"] = json!("platform/shipping@1");
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let mut hits = vec![
+            hit(1, Some(format!("upload:{upload}")), false),
+            hit(2, None, true),
+        ];
+        // the session's locale is de while the tenant's own document is en: keep both sources
+        filter_hits_by_language(&mut hits, "de", &uploads, &sources);
+        let ids: Vec<u128> = hits.iter().map(|h| h.chunk_id.as_u128()).collect();
+        assert_eq!(ids, [1, 2]);
     }
 }

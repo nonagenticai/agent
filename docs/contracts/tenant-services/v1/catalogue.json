@@ -1,0 +1,1439 @@
+{
+  "api": {
+    "conveyor": {
+      "actions": [
+        {
+          "input": null,
+          "name": "service_endpoint.list",
+          "output": "ServiceListOut",
+          "role": "read"
+        },
+        {
+          "input": {
+            "service": "ServiceKeyIn"
+          },
+          "name": "service_endpoint.get",
+          "output": "ServiceView",
+          "role": "read"
+        },
+        {
+          "input": {
+            "body": "ServiceWrite",
+            "service": "ServiceKeyIn"
+          },
+          "name": "service_endpoint.set",
+          "output": "ServiceView",
+          "role": "write"
+        },
+        {
+          "input": {
+            "service": "ServiceKeyIn"
+          },
+          "name": "service_endpoint.delete",
+          "output": "ServiceView",
+          "role": "write"
+        },
+        {
+          "input": {
+            "body": "ServiceTestIn",
+            "service": "ServiceKeyIn"
+          },
+          "name": "service_endpoint.test",
+          "output": "ServiceProbeOut",
+          "role": "write"
+        }
+      ],
+      "surface": "actions"
+    },
+    "dto": {
+      "ServiceError": {
+        "fields": {
+          "code": {
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "code": "string",
+              "detail": "string",
+              "field": "string"
+            },
+            "optional": true,
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "ServiceKeyIn": {
+        "additional_properties": false,
+        "fields": {
+          "service": {
+            "enum": [
+              "llm_small",
+              "llm_medium",
+              "llm_large",
+              "decision_model",
+              "embedding",
+              "reranker",
+              "vlm",
+              "ocr",
+              "asr",
+              "tts",
+              "image_gen",
+              "video_gen",
+              "unlimited_svg",
+              "jeveration",
+              "docling",
+              "strata_rag",
+              "strata_ingest"
+            ],
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "ServiceListOut": {
+        "fields": {
+          "services": {
+            "items": "ServiceView",
+            "order": "catalogue_services",
+            "type": "array"
+          }
+        }
+      },
+      "ServiceProbeOut": {
+        "fields": {
+          "destination_url": {
+            "nullable": true,
+            "type": "string"
+          },
+          "detail": {
+            "nullable": true,
+            "type": "string"
+          },
+          "http_status": {
+            "nullable": true,
+            "type": "integer"
+          },
+          "latency_ms": {
+            "nullable": true,
+            "type": "integer"
+          },
+          "service": {
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "draft",
+              "standard_dependency",
+              "tenant",
+              "unconfigured"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "reachable",
+              "unauthorized",
+              "unexpected_status",
+              "unreachable",
+              "destination_not_allowed",
+              "unconfigured"
+            ],
+            "type": "string"
+          },
+          "status_class": {
+            "nullable": true,
+            "type": "string"
+          }
+        }
+      },
+      "ServiceTestIn": {
+        "additional_properties": false,
+        "description": "Optional draft overrides; omitted fields use the stored registration. Draft values are never persisted or echoed.",
+        "fields": {
+          "api_format": {
+            "type": "string"
+          },
+          "destination_url": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "settings": {
+            "additional_properties": false,
+            "type": "object"
+          },
+          "token": {
+            "type": "string",
+            "write_only": true
+          }
+        }
+      },
+      "ServiceView": {
+        "fields": {
+          "api_format": {
+            "nullable": true,
+            "type": "string"
+          },
+          "destination_url": {
+            "nullable": true,
+            "type": "string"
+          },
+          "model": {
+            "nullable": true,
+            "type": "string"
+          },
+          "provider": {
+            "nullable": true,
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "settings": {
+            "type": "object"
+          },
+          "source": {
+            "enum": [
+              "tenant",
+              "standard_dependency",
+              "unconfigured"
+            ],
+            "type": "string"
+          },
+          "token_present": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ServiceWrite": {
+        "additional_properties": false,
+        "description": "Per-service required_fields and settings_schema govern validation.",
+        "fields": {
+          "api_format": {
+            "per_service_required": true,
+            "type": "string"
+          },
+          "clear_token": {
+            "default": false,
+            "type": "boolean"
+          },
+          "destination_url": {
+            "per_service_required": true,
+            "type": "string"
+          },
+          "model": {
+            "per_service_required": true,
+            "type": "string"
+          },
+          "provider": {
+            "per_service_required": true,
+            "type": "string"
+          },
+          "settings": {
+            "additional_properties": false,
+            "type": "object"
+          },
+          "token": {
+            "per_service_required": true,
+            "type": "string",
+            "write_only": true
+          }
+        }
+      }
+    },
+    "error_codes": {
+      "clear_token_conflict": {
+        "http_status": 422,
+        "when": "clear_token=true is combined with a non-blank token"
+      },
+      "destination_not_allowed": {
+        "http_status": 422,
+        "when": "URL or resolved address refused by destination-policy.json"
+      },
+      "forbidden": {
+        "http_status": 403,
+        "when": "caller lacks the read or write role"
+      },
+      "invalid_field": {
+        "http_status": 422,
+        "when": "field type or shape is invalid"
+      },
+      "invalid_format": {
+        "http_status": 422,
+        "when": "api_format is not in the service formats set"
+      },
+      "invalid_setting": {
+        "http_status": 422,
+        "when": "setting value fails its schema or closed value set"
+      },
+      "missing_required_field": {
+        "http_status": 422,
+        "when": "required_fields are not satisfied, or a strata PUT carries neither destination_url nor token"
+      },
+      "token_required": {
+        "http_status": 422,
+        "when": "service requires a token, none is stored, and no non-blank token is supplied"
+      },
+      "unconfigured": {
+        "http_status": 503,
+        "when": "a model service is invoked with no tenant row; no fallback is attempted"
+      },
+      "unknown_service": {
+        "http_status": 422,
+        "when": "service key is not canonical"
+      },
+      "unknown_setting": {
+        "http_status": 422,
+        "when": "settings contains a key outside the service settings_schema"
+      }
+    },
+    "http": {
+      "apps": [
+        "agent",
+        "care-bus-agents"
+      ],
+      "routes": [
+        {
+          "input": null,
+          "method": "GET",
+          "output": "ServiceListOut",
+          "path": "/api/services",
+          "role": "read"
+        },
+        {
+          "input": null,
+          "method": "GET",
+          "output": "ServiceView",
+          "path": "/api/services/{service}",
+          "role": "read"
+        },
+        {
+          "input": "ServiceWrite",
+          "method": "PUT",
+          "output": "ServiceView",
+          "path": "/api/services/{service}",
+          "role": "write"
+        },
+        {
+          "input": null,
+          "method": "DELETE",
+          "output": "ServiceView",
+          "path": "/api/services/{service}",
+          "role": "write"
+        },
+        {
+          "input": "ServiceTestIn",
+          "method": "POST",
+          "output": "ServiceProbeOut",
+          "path": "/api/services/{service}/test",
+          "role": "write"
+        }
+      ]
+    },
+    "roles": {
+      "agent": {
+        "read": "tenant_admin",
+        "write": "tenant_admin"
+      },
+      "care-bus-agents": {
+        "read": "TenantAdmin",
+        "write": "TenantAdmin"
+      },
+      "conveyor": {
+        "read": "tenants:read",
+        "write": "tenants:write"
+      }
+    }
+  },
+  "byo": {
+    "absent_model_row": "unconfigured",
+    "all_services": true,
+    "environment_default_for_models": false,
+    "forbidden_fields": [
+      "byo_mode",
+      "local_allowed",
+      "platform_only"
+    ],
+    "platform_model_fallback": false,
+    "strata_absent_row": "standard_dependency"
+  },
+  "contract": "tenant-services",
+  "destination_policy": {
+    "file": "destination-policy.json",
+    "scheme": "https_only",
+    "separate_from": [
+      "webhook_guard",
+      "source_guard"
+    ]
+  },
+  "format_definitions": {
+    "/api/svg": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/api/svg",
+      "probe_method": "GET",
+      "probe_path": "/health/ready"
+    },
+    "/api/tts/synthesize": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/api/tts/synthesize",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/audio/transcriptions": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/convert/file": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/convert/file",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/dense": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/dense",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/image-to-image": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/image-to-image",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/images/generations": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/images/generations",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/ocr": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/ocr",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/text-to-image": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/text-to-image",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "/v1/videos": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/videos",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "anthropic_messages": {
+      "auth_header": "x-api-key",
+      "method": "POST",
+      "path": "/v1/messages",
+      "probe_method": "GET",
+      "probe_path": "/v1/models"
+    },
+    "cohere_rerank": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/rerank",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "google_generate_content": {
+      "auth_header": "x-goog-api-key",
+      "method": "POST",
+      "path": "/v1beta/models/{model}:generateContent",
+      "probe_method": "GET",
+      "probe_path": "/v1beta/models"
+    },
+    "inference_router": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/api/chat/completions",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "native": {
+      "auth_header": "Authorization: Bearer",
+      "method": null,
+      "path": null,
+      "probe_method": "GET",
+      "probe_path": "/health"
+    },
+    "openai_chat": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "probe_method": "GET",
+      "probe_path": "/v1/models"
+    },
+    "openai_embeddings": {
+      "auth_header": "Authorization: Bearer",
+      "method": "POST",
+      "path": "/v1/embeddings",
+      "probe_method": "GET",
+      "probe_path": "/v1/models"
+    },
+    "systemone_jev": {
+      "auth_header": "Authorization: Bearer",
+      "default_model": "jev-latest",
+      "method": "POST",
+      "path": "/v1/systemone",
+      "probe_method": "GET",
+      "probe_path": "/health"
+    }
+  },
+  "invariants": {
+    "decision_model_provider_neutral": true,
+    "llm_tiers_independent": true
+  },
+  "probe_state_definitions": {
+    "destination_not_allowed": "destination-policy.json refused the URL or a resolved address",
+    "reachable": "HTTP 2xx",
+    "unauthorized": "HTTP 401 or 403",
+    "unconfigured": "no tenant row for a model service; no request is made",
+    "unexpected_status": "any other HTTP status, including 3xx; redirects are never followed",
+    "unreachable": "DNS, connect, TLS or timeout failure after destination-policy admission"
+  },
+  "schema_version": "v1",
+  "services": [
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "openai_chat",
+        "inference_router",
+        "anthropic_messages",
+        "google_generate_content"
+      ],
+      "group": "llm",
+      "key": "llm_small",
+      "label": "Small LLM",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "anthropic_messages": "/v1/models",
+          "google_generate_content": "/v1beta/models",
+          "inference_router": "/health",
+          "openai_chat": "/v1/models"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": "Provider",
+      "required_any_of": [],
+      "required_fields": [
+        "provider",
+        "api_format",
+        "destination_url",
+        "model",
+        "token"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "openai_chat",
+        "inference_router",
+        "anthropic_messages",
+        "google_generate_content"
+      ],
+      "group": "llm",
+      "key": "llm_medium",
+      "label": "Medium LLM",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "anthropic_messages": "/v1/models",
+          "google_generate_content": "/v1beta/models",
+          "inference_router": "/health",
+          "openai_chat": "/v1/models"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": "Provider",
+      "required_any_of": [],
+      "required_fields": [
+        "provider",
+        "api_format",
+        "destination_url",
+        "model",
+        "token"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": {
+        "owner": "strata_rag",
+        "slot": "chat"
+      },
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "openai_chat",
+        "inference_router",
+        "anthropic_messages",
+        "google_generate_content"
+      ],
+      "group": "llm",
+      "key": "llm_large",
+      "label": "Large LLM",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "anthropic_messages": "/v1/models",
+          "google_generate_content": "/v1beta/models",
+          "inference_router": "/health",
+          "openai_chat": "/v1/models"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": "Provider",
+      "required_any_of": [],
+      "required_fields": [
+        "provider",
+        "api_format",
+        "destination_url",
+        "model",
+        "token"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "decision_semantics": {
+        "chat_formats": [
+          "openai_chat",
+          "inference_router",
+          "anthropic_messages",
+          "google_generate_content"
+        ],
+        "chat_input": "strict_json_state_question_criteria",
+        "chat_output": "verdict",
+        "outage_policy": "outage_never_becomes_reject",
+        "provider_neutral": true,
+        "systemone_jev": {
+          "auth": "bearer",
+          "default_model": "jev-latest",
+          "method": "POST",
+          "path": "/v1/systemone"
+        }
+      },
+      "default_model": "jev-latest",
+      "default_model_format": "systemone_jev",
+      "formats": [
+        "openai_chat",
+        "inference_router",
+        "anthropic_messages",
+        "google_generate_content",
+        "systemone_jev"
+      ],
+      "group": "decision",
+      "key": "decision_model",
+      "label": "Decision model",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "anthropic_messages": "/v1/models",
+          "google_generate_content": "/v1beta/models",
+          "inference_router": "/health",
+          "openai_chat": "/v1/models",
+          "systemone_jev": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": "Provider",
+      "required_any_of": [],
+      "required_fields": [
+        "provider",
+        "api_format",
+        "destination_url",
+        "model",
+        "token"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "openai_embeddings"
+      ],
+      "group": "retrieval",
+      "key": "embedding",
+      "label": "Embeddings",
+      "optional_fields": [
+        "settings.dimensions"
+      ],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "openai_embeddings": "/v1/models"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {
+          "dimensions": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "slot_sync": {
+        "owner": "strata_rag",
+        "slot": "embed"
+      },
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "cohere_rerank"
+      ],
+      "group": "retrieval",
+      "key": "reranker",
+      "label": "Reranker",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "cohere_rerank": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": {
+        "owner": "strata_rag",
+        "slot": "rerank"
+      },
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "openai_chat"
+      ],
+      "group": "vision",
+      "key": "vlm",
+      "label": "Vision model",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "openai_chat": "/v1/models"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": {
+        "owner": "strata_ingest",
+        "slot": "vision"
+      },
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/v1/ocr"
+      ],
+      "group": "documents",
+      "key": "ocr",
+      "label": "OCR",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/v1/ocr": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": {
+        "owner": "strata_ingest",
+        "slot": "ocr"
+      },
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/v1/audio/transcriptions"
+      ],
+      "group": "speech",
+      "key": "asr",
+      "label": "Speech to text",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/v1/audio/transcriptions": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": {
+        "owner": "strata_ingest",
+        "slot": "transcribe"
+      },
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/api/tts/synthesize"
+      ],
+      "group": "speech",
+      "key": "tts",
+      "label": "Text to speech",
+      "optional_fields": [
+        "settings.voice",
+        "settings.language"
+      ],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/api/tts/synthesize": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {
+          "language": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "voice": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/v1/images/generations"
+      ],
+      "group": "media",
+      "key": "image_gen",
+      "label": "Image generation",
+      "optional_fields": [
+        "token",
+        "settings.size"
+      ],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/v1/images/generations": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {
+          "size": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {
+        "provider": [
+          "kling",
+          "runway",
+          "veo",
+          "sora",
+          "seedance"
+        ]
+      },
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/v1/videos"
+      ],
+      "group": "media",
+      "key": "video_gen",
+      "label": "Video generation",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/v1/videos": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": "Provider dialect",
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token",
+        "provider",
+        "model"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/api/svg"
+      ],
+      "group": "media",
+      "key": "unlimited_svg",
+      "label": "SVG generation",
+      "optional_fields": [
+        "token"
+      ],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/api/svg": "/health/ready"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/v1/text-to-image",
+        "/v1/image-to-image",
+        "/v1/dense"
+      ],
+      "group": "media",
+      "key": "jeveration",
+      "label": "Jeveration",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/v1/dense": "/health",
+          "/v1/image-to-image": "/health",
+          "/v1/text-to-image": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url",
+        "token"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "/v1/convert/file"
+      ],
+      "group": "documents",
+      "key": "docling",
+      "label": "Docling conversion",
+      "optional_fields": [
+        "token"
+      ],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "/v1/convert/file": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [],
+      "required_fields": [
+        "destination_url"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "standard_dependency",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "native"
+      ],
+      "group": "strata",
+      "key": "strata_rag",
+      "label": "Strata RAG",
+      "optional_fields": [
+        "destination_url",
+        "token"
+      ],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "standard_dependency",
+        "path_by_format": {
+          "native": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [
+        "destination_url",
+        "token"
+      ],
+      "required_fields": [],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": true
+    },
+    {
+      "absent_behavior": "standard_dependency",
+      "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "native"
+      ],
+      "group": "strata",
+      "key": "strata_ingest",
+      "label": "Strata ingest",
+      "optional_fields": [
+        "destination_url",
+        "token"
+      ],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "standard_dependency",
+        "path_by_format": {
+          "native": "/health"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": null,
+      "required_any_of": [
+        "destination_url",
+        "token"
+      ],
+      "required_fields": [],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": true
+    }
+  ],
+  "slot_sync": {
+    "omit_secret": "preserve_existing",
+    "secret_field": "api_key",
+    "targets": {
+      "asr": {
+        "owner": "strata_ingest",
+        "slot": "transcribe"
+      },
+      "embedding": {
+        "owner": "strata_rag",
+        "slot": "embed"
+      },
+      "llm_medium": {
+        "owner": "strata_rag",
+        "slot": "chat"
+      },
+      "ocr": {
+        "owner": "strata_ingest",
+        "slot": "ocr"
+      },
+      "reranker": {
+        "owner": "strata_rag",
+        "slot": "rerank"
+      },
+      "vlm": {
+        "owner": "strata_ingest",
+        "slot": "vision"
+      }
+    }
+  },
+  "tier_mappings": {
+    "agent": {
+      "gates": "decision_model",
+      "generator": "llm_medium",
+      "qualify": "llm_small"
+    },
+    "care-bus-agents": {
+      "gates": "decision_model",
+      "qualify": "llm_small",
+      "research": "llm_medium",
+      "research_write": "llm_large"
+    },
+    "conveyor": {
+      "callers": "llm_medium",
+      "judge": "decision_model",
+      "ladder": "decision_model"
+    }
+  },
+  "token_semantics": {
+    "clear": "clear_token=true deletes the stored token; it cannot be combined with a non-blank token",
+    "omit_or_blank": "preserve_existing",
+    "probe_draft": "test may accept a draft token; it is never persisted or echoed",
+    "request_field": "token",
+    "response_field": "token_present",
+    "write_only": true
+  }
+}

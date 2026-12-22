@@ -389,6 +389,12 @@ pub enum BackendError {
     /// on the platform backend's allow-list).
     #[error("{0}")]
     NotConfigured(String),
+    /// 503 `unconfigured`: the tenant has no tenant_service_endpoint row for the service this use maps to.
+    #[error("{0}")]
+    Unconfigured(String),
+    /// 422 `token_required`: the tenant's service row is registered but has no readable token yet.
+    #[error("{0}")]
+    TokenRequired(String),
     /// 503 `interaction_backend_unavailable`: the backend cannot be reached or timed out.
     #[error("{0}")]
     Unavailable(String),
@@ -405,6 +411,8 @@ impl BackendError {
     pub fn code(&self) -> &'static str {
         match self {
             BackendError::NotConfigured(_) => "provider_not_configured",
+            BackendError::Unconfigured(_) => "unconfigured",
+            BackendError::TokenRequired(_) => "token_required",
             BackendError::Unavailable(_) => "interaction_backend_unavailable",
             BackendError::Upstream(_) => "interaction_upstream_error",
             BackendError::NotLive(_) => "job_not_live",
@@ -415,6 +423,12 @@ impl BackendError {
     pub fn public_message(&self) -> &'static str {
         match self {
             BackendError::NotConfigured(_) => "this tenant has no LLM provider configured",
+            BackendError::Unconfigured(_) => {
+                "the service is not configured for this tenant; register it on Services"
+            }
+            BackendError::TokenRequired(_) => {
+                "this tenant's service token is required; enter it on Services"
+            }
             BackendError::Unavailable(_) => {
                 "the assistant is not available right now; try again shortly"
             }
@@ -431,6 +445,12 @@ impl From<BackendError> for ApiError {
         match e {
             BackendError::NotConfigured(_) => {
                 ApiError::Conflict(e.code(), e.public_message().into())
+            }
+            BackendError::Unconfigured(_) => {
+                ApiError::Unavailable(e.code(), e.public_message().into(), None)
+            }
+            BackendError::TokenRequired(_) => {
+                ApiError::Unprocessable(e.code(), e.public_message().into())
             }
             BackendError::Unavailable(_) => {
                 ApiError::Unavailable(e.code(), e.public_message().into(), None)
@@ -556,6 +576,12 @@ mod tests {
         let e: ApiError = BackendError::NotConfigured("x".into()).into();
         assert_eq!(e.code(), "provider_not_configured");
         assert_eq!(e.status_and_code().0.as_u16(), 409);
+        let e: ApiError = BackendError::Unconfigured("x".into()).into();
+        assert_eq!(e.code(), "unconfigured");
+        assert_eq!(e.status_and_code().0.as_u16(), 503);
+        let e: ApiError = BackendError::TokenRequired("x".into()).into();
+        assert_eq!(e.code(), "token_required");
+        assert_eq!(e.status_and_code().0.as_u16(), 422);
         let e: ApiError = BackendError::Unavailable("x".into()).into();
         assert_eq!(e.code(), "interaction_backend_unavailable");
         assert_eq!(e.status_and_code().0.as_u16(), 503);

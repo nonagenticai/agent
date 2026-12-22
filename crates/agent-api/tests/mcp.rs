@@ -193,7 +193,7 @@ async fn unconfigured_backend_is_a_tool_error() {
     let b = ok(&e, ask("hi")).await;
     assert_eq!(b["result"]["isError"], true, "{b}");
     let text = b["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("provider_not_configured: "), "{text}");
+    assert!(text.starts_with("unconfigured: "), "{text}");
 }
 
 #[tokio::test]

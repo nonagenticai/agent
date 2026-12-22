@@ -55,7 +55,6 @@ use uuid::Uuid;
 use crate::audit::{self, Event};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::knowledge::stores::{self, Counts, MAX_LABEL_CHARS, StoreRow};
-use crate::providers::llm;
 use crate::state::AppState;
 use crate::strata::rag::{
     self, DocumentsQuery, Hit, Layer, QueryReq, QueryResp, QueryTarget, RouteMode,
@@ -1022,17 +1021,13 @@ fn binding(slot: &str, internal: bool, rows: &[SlotRow], remote: &Value) -> Valu
 /// `retrievalModels`.
 async fn models(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
-    let internal = llm::platform_owned(&mut tx, &st, t.tenant).await?;
-    let rows: Vec<SlotRow> = if internal {
-        Vec::new()
-    } else {
-        sqlx::query_as(
-            "SELECT slot, configured, kind, base_url, model, region, version FROM provider_slot \
-              WHERE slot IN ('embed', 'rerank')",
-        )
-        .fetch_all(&mut *tx)
-        .await?
-    };
+    let internal = false;
+    let rows: Vec<SlotRow> = sqlx::query_as(
+        "SELECT slot, configured, kind, base_url, model, region, version FROM provider_slot \
+          WHERE slot IN ('embed', 'rerank')",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     let plane = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
         .await
         .ok();

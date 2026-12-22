@@ -1,5 +1,5 @@
 //! B8 T14b — discovery classification and clusters (`discovery::classify::LlmClassifier`), against a fake Laya
-//! (`POST /v1/systemone`, the platform-tenant job's internal `gates` provider) and a fake OpenAI-compatible server
+//! (`POST /v1/systemone`, the tenant's `decision_model` service) and a fake OpenAI-compatible server
 //! (the cluster drafter). Real Postgres 18; the import and its rows are inserted through the owner pool so no upload
 //! worker races the run, and the worker is driven directly (`worker::run`).
 use std::sync::Arc;
@@ -145,23 +145,15 @@ struct Fx {
     laya: Arc<LayaSeen>,
 }
 
-/// A platform-owned job: its `gates` use resolves to the internal Laya, the fake.
+/// A job whose tenant `decision_model` service is the fake Laya.
 async fn setup() -> Fx {
     let (base, laya) = laya_fake().await;
     let tenant = Uuid::new_v4();
-    let e = common::env_with(|vars| {
-        vars.insert("INTERNAL_LAYA_URL".into(), base);
-        vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let t = crate::b8::support::content(&e).await;
     let f = design_contract::new_job_for_on(&e, tenant, t).await;
     crate::b8::support::route_content_ops(&e, &f).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
+    common::services::decision_model(&e, tenant, &base, "jev-latest", TOKEN).await;
     Fx { e, f, laya }
 }
 
@@ -487,7 +479,7 @@ async fn classify_is_metered() {
     for r in &classify {
         assert_eq!((r.3, r.4), (42, 3));
         assert_eq!(r.5, DESIGNER, "attributed to the uploader");
-        assert_eq!(r.6, "local_gpu", "the internal Laya's funding");
+        assert_eq!(r.6, "tenant_byo", "the BYO decision_model service funding");
         assert_eq!((r.7, r.8), (x.f.tenant, Some(x.f.job.job_id)));
     }
     let mut acts: Vec<Option<&str>> = classify.iter().map(|r| r.2.as_deref()).collect();

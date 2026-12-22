@@ -34,8 +34,12 @@ pub const DEFAULT_INSTRUCTIONS: &str = "You are the assistant for job {job_key}.
 pub struct LlmPassthrough {
     /// A client of its own: the shared one's 10 s timeout would cut every long answer.
     pub http: reqwest::Client,
-    /// The base URL, without a trailing slash (`…/v1`); the call is `{url}/chat/completions`.
+    /// The service base URL, without a trailing slash (`…/v1`); the request path comes from the
+    /// contract format definition through `services::formats::chat_url`.
     pub url: String,
+    /// The service `api_format` (`openai_chat`, `inference_router`, `anthropic_messages`,
+    /// `google_generate_content`).
+    pub api_format: String,
     pub token: String,
     pub model: String,
     /// With `{job_key}` replaced by the job's key.
@@ -55,6 +59,7 @@ impl std::fmt::Debug for LlmPassthrough {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmPassthrough")
             .field("url", &self.url)
+            .field("api_format", &self.api_format)
             .field("token", &"[redacted]")
             .field("model", &self.model)
             .field("tenants", &self.tenants.len())
@@ -79,6 +84,7 @@ impl LlmPassthrough {
         Ok(Self {
             http,
             url: c.url.clone(),
+            api_format: "openai_chat".into(),
             token: c.token.clone(),
             model: c.model.clone(),
             default_instructions: DEFAULT_INSTRUCTIONS.into(),
@@ -88,7 +94,13 @@ impl LlmPassthrough {
         })
     }
 
-    /// The chat-completions body for `req`.
+    /// The request URL of one call from the shared format adapter.
+    pub fn request_url(&self) -> String {
+        crate::services::formats::chat_url(&self.url, &self.api_format, &self.model)
+            .unwrap_or_else(|| crate::services::formats::join_url(&self.url, "/chat/completions"))
+    }
+
+    /// The wire body for `req`, encoded by the shared format adapter.
     pub fn body(&self, req: &InteractionRequest) -> Value {
         let system = req
             .instructions
@@ -100,12 +112,15 @@ impl LlmPassthrough {
                 .iter()
                 .map(|m| json!({"role": m.role.as_str(), "content": m.joined()})),
         );
-        json!({
+        let mut body = json!({
             "model": self.model,
             "messages": messages,
             "stream": true,
-            "stream_options": {"include_usage": true},
-        })
+        });
+        if matches!(self.api_format.as_str(), "openai_chat" | "inference_router") {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        crate::services::formats::encode_chat_body(&self.api_format, &body)
     }
 }
 
@@ -122,12 +137,12 @@ impl InteractionBackend for LlmPassthrough {
             })
             .boxed();
         }
-        let mut call = self
-            .http
-            .post(format!("{}/chat/completions", self.url))
-            .bearer_auth(&self.token)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&self.body(&req));
+        let mut call = self.http.post(self.request_url());
+        call = crate::services::formats::apply_auth(call, &self.api_format, Some(&self.token));
+        if matches!(self.api_format.as_str(), "openai_chat" | "inference_router") {
+            call = call.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
+        call = call.json(&self.body(&req));
         if self.effective_tenant {
             for (k, v) in crate::providers::llm::router_identity_headers(req.tenant, self.actor) {
                 call = call.header(k, v);
@@ -141,7 +156,8 @@ impl InteractionBackend for LlmPassthrough {
         // at the gateway, `LocalLlmMeteringCoverageLow` at 0.32). The task keeps reading to the
         // terminal chunk after the consumer leaves; the router completes the call and books it.
         let (tx, rx) = tokio::sync::mpsc::channel(STREAM_BUFFER);
-        tokio::spawn(async move { drive(call, tx).await });
+        let format = self.api_format.clone();
+        tokio::spawn(async move { drive(call, tx, format).await });
         stream::unfold(
             rx,
             |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) },
@@ -163,10 +179,11 @@ const STREAM_BUFFER: usize = 64;
 async fn drive(
     call: reqwest::RequestBuilder,
     tx: tokio::sync::mpsc::Sender<Result<BackendEvent, BackendError>>,
+    format: String,
 ) {
     let mut phase = Phase::Connect(Box::new(call));
     loop {
-        let Some((event, next)) = step(phase).await else {
+        let Some((event, next)) = step(phase, &format).await else {
             return;
         };
         // `send` fails only when the consumer is gone; the drain continues either way.
@@ -178,11 +195,71 @@ async fn drive(
 enum Phase {
     Connect(Box<reqwest::RequestBuilder>),
     Read(Box<Reader>),
+    Queued(VecDeque<Result<BackendEvent, BackendError>>),
     End,
 }
 
+fn is_event_stream(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+/// The events of a non-streaming JSON answer, decoded by the shared format adapter.
+async fn json_events(
+    resp: reqwest::Response,
+    format: &str,
+) -> VecDeque<Result<BackendEvent, BackendError>> {
+    let mut queue = VecDeque::new();
+    match resp.bytes().await {
+        Err(e) => {
+            tracing::warn!(error = %e, "interaction_llm_body");
+            queue.push_back(Err(BackendError::Unavailable(
+                "the model endpoint is unreachable".into(),
+            )));
+        }
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Err(_) => queue.push_back(Err(BackendError::Upstream(
+                "the model sent a malformed body".into(),
+            ))),
+            Ok(v) => {
+                if !v["error"].is_null() {
+                    queue.push_back(Err(BackendError::Upstream(
+                        "the model sent an error body".into(),
+                    )));
+                } else {
+                    let decoded = crate::services::formats::decode_chat_response(format, v);
+                    let content = decoded["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if !content.is_empty() {
+                        queue.push_back(Ok(BackendEvent::Delta(content.to_string())));
+                    }
+                    let tokens = |k: &str| decoded["usage"][k].as_u64();
+                    let usage = match (tokens("prompt_tokens"), tokens("completion_tokens")) {
+                        (Some(i), Some(o)) => Some(Usage {
+                            input_tokens: u32::try_from(i).unwrap_or(u32::MAX),
+                            output_tokens: u32::try_from(o).unwrap_or(u32::MAX),
+                        }),
+                        _ => None,
+                    };
+                    queue.push_back(Ok(BackendEvent::Done {
+                        usage,
+                        citations: Vec::new(),
+                    }));
+                }
+            }
+        },
+    }
+    queue
+}
+
 /// One step of the stream: connect, then read chunks until an event is ready.
-async fn step(mut phase: Phase) -> Option<(Result<BackendEvent, BackendError>, Phase)> {
+async fn step(
+    mut phase: Phase,
+    format: &str,
+) -> Option<(Result<BackendEvent, BackendError>, Phase)> {
     loop {
         match phase {
             Phase::Connect(call) => {
@@ -226,8 +303,23 @@ async fn step(mut phase: Phase) -> Option<(Result<BackendEvent, BackendError>, P
                             Phase::End,
                         ));
                     }
-                    Ok(r) => phase = Phase::Read(Box::new(Reader::new(r))),
+                    Ok(r) if is_event_stream(&r) => {
+                        phase = Phase::Read(Box::new(Reader::new(r, format.to_string())))
+                    }
+                    Ok(r) => phase = Phase::Queued(json_events(r, format).await),
                 }
+            }
+            Phase::Queued(mut queue) => {
+                let ev = queue.pop_front()?;
+                let last = !matches!(ev, Ok(BackendEvent::Delta(_)));
+                return Some((
+                    ev,
+                    if last {
+                        Phase::End
+                    } else {
+                        Phase::Queued(queue)
+                    },
+                ));
             }
             Phase::Read(mut rd) => {
                 if let Some(ev) = rd.queue.pop_front() {
@@ -258,6 +350,7 @@ async fn step(mut phase: Phase) -> Option<(Result<BackendEvent, BackendError>, P
 struct Reader {
     resp: reqwest::Response,
     buf: Vec<u8>,
+    format: String,
     usage: Option<Usage>,
     queue: VecDeque<Result<BackendEvent, BackendError>>,
     /// `Done` or an error is queued: later lines are ignored.
@@ -265,10 +358,11 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(resp: reqwest::Response) -> Self {
+    fn new(resp: reqwest::Response, format: String) -> Self {
         Self {
             resp,
             buf: Vec::new(),
+            format,
             usage: None,
             queue: VecDeque::new(),
             ended: false,
@@ -297,13 +391,31 @@ impl Reader {
         if data == "[DONE]" {
             return self.finish();
         }
-        match parse_chunk(data) {
-            Ok(Chunk { delta, usage }) => {
-                if let Some(u) = usage {
-                    self.usage = Some(u);
+        match parse_stream_chunk(&self.format, data) {
+            Ok(chunk) => {
+                if chunk.input_tokens.is_some() || chunk.output_tokens.is_some() {
+                    let cur = self.usage.unwrap_or(Usage {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                    });
+                    let input = chunk
+                        .input_tokens
+                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                        .unwrap_or(cur.input_tokens);
+                    let output = chunk
+                        .output_tokens
+                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                        .unwrap_or(cur.output_tokens);
+                    self.usage = Some(Usage {
+                        input_tokens: input,
+                        output_tokens: output,
+                    });
                 }
-                if let Some(d) = delta.filter(|d| !d.is_empty()) {
+                if let Some(d) = chunk.text.filter(|d| !d.is_empty()) {
                     self.queue.push_back(Ok(BackendEvent::Delta(d)));
+                }
+                if chunk.done {
+                    self.finish();
                 }
             }
             Err(why) => self.fail(why),
@@ -334,6 +446,28 @@ impl Reader {
 struct Chunk {
     delta: Option<String>,
     usage: Option<Usage>,
+}
+
+fn parse_stream_chunk(
+    format: &str,
+    data: &str,
+) -> Result<crate::services::formats::StreamChunk, &'static str> {
+    if matches!(format, "openai_chat" | "inference_router") {
+        let c = parse_chunk(data)?;
+        return Ok(crate::services::formats::StreamChunk {
+            text: c.delta,
+            input_tokens: c.usage.map(|u| u64::from(u.input_tokens)),
+            output_tokens: c.usage.map(|u| u64::from(u.output_tokens)),
+            done: false,
+            error: false,
+        });
+    }
+    let v: Value = serde_json::from_str(data).map_err(|_| "the model sent a malformed chunk")?;
+    let chunk = crate::services::formats::decode_stream_chunk(format, &v);
+    if chunk.error {
+        return Err("the model sent an error chunk");
+    }
+    Ok(chunk)
 }
 
 fn parse_chunk(data: &str) -> Result<Chunk, &'static str> {
@@ -427,6 +561,99 @@ mod tests {
         let mut r = req();
         r.instructions = Some("Be brief.".into());
         assert_eq!(l.body(&r)["messages"][0]["content"], "Be brief.");
+    }
+
+    #[tokio::test]
+    async fn anthropic_and_google_formats_use_the_shared_adapter() {
+        #[derive(Default)]
+        struct Seen {
+            key: Option<String>,
+            version: Option<String>,
+            body: Option<Value>,
+        }
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let s2 = seen.clone();
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(move |h: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let seen = s2.clone();
+                    async move {
+                        let get =
+                            |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+                        let mut g = seen.lock().unwrap();
+                        g.key = get("x-api-key");
+                        g.version = get("anthropic-version");
+                        g.body = Some(body);
+                        axum::Json(json!({
+                            "content": [{"type": "text", "text": "ok"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 2, "output_tokens": 1}
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1beta/models/gemini-test:generateContent",
+                post(
+                    |h: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                        assert_eq!(
+                            h.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+                            Some("tok-g")
+                        );
+                        assert!(body.get("contents").is_some());
+                        axum::Json(json!({
+                            "candidates": [{"content": {"parts": [{"text": "hello"}]},
+                                            "finishReason": "STOP"}],
+                            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}
+                        }))
+                    },
+                ),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let mut a = llm(&format!("http://{addr}/v1"));
+        a.api_format = "anthropic_messages".into();
+        a.token = "tok-a".into();
+        a.model = "claude-test".into();
+        let r = collect(a.respond(req())).await.unwrap();
+        assert_eq!(
+            (r.text.as_str(), r.usage),
+            (
+                "ok",
+                Some(Usage {
+                    input_tokens: 2,
+                    output_tokens: 1
+                })
+            )
+        );
+        {
+            let g = seen.lock().unwrap();
+            assert_eq!(g.key.as_deref(), Some("tok-a"));
+            assert_eq!(g.version.as_deref(), Some("2023-06-01"));
+            let b = g.body.as_ref().unwrap();
+            assert_eq!(b["messages"][0], json!({"role": "user", "content": "hi"}));
+            assert!(b["system"].is_string());
+            assert_eq!(b["stream"], true);
+        }
+
+        let mut g = llm(&format!("http://{addr}"));
+        g.api_format = "google_generate_content".into();
+        g.token = "tok-g".into();
+        g.model = "gemini-test".into();
+        let r = collect(g.respond(req())).await.unwrap();
+        assert_eq!(
+            (r.text.as_str(), r.usage),
+            (
+                "hello",
+                Some(Usage {
+                    input_tokens: 3,
+                    output_tokens: 2
+                })
+            )
+        );
     }
 
     #[test]

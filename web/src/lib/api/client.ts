@@ -22,6 +22,7 @@ import type { StatusApi } from './areas/status';
 import type { IamApi } from './areas/iam';
 import type { McpTasksApi } from './areas/mcp-tasks';
 import type { AuthoringApi } from './areas/authoring';
+import type { ServicesApi } from './areas/services';
 
 export type Api = CoreApi &
 	RuntimeApi &
@@ -42,4 +43,5 @@ export type Api = CoreApi &
 	StatusApi &
 	IamApi &
 	McpTasksApi &
-	AuthoringApi;
+	AuthoringApi &
+	ServicesApi;

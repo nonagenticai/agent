@@ -134,16 +134,6 @@ impl Slot {
         }
     }
 
-    /// The internal kind's endpoint for this slot, from the platform's deployment configuration. `None` when the
-    /// environment does not set it — the caller shows no default rather than inventing one.
-    pub fn internal_base_url(self, ip: &crate::config::InternalProvidersConfig) -> Option<&str> {
-        match self {
-            Slot::Embed | Slot::Rerank | Slot::Vision => ip.mlx_text_url.as_deref(),
-            Slot::Ocr | Slot::Transcribe => ip.mlx_media_url.as_deref(),
-            Slot::Chat => ip.pgx_url.as_deref(),
-        }
-    }
-
     /// The internal kind's model for this slot (fixture `kindModels(..)[0]`), shown when strata does not say.
     pub fn internal_model(self) -> &'static str {
         match self {

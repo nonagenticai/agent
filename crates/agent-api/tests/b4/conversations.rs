@@ -2,8 +2,8 @@
 //! `sendChatMessage` (202 before the turn runs, 409 busy storing nothing), the drain (gate 2, qualify through the
 //! job's `qualify` binding, usage, the stamped case, `request.qualified`), card redaction (N-03) and the demo
 //! customers of the stub instance (Q-B4-2). Real Postgres 18 + Redis, the real router, a job created from
-//! `job/customer_care_agent@v4`, and an OpenAI-compatible fake model on 127.0.0.1 serving the tenant as its internal
-//! (platform-owned, D70) `qualify` provider.
+//! `job/customer_care_agent@v4`, and an OpenAI-compatible fake model on 127.0.0.1 registered as the tenant's
+//! `llm_small` (`qualify`) service.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,15 +53,8 @@ struct FakeLlm {
     gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
-/// What the platform presents to the router for itself (`INTERNAL_LLM_KEY`); a tenant must never present it.
-const PLATFORM_KEY: &str = "platform-router-key";
-/// A provisioned tenant's own inference-router licence token.
-const TENANT_ROUTER_TOKEN: &str = "tenant-router-token";
-
-/// Store `token` as `tenant`'s `app_key` licence as the fake bundle minter (common::minter, shared by every test env) hands it out on demand.
-async fn seed_licence(_e: &TestEnv, tenant: Uuid, app_key: &str, token: &str) {
-    common::minter::grant_shared(tenant, app_key, token);
-}
+/// The token registered on the tenant's `llm_small` service.
+const SERVICE_KEY: &str = "sk-byo-service-key";
 
 impl FakeLlm {
     fn auths(&self) -> Vec<Option<String>> {
@@ -163,6 +156,8 @@ struct Fx {
     e: TestEnv,
     f: ContractJob,
     llm: FakeLlm,
+    /// The tenant's `llm_small` service row id when one is registered.
+    provider_id: Option<String>,
     /// The test's Redis URL and `AGENT_PREFIX`.
     redis: (String, String),
 }
@@ -200,25 +195,29 @@ async fn setup_llm(llm: FakeLlm, name: &str, extra: &[(&str, String)]) -> Fx {
     let url = llm.url.clone();
     let e = common::env_with(|v| {
         v.extend(vars.clone());
-        v.insert("INTERNAL_LLM_URL".into(), url);
-        v.insert("INTERNAL_LLM_KEY".into(), PLATFORM_KEY.into());
+        common::services::with_keys(v);
         for (k, val) in extra {
             v.insert((*k).to_string(), val.clone());
         }
     })
     .await;
     let f = crate::b4::it_desk_identity::own_job(&e, "returns_desk", &RETURNS, false).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
-    Fx { e, f, llm, redis }
+    let provider_id = Some(
+        common::services::llm_small(&e, f.tenant, &url, "m", SERVICE_KEY)
+            .await
+            .to_string(),
+    );
+    Fx {
+        e,
+        f,
+        llm,
+        provider_id,
+        redis,
+    }
 }
 
-/// A job of a tenant that is NOT platform-owned and binds no `qualify` provider. The router is the fake; when
-/// `provisioned` the tenant holds its own inference-router licence ([`TENANT_ROUTER_TOKEN`]), else none (fail closed).
-async fn setup_tenant(name: &str, provisioned: bool) -> Fx {
+/// A job of a tenant whose `llm_small` service is the fake model when `bound`, else no service row.
+async fn setup_tenant(name: &str, bound: bool) -> Fx {
     let llm = fake_llm(RETURN_ANSWER, Duration::ZERO).await;
     let vars = r::api_vars(name).await;
     let redis = (vars[0].1.clone(), vars[1].1.clone());
@@ -226,8 +225,7 @@ async fn setup_tenant(name: &str, provisioned: bool) -> Fx {
     let tenant = Uuid::new_v4();
     let e = common::env_with(|v| {
         v.extend(vars.clone());
-        v.insert("INTERNAL_LLM_URL".into(), url);
-        v.insert("INTERNAL_LLM_KEY".into(), PLATFORM_KEY.into());
+        common::services::with_keys(v);
     })
     .await;
     let f = design_contract::new_job_for_on(
@@ -236,10 +234,22 @@ async fn setup_tenant(name: &str, provisioned: bool) -> Fx {
         crate::b4::it_desk_identity::own_template(&e, "returns_desk", &RETURNS).await,
     )
     .await;
-    if provisioned {
-        seed_licence(&e, tenant, "inference-router", TENANT_ROUTER_TOKEN).await;
+    let provider_id = if bound {
+        Some(
+            common::services::llm_small(&e, tenant, &url, "m", SERVICE_KEY)
+                .await
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    Fx {
+        e,
+        f,
+        llm,
+        provider_id,
+        redis,
     }
-    Fx { e, f, llm, redis }
 }
 
 fn uri(fx: &Fx, tail: &str) -> String {
@@ -815,12 +825,6 @@ async fn suspended_tenant_gets_neutral_text_and_no_qualifier_call() {
 async fn revoked_licence_verdict_gets_neutral_text_and_no_qualifier_call() {
     let fx = setup("b7-gate-revoked", Duration::ZERO).await;
     let conv = start(&fx, "test", "C-1").await;
-    // not nonagentic's own (D70 is always admitted), and licences said the licence is revoked
-    sqlx::query("UPDATE tenants SET platform_owned = false WHERE id = $1")
-        .bind(fx.f.tenant)
-        .execute(&fx.e.owner)
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO tenant_licence_verdict (tenant_id, status, reason, licence_id) \
          VALUES ($1, 'revoked', 'token_invalid', 'lic-revoked') \
@@ -997,8 +1001,8 @@ async fn usage_event_per_qualifier_call() {
             "staff_test".to_string(),
             "qualify".to_string(),
             "u-super".to_string(),
-            "internal".to_string(),
-            "local_gpu".to_string(),
+            fx.provider_id.clone().expect("bound qualify service"),
+            "tenant_byo".to_string(),
             11,
             7,
             1
@@ -1006,10 +1010,9 @@ async fn usage_event_per_qualifier_call() {
     );
 }
 
-// Guards turn/drain.rs (`r.acting_for(conv.initiator_sub)`): the staff member who started a test chat is the
-// router's X-Actor-Id; a starter whose sub is no uuid (`u-super`) falls back to `SERVICE_ACTOR_ID`.
+// A BYO qualifier call carries no platform/router identity headers.
 #[tokio::test]
-async fn the_qualifier_call_names_the_chat_starter_to_the_router() {
+async fn the_qualifier_call_sends_no_platform_identity_to_a_byo_service() {
     let service = Uuid::new_v4();
     let fx = setup_with(
         "t9-actor",
@@ -1032,15 +1035,10 @@ async fn the_qualifier_call_names_the_chat_starter_to_the_router() {
     let (s, _) = say(&fx, &other, "I want to return the rug, it is too big").await;
     assert_eq!(s, StatusCode::ACCEPTED);
     wait_count(&fx, CASES, &other, 1).await;
-    let project = agent_api::providers::llm::tenant_level_project_id(fx.f.tenant).to_string();
-    let id = |actor: Uuid| {
-        [
-            Some("agent".to_string()),
-            Some(project.clone()),
-            Some(actor.to_string()),
-        ]
-    };
-    assert_eq!(*fx.llm.ids.lock().unwrap(), [id(person), id(service)]);
+    assert_eq!(
+        *fx.llm.ids.lock().unwrap(),
+        [[None, None, None], [None, None, None]]
+    );
 }
 
 #[tokio::test]
@@ -1168,9 +1166,10 @@ async fn card_number_is_redacted_before_persist_and_publish() {
 
 const USAGE: &str = "SELECT provider_id, funding FROM usage_event WHERE conversation_id = $1";
 
-/// A provisioned tenant with no BYO provider runs on the router under ITS OWN licence, never the platform key.
+/// A tenant with a registered `llm_small` service qualifies through that endpoint with its token and is
+/// metered as `tenant_byo`.
 #[tokio::test]
-async fn unbound_qualify_of_a_provisioned_tenant_calls_the_router_with_its_own_token() {
+async fn bound_tenant_qualifies_through_its_service_row() {
     let fx = setup_tenant("b4live-provisioned", true).await;
     let conv = start(&fx, "test", "C-1").await;
     let (s, b) = say(&fx, &conv, "I want to return the rug, it is too big").await;
@@ -1178,13 +1177,13 @@ async fn unbound_qualify_of_a_provisioned_tenant_calls_the_router_with_its_own_t
     assert_eq!(
         wait_count(&fx, CASES, &conv, 1).await,
         1,
-        "the provisioned tenant's turn qualified on the router"
+        "the bound tenant's turn qualified through its service"
     );
     assert_eq!(fx.llm.calls(), 1);
     assert_eq!(
         fx.llm.auths(),
-        [Some(format!("Bearer {TENANT_ROUTER_TOKEN}"))],
-        "the tenant's own token, not INTERNAL_LLM_KEY"
+        [Some(format!("Bearer {SERVICE_KEY}"))],
+        "the registered service token"
     );
     let usage: Vec<(String, String)> = sqlx::query_as(USAGE)
         .bind(&conv)
@@ -1193,26 +1192,18 @@ async fn unbound_qualify_of_a_provisioned_tenant_calls_the_router_with_its_own_t
         .unwrap();
     assert_eq!(
         usage,
-        [("internal".to_string(), "local_gpu".to_string())],
-        "metered as the platform's own model, platform-funded"
+        [(
+            fx.provider_id.clone().expect("bound qualify service"),
+            "tenant_byo".to_string()
+        )],
+        "metered against the BYO service row"
     );
 }
 
-/// The platform-owned tenant keeps calling the router with `INTERNAL_LLM_KEY`.
+/// A tenant with no `llm_small` service row is never served by a platform key; a test chat gets the neutral
+/// failure text and no model call.
 #[tokio::test]
-async fn platform_owned_tenant_still_uses_the_platform_key() {
-    let fx = setup("b4live-platform-key", Duration::ZERO).await;
-    let conv = start(&fx, "test", "C-1").await;
-    let (s, b) = say(&fx, &conv, "I want to return the rug, it is too big").await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
-    assert_eq!(wait_count(&fx, CASES, &conv, 1).await, 1);
-    assert_eq!(fx.llm.auths(), [Some(format!("Bearer {PLATFORM_KEY}"))]);
-}
-
-/// Fail closed (owner): a tenant with no inference-router licence is not answered and the platform key is NEVER
-/// sent in its place; a test chat says what is happening.
-#[tokio::test]
-async fn unbound_qualify_of_an_unprovisioned_tenant_fails_closed_without_the_platform_key() {
+async fn unbound_qualify_of_an_unbound_tenant_fails_without_a_model_call() {
     let fx = setup_tenant("b4live-unprovisioned", false).await;
     let conv = start(&fx, "test", "C-1").await;
     let (s, b) = say(&fx, &conv, "I want to return the rug, it is too big").await;
@@ -1225,18 +1216,8 @@ async fn unbound_qualify_of_an_unprovisioned_tenant_fails_closed_without_the_pla
     .fetch_one(&fx.e.owner)
     .await
     .unwrap();
-    assert_eq!(
-        text,
-        agent_api::turn::INFERENCE_NOT_PROVISIONED_TEXT,
-        "test env: the specific text, not TURN_FAILED"
-    );
-    assert_eq!(fx.llm.calls(), 0, "the router saw no request at all");
-    assert!(
-        !fx.llm
-            .auths()
-            .contains(&Some(format!("Bearer {PLATFORM_KEY}"))),
-        "the platform key never stands in for a tenant"
-    );
+    assert_eq!(text, agent_api::turn::TURN_FAILED);
+    assert_eq!(fx.llm.calls(), 0, "the model saw no request at all");
     let cases: i64 = sqlx::query_scalar(CASES)
         .bind(&conv)
         .fetch_one(&fx.e.owner)
@@ -1262,6 +1243,7 @@ async fn start_without_the_runtime_is_503_and_stores_nothing() {
         e,
         f,
         llm,
+        provider_id: None,
         redis: (String::new(), String::new()),
     };
     let (s, b) = call(
@@ -1314,7 +1296,7 @@ async fn chat_profile_tells_the_tester_what_a_test_needs() {
 }
 
 #[tokio::test]
-async fn a_test_turn_of_an_unprovisioned_tenant_replies_the_setup_text() {
+async fn a_test_turn_of_an_unbound_tenant_replies_the_failure_text() {
     let fx = setup_tenant("tbp-unbound-turn", false).await;
     let conv = start(&fx, "test", "C-1").await;
     let (s, b) = say(&fx, &conv, "Where is my order?").await;
@@ -1323,8 +1305,8 @@ async fn a_test_turn_of_an_unprovisioned_tenant_replies_the_setup_text() {
     let lines = agent_lines(&fx, &conv).await;
     assert_eq!(
         lines,
-        [agent_api::turn::INFERENCE_NOT_PROVISIONED_TEXT.to_string()],
-        "never the generic TURN_FAILED, never a question for an id"
+        [agent_api::turn::TURN_FAILED.to_string()],
+        "never a question for an id"
     );
     assert_eq!(fx.llm.calls(), 0);
 }

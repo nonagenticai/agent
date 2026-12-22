@@ -30,7 +30,6 @@ use agent_api::runtime::runner::ops::OpState;
 use agent_api::runtime::spaces::{ContextSpace, SpaceCatalog, TemplateProcedure};
 use agent_api::runtime::{Env, Scope};
 use agent_api::strata::rag::QueryReq;
-use agent_api::tenants::app_licence::App;
 use agent_api::turn::probe::{ProbeOpts, probe_turn_with};
 use agent_model::compile::{FoldedKind, FoldedPack};
 use agent_model::kinds::instruction::{FoldedInstruction, InstructionSection};
@@ -39,7 +38,6 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::common::design_contract::{self, ContractJob};
-use crate::common::minter;
 use crate::common::strata_fake::{self, Recorded, StrataFake, lock};
 use crate::common::{TestEnv, insert_tenant, insert_user, json as req, person, send, super_admin};
 
@@ -120,9 +118,8 @@ fn sel() -> Value {
 
 /// A tenant with one job from the seed template and a saved selection; kind `support|faq.t7` bound to a tenant leaf
 /// and pinning [`PIN`] (a published pack of the strata platform owner); strata's query answers a platform hit of the
-/// pin, a tenant hit and a platform hit of a pack the job never pinned. `llm`: the tenant is platform-owned and its
-/// chat model is the fake (`INTERNAL_LLM_URL`); `None`: a regular tenant with NO inference-router licence, so its
-/// knowledge answer fails closed (`llm_inference_not_provisioned`), never the template.
+/// pin, a tenant hit and a platform hit of a pack the job never pinned. `llm`: the tenant's `llm_small` service is
+/// the fake chat model; `None`: no `llm_small` row, so the knowledge answer fails closed, never the template.
 async fn world(llm: Option<&Llm>) -> W {
     world_with(llm, false).await
 }
@@ -132,17 +129,9 @@ async fn router_llm() -> Llm {
     fake_llm("Returns are accepted within 30 days of delivery [1].").await
 }
 
-/// A regular (not platform-owned) tenant holding its own inference-router licence (owner 2026-10-27: every tenant's
-/// chat model is the platform LLM, reached through the inference-router under the tenant's licence); `llm` is the
-/// model behind the router.
+/// A tenant whose `llm_small` (`qualify`) service is the fake chat model.
 async fn licensed(llm: &Llm, template_packs: bool) -> W {
-    let w = world_in(Some(llm), false, template_packs).await;
-    minter::grant_shared(
-        w.tenant,
-        App::InferenceRouter.key(),
-        &format!("ir-{}", w.tenant.simple()),
-    );
-    w
+    world_in(Some(llm), template_packs).await
 }
 
 /// One template row revision (as a platform author writes it), committed.
@@ -231,11 +220,10 @@ async fn tag_template_pack_refs(e: &TestEnv) -> i32 {
 /// [`world`]; `template_packs`: the job is created from [`tag_template_pack_refs`]' template version (its pins carry
 /// the pack references) instead of `job/customer_care_agent@v4`.
 async fn world_with(llm: Option<&Llm>, template_packs: bool) -> W {
-    world_in(llm, llm.is_some(), template_packs).await
+    world_in(llm, template_packs).await
 }
 
-/// [`world_with`]; `platform_owned` = the tenant is the platform's own (its model is the platform key's lane).
-async fn world_in(llm: Option<&Llm>, platform_owned: bool, template_packs: bool) -> W {
+async fn world_in(llm: Option<&Llm>, template_packs: bool) -> W {
     let fake = strata_fake::start().await;
     let tenant = Uuid::new_v4();
     let owner = Uuid::new_v4();
@@ -244,20 +232,14 @@ async fn world_in(llm: Option<&Llm>, platform_owned: bool, template_packs: bool)
     let e = crate::common::env_with(|v| {
         fake.env(&[tenant, owner], v);
         v.insert("AGENT_PLATFORM_TENANT_ID".into(), owner.to_string());
-        if let Some(u) = url {
-            v.insert("INTERNAL_LLM_URL".into(), u);
-        }
+        crate::common::services::with_keys(v);
     })
     .await;
     insert_tenant(&e.owner, tenant, &format!("KH T7 {tenant}")).await;
     // B7 gate 2 fails closed: the probe turns run only for a tenant with a fresh active licence verdict
     crate::common::licence_active(&e.owner, tenant).await;
-    if platform_owned {
-        sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-            .bind(tenant)
-            .execute(&e.owner)
-            .await
-            .unwrap();
+    if let Some(url) = url {
+        crate::common::services::llm_small(&e, tenant, &url, "m", "sk-kh7-key").await;
     }
     let template = if template_packs {
         tag_template_pack_refs(&e).await
@@ -641,8 +623,8 @@ async fn the_chat_model_synthesises_from_one_system_message_and_its_citation_map
         "the task, then the passages"
     );
     assert_eq!(msgs[1], json!({"role": "user", "content": QUESTION}));
-    // the internal model answers with thinking off
-    assert_eq!(bodies[0]["chat_template_kwargs"]["enable_thinking"], false);
+    // a BYO provider gets no vLLM chat-template extension
+    assert!(bodies[0].get("chat_template_kwargs").is_none());
 }
 
 /// spec 12 A9: an answer that cites no passage is not grounded — no answer, no citation — and the case escalates
@@ -1244,7 +1226,7 @@ async fn e2e_template(e: &TestEnv) -> (String, i32) {
     (E2E_LAYER.to_owned(), version)
 }
 
-/// A platform-owned tenant (its chat model is the fake, `INTERNAL_LLM_URL`) with a job on [`E2E_LAYER`], the `delivery|policy.shipping`
+/// A tenant (its `llm_small` service is the fake chat model) with a job on [`E2E_LAYER`], the `delivery|policy.shipping`
 /// kind bound to a tenant leaf (no packs) that strata answers [`SHIP`] from.
 async fn e2e(name: &str, llm: &Llm) -> E2 {
     e2e_in(name, llm, false).await.0
@@ -1269,16 +1251,12 @@ async fn e2e_in(name: &str, llm: &Llm, pack: bool) -> (E2, Vec<Uuid>) {
         } else {
             fake.env(&[tenant], v);
         }
-        v.insert("INTERNAL_LLM_URL".into(), url);
+        crate::common::services::with_keys(v);
     })
     .await;
     let template = e2e_template(&e).await;
     let f = design_contract::new_job_for_on(&e, tenant, template).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
+    crate::common::services::llm_small(&e, tenant, &url, "m", "sk-kh7-key").await;
     let selection = design_contract::cuttable_selection();
     let (s, b) = e2e_call(
         &e,

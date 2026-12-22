@@ -632,7 +632,7 @@ impl ReadinessContributor for Blocks {
                 dependency: "strata_rag".to_string(),
                 slot: "embed".to_string(),
                 detail: "W5 slot strata_rag.embed has no deployment".to_string(),
-                href: "/admin/providers".to_string(),
+                href: "/admin/services".to_string(),
             }],
             testing: Vec::new(),
             go_live: Vec::new(),

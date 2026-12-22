@@ -31,8 +31,8 @@ export const FAMILIES: FamilyDef[] = [
 	},
 	{
 		key: 'connections',
-		label: 'Systems & providers',
-		blurb: 'Connected systems, LLM providers, keys and provider slots',
+		label: 'Systems & services',
+		blurb: 'Connected systems, model services, keys and service overrides',
 		prefixes: ['connection', 'provider', 'provider_slot', 'channel'],
 	},
 	{
@@ -208,8 +208,8 @@ export function nextStep(e: AuditEvent): { text: string; href: string; link: str
 		case 'ingest.failed':
 			return {
 				text: `Configure the ${str(e.details.slot) || 'missing'} slot, then retry the ingest job.`,
-				href: '/admin/providers',
-				link: 'Providers',
+				href: '/admin/services',
+				link: 'Services',
 			};
 		case 'provision.failed':
 			return {
@@ -220,8 +220,8 @@ export function nextStep(e: AuditEvent): { text: string; href: string; link: str
 		case 'provision.drift':
 			return {
 				text: 'Adopt the remote version, or save yours again to overwrite it.',
-				href: '/admin/providers',
-				link: 'Providers',
+				href: '/admin/services',
+				link: 'Services',
 			};
 		case 'connection.test':
 			return {
@@ -258,7 +258,7 @@ export function objectLink(e: AuditEvent): { href: string; label: string } {
 		case 'llm_provider':
 		case 'llm_use':
 		case 'provider_slot':
-			return { href: '/admin/providers', label: 'Providers' };
+			return { href: '/admin/services', label: 'Services' };
 		case 'knowledge_store':
 		case 'knowledge_document':
 			return { href: '/admin/knowledge/stores', label: 'Knowledge stores' };
