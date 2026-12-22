@@ -192,6 +192,7 @@ impl Artifacts {
     }
 
     /// The caller's `(tenant, licence subject)` for an authenticated request, or the 401/403 answer.
+    #[allow(clippy::result_large_err)]
     fn caller(&self, h: &HeaderMap, project: &str) -> Result<(Uuid, String), Response> {
         let auth = h
             .get("authorization")
