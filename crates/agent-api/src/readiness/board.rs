@@ -48,7 +48,7 @@ pub const STEPS: [(&str, &str, &str); 10] = [
 
 /// The definition-of-ready lines in fixture order: `(key, label, path)`.
 pub const DOR: [(&str, &str, &str); 6] = [
-    ("dor_slots", "W5 slots deployed", "/admin/providers"),
+    ("dor_slots", "W5 slots deployed", "/admin/services"),
     (
         "dor_routes",
         "Required operations routed in Production",
@@ -162,16 +162,11 @@ pub fn blocking_item(m: &MissingItem) -> ReadinessItem {
         };
     }
     let slot = format!("{}.{}", m.dependency, m.slot);
-    let tab = if m.dependency == "strata_ingest" {
-        "ingest"
-    } else {
-        "knowledge"
-    };
     ReadinessItem {
         code: ReadinessCode::SlotNotDeployed,
-        message: format!("No provider deployed for {slot}"),
+        message: format!("No service configured for {slot}"),
         subject: slot,
-        href: format!("/admin/providers?tab={tab}"),
+        href: "/admin/services".to_string(),
     }
 }
 
@@ -238,7 +233,7 @@ fn apply_gap(m: &MissingItem, released: bool, causes: &BTreeMap<String, String>)
         cause: causes.get(&slot).cloned(),
         blocks: Blocks::Apply,
         fixer: Fixer::TenantAdmin,
-        fix_label: format!("Pick a provider for {}", m.slot),
+        fix_label: format!("Pick a service for {}", m.slot),
         href: item.href,
         enforced_from: Enforced::M1,
     }
@@ -328,13 +323,13 @@ pub fn area_shell(key: AreaKey, job: &str) -> ReadinessArea {
     let p = |sub: &str| job_path(job, sub);
     let (label, question, template_part, tenant_part, enforced, page, href) = match key {
         AreaKey::Providers => (
-            "Provider slots",
+            "AI services",
             "Is every AI slot the release uses deployed?",
             "W5 slots, from the features you selected",
-            "A provider per slot",
+            "A service per slot",
             Enforced::M1,
-            "T6 Providers",
-            "/admin/providers".to_string(),
+            "Services",
+            "/admin/services".to_string(),
         ),
         AreaKey::Routes => (
             "Operations routed",
@@ -593,13 +588,13 @@ mod tests {
             dependency: "strata_ingest".into(),
             slot: "vision".into(),
             detail: "W5 slot strata_ingest.vision has no deployment".into(),
-            href: "/admin/providers".into(),
+            href: "/admin/services".into(),
         };
         let i = blocking_item(&slot);
         assert_eq!(i.code, ReadinessCode::SlotNotDeployed);
         assert_eq!(i.subject, "strata_ingest.vision");
-        assert_eq!(i.message, "No provider deployed for strata_ingest.vision");
-        assert_eq!(i.href, "/admin/providers?tab=ingest");
+        assert_eq!(i.message, "No service configured for strata_ingest.vision");
+        assert_eq!(i.href, "/admin/services");
         let route = MissingItem {
             dependency: "routing".into(),
             slot: "case.read@prod".into(),

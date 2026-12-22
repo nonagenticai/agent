@@ -208,10 +208,31 @@ MSG
 }
 
 seed() {
-  say "seeding tenants, users, licence verdicts and the generator provider"
+  say "seeding tenants, users, licence verdicts and the generation service"
+  # Sealed token for the platform llm_medium row: v2:<kid>:base64url(nonce|ciphertext|tag), AAD scope+kid.
+  [ -f "$LOCAL/keys.env" ] || die "missing $LOCAL/keys.env (run prepare first)"
+  set -a
+  # shellcheck disable=SC1091
+  . "$LOCAL/keys.env"
+  set +a
+  local token_sealed token_fpr
+  read -r token_sealed token_fpr < <(node -e '
+const crypto = require("node:crypto");
+const [tenant, provider, keysJson, kid, plain] = process.argv.slice(1);
+const key = Buffer.from(JSON.parse(keysJson)[kid], "base64");
+const nonce = crypto.randomBytes(12);
+const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce);
+cipher.setAAD(Buffer.from(`${tenant}:service_token:${provider}` + kid, "utf8"));
+const ct = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+const tag = cipher.getAuthTag();
+const sealed = `v2:${kid}:` + Buffer.concat([nonce, ct, tag]).toString("base64url");
+const fpr = crypto.createHash("sha256").update(`${tenant}:service_token:${plain}`).digest("hex").slice(0, 8);
+process.stdout.write(`${sealed} ${fpr}\n`);
+' "$PLATFORM_TENANT" "$GEN_PROVIDER" "$PROVIDER_SECRET_KEYS" "b8" "b8-fake-key")
   psql "$OWNER_URL" -v ON_ERROR_STOP=1 -q \
     -v platform="$PLATFORM_TENANT" -v demo="$DEMO_TENANT" -v other="$OTHER_TENANT" \
     -v provider="$GEN_PROVIDER" -v llm_url="http://127.0.0.1:$LLM_PORT" \
+    -v token_sealed="$token_sealed" -v token_fpr="$token_fpr" \
     -f "$ROOT/scripts/local/b8-seed.sql"
 }
 

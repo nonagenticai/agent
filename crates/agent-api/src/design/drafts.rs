@@ -174,6 +174,16 @@ async fn clear_decisions(c: &mut PgConnection, job: &JobRef, keys: Vec<String>) 
     Ok(())
 }
 
+async fn delete_retired(c: &mut PgConnection, job: Uuid) -> ApiResult<()> {
+    sqlx::query(
+        "DELETE FROM draft_ledger WHERE job_id = $1 AND kind IN ('llm_use', 'provider_slot')",
+    )
+    .bind(job)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
 /// `discardDraft`: drop one ledger row (`Some(id)`, 404 `draft_not_found` when the job has no such row) or all of
 /// them (`None`), newest first, each through [`discard_row`]; then the conflict-decision cleanup, `draft_rev++` (every
 /// job of the tenant when a tenant-wide row was discarded) and one `job.draft_discarded` audit row per discarded
@@ -200,6 +210,11 @@ pub async fn discard(
         return Err(draft_not_found(&format!("d-{n}")));
     }
     if pick.is_empty() {
+        if id.is_none() {
+            // Stale rows of retired kinds are hidden by `ledger::of_job`; discarding everything
+            // still clears them.
+            delete_retired(&mut *c, jr.id).await?;
+        }
         return Ok(0);
     }
     let mut tenant_wide = false;
@@ -211,6 +226,9 @@ pub async fn discard(
     }
     for d in pick.iter().rev() {
         discard_row(&mut *c, reg, tenant, &jr, &jobs, d).await?;
+    }
+    if id.is_none() {
+        delete_retired(&mut *c, jr.id).await?;
     }
     clear_decisions(&mut *c, &jr, pick.iter().map(|d| d.key.clone()).collect()).await?;
     bump(&mut *c, changed_jobs(tenant_wide, &jr, &jobs)).await?;
@@ -302,6 +320,7 @@ pub async fn restore(
         "SELECT id, key, kind, ref AS place_ref, area, page, label, after, published_in, rolled_back \
            FROM published_change \
           WHERE job_id = $1 AND rolled_back IS NOT NULL AND restored_to_draft IS NULL \
+            AND kind NOT IN ('llm_use', 'provider_slot') \
           ORDER BY id",
     )
     .bind(jr.id)

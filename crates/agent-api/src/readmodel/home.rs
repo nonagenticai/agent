@@ -2,7 +2,7 @@
 //! (spec 06 §4.5–4.6), the attention list and the agents' activity of `web/src/lib/api/types/tenant.ts`.
 //!
 //! [`attention`] and [`activity`] are the X7 extension points: B2 adds `release_waiting` / `readiness` items, B3
-//! `drift`, `ingest_failed`, `llm_provider`, B4 `agent_alert` and the usage / case numbers. B1 lists `licence`,
+//! `drift`, `ingest_failed`, `llm_service`, B4 `agent_alert` and the usage / case numbers. B1 lists `licence`,
 //! `provision`, `template_newer` and `invite` items, and counts the `ai_agent` audit rows. Every item carries its
 //! `owner_role` (a role key, or `automatic` when the platform retries it) and `due_at` (none of the tenant items has one).
 use std::collections::BTreeMap;
@@ -144,7 +144,7 @@ fn item(
 /// X7 `home::attention` for the scoped tenant: what needs the tenant admin (`AttentionItem[]`), most urgent first.
 /// `invite_lifespan_s` is `INVITE_EMAIL_LIFESPAN_SECONDS` (an invite older than it has expired). The documented
 /// tenant attention kinds all come from live state: `licence`, `provision`, `drift`, `release_waiting`, `readiness`,
-/// `template_newer`, `ingest_failed`, `llm_provider`, `agent_alert` and `invite`.
+/// `template_newer`, `ingest_failed`, `llm_service`, `agent_alert` and `invite`.
 pub async fn attention(
     conn: &mut PgConnection,
     st: &AppState,
@@ -317,61 +317,42 @@ pub async fn attention(
             None,
         ));
     }
-    // B3: an LLM binding that cannot serve (a deleted provider, a kind mismatch) or a qualify provider without a key.
+    // B3: a tenant service registration whose required token is missing (a configured model service with no
+    // token answers the typed token_required at call time). Read from `tenant_service_endpoint`.
     let platform_owned: bool =
         sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
             .bind(t.id)
             .fetch_optional(&mut *conn)
             .await?
             .unwrap_or(false);
-    let tenant_jobs = jobs::list(&mut *conn).await?;
     if !platform_owned {
-        let missing_key: Option<String> = sqlx::query_scalar(
-            "SELECT p.name FROM llm_use_binding b \
-               JOIN llm_provider p ON p.tenant_id = b.tenant_id AND p.id = b.provider_id \
-              WHERE b.\"use\" = 'qualify' AND p.deleted_at IS NULL AND p.secret_sealed IS NULL \
-              LIMIT 1",
-        )
-        .fetch_optional(&mut *conn)
-        .await?;
-        if let Some(name) = missing_key {
-            out.push(item(
-                "llm_provider:qualify_key".into(),
-                "llm_provider",
-                "blocking",
-                "The qualify provider has no key",
-                format!(
-                    "{name}: store a key, otherwise customer messages are answered as unavailable."
-                ),
-                "/admin/providers",
-                "Store the key",
-                None,
-                None,
-                "integrations_manager",
-                None,
-            ));
-        }
-        for j in &tenant_jobs {
-            let job_ref = crate::design::JobRef {
-                id: j.id,
-                key: j.key.clone(),
+        let rows = crate::services::rows(&mut *conn, t.id).await?;
+        for u in crate::providers::llm::Use::ALL {
+            let key = crate::providers::llm::service_for_use(u);
+            let Some(row) = rows.iter().find(|r| r.service == key) else {
+                continue;
             };
-            let problems =
-                crate::providers::llm::live_problems(&mut *conn, &st.design, &job_ref).await?;
-            for p in problems {
+            let needs_token = crate::services::spec(key)
+                .is_some_and(|s| s.required_fields.iter().any(|f| f == "token"));
+            let incomplete = row.destination_url.is_none() || row.model.is_none();
+            if (needs_token && row.token_sealed.is_none()) || incomplete {
+                let id = if u == crate::providers::llm::Use::Qualify {
+                    "llm_service:qualify_key".to_string()
+                } else {
+                    format!("llm_service:{key}:key")
+                };
                 out.push(item(
-                    format!("llm_provider:{}:{}:{}", j.key, p.use_name, p.code),
-                    "llm_provider",
+                    id,
+                    "llm_service",
                     "blocking",
-                    &format!(
-                        "{}: {} provider can't serve",
-                        j.label,
-                        wording::human_key(p.use_name)
+                    &format!("{} service is incomplete", u.label()),
+                    format!(
+                        "{key}: store a token, endpoint and model, otherwise customer messages are answered as \
+                         unavailable."
                     ),
-                    p.message.clone(),
-                    "/admin/providers",
-                    "Fix the provider",
-                    Some(j.key.as_str()),
+                    "/admin/services",
+                    "Fix the service",
+                    None,
                     None,
                     "integrations_manager",
                     None,
@@ -446,6 +427,7 @@ pub async fn attention(
             ));
         }
     }
+    let tenant_jobs = jobs::list(&mut *conn).await?;
     for j in &tenant_jobs {
         let extras = jobs::board_extras(&mut *conn, st, j, false).await?;
         let waiting = &extras["approved_waiting"];

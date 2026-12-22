@@ -9,15 +9,20 @@
 //! transaction of its own (never the request's), holding no row lock; the lock serialises agent's own pushes only —
 //! a writer outside agent can still land between the GET and the PUT (G2, until A2's `expected_version`).
 //!
-//! - A slot entry with a `key_ref` sends that sealed key (opened here, AAD `<tenant>:slot_key:<id>`) as `api_key`;
-//!   without one (an adopted drift, or the same key kept) no `api_key` is sent. The key appears in no log, payload,
-//!   result or `last_error`: every upstream body is redacted of it before the drainer stores anything.
+//! - A slot entry with a `key_ref` opens that `tenant_service_endpoint` row's sealed token (with its stored
+//!   `token_aad`, so legacy backfilled scopes still open) and sends it as `api_key`; without one (the same token
+//!   kept) no `api_key` is sent. The key appears in no log, payload, result or `last_error`: every upstream body is
+//!   redacted of it before the drainer stores anything.
+//! - The sender captures each entry's exact endpoint version/sealed token/AAD identity before the PUT (for model-only
+//!   entries too) and hands it to `on_success`, so the slot baseline records what this PUT actually sent even if a
+//!   later save moves the endpoint row while the PUT is in flight. A model-only entry trusts the endpoint token only
+//!   when it matches the confirmed baseline key; otherwise the sender includes that endpoint key in the PUT. When
+//!   `clear_token` removed the token, the baseline key is resolved in the finishing transaction. A payload whose
+//!   endpoint version no longer matches is requeued (`secret_version_changed`) before any upstream call.
 //! - 422 from strata (its live probe or validation refused the registration) fails the row as `slot_test_failed`
 //!   with strata's message and code; any other answer is classified by the drainer (06 §4.5).
 //! - No URL for the service in this deployment → failed `strata_unconfigured`; no token pair for the tenant yet (G1)
 //!   → waits (`provision_pending`).
-//! - `on_success` records, per pushed slot, the fingerprint strata now holds (`provider_slot_remote`): the baseline
-//!   drift is measured against, and the key it sent (`pushed_key_ref`, 0057).
 //! - An embed change never retargets an existing store (T4a ruling 2026-10-21; R7: one embed model per tree, and a
 //!   root without a store binding follows the tenant row): before the tenant PUT, still under the lock, every strata
 //!   root that inherits the tenant's embed registration and was embedded with it is bound to that registration at
@@ -30,27 +35,32 @@
 //!   embed registration (`source: default`) and a strata root without a store binding holds content that a job still
 //!   reads (its draft or live pin, crate::knowledge::generations; a root agent did not make counts as read), the push
 //!   WITHHOLDS the embed change: the tenant `embed` stays as strata has it, the other slots go out, and the result
-//!   carries `withheld: [<the embed entry>]` and `withheld_roots: [<strata root names>]` (not recorded as pushed; the
-//!   embed slot view and the providers readiness area show it). The slot save fanned out model changes for those
-//!   roots (crate::knowledge::model_changes::on_slot_saved); when a job accepts or publishes one, on every
-//!   model-change sweep and on `POST /api/providers/slots/embed/push`, [`slots::requeue_withheld`] queues the
-//!   withheld entry again and the next push sends it once nothing reads a default-following root any more.
-use std::collections::HashSet;
+//!   carries `withheld: [<the embed entry>]` and `withheld_roots: [<strata root names>]` (the embed slot view and
+//!   the providers readiness area show it). The service save fanned out model changes for those roots
+//!   (crate::knowledge::model_changes::on_slot_saved); when a job accepts or publishes one and on every model-change
+//!   sweep, [`slots::requeue_withheld`] queues the withheld entry again and the next push sends it once nothing
+//!   reads a default-following root any more.
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::knowledge::{generations, stores};
 use crate::netguard;
 use crate::providers::kinds::Slot;
-use crate::providers::secret::{self, SecretKind, SecretText};
-use crate::providers::slots::{self, OP, PushPayload, PushSlot, WITHHELD, WITHHELD_ROOTS};
-use crate::provision::{OutboxRow, SendResult, Sender, Target};
+use crate::providers::secret::{self, SecretText};
+use crate::providers::slots::{
+    self, OP, PushPayload, PushSlot, PushedKey, WITHHELD, WITHHELD_ROOTS,
+};
+use crate::provision::{OutboxRow, SendAttempt, SendResult, Sender, Target};
+use crate::services;
 use crate::state::AppState;
 use crate::strata::{self, Plane, Service, rag};
 use crate::tenancy::begin_scoped;
@@ -66,13 +76,59 @@ const PIN_KEY: &str = "embed:pin";
 /// The `connections_put` sender (op [`OP`], targets `strata_rag` and `strata_ingest`).
 pub struct ConnectionsPut;
 
+/// Direct-call compatibility bridge for `Sender::send` followed by `Sender::on_success`: the drainer uses
+/// `send_attempt`/`on_success_attempt`, which carry the identity in memory. Keyed by the row and lease token.
+type LegacyKey = (Uuid, Option<Uuid>);
+static LEGACY_CONTEXTS: LazyLock<Mutex<HashMap<LegacyKey, Vec<PushedKey>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn legacy_key(row: &OutboxRow) -> LegacyKey {
+    (row.id, row.lease_token)
+}
+
+fn legacy_store(row: &OutboxRow, identities: Vec<PushedKey>) {
+    LEGACY_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(legacy_key(row), identities);
+}
+
+fn legacy_take(row: &OutboxRow) -> Option<Vec<PushedKey>> {
+    LEGACY_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&legacy_key(row))
+}
+
+fn success(r: &SendResult) -> bool {
+    matches!(r, SendResult::Done(_))
+        || matches!(r, SendResult::Http { status, .. } if (200..=299).contains(status))
+}
+
 impl Sender for ConnectionsPut {
     fn op(&self) -> &'static str {
         OP
     }
 
     fn send<'a>(&'a self, st: &'a AppState, row: &'a OutboxRow) -> BoxFuture<'a, SendResult> {
-        Box::pin(send(st, row))
+        Box::pin(async move {
+            let attempt = attempt(st, row).await;
+            let result = attempt.result().clone();
+            if success(&result)
+                && let Some(identities) = attempt.context::<Vec<PushedKey>>()
+            {
+                legacy_store(row, identities.clone());
+            }
+            result
+        })
+    }
+
+    fn send_attempt<'a>(
+        &'a self,
+        st: &'a AppState,
+        row: &'a OutboxRow,
+    ) -> BoxFuture<'a, SendAttempt> {
+        Box::pin(attempt(st, row))
     }
 
     fn on_success<'a>(
@@ -81,7 +137,25 @@ impl Sender for ConnectionsPut {
         row: &'a OutboxRow,
         result: &'a Value,
     ) -> BoxFuture<'a, ApiResult<()>> {
-        Box::pin(record(tx, row, result))
+        let identities = legacy_take(row);
+        Box::pin(async move { record(tx, row, result, identities.as_deref()).await })
+    }
+
+    fn on_success_attempt<'a>(
+        &'a self,
+        tx: &'a mut PgConnection,
+        row: &'a OutboxRow,
+        attempt: &'a SendAttempt,
+    ) -> BoxFuture<'a, ApiResult<()>> {
+        Box::pin(async move {
+            let Some(result) = attempt.success_body() else {
+                return Ok(());
+            };
+            let identities = attempt
+                .context::<Vec<PushedKey>>()
+                .map(|identities| identities.as_slice());
+            record(tx, row, result, identities).await
+        })
     }
 }
 
@@ -335,29 +409,37 @@ fn put_body(
     Value::Object(out)
 }
 
-async fn send(st: &AppState, row: &OutboxRow) -> SendResult {
+async fn attempt(st: &AppState, row: &OutboxRow) -> SendAttempt {
     let Some(service) = service_of(&row.target) else {
-        return SendResult::Fail("unknown_target");
+        return SendAttempt::new(SendResult::Fail("unknown_target"));
     };
     let Ok(payload) = serde_json::from_value::<PushPayload>(row.payload.clone()) else {
-        return SendResult::Fail("invalid_payload");
+        return SendAttempt::new(SendResult::Fail("invalid_payload"));
     };
     let plane = match strata::plane(st, row.tenant_id, service).await {
         Ok(p) => p,
-        Err(e) if e.code() == "provision_pending" => return SendResult::Wait("provision_pending"),
-        Err(_) => return SendResult::Fail("strata_unconfigured"),
+        Err(e) if e.code() == "provision_pending" => {
+            return SendAttempt::new(SendResult::Wait("provision_pending"));
+        }
+        Err(_) => return SendAttempt::new(SendResult::Fail("strata_unconfigured")),
     };
     let base = plane.base_url().to_string();
     let mut tx = match begin_scoped(&st.db, row.tenant_id).await {
         Ok(t) => t,
-        Err(_) => return SendResult::Transport("the database is unavailable".into()),
+        Err(_) => {
+            return SendAttempt::new(SendResult::Transport("the database is unavailable".into()));
+        }
     };
-    let r = locked(st, &mut tx, row, &plane, &base, &payload).await;
+    let (r, identities) = locked(st, &mut tx, row, &plane, &base, &payload).await;
     // releases the advisory lock; nothing was written in this transaction
     if tx.commit().await.is_err() {
         tracing::warn!(row = %row.id, "connections_put lock transaction did not commit");
     }
-    r
+    if success(&r) && !identities.is_empty() {
+        SendAttempt::with_context(r, identities)
+    } else {
+        SendAttempt::new(r)
+    }
 }
 
 /// The read-modify-write of strata's set, under the advisory lock of the tenant's service.
@@ -368,7 +450,7 @@ async fn locked(
     plane: &Plane<'_>,
     base: &str,
     payload: &PushPayload,
-) -> SendResult {
+) -> (SendResult, Vec<PushedKey>) {
     let tenant = row.tenant_id;
     let service = plane.service();
     let auth = plane.auth();
@@ -379,7 +461,10 @@ async fn locked(
         .execute(&mut *c)
         .await;
     if lock.is_err() {
-        return SendResult::Transport("the database is unavailable".into());
+        return (
+            SendResult::Transport("the database is unavailable".into()),
+            Vec::new(),
+        );
     }
     let residency: Option<Option<String>> = match sqlx::query_scalar::<_, Option<String>>(
         "SELECT residency FROM tenants WHERE id = $1",
@@ -389,40 +474,184 @@ async fn locked(
     .await
     {
         Ok(r) => r,
-        Err(_) => return SendResult::Transport("the database is unavailable".into()),
+        Err(_) => {
+            return (
+                SendResult::Transport("the database is unavailable".into()),
+                Vec::new(),
+            );
+        }
     };
     let residency = residency.flatten().unwrap_or_else(|| "eu".to_string());
     let mut keys = Keys(Vec::new());
-    for e in payload.slots.iter().filter(|e| e.configured) {
-        let Some(id) = e.key_ref else {
+    let mut identities: Vec<PushedKey> = Vec::with_capacity(payload.slots.len());
+    for e in payload.slots.iter() {
+        if !e.configured {
+            identities.push(PushedKey {
+                slot: e.slot.clone(),
+                version: e.version,
+                key_ref: None,
+                key_sealed: None,
+                key_aad: None,
+                preserve_existing_key: false,
+            });
+            continue;
+        }
+        let Some(slot) = Slot::parse(&e.slot) else {
             continue;
         };
-        let sealed: Option<String> = match sqlx::query_scalar::<_, String>(
-            "SELECT key_sealed FROM provider_slot_secret WHERE tenant_id = $1 AND id = $2",
-        )
-        .bind(tenant)
-        .bind(id)
-        .fetch_optional(&mut *c)
-        .await
-        {
-            Ok(s) => s,
-            Err(_) => return SendResult::Transport("the database is unavailable".into()),
-        };
-        let Some(sealed) = sealed else {
-            return SendResult::Fail("secret_missing");
-        };
-        match secret::open(
-            st.provider_keyring.as_deref(),
-            tenant,
-            SecretKind::SlotKey,
-            id,
-            &sealed,
-        ) {
-            Ok(k) => keys.0.push((e.slot.clone(), k)),
-            Err(err) if err.code() == "provider_secret_key_unconfigured" => {
-                return SendResult::Fail("provider_secret_key_unconfigured");
+        if let Some(id) = e.key_ref {
+            let stored: Option<(Option<String>, Option<String>, i32)> = match sqlx::query_as(
+                "SELECT token_sealed, token_aad, version FROM tenant_service_endpoint WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(&mut *c)
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => {
+                    return (
+                        SendResult::Transport("the database is unavailable".into()),
+                        Vec::new(),
+                    );
+                }
+            };
+            let Some((sealed, aad, version)) = stored else {
+                return (SendResult::Fail("secret_missing"), Vec::new());
+            };
+            if version != e.version {
+                // A save replaced the endpoint after this payload was built: do not send the newer token
+                // under the old payload/version. Requeue uncounted; a newer row supersedes this one.
+                return (SendResult::Wait("secret_version_changed"), Vec::new());
             }
-            Err(_) => return SendResult::Fail("secret_unreadable"),
+            let Some(sealed) = sealed else {
+                return (SendResult::Fail("secret_missing"), Vec::new());
+            };
+            let effective_aad =
+                aad.unwrap_or_else(|| secret::aad(tenant, secret::SecretKind::ServiceToken, id));
+            match services::open_stored_token(
+                st.provider_keyring.as_deref(),
+                tenant,
+                id,
+                &sealed,
+                Some(&effective_aad),
+            ) {
+                Ok(k) => keys.0.push((e.slot.clone(), k)),
+                Err(err) if err.code() == "provider_secret_key_unconfigured" => {
+                    return (
+                        SendResult::Fail("provider_secret_key_unconfigured"),
+                        Vec::new(),
+                    );
+                }
+                Err(_) => return (SendResult::Fail("secret_unreadable"), Vec::new()),
+            }
+            identities.push(PushedKey {
+                slot: e.slot.clone(),
+                version: e.version,
+                key_ref: Some(id),
+                key_sealed: Some(sealed),
+                key_aad: Some(effective_aad),
+                preserve_existing_key: false,
+            });
+        } else {
+            // The payload omitted `key_ref` because the save kept the token unchanged. Check the
+            // endpoint version/token identity against the confirmed baseline: if they match, no
+            // `api_key` is needed; if an earlier rotation is still unsent, include the endpoint key
+            // in this PUT instead of recording an unsent token beside the old key's response.
+            let stored: Option<(Uuid, Option<String>, Option<String>, i32)> = match sqlx::query_as(
+                "SELECT id, token_sealed, token_aad, version FROM tenant_service_endpoint \
+                  WHERE tenant_id = $1 AND service = $2",
+            )
+            .bind(tenant)
+            .bind(slot.service_key())
+            .fetch_optional(&mut *c)
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => {
+                    return (
+                        SendResult::Transport("the database is unavailable".into()),
+                        Vec::new(),
+                    );
+                }
+            };
+            let Some((endpoint_id, sealed, aad, version)) = stored else {
+                return (SendResult::Wait("secret_version_changed"), Vec::new());
+            };
+            if version != e.version {
+                return (SendResult::Wait("secret_version_changed"), Vec::new());
+            }
+            let (key_ref, key_sealed, key_aad, preserve_existing_key) = match sealed {
+                Some(sealed) => {
+                    let aad = aad.unwrap_or_else(|| {
+                        secret::aad(tenant, secret::SecretKind::ServiceToken, endpoint_id)
+                    });
+                    // Only trust the endpoint token as the key strata already holds when it matches
+                    // the confirmed baseline token identity. Otherwise an earlier token rotation may
+                    // still be unsent: include the key in this PUT rather than pairing an unsent token
+                    // with a response fingerprint that belongs to the old key.
+                    let baseline: Option<(Option<Uuid>, Option<String>, Option<String>)> =
+                        match sqlx::query_as(
+                            "SELECT pushed_key_ref, pushed_key_sealed, pushed_key_aad \
+                               FROM tenant_service_slot_state WHERE tenant_id = $1 AND slot = $2",
+                        )
+                        .bind(tenant)
+                        .bind(slot.as_str())
+                        .fetch_optional(&mut *c)
+                        .await
+                        {
+                            Ok(p) => p,
+                            Err(_) => {
+                                return (
+                                    SendResult::Transport("the database is unavailable".into()),
+                                    Vec::new(),
+                                );
+                            }
+                        };
+                    let confirmed = baseline.as_ref().is_some_and(|(_, s, a)| {
+                        s.as_deref() == Some(sealed.as_str()) && a.as_deref() == Some(aad.as_str())
+                    });
+                    if confirmed {
+                        let key_ref = baseline
+                            .as_ref()
+                            .and_then(|(r, _, _)| *r)
+                            .or(Some(endpoint_id));
+                        (key_ref, Some(sealed), Some(aad), false)
+                    } else {
+                        match services::open_stored_token(
+                            st.provider_keyring.as_deref(),
+                            tenant,
+                            endpoint_id,
+                            &sealed,
+                            Some(&aad),
+                        ) {
+                            Ok(k) => keys.0.push((e.slot.clone(), k)),
+                            Err(err) if err.code() == "provider_secret_key_unconfigured" => {
+                                return (
+                                    SendResult::Fail("provider_secret_key_unconfigured"),
+                                    Vec::new(),
+                                );
+                            }
+                            Err(_) => return (SendResult::Fail("secret_unreadable"), Vec::new()),
+                        }
+                        (Some(endpoint_id), Some(sealed), Some(aad), false)
+                    }
+                }
+                None => {
+                    // The endpoint row has no token now (e.g. `clear_token`): no api_key is sent and
+                    // strata keeps its current key. Resolve that confirmed baseline key in
+                    // `on_success` rather than reading it while another push may still be recording.
+                    (None, None, None, true)
+                }
+            };
+            identities.push(PushedKey {
+                slot: e.slot.clone(),
+                version: e.version,
+                key_ref,
+                key_sealed,
+                key_aad,
+                preserve_existing_key,
+            });
         }
     }
     let current = match call(
@@ -439,8 +668,8 @@ async fn locked(
     )
     .await
     {
-        Err(m) => return SendResult::Transport(m),
-        Ok(a) if !(200..300).contains(&a.status) => return http(a, &keys),
+        Err(m) => return (SendResult::Transport(m), Vec::new()),
+        Ok(a) if !(200..300).contains(&a.status) => return (http(a, &keys), Vec::new()),
         Ok(a) => a.body,
     };
     // the T4a ruling: existing roots keep their embed model before the tenant row changes it; roots on the
@@ -453,7 +682,7 @@ async fn locked(
             .find(|e| e.slot == Slot::Embed.as_str())
     {
         match pin_roots(st, client, c, plane, &current, e, &mut keys).await {
-            Err(r) => return r,
+            Err(r) => return (r, Vec::new()),
             Ok(blocking) if !blocking.is_empty() => {
                 tracing::warn!(
                     tenant = %tenant,
@@ -486,8 +715,10 @@ async fn locked(
     )
     .await
     {
-        Err(m) => return SendResult::Transport(keys.redact_text(&m)),
-        Ok(a) if a.status == 422 => return refused(a, &keys),
+        Err(m) => {
+            return (SendResult::Transport(keys.redact_text(&m)), Vec::new());
+        }
+        Ok(a) if a.status == 422 => return (refused(a, &keys), Vec::new()),
         Ok(a) => a,
     };
     let mut r = http(answer, &keys);
@@ -503,7 +734,7 @@ async fn locked(
             m.insert(WITHHELD_ROOTS.into(), json!(roots));
         }
     }
-    r
+    (r, identities)
 }
 
 /// The embed model the tenant row runs once `e` is pushed: its model, or the deployment default's when the push
@@ -543,8 +774,9 @@ fn pin_error(store: &str, e: &ApiError) -> SendResult {
     pin_failed(store, code)
 }
 
-/// The key of the tenant embed registration strata holds now (`reg`): the one agent last pushed, when what strata
-/// reports is still that push (`pushed_fpr`). `None` = the registration has no key.
+/// The key of the tenant embed registration strata holds now (`reg`): opened from the tenant's `embedding`
+/// `tenant_service_endpoint` row when strata's reported fingerprint matches that registration. `None` = the
+/// registration has no key.
 async fn held_key(
     st: &AppState,
     c: &mut PgConnection,
@@ -556,40 +788,35 @@ async fn held_key(
         return Ok(None);
     }
     let db = |_| SendResult::Transport("the database is unavailable".into());
-    let pushed: Option<(String, Option<uuid::Uuid>)> = sqlx::query_as(
-        "SELECT pushed_fpr, pushed_key_ref FROM provider_slot_remote WHERE tenant_id = $1 AND slot = 'embed'",
-    )
-    .bind(tenant)
-    .fetch_optional(&mut *c)
-    .await
-    .map_err(db)?;
-    let Some(id) = pushed
-        .filter(|(fpr, _)| *fpr == slots::remote_fpr(Some(reg)))
-        .and_then(|(_, id)| id)
-    else {
+    let state = slots::state(&mut *c, tenant, Slot::Embed)
+        .await
+        .map_err(db)?;
+    let Some(state) = state else {
         return Err(pin_failed(
             store,
-            "strata holds a key agent did not push; save the embedding slot with its key first",
+            "strata holds a key agent did not push; save the embedding service with its key first",
         ));
     };
-    let sealed: Option<String> = sqlx::query_scalar(
-        "SELECT key_sealed FROM provider_slot_secret WHERE tenant_id = $1 AND id = $2",
-    )
-    .bind(tenant)
-    .bind(id)
-    .fetch_optional(&mut *c)
-    .await
-    .map_err(db)?;
-    let Some(sealed) = sealed else {
+    if state.pushed_fpr != slots::remote_fpr(Some(reg)) {
+        return Err(pin_failed(
+            store,
+            "strata holds a key agent did not push; save the embedding service with its key first",
+        ));
+    }
+    let Some(sealed) = state.pushed_key_sealed.as_deref() else {
+        return Err(if state.pushed_key_ref.is_some() {
+            SendResult::Fail("secret_missing")
+        } else {
+            pin_failed(
+                store,
+                "strata holds a key agent did not push; save the embedding service with its key first",
+            )
+        });
+    };
+    let Some(aad) = state.pushed_key_aad.as_deref() else {
         return Err(SendResult::Fail("secret_missing"));
     };
-    match secret::open(
-        st.provider_keyring.as_deref(),
-        tenant,
-        SecretKind::SlotKey,
-        id,
-        &sealed,
-    ) {
+    match secret::open_aad(st.provider_keyring.as_deref(), aad, sealed) {
         Ok(k) => Ok(Some(k)),
         Err(err) if err.code() == "provider_secret_key_unconfigured" => {
             Err(SendResult::Fail("provider_secret_key_unconfigured"))
@@ -740,9 +967,18 @@ async fn pin_roots(
     Ok(blocking)
 }
 
-/// `on_success`: what strata now holds for each pushed slot (the PUT's answer) is the drift baseline; a withheld
-/// entry was not pushed and is not recorded.
-async fn record(c: &mut PgConnection, row: &OutboxRow, result: &Value) -> ApiResult<()> {
+/// `on_success`: what strata now holds for each pushed slot (the PUT's answer) is the surviving baseline; a withheld
+/// entry was not pushed and is not recorded. `identities` is the exact token/version identity captured by the sender
+/// before the PUT, so recording does not depend on the endpoint row's state after it finished.
+async fn record(
+    c: &mut PgConnection,
+    row: &OutboxRow,
+    result: &Value,
+    identities: Option<&[PushedKey]>,
+) -> ApiResult<()> {
+    let Some(identities) = identities else {
+        return Ok(());
+    };
     let Ok(payload) = serde_json::from_value::<PushPayload>(row.payload.clone()) else {
         return Ok(());
     };
@@ -760,7 +996,10 @@ async fn record(c: &mut PgConnection, row: &OutboxRow, result: &Value) -> ApiRes
         .iter()
         .filter(|e| !withheld.contains(&e.slot.as_str()))
     {
-        slots::record_pushed(&mut *c, row.tenant_id, e, result.get(&e.slot)).await?;
+        let Some(key) = identities.iter().find(|k| k.slot == e.slot) else {
+            continue;
+        };
+        slots::record_pushed(&mut *c, row.tenant_id, e, key, result.get(&e.slot)).await?;
     }
     Ok(())
 }
@@ -826,7 +1065,7 @@ mod tests {
                        "regions": ["eu"], "zdr": true, "has_api_key": true},
             "chat": {"source": "tenant", "base_url": "https://c.example/v1", "dialect": "openai", "model": "c"},
         });
-        // (the key case is covered by tests/b3/provider_slots.rs: SecretText is only made by opening a sealed key)
+        // (the key case is covered by opening a sealed tenant_service_endpoint token)
         let body = pin_body(&view, &reg, None);
         assert_eq!(
             body["embed"],

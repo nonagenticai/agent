@@ -340,7 +340,7 @@ async fn portfolio_jobs(conn: &mut PgConnection, bus_up: bool) -> ApiResult<Vec<
     Ok(out)
 }
 
-/// X7 `platform::footprint_extras`: rag/ingest slots, knowledge stores and LLM providers (B3), the licence bundle
+/// X7 `platform::footprint_extras`: rag/ingest slots, knowledge stores and service registrations, the licence bundle
 /// (B7). Reads the tenant's own tables through `conn` (scoped to that tenant); `bundle_key` is the configured
 /// licence bundle (`LICENSE_BUNDLE_KEY`), `None` when no bundle minter is configured.
 pub async fn footprint_extras(
@@ -370,35 +370,24 @@ pub async fn footprint_extras(
         "stores".into(),
         crate::knowledge::stores::footprint(conn).await?,
     );
-    let platform_owned: bool =
-        sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
-            .bind(tenant)
-            .fetch_optional(&mut *conn)
-            .await?
-            .unwrap_or(false);
-    let providers: Vec<Value> = if platform_owned {
-        vec![json!({
-            "name": crate::providers::llm::INTERNAL_PROVIDER_NAME,
-            "token_mode": "internal",
-            "test_ok": Value::Null,
-        })]
-    } else {
-        type ProviderRow = (String, Option<Value>);
-        let rows: Vec<ProviderRow> = sqlx::query_as(
-            "SELECT name, last_test FROM llm_provider WHERE deleted_at IS NULL ORDER BY name",
-        )
-        .fetch_all(&mut *conn)
-        .await?;
-        rows.into_iter()
-            .map(|(name, last_test)| {
-                let test_ok = last_test
-                    .as_ref()
-                    .and_then(|t| t.get("ok"))
-                    .and_then(Value::as_bool);
-                json!({"name": name, "token_mode": "tenant_key", "test_ok": test_ok})
+    type ServiceProviderRow = (String, Option<String>, Option<String>);
+    let service_rows: Vec<ServiceProviderRow> = sqlx::query_as(
+        "SELECT service, provider, token_sealed FROM tenant_service_endpoint ORDER BY service",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let providers: Vec<Value> = service_rows
+        .into_iter()
+        .map(|(service, provider, token_sealed)| {
+            json!({
+                "name": provider.unwrap_or_else(|| service.clone()),
+                "token_mode": "tenant_key",
+                "test_ok": Value::Null,
+                "service": service,
+                "token_present": token_sealed.is_some(),
             })
-            .collect()
-    };
+        })
+        .collect();
     f.insert("llm_providers".into(), Value::Array(providers));
     let bundle = match bundle_key {
         Some(key) => json!({

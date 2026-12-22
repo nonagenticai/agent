@@ -1,6 +1,7 @@
-//! B3 schema (migrations 0050–0057 and 0122): RLS, the `tenant_isolation` policy, the tenant default and the grants of every
-//! B3 table (pattern tests/b2_schema.rs), tenant isolation, and the CHECKs. Each B3 task appends its tables to
-//! [`B3_TABLES`] and its CHECK cases below. Real Postgres 18 (one container for this binary, a fresh database per test).
+//! B3 schema (the surviving knowledge/provider tables and 0300 tenant-service registry): RLS, the `tenant_isolation`
+//! policy, the tenant default and the grants of every B3 table (pattern tests/b2_schema.rs), tenant isolation, and
+//! the CHECKs. Each B3 task appends its tables to [`B3_TABLES`] and its CHECK cases below. Real Postgres 19 (one
+//! container for this binary, a fresh database per test).
 use crate::common;
 
 use crate::common::classes::{Class, class_of};
@@ -12,13 +13,10 @@ const ALL: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE"];
 
 /// Every B3 table and the table privileges `agent_app` holds on it (plan B3 §4).
 const B3_TABLES: &[(&str, &[&str])] = &[
-    // 0050 (T3)
-    ("llm_provider", ALL),
-    ("llm_use_binding", ALL),
-    // 0051 (T4)
-    ("provider_slot", &["SELECT", "INSERT", "UPDATE"]),
-    ("provider_slot_secret", &["SELECT", "INSERT"]),
-    ("provider_slot_remote", &["SELECT", "INSERT", "UPDATE"]),
+    // 0300 (BYO tenant-services v1): sealed tokens are write-only service rows
+    ("tenant_service_endpoint", ALL),
+    // 0302: the surviving slot push/observation baseline (migrated from provider_slot_remote)
+    ("tenant_service_slot_state", ALL),
     // 0052 (T5)
     ("knowledge_store", ALL),
     ("knowledge_upload", ALL),
@@ -154,120 +152,6 @@ async fn tenants_platform_owned_defaults_false() {
     assert!(!owned);
 }
 
-/// A provider row of `tenant` as the owner, with `kind` and `sealed`; the insert's result.
-async fn insert_provider(
-    e: &common::TestEnv,
-    tenant: Uuid,
-    name: &str,
-    kind: &str,
-    sealed: Option<&str>,
-) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, secret_sealed, secret_fpr, \
-                                   secret_updated_at, updated_by) \
-         VALUES ($1, $2, $3, $4, 'https://llm.example.com/v1', ARRAY['m1'], $5, \
-                 CASE WHEN $5::text IS NULL THEN NULL ELSE 'abcd1234' END, \
-                 CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, 'test')",
-    )
-    .bind(tenant)
-    .bind(id)
-    .bind(name)
-    .bind(kind)
-    .bind(sealed)
-    .execute(&e.owner)
-    .await
-    .map(|_| id)
-}
-
-#[tokio::test]
-async fn llm_checks_reject_bad_rows() {
-    let e = common::env().await;
-    let t = Uuid::new_v4();
-    insert_tenant(&e.owner, t, &format!("B3 checks {t}")).await;
-    // provider kind, sealed shape
-    insert_provider(&e, t, "ok", "openai", Some("v2:k1:abc"))
-        .await
-        .unwrap();
-    let bad_kind = insert_provider(&e, t, "bad-kind", "anthropic", None)
-        .await
-        .unwrap_err();
-    assert_eq!(sqlstate(&bad_kind).as_deref(), Some("23514"), "{bad_kind}");
-    let not_sealed = insert_provider(&e, t, "plain", "openai", Some("sk-plaintext"))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        sqlstate(&not_sealed).as_deref(),
-        Some("23514"),
-        "{not_sealed}"
-    );
-    let dup = insert_provider(&e, t, "ok", "laya", None)
-        .await
-        .unwrap_err();
-    assert_eq!(sqlstate(&dup).as_deref(), Some("23505"), "{dup}");
-    // binding use, voice only on tts, a model needs a provider
-    let pid = Uuid::new_v4();
-    for (use_name, provider, model, voice, ok) in [
-        ("qualify", Some(pid), Some("m1"), None, true),
-        ("tts", Some(pid), Some("m1"), Some("alloy"), true),
-        ("summarise", Some(pid), Some("m1"), None, false),
-        ("gates", Some(pid), Some("m1"), Some("alloy"), false),
-        ("generator", None, Some("m1"), None, false),
-    ] {
-        let r = sqlx::query(
-            "INSERT INTO llm_use_binding (tenant_id, \"use\", provider_id, model, voice, updated_by) \
-             VALUES ($1, $2, $3, $4, $5, 'test')",
-        )
-        .bind(t)
-        .bind(use_name)
-        .bind(provider)
-        .bind(model)
-        .bind(voice)
-        .execute(&e.owner)
-        .await;
-        match (ok, r) {
-            (true, r) => {
-                r.unwrap_or_else(|err| panic!("{use_name}: {err}"));
-            }
-            (false, Ok(_)) => panic!("{use_name}: the CHECK admitted a bad binding"),
-            (false, Err(err)) => {
-                assert_eq!(
-                    sqlstate(&err).as_deref(),
-                    Some("23514"),
-                    "{use_name}: {err}"
-                )
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn llm_tables_are_tenant_isolated() {
-    let e = common::env().await;
-    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-    insert_tenant(&e.owner, a, &format!("B3 iso A {a}")).await;
-    insert_tenant(&e.owner, b, &format!("B3 iso B {b}")).await;
-    insert_provider(&e, a, "only-a", "openai", None)
-        .await
-        .unwrap();
-    let mut tx = begin_scoped(&e.state.db, b).await.unwrap();
-    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM llm_provider")
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-    assert_eq!(seen, 0, "agent_app in tenant B sees none of A's providers");
-    let err = sqlx::query(
-        "INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, updated_by) \
-         VALUES ($1, $2, 'sneak', 'openai', 'https://x.example.com', ARRAY['m'], 'test')",
-    )
-    .bind(a)
-    .bind(Uuid::new_v4())
-    .execute(&mut *tx)
-    .await
-    .unwrap_err();
-    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
-}
-
 /// One `knowledge_store` row as the owner; the insert's result.
 async fn insert_store(
     e: &common::TestEnv,
@@ -337,134 +221,6 @@ async fn knowledge_store_checks_reject_bad_rows() {
         seen, 0,
         "agent_app in another tenant sees none of the stores"
     );
-}
-
-#[tokio::test]
-async fn slot_checks_reject_bad_rows() {
-    let e = common::env().await;
-    let t = Uuid::new_v4();
-    insert_tenant(&e.owner, t, &format!("B3 slot checks {t}")).await;
-    // a sealed key row; a plaintext one is refused
-    let key = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO provider_slot_secret (tenant_id, id, slot, key_sealed, fingerprint, created_by) \
-         VALUES ($1, $2, 'embed', 'v2:k1:abc', '0a1b2c3d', 'test')",
-    )
-    .bind(t)
-    .bind(key)
-    .execute(&e.owner)
-    .await
-    .unwrap();
-    let plain = sqlx::query(
-        "INSERT INTO provider_slot_secret (tenant_id, id, slot, key_sealed, fingerprint, created_by) \
-         VALUES ($1, $2, 'embed', 'sk-plaintext', '0a1b2c3d', 'test')",
-    )
-    .bind(t)
-    .bind(Uuid::new_v4())
-    .execute(&e.owner)
-    .await
-    .unwrap_err();
-    assert_eq!(sqlstate(&plain).as_deref(), Some("23514"), "{plain}");
-    struct Case {
-        slot: &'static str,
-        service: &'static str,
-        configured: bool,
-        kind: Option<&'static str>,
-        model: Option<&'static str>,
-        key: bool,
-        kept: bool,
-        ok: bool,
-    }
-    let unset = |slot, service| Case {
-        slot,
-        service,
-        configured: false,
-        kind: None,
-        model: None,
-        key: false,
-        kept: false,
-        ok: true,
-    };
-    let set = |slot, service, kind| Case {
-        configured: true,
-        kind: Some(kind),
-        model: Some("m"),
-        ..unset(slot, service)
-    };
-    let cases = [
-        Case {
-            key: true,
-            ..set("embed", "strata_rag", "voyage")
-        },
-        unset("ocr", "strata_ingest"),
-        // the service is the slot's
-        Case {
-            ok: false,
-            ..unset("vision", "strata_rag")
-        },
-        Case {
-            ok: false,
-            ..unset("audio", "strata_ingest")
-        },
-        // configured needs kind and model; unconfigured holds nothing
-        Case {
-            kind: None,
-            ok: false,
-            ..set("chat", "strata_rag", "x")
-        },
-        Case {
-            kind: Some("cohere"),
-            ok: false,
-            ..unset("rerank", "strata_rag")
-        },
-        // a key agent holds and a key strata keeps are exclusive
-        Case {
-            key: true,
-            kept: true,
-            ok: false,
-            ..set("transcribe", "strata_ingest", "openai_compatible")
-        },
-    ];
-    for c in cases {
-        let r = sqlx::query(
-            "INSERT INTO provider_slot (tenant_id, slot, service, configured, kind, model, secret_id, key_kept, \
-                                        updated_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'test')",
-        )
-        .bind(t)
-        .bind(c.slot)
-        .bind(c.service)
-        .bind(c.configured)
-        .bind(c.kind)
-        .bind(c.model)
-        .bind(c.key.then_some(key))
-        .bind(c.kept)
-        .execute(&e.owner)
-        .await;
-        let slot = c.slot;
-        match (c.ok, r) {
-            (true, r) => {
-                r.unwrap_or_else(|err| panic!("{slot}: {err}"));
-            }
-            (false, Ok(_)) => panic!("{slot}: the CHECK admitted a bad slot row"),
-            (false, Err(err)) => {
-                assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{slot}: {err}")
-            }
-        }
-    }
-    // a key of another tenant cannot be referenced
-    let other = Uuid::new_v4();
-    insert_tenant(&e.owner, other, &format!("B3 slot other {other}")).await;
-    let cross = sqlx::query(
-        "INSERT INTO provider_slot (tenant_id, slot, service, configured, kind, model, secret_id, updated_by) \
-         VALUES ($1, 'embed', 'strata_rag', true, 'voyage', 'm', $2, 'test')",
-    )
-    .bind(other)
-    .bind(key)
-    .execute(&e.owner)
-    .await
-    .unwrap_err();
-    assert_eq!(sqlstate(&cross).as_deref(), Some("23503"), "{cross}");
 }
 
 /// One `source` row of `tenant` as the owner; the insert's result.
@@ -717,5 +473,170 @@ async fn generation_and_model_change_checks_reject_bad_rows() {
     assert_eq!(
         seen, 0,
         "agent_app in another tenant sees none of the generations"
+    );
+}
+
+/// One `tenant_service_endpoint` row; the insert's result.
+#[allow(clippy::too_many_arguments)]
+async fn insert_endpoint(
+    e: &common::TestEnv,
+    tenant: Uuid,
+    service: &str,
+    token: Option<(&str, Option<&str>, Option<&str>)>,
+    settings: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    let (sealed, fpr, aad) = match token {
+        Some((sealed, fpr, aad)) => (Some(sealed), fpr, aad),
+        None => (None, None, None),
+    };
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint (tenant_id, service, id, provider, api_format, destination_url, \
+                                               model, token_sealed, token_fpr, token_aad, settings, updated_by) \
+         VALUES ($1, $2, $3, 'acme', 'openai_chat', 'https://api.example.com/v1', 'm', $4, $5, $6, \
+                 $7::jsonb, 'test')",
+    )
+    .bind(tenant)
+    .bind(service)
+    .bind(id)
+    .bind(sealed)
+    .bind(fpr)
+    .bind(aad)
+    .bind(settings)
+    .execute(&e.owner)
+    .await
+    .map(|_| id)
+}
+
+#[tokio::test]
+async fn tenant_service_endpoint_and_slot_state_checks_and_isolation() {
+    let e = common::env().await;
+    let (t, other) = (Uuid::new_v4(), Uuid::new_v4());
+    insert_tenant(&e.owner, t, &format!("B3 services {t}")).await;
+    insert_tenant(&e.owner, other, &format!("B3 services other {other}")).await;
+    let aad = format!("{t}:service_token:{t}");
+    let ok = insert_endpoint(
+        &e,
+        t,
+        "llm_small",
+        Some(("v2:p1:abc", Some("abcd1234"), Some(aad.as_str()))),
+        "{}",
+    )
+    .await
+    .unwrap();
+    for (service, token, settings, want) in [
+        ("not_a_service", None, "{}", "23514"),
+        ("llm_small", None, "{}", "23505"),
+        (
+            "llm_medium",
+            Some(("sk-plaintext", Some("abcd1234"), Some(aad.as_str()))),
+            "{}",
+            "23514",
+        ),
+        ("embedding", Some(("v2:p1:abc", None, None)), "{}", "23514"),
+        (
+            "reranker",
+            Some(("v2:p1:abc", Some("ABCD1234"), Some(aad.as_str()))),
+            "{}",
+            "23514",
+        ),
+        ("ocr", None, "[]", "23514"),
+    ] {
+        let err = insert_endpoint(&e, t, service, token, settings)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some(want),
+            "{service} {token:?} {settings}: {err}"
+        );
+    }
+    let bad_version = sqlx::query(
+        "UPDATE tenant_service_endpoint SET version = 0 WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(t)
+    .bind(ok)
+    .execute(&e.owner)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        sqlstate(&bad_version).as_deref(),
+        Some("23514"),
+        "{bad_version}"
+    );
+
+    // Rewritten KEK counter counts the surviving endpoint tokens.
+    let counts: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT purpose, kid, sealed FROM agent_credential_kek_counts() WHERE purpose = 'service_token'",
+    )
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(counts, vec![("service_token".into(), "p1".into(), 1)]);
+
+    // The surviving slot baseline has the same RLS/default/grants and refuses malformed rows.
+    sqlx::query(
+        "INSERT INTO tenant_service_slot_state (tenant_id, slot, pushed_version, pushed_fpr, observed_fpr, \
+                                                observed, observed_at) \
+         VALUES ($1, 'embed', 1, 'abcd1234abcd1234', 'abcd1234abcd1234', '{\"source\":\"tenant\"}'::jsonb, now())",
+    )
+    .bind(t)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    for (slot, version, sealed, aad, want) in [
+        ("audio", 1, None, None, "23514"),
+        ("chat", -1, None, None, "23514"),
+        ("chat", 0, Some("v2:p1:abc"), None, "23514"),
+    ] {
+        let err = sqlx::query(
+            "INSERT INTO tenant_service_slot_state (tenant_id, slot, pushed_version, pushed_key_sealed, \
+                                                    pushed_key_aad) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(t)
+        .bind(slot)
+        .bind(version)
+        .bind(sealed)
+        .bind(aad)
+        .execute(&e.owner)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sqlstate(&err).as_deref(),
+            Some(want),
+            "{slot} {version}: {err}"
+        );
+    }
+
+    // Tenant isolation: another tenant sees none and cannot insert into these tables.
+    let mut tx = begin_scoped(&e.state.db, other).await.unwrap();
+    let seen: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM tenant_service_endpoint), \
+                (SELECT count(*) FROM tenant_service_slot_state)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(seen, (0, 0));
+    let sneak = sqlx::query(
+        "INSERT INTO tenant_service_endpoint (tenant_id, service, id, updated_by) \
+         VALUES ($1, 'llm_small', $2, 'test')",
+    )
+    .bind(t)
+    .bind(Uuid::new_v4())
+    .execute(&mut *tx)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&sneak).as_deref(), Some("42501"), "{sneak}");
+    let sneak_state =
+        sqlx::query("INSERT INTO tenant_service_slot_state (tenant_id, slot) VALUES ($1, 'embed')")
+            .bind(t)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+    assert_eq!(
+        sqlstate(&sneak_state).as_deref(),
+        Some("42501"),
+        "{sneak_state}"
     );
 }

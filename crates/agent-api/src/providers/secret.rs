@@ -1,6 +1,7 @@
-//! Provider and source secrets (plan §0 R2): LLM provider keys, slot keys and source credentials are sealed with the
+//! Provider and source secrets (plan §0 R2): tenant service tokens and source credentials are sealed with the
 //! ProviderSecret keyring (crate::crypto::keyring, `PROVIDER_SECRET_KEYS` / `PROVIDER_SECRET_KEY_CURRENT`) into one
-//! `v2:` text column, bound to `<tenant>:<kind>:<row id>` so a value copied to another row or tenant never opens.
+//! `v2:` text column, bound to `<tenant>:<kind>:<row id>` (or the row's stored legacy scope) so a value copied to
+//! another row or tenant never opens.
 //!
 //! - Keyring unset: every seal and open is 503 `provider_secret_key_unconfigured`.
 //! - A stored value that no longer opens (unknown kid, wrong key, moved or corrupt) is 409 `secret_unreadable`;
@@ -16,9 +17,9 @@ use crate::error::{ApiError, ApiResult};
 /// What a sealed secret is; part of its AAD scope and its fingerprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKind {
-    /// `llm_provider.secret_sealed`.
+    /// Legacy LLM provider key scope, kept for backfilled `tenant_service_endpoint.token_aad` values.
     LlmKey,
-    /// `provider_slot_secret.key_sealed`.
+    /// Legacy provider-slot key scope, kept for backfilled `tenant_service_endpoint.token_aad` values.
     SlotKey,
     /// `source.credentials_sealed`.
     SourceCred,
@@ -114,14 +115,8 @@ pub fn seal(
     })
 }
 
-/// The plaintext of row `row`'s stored `sealed` value, or 409 `secret_unreadable`.
-pub fn open(
-    kr: Option<&Keyring>,
-    tenant: Uuid,
-    kind: SecretKind,
-    row: Uuid,
-    sealed: &str,
-) -> ApiResult<SecretText> {
+/// The plaintext of a stored `sealed` value opened with its exact AAD scope, or 409 `secret_unreadable`.
+pub fn open_aad(kr: Option<&Keyring>, scope: &str, sealed: &str) -> ApiResult<SecretText> {
     let kr = keyring(kr)?;
     let unreadable = || {
         ApiError::Conflict(
@@ -130,9 +125,20 @@ pub fn open(
         )
     };
     let bytes = kr
-        .open(aad(tenant, kind, row).as_bytes(), sealed)
+        .open(scope.as_bytes(), sealed)
         .map_err(|_| unreadable())?;
     String::from_utf8(bytes)
         .map(SecretText)
         .map_err(|_| unreadable())
+}
+
+/// The plaintext of row `row`'s stored `sealed` value, or 409 `secret_unreadable`.
+pub fn open(
+    kr: Option<&Keyring>,
+    tenant: Uuid,
+    kind: SecretKind,
+    row: Uuid,
+    sealed: &str,
+) -> ApiResult<SecretText> {
+    open_aad(kr, &aad(tenant, kind, row), sealed)
 }

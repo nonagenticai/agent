@@ -262,23 +262,14 @@ async fn home_attention_emits_documented_kinds_from_live_state() {
     .execute(&e.owner)
     .await
     .unwrap();
-    // llm_provider: qualify binding to a provider with no key
-    let provider = Uuid::new_v4();
+    // llm_small service row without its required token: the home attention flags the incomplete service
     sqlx::query(
-        "INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, updated_by) \
-         VALUES ($1, $2, 'P', 'openai', 'https://llm.example/v1', ARRAY['m'], 'test')",
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, updated_by) \
+         VALUES ($1, 'llm_small', $2, 'acme', 'openai_chat', 'https://llm.example/v1', 'm', 'test')",
     )
     .bind(t)
-    .bind(provider)
-    .execute(&e.owner)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO llm_use_binding (tenant_id, \"use\", provider_id, model, updated_by) \
-         VALUES ($1, 'qualify', $2, 'm', 'test')",
-    )
-    .bind(t)
-    .bind(provider)
+    .bind(Uuid::new_v4())
     .execute(&e.owner)
     .await
     .unwrap();
@@ -307,7 +298,7 @@ async fn home_attention_emits_documented_kinds_from_live_state() {
         "release_waiting",
         "readiness",
         "ingest_failed",
-        "llm_provider",
+        "llm_service",
         "agent_alert",
     ] {
         assert!(kinds.contains(k), "missing {k} in {kinds:?}: {b}");

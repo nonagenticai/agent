@@ -1,12 +1,11 @@
-//! Knowledge + providers (B3). [`secret`]: provider/source secrets sealed under the ProviderSecret keyring (plan §0
-//! R2). [`check_url`]: every tenant-entered URL (provider and slot `base_url`, source URLs) through
+//! Knowledge + providers (B3). [`secret`]: service and source secrets sealed under the ProviderSecret keyring (plan
+//! §0 R2). [`check_url`]: every tenant-entered URL (service destination and source URLs) through
 //! crate::netguard::check_url, refused with the UI's codes (`web/src/lib/api/areas/tenant.ts` `urlProblem` and its
 //! callers; plan §0 R1). Internal (D70) URLs come from config and never pass here.
 pub mod kinds;
 pub mod llm;
 pub mod secret;
 pub mod slots;
-pub mod targets;
 
 use reqwest::Url;
 use uuid::Uuid;
@@ -17,7 +16,7 @@ use crate::netguard::{self, Policy};
 /// Which field a tenant-entered URL fills: the refusal codes differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlField {
-    /// An LLM provider's or a provider slot's `base_url`: 422 `invalid_base_url` / `invalid_target`.
+    /// A tenant service endpoint's destination URL: 422 `invalid_base_url` / `invalid_target`.
     BaseUrl,
     /// A knowledge source's URL: 422 `invalid_source` / `address_refused`.
     Source,

@@ -213,7 +213,7 @@ export function nextStep(e: AuditEvent): { text: string; href: string; link: str
 			};
 		case 'provision.failed':
 			return {
-				text: 'Look at the failing step on the overview; fix its input (usually a provider slot) and retry it.',
+				text: 'Look at the failing step on the overview; fix its input (usually a service) and retry it.',
 				href: '/admin',
 				link: 'Tenant overview',
 			};
@@ -255,6 +255,7 @@ export function objectLink(e: AuditEvent): { href: string; label: string } {
 		case 'tenant':
 		case 'provision':
 			return { href: '/admin', label: 'Tenant overview' };
+		case 'service_endpoint':
 		case 'llm_provider':
 		case 'llm_use':
 		case 'provider_slot':

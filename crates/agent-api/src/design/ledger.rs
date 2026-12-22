@@ -9,7 +9,10 @@ use uuid::Uuid;
 
 use super::read::{live_uncovered, same, value};
 use super::snapshot::ref_of;
-use super::{DesignOf, DraftRef, JobRef, Place, Registry, Snap, snap_from_json, snap_to_json};
+use super::{
+    DesignOf, DraftRef, JobRef, Place, Registry, Snap, is_retired_kind, snap_from_json,
+    snap_to_json,
+};
 use crate::error::ApiResult;
 
 /// `draft_ledger.label` holds at most this many characters (CHECK `draft_ledger_label_check`); a longer label is
@@ -85,7 +88,9 @@ pub async fn find(c: &mut PgConnection, job: &JobRef, key: &str) -> ApiResult<Op
     .bind(key)
     .fetch_optional(&mut *c)
     .await?;
-    row.map(Stored::row).transpose()
+    row.filter(|r| !is_retired_kind(&r.kind))
+        .map(Stored::row)
+        .transpose()
 }
 
 /// The job's ledger rows, least recently written first (fixture `ledgerOf`).
@@ -96,7 +101,10 @@ pub async fn of_job(c: &mut PgConnection, job: &JobRef) -> ApiResult<Vec<LedgerR
     .bind(job.id)
     .fetch_all(&mut *c)
     .await?;
-    rows.into_iter().map(Stored::row).collect()
+    rows.into_iter()
+        .filter(|r| !is_retired_kind(&r.kind))
+        .map(Stored::row)
+        .collect()
 }
 
 /// Does an approved (cut, not yet applied) release of the job bundle `key`? (fixture `bundledIn`, controller ruling
@@ -106,7 +114,8 @@ pub async fn bundled_in_approved(c: &mut PgConnection, job: &JobRef, key: &str) 
         "SELECT EXISTS (SELECT 1 FROM release_bundled_draft b \
                           JOIN job_release r ON r.tenant_id = b.tenant_id AND r.job_id = b.job_id \
                                             AND r.release_id = b.release_id \
-                         WHERE b.job_id = $1 AND b.key = $2 AND r.state = 'approved')",
+                         WHERE b.job_id = $1 AND b.key = $2 AND r.state = 'approved' \
+                           AND b.kind NOT IN ('llm_use', 'provider_slot'))",
     )
     .bind(job.id)
     .bind(key)
@@ -126,6 +135,7 @@ pub async fn approved_cuts(
            JOIN job_release r ON r.tenant_id = b.tenant_id AND r.job_id = b.job_id \
                              AND r.release_id = b.release_id \
           WHERE b.job_id = $1 AND b.key = $2 AND r.state = 'approved' \
+            AND b.kind NOT IN ('llm_use', 'provider_slot') \
           ORDER BY r.approved_at, r.release_id",
     )
     .bind(job.id)

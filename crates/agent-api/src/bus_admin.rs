@@ -956,11 +956,13 @@ pub async fn fleet_at(
     .await?
     .flatten();
     let rev = crate::design::draft_rev(&mut *c, job).await?;
-    let unpublished: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
-            .bind(job.id)
-            .fetch_one(&mut *c)
-            .await?;
+    let unpublished: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft_ledger WHERE job_id = $1 \
+            AND kind NOT IN ('llm_use', 'provider_slot')",
+    )
+    .bind(job.id)
+    .fetch_one(&mut *c)
+    .await?;
     // `releaseStatus.approved_waiting` (release::summary::status): the newest approved cut (withdrawn rows ignored)
     let newest: Option<String> = sqlx::query_scalar(
         "SELECT release_id FROM job_release WHERE job_id = $1 AND state = 'approved' \

@@ -24,15 +24,24 @@ fn strata_holds(fake: &StrataFake, tenant: Uuid, remote_model: &str) {
     );
 }
 
-/// agent pushed `embed` = `model` at version 1.
+/// agent registered the tenant's `embedding` service with `model` (the expected state the reconciler compares
+/// against strata's live provider view).
 async fn pushed(e: &TestEnv, tenant: Uuid, model: &str) {
-    let fpr = slots::remote_fpr(Some(&cap(model)));
     sqlx::query(
-        "INSERT INTO provider_slot_remote (tenant_id, slot, pushed_version, pushed_fpr, pushed_at, observed_fpr, observed_at) \
-         VALUES ($1, 'embed', 1, $2, now(), $2, now())",
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, \
+             token_sealed, token_fpr, token_aad, updated_by) \
+         VALUES ($1, 'embedding', $2, 'openai_compatible', 'openai_embeddings', \
+                 'https://llm.example/v1', $3, 'v2:p1:AAAA', 'abcd1234', \
+                 $1::text || ':service_token:' || $2::text, 'test') \
+         ON CONFLICT (tenant_id, service) DO UPDATE \
+            SET destination_url = EXCLUDED.destination_url, model = EXCLUDED.model, \
+                token_sealed = EXCLUDED.token_sealed, token_fpr = EXCLUDED.token_fpr, \
+                token_aad = EXCLUDED.token_aad, updated_at = clock_timestamp()",
     )
     .bind(tenant)
-    .bind(fpr)
+    .bind(Uuid::new_v4())
+    .bind(model)
     .execute(&e.owner)
     .await
     .unwrap();
@@ -93,18 +102,15 @@ async fn reconciler_records_drift_and_writes_nothing_remote() {
         json!(slots::remote_fpr(Some(&cap("mistral-embed"))))
     );
     assert_eq!(drift(&e, t, "strata_ingest").await, None);
-    // the slot list sees the same observation
-    let observed: Option<String> = sqlx::query_scalar(
-        "SELECT observed_fpr FROM provider_slot_remote WHERE tenant_id = $1 AND slot = 'embed'",
+    // the reconciler compares against the service registry and does not mutate it
+    let model: String = sqlx::query_scalar(
+        "SELECT model FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = 'embedding'",
     )
     .bind(t)
     .fetch_one(&e.owner)
     .await
     .unwrap();
-    assert_eq!(
-        observed,
-        Some(slots::remote_fpr(Some(&cap("mistral-embed"))))
-    );
+    assert_eq!(model, "bge-m3", "the tenant registration is untouched");
     // read-only remotely, and nothing queued
     assert!(fake.rag_requests().iter().any(|q| q.method == "GET"));
     assert_eq!(writes(&fake), Vec::<String>::new());

@@ -35,11 +35,12 @@ pub use snapshot::{DesignRow, Snapshot, ensure_baseline, take_snapshot};
 pub use target::DesignTarget;
 pub use track::{DraftWrite, Label, Tracked, draft_rev, track, track_tenant};
 
-/// Every ledger kind (spec B2 §2.5): the 24 of the fixture `TARGETS` (`web/src/lib/fixtures/ledger.ts`) plus
-/// `embedding_pin` (D83), `gate_setting`, `role_setting` (B5 T8a/T11a) and `tenant_calendar` (B4 T16a), which their
-/// owning plans add to the fixture. 17 job snapshot kinds + 3 = 20 job kinds, 5 tenant kinds, 3 projections; then A2/A3 `tool_policy`,
-/// `iam_attachment` and `job_operation` (0246, a tenant's own tools on its job).
-pub const KINDS: [&str; 31] = [
+/// Every ledger kind (spec B2 §2.5): the fixture kinds plus `embedding_pin` (D83), `gate_setting`, `role_setting`
+/// (B5 T8a/T11a) and `tenant_calendar` (B4 T16a), which their owning plans add to the fixture. The legacy
+/// provider/slot design kinds were removed with the legacy tables (issue #198); services are tenant rows, not
+/// design drafts. A2/A3 add `tool_policy`, `iam_attachment` and `job_operation`
+/// (0246, a tenant's own tools on its job).
+pub const KINDS: [&str; 29] = [
     "languages",
     "setting",
     "overlay",
@@ -60,8 +61,6 @@ pub const KINDS: [&str; 31] = [
     "embedding_pin",
     "gate_setting",
     "role_setting",
-    "llm_use",
-    "provider_slot",
     "mapping_override",
     "tenant_template",
     "tenant_calendar",
@@ -79,6 +78,16 @@ pub const KINDS: [&str; 31] = [
 /// `role_setting`, and B8 T7 the last one, `activity`: nothing is pending any more.
 pub const PENDING: &[&str] = &[];
 
+/// Design kinds retired by the tenant-services contract drop (issue #198). Immutable historical
+/// snapshots/baselines and any leftover history rows may still carry them; read paths skip them tolerantly
+/// rather than asking the registry for a target that no longer exists.
+pub const RETIRED_KINDS: [&str; 2] = ["llm_use", "provider_slot"];
+
+/// Whether `kind` is a retired design kind kept only in historical rows.
+pub fn is_retired_kind(kind: &str) -> bool {
+    RETIRED_KINDS.contains(&kind)
+}
+
 /// The production registry (`AppState.design`, built in `state::build`). Each plan adds one line here,
 /// `crate::<module>::targets::register(&mut r, ..);`, and moves its kinds out of [`PENDING`]. `compiler` is the
 /// template compiler of `AppState.compiler`, for targets whose places come from the draft-compiled bundle (B2
@@ -88,7 +97,6 @@ pub fn registry(compiler: Arc<dyn TemplateCompiler>) -> Registry {
     r.set_compiler(compiler.clone());
     crate::release::targets::register(&mut r, compiler);
     crate::connectors::places::register(&mut r);
-    crate::providers::targets::register(&mut r);
     crate::knowledge::kinds::register(&mut r);
     crate::knowledge::targets::register(&mut r);
     crate::handover::policy::register(&mut r);
@@ -119,8 +127,7 @@ pub struct Place<'a> {
     pub job: Option<&'a JobRef>,
 }
 
-/// A ledger kind's scope. `Tenant` = the D69 tenant-wide kinds (llm_use, provider_slot, mapping_override,
-/// tenant_template, tenant_calendar).
+/// A ledger kind's scope. `Tenant` = the D69 tenant-wide kinds (mapping_override, tenant_template, tenant_calendar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Job,

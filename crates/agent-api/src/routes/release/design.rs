@@ -71,6 +71,9 @@ async fn design_state(
     };
     let mut values = Vec::with_capacity(rows.len());
     for r in &rows {
+        if design::is_retired_kind(&r.kind) {
+            continue;
+        }
         let t = reg.target(&r.kind)?;
         values.push(json!({
             "key": r.key,

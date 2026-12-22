@@ -259,31 +259,16 @@ pub async fn stranded(c: &mut PgConnection) -> ApiResult<Vec<Generation>> {
     .await?)
 }
 
-/// One working `provider_slot` row, as a generation reads it.
-#[derive(sqlx::FromRow)]
-struct SlotModel {
-    slot: String,
-    configured: bool,
-    model: Option<String>,
-    version: i32,
-}
-
-/// The tenant's current model set (its working slot rows; a slot not configured runs the deployment default) and
-/// the matching `provider_ref` (`{<slot>: {source, slot_version}}`).
+/// The tenant's current model set from its `tenant_service_endpoint` registrations (a slot without a service row
+/// runs the deployment default) and the matching `provider_ref` (`{<slot>: {source, slot_version}}`).
 pub async fn tenant_models(c: &mut PgConnection, tenant: Uuid) -> ApiResult<(ModelSet, Value)> {
-    let rows: Vec<SlotModel> = sqlx::query_as(
-        "SELECT slot, configured, model, version FROM provider_slot WHERE tenant_id = $1",
-    )
-    .bind(tenant)
-    .fetch_all(&mut *c)
-    .await?;
+    let rows = crate::services::rows(&mut *c, tenant).await?;
     let mut set = ModelSet::default();
     let mut refs = Map::new();
     for slot in Slot::ALL {
         let row = rows
             .iter()
-            // a slot reset to the deployment default (0057) is configured without a model
-            .find(|r| r.slot == slot.as_str() && r.configured && r.model.is_some());
+            .find(|r| r.service == slot.service_key() && r.model.is_some());
         let entry = match row {
             Some(r) => {
                 set = set.with(slot, r.model.as_deref());
@@ -296,7 +281,7 @@ pub async fn tenant_models(c: &mut PgConnection, tenant: Uuid) -> ApiResult<(Mod
     Ok((set, Value::Object(refs)))
 }
 
-/// One `provider_slot_remote` row, as [`effective_models`] reads it.
+/// One `tenant_service_slot_state` row, as [`effective_models`] reads it.
 #[derive(sqlx::FromRow)]
 struct RemoteModel {
     slot: String,
@@ -304,14 +289,14 @@ struct RemoteModel {
     observed: Option<Value>,
 }
 
-/// What strata's tenant row actually runs (review I3), from what agent last observed or pushed
-/// (`provider_slot_remote.observed`: every push records strata's answer, every slots read refreshes it): a slot whose
-/// observed source is `tenant` runs that registration's model; anything else (`default`, `unconfigured`, never
-/// observed, an embed push withheld) runs the deployment default (`None`). Never the draft: a saved but unpublished
-/// model is not what strata embeds with. With the matching `provider_ref` (`{source, slot_version}`).
+/// What strata's tenant row actually runs (review I3), from the surviving push/observation state
+/// (`tenant_service_slot_state.observed`: every push records strata's answer, the reconciler refreshes it): a slot
+/// whose observed source is `tenant` runs that registration's model; anything else (`default`, `unconfigured`, never
+/// observed, an embed push withheld) runs the deployment default (`None`). Never the desired draft: a saved but
+/// un-pushed model is not what strata embeds with. With the matching `provider_ref` (`{source, slot_version}`).
 pub async fn effective_models(c: &mut PgConnection, tenant: Uuid) -> ApiResult<(ModelSet, Value)> {
     let rows: Vec<RemoteModel> = sqlx::query_as(
-        "SELECT slot, pushed_version, observed FROM provider_slot_remote WHERE tenant_id = $1",
+        "SELECT slot, pushed_version, observed FROM tenant_service_slot_state WHERE tenant_id = $1",
     )
     .bind(tenant)
     .fetch_all(&mut *c)

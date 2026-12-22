@@ -1,5 +1,5 @@
 //! The tenant holiday calendar (F-14, B4 T16a): B2 ledger kind `tenant_calendar`, one place per tenant (ref `{}`,
-//! key `tenant-calendar`), working row `tenant_calendar` (0066). A tenant-scope kind (D69, like `llm_use`): one draft
+//! key `tenant-calendar`), working row `tenant_calendar` (0066). A tenant-scope kind (D69): one draft
 //! row for every job of the tenant, recorded in each job's draft by `design::track_tenant`; each job's Production
 //! gets it when that job publishes. One line in `design::registry()` ([`register`]).
 //!

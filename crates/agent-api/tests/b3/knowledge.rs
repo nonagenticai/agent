@@ -1525,32 +1525,17 @@ async fn pack_only_set_with_its_only_pack_unreadable_answers_empty() {
 #[tokio::test]
 async fn models_card_reads_working_embed_rerank_with_dims() {
     let w = world().await;
-    for (slot, configured, kind, model, base, version) in [
-        (
-            "embed",
-            true,
-            Some("openai_compatible"),
-            Some("text-embedding-3-small"),
-            Some("https://api.example.com/v1"),
-            3,
-        ),
-        ("rerank", false, None, None, None, 1),
-    ] {
-        sqlx::query(
-            "INSERT INTO provider_slot (tenant_id, slot, service, configured, kind, base_url, model, version, updated_by) \
-             VALUES ($1, $2, 'strata_rag', $3, $4, $5, $6, $7, 'test')",
-        )
-        .bind(w.tenant)
-        .bind(slot)
-        .bind(configured)
-        .bind(kind)
-        .bind(base)
-        .bind(model)
-        .bind(version)
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
-    }
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, updated_by) \
+         VALUES ($1, 'embedding', $2, 'openai_compatible', 'openai_embeddings', \
+                 'https://api.example.com/v1', 'text-embedding-3-small', 'test')",
+    )
+    .bind(w.tenant)
+    .bind(Uuid::new_v4())
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
     lock(&w.fake.rag).tenant_providers.insert(
         w.tenant,
         json!({"embed": {"source": "tenant", "model": "text-embedding-3-small", "dims": 1536},
@@ -1577,7 +1562,7 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
     assert_eq!(em["base_url"], "https://api.example.com/v1");
     assert_eq!(
         (em["version"].as_i64(), em["internal"].as_bool()),
-        (Some(3), Some(false))
+        (Some(1), Some(false))
     );
     assert_eq!(em["dimensions"], 1536);
     let rr = &b["reranker"];
@@ -1588,7 +1573,7 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
     );
     assert_eq!(
         (rr["version"].as_i64(), rr["candidates"].as_i64()),
-        (Some(1), Some(8))
+        (Some(0), Some(8))
     );
     assert_eq!(
         b["chunking"],
@@ -1626,7 +1611,7 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
             Some("BAAI/bge-reranker-v2-m3"),
             Some(true),
             Some(false),
-            Some(1)
+            Some(0)
         ),
         "{rr}"
     );

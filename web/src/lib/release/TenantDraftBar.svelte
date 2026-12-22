@@ -12,7 +12,7 @@
 		only,
 		label,
 	}: {
-		/** Ledger kinds this page edits (`llm_use`, `provider_slot`, `mapping_override`, `tenant_template`). */
+		/** Ledger kinds this page edits (`mapping_override`, `tenant_template`). */
 		kinds: string[];
 		/** Change it after a save to re-read the diff. */
 		tick?: unknown;

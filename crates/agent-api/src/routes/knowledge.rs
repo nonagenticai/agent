@@ -26,8 +26,8 @@
 //!   kind's leaf set in the job's draft instead (`knowledge::kinds::search`, `leaf_ids`, no root and so never
 //!   `root_required`; `degraded` lists the pack pins it ran without); naming only some of the three is 422
 //!   `invalid_query`.
-//! - `GET /api/knowledge/models` (member) → `RetrievalModels`: the working `embed` / `rerank` slots (`provider_slot`,
-//!   T4), strata's `dims`, and the pinned chunking / query defaults (G6).
+//! - `GET /api/knowledge/models` (member) → `RetrievalModels`: the tenant's `embedding` / `reranker` service
+//!   registrations (`tenant_service_endpoint`), strata's `dims`, and the pinned chunking / query defaults (G6).
 //! - `POST /api/knowledge/stores/{id}/upload` (knowledge_manager, multipart: `file` parts + optional `language`) →
 //!   the first created `IngestJob` (T6, plan §5.2 `uploadToStore`): one strata_ingest job per file with
 //!   `source_id = upload:<id>` and the upload's language (given, else the tenant's first job's first language), all
@@ -974,23 +974,15 @@ async fn kind_query(
 // ---------------------------------------------------------------------------------------------------------------
 // Model card
 
-/// A working `provider_slot` row (T4, 0051).
-#[derive(sqlx::FromRow)]
-struct SlotRow {
-    slot: String,
-    configured: bool,
-    kind: Option<String>,
-    base_url: Option<String>,
-    model: Option<String>,
-    region: Option<String>,
-    version: i32,
-}
-
-/// One `ModelBinding`: the internal tenant (D70) runs on mlx_api with strata's own model; every other tenant on its
-/// working slot, or, while it registers none of its own (no row, not configured, or reset to the deployment default),
-/// on the platform model strata serves it (`source: "default"`, the tenant's knowledge under its own licence).
-/// `platform` = the model is the platform's, not a provider of the tenant's.
-fn binding(slot: &str, internal: bool, rows: &[SlotRow], remote: &Value) -> Value {
+/// One `ModelBinding`: the tenant's `embedding` / `reranker` registration when configured, otherwise the platform
+/// model strata reports (`source: "default"`). `platform` = the model is the platform's, not a provider of the
+/// tenant's.
+fn binding(
+    slot: &str,
+    internal: bool,
+    rows: &[crate::services::EndpointRow],
+    remote: &Value,
+) -> Value {
     if internal {
         return json!({
             "slot": slot, "configured": true, "kind": "mlx_api",
@@ -998,22 +990,31 @@ fn binding(slot: &str, internal: bool, rows: &[SlotRow], remote: &Value) -> Valu
             "version": 0, "internal": true, "platform": true,
         });
     }
-    let row = rows.iter().find(|r| r.slot == slot);
-    match row {
-        Some(r) if r.configured && r.model.is_some() => json!({
-            "slot": slot, "configured": true, "kind": r.kind, "model": r.model,
-            "base_url": r.base_url, "region": r.region, "version": r.version,
-            "internal": r.kind.as_deref().is_some_and(|k| matches!(k, "mlx_api" | "pgx_vllm")),
-            "platform": false,
-        }),
-        r if remote[slot]["source"] == "default" => json!({
+    let key = if slot == "embed" {
+        "embedding"
+    } else {
+        "reranker"
+    };
+    let row = rows.iter().find(|r| r.service == key);
+    match row.filter(|r| r.destination_url.is_some() && r.model.is_some()) {
+        Some(r) => {
+            let kind = crate::providers::kinds::Slot::for_service(key)
+                .map(|s| crate::providers::slots::kind_for_slot(s, r.provider.as_deref()))
+                .unwrap_or("openai_compatible");
+            json!({
+                "slot": slot, "configured": true, "kind": kind, "model": r.model,
+                "base_url": r.destination_url, "region": null, "version": r.version,
+                "internal": false, "platform": false,
+            })
+        }
+        None if remote[slot]["source"] == "default" => json!({
             "slot": slot, "configured": true, "kind": null, "model": remote[slot]["model"].as_str(),
-            "base_url": null, "region": null, "version": r.map_or(0, |r| r.version),
+            "base_url": null, "region": null, "version": 0,
             "internal": false, "platform": true,
         }),
-        r => json!({
+        None => json!({
             "slot": slot, "configured": false, "kind": null, "model": null, "base_url": null,
-            "region": null, "version": r.map_or(0, |r| r.version), "internal": false, "platform": false,
+            "region": null, "version": 0, "internal": false, "platform": false,
         }),
     }
 }
@@ -1022,12 +1023,7 @@ fn binding(slot: &str, internal: bool, rows: &[SlotRow], remote: &Value) -> Valu
 async fn models(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
     let internal = false;
-    let rows: Vec<SlotRow> = sqlx::query_as(
-        "SELECT slot, configured, kind, base_url, model, region, version FROM provider_slot \
-          WHERE slot IN ('embed', 'rerank')",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+    let rows = crate::services::rows(&mut tx, t.tenant).await?;
     let plane = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
         .await
         .ok();

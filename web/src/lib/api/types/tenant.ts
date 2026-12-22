@@ -111,7 +111,7 @@ export type AttentionKind =
 	| 'template_newer'
 	| 'ingest_failed'
 	| 'agent_alert'
-	| 'llm_provider'
+	| 'llm_service'
 	| 'invite'
 	// the per-agent items (`readmodel::job_attention`, `GET /api/inbox`)
 	| 'dependency_down'

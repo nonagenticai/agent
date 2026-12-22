@@ -82,9 +82,10 @@ impl Release {
 const COLUMNS: &str = "r.tenant_id, r.release_id, r.hash, r.bundle_hash, r.bundle, r.selection, r.pins, \
      r.provenance, r.requires, r.causes, r.state, r.approved_by, r.approved_at, r.released_by, r.released_at, \
      r.applied_by, r.last_applied_at, r.readiness, r.snapshot_kinds, r.rollbacks_seen, \
-     (SELECT count(*) FROM release_snapshot s WHERE s.job_id = r.job_id AND s.release_id = r.release_id) AS places, \
-     (SELECT count(*) FROM release_bundled_draft b WHERE b.job_id = r.job_id AND b.release_id = r.release_id) \
-        AS drafts";
+     (SELECT count(*) FROM release_snapshot s WHERE s.job_id = r.job_id AND s.release_id = r.release_id \
+        AND s.kind NOT IN ('llm_use', 'provider_slot')) AS places, \
+     (SELECT count(*) FROM release_bundled_draft b WHERE b.job_id = r.job_id AND b.release_id = r.release_id \
+        AND b.kind NOT IN ('llm_use', 'provider_slot')) AS drafts";
 
 fn internal(what: String) -> ApiError {
     ApiError::Internal(anyhow::anyhow!(what))
@@ -452,7 +453,8 @@ pub async fn detail(
     provenance.insert("pins".to_string(), r.pins.clone());
     let bundled = sqlx::query_as::<_, BundledRow>(
         "SELECT ledger_id, key, kind, ref AS place_ref, area, page, label, at, by_sub \
-           FROM release_bundled_draft WHERE job_id = $1 AND release_id = $2 ORDER BY at, ledger_id",
+           FROM release_bundled_draft WHERE job_id = $1 AND release_id = $2 \
+             AND kind NOT IN ('llm_use', 'provider_slot') ORDER BY at, ledger_id",
     )
     .bind(job.id)
     .bind(id)
@@ -650,11 +652,13 @@ pub async fn status_with_draft(
             }))
         })
         .collect();
-    let draft_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
-            .bind(job.id)
-            .fetch_one(&mut *c)
-            .await?;
+    let draft_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft_ledger WHERE job_id = $1 \
+            AND kind NOT IN ('llm_use', 'provider_slot')",
+    )
+    .bind(job.id)
+    .fetch_one(&mut *c)
+    .await?;
     // An async cut in flight (migration 0259): the release page resumes polling it after a reload.
     let cut: Option<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id', id, 'state', state, 'phase', phase, 'created_at', created_at) \
@@ -704,6 +708,9 @@ pub async fn release_design(
     let bases = ViewBases::of_bundle(&r.bundle);
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
+        if design::is_retired_kind(&row.kind) {
+            continue;
+        }
         let text = view_text(reg.target(&row.kind)?, &row.snap, &row.r#ref, &bases);
         values.push(json!({
             "key": row.key,

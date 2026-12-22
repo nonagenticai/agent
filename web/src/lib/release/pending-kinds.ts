@@ -21,8 +21,6 @@ const AREA_OF_KIND: Record<string, string> = {
 	activity: 'operations',
 	handover_policy: 'handover',
 	role_setting: 'roles',
-	llm_use: 'providers',
-	provider_slot: 'providers',
 	mapping_override: 'connectors',
 	tenant_template: 'connectors',
 	tenant_calendar: 'calendar',

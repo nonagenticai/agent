@@ -170,6 +170,7 @@ mod tests {
     fn families_and_prefixes() {
         assert_eq!(tenant_family("user.invite"), "access");
         assert_eq!(tenant_family("tenant.switch"), "access");
+        assert_eq!(tenant_family("provider.update"), "connections");
         assert_eq!(tenant_family("provider_slot.save"), "connections");
         assert_eq!(tenant_family("provision.failed"), "platform");
         assert_eq!(tenant_family("license.revoke"), "platform");

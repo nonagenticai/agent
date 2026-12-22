@@ -1,14 +1,14 @@
 //! The hourly provisioning reconciler (P4 T8, spec 06 §4.6; interim for W5 A2 versioned connections, G2): per active
 //! customer tenant and strata target, read what strata holds (`GET /api/tenant/providers`,
-//! crate::providers::slots::fetch_remote), record it as the slot observation (`provider_slot_remote`, the same write
-//! the slot list does) and set `provision_state.drift` to the slots that moved outside this app, or NULL when every
-//! slot matches what agent pushed. It NEVER writes to strata: a drift is shown (Integrations panel, slot views) and
-//! adopted or overwritten only by a person (06 §4.6, "never overwritten").
+//! crate::providers::slots::fetch_remote), keep its observed snapshot in `tenant_service_slot_state` and compare it
+//! with the tenant's `tenant_service_endpoint` registration, setting `provision_state.drift` to the slots that moved
+//! outside this app, or NULL when every slot matches. It NEVER writes to strata: a drift is shown (Integrations panel,
+//! slot views) and adopted or overwritten only by a person (06 §4.6, "never overwritten").
 //!
-//! - A slot version here is the B3 fingerprint ([`slots::remote_fpr`]): `ours` = what agent last pushed, `remote` =
-//!   what strata reports now; `local_version` = `pushed_version`, `remote_version` = `pushed_version + 1` (synthetic
-//!   until A2 carries real versions, the same rule as the slot view's drift). `detected_at` = when strata's
-//!   fingerprint last changed.
+//! - A slot version here is the B3 fingerprint ([`slots::remote_fpr`]): `ours` = the fingerprint expected from
+//!   `tenant_service_endpoint`, `remote` = what strata reports now; `local_version` = 1, `remote_version` = 2
+//!   (synthetic until A2 carries real versions, the same rule as the slot view's drift). `detected_at` = when
+//!   strata's fingerprint last changed (kept from the previous pass's drift array for the same remote fingerprint).
 //! - Skipped: suspended and archived tenants (`agent_list_tenants()` status), platform-owned tenants (their slots
 //!   are the platform's, D70), and any target strata did not answer for (no URL, no token pair, unreachable): its
 //!   drift is left as it was.
@@ -27,6 +27,7 @@ use crate::error::ApiResult;
 use crate::platform_db::begin_platform;
 use crate::providers::kinds::Slot;
 use crate::providers::{llm, slots};
+use crate::services;
 use crate::state::AppState;
 use crate::strata::Service;
 use crate::tenancy::begin_scoped;
@@ -53,23 +54,45 @@ pub struct ReconcileReport {
     pub failed: usize,
 }
 
-/// The `provision_state.drift` entries of `service`'s slots (web `ProvisionDrift[]`), from the recorded observations.
-async fn drift_of(c: &mut PgConnection, tenant: Uuid, service: Service) -> ApiResult<Vec<Value>> {
+/// The `provision_state.drift` entries of `service`'s slots, comparing strata's view with the tenant's
+/// `tenant_service_endpoint` registrations. Previous drift entries are reused to keep `detected_at` and the
+/// synthetic version stable across passes.
+async fn drift_of(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    service: Service,
+    view: &Value,
+    previous: &[Value],
+) -> ApiResult<Vec<Value>> {
+    let rows = services::rows(&mut *c, tenant).await?;
+    let now = chrono::Utc::now();
     let mut out = Vec::new();
     for slot in Slot::of(service) {
-        let Some(r) = slots::remote(&mut *c, tenant, slot).await? else {
+        let row = rows.iter().find(|r| r.service == slot.service_key());
+        let expected = slots::expected_cap(slot, row);
+        let ours = slots::remote_fpr(Some(&expected));
+        let remote = slots::remote_fpr(view.get(slot.as_str()));
+        if ours == remote {
             continue;
-        };
-        if r.drifted() {
-            out.push(json!({
-                "slot": slot.as_str(),
-                "local_version": r.pushed_version,
-                "remote_version": r.pushed_version + 1,
-                "detected_at": r.observed_at,
-                "ours": r.pushed_fpr,
-                "remote": r.observed_fpr,
-            }));
         }
+        let prev = previous.iter().find(|e| {
+            e["slot"].as_str() == Some(slot.as_str())
+                && e["remote"].as_str() == Some(remote.as_str())
+        });
+        let local_version = prev.and_then(|e| e["local_version"].as_i64()).unwrap_or(1);
+        let remote_version = prev.and_then(|e| e["remote_version"].as_i64()).unwrap_or(2);
+        let detected_at = prev
+            .and_then(|e| e.get("detected_at"))
+            .cloned()
+            .unwrap_or_else(|| json!(now));
+        out.push(json!({
+            "slot": slot.as_str(),
+            "local_version": local_version,
+            "remote_version": remote_version,
+            "detected_at": detected_at,
+            "ours": ours,
+            "remote": remote,
+        }));
     }
     Ok(out)
 }
@@ -85,8 +108,21 @@ async fn reconcile_target(
     for slot in Slot::of(service) {
         slots::record_observed(&mut *c, tenant, slot, view.get(slot.as_str())).await?;
     }
-    let drift = drift_of(&mut *c, tenant, service).await?;
     let target = service.target().as_str();
+    let previous: Option<Value> = sqlx::query_scalar::<_, Option<Value>>(
+        "SELECT drift FROM provision_state WHERE tenant_id = $1 AND target = $2",
+    )
+    .bind(tenant)
+    .bind(target)
+    .fetch_optional(&mut *c)
+    .await?
+    .flatten();
+    let previous_list: Vec<Value> = previous
+        .as_ref()
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let drift = drift_of(&mut *c, tenant, service, view, &previous_list).await?;
     if drift.is_empty() {
         let cleared = sqlx::query(
             "UPDATE provision_state SET drift = NULL, updated_at = now() \

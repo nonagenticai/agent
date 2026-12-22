@@ -199,6 +199,7 @@ struct StoredRow {
 fn rows_of(stored: Vec<StoredRow>) -> ApiResult<Vec<DesignRow>> {
     stored
         .into_iter()
+        .filter(|s| !super::is_retired_kind(&s.kind))
         .map(|s| -> ApiResult<DesignRow> {
             Ok(DesignRow {
                 key: s.key,

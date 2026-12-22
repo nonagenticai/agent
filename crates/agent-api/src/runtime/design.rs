@@ -1,7 +1,7 @@
 //! How the runtime reads a job's design (B4 T4, plan "How the runtime reads the design").
 //!
 //! - [`RuntimeDesign::load`] reads, through B2's `design::read::values_of_kind`, only the kinds the runtime needs
-//!   ([`KINDS`]: `rule_values`, `llm_use`, `setting`, `languages`, and `overlay` for the tenant's prompt refinements,
+//!   ([`KINDS`]: `rule_values`, `setting`, `languages`, and `overlay` for the tenant's prompt refinements,
 //!   KH T5; the `selection` through `design::read::selection`), as
 //!   `DesignOf::Live` (prod: the current release's snapshot, or the baseline of a job never released) or
 //!   `DesignOf::Draft` (test: the working rows at `jobs.draft_rev`). It never reads the ledger. The operation
@@ -51,9 +51,8 @@ use crate::release::targets::BASE_SETTING_KEYS;
 
 /// The design kinds the runtime reads through `values_of_kind` (B4's four, then B5's job-design kinds and B2's
 /// `overlay`, read by `crate::job_design::runtime::read`).
-pub const KINDS: [&str; 16] = [
+pub const KINDS: [&str; 15] = [
     "rule_values",
-    "llm_use",
     "setting",
     "languages",
     "entity",
@@ -108,8 +107,6 @@ pub struct RuntimeDesign {
     pub rule_values: Vec<DesignRow>,
     /// Platform definitions at the pinned release plus tenant definitions from this design's overlay snapshot.
     pub rules: Vec<crate::release::bundle::RuleSlot>,
-    /// The tenant-wide `llm_use` places (D69) as the job's design holds them.
-    pub llm_use: Vec<DesignRow>,
     /// `jobs.pins`: the template stack the job runs.
     pub pins: Vec<TemplatePin>,
     pub selection: Selection,
@@ -222,7 +219,6 @@ impl RuntimeDesign {
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
             .unwrap_or_default();
         let rule_values = values_of_kind(&mut *c, reg, job, of, "rule_values").await?;
-        let llm_use = values_of_kind(&mut *c, reg, job, of, "llm_use").await?;
         let refinements = refinements_of(&values_of_kind(&mut *c, reg, job, of, "overlay").await?);
         // No stored selection reads as the empty one. It never compiles as base only, with or without a `job/` pin
         // (a template projected from an `industry_dept` head has none): `compile_pinned` is the job-context compile,
@@ -363,7 +359,6 @@ impl RuntimeDesign {
             refinements,
             rule_values,
             rules,
-            llm_use,
             pins,
             selection,
             spaces,
@@ -398,7 +393,6 @@ impl RuntimeDesign {
             refinements: Vec::new(),
             rule_values: Vec::new(),
             rules: Vec::new(),
-            llm_use: Vec::new(),
             pins: Vec::new(),
             selection: Selection::default(),
             spaces: SpaceCatalog::default(),
