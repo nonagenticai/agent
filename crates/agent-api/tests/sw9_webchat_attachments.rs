@@ -611,6 +611,33 @@ async fn an_agent_attachment_uploaded_on_the_bundle_bearer_downloads_through_web
     assert_eq!(s, StatusCode::OK);
     assert_eq!(bytes, accepted.bytes);
 
+    // A row uploaded through the normal store `put` path (the standalone stored licence subject) still downloads
+    // while the minter is active: the minted bearer answers 404 first, then the stored-licence fallback serves it.
+    let legacy_accepted = validate::accept(&png(), "legacy.png").unwrap();
+    let (s, _, b) = upload_as(&c, &conv_id, &session, "legacy.png", &png()).await;
+    assert_eq!(s, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
+    let legacy_id = json_of(&b)["id"].as_str().unwrap().to_string();
+    let legacy_artifact: Uuid = sqlx::query_scalar(
+        "SELECT artifact_id FROM conversation_attachment WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(Uuid::parse_str(&legacy_id).unwrap())
+    .bind(c.t)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        client.download(&bundle, legacy_artifact).await.unwrap(),
+        None,
+        "the minted bearer does not see a stored-licence upload"
+    );
+    let (s, _, legacy_bytes) = fetch(&c, &fetch_path(&c, &conv_id, &legacy_id)).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the stored-licence fallback serves the legacy row"
+    );
+    assert_eq!(legacy_bytes, legacy_accepted.bytes);
+
     // The public web chat route (edge verifies token + session, proxies core) serves it too.
     let edge = edge_and_core(&c).await;
     let key = InternalKey::new(EDGE_KEY).unwrap();
