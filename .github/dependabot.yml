@@ -16,6 +16,12 @@ updates:
       npm:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # TypeScript 7 removes the JavaScript compiler API SvelteKit requires
+      # (typescript_compiler_api_missing: "Install typescript@^6.0.0"). Keep TS 6
+      # until SvelteKit supports TS 7 (see #193, closed).
+      - dependency-name: typescript
+        versions: [">=7"]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly, day: monday }
