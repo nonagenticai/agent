@@ -29,13 +29,14 @@ async fn overview(Member(t): Member, State(st): State<AppState>) -> ApiResult<Js
     let on_bus = agent_status::bus_up(&st).await;
     let mut tx = t.begin(&st.db).await?;
     let r = row(&mut tx, &t).await?;
-    let (_, verdict, _) = tenant::licence(&mut tx, &r, plan(&st)).await?;
+    let stored = crate::licensing::verdict::read(&mut tx, r.id).await?;
+    let (_, verdict, _) = tenant::licence_parts(&r, plan(&st), stored.as_ref());
     let (integrations, blocks) = home::integrations(&mut tx).await?;
     let jobs = jobs::summaries(&mut tx, on_bus).await?;
     let members = home::member_counts(&mut tx).await?;
     tx.commit().await?;
     Ok(Json(json!({
-        "tenant": tenant::tenant_json(&r, plan(&st)),
+        "tenant": tenant::tenant_json_with(&r, plan(&st), stored.as_ref()),
         "licence": verdict,
         "integrations": integrations,
         "blocks": blocks,
@@ -49,9 +50,9 @@ async fn home_page(Member(t): Member, State(st): State<AppState>) -> ApiResult<J
     let on_bus = agent_status::bus_up(&st).await;
     let mut tx = t.begin(&st.db).await?;
     let r = row(&mut tx, &t).await?;
-    let attention = home::attention(&mut tx, &r, lifespan).await?;
+    let attention = home::attention(&mut tx, &st, &r, lifespan).await?;
     let pulses = home::pulses(&mut tx, &st, on_bus).await?;
-    let activity = home::activity(&mut tx, 7).await?;
+    let activity = home::activity(&mut tx, &r, 7).await?;
     tx.commit().await?;
     Ok(Json(json!({
         "attention": attention,

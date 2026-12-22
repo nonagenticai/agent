@@ -347,7 +347,9 @@
 						<div>
 							<h2><a href={jobPath(r.job.key)}>{r.job.label}</a></h2>
 							<span class="mono t1-key">{r.job.key}</span>
-							<span class="t1-ns">North star: <b>{r.job.north_star}</b></span>
+							{#if r.job.north_star.trim()}
+								<span class="t1-ns">North star: <b>{r.job.north_star}</b></span>
+							{/if}
 							{#if r.job.languages?.length}
 								<span class="t1-ns" data-testid="t1-languages">
 									Serves: <b>{r.job.languages.map((l) => LANGUAGE_LABEL[l] ?? l).join(', ')}</b>

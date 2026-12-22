@@ -24,7 +24,7 @@ use crate::error::ApiResult;
 use crate::licensing::store;
 use crate::licensing::verdict::{self, Verdict};
 use crate::platform_db::begin_platform;
-use crate::readmodel::tenant::tenant_licence;
+use crate::readmodel::tenant::tenant_licence_with;
 use crate::state::AppState;
 use crate::tenancy::begin_scoped;
 
@@ -127,7 +127,7 @@ pub async fn overview(st: &AppState) -> ApiResult<Value> {
             sealed.entry(k.clone()).or_insert((false, 0)).1 += 1;
         }
         let v = verdicts.get(&r.t.id);
-        let mut licence = tenant_licence(&r.t, plan);
+        let mut licence = tenant_licence_with(&r.t, plan, v);
         if let Some(obj) = licence.as_object_mut() {
             obj.insert("kid".into(), json!(h.own_kid));
             if let Some(v) = v.filter(|v| v.status != "none") {

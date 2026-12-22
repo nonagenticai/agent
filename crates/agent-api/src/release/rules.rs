@@ -8,10 +8,11 @@
 //!   through `design::track` (D54: the draft, never live on save); [`BusinessRule::live_values`] shows the published
 //!   values while the draft differs from them.
 //! - `history` = `business_rule_history`, newest first; `decisions` stay `[]` until B4 records `rule.evaluate` case
-//!   events; [`passages`] is `[]` until B3 lists the policy passages (§7).
+//!   events; [`passages`] lists the policy passages of the job's bound `policy.*` knowledge stores (§7).
 //! - [`statuses`] is the readiness view (T10's rules contributor): each slot's unset values in a design.
 //!
-//! Every function runs in the caller's job-scoped transaction, after `design::ensure_job`.
+//! Every function runs in the caller's job-scoped transaction, after `design::ensure_job`, except [`passages`], which
+//! opens its own short read transaction and commits before calling strata_rag.
 use std::collections::BTreeMap;
 
 use agent_model::compile::Selection;
@@ -27,7 +28,11 @@ use super::rules_eval::{self, RuleEvaluation};
 use crate::design::hooks::is_template_refusal;
 use crate::design::{self, DesignOf, DraftRef, DraftWrite, JobRef, Label, Registry, Snap};
 use crate::error::{ApiError, ApiResult};
+use crate::knowledge::{generations, kinds, stores};
 use crate::platform::templates::TemplatePin;
+use crate::state::AppState;
+use crate::strata::rag::{self, DocumentsQuery};
+use crate::strata::{self, Plane, Service, StrataStoreId};
 use crate::tenancy::JobCtx;
 
 /// The units whose value is a whole number 1–3650 (fixture `saveBusinessRule`).
@@ -330,10 +335,163 @@ pub async fn list(
     Ok(out)
 }
 
-/// `GET /api/jobs/{job}/rules/passages`: the policy passages a rule may cite. `[]` until B3 lists them from the
-/// documents of the stores bound to `policy.*` knowledge kinds (spec B2 §7).
-pub async fn passages(_c: &mut PgConnection, _job: &JobRef) -> ApiResult<Vec<Value>> {
-    Ok(Vec::new())
+/// One bound policy knowledge store a job's rule passages come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyStore {
+    /// The knowledge kind (`policy.returns`).
+    pub kind: String,
+    /// The leaf store path (keys root-first, `/`-joined).
+    pub store: String,
+    /// The strata store of the job's pinned generation.
+    pub strata: StrataStoreId,
+}
+
+/// Documents read per strata page; at most this many per policy store.
+const PASSAGE_DOCS_PAGE: i64 = 200;
+const PASSAGE_DOCS_MAX: usize = 500;
+/// The excerpt length of one passage.
+const PASSAGE_EXCERPT_CHARS: usize = 280;
+
+fn passage_excerpt(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= PASSAGE_EXCERPT_CHARS {
+        return text;
+    }
+    let mut out: String = text.chars().take(PASSAGE_EXCERPT_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// The `policy.*` knowledge kinds bound to a tenant leaf store in the job's DRAFT, ordered deterministically.
+pub async fn policy_stores(
+    c: &mut PgConnection,
+    st: &AppState,
+    job: &JobRef,
+) -> ApiResult<Vec<PolicyStore>> {
+    let rows =
+        design::values_of_kind(&mut *c, &st.design, job, &DesignOf::Draft, kinds::KIND).await?;
+    let all = stores::all(&mut *c).await?;
+    let mut out: Vec<PolicyStore> = Vec::new();
+    for r in rows {
+        let Some(kind) = r.r#ref.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        if !kind.starts_with("policy.") {
+            continue;
+        }
+        let Some(v) = r.snap.as_ref() else {
+            continue;
+        };
+        let (store_path, _packs) = kinds::value_parts(v)?;
+        let Some(path) = store_path else {
+            continue;
+        };
+        let Some(leaf_id) = kinds::leaf_by_path(&all, &path).map(|leaf| leaf.id) else {
+            continue;
+        };
+        let Some(sid) = generations::strata_for(&mut *c, job, leaf_id, &DesignOf::Draft).await?
+        else {
+            continue;
+        };
+        out.push(PolicyStore {
+            kind: kind.to_owned(),
+            store: path,
+            strata: sid,
+        });
+    }
+    out.sort_by(|a, b| a.store.cmp(&b.store).then_with(|| a.kind.cmp(&b.kind)));
+    out.dedup();
+    Ok(out)
+}
+
+/// The policy passages of [`policy_stores`], read from strata_rag (no transaction is open).
+pub async fn passages_from(
+    st: &AppState,
+    plane: &Plane<'_>,
+    targets: &[PolicyStore],
+) -> ApiResult<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    for t in targets {
+        let mut docs: Vec<rag::Document> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let q = DocumentsQuery {
+                limit: Some(PASSAGE_DOCS_PAGE),
+                cursor: cursor.clone(),
+                source_id: None,
+            };
+            let page = rag::documents(&st.http, plane, t.strata, &q).await?;
+            let next = page.next.clone();
+            docs.extend(page.items);
+            let done = next
+                .as_deref()
+                .is_none_or(|n| n.is_empty() || cursor.as_deref() == Some(n))
+                || docs.len() >= PASSAGE_DOCS_MAX;
+            if done {
+                break;
+            }
+            cursor = next;
+        }
+        docs.sort_by(|a, b| {
+            let ta = a.title.as_deref().unwrap_or(&a.source).to_lowercase();
+            let tb = b.title.as_deref().unwrap_or(&b.source).to_lowercase();
+            ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
+        });
+        for d in docs {
+            let detail = match rag::document_detail(&st.http, plane, d.id).await {
+                Ok(detail) => detail,
+                Err(e) if e.status_and_code().1 == "not_found" => continue,
+                Err(e) => return Err(e),
+            };
+            let title = detail
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| d.title.clone().filter(|t| !t.trim().is_empty()))
+                .unwrap_or_else(|| {
+                    if d.source.trim().is_empty() {
+                        "Policy passage".to_owned()
+                    } else {
+                        d.source.clone()
+                    }
+                });
+            let mut passages = detail.passages;
+            passages.sort_by_key(|p| p.ord);
+            for p in passages {
+                let excerpt = passage_excerpt(&p.text);
+                if excerpt.is_empty() {
+                    continue;
+                }
+                out.push(json!({
+                    "id": format!("{}#{}#{}", t.store, d.id, p.ord),
+                    "store": t.store,
+                    "kind": t.kind,
+                    "title": title,
+                    "excerpt": excerpt,
+                }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `GET /api/jobs/{job}/rules/passages`: the policy passages a rule may cite, from the documents of the tenant leaf
+/// stores bound to the job's `policy.*` knowledge kinds (spec B2 §7). Empty when no policy store is bound. Opens a
+/// short job transaction, commits it, then reads strata_rag with no transaction held.
+pub async fn passages(st: &AppState, j: &JobCtx, job: &JobRef) -> ApiResult<Vec<Value>> {
+    let mut tx = j.begin(&st.db).await?;
+    design::ensure_job(&mut tx, &st.design, job).await?;
+    let targets = policy_stores(&mut tx, st, job).await?;
+    let plane = if targets.is_empty() {
+        None
+    } else {
+        Some(strata::gate(st, &mut tx, j.t.tenant, Service::Rag).await?)
+    };
+    tx.commit().await?;
+    match plane {
+        Some(p) => passages_from(st, &p, &targets).await,
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Check one value against its slot (fixture `saveBusinessRule`): a whole number 1–3650 for `days`/`months`/`EUR`,
@@ -599,8 +757,8 @@ pub async fn save(
 }
 
 /// `PUT /api/jobs/{job}/rules/{id}/passage` `{passage_id}` (fixture `linkRulePassage`): 404 `rule_not_found`,
-/// `passage_not_found` (the id is not one of [`passages`]); `null` unlinks. One tracked `rule_passage` write and a
-/// history row. Returns the rule.
+/// `passage_not_found` (the id is not one of `known_passages`, the list returned by [`passages`]); `null` unlinks.
+/// One tracked `rule_passage` write and a history row. Returns the rule.
 pub async fn link_passage(
     c: &mut PgConnection,
     reg: &Registry,
@@ -608,6 +766,7 @@ pub async fn link_passage(
     j: &JobCtx,
     id: &str,
     passage_id: Option<&str>,
+    known_passages: &[Value],
 ) -> ApiResult<Value> {
     let job = job_ref(j);
     let slot = slot_of(&mut *c, compiler, &job, id).await?;
@@ -615,10 +774,10 @@ pub async fn link_passage(
     let passage: Option<Value> = match passage_id {
         None => None,
         Some(pid) => Some(
-            passages(&mut *c, &job)
-                .await?
-                .into_iter()
+            known_passages
+                .iter()
                 .find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+                .cloned()
                 .ok_or_else(|| {
                     ApiError::Missing("passage_not_found", format!("No policy passage {pid}."))
                 })?,

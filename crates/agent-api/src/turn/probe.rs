@@ -148,6 +148,13 @@ impl ProbeOpts {
         self.allow_writes = allow;
         self
     }
+
+    /// A different per-probe budget (validation runs many probes at once and needs headroom over the runtime's
+    /// 20 s default; bounded by the caller's own scenario budget).
+    pub fn with_budget(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
+    }
 }
 
 /// How a probe handles one non-read (`W`/`X`/`P` or unknown) step.
@@ -493,27 +500,134 @@ async fn turn(
             else {
                 return Ok(answered(TURN_FAILED, false));
             };
+            let activity = Some(space.activity.as_str()).filter(|a| !a.is_empty());
+            let tools = assistant::tools::offered(
+                &design.catalog,
+                &design,
+                &crate::job_design::toolset::DesignToolsets,
+                ROLE_ASSISTANT,
+                activity,
+            );
+            let audience: String = {
+                let mut tx = store::begin_job(&st.db, tenant, job.id).await?;
+                sqlx::query_scalar("SELECT audience FROM jobs WHERE id = $1")
+                    .bind(job.id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .unwrap_or_default()
+            };
+            let task = design.job_design.roles.system_prompt(&audience);
             let prompt = assistant_probe_prompt(&design);
             let user = assistant::turn::user_message(&req, Some(text));
             let body = assistant::turn::body_with_settings(
                 &am.model,
                 &prompt,
-                assistant::turn::SYSTEM,
+                task.as_ref(),
                 &design.settings,
                 &user,
                 &[],
-                &[],
+                &assistant::tools::specs(&tools),
             );
             let (reply, usage) = assistant::turn::chat(&am, &body).await;
             calls.push((assistant::USAGE_LABEL, usage));
-            return Ok(match reply {
-                Ok(r) => Probe {
-                    reply: r.content,
-                    ran: vec!["assistant".into()],
-                    ..Probe::default()
-                },
-                Err(_) => answered(TURN_FAILED, false),
-            });
+            let Ok(reply) = reply else {
+                return Ok(answered(TURN_FAILED, false));
+            };
+            let mut probe = Probe {
+                ran: vec!["assistant".into()],
+                ..Probe::default()
+            };
+            let mut tool_calls: Vec<(String, Map<String, Value>)> = reply
+                .tool_calls
+                .iter()
+                .map(|tc| (tc.name.clone(), tc.arguments.clone()))
+                .collect();
+            if tool_calls.is_empty()
+                && let Some((name, args)) = raw_tool_call(&reply.content)
+            {
+                tool_calls.push((name, args));
+            }
+            let content = reply.content.trim();
+            if !content.is_empty() && !is_tool_call_json(content) {
+                probe.reply = content.to_owned();
+            }
+            if !tool_calls.is_empty() {
+                let exec = Exec {
+                    st,
+                    opts,
+                    tenant,
+                    job,
+                    design: &design,
+                    routes: routes_of(want),
+                    question: text,
+                    answers: Mutex::new(Vec::new()),
+                };
+                let level = req.identity_level;
+                for (name, args) in &tool_calls {
+                    let offered = assistant::tools::by_name(&tools, name);
+                    let op_key: Option<String> = match offered {
+                        Some(t) => Some(t.op_key.clone()),
+                        None if design.catalog.get(name).is_some() => Some(name.clone()),
+                        None => design
+                            .catalog
+                            .keys()
+                            .into_iter()
+                            .find(|k| assistant::tools::tool_name(k) == name.as_str())
+                            .map(str::to_owned),
+                    };
+                    let Some(op_key) = op_key else {
+                        // a tool the design does not offer is refused without a call, as in the runtime loop
+                        continue;
+                    };
+                    let input = match offered {
+                        Some(t) => assistant::tools::input_of(t, args),
+                        None => args.clone(),
+                    };
+                    let def = def_of(&design, &op_key);
+                    let known_side_effect = def.as_ref().map(|d| d.side_effect);
+                    if known_side_effect == Some(SideEffect::R) {
+                        if let Ok(_out) = exec.call(&op_key, def.as_ref(), input, level).await? {
+                            probe.ran.push(op_key);
+                        }
+                        continue;
+                    }
+                    // a write (W/X/P, or an operation the catalogue does not know): never sent in read-only mode
+                    if !opts.allow_writes {
+                        probe.would_call.push(op_key);
+                        continue;
+                    }
+                    let (target, stub) = exec.target(&op_key).await?;
+                    match write_step(true, known_side_effect, &target, stub) {
+                        WriteStep::WouldCall => probe.would_call.push(op_key),
+                        WriteStep::Unsupported => {
+                            probe.would_call.push(op_key.clone());
+                            probe.write_unsupported.push(op_key);
+                        }
+                        WriteStep::SurfaceDryRun => {
+                            let _ = dry_surface_show(&design, &input);
+                            probe.writes.push(op_key);
+                        }
+                        WriteStep::StubSandbox => {
+                            match exec.call(&op_key, def.as_ref(), input, level).await? {
+                                Ok(_) => probe.writes.push(op_key),
+                                Err(_) => probe.would_call.push(op_key),
+                            }
+                        }
+                    }
+                }
+                calls.extend(
+                    std::mem::take(
+                        &mut *exec.answers.lock().unwrap_or_else(PoisonError::into_inner),
+                    )
+                    .into_iter()
+                    .map(|u| (builtin::USAGE_LABEL, u)),
+                );
+                if probe.reply.is_empty() && !probe.would_call.is_empty() {
+                    probe.reply =
+                        format!("The assistant would call: {}.", probe.would_call.join(", "));
+                }
+            }
+            return Ok(probe);
         }
         None => {
             // no procedure serves the request: the turn would be handed over (`out_of_scope`)
@@ -762,6 +876,81 @@ fn resolution_reply(req: &QualifiedRequest, plan: Option<&Plan>, outcome: CaseOu
         wrote: false,
         round: 0,
     })
+}
+
+/// The JSON object in a model's content (a fenced block is fine), when it is a raw tool-call payload such as
+/// `{"tool": "tool_crm_capture_lead", "input": {...}}` or `{"name": "...", "arguments": {...}}`: never a
+/// customer-facing reply. Returns the tool name and its parsed arguments.
+pub fn raw_tool_call(text: &str) -> Option<(String, Map<String, Value>)> {
+    let mut s = text.trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest)
+            .trim_start();
+        s = rest.strip_suffix("```").map(str::trim_end).unwrap_or(rest);
+    }
+    if !s.starts_with('{') {
+        return None;
+    }
+    let v: Value = serde_json::from_str(s).ok()?;
+    let obj = v.as_object()?;
+    let args_of = |key: &str| -> Map<String, Value> {
+        match obj.get(key) {
+            Some(Value::Object(m)) => m.clone(),
+            Some(Value::String(s)) => {
+                serde_json::from_str::<Map<String, Value>>(s).unwrap_or_default()
+            }
+            _ => Map::new(),
+        }
+    };
+    if let Some(name) = obj
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+    {
+        let args = ["input", "arguments", "args"]
+            .iter()
+            .find(|k| obj.contains_key(**k))
+            .map(|k| args_of(k))
+            .unwrap_or_default();
+        return Some((name.to_owned(), args));
+    }
+    if let Some(f) = obj.get("function").and_then(Value::as_object)
+        && let Some(name) = f
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+    {
+        let args = match f.get("arguments") {
+            Some(Value::Object(m)) => m.clone(),
+            Some(Value::String(s)) => {
+                serde_json::from_str::<Map<String, Value>>(s).unwrap_or_default()
+            }
+            _ => Map::new(),
+        };
+        return Some((name.to_owned(), args));
+    }
+    if let Some(name) = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        && (obj.contains_key("arguments") || obj.contains_key("input"))
+    {
+        let args = ["input", "arguments", "args"]
+            .iter()
+            .find(|k| obj.contains_key(**k))
+            .map(|k| args_of(k))
+            .unwrap_or_default();
+        return Some((name.to_owned(), args));
+    }
+    None
+}
+
+/// Whether `text` is a raw tool-call JSON payload (rejected as a customer reply).
+pub fn is_tool_call_json(text: &str) -> bool {
+    raw_tool_call(text).is_some()
 }
 
 /// The request's slots (and customer) as a step's `$request.*` context (crate::runtime::case::CaseStore::context).
@@ -1192,5 +1381,26 @@ mod tests {
     fn variant_is_the_braced_part() {
         assert_eq!(variant_of("rule.evaluate{RET-01}"), "RET-01");
         assert_eq!(variant_of("order.read"), "");
+    }
+
+    #[test]
+    fn raw_tool_call_json_is_recognised_and_parsed() {
+        let (name, args) = raw_tool_call(
+            r#"{"tool": "tool_crm_capture_lead", "input": {"email": "ada@example.com"}}"#,
+        )
+        .expect("the evidence raw tool payload");
+        assert_eq!(name, "tool_crm_capture_lead");
+        assert_eq!(args["email"], "ada@example.com");
+        let (name, args) = raw_tool_call(r#"{"name": "capture", "arguments": "{\"a\": 1}"}"#)
+            .expect("the name/arguments shape");
+        assert_eq!(name, "capture");
+        assert_eq!(args["a"], 1);
+        assert!(is_tool_call_json(
+            "```json\n{\"function\": {\"name\": \"x\", \"arguments\": {}}}\n```"
+        ));
+        assert!(!is_tool_call_json("Your details are saved."));
+        assert!(!is_tool_call_json(
+            r#"{"context_space": "retail:order-support:returns", "slots": {}}"#
+        ));
     }
 }

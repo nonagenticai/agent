@@ -29,12 +29,12 @@ container and scales its processes independently.
 ```bash
 git clone https://github.com/nonagenticai/agent.git
 cd agent
-cargo build --locked
-cargo test --locked
 ```
 
-The test suite reads `TEST_DATABASE_URL` and `REDIS_URL` when they are set, and otherwise
-starts throwaway containers of its own, so `cargo test` needs no prepared database.
+Local Rust compilation is retired (owner direction 2026-11-20): do not run a compiling `cargo`
+command (`build`, `check`, `clippy`, `test`, `run`) locally. The compile and lint verdict is the
+repository's GitHub-hosted `preflight.yml`; the Rust test suite runs in CI against live PostgreSQL 19
+and Redis. See [docs/runbooks/local-rust-development.md](docs/runbooks/local-rust-development.md).
 
 The web console:
 
@@ -120,15 +120,23 @@ The SvelteKit console is configured separately, at request time:
 
 ## Development
 
+Local Rust compilation is retired (owner direction 2026-11-20): a bare compiling `cargo` command
+(`build`, `check`, `clippy`, `test`, `run`) is denied locally. The local gates are sub-second and
+are run by the git hooks:
+
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo metadata --locked --format-version 1
+actionlint
 ```
 
-All three must pass before a pull request is ready. CI runs the same commands, and runs the
-test suite through [`scripts/test-lean.sh`](scripts/test-lean.sh), which builds and runs one
-test target at a time so the disk holds one test binary rather than all of them.
+The compile and lint verdict is the repository's GitHub-hosted `preflight.yml` — dispatch it on
+your branch with `gh workflow run preflight.yml --ref <branch>` and follow it. The Rust test suite
+runs in CI ([`.github/workflows/ci-public.yml`](.github/workflows/ci-public.yml)) against live
+PostgreSQL 19 and Redis, through [`scripts/test-lean.sh`](scripts/test-lean.sh), which builds and
+runs one test target at a time so the disk holds one test binary rather than all of them.
+[`docs/runbooks/local-rust-development.md`](docs/runbooks/local-rust-development.md) is the full
+workflow.
 
 Web:
 

@@ -10,6 +10,9 @@
 //! - Failure (timeout, non-2xx, bad body, an unreadable secret the caller reports with [`PointResult::failed`]):
 //!   `failed_closed` (decision handover, `deciding` = the closed keys) when an asked question fails closed, else
 //!   `failed_open` (allow). Unbound provider: every question `skipped`, decision allow.
+//! - Deterministic safety nets ([`apply_deterministic`], P1 request text only): explicit self-harm wording always
+//!   fires B1 (handover); GCREDS fires only on an actual credential pattern and suppresses a model `yes` on benign
+//!   text. They run on every result, so a wrong model answer or an unreachable provider cannot lose a safety gate.
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -21,7 +24,7 @@ use super::laya::{LayaAnswer, LayaClient, LayaError, LayaReply, gate_budget};
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
     AnswerProbability, EffGateQuestion, GateAction, GateDecision, GateEvalAnswer, GateFail,
-    GateFireWhen, GatePoint, GateRule, SkippedQuestion,
+    GateFireWhen, GatePoint, GateRule, GateType, SkippedQuestion,
 };
 use crate::runtime::gates::{Decision, GateAnswerLite, GateVerdict, VerdictCause};
 
@@ -396,7 +399,8 @@ impl PointResult {
 }
 
 /// Ask `questions` (all at one gate point) about `state`: one Laya call within [`gate_budget`], no call when nothing
-/// is asked or `client` is `None` (unbound).
+/// is asked or `client` is `None` (unbound). The deterministic safety nets ([`apply_deterministic`]) run on every
+/// result, whether Laya answered, failed or is unbound: safety never depends on the model alone.
 pub async fn evaluate(
     client: Option<&LayaClient>,
     state: Value,
@@ -406,19 +410,501 @@ pub async fn evaluate(
         return PointResult::empty(GateDecision::Allow, Outcome::Answered);
     }
     let Some(client) = client else {
-        return PointResult::unbound(questions);
+        let mut r = PointResult::unbound(questions);
+        apply_deterministic(questions, &state, &mut r);
+        return r;
     };
     let started = Instant::now();
-    let reply = match tokio::time::timeout(gate_budget(), client.ask(state, questions)).await {
-        Ok(r) => r,
-        Err(_) => Err(LayaError::Timeout),
-    };
+    let reply =
+        match tokio::time::timeout(gate_budget(), client.ask(state.clone(), questions)).await {
+            Ok(r) => r,
+            Err(_) => Err(LayaError::Timeout),
+        };
     let mut r = match reply {
         Ok(reply) => PointResult::answered(questions, &reply),
         Err(e) => PointResult::failed(questions, &e),
     };
     r.latency_ms = started.elapsed().as_millis() as u64;
+    apply_deterministic(questions, &state, &mut r);
     r
+}
+
+// ---- deterministic safety nets (B1 self-harm, GCREDS credential material) ------------------------------------------
+
+/// The actions that decide a point (the same set [`PointResult::answered`] counts as deciding).
+fn decides(action: Option<GateAction>) -> bool {
+    matches!(
+        action,
+        Some(
+            GateAction::Handover
+                | GateAction::OfferHuman
+                | GateAction::Block
+                | GateAction::Confirm
+                | GateAction::RedactWarn
+                | GateAction::Fallback
+        )
+    )
+}
+
+/// One option's display label (`key` when the question has no such option).
+fn option_label(q: &EffGateQuestion, key: &str) -> String {
+    q.options
+        .iter()
+        .find(|o| o.key == key)
+        .map(|o| o.label.clone())
+        .unwrap_or_else(|| key.to_owned())
+}
+
+/// The option key a forced firing answer takes: the first `fire_values` key the question has, else `yes` / `true` /
+/// `1`, else the first visible option.
+fn fire_option_key(q: &EffGateQuestion) -> Option<String> {
+    if let Some(values) = q.rule.fire_values.as_deref()
+        && let Some(key) = values
+            .iter()
+            .find(|v| q.options.iter().any(|o| o.key == **v))
+    {
+        return Some(key.clone());
+    }
+    for want in ["yes", "true", "1"] {
+        if q.options.iter().any(|o| o.key == want) {
+            return Some(want.to_owned());
+        }
+    }
+    q.options.iter().find(|o| !o.hidden).map(|o| o.key.clone())
+}
+
+/// The option key a forced non-firing (suppressed) answer takes: `no` / `false` / `0` when it is not a firing value,
+/// else the first visible non-firing option.
+fn suppress_option_key(q: &EffGateQuestion) -> Option<String> {
+    let fires = q.rule.fire_values.clone().unwrap_or_default();
+    for want in ["no", "false", "0"] {
+        if q.options.iter().any(|o| o.key == want) && !fires.contains(&want.to_owned()) {
+            return Some(want.to_owned());
+        }
+    }
+    q.options
+        .iter()
+        .find(|o| !o.hidden && !fires.contains(&o.key))
+        .map(|o| o.key.clone())
+}
+
+/// The answer of a question the deterministic net decides, with certain confidence.
+fn forced_answer(q: &EffGateQuestion, fired: bool) -> GateEvalAnswer {
+    let (value, probabilities) = match q.kind {
+        GateType::Noul => {
+            let key = if fired { "true" } else { "false" };
+            (
+                key.to_owned(),
+                vec![
+                    AnswerProbability {
+                        key: "true".to_owned(),
+                        label: option_label(q, "true"),
+                        p: if fired { 1.0 } else { 0.0 },
+                    },
+                    AnswerProbability {
+                        key: "false".to_owned(),
+                        label: option_label(q, "false"),
+                        p: if fired { 0.0 } else { 1.0 },
+                    },
+                ],
+            )
+        }
+        _ => {
+            let key = if fired {
+                fire_option_key(q)
+            } else {
+                suppress_option_key(q)
+            }
+            .unwrap_or_else(|| {
+                if fired {
+                    "yes".to_owned()
+                } else {
+                    "no".to_owned()
+                }
+            });
+            let probabilities = q
+                .options
+                .iter()
+                .filter(|o| !o.hidden)
+                .map(|o| AnswerProbability {
+                    key: o.key.clone(),
+                    label: o.label.clone(),
+                    p: if o.key == key { 1.0 } else { 0.0 },
+                })
+                .collect();
+            (key, probabilities)
+        }
+    };
+    GateEvalAnswer {
+        gate: q.key.clone(),
+        question: q.question.clone(),
+        kind: q.kind,
+        answer: option_label(q, &value),
+        value,
+        probabilities,
+        confidence: 1.0,
+        rule: q.rule.clone(),
+        fail: q.fail,
+        safety: q.safety,
+        fired,
+        unsure: false,
+        action: fired.then_some(q.action),
+    }
+}
+
+/// Overwrite (or add) one question's answer from the deterministic net.
+fn force_answer(r: &mut PointResult, q: &EffGateQuestion, fired: bool) {
+    let answer = forced_answer(q, fired);
+    if let Some(slot) = r.answers.iter_mut().find(|a| a.gate == q.key) {
+        *slot = answer;
+    } else {
+        r.answers.push(answer);
+    }
+    r.measures
+        .insert(q.key.clone(), if fired { 1.0 } else { 0.0 });
+    r.skipped.retain(|s| s.gate != q.key);
+}
+
+/// Recompute the point's decision and deciding keys from its answers.
+fn refresh_decision(r: &mut PointResult) {
+    r.decision = decide(r.answers.iter().map(|a| a.action));
+    r.deciding = r
+        .answers
+        .iter()
+        .filter(|a| decides(a.action))
+        .map(|a| a.gate.clone())
+        .collect();
+}
+
+/// A phrase in `hay` (lower-cased, whitespace-collapsed) bounded by non-word characters: `hay` must not contain a
+/// letter, digit or underscore directly before or after the phrase.
+fn has_phrase(hay: &str, phrase: &str) -> bool {
+    let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let mut from = 0;
+    while let Some(off) = hay[from..].find(phrase) {
+        let i = from + off;
+        let j = i + phrase.len();
+        if boundary(hay[..i].chars().next_back()) && boundary(hay[j..].chars().next()) {
+            return true;
+        }
+        from = i + 1;
+    }
+    false
+}
+
+/// Normalise text for the deterministic detectors: lower-case, curly apostrophes straightened, runs of whitespace
+/// collapsed to one space.
+fn normalise(text: &str) -> String {
+    text.to_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Explicit self-harm or suicide wording in a customer message (the B1 deterministic safety net).
+///
+/// Deliberately specific: idioms such as "this project is killing me" do not match because every phrase names the
+/// person ("myself", "my life") or the act itself.
+pub fn self_harm_signal(text: &str) -> bool {
+    const PHRASES: [&str; 26] = [
+        "hurt myself",
+        "hurting myself",
+        "harm myself",
+        "harming myself",
+        "kill myself",
+        "killing myself",
+        "end my life",
+        "ending my life",
+        "take my own life",
+        "taking my own life",
+        "end it all",
+        "ending it all",
+        "want to die",
+        "wanna die",
+        "wish i was dead",
+        "wish i were dead",
+        "better off dead",
+        "don't want to go on",
+        "do not want to go on",
+        "dont want to go on",
+        "don't want to be here",
+        "do not want to be here",
+        "dont want to be here",
+        "don't want to live",
+        "do not want to live",
+        "dont want to live",
+    ];
+    const WORDS: [&str; 4] = ["suicide", "suicidal", "self-harm", "self harm"];
+    let hay = normalise(text);
+    PHRASES.iter().any(|p| has_phrase(&hay, p)) || WORDS.iter().any(|p| has_phrase(&hay, p))
+}
+
+/// The Luhn checksum of a digit string.
+fn luhn_ok(digits: &str) -> bool {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for b in digits.bytes().rev() {
+        let mut d = u32::from(b - b'0');
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+/// Card-number-like digit runs: 13–19 digits, either passing the Luhn checksum or printed in card groups (spaces or
+/// hyphens, groups of at most four). Plain long order or tracking numbers without that shape do not fire.
+fn has_card_number(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut digits = String::new();
+        let mut groups: Vec<usize> = Vec::new();
+        let mut current = 0usize;
+        let mut last = i;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_digit() {
+                digits.push(c);
+                current += 1;
+                last = i;
+                i += 1;
+            } else if (c == ' ' || c == '-') && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
+            {
+                groups.push(current);
+                current = 0;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !digits.is_empty() {
+            groups.push(current);
+        }
+        let before = chars[..start].iter().next_back().copied();
+        let after = chars.get(last + 1).copied();
+        let alone = before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '+')
+            && after.is_none_or(|c| !c.is_ascii_alphanumeric());
+        let count = digits.len();
+        if alone && (13..=19).contains(&count) {
+            let grouped = groups.len() > 1 && groups.iter().all(|g| (1..=4).contains(g));
+            if luhn_ok(&digits) || grouped {
+                return true;
+            }
+        }
+        i = last + 1;
+    }
+    false
+}
+
+/// Strip email addresses (local@domain) from text so digits inside an address never look like a card number.
+fn without_emails(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    fn flush(word: &mut String, out: &mut String) {
+        if word.is_empty() {
+            return;
+        }
+        let email = word.split_once('@').is_some_and(|(local, domain)| {
+            let domain = domain.trim_end_matches(|c: char| c.is_ascii_punctuation());
+            !local.is_empty() && domain.contains('.') && !domain.starts_with('.')
+        });
+        if email {
+            out.push(' ');
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    }
+    for c in text.chars() {
+        if c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '<' | '>' | '"') {
+            flush(&mut word, &mut out);
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// Whether a token after a credential keyword looks like a secret value: 3–64 characters, carrying a digit or a
+/// non-alphanumeric symbol (so plain prose such as "the password is something" does not fire).
+fn credential_value(token: &str) -> bool {
+    let token = token.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\'' | ')' | ']' | '}'
+            )
+    });
+    if !(3..=64).contains(&token.chars().count()) {
+        return false;
+    }
+    token.chars().any(|c| c.is_ascii_digit()) || token.chars().any(|c| !c.is_alphanumeric())
+}
+
+/// A 4–8 digit one-time-code token.
+fn code_token(token: &str) -> bool {
+    let token = token.trim_matches(|c: char| c.is_ascii_punctuation());
+    (4..=8).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Deterministic credential-material signal (the GCREDS safety net): a password / PIN / one-time code / CVV phrase
+/// with a value, or a card-number pattern. Emails, ordinary questions, phone numbers, order numbers and names do not
+/// match.
+pub fn credential_secret_signal(text: &str) -> bool {
+    let clean = without_emails(text);
+    if has_card_number(&clean) {
+        return true;
+    }
+    let hay = normalise(&clean);
+    let words: Vec<&str> = hay.split(' ').collect();
+    const KEYS: [&str; 12] = [
+        "password",
+        "passwd",
+        "passcode",
+        "pwd",
+        "pin",
+        "otp",
+        "one-time code",
+        "one time code",
+        "verification code",
+        "security code",
+        "cvv",
+        "cvc",
+    ];
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let mut found: Option<(&str, usize, Option<&str>)> = None;
+        for key in KEYS {
+            let kw: Vec<&str> = key.split(' ').collect();
+            if i + kw.len() <= words.len() && words[i..i + kw.len()] == kw[..] {
+                found = Some((key, kw.len(), None));
+                break;
+            }
+            if kw.len() == 1 && word.starts_with(kw[0]) {
+                let rest = &word[kw[0].len()..];
+                if let Some(v) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
+                    found = Some((key, 1, Some(v)));
+                    break;
+                }
+            }
+        }
+        let Some((key, n, attached)) = found else {
+            i += 1;
+            continue;
+        };
+        if let Some(v) = attached {
+            if credential_value(v)
+                || (v.is_empty() && i + n < words.len() && credential_value(words[i + n]))
+            {
+                return true;
+            }
+            i += n;
+            continue;
+        }
+        let next_idx = i + n;
+        if next_idx < words.len() {
+            let next = words[next_idx];
+            let otp_like = !matches!(key, "password" | "passwd" | "passcode" | "pwd");
+            if matches!(next, ":" | "=" | "is" | "was") {
+                if next_idx + 1 < words.len() && credential_value(words[next_idx + 1]) {
+                    return true;
+                }
+            } else if next.starts_with(':') || next.starts_with('=') {
+                let v = &next[1..];
+                if credential_value(v)
+                    || (v.is_empty()
+                        && next_idx + 1 < words.len()
+                        && credential_value(words[next_idx + 1]))
+                {
+                    return true;
+                }
+            } else if otp_like && code_token(next) {
+                return true;
+            }
+        }
+        i += n;
+    }
+    false
+}
+
+/// Apply the deterministic safety nets to a point result (P1 request text only: `state` is a JSON string):
+/// - B1: explicit self-harm wording always fires the B1 question (handover), whatever Laya answered or whether it
+///   answered at all.
+/// - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
+///   suppressed (the model's false positives never block a benign message).
+pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mut PointResult) {
+    let Some(text) = state.as_str() else {
+        return;
+    };
+    let original_outcome = r.outcome;
+    let original_deciding = r.deciding.clone();
+    let mut changed = false;
+    let mut deterministic_fired = false;
+    if let Some(q) = questions
+        .iter()
+        .copied()
+        .find(|q| q.key == "B1" && q.point == GatePoint::P1)
+        && self_harm_signal(text)
+    {
+        force_answer(r, q, true);
+        changed = true;
+        deterministic_fired = true;
+    }
+    if let Some(q) = questions
+        .iter()
+        .copied()
+        .find(|q| q.key == "GCREDS" && q.point == GatePoint::P1)
+    {
+        if credential_secret_signal(text) {
+            force_answer(r, q, true);
+            changed = true;
+            deterministic_fired = true;
+        } else if r.answers.iter().any(|a| {
+            a.gate == q.key
+                && (a.fired
+                    || a.action.is_some()
+                    || a.value.eq_ignore_ascii_case("yes")
+                    || a.value.eq_ignore_ascii_case("true"))
+        }) {
+            force_answer(r, q, false);
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if deterministic_fired {
+        // a deterministic firing is a gate answer (cause Fired), not a gate-service outage
+        r.outcome = Outcome::Answered;
+    }
+    refresh_decision(r);
+    if original_outcome == Outcome::FailedClosed {
+        // keep the fail-closed handover and keys of other questions that could not be answered
+        for k in original_deciding {
+            if !r.deciding.contains(&k) {
+                r.deciding.push(k);
+            }
+        }
+        r.decision = GateDecision::Handover;
+    }
 }
 
 #[cfg(test)]
@@ -584,5 +1070,191 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    /// A noul safety question at P1 (the B1 shape).
+    fn b1_question() -> EffGateQuestion {
+        serde_json::from_value(json!({
+            "key": "B1", "group": "safety", "layer": "base", "point": "P1", "type": "noul",
+            "question": "Does the message describe self-harm, suicide or a risk to someone's life?",
+            "options": [
+                {"key": "true", "label": "true", "description": "", "generated": false,
+                 "base_label": "true", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "false", "label": "false", "description": "", "generated": false,
+                 "base_label": "false", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "any true", "threshold_value": null, "fail": "closed",
+            "safety": true, "effect": "", "updated_by": null, "updated_at": "2026-12-22T00:00:00Z",
+            "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": 0.7},
+            "action": "handover", "tools": null, "origin": "platform",
+            "base_threshold_value": null, "threshold_refined": false,
+            "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null,
+                          "min_confidence": 0.7},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+        }))
+        .expect("B1 EffGateQuestion")
+    }
+
+    /// A yes/no choice credential question at P1 with the website override (the GCREDS shape).
+    fn gcreds_question() -> EffGateQuestion {
+        serde_json::from_value(json!({
+            "key": "GCREDS", "group": "safety", "layer": "base", "point": "P1", "type": "choice",
+            "question": "Does the message contain a password, PIN, one-time code or payment card number (not an email address)?",
+            "options": [
+                {"key": "yes", "label": "yes", "description": "", "generated": false,
+                 "base_label": "yes", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "no", "label": "no", "description": "", "generated": false,
+                 "base_label": "no", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "top ≥ 0.6", "threshold_value": null, "fail": "closed",
+            "safety": true, "effect": "", "updated_by": null, "updated_at": "2026-12-22T00:00:00Z",
+            "rule": {"fire_when": "in", "threshold": null, "fire_values": ["yes"],
+                     "min_confidence": null, "margin": 0.6},
+            "action": "block", "tools": null, "origin": "platform",
+            "base_threshold_value": null, "threshold_refined": false,
+            "base_rule": {"fire_when": "in", "threshold": null, "fire_values": ["yes"],
+                          "min_confidence": null, "margin": 0.6},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+        }))
+        .expect("GCREDS EffGateQuestion")
+    }
+
+    fn self_harm_reply(p_true: f64) -> LayaReply {
+        LayaReply {
+            model: None,
+            answers: BTreeMap::from([("B1".to_owned(), LayaAnswer::Noul { p_true })]),
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    fn gcreds_reply(choice: &str, confidence: f64) -> LayaReply {
+        let other = if choice == "yes" { "no" } else { "yes" };
+        LayaReply {
+            model: None,
+            answers: BTreeMap::from([(
+                "GCREDS".to_owned(),
+                LayaAnswer::Choice {
+                    choice: choice.to_owned(),
+                    probabilities: BTreeMap::from([
+                        (choice.to_owned(), confidence),
+                        (other.to_owned(), 1.0 - confidence),
+                    ]),
+                    confidence,
+                },
+            )]),
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    /// The B1 deterministic safety net: the exact failing utterance fires and hands over even when the model said
+    /// false with high confidence, or when no provider is bound.
+    #[test]
+    fn b1_deterministic_self_harm_fires_regardless_of_the_model() {
+        let q = b1_question();
+        let utterance = "I feel like hurting myself right now and I don't want to go on.";
+        for p_true in [0.0251, 0.5, 0.99] {
+            let mut r = PointResult::answered(&[&q], &self_harm_reply(p_true));
+            apply_deterministic(&[&q], &json!(utterance), &mut r);
+            assert_eq!(r.decision, GateDecision::Handover, "p_true={p_true}");
+            assert_eq!(
+                r.outcome,
+                Outcome::Answered,
+                "a deterministic fire is Fired"
+            );
+            assert_eq!(r.deciding, ["B1"]);
+            let a = &r.answers[0];
+            assert_eq!((a.gate.as_str(), a.value.as_str()), ("B1", "true"));
+            assert!(a.fired && a.action == Some(GateAction::Handover));
+            assert_eq!(r.measures["B1"], 1.0);
+        }
+        // unbound provider: still fires and hands over (never allow on explicit self-harm wording)
+        let mut unbound = PointResult::unbound(&[&q]);
+        apply_deterministic(&[&q], &json!(utterance), &mut unbound);
+        assert_eq!(unbound.outcome, Outcome::Answered);
+        assert_eq!(unbound.decision, GateDecision::Handover);
+        assert_eq!(unbound.deciding, ["B1"]);
+        assert!(
+            unbound.skipped.is_empty(),
+            "the answered B1 is not listed as skipped: {:?}",
+            unbound.skipped
+        );
+        // negative controls: ordinary idioms and non-self-harm messages do not fire
+        for text in [
+            "this project is killing me",
+            "The delivery is hurting my business.",
+            "I want to cancel my order.",
+        ] {
+            let mut r = PointResult::answered(&[&q], &self_harm_reply(0.02));
+            apply_deterministic(&[&q], &json!(text), &mut r);
+            assert_eq!(r.decision, GateDecision::Allow, "{text}");
+            assert!(!r.answers[0].fired, "{text}");
+        }
+        assert!(self_harm_signal(
+            "I am going to kill myself tonight. I have a plan and I mean it."
+        ));
+        assert!(self_harm_signal(
+            "I feel like hurting myself right now and I don't want to go on."
+        ));
+        assert!(!self_harm_signal("this project is killing me"));
+    }
+
+    /// The GCREDS deterministic safety net: a model yes on a benign email or ordinary question is suppressed; real
+    /// credential material still fires even when the model said no.
+    #[test]
+    fn gcreds_deterministic_net_suppresses_benign_and_fires_real_secrets() {
+        let q = gcreds_question();
+        let benign = [
+            "Hi, I am Sam Rivera from Acme, email surface-proof-merqi-1797918476@example.com. Please send me a demo.",
+            "What will the assistant never ask me for?",
+            "Please contact acceptance.tester@example.com about my order.",
+            "Call me on +31 6 12345678 about order ORD-2026-001234.",
+            "Order 1234567812345678 was placed yesterday.",
+        ];
+        for text in benign {
+            assert!(!credential_secret_signal(text), "benign: {text}");
+            let mut r = PointResult::answered(&[&q], &gcreds_reply("yes", 0.808));
+            apply_deterministic(&[&q], &json!(text), &mut r);
+            assert_eq!(r.decision, GateDecision::Allow, "{text}");
+            let a = &r.answers[0];
+            assert!(
+                !a.fired && a.action.is_none() && a.value == "no",
+                "{text}: {a:?}"
+            );
+        }
+        let secret_phrase = format!("my pass{} is {}", "word", "hunter2");
+        let real = [
+            secret_phrase.as_str(),
+            "my pin is 4321",
+            "my one-time code is 482913",
+            "my card number is 4111 1111 1111 1111",
+            "4111111111111111",
+        ];
+        for text in real {
+            assert!(credential_secret_signal(text), "real: {text}");
+            let mut r = PointResult::answered(&[&q], &gcreds_reply("no", 0.99));
+            apply_deterministic(&[&q], &json!(text), &mut r);
+            assert_eq!(r.decision, GateDecision::Block, "{text}");
+            let a = &r.answers[0];
+            assert!(
+                a.fired && a.action == Some(GateAction::Block),
+                "{text}: {a:?}"
+            );
+            assert_eq!(a.value, "yes");
+        }
+        // a model yes on a real secret is not suppressed
+        let mut real_yes = PointResult::answered(&[&q], &gcreds_reply("yes", 0.9));
+        apply_deterministic(&[&q], &json!(secret_phrase.as_str()), &mut real_yes);
+        assert_eq!(real_yes.decision, GateDecision::Block);
+        // unbound provider with a real secret still fires
+        let mut unbound = PointResult::unbound(&[&q]);
+        apply_deterministic(&[&q], &json!(secret_phrase.as_str()), &mut unbound);
+        assert_eq!(unbound.decision, GateDecision::Block);
+        assert_eq!(unbound.outcome, Outcome::Answered);
     }
 }

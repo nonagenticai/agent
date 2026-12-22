@@ -13,13 +13,15 @@
 //! - `drivers`: turns and tokens per (job, qualified activity) — the row's own activity, else the case the call
 //!   qualified (the conversation's first case started at or after the call), else `unqualified` — and `searches`,
 //!   the `knowledge.*` operation calls of those cases.
-//! - `generator` is B8's runs: `[]` until B8 records them.
+//! - `generator` is B8's tenant runs started in the window (`generator_run`), each with its tokens from
+//!   `generator_cost_line`, its status, output and funding lane.
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
+use crate::conversations::iso;
 use crate::error::{ApiError, ApiResult};
 use crate::readmodel::tenant::{TenantRow, licence_status};
 
@@ -137,6 +139,28 @@ struct KnowledgeRow {
     documents: i64,
     pages: i64,
 }
+
+/// One tenant generator run started in the window, with the tokens of its cost lines.
+#[derive(sqlx::FromRow)]
+struct GeneratorRow {
+    id: i64,
+    job_key: String,
+    output: String,
+    status: String,
+    started_at: DateTime<Utc>,
+    started_by: String,
+    funding: String,
+    tokens: i64,
+}
+
+/// Tenant generator runs started in the window, newest first (RLS scopes the read to the tenant).
+const GENERATOR_RUNS: &str = "SELECT r.id, r.job_key, \
+            COALESCE(array_to_string(r.output, ', '), '') AS output, r.status, r.started_at, r.started_by, \
+            r.funding, \
+            COALESCE((SELECT sum(l.tokens) FROM generator_cost_line l WHERE l.run_id = r.id), 0)::bigint AS tokens \
+       FROM generator_run r \
+      WHERE r.scope = 'tenant' AND r.started_at >= $1 AND r.started_at < $2 \
+      ORDER BY r.started_at DESC, r.id DESC";
 
 /// Tokens per lane; every lane present.
 #[derive(Clone, Default)]
@@ -265,6 +289,28 @@ pub async fn tenant_usage(
         .bind(hi)
         .fetch_one(&mut *conn)
         .await?;
+    let generator_rows: Vec<GeneratorRow> = sqlx::query_as(GENERATOR_RUNS)
+        .bind(lo)
+        .bind(hi)
+        .fetch_all(&mut *conn)
+        .await?;
+    let generator: Vec<Value> = generator_rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "job": r.job_key,
+                "output": r.output,
+                "status": r.status,
+                "started_at": iso(r.started_at),
+                "started_by": r.started_by,
+                "tokens": r.tokens,
+                "funding": r.funding,
+                "project": t.id.to_string(),
+                "activity": "generator",
+            })
+        })
+        .collect();
     let previous = match previous_from {
         None => Value::Null,
         Some(p) => {
@@ -435,7 +481,7 @@ pub async fn tenant_usage(
             "documents": k.documents,
             "pages": k.pages,
         },
-        "generator": [],
+        "generator": generator,
         "sources": [
             source("customers", "Customer conversations", &customers, Some(customers.turns)),
             source("staff", "Staff test chats", &staff_src, Some(staff_src.turns)),

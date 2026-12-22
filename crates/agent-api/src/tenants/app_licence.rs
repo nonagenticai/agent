@@ -833,9 +833,37 @@ pub async fn provision_app(
     Ok(Ok(Provisioned::Stored))
 }
 
+/// A bundle ensure failure as the visible provisioning error. A 403 is an authorization answer, never transient:
+/// `tenant_owner_only` means another app OWNS the tenant in licences (the agent app holds only a grant), so only
+/// that owning app (or a licence ownership transfer) can ensure the agent bundle there; the explanation is kept
+/// in the error and recorded on every pending app's `tenant_app_licence.last_error`. Other failures (including a
+/// timed-out ensure) stay retryable and are bounded by the backfill's backoff/attempts.
+fn ensure_failure(e: crate::service_token::UpstreamError) -> ProvisionError {
+    if e.status == Some(403) {
+        let message = if e.message.contains("tenant_owner_only") {
+            format!(
+                "{}: the licences tenant is owned by another app (the agent app holds only a grant), so the \
+                 agent app cannot ensure its own bundle; the owning app must ensure it or ownership must be \
+                 transferred",
+                e.message
+            )
+        } else {
+            format!(
+                "{}: the caller may not ensure this bundle (check the agent-licenses-admin roles and the \
+                 bundle's ensurer allowlist)",
+                e.message
+            )
+        };
+        ProvisionError::fail("bundle_ensure_forbidden", message)
+    } else {
+        ProvisionError::retry("bundle_ensure_failed", e.message)
+    }
+}
+
 /// Ensure the bundle for `tenant` through the licences-admin client (the minter's own client may not call ensure):
-/// creates the closure apps' dependency licences, idempotent. A 403 (role missing) is `bundle_ensure_forbidden`; an
-/// app licences refuses to cover (`refused`) is `bundle_ensure_refused`, naming app and reason.
+/// creates the closure apps' dependency licences, idempotent. A 403 is terminal `bundle_ensure_forbidden` (see
+/// [`ensure_failure`]); an app licences refuses to cover (`refused`) is `bundle_ensure_refused`, naming app and
+/// reason; any other failure stays retryable.
 async fn ensure_bundle(st: &AppState, tenant: Uuid, needed: &[App]) -> Result<(), ProvisionError> {
     let Some(bundle) = st.bundle_minter.bundle() else {
         return Err(ProvisionError::retry(
@@ -865,21 +893,27 @@ async fn ensure_bundle(st: &AppState, tenant: Uuid, needed: &[App]) -> Result<()
                 ))
             }
         }
-        Err(e) if e.status == Some(403) => {
-            Err(ProvisionError::retry("bundle_ensure_forbidden", e.message))
-        }
-        Err(e) => Err(ProvisionError::retry("bundle_ensure_failed", e.message)),
+        Err(e) => Err(ensure_failure(e)),
     }
 }
 
 /// Every app of `tenant`, in order, stopping at the first that does not land: the bundle is ensured first (when any
-/// configured app is still to provision). `Ok(apps)` = each app's outcome.
+/// configured app is still to provision). `Ok(apps)` = each app's outcome. A non-active tenant (archived or
+/// suspended) is skipped: nothing is ensured, minted or recorded for it.
 pub async fn provision_tenant(
     st: &AppState,
     tenant: Uuid,
     actor: &Actor,
 ) -> ApiResult<Result<Vec<(App, Provisioned)>, ProvisionError>> {
     let mut tx = begin_scoped(&st.db, tenant).await?;
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if status.as_deref() != Some("active") {
+        tx.commit().await?;
+        return Ok(Ok(Vec::new()));
+    }
     let done_apps: Vec<String> = sqlx::query_scalar(
         "SELECT app_key FROM tenant_app_licence WHERE tenant_id = $1 AND provisioned_at IS NOT NULL",
     )
@@ -945,5 +979,42 @@ mod tests {
         for bad in ["", "lic-strata-rag", "l-1", nil.as_str()] {
             assert_eq!(licence_uuid(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn owner_only_and_other_403_are_terminal_and_explained() {
+        let owner = ensure_failure(crate::service_token::UpstreamError::new(
+            Some(403),
+            "licences bundle ensure failed: HTTP 403 Forbidden: tenant_owner_only",
+        ));
+        assert_eq!(owner.code, "bundle_ensure_forbidden");
+        assert!(!owner.retry, "an ownership refusal is not transient");
+        assert!(
+            owner.message.contains("tenant_owner_only")
+                && owner.message.contains("owned by another app"),
+            "{}",
+            owner.message
+        );
+        let role = ensure_failure(crate::service_token::UpstreamError::new(
+            Some(403),
+            "licences bundle ensure failed: HTTP 403 Forbidden: role_missing",
+        ));
+        assert_eq!(role.code, "bundle_ensure_forbidden");
+        assert!(!role.retry);
+        assert!(
+            role.message.contains("agent-licenses-admin"),
+            "{}",
+            role.message
+        );
+    }
+
+    #[test]
+    fn a_timed_out_ensure_is_a_retryable_bundle_ensure_failed() {
+        let e = ensure_failure(crate::service_token::UpstreamError::new(
+            None,
+            "licences bundle ensure failed: timed out",
+        ));
+        assert_eq!((e.code, e.retry), ("bundle_ensure_failed", true));
+        assert!(e.message.contains("timed out"), "{}", e.message);
     }
 }

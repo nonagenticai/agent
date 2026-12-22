@@ -156,7 +156,7 @@ export interface TenantSummary {
 
 /** Licence chip on a tenant (gate 2, spec 04 §4). The token is never shown; only its key id. */
 export interface LicenceSummary {
-	status: 'active' | 'inactive' | 'revoked' | 'none';
+	status: 'active' | 'inactive' | 'revoked' | 'expired' | 'none';
 	plan: string;
 	kid: string | null;
 	/** Platform-owned licence (Care Bus Proof). */

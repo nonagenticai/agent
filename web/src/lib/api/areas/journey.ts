@@ -211,6 +211,8 @@ export type JourneyApi = {
 	setGeneratorStageScope(id: number, stage: StageKey, outOfScope: boolean): Promise<GeneratorRun>;
 	/** `POST /api/platform/generator/runs/{id}/advance` — next step; refuses with undecided drafts or red items. */
 	advanceGeneratorRun(id: number): Promise<GeneratorRun>;
+	/** `POST /api/platform/generator/runs/{id}/abandon` — super_admin: abandon an open platform run; it stays history and later drives answer 409 `run_abandoned`. */
+	abandonGeneratorRun(id: number): Promise<GeneratorRun>;
 	/**
 	 * `POST /api/platform/generator/runs/{id}/items/{item}/operation-proposal` — super_admin (F-23): propose a new
 	 * operation from an Operations-step item; checked by the operation validator (422 `operation_invalid`, 409
@@ -237,6 +239,8 @@ export type JourneyApi = {
 	setJobGeneratorStageScope(id: number, stage: StageKey, outOfScope: boolean): Promise<GeneratorRun>;
 	/** `POST /api/jobs/{job}/generator/runs/{id}/advance` — job_designer (D97); writes nothing. */
 	advanceJobGeneratorRun(id: number): Promise<GeneratorRun>;
+	/** `POST /api/jobs/{job}/generator/runs/{id}/abandon` — job_designer (D97): abandon an open tenant run; later drives answer 409 `run_abandoned`. */
+	abandonJobGeneratorRun(id: number): Promise<GeneratorRun>;
 	/** `POST /api/jobs/{job}/generator/runs/{id}/package` — job_designer (D97): saves refinements to THIS job's draft, never live. */
 	packageJobGeneratorRun(id: number): Promise<GeneratorRun>;
 	/** `POST /api/platform/generator/runs/{id}/tag` — Package: tag `@vN` (platform) or save refinements (tenant). */

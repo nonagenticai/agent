@@ -344,6 +344,53 @@ async fn tombstoned_key_absent_from_new_tag_present_in_old_tag() {
     );
 }
 
+#[tokio::test]
+async fn catalog_and_detail_expose_the_active_generator_run_for_a_family() {
+    let e = crate::common::env().await;
+    let t = Uuid::new_v4();
+    insert_tenant(&e.owner, t, "Platform generator").await;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO generator_run (tenant_id, scope, industry, department, job_key, status, current_step, \
+                                    funding, started_by, output) \
+         VALUES ($1, 'platform', 'retail', 'customer_service', 'gen_probe', 'running', 'journey', \
+                 'platform_external', 'u-super', $2) RETURNING id",
+    )
+    .bind(t)
+    .bind(vec![format!("{CCA}@v99")])
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO generator_stage (run_id, tenant_id, stage, ord, label, out_of_scope) \
+         VALUES ($1, $2, 'purchase', 0, 'Purchase', false)",
+    )
+    .bind(id)
+    .bind(t)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let cat = ok(&e, T).await;
+    let cca = family(&cat, CCA);
+    assert_eq!(cca["generator"]["run"], format!("#{id}"), "{cca}");
+    assert_eq!(cca["generator"]["step"], "journey", "{cca}");
+    assert!(
+        cca["generator"]["validation_red"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == Some("stage Purchase has no activity")),
+        "{cca}"
+    );
+    assert_eq!(
+        family(&cat, "base")["generator"],
+        Value::Null,
+        "no open run on base"
+    );
+    let v = latest(&e, CCA).await;
+    let d = ok(&e, &format!("{T}/{CCA_SLUG}/v{v}")).await;
+    assert_eq!(d["layer"]["generator"], cca["generator"], "{d}");
+}
+
 struct Red;
 
 impl GeneratorGuard for Red {

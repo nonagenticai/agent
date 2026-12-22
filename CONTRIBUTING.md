@@ -17,18 +17,30 @@ By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 ```bash
 git clone https://github.com/nonagenticai/agent.git
 cd agent
-cargo build --locked
+```
+
+Local Rust compilation is retired in this project: do not run a compiling `cargo` command
+(`build`, `check`, `clippy`, `test`, `run`) locally. The compile and lint verdict is the
+repository's GitHub-hosted `preflight.yml`:
+
+```bash
+gh workflow run preflight.yml --ref <branch>
 ```
 
 ## Tests and lint
 
+The local gates compile nothing and are run by the git hooks:
+
 ```bash
-cargo test --locked
-cargo fmt --all -- --check && cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --all -- --check
+cargo metadata --locked --format-version 1
+actionlint
 ```
 
-Both must pass before a pull request is ready for review. CI runs the same commands on
-GitHub-hosted runners; a local pass and a green CI run are the same gate.
+The compile and lint verdict comes from `preflight.yml` and the test suite runs in CI
+(`.github/workflows/ci-public.yml`) against live PostgreSQL 19 and Redis. See
+[docs/runbooks/local-rust-development.md](docs/runbooks/local-rust-development.md) for the full
+workflow; a green CI run on the latest head is the gate before merge.
 
 ## Branches and commits
 

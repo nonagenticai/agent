@@ -29,6 +29,7 @@
 	import P18RunProduced from './P18RunProduced.svelte';
 	import P18DraftHint from './P18DraftHint.svelte';
 	import P18EvidencePanel from './P18EvidencePanel.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import { ApiError } from '$lib/api/errors';
 	import { hintArg, hintState } from '$lib/journey/B8Generator';
 
@@ -54,6 +55,18 @@
 
 	let hint = $state('');
 	let hintError = $state('');
+	let abandonOpen = $state(false);
+	let abandoning = $state(false);
+
+	async function abandon() {
+		abandoning = true;
+		const ok = await guard(() => api().abandonGeneratorRun(id), 'Run abandoned.', 'Not abandoned');
+		abandoning = false;
+		if (ok) {
+			abandonOpen = false;
+			await res.refresh();
+		}
+	}
 
 	function draft() {
 		if (hintState(hint).over) return;
@@ -121,6 +134,16 @@
 				: 'Tenant run → refinements only (D8)'} · {r.industry} / {r.department} / {r.job}"
 		>
 			{#snippet actions()}
+				{#if open}
+					<button
+						class="btn danger"
+						type="button"
+						data-testid="abandon-run"
+						onclick={() => (abandonOpen = true)}
+					>
+						Abandon run…
+					</button>
+				{/if}
 				<a class="btn" href="/platform/generator">All runs</a>
 			{/snippet}
 		</PageHead>
@@ -338,6 +361,14 @@
 				<P18RunCost run={r} />
 			</div>
 		</div>
+		<ConfirmDrawer
+			bind:open={abandonOpen}
+			title="Abandon run #{r.id}"
+			body="The run stays as permanent history: it can no longer be drafted, advanced or tagged."
+			confirmLabel="Abandon run"
+			busy={abandoning}
+			onconfirm={abandon}
+		/>
 	{/snippet}
 </LoadState>
 

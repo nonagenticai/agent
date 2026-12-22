@@ -135,6 +135,9 @@ pub struct LicensesAdmin {
     /// re-read once past `regions_ttl` and on a miss.
     regions: Mutex<RegionCache>,
     regions_ttl: Duration,
+    /// The per-request timeout of a bundle ensure (`LICENSES_ADMIN_ENSURE_TIMEOUT_MS`): creating the closure
+    /// apps' dependency licences can take longer than the shared 10 s admin client timeout.
+    ensure_timeout: Duration,
 }
 
 impl LicensesAdmin {
@@ -149,6 +152,7 @@ impl LicensesAdmin {
             ids: Mutex::new(None),
             regions: Mutex::new(RegionCache::default()),
             regions_ttl: REGIONS_TTL,
+            ensure_timeout: cfg.ensure_timeout,
         }
     }
 
@@ -505,7 +509,10 @@ impl LicensesAdmin {
         ]);
         let resp = self
             .send(
-                self.http.post(url).json(&json!({ "plans": plans })),
+                self.http
+                    .post(url)
+                    .timeout(self.ensure_timeout)
+                    .json(&json!({ "plans": plans })),
                 None,
                 what,
             )

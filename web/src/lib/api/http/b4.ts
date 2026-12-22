@@ -51,6 +51,7 @@ export type B4Method =
 	| 'searchCases'
 	| 'caseDetail'
 	| 'handOverCase'
+	| 'closeCase'
 	// T21a over T13 operation calls (J20/J22)
 	| 'operationCalls'
 	| 'operationStats'
@@ -290,6 +291,7 @@ export function httpB4(req: Req, job: () => string): Pick<Api, B4Method> {
 		caseDetail: (id) => req<CaseDetail>('GET', `/api/jobs/${j()}/cases/${seg(id)}`),
 		handOverCase: (id, reason) =>
 			req<CaseRow>('POST', `/api/jobs/${j()}/cases/${seg(id)}/handover`, { body: { reason } }),
+		closeCase: (id) => req<CaseRow>('POST', `/api/jobs/${j()}/cases/${seg(id)}/close`),
 		// ---- T13 operation calls: blank filters are sent as absent (the query builder drops '' and null)
 		operationCalls: async (f = {}) =>
 			pageOf<OperationCall>(

@@ -499,7 +499,7 @@ pub async fn refresh_gauges(db: &PgPool) -> ApiResult<()> {
     tx.commit().await?;
     // The licence reconciler's failing items (review #2): `retrying` (backing off) and `error` (gave up auditing).
     let mut items: HashMap<(String, String), i64> = HashMap::new();
-    for kind in ["parked", "tenant"] {
+    for kind in ["parked", "tenant", "app_licence"] {
         for status in ["retrying", "error"] {
             items.insert((kind.to_string(), status.to_string()), 0);
         }

@@ -593,3 +593,70 @@ async fn analytics_csat_excludes_test_env() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error"]["code"], "invalid_query", "{b}");
 }
+
+#[tokio::test]
+async fn pulse_counts_prod_operation_calls_from_every_release() {
+    let fx = setup().await;
+    let (r1, r2) = ("cfg-2026-10-01.1", "cfg-2026-10-15.1");
+    for (id, state, days, hash) in [(r1, "applied_earlier", 20, 'a'), (r2, "current", 5, 'c')] {
+        sqlx::query(
+            r#"INSERT INTO job_release (tenant_id, job_id, release_id, hash, bundle_hash, bundle, selection, pins,
+                   provenance, requires, causes, state, approved_by, approved_at, released_by, released_at,
+                   snapshot_kinds)
+               VALUES ($1, $2, $3, $4, $4, '{}', '{}', '[]', '{}', '{}', '{}', $5, 'u-rm',
+                   now() - make_interval(days => $6 + 1), 'u-rm', now() - make_interval(days => $6), '{}')"#,
+        )
+        .bind(fx.f.tenant)
+        .bind(fx.f.job.job_id)
+        .bind(id)
+        .bind(format!("sha256:{}", hash.to_string().repeat(64)))
+        .bind(state)
+        .bind(days)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE jobs SET current_release_id = $2 WHERE id = $1")
+        .bind(fx.f.job.job_id)
+        .bind(r2)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    for (release, state, days) in [
+        (Some(r1), "ok", 10),
+        (Some(r1), "error", 10),
+        (Some(r2), "ok", 1),
+        (None, "ok", 1),
+        (Some(r1), "ok", 40),
+    ] {
+        sqlx::query(
+            "INSERT INTO operation_call (tenant_id, job_id, call_id, operation, route, instance_id, env, \
+                                         release_id, state, started_at, finished_at, initiator) \
+             VALUES ($1, $2, $3, 'order.read', 'instance', 'shop', 'prod', $4, $5, \
+                     now() - make_interval(days => $6), now() - make_interval(days => $6), 'runner@test')",
+        )
+        .bind(fx.f.tenant)
+        .bind(fx.f.job.job_id)
+        .bind(format!("opc_{}", Uuid::now_v7()))
+        .bind(release)
+        .bind(state)
+        .bind(days)
+        .execute(&fx.e.owner)
+        .await
+        .unwrap();
+    }
+    let o = ok(&fx, "/overview").await;
+    assert_eq!(o["pulse"]["op_calls_30d"], 4, "{o}");
+    assert_eq!(o["pulse"]["op_errors_30d"], 1, "{o}");
+    let stats = ok(&fx, "/operation-stats").await;
+    let total: i64 = stats["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["calls"].as_i64().unwrap())
+        .sum();
+    assert_eq!(
+        total, o["pulse"]["op_calls_30d"],
+        "pulse matches the 30-day operation-call total: {stats}"
+    );
+}

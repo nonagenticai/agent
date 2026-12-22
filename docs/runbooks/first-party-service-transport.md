@@ -11,6 +11,13 @@ Measured 2026-12-13: a job API key against `site_authoring` answered `200` with 
 empty `content` even with a live release — the runtime turn is case-managed, not a
 free-form chat answer. The member path is the transport for a composer.
 
+**Tenant placement (live 2026-12-22).** `site_authoring` is production chat-bridge
+infrastructure and moved to the new dedicated production tenant "NonAgentic Studio";
+the legacy NonAgentic tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` is archived. The
+Frappe Helpdesk worker webhook binding lives on the RaiseMyTickets Demo tenant
+`01a26e61-15a7-7428-9ee5-3103170ebf17`; the legacy RaiseMyTickets tenant
+`cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` is archived.
+
 ## 1. Service account → member (the durable first-party path)
 
 `scripts/agent-service-account.sh --client <id> --job <job> --tenant <uuid>` performs steps

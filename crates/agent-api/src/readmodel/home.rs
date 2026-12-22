@@ -7,7 +7,7 @@
 //! `owner_role` (a role key, or `automatic` when the platform retries it) and `due_at` (none of the tenant items has one).
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
@@ -142,9 +142,12 @@ fn item(
 }
 
 /// X7 `home::attention` for the scoped tenant: what needs the tenant admin (`AttentionItem[]`), most urgent first.
-/// `invite_lifespan_s` is `INVITE_EMAIL_LIFESPAN_SECONDS` (an invite older than it has expired).
+/// `invite_lifespan_s` is `INVITE_EMAIL_LIFESPAN_SECONDS` (an invite older than it has expired). The documented
+/// tenant attention kinds all come from live state: `licence`, `provision`, `drift`, `release_waiting`, `readiness`,
+/// `template_newer`, `ingest_failed`, `llm_provider`, `agent_alert` and `invite`.
 pub async fn attention(
     conn: &mut PgConnection,
+    st: &AppState,
     t: &TenantRow,
     invite_lifespan_s: i64,
 ) -> ApiResult<Vec<Value>> {
@@ -228,6 +231,177 @@ pub async fn attention(
         it["code"] = json!(format!("{} for {} stopped ({reason}).", r.op, r.target));
         out.push(it);
     }
+    // B3: a remote slot version moved by another app (provision_state.drift) is never overwritten silently.
+    let drifted: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT target, drift FROM provision_state WHERE drift IS NOT NULL ORDER BY target",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (target, drift) in drifted {
+        let entries = drift_list(Some(&drift));
+        let entries = entries.as_array().cloned().unwrap_or_default();
+        if entries.is_empty() {
+            continue;
+        }
+        let slots: Vec<String> = entries
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} v{} → v{}",
+                    d["slot"].as_str().unwrap_or("?"),
+                    d["local_version"].as_i64().unwrap_or(0),
+                    d["remote_version"].as_i64().unwrap_or(0)
+                )
+            })
+            .collect();
+        out.push(item(
+            format!("drift:{target}"),
+            "drift",
+            "action",
+            &format!(
+                "{} settings changed outside this app",
+                wording::human_key(&target)
+            ),
+            format!("{}: {}.", wording::human_key(&target), slots.join(", ")),
+            "/admin",
+            "Review the change",
+            None,
+            None,
+            "integrations_manager",
+            None,
+        ));
+    }
+    // B3: ingest work that failed recently. A source run carries its job; an upload has no job.
+    type IngestFailure = (String, i64, Option<DateTime<Utc>>);
+    let failed_runs: Vec<IngestFailure> = sqlx::query_as(
+        "SELECT j.key, count(*), max(r.started_at) FROM source_run r \
+           JOIN jobs j ON j.tenant_id = r.tenant_id AND j.id = r.job_id \
+          WHERE r.status = 'failed' AND r.started_at >= now() - interval '7 days' \
+          GROUP BY j.key ORDER BY j.key",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (job_key, count, at) in failed_runs {
+        out.push(item(
+            format!("ingest_failed:run:{job_key}"),
+            "ingest_failed",
+            "action",
+            &format!("{count} ingest run(s) failed for this job"),
+            "A source re-sync failed; open the source runs to see the error and retry.".into(),
+            &format!("/admin/jobs/{job_key}/sources"),
+            "Open sources",
+            Some(job_key.as_str()),
+            at,
+            "knowledge_manager",
+            None,
+        ));
+    }
+    let failed_uploads: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM knowledge_upload WHERE created_at >= now() - interval '7 days' \
+           AND jsonb_path_exists(files, '$[*] ? (@.error != null)')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if failed_uploads > 0 {
+        out.push(item(
+            "ingest_failed:uploads".into(),
+            "ingest_failed",
+            "action",
+            &format!("{failed_uploads} uploaded file(s) failed to ingest"),
+            "Open the ingest jobs to see the error and upload again.".into(),
+            "/admin/knowledge/jobs",
+            "Open ingest jobs",
+            None,
+            None,
+            "knowledge_manager",
+            None,
+        ));
+    }
+    // B3: an LLM binding that cannot serve (a deleted provider, a kind mismatch) or a qualify provider without a key.
+    let platform_owned: bool =
+        sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
+            .bind(t.id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or(false);
+    let tenant_jobs = jobs::list(&mut *conn).await?;
+    if !platform_owned {
+        let missing_key: Option<String> = sqlx::query_scalar(
+            "SELECT p.name FROM llm_use_binding b \
+               JOIN llm_provider p ON p.tenant_id = b.tenant_id AND p.id = b.provider_id \
+              WHERE b.\"use\" = 'qualify' AND p.deleted_at IS NULL AND p.secret_sealed IS NULL \
+              LIMIT 1",
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(name) = missing_key {
+            out.push(item(
+                "llm_provider:qualify_key".into(),
+                "llm_provider",
+                "blocking",
+                "The qualify provider has no key",
+                format!(
+                    "{name}: store a key, otherwise customer messages are answered as unavailable."
+                ),
+                "/admin/providers",
+                "Store the key",
+                None,
+                None,
+                "integrations_manager",
+                None,
+            ));
+        }
+        for j in &tenant_jobs {
+            let job_ref = crate::design::JobRef {
+                id: j.id,
+                key: j.key.clone(),
+            };
+            let problems =
+                crate::providers::llm::live_problems(&mut *conn, &st.design, &job_ref).await?;
+            for p in problems {
+                out.push(item(
+                    format!("llm_provider:{}:{}:{}", j.key, p.use_name, p.code),
+                    "llm_provider",
+                    "blocking",
+                    &format!(
+                        "{}: {} provider can't serve",
+                        j.label,
+                        wording::human_key(p.use_name)
+                    ),
+                    p.message.clone(),
+                    "/admin/providers",
+                    "Fix the provider",
+                    Some(j.key.as_str()),
+                    None,
+                    "integrations_manager",
+                    None,
+                ));
+            }
+        }
+    }
+    // B4: open case alerts (an unknown write outcome a person must check before any retry).
+    let alert_cases: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT j.key, count(*) FROM agent_case c \
+           JOIN jobs j ON j.tenant_id = c.tenant_id AND j.id = c.job_id \
+          WHERE c.alert IS NOT NULL GROUP BY j.key ORDER BY j.key",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (job_key, count) in alert_cases {
+        out.push(item(
+            format!("agent_alert:{job_key}"),
+            "agent_alert",
+            "blocking",
+            &format!("{count} case(s) carry an alert"),
+            "A person must check the case before anything is sent again.".into(),
+            &format!("/admin/jobs/{job_key}/cases"),
+            "Open cases",
+            Some(job_key.as_str()),
+            None,
+            "operator",
+            None,
+        ));
+    }
     let lifespan = Duration::seconds(invite_lifespan_s.clamp(0, 10 * 365 * 86_400));
     let invited: Vec<(String, Option<String>, DateTime<Utc>, bool)> = sqlx::query_as(
         "SELECT u.sub, u.display_name, u.invited_at, \
@@ -272,8 +446,49 @@ pub async fn attention(
             ));
         }
     }
-    for j in jobs::list(&mut *conn).await? {
-        let newer = jobs::newer(&mut *conn, &j).await?;
+    for j in &tenant_jobs {
+        let extras = jobs::board_extras(&mut *conn, st, j, false).await?;
+        let waiting = &extras["approved_waiting"];
+        if let Some(id) = waiting["id"].as_str() {
+            out.push(item(
+                format!("release_waiting:{}:{id}", j.key),
+                "release_waiting",
+                "action",
+                &format!("An approved release is waiting to go live for {}", j.label),
+                format!("Release {id} is approved; apply it when readiness passes."),
+                &format!("/admin/jobs/{}/release", j.key),
+                "Go live",
+                Some(j.key.as_str()),
+                None,
+                "release_manager",
+                None,
+            ));
+        }
+        let missing = extras["readiness"]["missing"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !missing.is_empty() {
+            let names: Vec<&str> = missing.iter().filter_map(Value::as_str).collect();
+            out.push(item(
+                format!("readiness:{}", j.key),
+                "readiness",
+                "action",
+                &format!(
+                    "{} required setting(s) are missing before {} can go live",
+                    missing.len(),
+                    j.label
+                ),
+                names.join(", "),
+                &format!("/admin/jobs/{}/readiness", j.key),
+                "Open readiness",
+                Some(j.key.as_str()),
+                None,
+                "release_manager",
+                None,
+            ));
+        }
+        let newer = jobs::newer(&mut *conn, j).await?;
         if newer.is_empty() {
             continue;
         }
@@ -316,9 +531,9 @@ pub async fn attention(
 /// The audit statuses, in display order.
 pub const STATUSES: [&str; 5] = ["success", "failure", "denied", "error", "fallback"];
 
-/// X7 `home::activity` for the scoped tenant over the last `days`: usage and cases are B4's (zeros, not attributed);
-/// `outcomes` and `notable` come from the `ai_agent` rows of the audit log.
-pub async fn activity(conn: &mut PgConnection, days: i32) -> ApiResult<Value> {
+/// X7 `home::activity` for the scoped tenant over the last `days`: conversation usage from the usage rollup and
+/// cases from `agent_case`; `outcomes` and `notable` come from the `ai_agent` rows of the audit log.
+pub async fn activity(conn: &mut PgConnection, t: &TenantRow, days: i32) -> ApiResult<Value> {
     let counts: Vec<(String, i64)> = sqlx::query_as(
         "SELECT status, count(*) FROM audit_event \
           WHERE actor_type = 'ai_agent' AND at > now() - make_interval(days => $1) GROUP BY status",
@@ -339,22 +554,72 @@ pub async fn activity(conn: &mut PgConnection, days: i32) -> ApiResult<Value> {
     .bind(days)
     .fetch_all(&mut *conn)
     .await?;
-    let today = Utc::now().date_naive();
+    let today: NaiveDate = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
+        .fetch_one(&mut *conn)
+        .await?;
     let from = today - Duration::days(i64::from(days.max(1)) - 1);
+
+    #[derive(sqlx::FromRow)]
+    struct UsageDay {
+        day: NaiveDate,
+        turns: i64,
+        tokens: i64,
+    }
+    let usage: Vec<UsageDay> = sqlx::query_as(
+        "SELECT day, \
+                COALESCE(sum(events) FILTER (WHERE use = 'qualify'), 0)::bigint AS turns, \
+                COALESCE(sum(tokens_in + tokens_out), 0)::bigint AS tokens \
+           FROM usage_rollup_daily \
+          WHERE day BETWEEN $1 AND $2 AND source NOT IN ('generator', 'discovery', 'authoring') \
+          GROUP BY day ORDER BY day",
+    )
+    .bind(from)
+    .bind(today)
+    .fetch_all(&mut *conn)
+    .await?;
+    let by_day: BTreeMap<NaiveDate, (i64, i64)> =
+        usage.iter().map(|u| (u.day, (u.turns, u.tokens))).collect();
+    let turns: i64 = usage.iter().map(|u| u.turns).sum();
+    let tokens: i64 = usage.iter().map(|u| u.tokens).sum();
     let daily: Vec<Value> = (0..days.max(1))
-        .map(|i| json!({"day": (from + Duration::days(i64::from(i))).to_string(), "turns": 0}))
+        .map(|i| {
+            let day = from + Duration::days(i64::from(i));
+            let (turns, _) = by_day.get(&day).copied().unwrap_or_default();
+            json!({"day": day.to_string(), "turns": turns})
+        })
         .collect();
+
+    #[derive(sqlx::FromRow)]
+    struct CaseCounts {
+        cases: i64,
+        contained: i64,
+    }
+    let cases: CaseCounts = sqlx::query_as(
+        "SELECT count(*) AS cases, \
+                count(*) FILTER (WHERE status = 'resolved' AND escalation_reason IS NULL) AS contained \
+           FROM agent_case \
+          WHERE (started_at AT TIME ZONE 'UTC')::date BETWEEN $1 AND $2",
+    )
+    .bind(from)
+    .bind(today)
+    .fetch_one(&mut *conn)
+    .await?;
+    let containment = if cases.cases > 0 {
+        Some(cases.contained as f64 / cases.cases as f64)
+    } else {
+        None
+    };
     Ok(json!({
         "from": from.to_string(),
         "to": today.to_string(),
-        "turns": 0,
-        "tokens": 0,
+        "turns": turns,
+        "tokens": tokens,
         "daily": daily,
-        "cases": 0,
-        "containment": null,
+        "cases": cases.cases,
+        "containment": containment,
         "outcomes": outcomes,
         "notable": notable.iter().map(|r| event_json(r, None)).collect::<Vec<_>>(),
-        "attributed": false,
+        "attributed": t.licence_id.is_some(),
     }))
 }
 
@@ -364,7 +629,7 @@ pub async fn activity(conn: &mut PgConnection, days: i32) -> ApiResult<Value> {
 pub async fn pulses(conn: &mut PgConnection, st: &AppState, on_bus: bool) -> ApiResult<Vec<Value>> {
     let mut out = Vec::new();
     for j in jobs::list(&mut *conn).await? {
-        let extras = jobs::board_extras(&mut *conn, st, &j).await?;
+        let extras = jobs::board_extras(&mut *conn, st, &j, on_bus).await?;
         let (current, waiting) = jobs::release_lane(&mut *conn, j.id).await?;
         out.push(json!({
             "job": jobs::summary(&mut *conn, &j, on_bus).await?,

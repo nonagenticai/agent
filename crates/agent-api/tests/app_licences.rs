@@ -87,6 +87,10 @@ async fn fx(configure_strata: bool) -> Fx {
 
 /// `minter_configured` false = no `BUNDLE_MINTER_*` in the process.
 async fn fx_with(configure_strata: bool, minter_configured: bool) -> Fx {
+    fx_extra(configure_strata, minter_configured, &[]).await
+}
+
+async fn fx_extra(configure_strata: bool, minter_configured: bool, extra: &[(&str, &str)]) -> Fx {
     let up = fakes::upstream().await;
     let (url, smoke) = smoke_target().await;
     let tenant = Uuid::now_v7();
@@ -109,6 +113,9 @@ async fn fx_with(configure_strata: bool, minter_configured: bool) -> Fx {
                 v.insert(u.into(), url.clone());
                 v.insert(t.into(), format!("{}:static-{u}", Uuid::now_v7()));
             }
+        }
+        for (k, val) in extra {
+            v.insert((*k).to_string(), (*val).to_string());
         }
     })
     .await;
@@ -519,21 +526,33 @@ async fn a_bundle_the_tenant_does_not_hold_is_a_visible_retry() {
 }
 
 #[tokio::test]
-async fn a_forbidden_or_refusing_ensure_is_a_visible_retry_before_any_mint() {
+async fn a_forbidden_ensure_is_terminal_and_a_refusal_is_a_visible_retry_before_any_mint() {
     let f = fx(true).await;
     lock(&f.up.mock).ensure_status = 403;
     let err = provision_tenant(&f.e.state, f.tenant, &actor())
         .await
         .unwrap()
         .expect_err("forbidden");
-    assert_eq!((err.code, err.retry), ("bundle_ensure_forbidden", true));
+    assert_eq!((err.code, err.retry), ("bundle_ensure_forbidden", false));
+    let rows = status_rows(&f).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "the refusal is recorded on every pending app (inference-router is skipped as NotConfigured since BYO services): {rows:?}"
+    );
+    for (app, licence, _, provisioned, last_error) in &rows {
+        assert!(licence.is_none() && !*provisioned, "{app}");
+        let text = last_error.as_deref().expect("last_error recorded");
+        assert!(text.starts_with("bundle_ensure_forbidden"), "{app}: {text}");
+        assert!(text.contains("agent-licenses-admin"), "{app}: {text}");
+    }
     lock(&f.up.mock).ensure_status = 0;
     lock(&f.up.mock).ensure_refused = vec![("strata-rag".into(), "no_plan".into())];
     let err = provision_tenant(&f.e.state, f.tenant, &actor())
         .await
         .unwrap()
         .expect_err("refused");
-    assert_eq!(err.code, "bundle_ensure_refused");
+    assert_eq!((err.code, err.retry), ("bundle_ensure_refused", true));
     assert!(
         err.message.contains("strata-rag") && err.message.contains("no_plan"),
         "{}",
@@ -544,4 +563,144 @@ async fn a_forbidden_or_refusing_ensure_is_a_visible_retry_before_any_mint() {
         0,
         "nothing minted before the ensure lands"
     );
+}
+
+#[tokio::test]
+async fn a_tenant_owner_only_403_is_explained_and_recorded_on_every_pending_app() {
+    let f = fx(true).await;
+    {
+        let mut g = lock(&f.up.mock);
+        g.ensure_status = 403;
+        g.ensure_error = Some("tenant_owner_only".into());
+    }
+    let err = provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect_err("owner-only refusal");
+    assert_eq!((err.code, err.retry), ("bundle_ensure_forbidden", false));
+    assert!(err.message.contains("tenant_owner_only"), "{}", err.message);
+    assert!(
+        err.message.contains("owned by another app"),
+        "the refusal explains ownership: {}",
+        err.message
+    );
+    let rows = status_rows(&f).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (app, licence, _, provisioned, last_error) in &rows {
+        assert!(licence.is_none() && !*provisioned, "{app}");
+        let text = last_error.as_deref().expect("the error is surfaced");
+        assert!(text.starts_with("bundle_ensure_forbidden"), "{app}: {text}");
+        assert!(text.contains("tenant_owner_only"), "{app}: {text}");
+        assert!(text.contains("owned by another app"), "{app}: {text}");
+    }
+    assert_eq!(f.minter.mint_count(), 0, "nothing minted");
+}
+
+#[tokio::test]
+async fn provision_tenant_skips_an_archived_tenant() {
+    let f = fx(true).await;
+    sqlx::query("UPDATE tenants SET status = 'archived', archived_at = now() WHERE id = $1")
+        .bind(f.tenant)
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+    let done = provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect("an archived tenant is skipped, not failed");
+    assert!(done.is_empty(), "{done:?}");
+    assert!(lock(&f.up.mock).ensure_calls.is_empty(), "no ensure called");
+    assert!(
+        status_rows(&f).await.is_empty(),
+        "no tenant_app_licence row written"
+    );
+    assert_eq!(f.minter.mint_count(), 0, "nothing minted");
+}
+
+#[tokio::test]
+async fn a_timed_out_ensure_is_retried_with_a_bounded_state_and_audited() {
+    use agent_api::signup::provisioning::{RECONCILE_MAX_ATTEMPTS, reconcile};
+
+    let f = fx_extra(true, true, &[("LICENSES_ADMIN_ENSURE_TIMEOUT_MS", "100")]).await;
+    lock(&f.up.mock).ensure_delay_ms = 400;
+    let err = provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect_err("timed out");
+    assert_eq!((err.code, err.retry), ("bundle_ensure_failed", true));
+    assert!(err.message.contains("timed out"), "{}", err.message);
+    let rows = status_rows(&f).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (app, licence, _, provisioned, last_error) in &rows {
+        assert!(licence.is_none() && !*provisioned, "{app}");
+        let text = last_error.as_deref().expect("the error is surfaced");
+        assert!(
+            text.starts_with("bundle_ensure_failed") && text.contains("timed out"),
+            "{app}: {text}"
+        );
+    }
+    // The backfill retry records a bounded backoff row and audits the failure.
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-test' WHERE id = $1")
+        .bind(f.tenant)
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+    let r = reconcile(&f.e.state).await.unwrap();
+    assert_eq!(r.failed, 1, "{r:?}");
+    let (attempts, status, code, backed_off): (i32, String, String, bool) = sqlx::query_as(
+        "SELECT attempts, status, last_error, next_attempt_at > now() \
+           FROM licence_work_backoff WHERE kind = 'app_licence' AND tenant_id = $1 AND item = ''",
+    )
+    .bind(f.tenant)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    assert_eq!((attempts, status.as_str()), (1, "retrying"));
+    assert_eq!(code, "bundle_ensure_failed");
+    assert!(backed_off, "next_attempt_at is in the future");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM platform_audit WHERE action = 'license.issue_failed' \
+            AND subject_tenant = $1 AND details ->> 'code' = 'bundle_ensure_failed'",
+    )
+    .bind(f.tenant)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited, 1,
+        "the operator sees the failure in the platform audit"
+    );
+    // Bounded: the remaining attempts reach `error`, audited once more.
+    for _ in 1..RECONCILE_MAX_ATTEMPTS {
+        sqlx::query(
+            "UPDATE licence_work_backoff SET next_attempt_at = now() - interval '1 second' \
+              WHERE kind = 'app_licence' AND tenant_id = $1 AND item = ''",
+        )
+        .bind(f.tenant)
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+        reconcile(&f.e.state).await.unwrap();
+    }
+    let (attempts, status): (i32, String) = sqlx::query_as(
+        "SELECT attempts, status FROM licence_work_backoff \
+          WHERE kind = 'app_licence' AND tenant_id = $1 AND item = ''",
+    )
+    .bind(f.tenant)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        (attempts, status.as_str()),
+        (RECONCILE_MAX_ATTEMPTS, "error")
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM platform_audit WHERE action = 'license.issue_failed' \
+            AND subject_tenant = $1 AND details ->> 'code' = 'bundle_ensure_failed'",
+    )
+    .bind(f.tenant)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2, "first failure and giving up only");
 }

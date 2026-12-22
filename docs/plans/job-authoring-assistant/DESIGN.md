@@ -1,10 +1,10 @@
 # Job Authoring Assistant — design
 
-Delivery item for `nonagenticai/agent`. Lane `lane/job-authoring-assistant`, worktree
-`.worktrees/job-authoring-assistant`; local through Session 13 (nothing pushed, no PR opened —
-push + lane PR is Session 14's first step on owner approval).
-Owner request 2026-12-17 (verbatim below). Implemented from 2026-12-17 across sessions, one local
-compile per session.
+Delivery item for `nonagenticai/agent` on main (merged; historical session records below are
+from `lane/job-authoring-assistant` before the merge). Local Rust compilation is retired: the
+compile and lint verdict is `preflight.yml` and the test suite runs in CI; the "one local compile"
+lines in the session history are stale on that point only.
+Owner request 2026-12-17 (verbatim below). Implemented from 2026-12-17 across sessions.
 
 ## 1. Owner request (verbatim, 2026-12-17)
 

@@ -106,14 +106,14 @@ pub async fn db_facts(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiR
     .bind(job.id)
     .fetch_one(&mut *c)
     .await?;
+    // All releases in the 30-day window: the pulse count and operation health match the operation-call log
+    // (which is not split by release). Only calls the job did not offer are excluded.
     let ops = sqlx::query_as::<_, OpRow>(
         "SELECT operation, instance_id, count(*) AS calls, \
                 count(*) FILTER (WHERE state IN ('error', 'unknown_outcome')) AS errors \
            FROM operation_call \
           WHERE job_id = $1 AND env = 'prod' AND started_at >= now() - interval '30 days' \
             AND route <> 'not_offered' \
-            AND (release_id IS NULL OR release_id = ( \
-                SELECT r.release_id FROM job_release r WHERE r.job_id = $1 AND r.state = 'current' LIMIT 1)) \
           GROUP BY operation, instance_id",
     )
     .bind(job.id)

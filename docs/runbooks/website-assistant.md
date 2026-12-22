@@ -24,7 +24,9 @@ Companion reading: [web chat customer identity](webchat-customer-identity.md),
 | Edge public routes | `chat.nonagentic.ai` (below) |
 | Agent API | `https://agent.nonagentic.ai`, tenant-scoped by header `X-Active-Tenant-Id` |
 | Current release (all three) | read `GET /api/jobs/website_chat` per tenant; the cut id changes on every release, so never rely on a value written in this runbook |
-| Legacy dev/demo agent tenant | `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` ("NonAgentic") — not public; old binding disabled |
+| Legacy agent tenant (archived) | `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` ("NonAgentic") — archived; its `website_chat` and `website_chat_validator` jobs are archived and its old binding is disabled |
+| Production chat-bridge tenant | "NonAgentic Studio" — the dedicated production tenant hosting `site_authoring` (production chat-bridge infrastructure) |
+| RaiseMyTickets Demo tenant | `01a26e61-15a7-7428-9ee5-3103170ebf17` — hosts the Frappe Helpdesk webhook binding; legacy RaiseMyTickets tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` is archived |
 
 Each board has the custom fields `source`, `email`, `company_name`, `conversation`,
 `next_action` and the attribution fields `origin`, `landing_page`, `referrer`,
@@ -37,11 +39,16 @@ channel `chat`, areas `faq` + `handover`. Each site's department is
 `industry_dept/it_services/rmt_web` (raisemytickets.com) or
 `industry_dept/it_services/merqi_web` (merqi.nl).
 
-**Legacy dev/demo tenant.** `abc57b6f…` keeps its `website_chat` and
-`website_chat_validator` dev/demo jobs; its old binding
-(`wk_bgoiqpi2n2tmrr63hfzpmcx5`, env `test`) is disabled. `site_author` and
-`site_author_msp` are archived; `site_authoring` is kept. Public widgets use only
-the three dedicated tenants above.
+**Legacy and production tenants (live 2026-12-22).** Agent tenant `abc57b6f…`
+("NonAgentic") is archived; its `website_chat` and `website_chat_validator` jobs
+and its old binding (`wk_bgoiqpi2n2tmrr63hfzpmcx5`, env `test`) are archived or
+disabled, and no public widget uses them. `site_author` and `site_author_msp` are
+archived; `site_authoring` moved to the new dedicated production tenant
+"NonAgentic Studio" and is production chat-bridge infrastructure. Public widgets
+use only the three dedicated tenants above. The Frappe Helpdesk webhook binding
+lives on the RaiseMyTickets Demo tenant `01a26e61-15a7-7428-9ee5-3103170ebf17`;
+the legacy RaiseMyTickets tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` is
+archived.
 
 ### Public edge routes (`chat.nonagentic.ai`)
 
@@ -90,7 +97,8 @@ overrides are part of the draft: they become live only after a release cut and a
   `crm_record_handover` with source `website_chat_handover`, the handover id, reason,
   visitor facts and a short transcript excerpt, recording a CRM card on that site's
   own board. There is **no Frappe Helpdesk ticket** in the website-chat path; Frappe
-  Helpdesk is the RaiseMyTickets Demo only.
+  Helpdesk is the RaiseMyTickets Demo tenant (`01a26e61-15a7-7428-9ee5-3103170ebf17`)
+  only (legacy RaiseMyTickets tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` archived).
 
 **Attribution.** The widget sends `page_url` and `referrer` on session create.
 Migration `0283_webchat_session_attribution.sql` stores the normalised `landing_url`,
@@ -492,7 +500,9 @@ curl -sS -X POST https://agent.nonagentic.ai/api/jobs/website_chat/handover/<ite
   `01a275e3-d71c-7353-ae23-d67b321fc2f0` in `conversation_export_target`; confirm
   the raisemytickets.com and merqi.nl mappings before relying on export.
 - Frappe Helpdesk is **not** part of the website-chat path (it belongs to the
-  RaiseMyTickets Demo); do not expect or create HD Tickets for website chat.
+  RaiseMyTickets Demo tenant `01a26e61-15a7-7428-9ee5-3103170ebf17`; legacy
+  RaiseMyTickets tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` is archived); do not
+  expect or create HD Tickets for website chat.
 
 ### 4.4 Gate verdict check
 
@@ -528,9 +538,10 @@ must not be handed over.
   records handovers as CRM cards with `source=website_chat_handover`.
 - Resolve queued handover items created by test turns (take first, then resolve,
   see §4.2).
-- Never point the legacy NonAgentic dev tenant's disabled binding at a public site.
-- Temporary `platform_mcp_v2`/`v3` rows in the legacy dev tenant are inert test
-  rows with no DELETE route — leave them in place; do not force-remove them.
+- Never point the archived legacy NonAgentic tenant's (`abc57b6f…`) disabled
+  binding at a public site.
+- Temporary `platform_mcp_v2`/`v3` rows in the archived legacy tenant are inert
+  test rows with no DELETE route — leave them in place; do not force-remove them.
 
 ## 7. Links
 

@@ -1,5 +1,10 @@
 //! The job's MCP tasks and tools (crate::mcp_client): `mcpTasks`, `mcpTask`, `answerMcpTask`, `cancelMcpTask` over
-//! `mcp_tasks` / `mcp_task_answers` (0240), and `mcpTools`, the tools the MCP server offers the tenant.
+//! `mcp_tasks` / `mcp_task_answers` (0240), and `mcpTools`, the MCP server's catalog for the tenant.
+//!
+//! `GET /api/jobs/{job}/mcp-tools` is the **server catalog**, not the job's allowed tool list: the route is
+//! job-scoped only for tenancy/authorisation (the caller must be able to read that job), and the same server tools
+//! come back for every job of the tenant. A job's own operations are its compiled release/design (`GET
+//! /api/jobs/{job}/operations`, `.../tools`). The answer names this with `"scope": "server_catalog"`.
 //!
 //! Reads are any member. Answering a task's question and cancelling a task are `operator`, and only a PERSON can do
 //! either: the call goes to the MCP server as the tenant's agent (`agent:<tenant>`) on behalf of that person (`sub`). No
@@ -104,20 +109,74 @@ async fn cancel(
     Ok(Json(json!({ "sent": sent })))
 }
 
-/// The tools the MCP server offers this tenant (name, description, `_meta.operation`); `available: false` with no
-/// tools when the server cannot be asked.
+/// Names `mcpTools` as the MCP server's catalog, not the job's configured operations.
+pub const MCP_TOOLS_SCOPE: &str = "server_catalog";
+
+/// The `mcpTools` answer. `scope` makes explicit that this is the MCP server's catalog for the tenant (every tool
+/// the server offers), not the tools this job can invoke; `job` echoes the job whose tenancy authorised the read.
+fn catalog_json(job: &str, tools: Option<Vec<Value>>, reason: Option<&str>) -> Value {
+    match tools {
+        Some(tools) => json!({
+            "scope": MCP_TOOLS_SCOPE,
+            "job": job,
+            "available": true,
+            "tools": tools,
+        }),
+        None => json!({
+            "scope": MCP_TOOLS_SCOPE,
+            "job": job,
+            "available": false,
+            "tools": [],
+            "reason": reason,
+        }),
+    }
+}
+
+/// The MCP server's tools for this tenant (name, description, `_meta.operation`); `available: false` with no tools
+/// when the server cannot be asked. See [`MCP_TOOLS_SCOPE`]: this is the server catalog, scoped to the job only for
+/// authorisation/tenancy.
 async fn tools(JobMember(j): JobMember, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let m = mcp(&st)?;
     Ok(Json(match m.tools(j.t.tenant).await {
-        Ok(tools) => json!({
-            "available": true,
-            "tools": tools.iter().map(|t| json!({
-                "name": t.name, "description": t.description, "operation": t.operation,
-            })).collect::<Vec<_>>(),
-        }),
+        Ok(tools) => catalog_json(
+            &j.job_key,
+            Some(
+                tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name, "description": t.description, "operation": t.operation,
+                        })
+                    })
+                    .collect(),
+            ),
+            None,
+        ),
         Err(e) => {
             tracing::warn!(code = e.code, detail = %e.detail, "mcp: tools/list failed");
-            json!({ "available": false, "tools": [], "reason": e.code })
+            catalog_json(&j.job_key, None, Some(e.code))
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_tools_answer_names_the_server_catalog() {
+        let tools = vec![
+            json!({"name": "coding_open_pr", "description": "Open a PR", "operation": "coding.open_pr"}),
+        ];
+        let ok = catalog_json("book_coach", Some(tools.clone()), None);
+        assert_eq!(ok["scope"], "server_catalog");
+        assert_eq!(ok["job"], "book_coach");
+        assert_eq!(ok["available"], true);
+        assert_eq!(ok["tools"], json!(tools));
+        let unavailable = catalog_json("website_chat", None, Some("upstream_unavailable"));
+        assert_eq!(unavailable["scope"], "server_catalog");
+        assert_eq!(unavailable["available"], false);
+        assert_eq!(unavailable["tools"], json!([]));
+        assert_eq!(unavailable["reason"], "upstream_unavailable");
+    }
 }

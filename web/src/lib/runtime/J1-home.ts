@@ -6,6 +6,13 @@ import type { OpenCases } from '$lib/api/types/status';
 
 const plural = (n: number, w: string, many = `${w}s`) => `${n} ${n === 1 ? w : many}`;
 
+/** A job's north-star label as the dashboard shows it, or `null` while the job has not set one (the tile is hidden
+ * instead of reading "North star · "). */
+export function northStarLabel(label: string | null | undefined): string | null {
+	const text = (label ?? '').trim();
+	return text ? text : null;
+}
+
 export interface Lane {
 	key: string;
 	label: string;
