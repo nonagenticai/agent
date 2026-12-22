@@ -325,7 +325,10 @@ impl std::fmt::Debug for OpenAiDrafter {
 pub fn platform_funding(base_url: &str) -> &'static str {
     let host = reqwest::Url::parse(base_url.trim())
         .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        })
         .unwrap_or_default();
     let private_ip = host
         .trim_matches(|c| c == '[' || c == ']')
@@ -334,7 +337,11 @@ pub fn platform_funding(base_url: &str) -> &'static str {
             std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.octets()[0] == 100,
             std::net::IpAddr::V6(v) => v.is_loopback(),
         });
-    if host.ends_with(".internal") || host == "localhost" || private_ip {
+    if host.ends_with(".internal")
+        || host.ends_with(".cluster.local")
+        || host == "localhost"
+        || private_ip
+    {
         "local_gpu"
     } else {
         "platform_external"
@@ -643,6 +650,14 @@ mod tests {
             "local_gpu"
         );
         assert_eq!(platform_funding("http://100.64.0.9:8001/v1"), "local_gpu");
+        assert_eq!(
+            platform_funding("http://router.cluster.local:8150/api"),
+            "local_gpu"
+        );
+        assert_eq!(
+            platform_funding("http://router.cluster.local.:8150/api"),
+            "local_gpu"
+        );
         assert_eq!(
             platform_funding("https://api.openai.com/v1"),
             "platform_external"

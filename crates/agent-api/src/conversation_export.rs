@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, Row};
 use uuid::Uuid;
 
@@ -241,12 +242,9 @@ async fn export_group(
         "external_customer_ref": customer_id,
         "meta": export_meta,
     });
+    let upsert_key = upsert_idempotency_key(conversation, &upsert);
     client
-        .invoke_action(
-            "conversations.upsert",
-            upsert,
-            Some(&format!("agent-export:{conversation}")),
-        )
+        .invoke_action("conversations.upsert", upsert, Some(&upsert_key))
         .await
         .map_err(|e| format!("upsert: {e}"))?;
     let turns: Vec<Value> = messages
@@ -277,6 +275,17 @@ async fn export_group(
         .await
         .map_err(|e| format!("import_turns: {e}"))?;
     Ok(())
+}
+
+/// The idempotency key of one conversation upsert. A conversation's payload changes when a later
+/// message exports it again with new `meta` (for example a `contact_card` surface stored after the
+/// first turn); a key fixed to the conversation alone makes the Conveyor action refuse the changed
+/// payload (`conveyor_action_refused`). Hashing the serialized payload keeps an identical retry
+/// deduplicated while a changed payload gets its own key.
+fn upsert_idempotency_key(conversation: &str, upsert: &Value) -> String {
+    let bytes = serde_json::to_vec(upsert).unwrap_or_default();
+    let hash = hex::encode(Sha256::digest(&bytes));
+    format!("agent-export:{conversation}:{}", &hash[..16])
 }
 
 /// Add the conversation's stored A2UI surfaces to an upsert's `meta` (`surfaces: [{surfaceId, operations}]`),
@@ -438,11 +447,26 @@ async fn mark_failed(
 mod tests {
     use super::{
         Claimed, WebChatAttribution, select_export_token, session_meta_mut, surfaces_meta_mut,
-        turn_meta,
+        turn_meta, upsert_idempotency_key,
     };
     use crate::interaction::a2ui::SurfaceSnapshot;
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn upsert_key_tracks_the_payload_not_only_the_conversation() {
+        let base = json!({"external_id": "conv-1", "meta": {"source": "agent"}});
+        let same = json!({"external_id": "conv-1", "meta": {"source": "agent"}});
+        let with_surface = json!({"external_id": "conv-1", "meta": {"source": "agent", "surfaces": [{"surfaceId": "contact_card"}]}});
+        assert_eq!(
+            upsert_idempotency_key("conv-1", &base),
+            upsert_idempotency_key("conv-1", &same)
+        );
+        assert_ne!(
+            upsert_idempotency_key("conv-1", &base),
+            upsert_idempotency_key("conv-1", &with_surface)
+        );
+    }
 
     #[test]
     fn per_tenant_token_map_selects_the_matching_tenant_and_never_legacy() {
