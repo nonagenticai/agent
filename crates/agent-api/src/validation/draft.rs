@@ -278,14 +278,10 @@ impl Prober for Probes {
         design: CaseDesign,
         text: &'a str,
     ) -> futures_util::future::BoxFuture<'a, ApiResult<probe::Probe>> {
-        Box::pin(probe::probe_turn_with(
-            &self.st,
-            &self.acting,
-            &self.job,
-            design,
-            text,
-            &probe::ProbeOpts::new(&self.st).with_budget(PROBE_BUDGET),
-        ))
+        let opts = probe::ProbeOpts::new(&self.st).with_budget(PROBE_BUDGET);
+        Box::pin(async move {
+            probe::probe_turn_with(&self.st, &self.acting, &self.job, design, text, &opts).await
+        })
     }
 }
 
