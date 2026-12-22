@@ -20,6 +20,7 @@
 //! `scan_unavailable`, `storage_unavailable`) and store nothing; a tenant without a readable licence cannot store a
 //! file (`storage_unavailable`).
 use std::future::Future;
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -31,6 +32,7 @@ use super::artifacts::{ArtifactsClient, Fail, Licence};
 use super::validate::{Accepted, reason};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use crate::tenants::app_licence::{App, BundleMinter};
 
 /// The default per-tenant quota (live attachment bytes): 1 GiB. The setting that overrides it is read by the caller.
 pub const DEFAULT_QUOTA_BYTES: i64 = 1024 * 1024 * 1024;
@@ -129,10 +131,24 @@ pub trait AttachmentStore: Send + Sync {
 }
 
 /// [`AttachmentStore`] over `conversation_attachment` and artifact_service.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PgAttachmentStore {
     quota_bytes: i64,
     artifacts: ArtifactsClient,
+    /// The tenant's minted `App::Agent` bearer minter: the credential the runner uploads generated attachments
+    /// with, accepted by artifact_service as any active licence for the tenant. Downloads present it first so a
+    /// `X-Visibility: user` artifact uploaded by the runner is visible to the same subject. `None` only for a store
+    /// built directly without a process state.
+    minter: Option<Arc<BundleMinter>>,
+}
+
+impl std::fmt::Debug for PgAttachmentStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgAttachmentStore")
+            .field("quota_bytes", &self.quota_bytes)
+            .field("artifacts", &self.artifacts)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgAttachmentStore {
@@ -141,15 +157,18 @@ impl PgAttachmentStore {
         Self {
             quota_bytes,
             artifacts,
+            minter: None,
         }
     }
 
-    /// The store of this process: the configured quota and artifact_service.
+    /// The store of this process: the configured quota and artifact_service, plus the bundle minter of the tenant's
+    /// artifact bearer.
     pub fn for_state(st: &AppState) -> Self {
-        Self::new(
-            st.cfg.attachment_quota_bytes,
-            ArtifactsClient::for_state(st),
-        )
+        Self {
+            quota_bytes: st.cfg.attachment_quota_bytes,
+            artifacts: ArtifactsClient::for_state(st),
+            minter: Some(st.bundle_minter.clone()),
+        }
     }
 
     /// The attachment `id` of `conversation_id`, bytes included, downloaded on an explicit `lic` rather than the
@@ -161,6 +180,20 @@ impl PgAttachmentStore {
         conversation_id: &str,
         id: Uuid,
         lic: &Licence,
+    ) -> ApiResult<Option<StoredAttachment>> {
+        self.get_on(conn, conversation_id, id, &[lic]).await
+    }
+
+    /// The row and its bytes, trying each tenant credential in `licences` in order. artifact_service's
+    /// `X-Visibility: user` rows are readable only by the licence subject that uploaded them; a tenant's
+    /// standalone stored licence and its minted `App::Agent` bearer have different subjects. Only a service-level
+    /// 404 advances to the next credential; the row read is always RLS-scoped to this tenant and conversation.
+    async fn get_on(
+        &self,
+        conn: &mut PgConnection,
+        conversation_id: &str,
+        id: Uuid,
+        licences: &[&Licence],
     ) -> ApiResult<Option<StoredAttachment>> {
         let row = sqlx::query(
             "SELECT id, artifact_id, conversation_id, message_id, direction, media_type, byte_size, display_name, \
@@ -175,20 +208,62 @@ impl PgAttachmentStore {
         let Some(row) = row else { return Ok(None) };
         let meta = meta_of(&row)?;
         let sha256: Vec<u8> = row.try_get("sha256")?;
-        let bytes = match self.artifacts.download(lic, meta.artifact_id).await {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                // a live row whose artifact is gone: not "no such attachment" for the person, an outage for us
-                tracing::error!(attachment = %meta.id, "attachment_bytes_missing");
-                return Err(fetch_failed(Fail::Storage));
+        let mut bytes = None;
+        let mut last_failure = None;
+        for lic in licences {
+            match self.artifacts.download(lic, meta.artifact_id).await {
+                Ok(Some(b)) => {
+                    bytes = Some(b);
+                    break;
+                }
+                Ok(None) => continue,
+                Err(f) => {
+                    last_failure = Some(f);
+                    continue;
+                }
             }
-            Err(f) => return Err(fetch_failed(f)),
+        }
+        let Some(bytes) = bytes else {
+            if let Some(f) = last_failure {
+                return Err(fetch_failed(f));
+            }
+            // a live row whose artifact is gone (or hidden from every tenant credential): not "no such attachment"
+            // for the person, an outage for us
+            tracing::error!(attachment = %meta.id, "attachment_bytes_missing");
+            return Err(fetch_failed(Fail::Storage));
         };
         if Sha256::digest(&bytes).as_slice() != sha256.as_slice() {
             tracing::error!(attachment = %meta.id, "attachment_bytes_changed");
             return Err(fetch_failed(Fail::Storage));
         }
         Ok(Some(StoredAttachment { meta, bytes }))
+    }
+
+    /// The tenant credentials a download may present: the minted `App::Agent` bearer (the runner's upload
+    /// credential) first, then the tenant's standalone stored licence for rows uploaded through it. Both belong to
+    /// the tenant `conn`'s transaction is scoped to; artifact_service still enforces the row's visibility.
+    async fn download_licences(&self, conn: &mut PgConnection) -> ApiResult<Vec<Licence>> {
+        let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id, licence_token_encrypted FROM tenants WHERE id = app_current_tenant()",
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((tenant, sealed)) = row else {
+            return Ok(Vec::new());
+        };
+        let mut licences = Vec::new();
+        if let Some(minter) = self.minter.as_ref() {
+            match minter.mint(tenant, App::Agent).await {
+                Ok(m) => licences.push(Licence::from_token(tenant, m.token.expose().to_owned())),
+                Err(e) => {
+                    tracing::warn!(%tenant, error = ?e, "attachment_artifact_bearer_unavailable");
+                }
+            }
+        }
+        if let Some(l) = self.artifacts.open(tenant, sealed) {
+            licences.push(l);
+        }
+        Ok(licences)
     }
 
     /// An upload whose request failed after [`put`](AttachmentStore::put) returned (the audit row or the commit): the
@@ -498,10 +573,12 @@ impl AttachmentStore for PgAttachmentStore {
         conversation_id: &str,
         id: Uuid,
     ) -> ApiResult<Option<StoredAttachment>> {
-        let Some(lic) = self.artifacts.licence(&mut *conn).await? else {
+        let licences = self.download_licences(&mut *conn).await?;
+        if licences.is_empty() {
             return Err(fetch_failed(Fail::Storage));
-        };
-        self.get_with(conn, conversation_id, id, &lic).await
+        }
+        let refs: Vec<&Licence> = licences.iter().collect();
+        self.get_on(conn, conversation_id, id, &refs).await
     }
 
     async fn link_to_message(

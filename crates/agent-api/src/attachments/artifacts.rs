@@ -179,7 +179,7 @@ impl ArtifactsClient {
         &self.db
     }
 
-    fn open(&self, tenant: Uuid, sealed: Option<String>) -> Option<Licence> {
+    pub(crate) fn open(&self, tenant: Uuid, sealed: Option<String>) -> Option<Licence> {
         let sealed = sealed?;
         match self.identity.cipher.open(tenant, &sealed) {
             Ok(token) => Some(Licence { tenant, token }),
