@@ -286,3 +286,53 @@ async fn estimate_fallback_and_access() {
         "{b}"
     );
 }
+
+#[tokio::test]
+async fn run_list_and_detail_return_the_provisional_tags_cut_by_the_run() {
+    let x = setup().await;
+    let id = run(&x, x.f.tenant, None, "running", 0, &[("journey", false)]).await;
+    let family: String = sqlx::query_scalar("SELECT key FROM layer ORDER BY key LIMIT 1")
+        .fetch_one(&x.e.owner)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE generator_run SET output = ARRAY[$2::text] WHERE id = $1")
+        .bind(id)
+        .bind(format!("{family}@v1"))
+        .execute(&x.e.owner)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO layer_tag (family, version, content_hash, note, provisional, tagged_by) \
+         VALUES ($1, 0, $2, 'Generator draft', true, $3)",
+    )
+    .bind(&family)
+    .bind(format!("sha256:{}", "0".repeat(64)))
+    .bind(format!("generator:{id}"))
+    .execute(&x.e.owner)
+    .await
+    .unwrap();
+    let other = run(&x, x.f.tenant, None, "running", 0, &[]).await;
+    let sa = super_admin();
+    let (s, b) = send(&x.e.app, get("/api/platform/generator/runs", Some(&sa))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let items = b["items"].as_array().unwrap();
+    let row = items.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(
+        row["provisional_tags"],
+        json!([format!("{family}@v0")]),
+        "{row}"
+    );
+    let row_other = items.iter().find(|r| r["id"] == other).unwrap();
+    assert_eq!(row_other["provisional_tags"], json!([]), "{row_other}");
+    let (s, d) = send(
+        &x.e.app,
+        get(&format!("/api/platform/generator/runs/{id}"), Some(&sa)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(
+        d["provisional_tags"],
+        json!([format!("{family}@v0")]),
+        "{d}"
+    );
+}

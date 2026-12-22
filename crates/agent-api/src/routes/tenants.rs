@@ -27,7 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor, PlatformEvent};
@@ -283,6 +283,28 @@ async fn get_licence(
     let tenant = tenant_id(&p.tenant_id)?;
     let (mut tx, row) = scoped(&st, tenant).await?;
     let stored = crate::licensing::verdict::read(&mut tx, tenant).await?;
+    // The tenant's per-app licence status rows (inference-router, strata-rag, strata-ingest): ids and the last
+    // provisioning/smoke error so an operator sees why an app licence is missing (never a token; none is stored).
+    let rows = sqlx::query(
+        "SELECT app_key, licence_id, token_id, provisioned_at, last_smoke_at, last_error \
+           FROM tenant_app_licence WHERE tenant_id = $1 ORDER BY app_key",
+    )
+    .bind(tenant)
+    .fetch_all(&mut tx)
+    .await?;
+    let app_licences: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "app_key": r.get::<String, _>("app_key"),
+                "licence_id": r.get::<Option<String>, _>("licence_id"),
+                "token_id": r.get::<Option<String>, _>("token_id"),
+                "provisioned_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("provisioned_at"),
+                "last_smoke_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_smoke_at"),
+                "last_error": r.get::<Option<String>, _>("last_error"),
+            })
+        })
+        .collect();
     tx.commit().await?;
     let tenant_plan = plan(&st);
     let mut licence = readmodel::tenant::tenant_licence(&row, tenant_plan);
@@ -322,6 +344,7 @@ async fn get_licence(
     Ok(Json(json!({
         "licence": licence,
         "verdict": verdict,
+        "app_licences": app_licences,
     })))
 }
 

@@ -476,6 +476,44 @@ async fn licence_read_reports_the_stored_verdict_kid() {
 }
 
 #[tokio::test]
+async fn licence_read_surfaces_app_licence_status_and_errors() {
+    let e = common::env().await;
+    let a = Uuid::new_v4();
+    insert_tenant(&e.owner, a, "Alpha").await;
+    sqlx::query(
+        "INSERT INTO tenant_app_licence (tenant_id, app_key, licence_id, provisioned_at, last_error) \
+         VALUES ($1, 'inference-router', 'lic-ir', now(), NULL), \
+                ($1, 'strata-rag', NULL, NULL, 'bundle_ensure_failed: licences bundle ensure failed: timed out')",
+    )
+    .bind(a)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let (s, body) = send(
+        &e.app,
+        get(&format!("/api/tenants/{a}/licence"), Some(&super_admin())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let apps = body["app_licences"].as_array().unwrap();
+    assert_eq!(apps.len(), 2, "{body}");
+    let router = apps
+        .iter()
+        .find(|r| r["app_key"] == "inference-router")
+        .unwrap();
+    assert_eq!(router["licence_id"], "lic-ir");
+    assert!(router["provisioned_at"].is_string());
+    assert!(router["last_error"].is_null());
+    let rag = apps.iter().find(|r| r["app_key"] == "strata-rag").unwrap();
+    assert!(rag["licence_id"].is_null());
+    assert!(rag["provisioned_at"].is_null());
+    assert_eq!(
+        rag["last_error"], "bundle_ensure_failed: licences bundle ensure failed: timed out",
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn footprint_history_filters_lifecycle_actions() {
     let e = common::env().await;
     let a = Uuid::new_v4();

@@ -75,6 +75,12 @@ per-caller routing, and no credential or private host in public documentation.
 
 ## Decision notes
 
+- **2026-12-22 — legacy tenants archived; production placements.** The legacy NonAgentic tenant
+  `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` is archived with its `website_chat` /
+  `website_chat_validator` jobs; `site_authoring` (production chat-bridge infrastructure) moved to
+  the new dedicated production tenant "NonAgentic Studio". The Frappe Helpdesk webhook binding
+  lives on RaiseMyTickets Demo `01a26e61-15a7-7428-9ee5-3103170ebf17`; the legacy RaiseMyTickets
+  tenant `cd3c1aa9-b59c-427f-ac34-fac50b2a1aa2` is archived.
 - **2026-12-15 — one tenant per site, narrow tool licence.** Each website assistant runs as its
   own dedicated agent tenant with jobs `website_chat` and `website_chat_validator`; the tenant's
   agent licence in `nonagenticai_mcp_server` admits only that site's website tools (four operations

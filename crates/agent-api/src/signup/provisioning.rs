@@ -1569,7 +1569,7 @@ pub async fn reconcile(st: &AppState) -> ApiResult<Reconciled> {
             continue;
         };
         r.failed += 1;
-        match backoff_fail(st, &kind, tenant, &reference, code).await {
+        match backoff_fail(st, &kind, tenant, &reference, code, false).await {
             Ok(Some((attempts, status))) => {
                 let f = Failure {
                     kind: &kind,
@@ -1614,16 +1614,16 @@ async fn backfill_app_licences(st: &AppState, actor: &Actor, r: &mut Reconciled)
         }
     };
     for tenant in tenants {
-        let failure: Option<&'static str> =
+        let (failure, terminal): (Option<&'static str>, bool) =
             match app_licence::provision_tenant(st, tenant, actor).await {
                 Ok(Ok(_)) => {
                     r.app_licences += 1;
-                    None
+                    (None, false)
                 }
-                Ok(Err(e)) => Some(e.code),
+                Ok(Err(e)) => (Some(e.code), !e.retry),
                 Err(e) => {
                     tracing::warn!(%tenant, error = %e, "app_licence_backfill_failed");
-                    Some("internal_error")
+                    (Some("internal_error"), false)
                 }
             };
         let Some(code) = failure else {
@@ -1633,7 +1633,7 @@ async fn backfill_app_licences(st: &AppState, actor: &Actor, r: &mut Reconciled)
             continue;
         };
         r.failed += 1;
-        match backoff_fail(st, "app_licence", tenant, "", code).await {
+        match backoff_fail(st, "app_licence", tenant, "", code, terminal).await {
             Ok(Some((attempts, status))) => {
                 let f = Failure {
                     kind: "app_licence",
@@ -1676,13 +1676,16 @@ async fn backoff_clear(st: &AppState, kind: &str, tenant: Uuid, item: &str) -> A
 }
 
 /// Record one more failure of an item; answers `(attempts, status)` when its state changed (first failure, a new code
-/// while retrying, or the move to `error`), i.e. when it is to be audited.
+/// while retrying, or the move to `error`), i.e. when it is to be audited. `terminal` (a refusal that will fail
+/// identically: e.g. a 403 ownership refusal) records `error` at once and backs off at the cap, so the operator sees
+/// the refusal without a futile retry loop; a retryable failure is bounded at [`RECONCILE_MAX_ATTEMPTS`].
 async fn backoff_fail(
     st: &AppState,
     kind: &str,
     tenant: Uuid,
     item: &str,
     code: &'static str,
+    terminal: bool,
 ) -> ApiResult<Option<(i32, &'static str)>> {
     let mut tx = begin_platform(&st.db).await?;
     let prev: Option<(i32, String, String)> = sqlx::query_as(
@@ -1695,10 +1698,15 @@ async fn backoff_fail(
     .fetch_optional(&mut *tx)
     .await?;
     let attempts = prev.as_ref().map_or(0, |p| p.0).saturating_add(1);
-    let status = if attempts >= RECONCILE_MAX_ATTEMPTS {
+    let status = if terminal || attempts >= RECONCILE_MAX_ATTEMPTS {
         "error"
     } else {
         "retrying"
+    };
+    let backoff_attempts = if terminal {
+        RECONCILE_MAX_ATTEMPTS
+    } else {
+        attempts
     };
     sqlx::query(
         "INSERT INTO licence_work_backoff (kind, tenant_id, item, attempts, status, last_error, next_attempt_at) \
@@ -1713,7 +1721,7 @@ async fn backoff_fail(
     .bind(attempts)
     .bind(status)
     .bind(code)
-    .bind(reconcile_backoff_secs(attempts))
+    .bind(reconcile_backoff_secs(backoff_attempts))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
