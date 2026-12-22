@@ -1048,7 +1048,12 @@ pub async fn delete_endpoint(
             .execute(&mut *c)
             .await?;
     if r.rows_affected() > 0 {
-        sync_slot_removed(c, tenant, service).await?;
+        let skipped = existing
+            .as_ref()
+            .is_some_and(|r| slot_sync_skip_reason(r.destination_url.as_deref()).is_some());
+        if !skipped {
+            sync_slot_removed(c, tenant, service).await?;
+        }
         if let Some(slot) = slot_for_service(service) {
             crate::knowledge::model_changes::on_slot_saved(
                 c,
@@ -1077,6 +1082,36 @@ fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
     }
 }
 
+/// Why a slot service's destination must not be pushed to strata (`provider_host_not_allowed`): strata only
+/// accepts a public host. Platform-internal destinations (`api.nonagentic.ai`, `*.internal`, `*.cluster.local`,
+/// private/tailnet IP literals) are skipped explicitly instead of failing the outbox row and alerting operators.
+pub fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
+    let raw = url?.trim();
+    let parsed = Url::parse(raw).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "api.nonagentic.ai" {
+        return Some("platform_internal_destination");
+    }
+    if host == "internal"
+        || host.ends_with(".internal")
+        || host.ends_with(".cluster.local")
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return Some("internal_destination");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && !crate::netguard::is_public(ip)
+    {
+        return Some("non_public_destination");
+    }
+    None
+}
+
 /// Mirror a saved slot service into a `connections_put` outbox row for strata. The sealed token stays on
 /// `tenant_service_endpoint`; a newly supplied token sets `key_ref` to that row id, while an unchanged token omits
 /// `api_key` so strata keeps the stored key for the same base URL (contract `slot_sync.omit_secret`).
@@ -1090,6 +1125,35 @@ async fn sync_slot(
     let Some(slot) = slot_for_service(&row.service) else {
         return Ok(());
     };
+    if let Some(reason) = slot_sync_skip_reason(row.destination_url.as_deref()) {
+        let host = row
+            .destination_url
+            .as_deref()
+            .map(crate::providers::slots::host_of)
+            .unwrap_or_else(|| "the provider".into());
+        let target = crate::providers::slots::target_of(slot);
+        // A failed/dead push for this slot alone is cleared here: the skipped destination is not an operator
+        // alert. Rows that also carry another slot are left for that slot's next save.
+        sqlx::query(
+            "UPDATE provision_outbox SET status = 'cancelled', completed_at = now(), updated_at = now() \
+              WHERE tenant_id = $1 AND target = $2 AND op = 'connections_put' \
+                AND status IN ('failed', 'dead') \
+                AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'slots') e \
+                                 WHERE e->>'slot' <> $3)",
+        )
+        .bind(tenant)
+        .bind(target.as_str())
+        .bind(slot.as_str())
+        .execute(&mut *c)
+        .await?;
+        tracing::info!(
+            service = %row.service,
+            host = %host,
+            reason,
+            "slot_sync_skipped"
+        );
+        return Ok(());
+    }
     let design = SlotDesign {
         kind: slot_kind(&row.service, row.api_format.as_deref()).to_string(),
         base_url: row.destination_url.clone(),
@@ -1896,5 +1960,30 @@ mod tests {
         );
         let e = validate_write("llm_small", None, &base).unwrap_err();
         assert_eq!(e.code, "token_required");
+    }
+
+    #[test]
+    fn slot_sync_skips_platform_internal_and_non_public_destinations() {
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://api.nonagentic.ai/inference-router")),
+            Some("platform_internal_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://inference-router.internal/v1")),
+            Some("internal_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://10.0.0.5/v1")),
+            Some("non_public_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://100.64.0.9:8150/api")),
+            Some("non_public_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://provider.example/v1")),
+            None
+        );
+        assert_eq!(slot_sync_skip_reason(None), None);
     }
 }

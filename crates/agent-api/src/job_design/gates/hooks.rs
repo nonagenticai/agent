@@ -206,7 +206,11 @@ impl ReplyGate for ReplyPoint {
                     design: input.design,
                     point: GatePoint::R1,
                     tool: None,
-                    state: state::response_state(input.reply, input.operations),
+                    state: state::response_state_with_context(
+                        input.reply,
+                        input.operations,
+                        input.context,
+                    ),
                     conversation_id: input.conversation_id,
                     case_id: Some(input.case_id),
                     activity: None,

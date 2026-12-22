@@ -3,9 +3,9 @@
 //!
 //! - [`RequestGate`] is P1, asked by the drain (crate::turn::drain) on every turn before the qualifier.
 //! - [`ReplyGate`] is R1 (B5 T12), asked by the interaction daemon (crate::runtime::interaction) inside the reply's
-//!   transaction, before the reply is appended: `handover` queues a handover and stores the notice instead of the
-//!   reply, `block` stores nothing for the customer (a `gate` case event). The P2 tool gate is the runner's
-//!   `ToolGate` (crate::runtime::runner::authorise), asked per call.
+//!   transaction, before the reply is appended: a non-allow verdict regenerates the reply once with gate feedback;
+//!   if it is still non-allow, a handover is queued and the notice stored instead of the reply. The P2 tool gate is
+//!   the runner's `ToolGate` (crate::runtime::runner::authorise), asked per call.
 //! - A verdict's [`VerdictCause`] tells "a gate answered and fired" ([`VerdictCause::Fired`]) from "the gate
 //!   service could not answer and the point fails closed" ([`VerdictCause::Unavailable`]). A handover verdict maps to
 //!   the handover reason `gate_blocked` or `gate_unavailable` ([`GateVerdict::handover_reason`]); both follow the
@@ -24,6 +24,7 @@ use uuid::Uuid;
 use super::design::RuntimeDesign;
 use super::scope::Env;
 use crate::design::JobRef;
+use crate::job_design::gates::state::ResponseContext;
 use crate::state::AppState;
 
 /// What a gate point decided for the turn (B5: any `handover` beats any `block` beats `allow`).
@@ -147,6 +148,8 @@ pub struct ReplyInput<'a> {
     pub case_id: &'a str,
     pub reply: &'a str,
     pub operations: &'a [(String, String)],
+    /// Cited passages and verified-customer scope for R1's context questions (`gates::state`).
+    pub context: Option<&'a ResponseContext>,
     pub design: &'a RuntimeDesign,
 }
 

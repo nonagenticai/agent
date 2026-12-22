@@ -205,12 +205,6 @@ impl Interaction {
                 let (rel, rev) = (case.release_id.clone(), case.draft_rev);
                 let rc = ReplyCase::of(&self.scope, &self.design, &job, r, conv, rel, rev);
                 match reply_gate::check(self.reply_gate.as_ref(), &mut tx, rc).await? {
-                    Some(Gated::Blocked) => {
-                        tx.commit().await?;
-                        return Ok(Delivery::Withheld {
-                            reason: "gate_blocked",
-                        });
-                    }
                     Some(Gated::Notice(n)) => {
                         queued = n.item;
                         let m = StoredMsg {
@@ -220,9 +214,15 @@ impl Interaction {
                         };
                         (m, true, false)
                     }
+                    Some(Gated::Regenerated { text }) => {
+                        let (m, asked) = self
+                            .write(&mut tx, &job, r, extras, &case, trace.as_ref(), Some(&text))
+                            .await?;
+                        (m, true, asked)
+                    }
                     None => {
                         let (m, asked) = self
-                            .write(&mut tx, &job, r, extras, &case, trace.as_ref())
+                            .write(&mut tx, &job, r, extras, &case, trace.as_ref(), None)
                             .await?;
                         (m, true, asked)
                     }
@@ -279,6 +279,7 @@ impl Interaction {
 
     /// Store the reply, its timeline event and grounding, and the CSAT request of a resolved case (armed, unsent).
     /// Returns the reply and whether a CSAT prompt was sent (never: `false`).
+    #[allow(clippy::too_many_arguments)]
     async fn write(
         &self,
         tx: &mut PgConnection,
@@ -287,12 +288,20 @@ impl Interaction {
         extras: &ReplyExtras,
         case: &CaseRow,
         trace: Option<&ReplyTrace>,
+        text_override: Option<&str>,
     ) -> Result<(StoredMsg, bool)> {
         let case_id = r.case_id.as_str();
         let conv = case.conversation_id.as_str();
         let reply_key = format!("reply:{}", r.reply_ref());
         // compose never answers "" today; the floor keeps any future arm from doing so (PUB-2)
-        let text = reply::with_floor(&reply::compose(r));
+        let composed;
+        let text = match text_override {
+            Some(t) => reply::with_floor(t),
+            None => {
+                composed = reply::compose(r);
+                reply::with_floor(&composed)
+            }
+        };
         let s = store::append(
             tx,
             store::NewMessage {

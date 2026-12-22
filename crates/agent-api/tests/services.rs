@@ -3238,3 +3238,29 @@ async fn strata_remains_a_standard_dependency_with_an_optional_tenant_override()
     assert_eq!(plane.base_url(), fake.rag_url.trim_end_matches('/'));
     assert_eq!(plane.bearer(), Some(standard_token.as_str()));
 }
+
+#[tokio::test]
+async fn slot_sync_skips_platform_internal_destination_without_outbox_row() {
+    let (e, tenant, admin, _observer) = world().await;
+    let body = json!({
+        "destination_url": "https://api.nonagentic.ai/inference-router",
+        "provider": "inference-router",
+        "api_format": "inference_router",
+        "model": "local-llm",
+        "token": "slot-secret"
+    });
+    let (s, b) = call(&e, "PUT", "/api/services/llm_medium", &admin, body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 0,
+        "platform-internal destination must not queue a strata slot push"
+    );
+}

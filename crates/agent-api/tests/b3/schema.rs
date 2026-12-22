@@ -585,8 +585,8 @@ async fn tenant_service_endpoint_and_slot_state_checks_and_isolation() {
     .await
     .unwrap();
     for (slot, version, sealed, aad, want) in [
-        ("audio", 1, None, None, "23514"),
-        ("chat", -1, None, None, "23514"),
+        ("audio", 1, None::<&str>, None::<&str>, "23514"),
+        ("chat", -1, None::<&str>, None::<&str>, "23514"),
         ("chat", 0, Some("v2:p1:abc"), None, "23514"),
     ] {
         let err = sqlx::query(
