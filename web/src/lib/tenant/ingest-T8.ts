@@ -1,8 +1,23 @@
 // T8 Ingest jobs: the strata_ingest pipeline model. Every job walks the same five stages
-// (fetch → read → chunk → embed → index); provider slots power `read` (ocr / vision / transcribe) and `embed`.
+// (fetch → read → chunk → embed → index); tenant services power `read` (ocr / vlm / asr) and `embed`.
 // Pure functions so the page and its tests share one definition of "where did this job stop".
-import type { IngestJob, IngestStep, ProviderSlot, SlotKey } from '$lib/api/types/tenant';
+import type { ServiceKey, ServiceView } from '$lib/api/types/services';
+import type { IngestJob, IngestStep, SlotKey } from '$lib/api/types/tenant';
+import { SERVICE_SPEC_BY_KEY } from '$lib/services/catalogue';
 import { durationBetween } from '$lib/format';
+
+/** The canonical service key that configures a strata slot. */
+const SLOT_SERVICE: Record<SlotKey, ServiceKey> = {
+	embed: 'embedding',
+	rerank: 'reranker',
+	chat: 'llm_medium',
+	ocr: 'ocr',
+	vision: 'vlm',
+	transcribe: 'asr',
+};
+
+/** The canonical service key that configures `slot`. */
+export const serviceForSlot = (slot: SlotKey): ServiceKey => SLOT_SERVICE[slot];
 
 export type StageKey = 'fetch' | 'read' | 'chunk' | 'embed' | 'index';
 export type StageState = 'done' | 'running' | 'queued' | 'failed' | 'skipped' | 'none';
@@ -11,7 +26,7 @@ export interface StageDef {
 	key: StageKey;
 	label: string;
 	what: string;
-	/** Provider slots that power this stage (configured on Providers → Ingest / Knowledge slots). */
+	/** Provider slots that power this stage (configured on Services for strata_ingest / strata_rag). */
 	slots: SlotKey[];
 }
 
@@ -112,21 +127,40 @@ export function cancelEffect(j: IngestJob): string {
 	return `The step in progress (${running.join(', ')}) finishes and its result is kept; nothing after it runs. The job shows "cancelling" until then.`;
 }
 
+/** A stage's model service, as registered on Services. */
+export interface StageSlot {
+	slot: SlotKey;
+	service: ServiceKey;
+	label: string;
+	configured: boolean;
+	model: string | null;
+}
+
 export interface StageLoad {
 	stage: StageDef;
 	inFlight: IngestJob[];
 	failed: IngestJob[];
-	/** Slots of this stage, with their live state (empty / drift). */
-	slots: ProviderSlot[];
+	/** Services of this stage, with their configured state. */
+	slots: StageSlot[];
 }
 
-/** Per stage: which jobs are in it now, which stopped there, and the slots that power it. */
-export function pipelineLoad(jobs: IngestJob[], slots: ProviderSlot[]): StageLoad[] {
+/** Per stage: which jobs are in it now, which stopped there, and the services that power it. */
+export function pipelineLoad(jobs: IngestJob[], services: readonly ServiceView[]): StageLoad[] {
 	return STAGES.map((stage) => ({
 		stage,
 		inFlight: jobs.filter((j) => inFlight(j) && currentStage(j) === stage.key),
 		failed: jobs.filter((j) => j.status === 'failed' && currentStage(j) === stage.key),
-		slots: stage.slots.map((k) => slots.find((s) => s.slot === k)).filter((s): s is ProviderSlot => !!s),
+		slots: stage.slots.map((k) => {
+			const service = SLOT_SERVICE[k];
+			const view = services.find((s) => s.service === service);
+			return {
+				slot: k,
+				service,
+				label: SERVICE_SPEC_BY_KEY[service].label,
+				configured: view?.source === 'tenant',
+				model: view?.model ?? null,
+			};
+		}),
 	}));
 }
 
@@ -142,7 +176,7 @@ export interface FailureAdvice {
 }
 
 /** What stopped a failed job and what to do before Retry. */
-export function failureAdvice(job: IngestJob, slots: ProviderSlot[]): FailureAdvice {
+export function failureAdvice(job: IngestJob, services: readonly ServiceView[]): FailureAdvice {
 	const step = job.steps.find((s) => s.status === 'failed') ?? null;
 	const stage = step ? stageOf(step.kind) : null;
 	const tries = step && step.attempt > 1 ? ` after ${step.attempt} automatic attempts` : '';
@@ -151,15 +185,21 @@ export function failureAdvice(job: IngestJob, slots: ProviderSlot[]): FailureAdv
 		(step?.slot && step.error?.code === 'slot_not_configured')
 	) {
 		const key = step?.slot ?? null;
-		const slot = key ? slots.find((s) => s.slot === key) : undefined;
-		const label = slot?.label ?? key ?? 'provider';
-		const tab = slot?.service === 'strata_rag' ? 'knowledge' : 'ingest';
+		const service = key ? SLOT_SERVICE[key] : null;
+		const view = service ? services.find((s) => s.service === service) : undefined;
+		const label = service ? SERVICE_SPEC_BY_KEY[service].label : (key ?? 'provider');
+		const configured = view?.source === 'tenant';
 		return {
 			stage,
 			step,
-			cause: `${step?.kind ?? 'A step'} needs the ${label} slot, which is empty; it stopped${tries}.`,
-			fix: slot?.configured ? null : { label: `Set the ${label} slot`, href: `/admin/providers?tab=${tab}` },
-			retryReady: !!slot?.configured,
+			cause: `${step?.kind ?? 'A step'} needs the ${label} service, which is not configured; it stopped${tries}.`,
+			fix: configured
+				? null
+				: {
+						label: `Set up ${label}`,
+						href: `/admin/services#${service ?? 'strata_ingest'}`,
+					},
+			retryReady: configured,
 		};
 	}
 	return {
@@ -169,32 +209,6 @@ export function failureAdvice(job: IngestJob, slots: ProviderSlot[]): FailureAdv
 		fix: null,
 		retryReady: true,
 	};
-}
-
-export interface DriftImpact {
-	slot: ProviderSlot;
-	from: number;
-	to: number;
-	/** Finished jobs that read with the version this tenant still pins. */
-	jobs: IngestJob[];
-}
-
-/** For each drifted slot: the finished jobs whose steps ran on the older version. */
-export function driftImpact(jobs: IngestJob[], slots: ProviderSlot[]): DriftImpact[] {
-	return slots
-		.filter((s) => s.drift)
-		.map((slot) => ({
-			slot,
-			from: slot.version,
-			to: slot.drift!.remote_version,
-			jobs: jobs.filter(
-				(j) =>
-					j.status === 'completed' &&
-					j.steps.some(
-						(st) => st.slot === slot.slot && (st.slot_version ?? slot.version) < slot.drift!.remote_version,
-					),
-			),
-		}));
 }
 
 /** "succeeded on attempt 2" / "failed after 3 attempts" / ''. */

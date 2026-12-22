@@ -496,41 +496,6 @@ pub fn slot_json(
     })
 }
 
-/// The web `ProviderSlot` of nonagentic's own tenant (D70): the platform's internal kind, read from what strata
-/// serves the tenant (`cap`, a `default` source); nothing is stored per tenant.
-pub fn internal_json(
-    slot: Slot,
-    cap: Option<&Value>,
-    ip: &crate::config::InternalProvidersConfig,
-) -> Value {
-    let configured = cap
-        .and_then(|c| c.get("source"))
-        .and_then(Value::as_str)
-        .is_none_or(|s| s != "unconfigured");
-    let model = cap
-        .and_then(|c| c.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or(slot.internal_model());
-    json!({
-        "slot": slot.as_str(),
-        "service": target_of(slot).as_str(),
-        "label": slot.label(),
-        "purpose": slot.purpose(),
-        "kinds": [slot.internal_kind()],
-        "configured": configured,
-        "kind": slot.internal_kind(),
-        "base_url": slot.internal_base_url(ip),
-        "model": model,
-        "version": 0,
-        "secret": {"set": false, "updated_at": null, "fingerprint": null},
-        "updated_at": null,
-        "drift": null,
-        "used_by": slot.used_by(),
-        "source": "default",
-        "region": kinds::INTERNAL_REGION,
-    })
-}
-
 /// Every slot of a customer tenant, in slot order, from the working and remote rows.
 pub async fn views(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<Value>> {
     let rs = rows(&mut *c, tenant).await?;
@@ -678,6 +643,31 @@ pub async fn enqueue_push(
     version: i32,
     release: Option<&str>,
 ) -> ApiResult<Uuid> {
+    enqueue_push_inner(c, tenant, slot, design, version, release, true).await
+}
+
+/// Like [`enqueue_push`], but the entry carries no `key_ref`: `api_key` is omitted and strata keeps
+/// the stored key for the same base URL (contract `slot_sync.omit_secret: preserve_existing`).
+pub async fn enqueue_push_omitting_key(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    slot: Slot,
+    design: Option<&SlotDesign>,
+    version: i32,
+    release: Option<&str>,
+) -> ApiResult<Uuid> {
+    enqueue_push_inner(c, tenant, slot, design, version, release, false).await
+}
+
+async fn enqueue_push_inner(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    slot: Slot,
+    design: Option<&SlotDesign>,
+    version: i32,
+    release: Option<&str>,
+    include_key: bool,
+) -> ApiResult<Uuid> {
     let design = design.filter(|d| !d.default);
     let entry = PushSlot {
         slot: slot.as_str().to_string(),
@@ -685,7 +675,11 @@ pub async fn enqueue_push(
         kind: design.map(|d| d.kind.clone()),
         base_url: design.and_then(|d| d.base_url.clone()),
         model: design.map(|d| d.model.clone()),
-        key_ref: design.and_then(|d| d.secret_id),
+        key_ref: if include_key {
+            design.and_then(|d| d.secret_id)
+        } else {
+            None
+        },
         version,
         release: release.map(str::to_string),
     };

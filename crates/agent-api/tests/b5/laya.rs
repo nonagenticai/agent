@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_api::connectors::transport::Transport;
 use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::evaluate::{
     self, Outcome, RawAnswer, apply_rule, asked_for_tool, decide, evaluate,
@@ -15,7 +14,6 @@ use agent_api::job_design::gates::state;
 use agent_api::job_design::types::{
     EffGateQuestion, GateAction, GateDecision, GateFail, GatePoint, GateRule,
 };
-use agent_api::netguard::Policy;
 use agent_api::providers::llm::{self, Kind, Use};
 use agent_api::runtime::gates::VerdictCause;
 use agent_api::tenancy::begin_scoped;
@@ -149,9 +147,18 @@ async fn malformed(
     (StatusCode::OK, format!("{{\"answers\": [{TOKEN}"))
 }
 
+/// A benign OpenAI-compatible chat-completions answer for the tenant's `llm_small` row in a probe fixture.
+async fn chat(axum::Json(_b): axum::Json<Value>) -> axum::Json<Value> {
+    axum::Json(json!({
+        "choices": [{"message": {"role": "assistant", "content": "{\"context_space\": null, \"slots\": {}}"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    }))
+}
+
 pub async fn fake() -> Fake {
     let seen = Seen::default();
     let app = Router::new()
+        .route("/chat/v1/chat/completions", post(chat))
         .route("/ok/v1/systemone", post(ok))
         .route("/bool/v1/systemone", post(as_bool))
         .route("/slow/v1/systemone", post(slow))
@@ -724,23 +731,17 @@ fn any_job() -> JobRef {
 }
 
 #[tokio::test]
-async fn platform_owned_tenant_gates_resolve_to_internal_laya_when_key_set() {
-    let f = fake().await;
+async fn old_internal_laya_env_does_not_configure_a_tenant() {
     let tenant = Uuid::new_v4();
-    let laya_url = format!("{}/", f.url("ok"));
     let e = common::env_with(|vars| {
-        vars.insert("INTERNAL_LAYA_URL".into(), laya_url);
+        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
+        vars.insert("INTERNAL_LAYA_URL".into(), "https://laya.example".into());
         vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
     })
     .await;
     insert_tenant(&e.owner, tenant, &format!("Platform {tenant}")).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
-    let g = llm::resolve(
+    let err = llm::resolve(
         &mut tx,
         &e.state,
         tenant,
@@ -749,75 +750,25 @@ async fn platform_owned_tenant_gates_resolve_to_internal_laya_when_key_set() {
         &DesignOf::Live,
     )
     .await
-    .unwrap()
-    .expect("internal laya");
-    drop(tx);
-    assert_eq!(
-        (
-            g.kind,
-            g.provider_id,
-            g.model.as_str(),
-            g.funding,
-            g.base_url.as_str()
-        ),
-        (
-            Kind::Laya,
-            None,
-            "jev-latest",
-            "local_gpu",
-            f.url("ok").as_str()
-        )
-    );
-    assert_eq!(g.key.as_ref().map(|k| k.expose()), Some(TOKEN));
-    assert!(!format!("{g:?}").contains(TOKEN));
-    // and it is called with the licence token as the bearer
-    let c = LayaClient::for_resolved(&g, &Policy::default(), tenant)
-        .await
-        .unwrap();
-    let n = noul("N1", "P1", "closed", "handover", None);
-    let res = evaluate(Some(&c), state::request_state::<&str>(&[], "hello"), &[&n]).await;
-    assert_eq!(res.outcome, Outcome::Answered);
-    assert_eq!(
-        f.seen.all()[0].0.as_deref(),
-        Some(format!("Bearer {TOKEN}").as_str())
-    );
+    .unwrap_err();
+    assert_eq!(err.code(), "unconfigured");
 }
 
 #[tokio::test]
-async fn platform_owned_tenant_gates_unbound_without_key() {
+async fn a_tenant_without_service_rows_is_unconfigured_for_gates_and_qualify() {
     let tenant = Uuid::new_v4();
-    let e = common::env().await;
+    let e = common::env_with(|vars| {
+        vars.insert("AGENT_PLATFORM_TENANT_ID".into(), tenant.to_string());
+    })
+    .await;
     insert_tenant(&e.owner, tenant, &format!("Platform {tenant}")).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
-    let g = llm::resolve(
-        &mut tx,
-        &e.state,
-        tenant,
-        &any_job(),
-        Use::Gates,
-        &DesignOf::Live,
-    )
-    .await
-    .unwrap();
-    assert!(g.is_none());
-    // qualify still resolves to the internal vLLM
-    let q = llm::resolve(
-        &mut tx,
-        &e.state,
-        tenant,
-        &any_job(),
-        Use::Qualify,
-        &DesignOf::Live,
-    )
-    .await
-    .unwrap()
-    .expect("internal qualify");
-    assert_eq!(q.kind, Kind::Openai);
+    for use_ in [Use::Gates, Use::Qualify] {
+        let err = llm::resolve(&mut tx, &e.state, tenant, &any_job(), use_, &DesignOf::Live)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "unconfigured");
+    }
 }
 
 fn with_keys(vars: &mut std::collections::HashMap<String, String>) {
@@ -829,93 +780,58 @@ fn with_keys(vars: &mut std::collections::HashMap<String, String>) {
     vars.insert("PROVIDER_SECRET_KEY_CURRENT".into(), "p1".into());
 }
 
-/// A customer tenant on the qualify allow-list, with the internal Laya key configured: unbound gates stay unbound
-/// (no allow-list fallback for gates); its own Laya binding resolves to its provider.
+/// A tenant registers its own decision_model through the services API; the runtime resolves that row
+/// (and a tenant without one is the typed `unconfigured`, never a platform fallback).
 #[tokio::test]
-async fn customer_tenant_unaffected() {
-    let f = fake().await;
+async fn customer_tenant_registers_its_own_decision_model() {
     let tenant = Uuid::new_v4();
     let e = common::env_with(|vars| {
         with_keys(vars);
-        vars.insert("INTERACTION_LLM_TENANTS".into(), tenant.to_string());
-        vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
     })
     .await;
-    let job = crate::b5::support::new_job_for(&e, tenant).await;
-    let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
-    for of in [DesignOf::Live, DesignOf::Draft] {
-        let g = llm::resolve(&mut tx, &e.state, tenant, &job.job_ref(), Use::Gates, &of)
-            .await
-            .unwrap();
-        assert!(g.is_none(), "no allow-list fallback for gates");
-    }
-    drop(tx);
-    // bind the tenant's own Laya (draft) through the providers API
-    let mut st = e.state.clone();
-    st.connectors = Transport::new(Policy {
-        allow_loopback: true,
-        private_targets: vec![],
-    });
-    let app = agent_api::router(st);
-    let sub = format!("u-im-{}", Uuid::new_v4().simple());
-    insert_user(&e.owner, &sub, tenant, "integrations_manager").await;
-    let im = person(&sub, &[]);
+    insert_tenant(&e.owner, tenant, &format!("Services {tenant}")).await;
+    insert_user(&e.owner, "u-services-admin", tenant, "tenant_admin").await;
+    let admin = person("u-services-admin", &[]);
     let (s, b) = send(
-        &app,
-        common::json(
-            "POST",
-            "/api/providers",
-            Some(&im),
-            json!({"name": "Own Laya", "kind": "laya", "base_url": f.url("ok"), "models": ["jev-latest"],
-                   "secret": "tenant-own-key"}),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "{b}");
-    let p: Uuid = b["id"].as_str().unwrap().parse().unwrap();
-    let (s, b) = send(
-        &app,
+        &e.app,
         common::json(
             "PUT",
-            "/api/providers/uses/gates",
-            Some(&im),
-            json!({"provider_id": p, "model": "jev-latest"}),
+            "/api/services/decision_model",
+            Some(&admin),
+            json!({
+                "destination_url": "https://laya.example",
+                "provider": "laya",
+                "api_format": "systemone_jev",
+                "token": "tenant-own-key"
+            }),
         ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    let job = any_job();
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
     let g = llm::resolve(
         &mut tx,
         &e.state,
         tenant,
-        &job.job_ref(),
+        &job,
         Use::Gates,
         &DesignOf::Draft,
     )
     .await
     .unwrap()
-    .expect("the tenant binding wins");
+    .expect("the tenant decision_model row serves");
     assert_eq!(
-        (g.kind, g.provider_id, g.funding),
-        (Kind::Laya, Some(p), "tenant_byo")
+        (g.kind, g.funding, g.service.as_str(), g.model.as_str()),
+        (Kind::Laya, "tenant_byo", "decision_model", "jev-latest")
     );
+    assert_eq!(g.api_format, "systemone_jev");
     assert_eq!(g.key.as_ref().map(|k| k.expose()), Some("tenant-own-key"));
 }
 
 #[test]
-fn config_debug_redacts_laya_key() {
+fn old_internal_laya_provider_env_is_ignored() {
     let mut vars = common::base_env("postgres://owner:pw@127.0.0.1:5432/b5_cfg");
-    let cfg = agent_api::config::Config::from_lookup(|k| vars.get(k).cloned()).unwrap();
-    let ip = &cfg.internal_providers;
-    assert_eq!(
-        (
-            ip.laya_url.as_str(),
-            ip.laya_model.as_str(),
-            ip.laya_key.is_none()
-        ),
-        ("https://api.nonagentic.ai/laya", "jev-latest", true)
-    );
     vars.insert("INTERNAL_LAYA_KEY".into(), TOKEN.into());
     vars.insert(
         "INTERNAL_LAYA_URL".into(),
@@ -923,24 +839,8 @@ fn config_debug_redacts_laya_key() {
     );
     vars.insert("INTERNAL_LAYA_MODEL".into(), "jev-next".into());
     let cfg = agent_api::config::Config::from_lookup(|k| vars.get(k).cloned()).unwrap();
-    let ip = &cfg.internal_providers;
-    assert_eq!(
-        (
-            ip.laya_url.as_str(),
-            ip.laya_model.as_str(),
-            ip.laya_key.as_deref()
-        ),
-        ("https://laya.example/laya", "jev-next", Some(TOKEN))
-    );
-    for shown in [format!("{cfg:?}"), format!("{ip:?}")] {
-        assert!(!shown.contains(TOKEN), "{shown}");
-    }
-    assert!(format!("{ip:?}").contains("laya_key: Some(\"[redacted]\")"));
-    vars.insert("INTERNAL_LAYA_URL".into(), "laya.internal:9210".into());
-    let e = agent_api::config::Config::from_lookup(|k| vars.get(k).cloned())
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("INTERNAL_LAYA_URL"), "{e}");
+    assert!(!format!("{cfg:?}").contains(TOKEN));
+    assert!(cfg.internal_providers.service_actor_id.is_none());
 }
 
 #[test]

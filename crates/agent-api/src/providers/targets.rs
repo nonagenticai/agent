@@ -21,7 +21,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::kinds::Slot;
+use super::secret::{self, SecretKind};
 use super::slots::{self, SlotDesign};
+use crate::crypto::keyring::Keyring;
 use crate::design::{DesignTarget, DraftRef, Place, Registry, Scope, Snap, snap_from_json};
 use crate::error::{ApiError, ApiResult};
 use crate::release::targets::SET_BY;
@@ -347,6 +349,114 @@ pub async fn write_slot(
             .await?;
         }
     }
+    Ok(())
+}
+
+/// Mirror a saved tenant service registration into its strata slot row (contract `slot_sync`) and queue a
+/// `connections_put` push for strata. `token`: `None` keeps the slot's stored secret, `Some(None)` clears it,
+/// `Some(Some(plaintext))` seals and stores a new `provider_slot_secret`. Only the services with a slot sync
+/// target (`llm_medium`, `embedding`, `reranker`, `vlm`, `ocr`, `asr`) call this.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_slot_from_service(
+    c: &mut PgConnection,
+    keyring: Option<&Keyring>,
+    tenant: Uuid,
+    slot: Slot,
+    kind: &str,
+    base_url: Option<&str>,
+    model: Option<&str>,
+    token: Option<Option<&str>>,
+    by: &str,
+) -> ApiResult<()> {
+    let existing_secret: Option<Uuid> = sqlx::query_scalar(
+        "SELECT secret_id FROM provider_slot WHERE tenant_id = $1 AND slot = $2",
+    )
+    .bind(tenant)
+    .bind(slot.as_str())
+    .fetch_optional(&mut *c)
+    .await?
+    .flatten();
+    let (secret_id, fingerprint) = match token {
+        None => (existing_secret, None),
+        Some(None) => (None, None),
+        Some(Some(plain)) => {
+            let id = Uuid::now_v7();
+            let sealed = secret::seal(keyring, tenant, SecretKind::SlotKey, id, plain)?;
+            sqlx::query(
+                "INSERT INTO provider_slot_secret \
+                    (tenant_id, id, slot, key_sealed, fingerprint, created_by) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(tenant)
+            .bind(id)
+            .bind(slot.as_str())
+            .bind(&sealed.sealed)
+            .bind(&sealed.fingerprint)
+            .bind(by)
+            .execute(&mut *c)
+            .await?;
+            (Some(id), Some(sealed.fingerprint))
+        }
+    };
+    let design = SlotDesign {
+        kind: kind.to_string(),
+        base_url: base_url.map(str::to_string),
+        model: model.unwrap_or_default().to_string(),
+        secret_id,
+        key_kept: false,
+        fingerprint,
+        default: false,
+    };
+    write_slot(c, tenant, slot, Some(&design), by).await?;
+    let version: Option<i32> =
+        sqlx::query_scalar("SELECT version FROM provider_slot WHERE tenant_id = $1 AND slot = $2")
+            .bind(tenant)
+            .bind(slot.as_str())
+            .fetch_optional(&mut *c)
+            .await?;
+    // An unchanged token keeps the slot's stored secret in the row but sends no `api_key` (strata
+    // preserves the key for the same base URL); a replaced token sends the new sealed key.
+    if matches!(token, Some(Some(_))) {
+        slots::enqueue_push(c, tenant, slot, Some(&design), version.unwrap_or(0), None).await?;
+    } else {
+        slots::enqueue_push_omitting_key(
+            c,
+            tenant,
+            slot,
+            Some(&design),
+            version.unwrap_or(0),
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Remove a strata slot registration whose tenant service row was deleted and queue the removal push.
+pub async fn sync_slot_removed(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    slot: Slot,
+    by: &str,
+) -> ApiResult<()> {
+    let configured: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM provider_slot WHERE tenant_id = $1 AND slot = $2 AND configured)",
+    )
+    .bind(tenant)
+    .bind(slot.as_str())
+    .fetch_one(&mut *c)
+    .await?;
+    if !configured {
+        return Ok(());
+    }
+    write_slot(c, tenant, slot, None, by).await?;
+    let version: Option<i32> =
+        sqlx::query_scalar("SELECT version FROM provider_slot WHERE tenant_id = $1 AND slot = $2")
+            .bind(tenant)
+            .bind(slot.as_str())
+            .fetch_optional(&mut *c)
+            .await?;
+    slots::enqueue_push(c, tenant, slot, None, version.unwrap_or(0), None).await?;
     Ok(())
 }
 

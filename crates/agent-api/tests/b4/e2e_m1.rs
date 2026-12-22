@@ -100,23 +100,19 @@ struct M1 {
     llm: Llm,
 }
 
-/// A job of its own platform-owned tenant (`qualify` = the fake model) on a job layer of the test's own, and the
-/// job's target selection saved.
+/// A job of its own tenant (the tenant's `llm_small` service points at the fake model) on a job layer of the
+/// test's own, and the job's target selection saved.
 async fn setup(name: &str) -> M1 {
     let llm = fake_llm().await;
     let vars = r::api_vars(name).await;
     let url = llm.url.clone();
     let e = common::env_with(|v| {
         v.extend(vars.clone());
-        v.insert("INTERNAL_LLM_URL".into(), url);
+        common::services::with_keys(v);
     })
     .await;
     let f = own_job(&e, "order_desk", &SPACES, false).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(f.tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
+    common::services::llm_small(&e, f.tenant, &url, "m", "sk-test").await;
     let m = M1 { e, f, llm };
     let body =
         json!({"selection": design_contract::cuttable_selection(), "expected_updated_at": null});

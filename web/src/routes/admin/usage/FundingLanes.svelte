@@ -38,8 +38,8 @@
 			cls: 's-cust',
 			who: 'Your provider URL and token: you pay the provider directly, we only count.',
 			idle: 'No turns on your own provider yet.',
-			href: '/admin/providers',
-			link: 'Add a provider',
+			href: '/admin/services',
+			link: 'Configure services',
 		},
 	];
 	const lanes = $derived(laneTotals(report));

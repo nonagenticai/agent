@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// B4 known-customer web chat, LOCAL acceptance: a deterministic OpenAI-compatible fake for the platform's own model
-// (INTERNAL_LLM_URL, normally the pgx vLLM, unreachable from dev boxes). Follows the B8 precedent
+// B4 known-customer web chat, LOCAL acceptance: a deterministic OpenAI-compatible fake for the tenant's model
+// service (normally the pgx vLLM, unreachable from dev boxes). Follows the B8 precedent
 // (scripts/local/b8-fake-llm.mjs, which is the generator/discovery fake and is left untouched).
 //
 //   GET  /health, /__calls          liveness; call counters + the last qualifier decisions (message -> space, slots)
@@ -24,7 +24,7 @@
 //         passage, cited `[1]`; no passage -> NO_ANSWER. (Same contract as tests/kh/t7_answer.rs turn_model.)
 //     - assistant  `[task assistant]` (staff assistant loop): a short plain reply, no tool calls.
 //     - anything else (interaction playground passthrough, `stream: true` SSE): a short plain reply.
-//   POST */v1/systemone             Laya stand-in: neutral answers (the gates are "skipped" without INTERNAL_LAYA_*).
+//   POST */v1/systemone             Laya stand-in: neutral answers (the gates are "skipped" without a tenant decision_model service).
 //
 // No reply ever contains an order/payment/delivery/customer id or asks for one (owner KYC ruling 2026-10-26).
 //

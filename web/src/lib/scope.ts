@@ -1,5 +1,5 @@
 /**
- * Job-scoped admin URLs. Job pages live under `/admin/jobs/{job}/…`; the tenant pages (audit, providers, users,
+ * Job-scoped admin URLs. Job pages live under `/admin/jobs/{job}/…`; the tenant pages (audit, services, users,
  * knowledge stores, ingest jobs, connections, …) stay at `/admin/…`. The page registry is `$lib/pages`.
  */
 

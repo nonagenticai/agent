@@ -84,7 +84,7 @@
 				Turns are metered once a job is released and serving customers, and attributed to this tenant once its
 				licence is on (04 §6a). Check that each job has a release and an LLM provider it can use.
 			</p>
-			<p class="t5-links"><a href="/admin/jobs">Jobs →</a> <a href="/admin/providers">Providers →</a></p>
+			<p class="t5-links"><a href="/admin/jobs">Jobs →</a> <a href="/admin/services">Services →</a></p>
 		</div>
 	{/snippet}
 	{#snippet children(r)}

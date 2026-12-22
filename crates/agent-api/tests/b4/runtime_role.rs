@@ -176,11 +176,16 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("column", "party_identity", "verified", "SELECT"),
     ("column", "platform_pack", "listed", "UPDATE"),
     ("column", "platform_pack", "unreadable_at", "UPDATE"),
-    // 0128: the knowledge search's tenant supersedes (`kinds::tenant_supersedes`)
+    // 0128: the knowledge search's tenant supersedes (`kinds::tenant_supersedes`); 0297 adds the locale filter's
+    // `id` / `language` on both tables
+    ("column", "knowledge_upload", "id", "SELECT"),
+    ("column", "knowledge_upload", "language", "SELECT"),
     ("column", "knowledge_upload", "store_id", "SELECT"),
     ("column", "knowledge_upload", "supersedes", "SELECT"),
     ("column", "knowledge_upload", "tenant_id", "SELECT"),
     ("column", "source", "enabled", "SELECT"),
+    ("column", "source", "id", "SELECT"),
+    ("column", "source", "language", "SELECT"),
     ("column", "source", "supersedes", "SELECT"),
     ("column", "source", "target_store_id", "SELECT"),
     ("column", "source", "tenant_id", "SELECT"),
@@ -387,6 +392,8 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "release_pack_leaf", "", "SELECT"),
     ("table", "provider_slot", "", "SELECT"),
     ("table", "provider_slot_remote", "", "SELECT"),
+    // 0296: the runtime resolves BYO tenant service endpoints (sealed tokens are opened by the API/daemon keyring)
+    ("table", "tenant_service_endpoint", "", "SELECT"),
     ("table", "release_baseline", "", "SELECT"),
     ("table", "release_bundled_draft", "", "SELECT"),
     ("table", "release_snapshot", "", "SELECT"),
@@ -854,6 +861,17 @@ async fn runtime_role_reads_the_pk_leaf_sets_and_supersedes() {
         .await
         .expect("tenant_supersedes as agent_runtime");
     assert!(sup.is_empty());
+    // 0297: the multi-language knowledge filter's language maps
+    let uploads: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, language FROM knowledge_upload")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("knowledge_upload language as agent_runtime");
+    assert!(uploads.is_empty());
+    let sources: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, language FROM source")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("source language as agent_runtime");
+    assert!(sources.is_empty());
     tx.rollback().await.unwrap();
     rt.close().await;
 }

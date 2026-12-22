@@ -3,7 +3,8 @@
 //! rejects an echo for another tenant / app / bundle, and fails closed unconfigured; provisioning ensures the bundle,
 //! mints, smokes as the tenant and records STATUS only (no token column); nothing is ever revoked.
 //! Real Postgres 18 plus in-process fakes: licences admin (fakes::upstream: ensure), the Keycloak token + bundle-token
-//! minter (common::minter) and the router / strata smoke targets (here), which accept exactly one token.
+//! minter (common::minter) and the strata smoke targets (here), which accept exactly one token. Inference-router has
+//! no platform provider URL since BYO services, so provisioning skips it as NotConfigured.
 use crate::common;
 
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use agent_api::tenants::app_licence::{
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::get;
 use common::fakes::{self, Upstream, lock};
 use common::minter::{self, MinterFake};
 use common::{TestEnv, insert_tenant};
@@ -33,8 +34,6 @@ struct Smoke {
     accept_all: bool,
     /// `(path, bearer)` of every request, in order.
     seen: Vec<(String, String)>,
-    /// `(X-App-Id, X-Project-Id, X-Effective-Tenant-Id)` of every router smoke, in order.
-    router_headers: Vec<(Option<String>, Option<String>, Option<String>)>,
 }
 
 type SmokeState = Arc<Mutex<Smoke>>;
@@ -48,14 +47,6 @@ async fn answer(s: &SmokeState, path: &str, h: &HeaderMap) -> StatusCode {
         .to_string();
     let mut g = s.lock().unwrap();
     g.seen.push((path.to_string(), bearer.clone()));
-    if path == "/chat/completions" {
-        let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        g.router_headers.push((
-            get("x-app-id"),
-            get("x-project-id"),
-            get("x-effective-tenant-id"),
-        ));
-    }
     if g.accept_all || (bearer == GOOD && !g.refuse_good) {
         StatusCode::OK
     } else {
@@ -63,9 +54,6 @@ async fn answer(s: &SmokeState, path: &str, h: &HeaderMap) -> StatusCode {
     }
 }
 
-async fn router(State(s): State<SmokeState>, h: HeaderMap) -> StatusCode {
-    answer(&s, "/chat/completions", &h).await
-}
 async fn stores(State(s): State<SmokeState>, h: HeaderMap) -> StatusCode {
     answer(&s, "/api/stores", &h).await
 }
@@ -76,7 +64,6 @@ async fn jobs(State(s): State<SmokeState>, h: HeaderMap) -> StatusCode {
 async fn smoke_target() -> (String, SmokeState) {
     let state: SmokeState = Arc::default();
     let app = Router::new()
-        .route("/chat/completions", post(router))
         .route("/api/stores", get(stores))
         .route("/api/ingest/jobs", get(jobs))
         .with_state(state.clone());
@@ -118,7 +105,6 @@ async fn fx_extra(configure_strata: bool, minter_configured: bool, extra: &[(&st
         } else {
             v.retain(|k, _| !k.starts_with("BUNDLE_MINTER_"));
         }
-        v.insert("INTERNAL_LLM_URL".into(), url.clone());
         if configure_strata {
             for (u, t) in [
                 ("STRATA_RAG_URL", "STRATA_RAG_TOKENS"),
@@ -192,7 +178,7 @@ async fn an_unconfigured_minter_gives_no_token_and_a_visible_retry() {
     let f = fx_with(true, false).await;
     assert!(!f.e.state.bundle_minter.configured());
     assert!(read(&f, App::InferenceRouter).await.is_none());
-    let err = provision_app(&f.e.state, f.tenant, App::InferenceRouter, &actor())
+    let err = provision_app(&f.e.state, f.tenant, App::StrataRag, &actor())
         .await
         .unwrap()
         .expect_err("no minter");
@@ -361,8 +347,13 @@ async fn provisioning_ensures_the_bundle_mints_smokes_and_records_status_only() 
         .await
         .unwrap()
         .expect("provisioned");
-    assert!(
-        done.iter().all(|(_, p)| *p == Provisioned::Stored),
+    assert_eq!(
+        done.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+        [
+            Provisioned::NotConfigured,
+            Provisioned::Stored,
+            Provisioned::Stored
+        ],
         "{done:?}"
     );
     // the bundle was ensured once, by the licences-admin client, before any mint
@@ -377,7 +368,7 @@ async fn provisioning_ensures_the_bundle_mints_smokes_and_records_status_only() 
         );
     }
     let rows = status_rows(&f).await;
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 2);
     for (app, licence, token_id, provisioned, err) in &rows {
         assert_eq!(licence.as_deref(), Some(format!("lic-{app}").as_str()));
         assert_eq!(token_id.as_deref(), Some(format!("tok-{app}").as_str()));
@@ -398,24 +389,13 @@ async fn provisioning_ensures_the_bundle_mints_smokes_and_records_status_only() 
     for app in ALL {
         assert_eq!(read(&f, app).await.unwrap().expose(), GOOD);
     }
-    // the negative control came first for every app: bogus bearer, then the tenant's
+    // the negative control came first for every configured app: bogus bearer, then the tenant's
     let seen = f.smoke.lock().unwrap().seen.clone();
-    assert_eq!(seen.len(), 6, "{seen:?}");
+    assert_eq!(seen.len(), 4, "{seen:?}");
     for pair in seen.chunks(2) {
         assert_ne!(pair[0].1, GOOD);
         assert_eq!(pair[1].1, GOOD);
         assert_eq!(pair[0].0, pair[1].0);
-    }
-    // The router smoke carries the caller identity so billing can attribute it. Measured
-    // 2026-11-26: the seven svc-agent-api rows were this call with no X-App-Id / X-Project-Id.
-    let headers = f.smoke.lock().unwrap().router_headers.clone();
-    let project = agent_api::providers::llm::tenant_level_project_id(f.tenant).to_string();
-    let tenant = f.tenant.to_string();
-    assert_eq!(headers.len(), 2, "{headers:?}");
-    for (app, seen_project, effective) in &headers {
-        assert_eq!(app.as_deref(), Some("agent"));
-        assert_eq!(seen_project.as_deref(), Some(project.as_str()));
-        assert_eq!(effective.as_deref(), Some(tenant.as_str()));
     }
 }
 
@@ -423,7 +403,7 @@ async fn provisioning_ensures_the_bundle_mints_smokes_and_records_status_only() 
 async fn a_failed_smoke_records_the_error_revokes_nothing_and_drops_the_cached_token() {
     let f = fx(true).await;
     f.smoke.lock().unwrap().refuse_good = true;
-    let err = provision_app(&f.e.state, f.tenant, App::InferenceRouter, &actor())
+    let err = provision_app(&f.e.state, f.tenant, App::StrataRag, &actor())
         .await
         .unwrap()
         .expect_err("smoke refused");
@@ -451,7 +431,7 @@ async fn a_failed_smoke_records_the_error_revokes_nothing_and_drops_the_cached_t
     );
     // the bad token was dropped from the cache: the retry mints again
     f.smoke.lock().unwrap().refuse_good = false;
-    let again = provision_app(&f.e.state, f.tenant, App::InferenceRouter, &actor())
+    let again = provision_app(&f.e.state, f.tenant, App::StrataRag, &actor())
         .await
         .unwrap()
         .expect("retried");
@@ -480,16 +460,21 @@ async fn a_rerun_mints_and_ensures_nothing_more() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(f.minter.mint_count(), 3);
+    assert_eq!(f.minter.mint_count(), 2);
     let again = provision_tenant(&f.e.state, f.tenant, &actor())
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        again.iter().all(|(_, p)| *p == Provisioned::AlreadyStored),
+    assert_eq!(
+        again.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+        [
+            Provisioned::NotConfigured,
+            Provisioned::AlreadyStored,
+            Provisioned::AlreadyStored
+        ],
         "{again:?}"
     );
-    assert_eq!(f.minter.mint_count(), 3, "no second mint");
+    assert_eq!(f.minter.mint_count(), 2, "no second mint");
     assert_eq!(lock(&f.up.mock).ensure_calls.len(), 1, "no second ensure");
 }
 
@@ -500,34 +485,27 @@ async fn an_unconfigured_strata_is_skipped_not_minted() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        done.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
-        [
-            Provisioned::Stored,
-            Provisioned::NotConfigured,
-            Provisioned::NotConfigured
-        ]
+    assert!(
+        done.iter().all(|(_, p)| *p == Provisioned::NotConfigured),
+        "{done:?}"
     );
-    assert_eq!(f.minter.mint_count(), 1);
-    assert_eq!(status_rows(&f).await.len(), 1);
+    assert_eq!(f.minter.mint_count(), 0);
+    assert!(status_rows(&f).await.is_empty());
 }
 
 #[tokio::test]
 async fn an_app_outside_the_bundle_is_a_visible_retry() {
     let f = fx(true).await;
-    f.minter
-        .lock()
-        .not_in_bundle
-        .insert("inference-router".into());
+    f.minter.lock().not_in_bundle.insert("strata-rag".into());
     let err = provision_tenant(&f.e.state, f.tenant, &actor())
         .await
         .unwrap()
         .expect_err("not in the bundle yet");
     assert_eq!((err.code, err.retry), ("app_not_in_bundle", true));
-    assert!(err.message.contains("inference-router"), "{}", err.message);
+    assert!(err.message.contains("strata-rag"), "{}", err.message);
     let rows = status_rows(&f).await;
     assert!(
-        rows.iter().any(|r| r.0 == "inference-router"
+        rows.iter().any(|r| r.0 == "strata-rag"
             && !r.3
             && r.4
                 .as_deref()

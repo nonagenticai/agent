@@ -25,7 +25,7 @@ export function blockingItem(m: MissingItem): ReadinessItem {
 		code: 'slot_not_deployed',
 		subject: slot,
 		message: `No provider deployed for ${slot}`,
-		href: `/admin/providers?tab=${m.dependency === 'strata_ingest' ? 'ingest' : 'knowledge'}`,
+		href: `/admin/services#${m.dependency === 'strata_ingest' ? 'strata_ingest' : 'strata_rag'}`,
 	};
 }
 

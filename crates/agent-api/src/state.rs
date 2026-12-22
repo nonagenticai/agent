@@ -74,9 +74,8 @@ pub struct AppState {
     /// for `INTERACTION_LLM_TENANTS` (the passthrough's own list), else the job's own live `qualify` provider (none: 409 `provider_not_configured`).
     /// D109: never a customer party — crate::interaction::respond sends those to the B4 runtime. Tests set a fake.
     pub interaction: Arc<dyn InteractionBackend>,
-    /// Which speech services serve a job's voice turns (crate::voice::ProviderSpeech, B3 T4d): the platform gateway
-    /// for `VOICE_PLATFORM_TENANTS`, else the job's own live `asr` + `tts` providers (409 `provider_not_configured`
-    /// without both); tests set a fake.
+    /// Which speech services serve a job's voice turns (crate::voice::ProviderSpeech, B3 T4d): the job's own live
+    /// `asr` + `tts` providers (503 `unconfigured` without both); tests set a fake.
     pub speech: Arc<dyn SpeechResolver>,
     /// Async interactions' signed callbacks (crate::interaction::webhook): `None` while `INTERACTION_WEBHOOK_KEY` is
     /// unset (a `callback_url` is 409 `webhooks_not_configured`); tests replace it to reach a local receiver.

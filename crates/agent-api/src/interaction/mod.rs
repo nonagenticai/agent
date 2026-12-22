@@ -64,12 +64,12 @@ pub use model::{
 };
 pub use surface_template::SurfaceTemplate;
 
-use crate::config::{Config, InternalProvidersConfig};
+use crate::config::Config;
 use crate::crypto::keyring::Keyring;
 use crate::design::{DesignOf, JobRef, Registry};
 use crate::error::ApiError;
-use crate::netguard::{self, Policy};
-use crate::providers::llm::{self as providers_llm, Kind, ResolveCtx, ResolvedLlm, Use};
+use crate::netguard::Policy;
+use crate::providers::llm::{self as providers_llm, ResolveCtx, ResolvedLlm, Use};
 use crate::tenancy::begin_scoped;
 
 /// D109/A4: whether `req` is a runtime turn: it has a party of any role (an API key caller, an email sender, a
@@ -110,20 +110,8 @@ pub fn from_config(
     cfg: &Config,
     deps: ProviderDeps,
 ) -> anyhow::Result<Arc<dyn InteractionBackend>> {
-    let platform = match &cfg.interaction_llm {
-        Some(c) => {
-            tracing::info!(model = %c.model, timeout_s = c.timeout_s, tenants = c.tenants.len(), "interaction_backend_llm_passthrough");
-            Some(LlmPassthrough::from_config(
-                c,
-                cfg.internal_providers.service_actor_id,
-            )?)
-        }
-        None => {
-            tracing::info!(missing = ?cfg.interaction_llm_missing, "interaction_backend_unconfigured");
-            None
-        }
-    };
-    Ok(Arc::new(ProviderBackend::new(cfg, deps, platform)))
+    // BYO only: the old INTERACTION_LLM_* platform passthrough is not a fallback for any tenant.
+    Ok(Arc::new(ProviderBackend::new(cfg, deps, None)))
 }
 
 /// B3 T4d (D101/D102): the platform passthrough for its allow-listed tenants, else the job's own `qualify` provider.
@@ -134,8 +122,6 @@ pub struct ProviderBackend {
 
 struct Inner {
     deps: ProviderDeps,
-    platform_tenant: Option<Uuid>,
-    internal: InternalProvidersConfig,
     timeout: Duration,
 }
 
@@ -150,8 +136,6 @@ impl ProviderBackend {
             platform,
             inner: Arc::new(Inner {
                 deps,
-                platform_tenant: cfg.platform_tenant_id,
-                internal: cfg.internal_providers.clone(),
                 timeout: Duration::from_secs(timeout_s),
             }),
         }
@@ -198,12 +182,12 @@ impl Inner {
             id: req.job_id,
             key: req.job_key.clone(),
         };
+        let inner_cfg = crate::config::InternalProvidersConfig::default();
         let ctx = ResolveCtx {
-            platform_tenant: self.platform_tenant,
-            internal: &self.internal,
+            platform_tenant: None,
+            internal: &inner_cfg,
             design: self.deps.design.as_ref(),
             keyring: self.deps.keyring.as_deref(),
-            // built before AppState exists: an unbound tenant use stays unbound here (no tenant licence lookup)
             st: None,
         };
         let resolved = self.resolve(ctx, req.tenant, &job).await.map_err(|e| {
@@ -215,6 +199,10 @@ impl Inner {
             );
             if status == axum::http::StatusCode::NOT_FOUND {
                 BackendError::NotConfigured("the job has no provider".into())
+            } else if code == "unconfigured" {
+                BackendError::Unconfigured(e.to_string())
+            } else if code == "token_required" {
+                BackendError::TokenRequired(e.to_string())
             } else {
                 BackendError::Unavailable("the job's provider could not be read".into())
             }
@@ -239,53 +227,39 @@ impl Inner {
     }
 }
 
-/// `r` as a one-request passthrough for `tenant` (`None`: not OpenAI-compatible, or a tenant provider without a key):
-/// the internal model directly, a tenant provider only through the netguard under `policy`.
+/// `r` as a one-request passthrough for `tenant` (`None`: not a chat format, or a tenant provider without a key):
+/// the internal model directly, a tenant provider only through the destination policy under `policy`.
 async fn client_for(
-    policy: &Policy,
+    _policy: &Policy,
     timeout: Duration,
     tenant: Uuid,
     r: ResolvedLlm,
 ) -> Result<Option<LlmPassthrough>, BackendError> {
-    if r.kind != Kind::Openai {
+    if !crate::services::formats::is_chat_format(&r.api_format) {
         return Ok(None);
     }
-    let base = r.base_url.trim_end_matches('/').to_string();
-    // only the internal model (no provider row) is billed through the router; a tenant provider never sees it
-    let effective_tenant = r.provider_id.is_none() && r.effective_tenant.is_some();
-    let (http, token) = match (r.provider_id, r.key) {
-        // the internal pgx vLLM (D70, config URL): not tenant input, so not through netguard
-        (None, key) => {
-            let http = providers_llm::platform_client(timeout, None, None).map_err(|_| {
-                BackendError::Unavailable("the model client could not be built".into())
-            })?;
-            (
-                http,
-                key.map(|k| k.expose().to_string()).unwrap_or_default(),
-            )
-        }
-        (Some(_), None) => return Ok(None),
-        (Some(_), Some(key)) => {
-            let refused = |e: crate::connectors::wire::OpError| {
-                tracing::warn!(code = e.code, "interaction_provider_refused");
-                BackendError::Unavailable("the model endpoint is unreachable".into())
-            };
-            let url = netguard::check_url(&base, policy, tenant).map_err(refused)?;
-            let http = netguard::pinned_client(&url, policy, tenant, timeout)
-                .await
-                .map_err(refused)?;
-            (http, key.expose().to_string())
-        }
+    let Some(key) = r.key else {
+        return Ok(None);
     };
+    let base = r.base_url.trim_end_matches('/').to_string();
+    let refused = |code: &'static str| {
+        tracing::warn!(code, "interaction_service_refused");
+        BackendError::Unavailable("the model endpoint is unreachable".into())
+    };
+    let (http, _url) = crate::services::pinned_client(&base, timeout)
+        .await
+        .map_err(|e| refused(e.code()))?;
+    let effective_tenant = r.provider_id.is_none() && r.effective_tenant.is_some();
     Ok(Some(LlmPassthrough {
         http,
         url: base,
-        token,
+        api_format: r.api_format,
+        token: key.expose().to_string(),
         model: r.model,
         default_instructions: llm::DEFAULT_INSTRUCTIONS.into(),
         tenants: HashSet::from([tenant]),
         effective_tenant,
-        actor: if effective_tenant { r.actor } else { None },
+        actor: r.actor,
     }))
 }
 
@@ -294,6 +268,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::providers::llm::Kind;
 
     const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
 
@@ -322,29 +297,34 @@ mod tests {
         (format!("http://{addr}/v1"), seen)
     }
 
-    // Guards `client_for`'s `actor: r.actor`: the job's internal `qualify` model is called with the router identity
-    // and the resolved actor (agent's service account), not without one.
+    // Guards `client_for` over a keyed BYO service endpoint: the model is called at that endpoint with no
+    // platform/router identity headers (BYO only).
     #[tokio::test]
-    async fn the_internal_qualify_passthrough_carries_the_resolved_actor() {
+    async fn byo_qualify_passthrough_uses_the_service_endpoint_without_router_identity() {
         let (url, seen) = upstream().await;
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        crate::services::policy::allow_test_loopback_port(port);
         let tenant = Uuid::new_v4();
-        let actor = Uuid::new_v4();
+        let base = url.trim_end_matches("/v1").to_string();
         let r = ResolvedLlm {
-            provider_id: None,
-            base_url: url,
-            model: "local-llm".into(),
+            provider_id: Some(Uuid::new_v4()),
+            base_url: base,
+            model: "gpt-x".into(),
             kind: Kind::Openai,
-            funding: "local_gpu",
-            key: None,
+            funding: "tenant_byo",
+            key: Some(crate::providers::llm::LlmKey::for_test("sk-byo-key")),
             voice: None,
-            effective_tenant: Some(tenant),
-            actor: Some(actor),
+            effective_tenant: None,
+            actor: None,
             tenant_licence: None,
+            api_format: "openai_chat".into(),
+            service: "llm_medium".into(),
         };
         let p = client_for(&Policy::default(), Duration::from_secs(5), tenant, r)
             .await
             .unwrap()
-            .expect("the internal model serves");
+            .expect("a keyed OpenAI-compatible service serves");
+        assert!(!p.effective_tenant);
         let req = InteractionRequest::new(
             &Scope {
                 tenant,
@@ -354,13 +334,6 @@ mod tests {
             vec![Message::text(Role::User, "hi")],
         );
         assert_eq!(collect(p.respond(req)).await.unwrap().text, "ok");
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [[
-                Some("agent".to_string()),
-                Some(providers_llm::tenant_level_project_id(tenant).to_string()),
-                Some(actor.to_string()),
-            ]]
-        );
+        assert_eq!(*seen.lock().unwrap(), [[None, None, None]]);
     }
 }

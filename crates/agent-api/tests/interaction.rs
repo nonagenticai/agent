@@ -469,7 +469,7 @@ async fn input_limits() {
 }
 
 #[tokio::test]
-async fn unconfigured_backend_is_409_provider_not_configured_sync_and_before_the_stream() {
+async fn unconfigured_backend_is_503_unconfigured_sync_and_before_the_stream() {
     let e = setup(None).await;
     for (uri, body) in [
         (NATIVE, json!({"input": "hi"})),
@@ -483,7 +483,7 @@ async fn unconfigured_backend_is_409_provider_not_configured_sync_and_before_the
         let (s, b) = send(&e.app, post(uri, body)).await;
         assert_eq!(
             (s, b["error"]["code"].as_str()),
-            (StatusCode::CONFLICT, Some("provider_not_configured")),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("unconfigured")),
             "{uri}: {b}"
         );
     }

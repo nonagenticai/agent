@@ -1246,7 +1246,9 @@ async fn reply_text(
             Ok(r.text)
         }
         Ok(Ok(_)) => Err(TRY_LATER),
-        Ok(Err(BackendError::NotConfigured(_))) => Err(NOT_AVAILABLE),
+        Ok(Err(BackendError::NotConfigured(_)))
+        | Ok(Err(BackendError::Unconfigured(_)))
+        | Ok(Err(BackendError::TokenRequired(_))) => Err(NOT_AVAILABLE),
         Ok(Err(e)) => {
             tracing::warn!(channel = kind.as_str(), error = %e, "channel_answer_failed");
             Err(TRY_LATER)

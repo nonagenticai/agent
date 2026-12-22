@@ -213,6 +213,9 @@ async fn provider(
         // T12: a process without the provider keyring (a runtime daemon started without PROVIDER_SECRET_KEYS) cannot
         // reach a keyed binding: no Laya here means no gate (unbound, fail open), never a fail-closed handover
         Err(ApiError::Unavailable(UNCONFIGURED, ..)) => Ok(None),
+        // BYO: a tenant with no decision_model row has no gates provider bound (unbound, every question skipped,
+        // allow) — the rowless state is not a gateway outage and must not fail closed on safety questions.
+        Err(ApiError::Unavailable("unconfigured", ..)) => Ok(None),
         Err(ApiError::Conflict(code, _)) => Err(cannot_serve(code)),
         Err(ApiError::Unavailable(code, ..)) if code != "unavailable" => Err(cannot_serve(code)),
         Err(e) => return Err(e),

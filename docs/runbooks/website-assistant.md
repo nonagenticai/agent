@@ -299,10 +299,11 @@ comparing or reporting it, never from a copied value.
   renders replayed surfaces with the shared DOM-safe renderer.
 - **Suggestions:** each binding's `display.suggestions` carries up to four opening questions.
 
-### Provider binding (gates)
+### Decision model (gates)
 
-- Each tenant's gates use provider bound to the tenant Laya provider (`kind: laya`,
-  model `laya-english`).
+- Each tenant's gates use the tenant `decision_model` service bound to Laya
+  (`api_format: systemone_jev`, model `laya-english`); the tenant's LLM calls use its
+  `llm_medium` service.
 - The GCREDS rule override is **live on all three tenants**:
 
   ```json
@@ -429,7 +430,7 @@ api /api/jobs/website_chat/surface-templates
 api '/api/jobs/website_chat/operation-calls?op=surface.show'
 api /api/jobs/website_chat/handover
 api /api/jobs/website_chat/releases/status
-api /api/providers
+api /api/services
 api /api/jobs/website_chat/channel-bindings
 ```
 
@@ -438,8 +439,9 @@ active `web_chat` prod binding with that site's widget key and allowed origins,
 `own-operations` adds the five operations on nonagentic.ai (incl `early_access_request`)
 or the three CRM operations on raisemytickets.com / merqi.nl, the target selection is
 `it_services` / `internal_it` / `chat` / `faq` + `handover` with that site's
-department, and `gates` shows GCREDS enabled with the rule override and the `laya`
-provider bound with model `laya-english`.
+department, and `gates` shows GCREDS enabled with the rule override and the
+`decision_model` service bound to Laya (`api_format: systemone_jev`, model
+`laya-english`).
 
 #### Release flow
 
@@ -520,7 +522,7 @@ must not be handed over.
 | Attribution fields missing on a lead | Widget did not send `page_url`/`referrer`, session had blank/foreign-origin landing URL, or the operation did not declare attribution inputs | Check the session row (`landing_url`, `referrer_url`, `utm_*`), the capture op declaration in `own-operations`, and the board's attribution custom fields |
 | Conversation not exported or exported to wrong tenant | Missing job in `conversation_export_target` or missing per-tenant token in `CONVERSATION_EXPORT_CONVEYOR_TOKENS` | Confirm the target mapping and JSON token map keyed by conveyor tenant UUID; restart agent-api |
 | Handover recorded no CRM card | Job not mapped in `conversation_export_target`, or MCP `crm_record_handover` failed | Check the mapping row, MCP logs and the target board for `source=website_chat_handover`; failures are logged and never block the customer turn |
-| GCREDS hands over ordinary sales wording | Rule override missing or gates provider unbound on that tenant | Check `GET /api/jobs/website_chat/gates` (GCREDS enabled, `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}`) and `GET /api/providers` (gates use bound to Laya `laya-english`) |
+| GCREDS hands over ordinary sales wording | Rule override missing or `decision_model` service unconfigured on that tenant | Check `GET /api/jobs/website_chat/gates` (GCREDS enabled, `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}`) and `GET /api/services/decision_model` (bound to Laya, model `laya-english`) |
 | `unknown_template` from `surface.show` | Template not in the release snapshot the job runs, or wrong key form | Use `contact_card`; hyphenated keys fail `valid_key`. `surface.show needs a template key` means the `template` input was missing |
 | `400 unknown_surface_action` on a card click | Surface not stored for this conversation (another conversation's surface), event name not declared, or `sourceComponentId` not the declaring component | Use the action the template's Button declared and the conversation's own token; ask the widget to re-render (it clears stale surfaces on this code) |
 | `400 a2ui_action_malformed` on a card click | Action shape/ids/keys/context size wrong (context >4096 bytes, unknown keys, control characters, missing `surfaceId`/`name`) | Send `action` with only `surfaceId`, `name`, `sourceComponentId?`, `context?`, `timestamp?`, `userMessage?`; keep `context` ≤ 4096 bytes |

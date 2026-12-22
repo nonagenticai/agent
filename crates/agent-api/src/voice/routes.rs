@@ -16,10 +16,9 @@
 //! transcript as the last user message; its limits and its 409/503/502 apply) → TTS of the answer as plain text
 //! (crate::voice::speakable: markdown is not spoken; at most 10 000 characters of it). 200 `{transcript, reply_text,
 //! audio_b64, audio_mime: "audio/wav", usage}`, `reply_text` the answer as written; `audio_b64` is empty when the
-//! answer has nothing to speak. 409 `provider_not_configured` when the job has no speech provider (the platform gateway for
-//! `VOICE_PLATFORM_TENANTS`, else the job's live `asr` + `tts` bindings, crate::voice::ProviderSpeech; checked before
-//! the body is read); 503 `voice_unavailable` when a speech service cannot be reached or times out; 502 `voice_upstream_error`
-//! when one answers badly.
+//! answer has nothing to speak. 503 `unconfigured` when the job has no speech provider (its live `asr` + `tts`
+//! bindings, crate::voice::ProviderSpeech; checked before the body is read); 503 `voice_unavailable` when a speech
+//! service cannot be reached or times out; 502 `voice_upstream_error` when one answers badly.
 use axum::Router;
 use axum::extract::multipart::{MultipartError, MultipartRejection};
 use axum::extract::{DefaultBodyLimit, Multipart, State};
@@ -65,10 +64,7 @@ async fn voice_turn(
 ) -> ApiResult<Json<Value>> {
     let scope = Scope::from(&j);
     let Some(speech) = st.speech.resolve(&st, &scope).await? else {
-        return Err(ApiError::Conflict(
-            "provider_not_configured",
-            "this tenant has no speech provider configured".into(),
-        ));
+        return Err(crate::services::unconfigured("speech"));
     };
     let form = form.map_err(|_| {
         ApiError::BadRequest(

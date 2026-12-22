@@ -221,8 +221,8 @@ export type JourneyApi = {
 	proposeGeneratorOperation(id: number, itemId: string, operation: OperationDraft): Promise<GeneratorRun>;
 	/**
 	 * `POST /api/platform/generator/runs/{id}/evidence` — super_admin (F-53, platform runs only): a ticket export
-	 * checked against the run's journey; uncovered clusters become rule 7 information on Validate. 409
-	 * `gates_provider_missing` without the platform tenant's gates binding.
+	 * checked against the run's journey; uncovered clusters become rule 7 information on Validate. 503
+	 * `unconfigured` (or 422 `token_required`) without the platform tenant's decision_model service.
 	 */
 	uploadGeneratorEvidence(id: number, input: DiscoveryUploadInput): Promise<GeneratorRun>;
 	/** `GET /api/jobs/{job}/generator/runs/{id}` — any member: this job's tenant-driven run (D97); 404 `run_not_found` otherwise. */

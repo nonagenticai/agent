@@ -1,0 +1,332 @@
+{
+  "contract": "tenant-services",
+  "policy": {
+    "allow_host_exact": [
+      "api.nonagentic.ai"
+    ],
+    "allow_host_suffixes": [
+      ".internal"
+    ],
+    "allow_ipv4_cidrs": [
+      "10.0.0.0/8",
+      "100.64.0.0/10",
+      "172.16.0.0/12",
+      "192.168.0.0/16"
+    ],
+    "allow_ipv6_cidrs": [
+      "fc00::/7"
+    ],
+    "allow_public_unicast": true,
+    "credentials_in_url": "refuse",
+    "dns_pinning": "resolve_once_and_pin_connect_to_checked_address",
+    "ipv4_mapped_ipv6": "evaluate_as_ipv4",
+    "redirects": "refuse_never_follow",
+    "refuse_precedence": "refuse_rules_and_url_checks_before_allow_rules",
+    "refuse_rules": [
+      {
+        "cidr": "127.0.0.0/8",
+        "reason_code": "loopback"
+      },
+      {
+        "cidr": "::1/128",
+        "reason_code": "loopback"
+      },
+      {
+        "cidr": "169.254.0.0/16",
+        "reason_code": "link_local"
+      },
+      {
+        "cidr": "fe80::/10",
+        "reason_code": "link_local"
+      },
+      {
+        "cidr": "fd00:ec2::254/128",
+        "reason_code": "ipv6_metadata"
+      },
+      {
+        "cidr": "0.0.0.0/8",
+        "reason_code": "unspecified"
+      },
+      {
+        "cidr": "::/128",
+        "reason_code": "unspecified"
+      },
+      {
+        "cidr": "224.0.0.0/4",
+        "reason_code": "multicast"
+      },
+      {
+        "cidr": "ff00::/8",
+        "reason_code": "multicast"
+      }
+    ],
+    "scheme": "https_only",
+    "separate_from": [
+      "webhook_guard",
+      "source_guard"
+    ]
+  },
+  "reason_codes": {
+    "allowed_api_nonagentic": "host is api.nonagentic.ai",
+    "allowed_internal_suffix": "hostname ends in .internal and resolves to an allowed address",
+    "allowed_ipv6_ula": "address is in fc00::/7 and is not a refused metadata address",
+    "allowed_private_rfc1918": "address is in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16",
+    "allowed_public_unicast": "public unicast address over HTTPS",
+    "allowed_tailscale": "address is in 100.64.0.0/10",
+    "credentials_in_url": "URL carries userinfo; credentials belong only in the write-only token field",
+    "dns_rebinding": "address changed between resolution and connect and the connect address is refused",
+    "insecure_scheme": "URL scheme is not https",
+    "ipv6_metadata": "address is fd00:ec2::254",
+    "link_local": "address is link-local (169.254.0.0/16 or fe80::/10), including 169.254.169.254",
+    "loopback": "address is 127.0.0.0/8, ::1 or an IPv4-mapped loopback",
+    "multicast": "address is IPv4 224.0.0.0/4 or IPv6 ff00::/8",
+    "redirect_not_allowed": "destination answered a 3xx; redirects are not followed",
+    "unspecified": "address is 0.0.0.0/8 or ::"
+  },
+  "schema_version": "v1",
+  "vectors": [
+    {
+      "expected": "allow",
+      "id": "allow-rfc1918-10",
+      "reason_code": "allowed_private_rfc1918",
+      "resolved_addresses_initial": [
+        "10.0.0.5"
+      ],
+      "scenario": "HTTPS literal in 10.0.0.0/8",
+      "url": "https://10.0.0.5/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-rfc1918-172",
+      "reason_code": "allowed_private_rfc1918",
+      "resolved_addresses_initial": [
+        "172.16.5.4"
+      ],
+      "scenario": "HTTPS literal in 172.16.0.0/12",
+      "url": "https://172.16.5.4/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-rfc1918-192",
+      "reason_code": "allowed_private_rfc1918",
+      "resolved_addresses_initial": [
+        "192.168.1.10"
+      ],
+      "scenario": "HTTPS literal in 192.168.0.0/16",
+      "url": "https://192.168.1.10/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-tailscale",
+      "reason_code": "allowed_tailscale",
+      "resolved_addresses_initial": [
+        "100.100.100.100"
+      ],
+      "scenario": "HTTPS literal in Tailscale 100.64.0.0/10",
+      "url": "https://100.100.100.100/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-ipv6-ula",
+      "reason_code": "allowed_ipv6_ula",
+      "resolved_addresses_initial": [
+        "fd12:3456::10"
+      ],
+      "scenario": "HTTPS literal in IPv6 ULA fc00::/7, not the metadata address",
+      "url": "https://[fd12:3456::10]/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-internal-suffix",
+      "reason_code": "allowed_internal_suffix",
+      "resolved_addresses_connect": [
+        "10.2.3.4"
+      ],
+      "resolved_addresses_initial": [
+        "10.2.3.4"
+      ],
+      "scenario": "*.internal hostname resolving to a private address",
+      "url": "https://model.internal/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-api-nonagentic",
+      "reason_code": "allowed_api_nonagentic",
+      "resolved_addresses_connect": [
+        "93.184.216.34"
+      ],
+      "resolved_addresses_initial": [
+        "93.184.216.34"
+      ],
+      "scenario": "api.nonagentic.ai host",
+      "url": "https://api.nonagentic.ai/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-public-unicast",
+      "reason_code": "allowed_public_unicast",
+      "resolved_addresses_connect": [
+        "93.184.216.34"
+      ],
+      "resolved_addresses_initial": [
+        "93.184.216.34"
+      ],
+      "scenario": "HTTPS public unicast host",
+      "url": "https://api.example.com/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-loopback-v4",
+      "reason_code": "loopback",
+      "resolved_addresses_initial": [
+        "127.0.0.1"
+      ],
+      "scenario": "IPv4 loopback literal",
+      "url": "https://127.0.0.1/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-loopback-v6",
+      "reason_code": "loopback",
+      "resolved_addresses_initial": [
+        "::1"
+      ],
+      "scenario": "IPv6 loopback literal",
+      "url": "https://[::1]/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-loopback-hostname",
+      "reason_code": "loopback",
+      "resolved_addresses_initial": [
+        "127.0.0.1"
+      ],
+      "scenario": "Hostname resolving to loopback",
+      "url": "https://localhost/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-loopback-mapped-v6",
+      "reason_code": "loopback",
+      "resolved_addresses_initial": [
+        "::ffff:127.0.0.1"
+      ],
+      "scenario": "IPv4-mapped IPv6 loopback literal",
+      "url": "https://[::ffff:127.0.0.1]/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-169-254-169-254",
+      "reason_code": "link_local",
+      "resolved_addresses_initial": [
+        "169.254.169.254"
+      ],
+      "scenario": "Cloud metadata IPv4 address",
+      "url": "https://169.254.169.254/latest/meta-data/"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-link-local-v6",
+      "reason_code": "link_local",
+      "resolved_addresses_initial": [
+        "fe80::1"
+      ],
+      "scenario": "IPv6 link-local literal",
+      "url": "https://[fe80::1]/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-ipv6-metadata",
+      "reason_code": "ipv6_metadata",
+      "resolved_addresses_initial": [
+        "fd00:ec2::254"
+      ],
+      "scenario": "IPv6 metadata literal fd00:ec2::254",
+      "url": "https://[fd00:ec2::254]/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-credentials-in-url",
+      "reason_code": "credentials_in_url",
+      "scenario": "URL embeds a username and password",
+      "url": "https://user:pass@api.example.com/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-http-scheme",
+      "reason_code": "insecure_scheme",
+      "resolved_addresses_initial": [
+        "93.184.216.34"
+      ],
+      "scenario": "Plain HTTP URL",
+      "url": "http://api.example.com/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-multicast-v4",
+      "reason_code": "multicast",
+      "resolved_addresses_initial": [
+        "224.0.0.1"
+      ],
+      "scenario": "IPv4 multicast literal",
+      "url": "https://224.0.0.1/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-multicast-v6",
+      "reason_code": "multicast",
+      "resolved_addresses_initial": [
+        "ff02::1"
+      ],
+      "scenario": "IPv6 multicast literal",
+      "url": "https://[ff02::1]/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-unspecified-v4",
+      "reason_code": "unspecified",
+      "resolved_addresses_initial": [
+        "0.0.0.0"
+      ],
+      "scenario": "IPv4 unspecified literal",
+      "url": "https://0.0.0.0/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-unspecified-v6",
+      "reason_code": "unspecified",
+      "resolved_addresses_initial": [
+        "::"
+      ],
+      "scenario": "IPv6 unspecified literal",
+      "url": "https://[::]/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-redirect",
+      "reason_code": "redirect_not_allowed",
+      "resolved_addresses_connect": [
+        "93.184.216.34"
+      ],
+      "resolved_addresses_initial": [
+        "93.184.216.34"
+      ],
+      "response_status": 302,
+      "scenario": "Allowed destination answers 302; redirect is not followed",
+      "url": "https://api.example.com/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-dns-rebinding-at-connect",
+      "reason_code": "dns_rebinding",
+      "resolved_addresses_connect": [
+        "169.254.169.254"
+      ],
+      "resolved_addresses_initial": [
+        "93.184.216.34"
+      ],
+      "scenario": "Initial resolution is allowed public, connect re-resolution returns metadata address",
+      "url": "https://rebind.example.com/v1"
+    }
+  ]
+}

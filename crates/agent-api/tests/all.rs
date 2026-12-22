@@ -103,6 +103,7 @@ mod roles;
 mod rule_authoring;
 mod rule_slot_kind;
 mod schema;
+mod services;
 mod signups;
 mod site_channel;
 mod support_csat;

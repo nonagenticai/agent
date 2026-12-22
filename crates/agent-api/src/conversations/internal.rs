@@ -343,6 +343,19 @@ async fn inbound_message(
         Some(&b.external_id),
     )
     .await?;
+    // The draft (Test env) answers from the tenant's own stores and its pinned platform packs; the runtime role may
+    // only read the pack leaf cache (0128), so the app warms it before the turn, as the staff test chat does.
+    if env == "test" {
+        crate::knowledge::packs::resolve::warm_draft(
+            &st,
+            b.tenant,
+            &crate::design::JobRef {
+                id: b.job_id,
+                key: job_key.clone(),
+            },
+        )
+        .await;
+    }
     // B13 §3: web chat on a core binding needs its verified session (`session_token`, party `wc:<session_id>`);
     // its slide, durable limits and abuse rules ([`webchat_sessions::meter`]) are applied only to a NEW message,
     // never to a retried `message_id`, so dedupe comes before metering (R-03).

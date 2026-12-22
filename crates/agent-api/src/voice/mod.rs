@@ -8,8 +8,8 @@
 //!   `VOICE_PLATFORM_TENANTS` only (owner test tenants); every other tenant brings its own gateways as B3 provider
 //!   records bound to the uses `asr` and `tts` (crate::providers::llm, `w2v` or OpenAI-compatible), read from the
 //!   job's LIVE design (D62/D69: a binding is a draft until the job publishes it). Both bound → one [`VoiceClient`]
-//!   per use for the turn, each pinned to its provider's host (crate::netguard::pinned_client); either missing → 409
-//!   `provider_not_configured`. Tests set a fake.
+//!   per use for the turn, each pinned to its provider's host (crate::netguard::pinned_client); either missing → 503
+//!   `unconfigured`. Tests set a fake.
 //! - [`routes`]: `POST /api/jobs/{job}/voice/turns` (multipart).
 //!
 //! The recording, the transcript and the answer are customer data: never in a log line, an audit detail or a metric
@@ -22,11 +22,9 @@ use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
 use crate::config::{Config, SpeechProviderKind, VoiceConfig};
-use crate::connectors::wire::OpError;
 use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::interaction::Scope;
-use crate::netguard;
 use crate::providers::kinds;
 use crate::providers::llm::{self, ResolvedLlm, Use};
 use crate::state::AppState;
@@ -125,7 +123,7 @@ pub trait SpeechServices: Send + Sync {
     ) -> BoxFuture<'static, Result<Vec<u8>, VoiceError>>;
 }
 
-/// Which speech services serve one job (`None`: 409 `provider_not_configured`). Async and per job (B3 T4d): a
+/// Which speech services serve one job (`None`: 503 `unconfigured`). Async and per job (B3 T4d): a
 /// tenant's own gateways are the job's live `asr` / `tts` bindings.
 pub trait SpeechResolver: Send + Sync {
     fn resolve<'a>(
@@ -379,7 +377,7 @@ impl SpeechServices for ProviderVoice {
 
 /// The job's own speech gateways: its LIVE `asr` and `tts` bindings (crate::providers::llm::resolve,
 /// `DesignOf::Live`), as `(asr client, tts client)`. `None` when either use is unbound, its provider is gone, has no
-/// stored key or is not a speech kind (the caller answers 409 `provider_not_configured`). Each client is pinned to
+/// stored key or is not a speech kind (the caller answers 503 `unconfigured`). Each client is pinned to
 /// its provider's host by crate::netguard (one lookup, every answer public, no redirects); a host that no longer
 /// passes is 503 `voice_unavailable` (only the netguard code is logged, never the host, key or URL).
 pub async fn provider_clients(
@@ -412,17 +410,10 @@ pub async fn provider_clients(
 /// A client for one resolved speech provider (`None`: not usable as one — see [`provider_clients`]).
 async fn provider_client(
     st: &AppState,
-    tenant: Uuid,
+    _tenant: Uuid,
     r: &ResolvedLlm,
     stage: Stage,
 ) -> ApiResult<Option<VoiceClient>> {
-    let Some(kind) = kinds::speech_contract(r.kind) else {
-        return Ok(None);
-    };
-    // the platform tenant's speech is the platform gateway (D102): no internal speech provider resolves here
-    if r.provider_id.is_none() {
-        return Ok(None);
-    }
     let Some(key) = r.key.as_ref() else {
         return Ok(None);
     };
@@ -431,17 +422,39 @@ async fn provider_client(
         .voice
         .as_ref()
         .map_or(PROVIDER_TIMEOUT_S, |v| v.timeout_s);
-    let policy = st.connectors.policy();
+    let timeout = Duration::from_secs(timeout_s);
     let base = r.base_url.trim_end_matches('/').to_string();
-    let url = netguard::check_url(&base, policy, tenant).map_err(|e| refused(stage, &e))?;
-    let http = netguard::pinned_client(&url, policy, tenant, Duration::from_secs(timeout_s))
-        .await
-        .map_err(|e| refused(stage, &e))?;
+    let (http, _url) = match crate::services::pinned_client(&base, timeout).await {
+        Ok((http, url)) => (http, url),
+        Err(e) => {
+            tracing::warn!(
+                stage = stage.as_str(),
+                code = e.code(),
+                "voice_provider_refused"
+            );
+            return Err(VoiceError::Unavailable(stage, "unreachable".into()).into());
+        }
+    };
+    let (kind, asr_path, tts_path) = match r.api_format.as_str() {
+        "/v1/audio/transcriptions" => (
+            SpeechProviderKind::OpenaiCompatible,
+            Some("/v1/audio/transcriptions".to_string()),
+            None,
+        ),
+        "/api/tts/synthesize" => (
+            SpeechProviderKind::W2v,
+            None,
+            Some("/api/tts/synthesize".to_string()),
+        ),
+        _ => return Ok(None),
+    };
     Ok(Some(VoiceClient {
         http,
         kind,
         asr_url: base.clone(),
         tts_url: base,
+        asr_path,
+        tts_path,
         token: key.expose().to_string(),
         asr_model: r.model.clone(),
         tts_model: r.model.clone(),
@@ -452,16 +465,6 @@ async fn provider_client(
     }))
 }
 
-/// A tenant's speech host that netguard refuses now (or does not resolve): 503 `voice_unavailable`.
-fn refused(stage: Stage, e: &OpError) -> ApiError {
-    tracing::warn!(
-        stage = stage.as_str(),
-        code = e.code,
-        "voice_provider_refused"
-    );
-    VoiceError::Unavailable(stage, "unreachable".into()).into()
-}
-
 /// A speech gateway over HTTP: ASR and TTS in the contract of `kind`.
 #[derive(Clone)]
 pub struct VoiceClient {
@@ -470,6 +473,9 @@ pub struct VoiceClient {
     pub kind: SpeechProviderKind,
     pub asr_url: String,
     pub tts_url: String,
+    /// Explicit contract paths for tenant service formats (None keeps the legacy kind path).
+    pub asr_path: Option<String>,
+    pub tts_path: Option<String>,
     pub token: String,
     /// openai_compatible only.
     pub asr_model: String,
@@ -502,6 +508,8 @@ impl VoiceClient {
             kind: c.kind,
             asr_url: c.asr_url.clone(),
             tts_url: c.tts_url.clone(),
+            asr_path: None,
+            tts_path: None,
             token: c.token.clone(),
             asr_model: c.asr_model.clone(),
             tts_model: c.tts_model.clone(),
@@ -530,18 +538,15 @@ impl SpeechServices for VoiceClient {
 /// variables are all set (serving `VOICE_PLATFORM_TENANTS` only, tried first), else nothing (the missing names are
 /// logged, never a value) — and, for every other tenant, the job's own `asr` / `tts` providers.
 pub fn from_config(cfg: &Config) -> anyhow::Result<Arc<dyn SpeechResolver>> {
-    let platform = match &cfg.voice {
-        Some(c) => {
-            tracing::info!(kind = ?c.kind, timeout_s = c.timeout_s, tenants = c.platform_tenants.len(), "voice_platform_gateway_on");
-            let client: Arc<dyn SpeechServices> = Arc::new(VoiceClient::from_config(c)?);
-            PlatformSpeech::new(Some(client), c.platform_tenants.iter().copied())
-        }
-        None => {
-            tracing::info!(missing = ?cfg.voice_missing, "voice_platform_gateway_unconfigured");
-            PlatformSpeech::new(None, Vec::new())
-        }
-    };
-    Ok(Arc::new(ProviderSpeech::new(platform)))
+    // BYO only: every speech service is a tenant service registration; VOICE_PLATFORM_TENANTS is
+    // not a fallback. PlatformSpeech stays available as an explicit test seam.
+    if cfg.voice.is_some() {
+        tracing::info!("voice_platform_gateway_ignored_byo_only");
+    }
+    Ok(Arc::new(ProviderSpeech::new(PlatformSpeech::new(
+        None,
+        Vec::new(),
+    ))))
 }
 
 /// A transport failure: a timeout or a refused connection is `Unavailable`, anything else after the request went

@@ -1,0 +1,233 @@
+//! `/api/services`: the tenant-owned service registry (tenant-services v1).
+//!
+//! | route | role | DTO |
+//! |---|---|---|
+//! | `GET /api/services` | `tenant_admin` | `{services: [ServiceView]}` in catalogue order |
+//! | `GET /api/services/{service}` | `tenant_admin` | `ServiceView` |
+//! | `PUT /api/services/{service}` | `tenant_admin` | `ServiceWrite` -> `ServiceView` |
+//! | `DELETE /api/services/{service}` | `tenant_admin` | `ServiceView` |
+//! | `POST /api/services/{service}/test` | `tenant_admin` | `ServiceTestIn` -> `ServiceProbeOut` |
+//!
+//! Tokens are write-only: omitted/null/blank preserves, `clear_token: true` deletes, a value replaces. No
+//! response carries a token. Errors use the contract shape `{code, message, fields?}`.
+use std::marker::PhantomData;
+
+use axum::Router;
+use axum::extract::{FromRequest, FromRequestParts, OptionalFromRequest, Path, Request, State};
+use axum::http::request::Parts;
+use axum::response::Json;
+use axum::routing::{get, post};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::services::{self, ServiceError, ServiceResult};
+use crate::state::AppState;
+use crate::tenancy::TenantCtx;
+use crate::tenancy::role::{self, RoleMarker};
+
+/// The tenant_admin guard for the services routes. It mirrors `tenancy::Requires` so the router walk sees
+/// `Requires<role::TenantAdmin>`, but its rejection uses the tenant-services contract error envelope.
+struct Requires<R: RoleMarker>(TenantCtx, PhantomData<R>);
+
+impl<R: RoleMarker> FromRequestParts<AppState> for Requires<R> {
+    type Rejection = ServiceError;
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        let t = TenantCtx::from_request_parts(parts, st)
+            .await
+            .map_err(ServiceError::from)?;
+        if t.effective.has(R::ROLE) {
+            Ok(Requires(t, PhantomData))
+        } else {
+            Err(ServiceError::forbidden())
+        }
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/services", get(list))
+        .route(
+            "/api/services/{service}",
+            get(get_one).put(put_one).delete(delete_one),
+        )
+        .route("/api/services/{service}/test", post(test_one))
+}
+
+fn known_service(service: &str) -> ServiceResult<()> {
+    if services::spec(service).is_some() {
+        Ok(())
+    } else {
+        Err(ServiceError::unprocessable(
+            "unknown_service",
+            format!("{service} is not a canonical service."),
+            Some((
+                "service",
+                "unknown_service",
+                format!("{service} is not canonical"),
+            )),
+        ))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clear_token: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Value>,
+}
+
+struct ServiceJson(ServiceBody);
+
+fn bad_body() -> ServiceError {
+    ServiceError::unprocessable(
+        "invalid_field",
+        "The request body is not valid JSON or carries an unknown field.",
+        Some(("body", "invalid_field", "malformed JSON".into())),
+    )
+}
+
+impl<S> FromRequest<S> for ServiceJson
+where
+    S: Send + Sync,
+{
+    type Rejection = ServiceError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match <axum::Json<ServiceBody> as FromRequest<S>>::from_request(req, state).await {
+            Ok(axum::Json(body)) => Ok(Self(body)),
+            Err(_) => Err(bad_body()),
+        }
+    }
+}
+
+impl<S> OptionalFromRequest<S> for ServiceJson
+where
+    S: Send + Sync,
+{
+    type Rejection = ServiceError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
+        match <Option<axum::Json<ServiceBody>> as FromRequest<S>>::from_request(req, state).await {
+            Ok(Some(axum::Json(body))) => Ok(Some(Self(body))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(bad_body()),
+        }
+    }
+}
+
+fn body_value(body: ServiceBody) -> ServiceResult<Value> {
+    serde_json::to_value(body).map_err(|_| bad_body())
+}
+
+async fn list(
+    Requires(t, _): Requires<role::TenantAdmin>,
+    State(st): State<AppState>,
+) -> ServiceResult<Json<Value>> {
+    let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
+    let rows = services::rows(&mut tx, t.tenant)
+        .await
+        .map_err(ServiceError::from)?;
+    tx.commit().await.map_err(ServiceError::from)?;
+    let mut out = Vec::with_capacity(services::service_keys().count());
+    for key in services::service_keys() {
+        let row = rows.iter().find(|r| r.service == key);
+        out.push(services::view_json(key, row));
+    }
+    Ok(Json(json!({"services": out})))
+}
+
+async fn get_one(
+    Requires(t, _): Requires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    Path(service): Path<String>,
+) -> ServiceResult<Json<Value>> {
+    known_service(&service)?;
+    let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
+    let row = services::row(&mut tx, t.tenant, &service)
+        .await
+        .map_err(ServiceError::from)?;
+    tx.commit().await.map_err(ServiceError::from)?;
+    Ok(Json(services::view_json(&service, row.as_ref())))
+}
+
+async fn put_one(
+    Requires(t, _): Requires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    Path(service): Path<String>,
+    ServiceJson(body): ServiceJson,
+) -> ServiceResult<Json<Value>> {
+    known_service(&service)?;
+    let body = body_value(body)?;
+    let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
+    let existing = services::row_for_update(&mut tx, t.tenant, &service)
+        .await
+        .map_err(ServiceError::from)?;
+    let write = services::validate_write(&service, existing.as_ref(), &body)?;
+    let row = services::save_endpoint(
+        &mut tx,
+        st.provider_keyring.as_deref(),
+        t.tenant,
+        existing.as_ref(),
+        &write,
+        &t.caller.sub,
+    )
+    .await
+    .map_err(ServiceError::from)?;
+    tx.commit().await.map_err(ServiceError::from)?;
+    Ok(Json(services::view_json(&service, Some(&row))))
+}
+
+async fn delete_one(
+    Requires(t, _): Requires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    Path(service): Path<String>,
+) -> ServiceResult<Json<Value>> {
+    known_service(&service)?;
+    let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
+    services::delete_endpoint(
+        &mut tx,
+        st.provider_keyring.as_deref(),
+        t.tenant,
+        &service,
+        &t.caller.sub,
+    )
+    .await
+    .map_err(ServiceError::from)?;
+    tx.commit().await.map_err(ServiceError::from)?;
+    Ok(Json(services::view_json(&service, None)))
+}
+
+async fn test_one(
+    Requires(t, _): Requires<role::TenantAdmin>,
+    State(st): State<AppState>,
+    Path(service): Path<String>,
+    body: Option<ServiceJson>,
+) -> ServiceResult<Json<Value>> {
+    known_service(&service)?;
+    let body = match body {
+        Some(ServiceJson(body)) => body_value(body)?,
+        None => json!({}),
+    };
+    let row = {
+        let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
+        let r = services::row(&mut tx, t.tenant, &service)
+            .await
+            .map_err(ServiceError::from)?;
+        tx.commit().await.map_err(ServiceError::from)?;
+        r
+    };
+    let v = services::probe_with_draft(&st, t.tenant, &service, row.as_ref(), &body).await?;
+    Ok(Json(v))
+}

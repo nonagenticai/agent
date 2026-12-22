@@ -636,12 +636,11 @@ async fn grid_never_started_without_an_approve_and_boot_resumes_queued_grid() {
     assert!(rows[0].2 == "done" || rows[0].2 == "failed", "{rows:?}");
 }
 
-// ---- cut judge override (`INTERNAL_LLM_JUDGE_TENANTS`) ------------------------------------------------------------
+// ---- cut judge on the tenant's BYO `decision_model` service -------------------------------------------------------
 
 #[derive(Default)]
 struct CutRec {
-    chat: std::sync::Mutex<Vec<Value>>,
-    headers: std::sync::Mutex<Vec<axum::http::HeaderMap>>,
+    chat: std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>,
     laya: std::sync::Mutex<Vec<Value>>,
 }
 
@@ -650,8 +649,7 @@ async fn cut_chat(
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> axum::Json<Value> {
-    r.chat.lock().unwrap().push(body);
-    r.headers.lock().unwrap().push(headers);
+    r.chat.lock().unwrap().push((headers, body));
     axum::Json(json!({
         "model": "tier-flash",
         "choices": [{"message": {"role": "assistant", "content": "{\"choice\":\"yes\",\"confidence\":0.9}"}}],
@@ -699,28 +697,25 @@ fn cut_question() -> agent_api::validation::judge::Question {
 }
 
 #[tokio::test]
-async fn listed_tenant_cut_judge_uses_the_router_not_laya() {
+async fn cut_judge_uses_tenant_decision_model_openai_service() {
     use agent_api::validation::cuts::{self, RunCtx};
     use agent_api::validation::judge::{Judge, Says};
     let (base, rec) = cut_fake().await;
     let tenant = Uuid::new_v4();
     let by = Uuid::new_v4().to_string();
-    let service_actor = Uuid::new_v4().to_string();
-    let e = common::env_with(|v| {
-        v.insert("SERVICE_ACTOR_ID".into(), service_actor);
-        v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
-        v.insert("INTERNAL_LLM_KEY".into(), "platform-key".into());
-        v.insert("INTERNAL_LAYA_URL".into(), base.clone());
-        v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
-        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
-        v.insert(
-            "INTERNAL_LLM_MODEL_OVERRIDES".into(),
-            format!("{{\"{tenant}\": \"tier-flash\"}}"),
-        );
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = design_contract::new_job_for(&e, tenant).await;
-    common::minter::grant_shared(tenant, "inference-router", "judge-router-token");
+    let service = common::services::put(
+        &e,
+        tenant,
+        "decision_model",
+        Some("acme"),
+        "openai_chat",
+        &format!("{base}/v1"),
+        "tier-flash",
+        "tenant-judge-token",
+    )
+    .await;
     let rel = design_contract::publish(&e, &f).await;
     let ctx = RunCtx {
         tenant,
@@ -735,67 +730,54 @@ async fn listed_tenant_cut_judge_uses_the_router_not_laya() {
     assert_eq!(judged.says, Says::Same);
     assert!((judged.confidence - 0.9).abs() < 1e-9);
     let usage = judged.usage.expect("usage");
+    assert_eq!(usage.provider_id, service.to_string());
+    assert_eq!(usage.funding, "tenant_byo");
     assert_eq!(usage.model, "tier-flash");
     assert_eq!((usage.tokens_in, usage.tokens_out), (20, 3));
-    let headers = rec.headers.lock().unwrap();
-    assert_eq!(headers.len(), 1);
+    let calls = rec.chat.lock().unwrap();
+    assert_eq!(calls.len(), 1);
     let hdr = |k: &str| {
-        headers[0]
+        calls[0]
+            .0
             .get(k)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     };
     assert_eq!(
         hdr("authorization").as_deref(),
-        Some("Bearer judge-router-token"),
-        "the tenant's inference-router licence, never the platform INTERNAL_LLM_KEY"
-    );
-    let tenant_s = tenant.to_string();
-    assert_eq!(hdr("x-effective-tenant-id"), Some(tenant_s));
-    assert_eq!(
-        hdr("x-actor-id").as_deref(),
-        Some(by.as_str()),
-        "the acting person from RunCtx.by, not SERVICE_ACTOR_ID"
-    );
-    let chat = rec.chat.lock().unwrap();
-    assert_eq!(chat.len(), 1);
-    assert_eq!(chat[0]["model"], json!("tier-flash"));
-    assert_eq!(chat[0]["temperature"], json!(0));
-    assert_eq!(chat[0]["response_format"], json!({"type": "json_object"}));
-    assert_eq!(
-        chat[0]["chat_template_kwargs"],
-        json!({"enable_thinking": false})
+        Some("Bearer tenant-judge-token")
     );
     assert!(
-        chat[0]["messages"][0]["content"]
+        hdr("x-effective-tenant-id").is_none(),
+        "a BYO decision_model never receives platform identity headers"
+    );
+    let body = &calls[0].1;
+    assert_eq!(body["model"], json!("tier-flash"));
+    assert_eq!(body["temperature"], json!(0));
+    assert_eq!(body["response_format"], json!({"type": "json_object"}));
+    assert!(body.get("chat_template_kwargs").is_none());
+    assert!(
+        body["messages"][0]["content"]
             .as_str()
             .unwrap()
             .contains("same answer")
     );
     assert!(
         rec.laya.lock().unwrap().is_empty(),
-        "Laya /v1/systemone is not called for the cut judge of an opted-in tenant"
+        "Laya /v1/systemone is not called for an openai_chat decision_model"
     );
 }
 
 #[tokio::test]
-async fn unlisted_tenant_cut_judge_keeps_laya() {
+async fn cut_judge_systemone_decision_model_uses_laya() {
     use agent_api::validation::cuts::{self, RunCtx};
     use agent_api::validation::judge::{Judge, Says};
     let (base, rec) = cut_fake().await;
     let tenant = Uuid::new_v4();
-    let e = common::env_with(|v| {
-        v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
-        v.insert("INTERNAL_LAYA_URL".into(), base.clone());
-        v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = design_contract::new_job_for(&e, tenant).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
+    let service =
+        common::services::decision_model(&e, tenant, &base, "jev-test", "laya-token").await;
     let rel = design_contract::publish(&e, &f).await;
     let ctx = RunCtx {
         tenant,
@@ -808,35 +790,23 @@ async fn unlisted_tenant_cut_judge_keeps_laya() {
         .await
         .expect("judged");
     assert_eq!(judged.says, Says::Same);
-    assert!(rec.chat.lock().unwrap().is_empty(), "no router judge call");
+    assert!(rec.chat.lock().unwrap().is_empty(), "no chat judge call");
     let laya = rec.laya.lock().unwrap();
-    assert_eq!(laya.len(), 1, "Laya judges an unlisted tenant's cut");
+    assert_eq!(laya.len(), 1, "the systemone_jev service judges the cut");
     assert!(laya[0]["questions"]["same_answer"].is_object());
     let usage = judged.usage.expect("usage");
-    assert_eq!(usage.provider_id, "internal");
+    assert_eq!(usage.provider_id, service.to_string());
+    assert_eq!(usage.funding, "tenant_byo");
     assert_eq!(usage.model, "jev-test");
+    assert_eq!((usage.tokens_in, usage.tokens_out), (11, 3));
 }
 
 #[tokio::test]
-async fn listed_tenant_cut_judge_without_token_falls_back_to_laya() {
+async fn cut_judge_without_decision_model_is_unconfigured() {
     use agent_api::validation::cuts::{self, RunCtx};
-    use agent_api::validation::judge::{Judge, Says};
-    let (base, rec) = cut_fake().await;
     let tenant = Uuid::new_v4();
-    let e = common::env_with(|v| {
-        v.insert("INTERNAL_LLM_URL".into(), format!("{base}/v1"));
-        v.insert("INTERNAL_LAYA_URL".into(), base.clone());
-        v.insert("INTERNAL_LAYA_KEY".into(), "laya-token".into());
-        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = design_contract::new_job_for(&e, tenant).await;
-    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&e.owner)
-        .await
-        .unwrap();
-    // no inference-router licence grant for this tenant: the override cannot mint and keeps Laya
     let rel = design_contract::publish(&e, &f).await;
     let ctx = RunCtx {
         tenant,
@@ -844,22 +814,14 @@ async fn listed_tenant_cut_judge_without_token_falls_back_to_laya() {
         release_id: rel,
         by: "u-val-judge".into(),
     };
-    let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
-    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+    let err = cuts::upstreams(&e.state, &ctx)
         .await
-        .expect("judged");
-    assert_eq!(judged.says, Says::Same);
-    assert!(
-        rec.chat.lock().unwrap().is_empty(),
-        "no router judge call without a mintable tenant licence"
-    );
+        .err()
+        .expect("no decision_model row is unconfigured");
     assert_eq!(
-        rec.laya.lock().unwrap().len(),
-        1,
-        "Laya remains the judges fallback"
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured")
     );
-    let usage = judged.usage.expect("usage");
-    assert_eq!(usage.model, "jev-test");
 }
 
 struct OneBearer {
@@ -898,14 +860,11 @@ async fn one_bearer_chat(
 }
 
 #[tokio::test]
-async fn listed_tenant_cut_judge_401_remints_token_and_retries_once() {
+async fn cut_judge_401_on_byo_token_is_not_reminted() {
     use agent_api::validation::cuts::{self, RunCtx};
-    use agent_api::validation::judge::{Judge, Says};
-    use common::minter::{self, MinterFake};
-    const T1: &str = "bundle-token-one";
-    const T2: &str = "bundle-token-two";
+    use agent_api::validation::judge::Judge;
     let seen = std::sync::Arc::new(OneBearer {
-        accept: T2,
+        accept: "other-token",
         seen: Default::default(),
     });
     let app = axum::Router::new()
@@ -914,21 +873,20 @@ async fn listed_tenant_cut_judge_401_remints_token_and_retries_once() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    let router = format!("http://{addr}/v1");
-    let bm: MinterFake = minter::start();
     let tenant = Uuid::new_v4();
-    bm.grant(tenant, "inference-router", T1);
-    let e = common::env_with(|v| {
-        minter::env(&bm, v);
-        v.insert("INTERNAL_LLM_URL".into(), router);
-        v.insert("INTERNAL_LLM_JUDGE_TENANTS".into(), tenant.to_string());
-        v.insert(
-            "INTERNAL_LLM_MODEL_OVERRIDES".into(),
-            format!("{{\"{tenant}\": \"tier-flash\"}}"),
-        );
-    })
-    .await;
+    let e = common::env_with(common::services::with_keys).await;
     let f = design_contract::new_job_for(&e, tenant).await;
+    common::services::put(
+        &e,
+        tenant,
+        "decision_model",
+        Some("acme"),
+        "openai_chat",
+        &format!("http://{addr}/v1"),
+        "tier-flash",
+        "tenant-token",
+    )
+    .await;
     let rel = design_contract::publish(&e, &f).await;
     let ctx = RunCtx {
         tenant,
@@ -937,17 +895,13 @@ async fn listed_tenant_cut_judge_401_remints_token_and_retries_once() {
         by: "u-val-judge".into(),
     };
     let (_, judge) = cuts::upstreams(&e.state, &ctx).await.expect("upstreams");
-    assert_eq!(bm.mint_count(), 1, "upstreams minted and cached T1");
-    // licences rotates the tenant's token after T1 is cached: the first judge call is refused once
-    bm.grant(tenant, "inference-router", T2);
-    let judged = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
+    let err = Judge::judge(judge.as_ref(), &cut_question(), "You have 30 days.")
         .await
-        .expect("retried with the fresh tenant token");
-    assert_eq!(judged.says, Says::Same);
+        .expect_err("401 is a judge failure");
+    assert_eq!(err.code, "status");
     assert_eq!(
         *seen.seen.lock().unwrap(),
-        [T1.to_string(), T2.to_string()],
-        "one 401, one retry with the re-minted token"
+        ["tenant-token".to_string()],
+        "a BYO service token is sent once and never re-minted"
     );
-    assert_eq!(bm.mint_count(), 2, "one re-mint");
 }

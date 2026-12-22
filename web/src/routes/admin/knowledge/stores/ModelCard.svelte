@@ -1,8 +1,8 @@
 <script lang="ts">
 	// T7 model card: which models strata_rag searches with for THIS tenant (D70). Nothing is platform-fixed: the
 	// embedding and rerank models are the provider + model bound to the tenant's embed / rerank slots, else the
-	// platform's models strata serves it (the internal tenant binds mlx_api). Read here; changed on Providers →
-	// Knowledge slots, through draft → release (D69).
+	// platform's models strata serves it (the internal tenant binds mlx_api). Read here; changed on Services for
+	// the embedding / reranker model services.
 	import { onMount } from 'svelte';
 	import { api } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
@@ -32,7 +32,7 @@
 
 <Card
 	title="Search models"
-	sub="The provider and model this tenant's embed and rerank slots are bound to. Change them on Providers."
+	sub="The provider and model this tenant's embed and rerank slots are bound to. Change them on Services."
 >
 	{#if models.value.state === 'unavailable'}
 		<Unavailable reason={models.value.reason} retry={models.retry} />
@@ -55,7 +55,7 @@
 			{#if m.embedding.internal}
 				nonagentic's own tenant: search runs on mlx_api (its LLM on the pgx vLLM).
 			{:else if m.embedding.platform}
-				The platform's search models, under your licence; bind your own on Providers to replace them.
+				The platform's search models, under your licence; bind your own on Services to replace them.
 			{:else}
 				Your own providers, with your tokens.
 			{/if}
@@ -63,7 +63,7 @@
 			or re-ingest) and the change is accepted into that job's draft on
 			<a href="/admin/knowledge/model-changes">Model changes</a>; a job changes model only when its change is
 			published.
-			<a href="/admin/providers?tab=knowledge">Change on Providers</a>
+			<a href="/admin/services#embedding">Change on Services</a>
 		</p>
 	{:else}
 		<p class="muted">Loading…</p>

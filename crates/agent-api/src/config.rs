@@ -66,7 +66,7 @@
 //! all-or-nothing too: on only when `VOICE_ASR_URL`, `VOICE_TTS_URL` and `VOICE_TOKEN` are all set (else the missing
 //! names are logged at boot), and then it serves ONLY the tenants in `VOICE_PLATFORM_TENANTS` (comma-separated
 //! uuids), tried first; every other tenant's voice turn uses its job's own `asr` + `tts` providers (B3 T4d,
-//! crate::voice::ProviderSpeech), else 409 `provider_not_configured`. `VOICE_PROVIDER_KIND` `w2v` (default) or `openai_compatible`; `VOICE_ASR_MODEL` (default
+//! crate::voice::ProviderSpeech), else 503 `unconfigured`. `VOICE_PROVIDER_KIND` `w2v` (default) or `openai_compatible`; `VOICE_ASR_MODEL` (default
 //! `whisper-1`) and `VOICE_TTS_MODEL` (default `tts-1`, both openai_compatible only); `VOICE_TTS_VOICE` (default
 //! `af_heart` for w2v, `alloy` for openai_compatible); `VOICE_TIMEOUT_S` (default 60, at least 1). A malformed kind,
 //! URL, timeout or tenant uuid fails the boot by name.
@@ -88,17 +88,13 @@
 //! (`<tenant-uuid>:<token>,…`, no any-tenant token); a URL without its tokens fails the boot, a malformed entry fails it
 //! naming the variable and the entry's position only. Internal providers (D70): `INTERNAL_LLM_URL` (default
 //! `http://localhost:8001/v1`), `INTERNAL_LLM_MODEL` (default `local-llm`), `INTERNAL_LLM_KEY` (optional),
-//! `INTERNAL_LLM_JUDGE_TENANTS` (optional comma-separated tenant uuids: their validation judge uses the
-//! inference-router instead of the `gates` Laya provider),
 //! `INTERNAL_MLX_TEXT_URL` / `INTERNAL_MLX_MEDIA_URL` / `INTERNAL_PGX_VLLM_URL` (optional, display only),
 //! `INTERNAL_LAYA_URL` (default
 //! `https://api.nonagentic.ai/laya`), `INTERNAL_LAYA_MODEL` (default `jev-latest`), `INTERNAL_LAYA_KEY` (optional; the
 //! platform tenant's gates, B5 T9). `SERVICE_ACTOR_ID` (optional, a non-nil uuid, else the boot fails by name): agent's
 //! service-account `sub`, the `X-Actor-Id` of inference-router and strata_rag calls no person acts in.
-//! `AGENT_PLATFORM_TENANT_ID` (optional uuid, not nil): the platform-scope tenant (platform knowledge plane and
-//! platform generator runs; platform authoring registers it as an ordinary licensed tenant through the normal
-//! create + licence flow — boot never creates or marks a tenant for it, and the id alone does not confer D70
-//! platform ownership).
+//! `AGENT_PLATFORM_TENANT_ID` (optional
+//! uuid, not nil): the D70 platform-owned tenant.
 //! Licence verdicts (B7 T2, crate::licensing::verdict): `LICENSE_INTROSPECT_URL` (optional; the FULL licences
 //! endpoint, `<licences>/license/introspect`). Unset: no verdict is written and the refresher idles (logged at boot);
 //! not an http(s) URL fails the boot by name.
@@ -220,9 +216,7 @@ pub struct Config {
     pub bundle_minter: Option<BundleMinterConfig>,
     /// The platform's internal providers (D70).
     pub internal_providers: InternalProvidersConfig,
-    /// `AGENT_PLATFORM_TENANT_ID`: the platform-scope tenant (platform knowledge plane, platform generator runs;
-    /// `None` = unset). It is an ordinary tenant registered through the normal create + licence flow, not a
-    /// platform-owned row set at boot.
+    /// `AGENT_PLATFORM_TENANT_ID`: the D70 platform-owned tenant (`None` = unset).
     pub platform_tenant_id: Option<uuid::Uuid>,
     /// `LICENSE_INTROSPECT_URL`: licences' `POST /license/introspect` (B7 T2). `None` = verdicts are not refreshed.
     pub license_introspect_url: Option<String>,
@@ -395,65 +389,18 @@ impl std::fmt::Debug for BundleMinterConfig {
     }
 }
 
-/// The default `INTERNAL_LLM_URL` when the environment does not set one.
-pub const DEFAULT_INTERNAL_LLM_URL: &str = "http://localhost:8001/v1";
-
-/// The default `INTERNAL_LAYA_URL`: Laya behind the public gateway (license-authz binds `/laya/` to app `laya`); no pod
-/// can dial the pgx bridge directly (B5 "Laya — how it is called").
-pub const DEFAULT_INTERNAL_LAYA_URL: &str = "https://api.nonagentic.ai/laya";
-
-/// The platform's internal providers (D70): config only, never from a request, never through netguard.
-#[derive(Clone)]
+/// Compatibility holder for the service actor id (`SERVICE_ACTOR_ID`). The old platform-internal model
+/// provider defaults (`INTERNAL_LLM_*` / `INTERNAL_LAYA_*`) are removed: every model service is BYO via
+/// `tenant_service_endpoint`.
+#[derive(Clone, Default)]
 pub struct InternalProvidersConfig {
-    /// `INTERNAL_LLM_URL` (default [`DEFAULT_INTERNAL_LLM_URL`]), no trailing slash.
-    pub llm_url: String,
-    /// `INTERNAL_LLM_MODEL` (default `local-llm`).
-    pub llm_model: String,
-    /// `INTERNAL_LLM_MODEL_OVERRIDES` (optional JSON `{ "<tenant-uuid>": "<model>" }`): the model a tenant's
-    /// unbound `qualify` lane asks the internal inference-router for, instead of [`Self::llm_model`]. Lets a
-    /// tenant whose traffic needs a different model (the coaching tenant: `tier-flash`) use it through its own
-    /// inference-router licence without touching any other tenant's lane.
-    pub llm_model_overrides: std::collections::BTreeMap<uuid::Uuid, String>,
-    /// `INTERNAL_LLM_JUDGE_TENANTS` (comma-separated tenant uuids; unset or empty: none): the tenants whose draft
-    /// validation and validation-cut judgements call the inference-router (`INTERNAL_LLM_URL`) under the tenant's
-    /// own inference-router licence (the model per [`Self::llm_model_overrides`]) instead of the `gates` Laya
-    /// provider. Unlisted tenants keep Laya.
-    pub judge_tenants: Vec<uuid::Uuid>,
-    /// `INTERNAL_LLM_URL` is the inference-router. `INTERNAL_LLM_KEY`: the PLATFORM's own service licence for it
-    /// (optional; the platform-owned tenant's calls, platform background work and the internal probe). Any other
-    /// tenant calls the router with its own licence (crate::tenants::app_licence), never this key.
-    pub llm_key: Option<String>,
-    /// `INTERNAL_MLX_TEXT_URL` (display only).
-    pub mlx_text_url: Option<String>,
-    /// `INTERNAL_MLX_MEDIA_URL` (display only).
-    pub mlx_media_url: Option<String>,
-    /// `INTERNAL_PGX_VLLM_URL` (display only): the platform's own vLLM behind the `pgx_vllm` kind.
-    pub pgx_url: Option<String>,
-    /// `INTERNAL_LAYA_URL` (default [`DEFAULT_INTERNAL_LAYA_URL`]), no trailing slash: the platform tenant's gates.
-    pub laya_url: String,
-    /// `INTERNAL_LAYA_MODEL` (default `jev-latest`).
-    pub laya_model: String,
-    /// `INTERNAL_LAYA_KEY`: the platform tenant's `laya` licence token (Secret `agent-laya`, B5 T13a), sent as
-    /// `Authorization: Bearer`. Unset: the platform tenant's gates are unbound (every question `skipped`).
-    pub laya_key: Option<String>,
-    /// `SERVICE_ACTOR_ID` ([`service_actor_from`]): the inference-router `X-Actor-Id` of a platform call with no
-    /// person's `sub` in scope (crate::providers::llm::caller_actor). Unset: the header is omitted on those calls.
+    /// `SERVICE_ACTOR_ID`: the actor of a platform call with no person's `sub` in scope
+    /// (crate::providers::llm::caller_actor). Unset: the header is omitted on those calls.
     pub service_actor_id: Option<uuid::Uuid>,
 }
 impl std::fmt::Debug for InternalProvidersConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InternalProvidersConfig")
-            .field("llm_url", &self.llm_url)
-            .field("llm_model", &self.llm_model)
-            .field("llm_model_overrides", &self.llm_model_overrides)
-            .field("judge_tenants", &self.judge_tenants)
-            .field("llm_key", &self.llm_key.as_ref().map(|_| "[redacted]"))
-            .field("mlx_text_url", &self.mlx_text_url)
-            .field("mlx_media_url", &self.mlx_media_url)
-            .field("pgx_url", &self.pgx_url)
-            .field("laya_url", &self.laya_url)
-            .field("laya_model", &self.laya_model)
-            .field("laya_key", &self.laya_key.as_ref().map(|_| "[redacted]"))
             .field("service_actor_id", &self.service_actor_id)
             .finish()
     }
@@ -1567,63 +1514,13 @@ fn mcp_from(trimmed: &impl Fn(&str) -> Option<String>) -> Result<Option<McpConfi
     }))
 }
 
-/// The D70 internal providers: defaults for the vLLM URL and model; a set but malformed URL fails the boot by name.
+/// The service actor id only; the old INTERNAL_LLM_* / INTERNAL_LAYA_* provider configuration is removed.
 fn internal_providers_from(
     trimmed: &impl Fn(&str) -> Option<String>,
 ) -> Result<InternalProvidersConfig> {
-    let opt_url = |k: &str| trimmed(k).map(|v| base_url(k, v)).transpose();
     Ok(InternalProvidersConfig {
-        llm_url: base_url(
-            "INTERNAL_LLM_URL",
-            trimmed("INTERNAL_LLM_URL").unwrap_or_else(|| DEFAULT_INTERNAL_LLM_URL.into()),
-        )?,
-        llm_model: trimmed("INTERNAL_LLM_MODEL").unwrap_or_else(|| "local-llm".into()),
-        llm_model_overrides: llm_model_overrides_from(trimmed)?,
-        judge_tenants: uuid_list(trimmed, "INTERNAL_LLM_JUDGE_TENANTS")?,
-        llm_key: trimmed("INTERNAL_LLM_KEY"),
-        mlx_text_url: opt_url("INTERNAL_MLX_TEXT_URL")?,
-        mlx_media_url: opt_url("INTERNAL_MLX_MEDIA_URL")?,
-        pgx_url: opt_url("INTERNAL_PGX_VLLM_URL")?,
-        laya_url: base_url(
-            "INTERNAL_LAYA_URL",
-            trimmed("INTERNAL_LAYA_URL").unwrap_or_else(|| DEFAULT_INTERNAL_LAYA_URL.into()),
-        )?,
-        laya_model: trimmed("INTERNAL_LAYA_MODEL").unwrap_or_else(|| "jev-latest".into()),
-        laya_key: trimmed("INTERNAL_LAYA_KEY"),
         service_actor_id: service_actor_from(trimmed)?,
     })
-}
-
-/// `INTERNAL_LLM_MODEL_OVERRIDES`: an optional JSON object mapping tenant uuid → model name. A set but
-/// unreadable value fails the boot by name; each entry must be a uuid key and a non-empty one-line model.
-fn llm_model_overrides_from(
-    trimmed: &impl Fn(&str) -> Option<String>,
-) -> Result<std::collections::BTreeMap<uuid::Uuid, String>> {
-    let Some(raw) = trimmed("INTERNAL_LLM_MODEL_OVERRIDES") else {
-        return Ok(std::collections::BTreeMap::new());
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| anyhow::anyhow!("INTERNAL_LLM_MODEL_OVERRIDES is not valid JSON: {e}"))?;
-    let Some(obj) = parsed.as_object() else {
-        anyhow::bail!("INTERNAL_LLM_MODEL_OVERRIDES must be a JSON object of tenant uuid to model");
-    };
-    let mut out = std::collections::BTreeMap::new();
-    for (k, v) in obj {
-        let tenant = uuid::Uuid::parse_str(k)
-            .map_err(|_| anyhow::anyhow!("INTERNAL_LLM_MODEL_OVERRIDES key {k:?} is not a uuid"))?;
-        let model = v
-            .as_str()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("INTERNAL_LLM_MODEL_OVERRIDES[{k}] must be a non-empty model name")
-            })?;
-        if model.chars().any(char::is_control) {
-            anyhow::bail!("INTERNAL_LLM_MODEL_OVERRIDES[{k}] must be one line");
-        }
-        out.insert(tenant, model.to_owned());
-    }
-    Ok(out)
 }
 
 /// The interim interaction backend: on only when the URL and the token are set; either missing → off, logged by name
@@ -3133,74 +3030,5 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("STRATA_RAG_URL"), "{e}");
-    }
-
-    #[test]
-    fn internal_llm_model_overrides_parses_and_refuses_by_name() {
-        let t = "11111111-1111-4111-8111-111111111111";
-        let map = std::collections::BTreeMap::from([(
-            "INTERNAL_LLM_MODEL_OVERRIDES".to_string(),
-            format!("{{\"{t}\": \"tier-flash\"}}"),
-        )]);
-        let parsed = llm_model_overrides_from(&|k: &str| map.get(k).cloned()).unwrap();
-        assert_eq!(
-            parsed
-                .get(&uuid::Uuid::parse_str(t).unwrap())
-                .map(String::as_str),
-            Some("tier-flash")
-        );
-        let none: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        assert!(
-            llm_model_overrides_from(&|k: &str| none.get(k).cloned())
-                .unwrap()
-                .is_empty()
-        );
-        for bad in [
-            "{not json".to_string(),
-            "[]".to_string(),
-            "{\"not-a-uuid\":\"tier-flash\"}".to_string(),
-            format!("{{\"{t}\":\"  \"}}"),
-            format!("{{\"{t}\":\"a\\nb\"}}"),
-        ] {
-            let m = std::collections::BTreeMap::from([(
-                "INTERNAL_LLM_MODEL_OVERRIDES".to_string(),
-                bad.clone(),
-            )]);
-            assert!(
-                llm_model_overrides_from(&|k: &str| m.get(k).cloned()).is_err(),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn internal_llm_judge_tenants_parses_ignores_empty_and_refuses_by_name() {
-        let t1 = "11111111-1111-4111-8111-111111111111";
-        let t2 = "22222222-2222-4222-8222-222222222222";
-        let parse = |v: Option<&str>| {
-            let map: std::collections::BTreeMap<String, String> = v
-                .map(|v| ("INTERNAL_LLM_JUDGE_TENANTS".to_string(), v.to_string()))
-                .into_iter()
-                .collect();
-            internal_providers_from(&|k: &str| map.get(k).cloned())
-        };
-        assert!(parse(None).unwrap().judge_tenants.is_empty());
-        assert!(parse(Some("")).unwrap().judge_tenants.is_empty());
-        assert!(parse(Some(" , ")).unwrap().judge_tenants.is_empty());
-        let got = parse(Some(&format!(" {t1}, {t2} ,")))
-            .unwrap()
-            .judge_tenants;
-        assert_eq!(
-            got,
-            [
-                uuid::Uuid::parse_str(t1).unwrap(),
-                uuid::Uuid::parse_str(t2).unwrap()
-            ]
-        );
-        let mixed = format!("{t1},nope");
-        for bad in ["not-a-uuid", mixed.as_str()] {
-            let e = parse(Some(bad)).unwrap_err().to_string();
-            assert!(e.contains("INTERNAL_LLM_JUDGE_TENANTS"), "{bad}: {e}");
-        }
     }
 }

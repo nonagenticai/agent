@@ -109,7 +109,7 @@ describe('paletteRows / settings words', () => {
 	});
 	it('"settings" and "preferences" find the settings-like pages', () => {
 		const labels = searchPages('settings', admin, JOB).map((i) => i.label);
-		expect(labels).toEqual(expect.arrayContaining(['Team & access', 'Providers', 'Connections']));
+		expect(labels).toEqual(expect.arrayContaining(['Team & access', 'Services', 'Connections']));
 		expect(searchPages('preferences', admin, JOB).length).toBeGreaterThan(0);
 	});
 });

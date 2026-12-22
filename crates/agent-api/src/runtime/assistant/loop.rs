@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 use crate::netguard;
-use crate::providers::llm::{Kind, ResolvedLlm};
+use crate::providers::llm::ResolvedLlm;
 use crate::runtime::domain::QualifiedRequest;
 use crate::runtime::prompt::SystemMessage;
 use crate::state::AppState;
@@ -70,6 +70,8 @@ pub struct Model {
     pub model: String,
     provider_id: String,
     funding: String,
+    /// The API format of the tenant service endpoint.
+    pub api_format: String,
     /// Sent as `X-Effective-Tenant-Id` (crate::providers::llm::ResolvedLlm::effective_tenant): the platform's own
     /// model only, never a tenant provider.
     effective_tenant: Option<Uuid>,
@@ -98,51 +100,41 @@ pub async fn model(st: &AppState, tenant: Uuid, r: ResolvedLlm) -> ApiResult<Opt
     model_in(&st.cfg.connector_policy, tenant, r).await
 }
 
-/// [`model`] under the outbound `policy` (`CONNECTOR_PRIVATE_TARGETS`) a tenant provider is reached through.
+/// [`model`] over the tenant-service destination policy (the legacy policy argument is kept for callers).
 pub async fn model_in(
-    policy: &netguard::Policy,
-    tenant: Uuid,
+    _policy: &netguard::Policy,
+    _tenant: Uuid,
     r: ResolvedLlm,
 ) -> ApiResult<Option<Model>> {
-    if r.kind != Kind::Openai {
-        return Ok(None);
-    }
-    let url = r.base_url.trim_end_matches('/').to_string();
     let refused = |code: &'static str| {
-        tracing::warn!(code, "assistant_provider_refused");
+        tracing::warn!(code, "assistant_service_refused");
         ApiError::Unavailable(
             "llm_unavailable",
             "The assistant's model is unreachable.".into(),
             None,
         )
     };
-    let (http, token, provider_id, effective_tenant) = match (r.provider_id, r.key) {
-        (None, key) => {
-            // the router identity (X-App-Id, X-Project-Id, X-Actor-Id) rides on every request of this client
-            let http =
-                crate::providers::llm::platform_client(LLM_TIMEOUT, r.effective_tenant, r.actor)
-                    .map_err(|_| refused("client_build"))?;
-            let token = key.map(|k| k.expose().to_string()).unwrap_or_default();
-            (http, token, "internal".to_string(), r.effective_tenant)
-        }
-        (Some(_), None) => return Ok(None),
-        (Some(id), Some(key)) => {
-            let checked = netguard::check_url(&url, policy, tenant).map_err(|e| refused(e.code))?;
-            let http = netguard::pinned_client(&checked, policy, tenant, LLM_TIMEOUT)
-                .await
-                .map_err(|e| refused(e.code))?;
-            // a tenant provider never sees our tenant id
-            (http, key.expose().to_string(), id.to_string(), None)
-        }
+    let Some(key) = r.key else {
+        return Ok(None);
     };
+    let base = r.base_url.trim_end_matches('/').to_string();
+    let (http, _url) = match crate::services::pinned_client(&base, LLM_TIMEOUT).await {
+        Ok((http, url)) => (http, url),
+        Err(e) => return Err(refused(e.code())),
+    };
+    let provider_id = r
+        .provider_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| r.service.clone());
     Ok(Some(Model {
         http,
-        url,
-        token,
+        url: base,
+        token: key.expose().to_string(),
         model: r.model,
         provider_id,
         funding: r.funding.to_string(),
-        effective_tenant,
+        api_format: r.api_format,
+        effective_tenant: r.effective_tenant,
     }))
 }
 
@@ -345,15 +337,15 @@ pub async fn chat(m: &Model, body: &Value) -> (Result<Reply, &'static str>, LlmU
         ..LlmUsage::default()
     };
     let body = request_body(&m.provider_id, body);
+    let encoded = crate::services::formats::encode_chat_body(&m.api_format, &body);
+    let url = crate::services::formats::chat_url(&m.url, &m.api_format, &m.model)
+        .unwrap_or_else(|| crate::services::formats::join_url(&m.url, "/chat/completions"));
     // A shed or transiently failed call (the router's 503 queue_rejected, its 502 for an upstream 429/5xx) is
     // retried: the request is rebuilt per attempt, and every attempt reaches the upstream metric.
     let sent = crate::providers::llm::send_with_transient_retry(|| {
-        let mut call = m
-            .http
-            .post(format!("{}/chat/completions", m.url))
-            .json(&*body);
+        let mut call = m.http.post(&url).json(&encoded);
         if !m.token.is_empty() {
-            call = call.bearer_auth(&m.token);
+            call = crate::services::formats::apply_auth(call, &m.api_format, Some(&m.token));
         }
         if let Some(t) = m.effective_tenant {
             call = call.header(
@@ -373,6 +365,7 @@ pub async fn chat(m: &Model, body: &Value) -> (Result<Reply, &'static str>, LlmU
         Ok(r) => match r.json::<Value>().await {
             Err(_) => Err("body"),
             Ok(v) => {
+                let v = crate::services::formats::decode_chat_response(&m.api_format, v);
                 usage.tokens_in = v["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
                 usage.tokens_out = v["usage"]["completion_tokens"].as_i64().unwrap_or(0);
                 match parse_reply(&v) {
@@ -456,6 +449,7 @@ pub async fn customer_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::llm::Kind;
 
     #[test]
     fn replies_parse_tool_calls_and_keep_their_ids() {
@@ -721,6 +715,7 @@ mod tests {
             model: "m".into(),
             provider_id: provider_id.into(),
             funding: "local_gpu".into(),
+            api_format: "openai_chat".into(),
             effective_tenant,
         }
     }
@@ -889,68 +884,56 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    // Guards `model_in`'s internal arm (`platform_client(LLM_TIMEOUT, r.effective_tenant, r.actor)`): the platform
-    // model's calls carry X-App-Id / X-Project-Id / X-Actor-Id; a tenant provider's (netguard client) none of them.
+    // Guards `model_in` over a keyed BYO service endpoint: it builds a callable model through the
+    // destination policy (loopback admitted by the test port hook) and sends no platform/router identity;
+    // a keyless resolved model builds none.
     #[tokio::test]
-    async fn chat_sends_the_router_identity_to_the_platform_model_only() {
-        use axum::http::HeaderMap;
-        type Seen = Vec<[Option<String>; 3]>;
-        let seen: std::sync::Arc<std::sync::Mutex<Seen>> = Default::default();
-        let s2 = seen.clone();
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move |h: HeaderMap| {
-                let seen = s2.clone();
-                async move {
-                    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(String::from);
-                    seen.lock().unwrap().push([
-                        get("x-app-id"),
-                        get("x-project-id"),
-                        get("x-actor-id"),
-                    ]);
-                    axum::Json(json!({"choices": [{"message": {"content": "ok"}}]}))
-                }
-            }),
-        );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let url = format!("http://{addr}/v1");
-
+    async fn model_in_builds_a_keyed_byo_model_and_none_without_a_key() {
+        let (url, seen) = upstream().await;
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        crate::services::policy::allow_test_loopback_port(port);
         let tenant = Uuid::new_v4();
-        let actor = Uuid::new_v4();
-        let b = body("m", &SystemMessage::default(), "{}", &[], &[]);
-        // the internal lane as crate::providers::llm::resolve hands it over, built by the real `model`
-        let resolved = ResolvedLlm {
-            provider_id: None,
-            base_url: format!("{url}/"),
-            model: "local-llm".into(),
+        let provider = Uuid::new_v4();
+        let keyed = ResolvedLlm {
+            provider_id: Some(provider),
+            base_url: url.clone(),
+            model: "m".into(),
             kind: Kind::Openai,
-            funding: "local_gpu",
-            key: None,
+            funding: "tenant_byo",
+            key: Some(crate::providers::llm::LlmKey::for_test("sk-byo-key")),
             voice: None,
-            effective_tenant: Some(tenant),
-            actor: Some(actor),
+            effective_tenant: None,
+            actor: None,
             tenant_licence: None,
+            api_format: "openai_chat".into(),
+            service: "llm_small".into(),
         };
-        let internal = model_in(&netguard::Policy::default(), tenant, resolved)
+        let m = model_in(&netguard::Policy::default(), tenant, keyed)
             .await
             .unwrap()
-            .expect("the internal model is callable");
-        assert!(internal.internal());
-        assert!(chat(&internal, &b).await.0.is_ok());
-        let byo = test_model(&url, "0199f0c2-tenant-provider", None);
-        assert!(chat(&byo, &b).await.0.is_ok());
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                [
-                    Some("agent".to_string()),
-                    Some(crate::providers::llm::tenant_level_project_id(tenant).to_string()),
-                    Some(actor.to_string()),
-                ],
-                [None, None, None],
-            ]
+            .expect("a keyed OpenAI-compatible service is callable");
+        let b = body("m", &SystemMessage::default(), "{}", &[], &[]);
+        assert!(chat(&m, &b).await.0.is_ok());
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+        let keyless = ResolvedLlm {
+            provider_id: Some(provider),
+            base_url: url,
+            model: "m".into(),
+            kind: Kind::Openai,
+            funding: "tenant_byo",
+            key: None,
+            voice: None,
+            effective_tenant: None,
+            actor: None,
+            tenant_licence: None,
+            api_format: "openai_chat".into(),
+            service: "llm_small".into(),
+        };
+        assert!(
+            model_in(&netguard::Policy::default(), tenant, keyless)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

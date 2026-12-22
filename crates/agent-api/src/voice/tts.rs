@@ -18,7 +18,13 @@ pub fn request(c: &VoiceClient, text: &str, voice: Option<&str>) -> (String, ser
     let voice = voice.unwrap_or(c.tts_voice.as_str());
     match c.kind {
         SpeechProviderKind::W2v => (
-            format!("{}/api/tts/synthesize", c.tts_url),
+            {
+                let path = c
+                    .tts_path
+                    .clone()
+                    .unwrap_or_else(|| "/api/tts/synthesize".to_string());
+                crate::services::formats::join_url(&c.tts_url, &path)
+            },
             json!({
                 "text": text,
                 "provider": W2V_PROVIDER,
@@ -27,7 +33,13 @@ pub fn request(c: &VoiceClient, text: &str, voice: Option<&str>) -> (String, ser
             }),
         ),
         SpeechProviderKind::OpenaiCompatible => (
-            format!("{}/audio/speech", c.tts_url),
+            {
+                let path = c
+                    .tts_path
+                    .clone()
+                    .unwrap_or_else(|| "/audio/speech".to_string());
+                crate::services::formats::join_url(&c.tts_url, &path)
+            },
             json!({
                 "model": c.tts_model,
                 "input": text,
