@@ -162,7 +162,7 @@ fn parse_front_matter(raw: &str) -> Result<(BTreeMap<String, Vec<String>>, Strin
     Ok((meta, body))
 }
 
-fn scalar(meta: &BTreeMap<String, Vec<String>>, key: &str) -> Option<&str> {
+fn scalar<'a>(meta: &'a BTreeMap<String, Vec<String>>, key: &str) -> Option<&'a str> {
     meta.get(key).and_then(|v| v.first()).map(String::as_str)
 }
 
