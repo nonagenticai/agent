@@ -72,19 +72,19 @@ fn known_service(service: &str) -> ServiceResult<()> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceBody {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     destination_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     api_format: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     clear_token: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<Value>,
 }
 
