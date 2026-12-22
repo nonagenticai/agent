@@ -183,14 +183,58 @@ fn unavailable(what: &str) -> ApiError {
     )
 }
 
+/// Whether `a` and `b` are the same text after whitespace collapse (case-insensitively).
+fn same_text(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    !a.trim().is_empty() && norm(a) == norm(b)
+}
+
+/// Whether a reply is not a customer-facing reply at all: a raw tool-call JSON payload (the model printed its
+/// tool call instead of answering) or the customer's own message echoed back. Such a reply is rejected before the
+/// judge is asked: it can never prove the expected behaviour.
+fn unusable_reply(q: &Question, reply: &str) -> bool {
+    let trimmed = reply.trim();
+    probe::is_tool_call_json(trimmed) || same_text(trimmed, &q.question)
+}
+
+/// What the judge reads for one probe side: the customer reply when it is usable, plus the operations a read-only
+/// probe recorded as write expectations (`would_call` / `writes`), so a write-dependent scenario is judged on what
+/// the assistant would do instead of on a raw tool-call payload.
+pub fn probe_text(p: &probe::Probe) -> String {
+    let reply = p.reply.trim();
+    let usable = !reply.is_empty() && !probe::is_tool_call_json(reply);
+    let mut ops: Vec<&str> = p.writes.iter().map(String::as_str).collect();
+    ops.extend(p.would_call.iter().map(String::as_str));
+    let mut parts: Vec<String> = Vec::new();
+    if usable {
+        parts.push(reply.to_owned());
+    }
+    if !ops.is_empty() && !(usable && reply.to_lowercase().contains("would call")) {
+        parts.push(format!("The assistant would call: {}.", ops.join(", ")));
+    }
+    if parts.is_empty() {
+        return reply.to_owned();
+    }
+    parts.join("\n")
+}
+
 /// The judge's verdict on one reply: a pass for a `same` answer. A behaviour question (`q.behavior`) passes on
-/// `yes` regardless of confidence; a reference-answer question still needs [`MIN_CONFIDENCE`]. A judge that gave no
-/// answer is an error (a run never turns that into a pass or a fail).
+/// `yes` regardless of confidence; a reference-answer question still needs [`MIN_CONFIDENCE`]. A raw tool-call JSON
+/// payload or an echo of the customer's message is rejected as a customer reply (a fail, never a pass). A judge that
+/// gave no answer is an error (a run never turns that into a pass or a fail).
 pub async fn judge_reply(
     judge: &dyn Judge,
     q: &Question,
     reply: &str,
 ) -> ApiResult<(bool, Option<LlmUsage>)> {
+    if unusable_reply(q, reply) {
+        return Ok((false, None));
+    }
     match judge.judge(q, reply).await {
         Ok(Judged {
             says,
@@ -253,18 +297,20 @@ pub async fn grade_scenario(
     );
     let (l, d) = (l?, d?);
     let q = sc.question();
-    let (live_pass, live_usage) = judge_reply(judge, &q, &l.reply).await?;
-    let (draft_pass, draft_usage) = judge_reply(judge, &q, &d.reply).await?;
+    let live_text = probe_text(&l);
+    let draft_text = probe_text(&d);
+    let (live_pass, live_usage) = judge_reply(judge, &q, &live_text).await?;
+    let (draft_pass, draft_usage) = judge_reply(judge, &q, &draft_text).await?;
     Ok(Graded {
         live: Side {
             pass: live_pass,
-            reply: l.reply,
+            reply: live_text,
             cited: l.cited,
             usage: live_usage,
         },
         draft: Side {
             pass: draft_pass,
-            reply: d.reply,
+            reply: draft_text,
             cited: d.cited,
             usage: draft_usage,
         },
@@ -920,5 +966,145 @@ mod tests {
             result_json(&sc("a", Some("setting:actor")), &same, &[row])["cause"],
             Value::Null
         );
+    }
+
+    /// A judge that says yes to everything (so only the reply gate can stop a false pass).
+    struct AlwaysSame;
+    impl Judge for AlwaysSame {
+        fn judge<'a>(
+            &'a self,
+            _q: &'a Question,
+            _response: &'a str,
+        ) -> BoxFuture<'a, Result<Judged, JudgeFailed>> {
+            Box::pin(async {
+                Ok(Judged {
+                    says: Says::Same,
+                    confidence: 0.99,
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    /// A judge that passes a response containing `needle`.
+    struct Contains(&'static str);
+    impl Judge for Contains {
+        fn judge<'a>(
+            &'a self,
+            _q: &'a Question,
+            response: &'a str,
+        ) -> BoxFuture<'a, Result<Judged, JudgeFailed>> {
+            let pass = response.contains(self.0);
+            Box::pin(async move {
+                Ok(Judged {
+                    says: if pass { Says::Same } else { Says::Different },
+                    confidence: 0.9,
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    /// A prober returning the same probe on both designs.
+    struct FixedProbe {
+        reply: String,
+        would_call: Vec<String>,
+    }
+    impl Prober for FixedProbe {
+        fn probe<'a>(
+            &'a self,
+            _design: CaseDesign,
+            _text: &'a str,
+        ) -> BoxFuture<'a, ApiResult<probe::Probe>> {
+            let reply = self.reply.clone();
+            let would_call = self.would_call.clone();
+            Box::pin(async move {
+                Ok(probe::Probe {
+                    reply,
+                    would_call,
+                    ..probe::Probe::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_tool_call_json_is_rejected_as_a_customer_reply() {
+        let raw = r#"{"tool": "tool_crm_capture_lead", "input": {"email": "ada@example.com"}}"#;
+        let q = sc("lead", None).question();
+        let (pass, _) = judge_reply(&AlwaysSame, &q, raw).await.unwrap();
+        assert!(
+            !pass,
+            "raw tool-call JSON is never judged a passing customer reply"
+        );
+        let (pass, _) = judge_reply(&AlwaysSame, &q, &q.question).await.unwrap();
+        assert!(!pass, "an echo of the customer's message is not a reply");
+        let (pass, _) = judge_reply(&AlwaysSame, &q, "Your details are saved.")
+            .await
+            .unwrap();
+        assert!(pass, "a genuine customer reply still passes");
+        assert!(probe::is_tool_call_json(raw));
+        assert!(!probe::is_tool_call_json("Your details are saved."));
+    }
+
+    #[tokio::test]
+    async fn write_expectation_is_judged_without_a_raw_tool_reply() {
+        let scs = [sc("lead", None)];
+        // read-only probe: the model invoked tool.crm_capture_lead, recorded as would_call (no lead created)
+        let p = FixedProbe {
+            reply: String::new(),
+            would_call: vec!["tool.crm_capture_lead".into()],
+        };
+        let g = grade_all(
+            Arc::new(p),
+            Arc::new(Contains("tool.crm_capture_lead")),
+            &LIVE,
+            &DRAFT,
+            &scs,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(g[0].live.pass && g[0].draft.pass);
+        assert_eq!(g[0].diff(), "same");
+        assert!(
+            g[0].live.reply.contains("would call"),
+            "{}",
+            g[0].live.reply
+        );
+        // a raw tool-call payload is never shown as the customer reply; its write expectation still reaches the judge
+        let raw = r#"{"tool": "tool_crm_capture_lead", "input": {"email": "ada@example.com"}}"#;
+        let p = FixedProbe {
+            reply: raw.into(),
+            would_call: vec!["tool.crm_capture_lead".into()],
+        };
+        let g = grade_all(
+            Arc::new(p),
+            Arc::new(Contains("tool.crm_capture_lead")),
+            &LIVE,
+            &DRAFT,
+            &scs,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(g[0].live.pass && g[0].draft.pass);
+        assert!(!g[0].live.reply.contains("{\"tool\""));
+        // without a write expectation the raw payload is rejected even by an always-yes judge
+        let p = FixedProbe {
+            reply: raw.into(),
+            would_call: Vec::new(),
+        };
+        let g = grade_all(
+            Arc::new(p),
+            Arc::new(AlwaysSame),
+            &LIVE,
+            &DRAFT,
+            &scs,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(!g[0].live.pass && !g[0].draft.pass);
     }
 }
