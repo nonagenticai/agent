@@ -624,7 +624,7 @@ pub async fn enqueue_push(
     version: i32,
     release: Option<&str>,
 ) -> ApiResult<Uuid> {
-    enqueue_push_inner(c, tenant, slot, design, version, release, true, false).await
+    enqueue_push_inner(c, tenant, slot, design, version, release, KeyMode::Include).await
 }
 
 /// Like [`enqueue_push`], but the entry carries no `key_ref`: `api_key` is omitted and strata keeps
@@ -639,7 +639,16 @@ pub async fn enqueue_push_omitting_key(
     version: i32,
     release: Option<&str>,
 ) -> ApiResult<Uuid> {
-    enqueue_push_inner(c, tenant, slot, design, version, release, false, true).await
+    enqueue_push_inner(
+        c,
+        tenant,
+        slot,
+        design,
+        version,
+        release,
+        KeyMode::OmitPreservingPending,
+    )
+    .await
 }
 
 /// Omit `api_key` after `clear_token`: the removed token must not be carried over from an earlier
@@ -652,7 +661,26 @@ pub async fn enqueue_push_cleared(
     version: i32,
     release: Option<&str>,
 ) -> ApiResult<Uuid> {
-    enqueue_push_inner(c, tenant, slot, design, version, release, false, false).await
+    enqueue_push_inner(
+        c,
+        tenant,
+        slot,
+        design,
+        version,
+        release,
+        KeyMode::OmitAfterClear,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum KeyMode {
+    /// Carry the slot's key_ref (the usual save with a token).
+    Include,
+    /// Omit api_key, but preserve a still-unsent key_ref for the same slot.
+    OmitPreservingPending,
+    /// Omit api_key after clear_token, never reviving a pending key_ref.
+    OmitAfterClear,
 }
 
 async fn enqueue_push_inner(
@@ -662,8 +690,7 @@ async fn enqueue_push_inner(
     design: Option<&SlotDesign>,
     version: i32,
     release: Option<&str>,
-    include_key: bool,
-    preserve_pending_key: bool,
+    key_mode: KeyMode,
 ) -> ApiResult<Uuid> {
     let design = design.filter(|d| !d.default);
     let entry = PushSlot {
@@ -672,10 +699,9 @@ async fn enqueue_push_inner(
         kind: design.map(|d| d.kind.clone()),
         base_url: design.and_then(|d| d.base_url.clone()),
         model: design.map(|d| d.model.clone()),
-        key_ref: if include_key {
-            design.and_then(|d| d.secret_id)
-        } else {
-            None
+        key_ref: match key_mode {
+            KeyMode::Include => design.and_then(|d| d.secret_id),
+            KeyMode::OmitPreservingPending | KeyMode::OmitAfterClear => None,
         },
         version,
         release: release.map(str::to_string),
@@ -685,7 +711,7 @@ async fn enqueue_push_inner(
         tenant,
         target_of(slot),
         Some(entry),
-        preserve_pending_key,
+        matches!(key_mode, KeyMode::OmitPreservingPending),
     )
     .await?
     .ok_or_else(|| internal("a push with an entry queued nothing".to_string()))
@@ -772,10 +798,11 @@ async fn enqueue_entry(
         if preserve_pending_key && e.configured && e.key_ref.is_none() {
             // An earlier unsent token rotation for this same slot must not be dropped by a later
             // omit-key (model-only) save: carry its key_ref onto the new payload.
-            if let Some(previous) = slots.iter().find(|s| s.slot == e.slot && s.configured) {
-                if previous.key_ref.is_some() {
-                    e.key_ref = previous.key_ref;
-                }
+            if let Some(previous) = slots
+                .iter()
+                .find(|s| s.slot == e.slot && s.configured && s.key_ref.is_some())
+            {
+                e.key_ref = previous.key_ref;
             }
         }
         slots.retain(|s| s.slot != e.slot);
