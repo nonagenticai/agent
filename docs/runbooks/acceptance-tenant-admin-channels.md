@@ -20,7 +20,7 @@ runs the platform-stack smoke (tenant, offering, tenant admin, support agent, cu
 Playwright under the browser lease with `PS_E2E_*` set. The spec builds no tenant, offering or users of its own.
 
 ```sh
-cd /Users/georgedekker/Movies/nonagenticai/agent/.worktrees/seed-removal
+# from the agent repository root or your current feature worktree
 PORT_BASE=700 PS_DB_SUFFIX=_creation PS_LOCAL_DIR=<state dir> \
   scripts/local/web-e2e.sh --reuse -c playwright.acceptance.config.ts      # add --bin <dir> when the instance is down
 ```
