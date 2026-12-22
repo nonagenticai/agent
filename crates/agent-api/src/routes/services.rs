@@ -105,7 +105,7 @@ where
     type Rejection = ServiceError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match axum::Json::<ServiceBody>::from_request(req, state).await {
+        match <axum::Json<ServiceBody> as FromRequest<S>>::from_request(req, state).await {
             Ok(axum::Json(body)) => Ok(Self(body)),
             Err(_) => Err(bad_body()),
         }
@@ -119,7 +119,7 @@ where
     type Rejection = ServiceError;
 
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        match Option::<axum::Json<ServiceBody>>::from_request(req, state).await {
+        match <Option<axum::Json<ServiceBody>> as FromRequest<S>>::from_request(req, state).await {
             Ok(Some(axum::Json(body))) => Ok(Some(Self(body))),
             Ok(None) => Ok(None),
             Err(_) => Err(bad_body()),
