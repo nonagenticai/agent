@@ -650,10 +650,20 @@ pub const OPENAI_JUDGE_MAX_TOKENS: u64 = 512;
 /// [`judge_request`], JSON mode, temperature 0, and (on the platform's own model) Qwen3 thinking off.
 pub fn openai_judge_request(model: &str, q: &Question, response: &str, local_gpu: bool) -> Value {
     let (instructions, yes, partly, no) = judge_rubric(q);
+    // A read-only draft probe records a write instead of executing it; the scenario judges the expected outcome,
+    // so the write call the probe would make counts as the action the expected reply describes.
+    let probe_note = if q.behavior {
+        " A response of the form \"The assistant would call: <operation>.\" records that the assistant \
+         invoked that operation (a probe does not execute writes). When the expected behaviour is that \
+         this operation happens, count it as doing the expected action even though the confirmation \
+         sentence is not shown. A different operation does not satisfy the expected behaviour."
+    } else {
+        ""
+    };
     let system = format!(
         "You are a strict grader. {instructions} Answer with a JSON object only: \
          {{\"choice\": \"yes\" | \"partly\" | \"no\", \"confidence\": <number from 0 to 1>}}. \
-         Criteria: yes: {yes} partly: {partly} no: {no}"
+         Criteria: yes: {yes} partly: {partly} no: {no}.{probe_note}"
     );
     let user = format!(
         "Question:\n{}\n\nExpected:\n{}\n\nResponse:\n{}",
@@ -1433,6 +1443,7 @@ mod tests {
         assert_eq!(body["messages"][1]["role"], json!("user"));
         let system = body["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("what a correct reply does"), "{system}");
+        assert!(system.contains("assistant would call"), "{system}");
         let user = body["messages"][1]["content"].as_str().unwrap();
         assert!(user.contains("How long do I have to return?"), "{user}");
         assert!(user.contains("30 days"), "{user}");
@@ -1444,6 +1455,12 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("same answer")
+        );
+        assert!(
+            !plain["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("assistant would call")
         );
     }
 

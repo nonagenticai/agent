@@ -8,7 +8,9 @@
 //!   place (B2 ledger key) its outcome depends on.
 //! - **Run** ([`run`]): every scenario is probed twice through B4's [`probe_turn`] on env test: `Live` (what Production
 //!   runs) and `Draft` (the working rows, at the revision read at the start). The replies are judged against
-//!   `expected` by the tenant's `decision_model` service registration ([`crate::validation::judge::LayaJudge`] for
+//!   `expected` by the tenant's `llm_small` service when it is a chat format (the OpenAI-compatible
+//!   [`crate::validation::judge::OpenAiJudge`], whose instruction-following handles a behaviour rubric better than
+//!   the Laya classifier), else by the `decision_model` registration ([`crate::validation::judge::LayaJudge`] for
 //!   `systemone_jev`, [`crate::validation::judge::OpenAiJudge`] for a chat format; the same judge a validation cut
 //!   uses), with the
 //!   behaviour rubric ([`Question::behavior`]): a pass is a `same` answer (`yes`, the reply does what the expected
@@ -430,8 +432,8 @@ fn design_changed() -> ApiError {
     )
 }
 
-/// The judge of the job's draft: the tenant's `decision_model` service (Laya for `systemone_jev`, OpenAI-compatible
-/// for a chat format), [`NoJudge`] when unreachable.
+/// The judge of the job's draft: a resolved service (Laya for `systemone_jev`, OpenAI-compatible for a chat
+/// format), [`NoJudge`] when unreachable.
 async fn judge_of(
     st: &AppState,
     j: &JobCtx,
@@ -467,9 +469,34 @@ pub async fn run_with(
     let live = design::case_design(&mut tx, &job, Env::Production).await?;
     let draft = design::case_design(&mut tx, &job, Env::Test).await?;
     let base = summary::current_ref(&mut tx, &job).await?.map(|r| r.id);
-    let resolved =
-        llm::resolve(&mut tx, st, j.t.tenant, &job, Use::Gates, &DesignOf::Draft).await?;
-    let resolved = resolved.map(|r| r.acting_for(Some(j.t.caller.sub.as_str())));
+    let actor = Some(j.t.caller.sub.as_str());
+    // A behaviour scenario is judged by the tenant's chat model (`llm_small`) when it is a chat format; the Laya
+    // classifier stays the fallback (and judges a reference-answer cut grid).
+    let qualify = match llm::resolve(
+        &mut tx,
+        st,
+        j.t.tenant,
+        &job,
+        Use::Qualify,
+        &DesignOf::Draft,
+    )
+    .await
+    {
+        Ok(Some(r)) if crate::services::formats::is_chat_format(&r.api_format) => {
+            Some(r.acting_for(actor))
+        }
+        Ok(_) => None,
+        Err(ApiError::Unavailable(..) | ApiError::Unprocessable(..) | ApiError::Conflict(..)) => {
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let resolved = match qualify {
+        Some(r) => Some(r),
+        None => llm::resolve(&mut tx, st, j.t.tenant, &job, Use::Gates, &DesignOf::Draft)
+            .await?
+            .map(|r| r.acting_for(actor)),
+    };
     tx.commit().await?;
     let judge = judge_of(st, j, resolved).await;
     let prober = prober.unwrap_or_else(|| {
