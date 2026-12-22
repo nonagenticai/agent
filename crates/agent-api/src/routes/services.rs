@@ -13,12 +13,11 @@
 use std::marker::PhantomData;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{FromRequestParts, Path, State};
+use axum::extract::{FromRequest, FromRequestParts, OptionalFromRequest, Path, Request, State};
 use axum::http::request::Parts;
 use axum::response::Json;
 use axum::routing::{get, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::services::{self, ServiceError, ServiceResult};
@@ -70,7 +69,7 @@ fn known_service(service: &str) -> ServiceResult<()> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceBody {
     #[serde(default)]
@@ -89,32 +88,47 @@ struct ServiceBody {
     settings: Option<Value>,
 }
 
-fn parse_body(bytes: &Bytes, allow_empty: bool) -> ServiceResult<Value> {
-    if bytes.is_empty() {
-        return if allow_empty {
-            Ok(json!({}))
-        } else {
-            Err(ServiceError::unprocessable(
-                "invalid_field",
-                "A JSON object body is required.",
-                Some(("body", "invalid_field", "empty body".into())),
-            ))
-        };
+struct ServiceJson(ServiceBody);
+
+fn bad_body() -> ServiceError {
+    ServiceError::unprocessable(
+        "invalid_field",
+        "The request body is not valid JSON or carries an unknown field.",
+        Some(("body", "invalid_field", "malformed JSON".into())),
+    )
+}
+
+impl<S> FromRequest<S> for ServiceJson
+where
+    S: Send + Sync,
+{
+    type Rejection = ServiceError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::Json::<ServiceBody>::from_request(req, state).await {
+            Ok(axum::Json(body)) => Ok(Self(body)),
+            Err(_) => Err(bad_body()),
+        }
     }
-    let body: ServiceBody = serde_json::from_slice(bytes).map_err(|_| {
-        ServiceError::unprocessable(
-            "invalid_field",
-            "The request body is not valid JSON or carries an unknown field.",
-            Some(("body", "invalid_field", "malformed JSON".into())),
-        )
-    })?;
-    serde_json::to_value(body).map_err(|_| {
-        ServiceError::unprocessable(
-            "invalid_field",
-            "The request body could not be normalized.",
-            Some(("body", "invalid_field", "malformed JSON".into())),
-        )
-    })
+}
+
+impl<S> OptionalFromRequest<S> for ServiceJson
+where
+    S: Send + Sync,
+{
+    type Rejection = ServiceError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
+        match Option::<axum::Json<ServiceBody>>::from_request(req, state).await {
+            Ok(Some(axum::Json(body))) => Ok(Some(Self(body))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(bad_body()),
+        }
+    }
+}
+
+fn body_value(body: ServiceBody) -> ServiceResult<Value> {
+    serde_json::to_value(body).map_err(|_| bad_body())
 }
 
 async fn list(
@@ -152,10 +166,10 @@ async fn put_one(
     Requires(t, _): Requires<role::TenantAdmin>,
     State(st): State<AppState>,
     Path(service): Path<String>,
-    bytes: Bytes,
+    ServiceJson(body): ServiceJson,
 ) -> ServiceResult<Json<Value>> {
     known_service(&service)?;
-    let body = parse_body(&bytes, false)?;
+    let body = body_value(body)?;
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
     let existing = services::row_for_update(&mut tx, t.tenant, &service)
         .await
@@ -199,10 +213,13 @@ async fn test_one(
     Requires(t, _): Requires<role::TenantAdmin>,
     State(st): State<AppState>,
     Path(service): Path<String>,
-    bytes: Bytes,
+    body: Option<ServiceJson>,
 ) -> ServiceResult<Json<Value>> {
     known_service(&service)?;
-    let body = parse_body(&bytes, true)?;
+    let body = match body {
+        Some(ServiceJson(body)) => body_value(body)?,
+        None => json!({}),
+    };
     let row = {
         let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
         let r = services::row(&mut tx, t.tenant, &service)
