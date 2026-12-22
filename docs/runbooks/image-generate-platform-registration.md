@@ -12,6 +12,10 @@ but the platform authoring routes do not:
   from the head model, so an activity cannot bind or expect an object/operation that is not in the catalogue.
 - The toolset gate (`job_design/toolset.rs` `Toolsets::rows`) marks a grant the activity does not expect as N2; the
   activity must list `image.generate` as an operation expectation (R or O) for the assistant to run it.
+- Release readiness (`release/derive.rs` `operations()` + `connectors/readiness.rs` `unrouted_prod`) requires a
+  tested Production route for **every** operation an activity lists, whether its expectation is `R` or `O`, and
+  reads stored `operation_route` rows (the runtime's built-in default does not satisfy it). Each target job needs
+  `image.generate@prod` routed to `{"kind": "builtin"}` before a release can apply; see §2.6.
 - A job runs the release cut from its pinned tags. Template edits reach a job only through new tags and a
   cut + apply.
 
@@ -60,7 +64,14 @@ The platform routes take no `X-Active-Tenant-Id`; the release routes run as the 
 
 ```bash
 scripts/platform-image-generate.sh --check
+scripts/platform-image-generate.sh --check \
+  --tenant 01a27d3f-14d0-7071-9340-623d880bb12a:website_chat
 ```
+
+`--check` exits 1 while anything is missing (normal before the registration, and for the route until §2.6/§4 adds
+it). With `--tenant <tenant-uuid>:<job-key>` (repeatable) it also reads `GET /api/jobs/{job}/operations` in that
+tenant and reports whether the job expects `image.generate` and has its `image.generate@prod` route targeting
+`{"kind":"builtin"}`.
 
 Equivalent SuperAdmin reads (all need `Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER`; these four write nothing —
 the separate `operation_expectation` probe in `--check` reads the department family export, which records one
@@ -77,14 +88,26 @@ curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
   "$AGENT_API_URL/api/platform/journeys/it_services?department=website_assistant"
 ```
 
+Per-tenant job/route read (super_admin bearer + `X-Active-Tenant-Id`):
+
+```bash
+curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+  -H "X-Active-Tenant-Id: $TENANT" \
+  "$AGENT_API_URL/api/jobs/website_chat/operations" \
+  | jq '{ops: [.ops[] | select(.object == "image" and .verb == "generate")],
+         routes: [.routes[] | select(.object == "image" and .verb == "generate")]}'
+```
+
 ## 2. Apply the platform registration (idempotent)
 
-`scripts/platform-image-generate.sh --apply` performs the six writes below, skipping anything already present:
-the `image` object, the `image.generate` operation row, the activity object binding, the activity operation
-expectation, the department `operation_expectation` row, and the assistant role grant. It verifies an existing
-object's fields and operation metadata before skipping them (a partial object fails with the missing fields instead
-of producing a later `unknown_field`). Each request is the documented SuperAdmin route; the JSON payloads are the
-same as in the script and in the test `crates/agent-api/tests/image_generate_platform.rs`.
+`scripts/platform-image-generate.sh --apply` performs the six platform-level writes below, skipping anything
+already present: the `image` object, the `image.generate` operation row, the activity object binding, the activity
+operation expectation, the department `operation_expectation` row, and the assistant role grant. It verifies an
+existing object's fields and operation metadata before skipping them (a partial object fails with the missing fields
+instead of producing a later `unknown_field`). It does not write any per-tenant job route, tag a layer or cut a
+release — the job route is tenant/job-scoped and is added in §2.6/§4 (by `--release`, or manually after adoption).
+Each request is the documented SuperAdmin route; the JSON payloads are the same as in the script and in the test
+`crates/agent-api/tests/image_generate_platform.rs`.
 
 ### 2.1 Create the `image` object in `base`
 
@@ -185,9 +208,12 @@ curl -sS -X PUT \
   -d '{"expectation": "O"}'
 ```
 
-`"O"` = optional: the assistant may call it, but it is not required for the activity (so routing readiness does not
-demand a prod route). This updates the folded `activity` row in the department layer — the source of the toolset's N2
-expectations. Without this step a role grant alone is still refused with N2 ("Not expected by this activity").
+`"O"` = optional: the assistant may call it, but it is not required for the activity. It does **not** exempt the
+operation from release readiness: `release/derive.rs` `operations()` collects every operation the activity lists
+regardless of `required`, and `connectors/readiness.rs` `unrouted_prod` requires each to have a tested Production
+route, so `image.generate@prod` must still be routed (§2.6). This updates the folded `activity` row in the department
+layer — the source of the toolset's N2 expectations. Without this step a role grant alone is still refused with N2
+("Not expected by this activity").
 
 Then add the matching `operation_expectation` summary row at the same department layer (the reader in
 `connectors/routes_store.rs` and the compile's folded expectations read these rows; the existing eight operations all
@@ -223,6 +249,49 @@ Answers 200 with the role view including the new grant. Refusals to resolve befo
 - 409 `role_disabled` — the assistant platform role is disabled at the job's head;
 - 409 `grant_exists` — already granted.
 
+### 2.6 Route `image.generate@prod` to the builtin in each target job (per tenant)
+
+Release readiness refuses a job whose activity operation has no stored `operation_route` row that runs on
+Production: approve with `apply: true` answers 409 `release_not_ready` with a blocking item
+`{"code": "route_not_ready", "subject": "image.generate@prod", "message": "Required operation image.generate has no
+tested route on prod: ..."}`. The built-in default in `runtime/routes.rs` does not satisfy readiness; the job needs a
+stored prod route whose target is `{"kind": "builtin"}`.
+
+The route is job-scoped (super_admin bearer + `X-Active-Tenant-Id`; a super_admin holds every tenant role, including
+`integrations_manager`, for this write). The operation must already be **expected** on the job's pinned tags — the
+expectation comes from the new department and job tags, so `PUT` answers 404 `operation_not_expected` until the job's
+pins adopt them (an `apply:false` adoption cut, §4 Recovery). `scripts/platform-image-generate.sh --release` does the
+adoption and this PUT automatically:
+
+```bash
+curl -sS -X PUT \
+  "$AGENT_API_URL/api/jobs/website_chat/operations/image.generate/routes/prod" \
+  -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+  -H "X-Active-Tenant-Id: $TENANT" \
+  -H 'Content-Type: application/json' \
+  -d '{"target": {"kind": "builtin"}}'
+# 200 {"draft_rev": N, "previous_rev": N-1,
+#      "route": {"object": "image", "verb": "generate", "variant": "*", "env": "prod",
+#                "target": {"kind": "builtin"}, ...}}
+```
+
+Verify the route (and the expected operation) in the job:
+
+```bash
+curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+  -H "X-Active-Tenant-Id: $TENANT" \
+  "$AGENT_API_URL/api/jobs/website_chat/operations" \
+  | jq -e '.ops[] | select(.object == "image" and .verb == "generate")'
+curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+  -H "X-Active-Tenant-Id: $TENANT" \
+  "$AGENT_API_URL/api/jobs/website_chat/operations" \
+  | jq -e '.routes[] | select(.object == "image" and .verb == "generate" and .env == "prod" and .target.kind == "builtin")'
+scripts/platform-image-generate.sh --check --tenant "$TENANT:website_chat"
+```
+
+The route write is a job design write (`operation_route`, `draft_rev` bumps); the release cut snapshots it, so a
+route added after a cut reaches Production only through the next cut/release.
+
 ## 3. Tag the layers (publish the untagged revisions)
 
 A platform edit is an untagged revision until its family is tagged. The role grant in 2.5 writes an untagged
@@ -251,13 +320,15 @@ the run first. Tagging publishes **every** untagged revision in the family, so i
 (`GET /api/platform/templates`) before running `--tag` if others are editing the same layers.
 
 On the live platform measured 2026-12-21 this produces `base@v32`,
-`industry_dept/it_services/website_assistant@v22`, `job/website_chat_agent@v17`.
+`industry_dept/it_services/website_assistant@v22`, `job/website_chat_agent@v17`; the 2026-12-22 registration tagged
+`base@v33`, `industry_dept/it_services/website_assistant@v22`, `job/website_chat_agent@v17` (read the actual version
+from the 201 response).
 
 ## 4. Cut and apply the release for each tenant
 
 The cut's `adopt_pins` adopts the newest job-layer tag and reconciles the job's pins to its selection hierarchy
-(base + industry + selected department + job), so the release compiles `base@v32`, `industry@v2`,
-`website_assistant@v22`, `job/website_chat_agent@v17`.
+(base + industry + selected department + job), so the release compiles the new base tag (`base@v33` in the
+2026-12-22 run), `industry@v2`, `website_assistant@v22`, `job/website_chat_agent@v17`.
 
 For each tenant whose job pins `job/website_chat_agent` (§ Scope):
 
@@ -292,19 +363,40 @@ For each tenant whose job pins `job/website_chat_agent` (§ Scope):
    # use .selection_updated_at in the next body
    ```
 
-2. Queue the cut with `apply: true` and the adopted job family:
+2. Ensure the `image.generate@prod` route targets `{"kind": "builtin"}` (§2.6). Check it with
+   `GET /api/jobs/website_chat/operations`. If the `PUT` answers 404 `operation_not_expected`, the job's draft pins
+   do not include the new tags yet: queue an adoption-only cut (`apply:false`, no publish gate) so `jobs.pins` adopt
+   them, then repeat the PUT:
 
    ```bash
    curl -sS -X POST "$AGENT_API_URL/api/jobs/website_chat/releases" \
      -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
      -H "X-Active-Tenant-Id: $TENANT" \
      -H 'Content-Type: application/json' \
-     -d '{"apply": true, "selection_seen_at": "<target.selection_updated_at or null>",
+     -d '{"apply": false, "selection_seen_at": "<target.selection_updated_at or null>",
           "adopt_pins": ["job/website_chat_agent"]}'
    # 202 {"cut": {"id": "<cut-id>", "state": "queued", "created": true}}
    ```
 
-3. Poll until the cut is terminal:
+   That adoption cut succeeds without the publish gate (no route needed yet), moves `jobs.pins` to the new tags and
+   creates an unapplied release whose snapshot predates the route — do not apply it. After the route PUT succeeds,
+   continue to step 3 without `adopt_pins`.
+
+3. Queue the final cut with `apply: true`. Send `adopt_pins: ["job/website_chat_agent"]` **only** if step 2 did not
+   already adopt the new pins (a job already pinning the newest job-layer tag fails the cut with
+   `error.code: "nothing_to_adopt"`, not a POST 409; re-queue without `adopt_pins`):
+
+   ```bash
+   curl -sS -X POST "$AGENT_API_URL/api/jobs/website_chat/releases" \
+     -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+     -H "X-Active-Tenant-Id: $TENANT" \
+     -H 'Content-Type: application/json' \
+     -d '{"apply": true, "selection_seen_at": "<target.selection_updated_at or null>"}'
+   # add "adopt_pins": ["job/website_chat_agent"] only when step 2 did not adopt the pins
+   # 202 {"cut": {"id": "<cut-id>", "state": "queued", "created": true}}
+   ```
+
+4. Poll until the cut is terminal:
 
    ```bash
    curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
@@ -313,22 +405,47 @@ For each tenant whose job pins `job/website_chat_agent` (§ Scope):
    ```
 
    `state` becomes `succeeded` with `result.release` and `result.applied`, or `failed` with `error`
-   (`bundle_incomplete`/`compile_failed`/`violations` name the blocking item — fix the platform row, do not bypass the
-   gate). `adopted_pins` runs in the cut worker, so a job already pinning the newest job-layer tag fails the cut with
-   `error.code: "nothing_to_adopt"` (not a POST 409); re-queue the cut without `adopt_pins`. A `409
-   nothing_to_publish` means the job already runs a release with this exact hash and pins; verify the job's pins
-   below. If `apply: true` did not apply (or you cut without it), POST
-   `.../api/jobs/website_chat/releases/<release_id>/apply`.
+   (`bundle_incomplete`/`compile_failed`/`violations` name the blocking item; `release_not_ready` carries
+   `error.blocking[]` — fix the platform row or route, do not bypass the gate). A `409 nothing_to_publish` means the
+   job already runs a release with this exact hash and pins; verify the job's pins below. If `apply: true` did not
+   apply (or you cut without it), POST `.../api/jobs/website_chat/releases/<release_id>/apply`.
 
-`scripts/platform-image-generate.sh --release <tenant-uuid>:website_chat` performs step 0 plus steps 1–3, retries a
-cut that failed with `error.code: "nothing_to_adopt"` once without `adopt_pins`, and prints the job's resulting
-template, current release and pins (the legacy NonAgentic tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` and its
+`scripts/platform-image-generate.sh --release <tenant-uuid>:website_chat` performs steps 0–4: it checks/ensures the
+`image.generate@prod` builtin route (running the `apply:false` adoption cut when the route PUT answers
+`operation_not_expected`), queues the final `apply:true` cut without `adopt_pins` once pins were adopted (retrying a
+failed `nothing_to_adopt` cut once without `adopt_pins`), prints every blocking item on `release_not_ready` and
+repairs a missing `image.generate` route once, and prints the job's resulting template, current release and pins (the
+legacy NonAgentic tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441` and its
 `website_chat`/`website_chat_validator` jobs are archived and are never released):
 
 ```bash
 scripts/platform-image-generate.sh \
   --release 01a27d3f-14d0-7071-9340-623d880bb12a:website_chat
 ```
+
+### Recovery — first release fails `release_not_ready` (missing route)
+
+Live 2026-12-22: tagging produced `base@v33`, `industry_dept/it_services/website_assistant@v22`,
+`job/website_chat_agent@v17`; the first `--release` (queued `apply:true` with `adopt_pins`) failed
+`release_not_ready` with blocking `route_not_ready` on `image.generate@prod`. That failure rolls back the whole cut
+transaction, including the pin adoption: the tags exist, but the job still pins the old stack and has no route.
+`PUT .../routes/prod` alone then answers 404 `operation_not_expected`, because the expectation is not on the job's
+old pins. Recovery:
+
+1. Queue an adoption-only cut with `apply:false` and `adopt_pins: ["job/website_chat_agent"]` (step 2 above): it
+   succeeds without the publish gate, moves `jobs.pins` to the new tags and creates an unapplied release (e.g.
+   `cfg-2026-12-22.2`, `result.applied: false`). Do not apply it — its snapshot predates the route and apply would
+   re-run the publish gate over that stored design and fail `release_not_ready` again.
+2. PUT the prod route now that the operation is expected:
+   `PUT /api/jobs/website_chat/operations/image.generate/routes/prod` with `{"target": {"kind": "builtin"}}`, then
+   verify with `GET /api/jobs/website_chat/operations` and `--check --tenant` (§2.6).
+3. Re-release with `apply: true` **without** `adopt_pins` (pins are already adopted). The new cut snapshots the route,
+   mints a new release and applies it. If `adopt_pins` is still sent, the cut fails `nothing_to_adopt`; re-queue
+   without it.
+
+`--release` automates this path: the route PUT before the cut triggers the `apply:false` adoption cut on
+`operation_not_expected`, retries the PUT, then runs the final `apply:true` cut without `adopt_pins`; a
+`release_not_ready` cut prints its blocking items and repairs a missing `image.generate` route once.
 
 ## 5. Verify
 
@@ -350,8 +467,17 @@ Per tenant (super_admin bearer + `X-Active-Tenant-Id`):
 ```bash
 curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
   -H "X-Active-Tenant-Id: $TENANT" "$AGENT_API_URL/api/jobs/website_chat"
-# pins include base@v32, industry_dept/it_services/website_assistant@v22, job/website_chat_agent@v17;
+# pins include base@v33, industry_dept/it_services/website_assistant@v22, job/website_chat_agent@v17;
 # template is job/website_chat_agent@v17 and current_release.id changed.
+
+curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
+  -H "X-Active-Tenant-Id: $TENANT" \
+  "$AGENT_API_URL/api/jobs/website_chat/operations" \
+  | jq -e '.routes[] | select(.object == "image" and .verb == "generate" and .env == "prod" and .target.kind == "builtin")'
+# prints the prod route row (target {"kind":"builtin"})
+
+scripts/platform-image-generate.sh --check \
+  --tenant 01a27d3f-14d0-7071-9340-623d880bb12a:website_chat
 
 curl -sS -H "Authorization: Bearer $AGENT_SUPER_ADMIN_BEARER" \
   -H "X-Active-Tenant-Id: $TENANT" \
