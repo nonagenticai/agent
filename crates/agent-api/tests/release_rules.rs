@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use common::design_contract::ContractJob;
+use common::design_contract::{self, ContractJob};
+use common::strata_fake::{self, StrataFake, lock};
 use common::{TestEnv, get, insert_user, json as req, person, send};
 
 /// The fixture's day (`web/src/lib/fixtures/release.ts` `FIXTURE_DAY`).
@@ -29,6 +30,7 @@ const OBSERVER: &str = "u-rules-obs";
 struct Fx {
     e: TestEnv,
     f: ContractJob,
+    fake: Option<StrataFake>,
 }
 
 impl Fx {
@@ -48,7 +50,34 @@ async fn setup() -> Fx {
     let f = rules_support::new_job(&e).await;
     insert_user(&e.owner, DESIGNER, f.tenant, "job_designer").await;
     insert_user(&e.owner, OBSERVER, f.tenant, "tenant_user").await;
-    Fx { e, f }
+    Fx { e, f, fake: None }
+}
+
+/// A job whose tenant has a strata_rag fake pinned (`STRATA_RAG_URL`/`STRATA_RAG_TOKENS`).
+async fn setup_strata() -> Fx {
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let tenant_for_env = tenant;
+    let e = common::env_with(|v| fake.env(&[tenant_for_env], v)).await;
+    let t = rules_support::template(&e).await;
+    let f = design_contract::new_job_for_on(&e, tenant, t).await;
+    insert_user(&e.owner, DESIGNER, f.tenant, "job_designer").await;
+    insert_user(&e.owner, OBSERVER, f.tenant, "tenant_user").await;
+    Fx {
+        e,
+        f,
+        fake: Some(fake),
+    }
+}
+
+async fn listed_passages(fx: &Fx) -> Value {
+    let (s, b) = send(
+        &fx.e.app,
+        get(&fx.path("/passages"), Some(&person(OBSERVER, &[]))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    b
 }
 
 async fn list(fx: &Fx, sub: &str) -> Vec<Value> {
@@ -500,7 +529,7 @@ async fn unknown_value_422() {
 }
 
 #[tokio::test]
-async fn passages_are_empty_until_b3_and_linking_needs_one() {
+async fn passages_are_empty_without_a_bound_policy_store_and_linking_needs_one() {
     let fx = setup().await;
     let (s, b) = send(
         &fx.e.app,
@@ -530,6 +559,122 @@ async fn passages_are_empty_until_b3_and_linking_needs_one() {
     assert_eq!(b["passage"], Value::Null);
     assert_eq!(b["history"][0]["change"], "Unlinked the policy passage");
     assert_eq!(ledger_at(&fx, "rule-passage:RET-01").await, None);
+}
+
+/// A job binds a `policy.*` knowledge kind to a tenant leaf store holding a document with two passages: passages()
+/// lists them with stable ids and link_passage accepts one of them (rules-passages.1, rules-passages.2).
+#[tokio::test]
+async fn policy_passages_are_listed_from_bound_knowledge_and_linkable() {
+    let fx = setup_strata().await;
+    let tenant = fx.f.tenant;
+    let job = fx.job();
+    let fake = fx.fake.as_ref().expect("strata fake");
+    // a tenant leaf store `policies/returns`, bound in the strata fake
+    let sid = {
+        let mut g = lock(&fake.rag);
+        let root = g.add_store(tenant, None, "router", "policies");
+        g.add_store(tenant, Some(root), "leaf", "returns")
+    };
+    let (root_id, leaf_id) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO knowledge_store (tenant_id, id, key, label, parent_id, kind, region, updated_by) \
+         VALUES ($1, $2, 'policies', 'Policies', NULL, 'group', 'eu', 'test')",
+    )
+    .bind(tenant)
+    .bind(root_id)
+    .execute(&fx.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO knowledge_store (tenant_id, id, key, label, parent_id, kind, strata_store_id, region, updated_by) \
+         VALUES ($1, $2, 'returns', 'Returns', $3, 'leaf', $4, 'eu', 'test')",
+    )
+    .bind(tenant)
+    .bind(leaf_id)
+    .bind(root_id)
+    .bind(sid)
+    .execute(&fx.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO job_knowledge_kind (tenant_id, job_id, stage, kind, store_path, origin, updated_by) \
+         VALUES ($1, $2, 'support', 'policy.returns', 'policies/returns', 'tenant', 'test')",
+    )
+    .bind(tenant)
+    .bind(job)
+    .execute(&fx.e.owner)
+    .await
+    .unwrap();
+    // the document and its passages in strata_rag
+    let doc_id = Uuid::new_v4();
+    lock(&fake.rag).documents.push((
+        tenant,
+        json!({
+            "id": doc_id, "store_id": sid, "source": "upload", "title": "Returns policy",
+            "content_hash": "h1", "token_count": 40, "chunk_count": 2, "source_id": null,
+            "source_run": null, "metadata": {}, "created_at": "2026-12-22T10:00:00Z",
+            "passages": [
+                {"ord": 1, "text": "Returns are accepted within 30 days.", "token_count": 8,
+                 "page_start": 1, "page_end": 1},
+                {"ord": 2, "text": "Items must be unused and in original packaging.", "token_count": 9,
+                 "page_start": 2, "page_end": 2}
+            ]
+        }),
+    ));
+    let first = listed_passages(&fx).await;
+    let items = first.as_array().expect("PolicyPassage[]");
+    assert_eq!(items.len(), 2, "{first}");
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|p| p["id"].as_str().expect("id"))
+        .collect();
+    // stable ids across calls, ordered by passage ord
+    assert_eq!(listed_passages(&fx).await, first);
+    assert_eq!(items[0]["store"], "policies/returns");
+    assert_eq!(items[0]["kind"], "policy.returns");
+    assert_eq!(items[0]["title"], "Returns policy");
+    assert_eq!(items[0]["excerpt"], "Returns are accepted within 30 days.");
+    assert_eq!(
+        items[1]["excerpt"],
+        "Items must be unused and in original packaging."
+    );
+    assert!(ids[0].contains(&doc_id.to_string()), "{ids:?}");
+    // link one of the returned passage ids
+    let id = ids[0].to_owned();
+    let (s, rule) = send(
+        &fx.e.app,
+        req(
+            "PUT",
+            &fx.path("/RET-01/passage"),
+            Some(&person(DESIGNER, &[])),
+            json!({ "passage_id": id }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{rule}");
+    assert_eq!(rule["passage"]["id"], id);
+    assert_eq!(rule["passage"]["title"], "Returns policy");
+    assert_eq!(rule["passage"]["store"], "policies/returns");
+    assert_eq!(rule["history"][0]["change"], "Linked Returns policy");
+    assert!(ledger_at(&fx, "rule-passage:RET-01").await.is_some());
+    // a passage id that was never returned is still refused
+    let (s, b) = send(
+        &fx.e.app,
+        req(
+            "PUT",
+            &fx.path("/RET-01/passage"),
+            Some(&person(DESIGNER, &[])),
+            json!({ "passage_id": "not-a-returned-id" }),
+        ),
+    )
+    .await;
+    assert_refused(
+        s,
+        &b,
+        StatusCode::NOT_FOUND,
+        "passage_not_found",
+        "No policy passage not-a-returned-id.",
+    );
 }
 
 // ---- the J9 dry run --------------------------------------------------------------------------------------------------
