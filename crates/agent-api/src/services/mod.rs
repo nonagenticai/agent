@@ -1977,7 +1977,7 @@ mod tests {
             Some("non_public_destination")
         );
         assert_eq!(
-            slot_sync_skip_reason(Some("https://100.64.0.9:8150/api")),
+            slot_sync_skip_reason(Some("https://198.51.100.10/v1")),
             Some("non_public_destination")
         );
         assert_eq!(
