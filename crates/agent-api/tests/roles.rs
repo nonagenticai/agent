@@ -568,6 +568,11 @@ const R1_B1: &[(&str, &str, &str)] = &[
     ("PUT", "/api/jobs/{job}/handover/policy", "support_manager"),
     (
         "POST",
+        "/api/jobs/{job}/cases/{id}/close",
+        "support_manager",
+    ),
+    (
+        "POST",
         "/api/jobs/{job}/handover/{id}/feedback",
         "support_agent",
     ),
@@ -878,6 +883,8 @@ const ANY_OF: &[(&str, &str)] = &[
     ("PUT", "/api/jobs/{job}/staff"),
     // D88 + D125: the handover SLA/hours policy, tenant_admin or support_manager
     ("PUT", "/api/jobs/{job}/handover/policy"),
+    // Administrative close of a non-resolved case: support_manager or tenant_admin
+    ("POST", "/api/jobs/{job}/cases/{id}/close"),
     // D126: a job's channel bindings, tenant_admin or integrations_manager (an observer is refused with
     // integrations_manager)
     ("POST", "/api/jobs/{job}/channel-bindings"),
