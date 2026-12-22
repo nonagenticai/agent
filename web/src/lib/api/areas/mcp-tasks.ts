@@ -1,4 +1,4 @@
-// The `McpTasksApi` contract: a job's MCP tasks (staff answer questions, cancel) and the MCP tools it can start.
+// The `McpTasksApi` contract: a job's MCP tasks (staff answer questions, cancel) and the MCP server catalog.
 import type {
 	McpAnswerBody,
 	McpAnswerResult,
@@ -18,6 +18,6 @@ export type McpTasksApi = {
 	answerMcpTask(taskId: string, body: McpAnswerBody): Promise<McpAnswerResult>;
 	/** `POST /api/jobs/{job}/mcp-tasks/{task_id}/cancel` — staff or tenant_admin; 409 `task_finished`. */
 	cancelMcpTask(taskId: string): Promise<McpCancelResult>;
-	/** `GET /api/jobs/{job}/mcp-tools` — the MCP tools the job can start; `available` false when no server answers. */
+	/** `GET /api/jobs/{job}/mcp-tools` — the MCP server catalog for the tenant (`scope: "server_catalog"`), NOT the job's allowed operations; `available` false when no server answers. */
 	mcpTools(): Promise<McpToolList>;
 };

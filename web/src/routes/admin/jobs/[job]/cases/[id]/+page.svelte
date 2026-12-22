@@ -10,7 +10,16 @@
 	import { api, app, guard } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import { session } from '$lib/auth/session.svelte';
-	import { WORK_HINT, canWorkConversations, canWrite, workAttrs, writeAttrs } from '$lib/auth/roles';
+	import {
+		WORK_HINT,
+		canWorkConversations,
+		canWrite,
+		workAttrs,
+		writeAnyAttrs,
+		writeAttrs,
+	} from '$lib/auth/roles';
+	import type { Role } from '$lib/api/types/core';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 	import { OPERATOR_NOTE } from '$lib/runtime/support-D55';
 	import { jobPath } from '$lib/scope';
 	import { fmt } from '$lib/format';
@@ -127,10 +136,24 @@
 	let reason = $state('');
 	let checkNote = $state('');
 	let busy = $state(false);
+	let closeOpen = $state(false);
+	let closing = $state(false);
 	const admin = $derived(canWorkConversations(session));
 	/** Recording an unknown outcome is the Operator's (§R.1). */
 	const operator = $derived(canWrite(session, 'operator'));
+	const CLOSE_ROLES: Role[] = ['support_manager', 'tenant_admin'];
+	const CLOSED_STATUSES = ['resolved', 'not_eligible', 'failed', 'cancelled_offboard'];
 	const confClass = (c: number) => (c >= 0.8 ? 's-ok' : c >= 0.6 ? 's-warn' : 's-err');
+
+	async function closeCaseNow() {
+		closing = true;
+		const ok = await guard(() => api().closeCase(id), `${id} closed.`, 'Not closed');
+		closing = false;
+		if (ok) {
+			closeOpen = false;
+			await detail.refresh();
+		}
+	}
 
 	/** The pane's live feed: any frame of the conversation re-reads its transcript. */
 	const framesOf = (id: string) => (on: (f: { event: string; data: unknown }) => void) =>
@@ -627,6 +650,19 @@
 								{WORK_HINT}
 							</span>{/if}
 					{/if}
+					{#if !CLOSED_STATUSES.includes(c.status)}
+						<h4>Close</h4>
+						<button
+							class="btn"
+							type="button"
+							data-testid="close-case"
+							title={writeAnyAttrs(session, CLOSE_ROLES).title}
+							disabled={closing || writeAnyAttrs(session, CLOSE_ROLES).disabled}
+							onclick={() => (closeOpen = true)}
+						>
+							Close case…
+						</button>
+					{/if}
 				</Card>
 
 				<Card title="Procedure run" sub="The steps the orchestrator ran for this case">
@@ -690,6 +726,14 @@
 				</Card>
 			</div>
 		</div>
+		<ConfirmDrawer
+			bind:open={closeOpen}
+			title="Close case {id}"
+			body={`Close ${id} as resolved with outcome closed_by_staff? A case with an open handover must have it resolved first; nothing is sent to the customer.`}
+			confirmLabel="Close case"
+			busy={closing}
+			onconfirm={closeCaseNow}
+		/>
 	{/snippet}
 </LoadState>
 

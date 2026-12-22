@@ -15,7 +15,7 @@
 	import { jobPath } from '$lib/scope';
 	import { when } from '$lib/runtime/labels';
 	import { layerName } from '$lib/tenant/jobs-T1';
-	import { changesOf, lanesOf, releaseFlow } from '$lib/runtime/J1-home';
+	import { changesOf, lanesOf, northStarLabel, releaseFlow } from '$lib/runtime/J1-home';
 	import { kpiDelta } from './analytics/series';
 	import { L, layerLabel, plain, releaseLabel } from '$lib/ui/labels';
 	import TechDetail from '$lib/ui/TechDetail.svelte';
@@ -424,21 +424,24 @@
 
 		<!-- 4 · How customers fared -->
 		{@const k = o.kpis}
+		{@const northStar = northStarLabel(k.north_star.label)}
 		<div class="j1-kpi-head">
 			<h2>How customers fared · last 30 days</h2>
 			<a href={href('/analytics')}>Analytics →</a>
 		</div>
 		<div class="kpis">
-			<Kpi
-				label="North star · {k.north_star.label}"
-				value={k.north_star.value == null
-					? null
-					: k.north_star.unit === 'pct'
-						? fmt.pct(k.north_star.value, 0)
-						: fmt.n(k.north_star.value)}
-				unavailable={k.north_star.value == null ? 'not measured yet' : ''}
-				note="what this job is for"
-			/>
+			{#if northStar}
+				<Kpi
+					label="North star · {northStar}"
+					value={k.north_star.value == null
+						? null
+						: k.north_star.unit === 'pct'
+							? fmt.pct(k.north_star.value, 0)
+							: fmt.n(k.north_star.value)}
+					unavailable={k.north_star.value == null ? 'not measured yet' : ''}
+					note="what this job is for"
+				/>
+			{/if}
 			<Kpi
 				label="Containment"
 				value={k.containment == null ? null : fmt.pct(k.containment, 0)}

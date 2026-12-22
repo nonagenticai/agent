@@ -31,6 +31,7 @@
 	import P18RunDrafts from '../../../../../../platform/generator/[run]/P18RunDrafts.svelte';
 	import P18RunProduced from '../../../../../../platform/generator/[run]/P18RunProduced.svelte';
 	import P18DraftHint from '../../../../../../platform/generator/[run]/P18DraftHint.svelte';
+	import ConfirmDrawer from '$lib/ui/ConfirmDrawer.svelte';
 
 	let { id }: { id: number } = $props();
 	const can = $derived(canWrite(session, 'job_designer'));
@@ -55,6 +56,18 @@
 	let drafting = $state(false);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	onDestroy(() => clearTimeout(timer));
+	let abandonOpen = $state(false);
+	let abandoning = $state(false);
+
+	async function abandon() {
+		abandoning = true;
+		const ok = await guard(() => api().abandonJobGeneratorRun(id), 'Run abandoned.', 'Not abandoned');
+		abandoning = false;
+		if (ok) {
+			abandonOpen = false;
+			await res.refresh();
+		}
+	}
 
 	function draft() {
 		if (hintState(hint).over) return;
@@ -113,6 +126,18 @@
 			sub="Tenant run → refinements only (D8) · {r.industry} / {r.department} / {r.job}"
 		>
 			{#snippet actions()}
+				{#if open}
+					<button
+						class="btn danger"
+						type="button"
+						data-testid="abandon-run"
+						title={can ? undefined : writeHint('job_designer')}
+						disabled={!can || abandoning}
+						onclick={() => (abandonOpen = true)}
+					>
+						Abandon run…
+					</button>
+				{/if}
 				<a class="btn" href={base}>Back to Discovery</a>
 			{/snippet}
 		</PageHead>
@@ -249,5 +274,13 @@
 				<P18RunCost run={r} />
 			</div>
 		</div>
+		<ConfirmDrawer
+			bind:open={abandonOpen}
+			title="Abandon run #{r.id}"
+			body="The run stays as permanent history: it can no longer be drafted, advanced or saved to the draft."
+			confirmLabel="Abandon run"
+			busy={abandoning}
+			onconfirm={abandon}
+		/>
 	{/snippet}
 </LoadState>
