@@ -76,6 +76,15 @@ pub fn plan(st: &AppState) -> &str {
     &st.identity.cfg.licenses_admin.plan_code
 }
 
+/// `TenantLicence.introspect_status` from a stored verdict status (`expired` and the rest read as `inactive`).
+fn introspect_status(status: &str) -> &'static str {
+    match status {
+        "active" => "active",
+        "revoked" => "revoked",
+        _ => "inactive",
+    }
+}
+
 // The roles walker (tests/roles.rs) resolves a handler's guards from the file that DECLARES its route; the erasure
 // handlers live in crate::tenants::erase, so these thin wrappers carry the same extractors and delegate.
 async fn erase_dry_run(
@@ -205,8 +214,21 @@ async fn get_tenant(
     let tenant = tenant_id(&p.tenant_id)?;
     gated_read_access(&st, &caller, tenant).await?;
     let (mut tx, row) = scoped(&st, tenant).await?;
-    let (summary, _, _) = readmodel::tenant::licence(&mut tx, &row, plan(&st)).await?;
+    let stored = crate::licensing::verdict::read(&mut tx, tenant).await?;
+    let tenant_plan = plan(&st);
+    let (mut summary, _, _) = readmodel::tenant::licence(&mut tx, &row, tenant_plan).await?;
     tx.commit().await?;
+    if let Some(stored) = stored
+        && let Some(obj) = summary.as_object_mut()
+    {
+        if let Some(kid) = stored.kid.as_deref() {
+            obj.insert("kid".to_owned(), json!(kid));
+        }
+        obj.insert(
+            "plan".to_owned(),
+            json!(stored.plan.as_deref().unwrap_or(tenant_plan)),
+        );
+    }
     let mut v = tenant_with_flag(&row, &st);
     v["licence"] = summary;
     Ok(Json(v))
@@ -259,11 +281,47 @@ async fn get_licence(
     ApiPath(p): ApiPath<TenantPath>,
 ) -> ApiResult<Json<Value>> {
     let tenant = tenant_id(&p.tenant_id)?;
-    let (tx, row) = scoped(&st, tenant).await?;
+    let (mut tx, row) = scoped(&st, tenant).await?;
+    let stored = crate::licensing::verdict::read(&mut tx, tenant).await?;
     tx.commit().await?;
+    let tenant_plan = plan(&st);
+    let mut licence = readmodel::tenant::tenant_licence(&row, tenant_plan);
+    let mut verdict = readmodel::tenant::platform_verdict(&row);
+    if let Some(stored) = stored {
+        if let Some(kid) = stored.kid.as_deref()
+            && let Some(obj) = licence.as_object_mut()
+        {
+            obj.insert("kid".to_owned(), json!(kid));
+        }
+        if let Some(obj) = licence.as_object_mut() {
+            obj.insert(
+                "plan".to_owned(),
+                json!(stored.plan.as_deref().unwrap_or(tenant_plan)),
+            );
+            obj.insert(
+                "introspect_status".to_owned(),
+                json!(introspect_status(&stored.status)),
+            );
+        }
+        if let Some(obj) = verdict.as_object_mut() {
+            if let Some(kid) = stored.kid.as_deref() {
+                obj.insert("kid".to_owned(), json!(kid));
+            }
+            obj.insert("status".to_owned(), json!(stored.status));
+            obj.insert("reason".to_owned(), json!(stored.reason));
+            obj.insert(
+                "plan".to_owned(),
+                json!(stored.plan.as_deref().unwrap_or(tenant_plan)),
+            );
+            obj.insert("checked_at".to_owned(), json!(stored.checked_at));
+            obj.insert("age_seconds".to_owned(), json!(stored.age_seconds));
+            obj.insert("fails_closed".to_owned(), json!(stored.fails_closed()));
+            obj.insert("platform_owned".to_owned(), json!(stored.platform_owned));
+        }
+    }
     Ok(Json(json!({
-        "licence": readmodel::tenant::tenant_licence(&row, plan(&st)),
-        "verdict": readmodel::tenant::platform_verdict(&row),
+        "licence": licence,
+        "verdict": verdict,
     })))
 }
 

@@ -55,6 +55,10 @@ pub fn routes() -> Router<AppState> {
             "/api/platform/generator/runs/{id}/advance",
             post(platform_advance),
         )
+        .route(
+            "/api/platform/generator/runs/{id}/abandon",
+            post(platform_abandon),
+        )
         .route("/api/platform/generator/runs/{id}/tag", post(platform_tag))
         .route(
             "/api/platform/generator/runs/{id}/evidence",
@@ -593,6 +597,33 @@ async fn platform_resolve(
     tx.commit().await?;
     Ok(Json(view))
 }
+/// Abandon an open platform run. The run is permanent history: later draft/advance/tag calls answer
+/// 409 `run_abandoned` through [`drive::assert_open`].
+async fn platform_abandon(
+    sa: SuperAdmin,
+    State(st): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> ApiResult<Json<Value>> {
+    let (mut tx, run) = platform_begin(&st, id).await?;
+    let who = Who::of(&sa);
+    sqlx::query("UPDATE generator_run SET status = 'abandoned', updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    drive::event(
+        &mut tx,
+        &run,
+        &who.actor,
+        "generator.abandon",
+        json!({"scope": "platform"}),
+    )
+    .await?;
+    let run = store::run(&mut tx, id).await?;
+    let view = drive::detail(&mut tx, &run).await?;
+    tx.commit().await?;
+    Ok(Json(view))
+}
+
 async fn platform_tag(
     sa: SuperAdmin,
     State(st): State<AppState>,
