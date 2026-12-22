@@ -259,9 +259,11 @@ async fn close_case(
     }
     let open_handover: Option<String> = sqlx::query_scalar(
         "SELECT id FROM agent_handover_items \
-          WHERE case_id = $1 AND state NOT IN ('resolved', 'returned_to_agent') \
+          WHERE job_id = $1 AND case_id = $2 \
+            AND state NOT IN ('resolved', 'returned_to_agent') \
           LIMIT 1",
     )
+    .bind(j.job_id)
     .bind(&id)
     .fetch_optional(&mut *tx)
     .await?;
