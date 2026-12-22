@@ -35,7 +35,7 @@ website widget (site origin + public widget key)
   -> one dedicated agent platform tenant per site, each with its own website_chat job
      jobs website_chat; selection industry it_services, profile internal_it, channel chat,
      areas faq + handover
-  -> MCP builtin surface (platform_mcp@3 -> system platform_mcp_prod)
+  -> MCP builtin surface (platform_mcp@6 on nonagentic.ai, platform_mcp@3 on the other two -> system platform_mcp_prod)
      nonagentic.ai: 5 operations — crm_capture_lead, crm_add_note,
        crm_link_contact_company, ebook_request, early_access_request
      raisemytickets.com / merqi.nl: 3 operations — crm_capture_lead, crm_add_note,
@@ -58,8 +58,8 @@ embed identifiers; no secret is recorded here.
 
 **Edge and widget.** The widget is served at
 `https://chat.nonagentic.ai/webchat/widget.js`. Each site's binding admits its own
-origins: `https://nonagentic.ai` and `http://localhost:5173` for nonagentic.ai;
-`https://raisemytickets.com` and `https://www.raisemytickets.com` for
+origins: `https://nonagentic.ai`, `http://localhost:5173` and `https://commonpractice.nonagentic.ai`
+for nonagentic.ai; `https://raisemytickets.com` and `https://www.raisemytickets.com` for
 raisemytickets.com; `https://merqi.nl` and `https://www.merqi.nl` for merqi.nl.
 
 **Legacy dev/demo tenant.** Agent tenant `abc57b6f-2ef5-4dbd-b96a-a4e4c88cc441`
@@ -68,15 +68,20 @@ raisemytickets.com; `https://merqi.nl` and `https://www.merqi.nl` for merqi.nl.
 Jobs `site_author` and `site_author_msp` are archived; `site_authoring` is kept.
 The legacy `website_chat` / `website_chat_validator` jobs remain dev/demo only.
 
-**Tools and MCP.** Website chat calls the MCP builtin surface through tenant
-template `platform_mcp@3` and system `platform_mcp_prod`. `nonagentic.ai` exposes
+**Tools and MCP.** Website chat calls the MCP builtin surface through system
+`platform_mcp_prod`; `nonagentic.ai` uses tenant template `platform_mcp@6` and the other two
+use `platform_mcp@3`. `nonagentic.ai` exposes
 the five operations `crm_capture_lead`, `crm_add_note`, `crm_link_contact_company`,
 `ebook_request` and `early_access_request`; `raisemytickets.com` and `merqi.nl` expose the three operations
 `crm_capture_lead`, `crm_add_note` and `crm_link_contact_company`. `crm_capture_lead`
 creates a `crm_lead` card plus linked `crm_contact` and `crm_company` cards, two
 traces, and sets `source=website_chat`, `email`, `company_name`, `conversation` and
 the attribution fields; retries are idempotent and capture refuses a missing real
-visitor email. No website-chat operation targets Frappe Helpdesk.
+visitor email. No website-chat operation targets Frappe Helpdesk. All three jobs carry live
+`escalation`/`format` instruction overrides and an assistant system prompt (2026-12-21) that
+state the commercial-lead routing rule and require `tool_crm_capture_lead` in the same turn
+before any reply claims capture; website knowledge sources are refreshed manually while
+scheduled resync is off by policy D82.
 
 **Handover.** A handover (explicit human request or non-commercial support) records
 a CRM card on the site's own board through the MCP builtin `crm_record_handover`
