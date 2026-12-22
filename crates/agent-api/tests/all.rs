@@ -50,6 +50,7 @@ mod handover;
 mod home;
 mod iam;
 mod identity;
+mod image_generate_platform;
 mod interaction;
 mod invites;
 mod job_archive;
