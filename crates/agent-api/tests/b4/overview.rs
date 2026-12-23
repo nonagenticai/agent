@@ -648,6 +648,40 @@ async fn pulse_counts_prod_operation_calls_from_every_release() {
     let o = ok(&fx, "/overview").await;
     assert_eq!(o["pulse"]["op_calls_30d"], 4, "{o}");
     assert_eq!(o["pulse"]["op_errors_30d"], 1, "{o}");
+    // operation health reads the current release only: the retired release's failure is history, not an alert
+    assert_eq!(o["pulse"]["failing_ops"], Value::Array(Vec::new()), "{o}");
+    assert!(
+        !o["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "operation_failing"),
+        "a retired release's failure must not alert: {o}"
+    );
+    // a failure on the current release is an alert (and a failing op on the pulse)
+    sqlx::query(
+        "INSERT INTO operation_call (tenant_id, job_id, call_id, operation, route, instance_id, env, \
+                                     release_id, state, started_at, finished_at, initiator) \
+         VALUES ($1, $2, $3, 'refund.create', 'instance', 'shop', 'prod', $4, 'error', now(), now(), 'runner@test')",
+    )
+    .bind(fx.f.tenant)
+    .bind(fx.f.job.job_id)
+    .bind(format!("opc_{}", Uuid::now_v7()))
+    .bind(r2)
+    .execute(&fx.e.owner)
+    .await
+    .unwrap();
+    let o = ok(&fx, "/overview").await;
+    let failing: Vec<&Value> = o["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "operation_failing")
+        .collect();
+    assert_eq!(failing.len(), 1, "{o}");
+    assert_eq!(failing[0]["code"], "refund.create", "{o}");
+    assert_eq!(o["pulse"]["failing_ops"][0]["op"], "refund.create", "{o}");
+    assert_eq!(o["pulse"]["op_calls_30d"], 5, "{o}");
     let stats = ok(&fx, "/operation-stats").await;
     let total: i64 = stats["items"]
         .as_array()

@@ -52,8 +52,12 @@ pub struct DbFacts {
     /// Cases with an unchecked unknown outcome, newest first (at most [`ALERTS_LISTED`]).
     pub unknown_cases: Vec<String>,
     pub unknown_total: i64,
-    /// 30-day Production calls and errors per `(operation, instance)`.
+    /// 30-day Production calls and errors per `(operation, instance)`, every release (the pulse totals).
     pub ops: Vec<OpRow>,
+    /// Production calls and errors per `(operation, instance)` **on the job's current release** (baseline
+    /// `release_id IS NULL` when never released), 30 days: what operation-failing attention and routed-system
+    /// health read. A failure on a retired release stopped mattering when the release it ran on stopped being live.
+    pub live_ops: Vec<OpRow>,
 }
 
 /// T13: an unknown outcome stays on the list until an operator checked it (`operation_call_check`).
@@ -106,8 +110,8 @@ pub async fn db_facts(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiR
     .bind(job.id)
     .fetch_one(&mut *c)
     .await?;
-    // All releases in the 30-day window: the pulse count and operation health match the operation-call log
-    // (which is not split by release). Only calls the job did not offer are excluded.
+    // All releases in the 30-day window: the pulse count matches the operation-call log (which is not split by
+    // release). Only calls the job did not offer are excluded.
     let ops = sqlx::query_as::<_, OpRow>(
         "SELECT operation, instance_id, count(*) AS calls, \
                 count(*) FILTER (WHERE state IN ('error', 'unknown_outcome')) AS errors \
@@ -117,6 +121,26 @@ pub async fn db_facts(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiR
           GROUP BY operation, instance_id",
     )
     .bind(job.id)
+    .fetch_all(&mut *c)
+    .await?;
+    // Operation health is about the live agent, not retired releases: failures from a release the job has since
+    // replaced are history. A never-released job carries `release_id IS NULL` (the baseline) and is matched too.
+    let current_release_id: Option<String> =
+        sqlx::query_scalar("SELECT current_release_id FROM jobs WHERE id = $1")
+            .bind(job.id)
+            .fetch_one(&mut *c)
+            .await?;
+    let live_ops = sqlx::query_as::<_, OpRow>(
+        "SELECT operation, instance_id, count(*) AS calls, \
+                count(*) FILTER (WHERE state IN ('error', 'unknown_outcome')) AS errors \
+           FROM operation_call \
+          WHERE job_id = $1 AND env = 'prod' AND started_at >= now() - interval '30 days' \
+            AND route <> 'not_offered' \
+            AND release_id IS NOT DISTINCT FROM $2 \
+          GROUP BY operation, instance_id",
+    )
+    .bind(job.id)
+    .bind(current_release_id.as_deref())
     .fetch_all(&mut *c)
     .await?;
     Ok(DbFacts {
@@ -129,6 +153,7 @@ pub async fn db_facts(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiR
         unknown_cases,
         unknown_total,
         ops,
+        live_ops,
     })
 }
 
@@ -442,7 +467,7 @@ pub fn build(f: &Facts<'_>) -> Vec<Value> {
             .code("handover_unclaimed"),
         );
     }
-    for fo in failing_ops(&db.ops) {
+    for fo in failing_ops(&db.live_ops) {
         let rate = fo["rate"].as_f64().unwrap_or(0.0) * 100.0;
         let op = fo["op"].as_str().unwrap_or_default();
         let op_name = wording::operation_name(op);
@@ -452,7 +477,7 @@ pub fn build(f: &Facts<'_>) -> Vec<Value> {
                 "action",
                 "integrations_manager",
                 format!(
-                    "{op_name} fails {rate:.0} % of its calls ({} of {} in 30 days)",
+                    "{op_name} fails {rate:.0} % of its calls ({} of {} on the current release)",
                     fo["errors"], fo["calls"]
                 ),
                 "/calls",
@@ -656,6 +681,7 @@ mod tests {
             unknown_cases: vec!["case-1".to_string()],
             unknown_total: 1,
             ops: vec![],
+            live_ops: vec![],
         };
         let items = build(&Facts {
             job: "j",

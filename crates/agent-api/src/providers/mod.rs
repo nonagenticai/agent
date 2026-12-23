@@ -4,6 +4,7 @@
 //! callers; plan §0 R1). Internal (D70) URLs come from config and never pass here.
 pub mod kinds;
 pub mod llm;
+pub mod reply;
 pub mod secret;
 pub mod slots;
 

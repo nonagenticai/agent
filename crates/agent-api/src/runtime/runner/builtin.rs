@@ -23,14 +23,14 @@ use super::ops::{OpOutcome, OpState, failed, outcome};
 use crate::connectors::runtime::cap_outcome;
 use crate::design::JobRef;
 use crate::error::ApiResult;
-use crate::knowledge::{citations, kinds};
+use crate::knowledge::{citations, ground, kinds};
 use crate::providers::llm::{self, ResolvedLlm, Use};
 use crate::release::rules_eval;
 use crate::runtime::assistant::turn as chat;
 use crate::runtime::design::RuntimeDesign;
 use crate::runtime::prompt::{self, Passage};
 use crate::state::AppState;
-use crate::strata::rag::{Hit, Layer, QueryReq};
+use crate::strata::rag::{Hit, QueryReq};
 use crate::usage::LlmUsage;
 
 /// The stage of a kind folded at every stage (D107).
@@ -125,27 +125,9 @@ pub fn scopes_of(input: &Map<String, Value>) -> (Vec<(String, String)>, bool) {
     (vec![(stage, kind)], false)
 }
 
-/// The lowest [`score`] a hit may have and still reach the model or the customer. Strata's `/api/query` ignores its
-/// own `min_score` for `leaf_ids` queries (it only gates routing, and the leaf-set path never routes), so the floor
-/// is applied here, on the hits strata returns. 0.35 is strata's own documented default `min_score`
-/// (`strata_rag::query::d_min_score`); scores are normalised to roughly 0..1 (the platform penalty is bounded to
-/// [0, 1] on the same scale). A job whose every hit falls below it has "no hits": the answer is not grounded and the
-/// case hands over (`ANSWER_GROUNDED`), rather than a weak passage being presented as knowledge.
-pub const MIN_HIT_SCORE: f32 = 0.35;
-
-/// Drops every hit scoring below `floor` (a hit with no score at all counts as 0 and goes).
-pub fn above_floor(hits: &mut Vec<Hit>, floor: f32) {
-    hits.retain(|h| score(h) >= floor);
-}
-
-/// A hit's rank across kinds: rerank, else dense, else lexical.
-fn score(h: &Hit) -> f32 {
-    h.scores
-        .rerank
-        .or(h.scores.dense)
-        .or(h.scores.lexical)
-        .unwrap_or(0.0)
-}
+/// The runtime's grounding rules live in [`crate::knowledge::ground`], shared with validation so both answer
+/// from the same hits; re-exported here for the callers that already name `builtin`.
+pub use crate::knowledge::ground::{MIN_HIT_SCORE, above_floor};
 
 /// `knowledge.search` / `knowledge.answer` (module docs). Inputs: `query` (or `question`; else
 /// [`Asked::question`]), `scope` (`[{stage, kind}]`) or `kind` + `stage`, `top_k`.
@@ -274,10 +256,12 @@ pub async fn knowledge_with_locales(
         // D109: a platform hit cites the pin of the job's leaf set it came from; one naming no searched pin is no
         // passage of this job
         let searched = answer.searched;
-        for h in answer.resp.results.into_iter().filter(|h| match h.layer {
-            Layer::Tenant => true,
-            Layer::Platform => h.pack.as_ref().is_some_and(|p| searched.contains(p)),
-        }) {
+        for h in answer
+            .resp
+            .results
+            .into_iter()
+            .filter(|h| ground::permitted(h, &searched))
+        {
             let layer = h.pack.as_deref().and_then(|pin| {
                 citations::pack_layer(&design.knowledge, searched_stage, kind, pin)
             });
@@ -293,17 +277,8 @@ pub async fn knowledge_with_locales(
     {
         tracing::warn!(job = %job.key, code = e.code(), "knowledge_locale_filter_failed");
     }
-    // below the floor is no hit (see MIN_HIT_SCORE)
-    above_floor(&mut hits, MIN_HIT_SCORE);
-    // one ranking over every kind; a chunk once
-    hits.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    let mut seen: Vec<Uuid> = Vec::new();
-    hits.retain(|h| {
-        let new = !seen.contains(&h.chunk_id);
-        seen.push(h.chunk_id);
-        new
-    });
-    hits.truncate(top_k.unwrap_or(DEFAULT_TOP_K));
+    // below the floor is no hit, one ranking over every kind, a chunk once, at most top_k (knowledge::ground)
+    let hits = ground::floor_and_rank(hits, top_k.unwrap_or(DEFAULT_TOP_K));
 
     let mut out = Map::new();
     out.insert("query".into(), Value::String(query.clone()));
