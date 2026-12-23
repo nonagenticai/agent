@@ -2005,12 +2005,13 @@ fn core_sse(
                     CoreStream::Waiting(rx),
                 )),
                 CoreStream::Waiting(rx) => {
-                    let outcome = rx.await.unwrap_or_else(|_| {
-                        Err(TurnError::new(
+                    let outcome = match rx.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(TurnError::new(
                             error(StatusCode::BAD_GATEWAY, "upstream_error"),
                             "upstream_error",
-                        ))
-                    });
+                        )),
+                    };
                     let events = core_done_events(
                         outcome,
                         &core.key,
@@ -4267,7 +4268,7 @@ mod tests {
             })],
             retry_after_s: Some(3),
         };
-        tx.send(Ok(done)).unwrap();
+        assert!(tx.send(Ok(done)).is_ok());
         let mut tail = String::new();
         while let Ok(Some(Ok(frame))) =
             tokio::time::timeout(Duration::from_secs(2), body.frame()).await
@@ -4307,8 +4308,10 @@ mod tests {
         refused
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(7));
-        tx.send(Err(TurnError::new(refused, "rate_limited")))
-            .unwrap();
+        assert!(
+            tx.send(Err(TurnError::new(refused, "rate_limited")))
+                .is_ok()
+        );
         let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000)
             .await
             .unwrap();
