@@ -37,8 +37,9 @@ use crate::attachments::AttachmentRef;
 
 /// The shortest accepted `EDGE_INTERNAL_KEY`.
 pub const MIN_KEY_LEN: usize = 32;
-/// `inbound` may run an LLM answer.
-pub const INBOUND_TIMEOUT: Duration = Duration::from_secs(120);
+/// `inbound` may run an LLM answer: above the runtime's `REPLY_WAIT` (180 s) so the server-side 503 arrives before
+/// the transport gives up, and inside the gateway's 300 s `/api/webchat/` route timeout.
+pub const INBOUND_TIMEOUT: Duration = Duration::from_secs(240);
 /// `inbound` with `accept_only` (R6: the provider waits for it): no LLM, but a handover notifies the worker
 /// channels inline. The default of [`ChannelConnector::accept_timeout`](super::connector::ChannelConnector::accept_timeout);
 /// a provider with a short ack deadline bounds it tighter.

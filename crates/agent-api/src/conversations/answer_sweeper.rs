@@ -37,18 +37,18 @@ pub const STUCK_AFTER: Duration = Duration::from_secs(60);
 pub const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// How long a claim (the sweeper's, or the edge answer call's via [`take`]) holds a message. The sweeper renews it
 /// at the re-check under the inbound lock, just before the answer.
-pub const LEASE: Duration = Duration::from_secs(300);
+pub const LEASE: Duration = Duration::from_secs(420);
 /// Claims per message before the sweeper gives up on it (logged).
 pub const MAX_ATTEMPTS: i32 = 3;
 /// Rows claimed per `agent_claim_unanswered` call: one, so each row's lease starts just before its own answer.
 pub const BATCH: i32 = 1;
 /// Rows one [`sweep_once`] claims at most (one claim call each).
 pub const SWEEP_CAP: usize = 50;
-/// Bound on one answer (`internal::answer_stored`; inner bounds: the runtime's `REPLY_WAIT` 100 s, the provider
-/// 120 s). It is a backstop above those, so it fires only when they failed; dropping the answer mid-turn may then
-/// re-run tools on the next attempt (bounded by `MAX_ATTEMPTS`), the lesser harm next to a lease that can lapse
-/// under a live answer. A timeout leaves the row leased for its next attempt.
-pub const ANSWER_DEADLINE: Duration = Duration::from_secs(150);
+/// Bound on one answer (`internal::answer_stored`; inner bounds: the runtime's `REPLY_WAIT` 180 s, the edge's
+/// `INBOUND_TIMEOUT` 240 s). It is a backstop above those, so it fires only when they failed; dropping the answer
+/// mid-turn may then re-run tools on the next attempt (bounded by `MAX_ATTEMPTS`), the lesser harm next to a lease
+/// that can lapse under a live answer. A timeout leaves the row leased for its next attempt.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(270);
 /// Bound on one delivery attempt of a stored answer.
 pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Waits between delivery attempts: after the first failure, after the second.
@@ -68,6 +68,11 @@ const fn backoff_total_secs() -> u64 {
     total
 }
 
+// the backstop outlives the runtime wait and the edge inbound bound the sweeper's answer path is built around
+const _: () = assert!(
+    ANSWER_DEADLINE.as_secs() > crate::runtime::backend::REPLY_WAIT.as_secs()
+        && ANSWER_DEADLINE.as_secs() > crate::channels::core::INBOUND_TIMEOUT.as_secs()
+);
 // the lease outlives the whole answer + delivery of its row: no other replica re-claims a row being answered
 const _: () = assert!(
     LEASE.as_secs()
@@ -460,7 +465,11 @@ mod tests {
         let worst = ANSWER_DEADLINE
             + DELIVERY_TIMEOUT * u32::try_from(DELIVERY_ATTEMPTS).unwrap()
             + DELIVERY_BACKOFF.iter().sum::<Duration>();
-        assert_eq!(worst, Duration::from_secs(247));
+        assert_eq!(LEASE, Duration::from_secs(420));
+        assert_eq!(ANSWER_DEADLINE, Duration::from_secs(270));
+        assert_eq!(worst, Duration::from_secs(367));
         assert!(LEASE > worst + LEASE_MARGIN, "{LEASE:?} vs {worst:?}");
+        assert!(ANSWER_DEADLINE > crate::runtime::backend::REPLY_WAIT);
+        assert!(ANSWER_DEADLINE > crate::channels::core::INBOUND_TIMEOUT);
     }
 }
