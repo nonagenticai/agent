@@ -31,6 +31,7 @@ use crate::knowledge::kinds;
 use crate::knowledge::stores::LeafSetAnswer;
 use crate::netguard;
 use crate::providers::llm::{self, Kind, ResolvedLlm, Use};
+use crate::runtime::runner::builtin::MIN_HIT_SCORE;
 use crate::state::AppState;
 use crate::strata::rag::{Hit, QueryReq};
 use crate::usage::LlmUsage;
@@ -494,11 +495,13 @@ fn filter_language(
         .collect()
 }
 
-/// Merge every kind's hits into one answer. Hits from all kinds are ranked by [`hit_score`] (highest first),
-/// deduplicated by `(text, citation)`, and the first [`TOP_HITS`] form the response and its `cited` list; lower
-/// hits are neither quoted nor cited. If any kind's search failed, the last failure's code is the error: an answer
-/// built from only the kinds that happened to succeed can cite the wrong source for the question and must not be
-/// graded (the live runtime answers strictly the same way — one failed kind fails the knowledge answer).
+/// Merge every kind's hits into one answer. Hits below the runner's [`MIN_HIT_SCORE`] are not passages (the same
+/// floor `knowledge.answer` applies), so a weakly matching pack chunk never enters a validation answer. The rest are
+/// ranked by [`hit_score`] (highest first), deduplicated by `(text, citation)`, and the first [`TOP_HITS`] form the
+/// response and its `cited` list; lower hits are neither quoted nor cited. If any kind's search failed, the last
+/// failure's code is the error: an answer built from only the kinds that happened to succeed can cite the wrong
+/// source for the question and must not be graded (the live runtime answers strictly the same way — one failed kind
+/// fails the knowledge answer).
 fn compose_answer(
     searched: Vec<Result<LeafSetAnswer, &'static str>>,
 ) -> Result<Answer, &'static str> {
@@ -518,6 +521,9 @@ fn compose_answer(
                         continue;
                     }
                     let score = hit_score(&hit);
+                    if score < MIN_HIT_SCORE {
+                        continue;
+                    }
                     let citation = hit
                         .title
                         .filter(|t| !t.trim().is_empty())
@@ -1351,6 +1357,23 @@ mod tests {
         let answer = compose_answer(vec![leaf_answer(vec![reranked_low, dense_only])]).unwrap();
         assert!(answer.response.starts_with("Second"), "{}", answer.response);
         assert_eq!(answer.cited[0], "Second doc");
+    }
+
+    #[test]
+    fn hits_below_the_runtime_floor_are_not_passages() {
+        let weak = hit(1, "Weakly matching pack guidance", "Guide", 0.20);
+        let negative = hit(2, "Unrelated pack", "Pack", -0.05);
+        assert_eq!(
+            compose_answer(vec![leaf_answer(vec![weak, negative])]).unwrap(),
+            Answer {
+                response: String::new(),
+                cited: Vec::new()
+            }
+        );
+        let strong = hit(3, "Returns take 30 days.", "Returns policy", 0.85);
+        let answer = compose_answer(vec![leaf_answer(vec![weak, negative, strong])]).unwrap();
+        assert_eq!(answer.response, "Returns take 30 days.");
+        assert_eq!(answer.cited, ["Returns policy"]);
     }
 
     #[test]
