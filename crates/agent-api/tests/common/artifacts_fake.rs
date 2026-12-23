@@ -13,7 +13,7 @@
 //!   subject that uploaded it, and visible/listable only inside its own tenant (a non-visible row is the uniform 404).
 //! - [`Mode`]: how the next uploads answer (infected 422 `detail.code=malware`, scanner down 503
 //!   `detail.code=scan_unavailable`, a bare 422 / 503 / 500).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -88,6 +88,10 @@ struct Inner {
     store: HashMap<Uuid, Stored>,
     uploads: Vec<Upload>,
     deletes: Vec<Uuid>,
+    /// Every authenticated `DELETE` attempt as `(artifact id, licence subject)`, whatever its answer.
+    delete_attempts: Vec<(Uuid, String)>,
+    /// Licence subjects whose `DELETE` answers 500 (a subject-specific fault; other credentials still work).
+    delete_fail_subjects: HashSet<String>,
     /// Every licence token the fake accepts, with its tenant and licence subject.
     tokens: Vec<Token>,
 }
@@ -141,6 +145,23 @@ impl Artifacts {
     }
     pub fn deletes(&self) -> Vec<Uuid> {
         self.inner.lock().unwrap().deletes.clone()
+    }
+    /// Every authenticated `DELETE` attempt as `(artifact id, licence subject)`, whatever its answer.
+    pub fn delete_attempts(&self) -> Vec<(Uuid, String)> {
+        self.inner.lock().unwrap().delete_attempts.clone()
+    }
+    /// Answer `DELETE` with 500 only for requests authenticated as `subject`; other credentials still work.
+    pub fn fail_delete_for_subject(&self, subject: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .delete_fail_subjects
+            .insert(subject.to_string());
+    }
+    /// Clear every `DELETE` fault: the global flag and all per-subject ones.
+    pub fn clear_delete_failures(&self) {
+        self.delete_fails.store(false, Ordering::SeqCst);
+        self.inner.lock().unwrap().delete_fail_subjects.clear();
     }
     pub fn bytes_of(&self, artifact: Uuid) -> Option<Vec<u8>> {
         self.inner
@@ -412,10 +433,12 @@ async fn remove(
         Ok(c) => c,
         Err(r) => return r,
     };
-    if a.delete_fails.load(Ordering::SeqCst) {
+    let failed_global = a.delete_fails.load(Ordering::SeqCst);
+    let mut g = a.inner.lock().unwrap();
+    g.delete_attempts.push((id, subject.clone()));
+    if failed_global || g.delete_fail_subjects.contains(&subject) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    let mut g = a.inner.lock().unwrap();
     g.deletes.push(id);
     let visible = g
         .store

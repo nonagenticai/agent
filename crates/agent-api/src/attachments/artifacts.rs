@@ -106,6 +106,26 @@ impl Fail {
     }
 }
 
+/// What artifact_service answered to one DELETE of an artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// 2xx: the service deleted the artifact.
+    Deleted,
+    /// 404: no artifact visible to this credential (gone, or hidden from its licence subject).
+    NotFound,
+}
+
+/// The tenant's standalone stored licence as read from `tenants`, preserving the difference between permanent
+/// absence and a sealed token that cannot be opened.
+pub enum StoredLicence {
+    /// Readable and opened: the credential of rows uploaded through the store's `put`.
+    Present(Licence),
+    /// No tenant row, or the tenant has no stored licence token.
+    Absent,
+    /// A sealed licence token is stored but cannot be opened (unknown key, corrupt value): not absence.
+    Unreadable,
+}
+
 /// A tenant's licence as the credential of one call. No `Debug`: the token is a secret.
 pub struct Licence {
     pub tenant: Uuid,
@@ -209,6 +229,31 @@ impl ArtifactsClient {
         Ok(l)
     }
 
+    /// The tenant's standalone stored licence in its own short transaction (the sweep has no request), distinguishing
+    /// permanent absence from a stored token that cannot be opened. A read failure is `Err`.
+    pub async fn stored_licence_of(&self, tenant: Uuid) -> ApiResult<StoredLicence> {
+        let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
+        let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id, licence_token_encrypted FROM tenants WHERE id = app_current_tenant()",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some((tenant, sealed)) = row else {
+            return Ok(StoredLicence::Absent);
+        };
+        let Some(sealed) = sealed else {
+            return Ok(StoredLicence::Absent);
+        };
+        match self.identity.cipher.open(tenant, &sealed) {
+            Ok(token) => Ok(StoredLicence::Present(Licence { tenant, token })),
+            Err(e) => {
+                tracing::warn!(%tenant, error = %e, "attachment_licence_unreadable");
+                Ok(StoredLicence::Unreadable)
+            }
+        }
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.cfg.url)
     }
@@ -294,19 +339,34 @@ impl ArtifactsClient {
         Ok(Some(bytes.to_vec()))
     }
 
-    /// Delete `artifact`. A 404 counts as done: it is gone (or never was).
-    pub async fn delete(&self, lic: &Licence, artifact: Uuid) -> Result<(), Fail> {
+    /// Delete `artifact`, reporting whether the service deleted it (2xx) or answered 404. A 404 does not prove the
+    /// artifact is gone when the caller has another credential with a different licence subject (a `X-Visibility:
+    /// user` row is hidden from every other subject): callers holding several credentials inspect [`DeleteOutcome`]
+    /// and try the next. Any other status or a transport failure is `Err(Fail::Storage)`.
+    pub async fn delete_outcome(
+        &self,
+        lic: &Licence,
+        artifact: Uuid,
+    ) -> Result<DeleteOutcome, Fail> {
         let path = format!("/projects/{PROJECT_ID}/artifacts/{artifact}");
         let req = lic
             .auth()
             .apply(self.http.delete(self.url(&path)))
             .timeout(self.cfg.timeout);
         let (status, _) = self.send(req, "delete").await?;
-        if status.is_success() || status.as_u16() == 404 {
-            return Ok(());
+        if status.is_success() {
+            return Ok(DeleteOutcome::Deleted);
+        }
+        if status.as_u16() == 404 {
+            return Ok(DeleteOutcome::NotFound);
         }
         tracing::warn!(status = status.as_u16(), "attachment_delete_refused");
         Err(Fail::Storage)
+    }
+
+    /// Delete `artifact`. A 404 counts as done: it is gone (or never was) for this credential.
+    pub async fn delete(&self, lic: &Licence, artifact: Uuid) -> Result<(), Fail> {
+        self.delete_outcome(lic, artifact).await.map(|_| ())
     }
 
     /// Delete `artifact` of `tenant` on the tenant's own licence; any failure (no licence included) is an `Err`.
