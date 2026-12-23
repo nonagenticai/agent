@@ -46,6 +46,7 @@ fn png() -> Vec<u8> {
 enum Mode {
     Ok,
     Throttled,
+    ThrottledRetryAfter,
     Unavailable,
 }
 
@@ -87,22 +88,33 @@ async fn action(
     State(st): State<Stub>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     st.record(
         "POST",
         "/api/actions/media.jeveration_text_to_image/invocations",
         &headers,
         body.clone(),
     );
+    let throttled = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "type": "action-upstream-throttled", "title": "Service Unavailable",
+                "status": 503, "detail": "jeveration is throttled with 429"
+            })),
+        )
+            .into_response()
+    };
     match *st.mode.lock().unwrap() {
-        Mode::Throttled => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "type": "action-upstream-throttled", "title": "Service Unavailable",
-                    "status": 503, "detail": "jeveration is throttled with 429"
-                })),
+        Mode::Throttled => return throttled(),
+        Mode::ThrottledRetryAfter => {
+            let mut resp = throttled();
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("5"),
             );
+            return resp;
         }
         Mode::Unavailable => {
             return (
@@ -111,7 +123,8 @@ async fn action(
                     "type": "action-circuit-open", "title": "Service Unavailable",
                     "status": 503, "detail": "jeveration host circuit is open"
                 })),
-            );
+            )
+                .into_response();
         }
         Mode::Ok => {}
     }
@@ -126,6 +139,7 @@ async fn action(
             "document": {"id": DOC.to_string(), "kind": "document", "title": "Generated image"}
         }})),
     )
+        .into_response()
 }
 
 async fn document(
@@ -411,6 +425,39 @@ async fn image_generate_stores_an_attachment_and_returns_metadata_only() {
     assert_eq!(
         frame.data["attachments"][0]["id"],
         json!(att_id.to_string())
+    );
+}
+
+/// The real runner path preserves the conveyor's `Retry-After` on the user-facing outcome: a 503
+/// `action-upstream-throttled` with `Retry-After: 5` reaches `OpResult.retry_after_s` (and its `op.result` wire);
+/// the same refusal without the header leaves the field absent.
+#[tokio::test]
+async fn a_throttled_host_preserves_retry_after_on_the_user_facing_outcome() {
+    let w = world("image-generate-retry-after", Mode::ThrottledRetryAfter).await;
+    let (rn, _rx) = runner(&w);
+    let res = rn
+        .handle(&op_call(&w, "retry-after", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error, "{res:?}");
+    assert_eq!(res.outcome_code.as_deref(), Some("image_throttled"));
+    assert_eq!(res.retry_after_s, Some(5));
+    let wire = serde_json::to_value(&res).unwrap();
+    assert_eq!(wire["retry_after_s"], json!(5), "{wire}");
+
+    let w2 = world("image-generate-retry-after-absent", Mode::Throttled).await;
+    let (rn2, _rx2) = runner(&w2);
+    let res2 = rn2
+        .handle(&op_call(&w2, "no-header", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(res2.state, OpState::Error, "{res2:?}");
+    assert_eq!(res2.outcome_code.as_deref(), Some("image_throttled"));
+    assert_eq!(res2.retry_after_s, None);
+    let wire2 = serde_json::to_value(&res2).unwrap();
+    assert!(
+        wire2.get("retry_after_s").is_none(),
+        "no Retry-After header leaves the field absent: {wire2}"
     );
 }
 

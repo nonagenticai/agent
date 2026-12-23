@@ -462,6 +462,9 @@ pub struct OpResult {
     /// The connector instance that ran the call (`None` for a built-in, a stub-less route or a stored outcome).
     #[serde(default)]
     pub instance_id: Option<String>,
+    /// The upstream's `Retry-After` (seconds) on a retryable refusal (e.g. `image_throttled`), when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 /// How a case ended (or paused for the customer), and the `agent_case.status` it is written as.

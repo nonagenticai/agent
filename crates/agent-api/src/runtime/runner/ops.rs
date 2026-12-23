@@ -116,12 +116,18 @@ pub fn outcome(
         template: None,
         verified: None,
         latency_ms: 0,
+        retry_after_s: None,
     }
 }
 
 /// `error` with `code`.
 pub fn failed(code: &str, detail: impl Into<String>) -> OpOutcome {
     outcome(OpState::Error, Some(code), Some(detail.into()), Map::new())
+}
+
+/// [`failed`] from an [`ApiError`](crate::error::ApiError), preserving its `Retry-After` seconds when set.
+pub fn failed_api(e: &crate::error::ApiError) -> OpOutcome {
+    failed(e.code(), e.to_string()).with_retry_after(e.retry_after_s())
 }
 
 /// How many calls of one instance run at once in this process (step 9).

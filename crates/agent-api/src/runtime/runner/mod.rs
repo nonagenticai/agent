@@ -836,6 +836,7 @@ impl Runner {
                         route_kind: Some(route),
                         latency_ms: Some(0),
                         instance_id,
+                        retry_after_s: None,
                     });
                 }
                 Pending::InFlight { call_id } => {
@@ -1734,6 +1735,7 @@ impl Runner {
             route_kind: Some(row.route.to_owned()),
             latency_ms: Some(out.latency_ms),
             instance_id: out.instance_id.clone(),
+            retry_after_s: out.retry_after_s,
         })
     }
 }

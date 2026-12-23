@@ -623,16 +623,21 @@ impl ConveyorClient {
     }
 }
 
-/// The action response's numeric `Retry-After` header (seconds), clamped to [`MAX_RETRY_AFTER_SECS`]. A missing,
-/// non-UTF-8, negative or non-integer value is `None`.
+/// The action response's `Retry-After` header in seconds, clamped to [`MAX_RETRY_AFTER_SECS`]. Accepts delay-seconds
+/// (`5`, trimmed) or an IMF-fixdate (`Wed, 23 Dec 2026 16:00:05 GMT`, converted to a delay; a date in the past is
+/// `0`). A missing, non-UTF-8 or otherwise invalid value is `None`.
 fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim();
-    let secs: u64 = raw.parse().ok()?;
-    Some(secs.min(MAX_RETRY_AFTER_SECS))
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    let wait = when.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some((wait.num_seconds().max(0) as u64).min(MAX_RETRY_AFTER_SECS))
 }
 
 /// A non-2xx conveyor action answer as the image op's coded refusal. The conveyor answers RFC 9457 problem JSON
@@ -1148,6 +1153,12 @@ mod tests {
                 None,
                 None,
             ),
+            (
+                503,
+                json!({"type": "action-upstream-throttled", "detail": "busy"}),
+                Some("Wed, 23 Dec 2099 16:00:05 GMT"),
+                Some(MAX_RETRY_AFTER_SECS),
+            ),
         ] {
             let st = axum::http::StatusCode::from_u16(status).unwrap();
             let app = Router::new().route(
@@ -1193,6 +1204,15 @@ mod tests {
     #[tokio::test]
     async fn jeveration_non_throttle_refusals_ignore_retry_after() {
         use axum::response::IntoResponse;
+
+        // A past HTTP-date parses as an immediate retry (0 s), not an error.
+        let past = chrono::DateTime::parse_from_rfc2822("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_str(&past.to_rfc2822()).unwrap(),
+        );
+        assert_eq!(retry_after_secs(&headers), Some(0));
 
         for (status, body, code) in [
             (

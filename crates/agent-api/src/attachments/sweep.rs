@@ -17,26 +17,37 @@
 //! runner uploads generated attachments with it, and `X-Visibility: user` rows are visible only to that licence
 //! subject), then the tenant's standalone stored licence for rows uploaded through it. A 404 from one credential does
 //! not prove the artifact is gone; the delete succeeds when the service answers 2xx or every credential answers 404.
+//!
 //! Credential acquisition is fail-closed: ANY mint failure (including `MintError::Refused`: 4xx codes such as 408/429
 //! or `no_app_licence`/`app_not_in_bundle` do not prove the tenant never held a bundle bearer), an unreadable stored
 //! licence, or a stored licence that was cleared while a replacement is being issued (a re-issue / re-mint window:
 //! the tenant previously held one, so a stored-licence-owned artifact may still exist) leaves the credential set
 //! incomplete and keeps the tombstone/intent pending (unless a 2xx delete proves removal), because a 404 or empty
-//! answer from the remaining credentials is not proof. A stored licence cleared (or a stale stored token left by
-//! offboard) for a tenant that can never be minted again (`StoredLicence::ClearedPermanent`: archived, the terminal
-//! tenant status, or the platform-owned tenant that holds none by design) is a definitive absence: the stale token
-//! is never presented, the remaining minted-bearer credential is the complete view, and an absence-only answer
-//! settles the row instead of retrying forever. The tombstone is dropped on success and kept with
-//! `attempts` + `last_error_at` on failure (back-off 30 s *
-//! 2^attempts, at most 1 h; the due list and the updates are definer functions, the credentials come from the tenant's
-//! own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|failed}` and the gauge
-//! `agent_attachment_tombstones_pending`.
+//! answer from the remaining credentials is not proof.
+//!
+//! **Archived tenants (the terminal status, 0032 `tenants_guard`).** An archived tenant can never mint or repair its
+//! stored licence. A stored token still present on an archived tenant (offboard archives first and parks/revokes
+//! after commit, leaving `licence_token_encrypted` populated) is still presented after the minted bearer: while
+//! revoke is only parked it may still delete with 2xx, and a 404 proves absence for its subject. When it is
+//! permanently refused (401/403), or when the archived tenant has no stored token left at all
+//! (`StoredLicence::ClearedPermanent`), the owner credential is permanently gone: an absence-only answer settles the
+//! row **terminally as retained** rather than deleted, because the blob may still exist at artifact_service and no
+//! credential can ever delete it. The row is dropped like a settled one so it never retries; telemetry records the
+//! honest outcome (`outcome=retained` metrics, `retained` result counts, one structured warning per terminal settle
+//! with reason `owner_credential_permanently_gone`). Active and suspended tenants keep the fail-closed retry on
+//! 401/403 and the re-issue-window protection (`StoredLicence::Cleared`).
+//!
+//! The tombstone is dropped on success/retained settlement and kept with `attempts` + `last_error_at` on failure
+//! (back-off 30 s * 2^attempts, at most 1 h; the due list and the updates are definer functions, the credentials come
+//! from the tenant's own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|retained|failed}`,
+//! `agent_attachment_intents_total{outcome=resolved|retained|failed}` and the gauges
+//! `agent_attachment_tombstones_pending` / `agent_attachment_intents_pending`.
 use std::time::Duration;
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::artifacts::{ArtifactsClient, DeleteOutcome, Licence, StoredLicence};
+use super::artifacts::{ArtifactsClient, DeleteOutcome, Licence, LookupOutcome, StoredLicence};
 use crate::state::AppState;
 use crate::tenants::app_licence::App;
 
@@ -57,7 +68,11 @@ pub async fn sweep(db: &PgPool) -> Result<i32, sqlx::Error> {
 /// What one tombstone pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tombstones {
+    /// 2xx removal, or an absence-only 404 settle whose credential set was a complete owner view.
     pub deleted: u32,
+    /// Terminal settles without proof of removal: the archived tenant's stored-licence owner credential is
+    /// permanently gone, so the blob may remain at artifact_service and the row was dropped to stop retrying.
+    pub retained: u32,
     pub failed: u32,
 }
 
@@ -75,24 +90,43 @@ pub async fn process_tombstones(st: &AppState) -> Result<Tombstones, sqlx::Error
         if creds.licences.is_empty() {
             tracing::warn!(%tenant, "attachment_delete_without_licence");
         }
-        if delete_artifact(&client, &creds, artifact).await {
-            sqlx::query("SELECT agent_attachment_tombstone_done($1, $2)")
-                .bind(tenant)
-                .bind(artifact)
-                .execute(&st.db)
-                .await?;
-            out.deleted += 1;
-            metrics::counter!("agent_attachment_tombstones_total", "outcome" => "deleted")
-                .increment(1);
-        } else {
-            sqlx::query("SELECT agent_attachment_tombstone_failed($1, $2)")
-                .bind(tenant)
-                .bind(artifact)
-                .execute(&st.db)
-                .await?;
-            out.failed += 1;
-            metrics::counter!("agent_attachment_tombstones_total", "outcome" => "failed")
-                .increment(1);
+        match delete_artifact(&client, &creds, artifact).await {
+            Settle::Deleted => {
+                sqlx::query("SELECT agent_attachment_tombstone_done($1, $2)")
+                    .bind(tenant)
+                    .bind(artifact)
+                    .execute(&st.db)
+                    .await?;
+                out.deleted += 1;
+                metrics::counter!("agent_attachment_tombstones_total", "outcome" => "deleted")
+                    .increment(1);
+            }
+            Settle::Retained => {
+                sqlx::query("SELECT agent_attachment_tombstone_done($1, $2)")
+                    .bind(tenant)
+                    .bind(artifact)
+                    .execute(&st.db)
+                    .await?;
+                out.retained += 1;
+                metrics::counter!("agent_attachment_tombstones_total", "outcome" => "retained")
+                    .increment(1);
+                tracing::warn!(
+                    %tenant,
+                    artifact = %artifact,
+                    reason = "owner_credential_permanently_gone",
+                    "attachment_tombstone_retained"
+                );
+            }
+            Settle::Pending => {
+                sqlx::query("SELECT agent_attachment_tombstone_failed($1, $2)")
+                    .bind(tenant)
+                    .bind(artifact)
+                    .execute(&st.db)
+                    .await?;
+                out.failed += 1;
+                metrics::counter!("agent_attachment_tombstones_total", "outcome" => "failed")
+                    .increment(1);
+            }
         }
     }
     let pending: i64 = sqlx::query_scalar("SELECT agent_attachment_tombstones_pending()")
@@ -105,8 +139,11 @@ pub async fn process_tombstones(st: &AppState) -> Result<Tombstones, sqlx::Error
 /// What one upload-intent pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Intents {
-    /// Intents settled: their artifacts (if any) deleted, or closed meanwhile by the upload itself.
+    /// Intents resolved: their artifacts (if any) deleted, or closed meanwhile by the upload itself.
     pub resolved: u32,
+    /// Terminal settles without proof of removal: the archived tenant's stored-licence owner credential is
+    /// permanently gone, so the intent was dropped to stop retrying.
+    pub retained: u32,
     pub failed: u32,
 }
 
@@ -132,23 +169,43 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
             // the upload finished and closed its intent between the list and the claim
             continue;
         }
-        if resolve_intent(st, &client, tenant, att).await {
-            sqlx::query("SELECT agent_attachment_intent_done($1, $2)")
-                .bind(tenant)
-                .bind(att)
-                .execute(&st.db)
-                .await?;
-            out.resolved += 1;
-            metrics::counter!("agent_attachment_intents_total", "outcome" => "resolved")
-                .increment(1);
-        } else {
-            sqlx::query("SELECT agent_attachment_intent_failed($1, $2)")
-                .bind(tenant)
-                .bind(att)
-                .execute(&st.db)
-                .await?;
-            out.failed += 1;
-            metrics::counter!("agent_attachment_intents_total", "outcome" => "failed").increment(1);
+        match resolve_intent(st, &client, tenant, att).await {
+            Settle::Deleted => {
+                sqlx::query("SELECT agent_attachment_intent_done($1, $2)")
+                    .bind(tenant)
+                    .bind(att)
+                    .execute(&st.db)
+                    .await?;
+                out.resolved += 1;
+                metrics::counter!("agent_attachment_intents_total", "outcome" => "resolved")
+                    .increment(1);
+            }
+            Settle::Retained => {
+                sqlx::query("SELECT agent_attachment_intent_done($1, $2)")
+                    .bind(tenant)
+                    .bind(att)
+                    .execute(&st.db)
+                    .await?;
+                out.retained += 1;
+                metrics::counter!("agent_attachment_intents_total", "outcome" => "retained")
+                    .increment(1);
+                tracing::warn!(
+                    %tenant,
+                    attachment = %att,
+                    reason = "owner_credential_permanently_gone",
+                    "attachment_intent_retained"
+                );
+            }
+            Settle::Pending => {
+                sqlx::query("SELECT agent_attachment_intent_failed($1, $2)")
+                    .bind(tenant)
+                    .bind(att)
+                    .execute(&st.db)
+                    .await?;
+                out.failed += 1;
+                metrics::counter!("agent_attachment_intents_total", "outcome" => "failed")
+                    .increment(1);
+            }
         }
     }
     let pending: i64 = sqlx::query_scalar("SELECT agent_attachment_intents_pending()")
@@ -158,20 +215,50 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
     Ok(out)
 }
 
-/// The tenant credentials one sweep operation may present, in order: the minted `App::Agent` bearer (the runner's
-/// upload credential, whose licence subject owns `X-Visibility: user` rows), then the standalone stored licence (rows
-/// uploaded through the store's `put`).
+/// Which credential a sweep call presents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialKind {
+    /// The minted `App::Agent` bearer (the runner's own upload credential).
+    Bearer,
+    /// The tenant's standalone stored licence (rows uploaded through the store's `put`).
+    Stored,
+}
+
+/// One credential the sweep may present, in order.
+struct SweepCredential {
+    kind: CredentialKind,
+    licence: Licence,
+}
+
+/// The tenant credentials one sweep operation may present, in order: the minted `App::Agent` bearer, then the
+/// standalone stored licence.
 struct SweepCredentials {
-    licences: Vec<Licence>,
+    licences: Vec<SweepCredential>,
     /// False when a credential that could own an artifact could not be obtained: ANY mint failure (`Refused` included
     /// — its 4xx codes include retryable 408/429 and bundle states that do not prove the tenant never held a bundle
     /// bearer), a stored-licence read/decrypt failure, or a stored licence cleared in a re-issue/re-mint window
     /// (`StoredLicence::Cleared`: the licence subject is stable across a re-issue, so its rows may still exist until
     /// the replacement is stored). An absence answer from the obtained credentials cannot prove an artifact gone;
-    /// only a 2xx delete does. A definitive absence (the tenant never held a stored licence, or
-    /// `StoredLicence::ClearedPermanent`: the tenant is archived or platform-owned and can never mint one) leaves
-    /// this true so the remaining credential is a complete view.
+    /// only a 2xx delete does. A definitive absence (the tenant never held a stored licence, or an archived tenant's
+    /// `StoredLicence::ClearedPermanent`) leaves this true so the remaining credential is a complete view.
     complete: bool,
+    /// The tenant is archived (the terminal status): a 401/403 from its stored credential is permanent, and an
+    /// absence-only settle is terminal-retained rather than deleted.
+    archived: bool,
+    /// The stored-licence owner credential is already permanently gone (`ClearedPermanent`).
+    owner_gone: bool,
+}
+
+/// Which settlement an artifact delete or intent resolve reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settle {
+    /// 2xx removal, or a complete absence-only answer with a usable (or never-held) owner credential.
+    Deleted,
+    /// Terminal settle without proof of removal: the archived tenant's stored-licence owner credential is
+    /// permanently gone, so the blob may remain and no credential can ever delete it.
+    Retained,
+    /// Retry later with the same back-off.
+    Pending,
 }
 
 /// Obtain the tenant's sweep credentials. No token is ever logged.
@@ -184,94 +271,141 @@ async fn sweep_credentials(
     let mut complete = true;
     match st.bundle_minter.mint(tenant, App::Agent).await {
         Ok(minted) => {
-            licences.push(Licence::from_token(
-                tenant,
-                minted.token.expose().to_owned(),
-            ));
+            licences.push(SweepCredential {
+                kind: CredentialKind::Bearer,
+                licence: Licence::from_token(tenant, minted.token.expose().to_owned()),
+            });
         }
         Err(error) => {
             // No mint failure proves the tenant never held a bundle bearer: 4xx Refused includes retryable 408/429
             // and bundle/provisioning states. Keep the set incomplete so only a 2xx delete can settle.
             complete = false;
-            tracing::warn!(%tenant, error = ?error, "attachment_sweep_bearer_unavailable");
+            tracing::debug!(%tenant, error = ?error, "attachment_sweep_bearer_unavailable");
         }
     }
-    match client.stored_licence_of(tenant).await {
-        Ok(StoredLicence::Present(lic)) => licences.push(lic),
-        Ok(StoredLicence::Absent) => {}
-        Ok(StoredLicence::Cleared) => {
-            complete = false;
-            tracing::warn!(%tenant, "attachment_sweep_stored_licence_in_transition");
-        }
-        Ok(StoredLicence::ClearedPermanent) => {
-            // The tenant can never mint a stored licence again (archived or platform-owned), so no stored-licence
-            // credential can own or delete an artifact and any token still stored is stale (never presented): the
-            // obtained bearer is the complete view. A non-2xx or unavailable bearer still keeps the tombstone/intent
-            // pending.
-            tracing::warn!(%tenant, "attachment_sweep_stored_licence_permanently_cleared");
-        }
-        Ok(StoredLicence::Unreadable) => {
-            complete = false;
-            tracing::warn!(%tenant, "attachment_sweep_stored_licence_unreadable");
-        }
+    let (stored, archived) = match client.stored_licence_state(tenant).await {
+        Ok(pair) => pair,
         Err(e) => {
             complete = false;
             tracing::warn!(%tenant, error = %e, "attachment_sweep_licence_read_failed");
+            (StoredLicence::Absent, false)
+        }
+    };
+    let mut owner_gone = false;
+    match stored {
+        StoredLicence::Present(lic) => licences.push(SweepCredential {
+            kind: CredentialKind::Stored,
+            licence: lic,
+        }),
+        StoredLicence::Absent => {}
+        StoredLicence::Cleared => {
+            complete = false;
+            tracing::debug!(%tenant, "attachment_sweep_stored_licence_in_transition");
+        }
+        StoredLicence::ClearedPermanent => {
+            // The archived tenant has no stored token left and can never mint one: no stored-licence credential can
+            // ever exist, so the obtained bearer is the complete view. Settlement logs once when it terminates.
+            owner_gone = true;
+        }
+        StoredLicence::Unreadable => {
+            complete = false;
+            tracing::debug!(%tenant, "attachment_sweep_stored_licence_unreadable");
         }
     }
-    SweepCredentials { licences, complete }
+    SweepCredentials {
+        licences,
+        complete,
+        archived,
+        owner_gone,
+    }
 }
 
 /// Delete `artifact` with the obtained credentials in order. A 2xx proves removal and settles immediately; otherwise
-/// the tombstone can settle only when at least one credential was obtained, the credential set was complete, and every
-/// obtained credential answered 404 (a 404 from one subject does not prove another subject's row is gone). A non-404
-/// failure or a missing credential keeps the deletion pending for retry.
+/// the tombstone can settle only when the credential set was complete and every obtained credential answered 404 (a
+/// 404 from one subject does not prove another subject's row is gone). On an archived tenant a 401/403 from the
+/// stored credential is permanent: the owner credential is gone, so a 404-only answer settles terminal-retained. Any
+/// other failure or a missing credential keeps the deletion pending for retry.
 async fn delete_artifact(
     client: &ArtifactsClient,
     creds: &SweepCredentials,
     artifact: Uuid,
-) -> bool {
+) -> Settle {
     if creds.licences.is_empty() {
-        return false;
+        return Settle::Pending;
     }
-    let mut all_not_found = true;
-    for lic in &creds.licences {
-        match client.delete_outcome(lic, artifact).await {
-            Ok(DeleteOutcome::Deleted) => return true,
+    let mut failed = false;
+    let mut owner_gone = creds.owner_gone;
+    for cred in &creds.licences {
+        match client.delete_outcome(&cred.licence, artifact).await {
+            Ok(DeleteOutcome::Deleted) => return Settle::Deleted,
             Ok(DeleteOutcome::NotFound) => {}
-            Err(_) => all_not_found = false,
+            Ok(DeleteOutcome::Refused) if cred.kind == CredentialKind::Stored && creds.archived => {
+                owner_gone = true;
+            }
+            Ok(DeleteOutcome::Refused) | Err(_) => failed = true,
         }
     }
-    all_not_found && creds.complete
+    if failed || !creds.complete {
+        return Settle::Pending;
+    }
+    if owner_gone {
+        Settle::Retained
+    } else {
+        Settle::Deleted
+    }
 }
 
 /// Delete every artifact tagged for attachment `att` of `tenant`, trying each obtained credential and deleting with
 /// the one that found it. A 2xx delete proves removal and settles even when another credential could not be obtained;
-/// an absence-only answer settles only when the credential set was complete and every lookup/delete succeeded. Any
-/// error keeps the intent pending for retry.
-async fn resolve_intent(st: &AppState, client: &ArtifactsClient, tenant: Uuid, att: Uuid) -> bool {
+/// an absence-only answer settles only when the credential set was complete and every lookup/delete succeeded. On an
+/// archived tenant a 401/403 from the stored credential is permanent and settles absence as terminal-retained. Any
+/// other error keeps the intent pending for retry.
+async fn resolve_intent(
+    st: &AppState,
+    client: &ArtifactsClient,
+    tenant: Uuid,
+    att: Uuid,
+) -> Settle {
     let creds = sweep_credentials(st, client, tenant).await;
     if creds.licences.is_empty() {
         tracing::warn!(%tenant, attachment = %att, "attachment_intent_without_licence");
-        return false;
+        return Settle::Pending;
     }
     let mut failed = false;
     let mut removed = false;
-    for lic in &creds.licences {
-        match client.find_by_attachment(lic, att).await {
+    let mut owner_gone = creds.owner_gone;
+    for cred in &creds.licences {
+        let stored_refused = cred.kind == CredentialKind::Stored && creds.archived;
+        match client.find_by_attachment_outcome(&cred.licence, att).await {
             Err(_) => failed = true,
-            Ok(found) => {
+            Ok(LookupOutcome::Refused) if stored_refused => owner_gone = true,
+            Ok(LookupOutcome::Refused) => failed = true,
+            Ok(LookupOutcome::Found(found)) => {
                 for artifact in found {
-                    match client.delete_outcome(lic, artifact).await {
+                    match client.delete_outcome(&cred.licence, artifact).await {
                         Ok(DeleteOutcome::Deleted) => removed = true,
                         Ok(DeleteOutcome::NotFound) => {}
-                        Err(_) => failed = true,
+                        Ok(DeleteOutcome::Refused) if stored_refused => owner_gone = true,
+                        Ok(DeleteOutcome::Refused) | Err(_) => failed = true,
                     }
                 }
             }
         }
     }
-    !failed && (creds.complete || removed)
+    if failed {
+        return Settle::Pending;
+    }
+    if removed {
+        return Settle::Deleted;
+    }
+    if !creds.complete {
+        return Settle::Pending;
+    }
+    if owner_gone {
+        Settle::Retained
+    } else {
+        Settle::Deleted
+    }
 }
 
 /// The sweep, then the tombstones it (and every other deletion) left.
@@ -304,9 +438,10 @@ pub fn spawn_tombstones(st: AppState) -> tokio::task::JoinHandle<()> {
         loop {
             t.tick().await;
             match process_tombstones(&st).await {
-                Ok(o) if o.deleted + o.failed > 0 => {
+                Ok(o) if o.deleted + o.retained + o.failed > 0 => {
                     tracing::info!(
                         deleted = o.deleted,
+                        retained = o.retained,
                         failed = o.failed,
                         "attachment_tombstones"
                     )
@@ -315,9 +450,10 @@ pub fn spawn_tombstones(st: AppState) -> tokio::task::JoinHandle<()> {
                 Err(e) => tracing::warn!(error = %e, "attachment_tombstones_failed"),
             }
             match process_intents(&st).await {
-                Ok(o) if o.resolved + o.failed > 0 => {
+                Ok(o) if o.resolved + o.retained + o.failed > 0 => {
                     tracing::info!(
                         resolved = o.resolved,
+                        retained = o.retained,
                         failed = o.failed,
                         "attachment_upload_intents"
                     )

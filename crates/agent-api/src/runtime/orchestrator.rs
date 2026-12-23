@@ -2403,7 +2403,9 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 let trigger = format!("{} could not get a declared input", r.operation);
                 return self.hand_over(req, plan, "tool_failed", &trigger).await;
             }
-            OpState::Denied | OpState::Error => assistant::tools::refusal(code.unwrap_or("error")),
+            OpState::Denied | OpState::Error => {
+                assistant::tools::refusal_with_retry_after(code.unwrap_or("error"), r.retry_after_s)
+            }
         };
         self.cases
             .record_result(&r.case_id, round, &r.step, &output)

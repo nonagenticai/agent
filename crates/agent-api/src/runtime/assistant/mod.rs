@@ -10,7 +10,8 @@
 //!    for any case; the model's answer is the `assistant` fact).
 //! 3. Each tool call is an `op.call` (`agent_role` `assistant`, initiator `assistant@<consumer>`) through runner steps
 //!    1–11 unchanged — identity level, `confirm_ref` for W/X/P, the 7b per-case cap, `ToolGate`, the route. A
-//!    refused or failed call goes back to the model as `{"error": <outcome_code>}` and is never retried; a name the
+//!    refused or failed call goes back to the model as `{"error": <outcome_code>}` (plus `"retry_after_s"` when the
+//!    refusal carried one) and is never retried; a name the
 //!    loop did not offer is answered `not_entitled` without a call. When every call of the round answered, the
 //!    next round starts.
 //! 4. `unknown_outcome`, the per-case cap and a false postcondition stop the case as handed over (the runner queued

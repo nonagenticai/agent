@@ -137,6 +137,9 @@ pub struct OpOutcome {
     /// X ops: whether the `verify_read` confirmed the write.
     pub verified: Option<bool>,
     pub latency_ms: u64,
+    /// The upstream's `Retry-After` (seconds), when a retryable refusal asked for a delay (e.g. `image_throttled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 impl OpOutcome {
@@ -151,7 +154,14 @@ impl OpOutcome {
             template: None,
             verified: None,
             latency_ms: 0,
+            retry_after_s: None,
         }
+    }
+
+    /// Attach the upstream's `Retry-After` seconds (when it sent one).
+    pub fn with_retry_after(mut self, retry_after_s: Option<u64>) -> Self {
+        self.retry_after_s = retry_after_s;
+        self
     }
 
     fn not_handled() -> Self {
@@ -404,7 +414,7 @@ fn from_api(e: &ApiError) -> OpOutcome {
         ApiError::Internal(_) => "internal error".to_owned(),
         other => scrub_detail(&other.to_string(), &[]),
     };
-    OpOutcome::error(e.code(), detail)
+    OpOutcome::error(e.code(), detail).with_retry_after(e.retry_after_s())
 }
 
 /// A detail with the credential's values and every `key: value` secret line removed.
