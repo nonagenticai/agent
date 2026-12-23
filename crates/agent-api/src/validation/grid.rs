@@ -234,7 +234,7 @@ async fn run_leased(
     let result = match grade_in_chunks(st, &ctx, id, owner, &questions).await {
         // the lease was lost mid-run: its new holder owns the row, write nothing
         Ok(None) => return Ok(GridOutcome::HeldElsewhere),
-        Ok(Some(graded)) => Ok(graded),
+        Ok(Some(counts)) => grade_result(counts, questions.len()),
         Err(e) => Err(e),
     };
     let (status, code): (&str, Option<String>) = match &result {
@@ -250,7 +250,7 @@ async fn run_leased(
     .bind(&code)
     .execute(&mut *tx)
     .await?;
-    let graded = result.as_ref().copied().unwrap_or(0);
+    let graded = result.as_ref().map(|c| c.graded).unwrap_or(0);
     audit::record(
         &mut tx,
         &actor(&g.by),
@@ -270,7 +270,7 @@ async fn run_leased(
     result.map(|_| GridOutcome::Ran)
 }
 
-/// Grade and store [`CHUNK`] questions at a time, bumping `done` and renewing the lease; returns the graded count,
+/// Grade and store [`CHUNK`] questions at a time, bumping `done` and renewing the lease; returns the run's counts,
 /// or `None` when the lease was lost (another owner holds the run: stop).
 async fn grade_in_chunks(
     st: &AppState,
@@ -278,12 +278,12 @@ async fn grade_in_chunks(
     id: Uuid,
     owner: &str,
     questions: &[super::judge::Question],
-) -> ApiResult<Option<usize>> {
+) -> ApiResult<Option<cuts::RunCounts>> {
     let (answerer, judge) = cuts::upstreams(st, ctx).await?;
-    let mut graded = 0usize;
+    let mut counts = cuts::RunCounts::default();
     let mut done = 0usize;
     for chunk in questions.chunks(CHUNK) {
-        let counts = cuts::run_cut(
+        let c = cuts::run_cut(
             st,
             ctx,
             chunk,
@@ -292,7 +292,13 @@ async fn grade_in_chunks(
             Limits::grid(),
         )
         .await?;
-        graded += counts.graded;
+        counts.total += chunk.len();
+        counts.graded += c.graded;
+        counts.failed += c.failed;
+        counts.not_reached += c.not_reached;
+        if counts.first_error.is_none() {
+            counts.first_error = c.first_error;
+        }
         done += chunk.len();
         let mut tx = begin_job(&st.db, ctx.tenant, ctx.job.id).await?;
         sqlx::query("UPDATE validation_grid_run SET done = $2 WHERE id = $1")
@@ -311,7 +317,40 @@ async fn grade_in_chunks(
             return Ok(None);
         }
     }
-    Ok(Some(graded))
+    Ok(Some(counts))
+}
+
+/// A run that ended without grading a single question is `failed`, never `done`: `done` with zero graded reads as a
+/// clean grid while every row silently kept `pending`. The code is the first answer failure's code (shape-checked
+/// against the column constraint) or `not_graded`; a run that graded at least one question is `done`.
+fn grade_result(counts: cuts::RunCounts, questions: usize) -> ApiResult<cuts::RunCounts> {
+    if questions > 0 && counts.graded == 0 {
+        return Err(ApiError::Unavailable(
+            failure_code(counts.first_error),
+            format!(
+                "No validation question could be graded ({} failed, {} not reached).",
+                counts.failed, counts.not_reached
+            ),
+            None,
+        ));
+    }
+    Ok(counts)
+}
+
+/// The answer failure's code when it fits `validation_grid_run.error_code` (`^[a-z][a-z0-9_]{1,60}$`), else
+/// `not_graded`.
+fn failure_code(code: Option<&'static str>) -> &'static str {
+    match code {
+        Some(c)
+            if (2..=61).contains(&c.len())
+                && c.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                && c.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
+        {
+            c
+        }
+        _ => "not_graded",
+    }
 }
 
 /// Boot and sweep: continue every `queued` / `running` grid run no live lease holds (never creates one), as this

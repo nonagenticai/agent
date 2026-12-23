@@ -155,9 +155,10 @@ struct CaseloadQuery {
     env: Option<String>,
 }
 
-/// A case someone still holds: not closed, or closed with an alert (an unknown outcome a person must check).
-const ACTIVE: &str =
-    "(status NOT IN ('resolved', 'not_eligible', 'cancelled_offboard') OR alert IS NOT NULL)";
+/// A case someone still holds: not closed (a terminal `failed` case is closed too — `close_case` refuses it), or
+/// closed with an alert (an unknown outcome a person must check).
+const ACTIVE: &str = "(status NOT IN ('resolved', 'not_eligible', 'failed', 'cancelled_offboard') \
+                       OR alert IS NOT NULL)";
 
 /// `GET /api/jobs/{job}/caseload?env=` — `Caseload` (web `types/runtime.ts`).
 async fn caseload(

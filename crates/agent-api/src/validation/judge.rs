@@ -496,8 +496,9 @@ fn filter_language(
 
 /// Merge every kind's hits into one answer. Hits from all kinds are ranked by [`hit_score`] (highest first),
 /// deduplicated by `(text, citation)`, and the first [`TOP_HITS`] form the response and its `cited` list; lower
-/// hits are neither quoted nor cited. If no kind returned a hit and at least one failed, the last failure's code is
-/// the error; if some kinds failed but others returned hits, the hits still answer.
+/// hits are neither quoted nor cited. If any kind's search failed, the last failure's code is the error: an answer
+/// built from only the kinds that happened to succeed can cite the wrong source for the question and must not be
+/// graded (the live runtime answers strictly the same way — one failed kind fails the knowledge answer).
 fn compose_answer(
     searched: Vec<Result<LeafSetAnswer, &'static str>>,
 ) -> Result<Answer, &'static str> {
@@ -532,14 +533,14 @@ fn compose_answer(
             Err(code) => failed = Some(code),
         }
     }
+    if let Some(code) = failed {
+        return Err(code);
+    }
     if hits.is_empty() {
-        return match failed {
-            Some(code) => Err(code),
-            None => Ok(Answer {
-                response: String::new(),
-                cited: Vec::new(),
-            }),
-        };
+        return Ok(Answer {
+            response: String::new(),
+            cited: Vec::new(),
+        });
     }
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut top: Vec<Candidate> = Vec::new();
@@ -1368,11 +1369,13 @@ mod tests {
     }
 
     #[test]
-    fn partial_failure_still_answers_and_all_failure_is_an_error() {
+    fn any_failed_kind_fails_the_answer() {
         let web = hit(1, "Returns take 30 days.", "Returns policy", 0.9);
-        let ok = compose_answer(vec![Err("rate_limited"), leaf_answer(vec![web])]).unwrap();
-        assert!(ok.response.contains("Returns take 30 days."));
-        assert_eq!(ok.cited, ["Returns policy"]);
+        // a partial answer over the kinds that succeeded can cite the wrong source: never answer with it
+        assert_eq!(
+            compose_answer(vec![Err("rate_limited"), leaf_answer(vec![web])]).unwrap_err(),
+            "rate_limited"
+        );
         assert_eq!(
             compose_answer(vec![Err("rate_limited"), Err("unavailable")]).unwrap_err(),
             "unavailable"

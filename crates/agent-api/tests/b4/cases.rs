@@ -323,6 +323,40 @@ async fn caseload_counts_and_fleet() {
 }
 
 #[tokio::test]
+async fn failed_case_without_an_alert_is_not_on_the_caseload() {
+    let c = conv::setup().await;
+    cases(&c, 2).await;
+    // a failed case is a terminal outcome (close refuses it): it is not a case someone still holds
+    sqlx::query("UPDATE agent_case SET status = 'failed' WHERE case_id = 'CS-1'")
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let (s, l) = c.get("/api/jobs/j1/caseload", "u-obs").await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+    let ids: Vec<&str> = l["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["case_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["CS-2"], "only the open case stays active: {l}");
+    // closed with an alert it stays: an unknown outcome a person must check
+    sqlx::query("UPDATE agent_case SET alert = 'unknown_outcome' WHERE case_id = 'CS-1'")
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let (_, l) = c.get("/api/jobs/j1/caseload", "u-obs").await;
+    let mut ids: Vec<&str> = l["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["case_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["CS-1", "CS-2"], "{l}");
+}
+
+#[tokio::test]
 async fn b8_signals_count_production_cases() {
     use agent_api::cases::signals;
     use agent_api::design::JobRef;
