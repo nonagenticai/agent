@@ -8,9 +8,9 @@
 //!   page (strata's cursor). 422 `invalid_status`; 404 `store_not_found`; an unbound store answers an empty page.
 //! - `GET /api/knowledge/ingest-jobs/{id}` (member) → `IngestJob`; another tenant's job is strata's 404 `not_found`.
 //! - `POST …/{id}/retry` (knowledge_manager) → `IngestJob`. 409 `slot_not_configured` (with `slot`) when a failed
-//!   step's canonical service is not configured in `tenant_service_endpoint` (BYO has no deployment-default
-//!   fallback: legacy provider_slot rows reset to default are not migrated). A failed api / datatable job is
-//!   re-run as a new source run (T8: strata keeps no credentials;
+//!   step's canonical service has no complete `tenant_service_endpoint` row and strata last reported the slot
+//!   `unconfigured` (a slot with no observation is the deployment default, which strata resolves). A failed api /
+//!   datatable job is re-run as a new source run (T8: strata keeps no credentials;
 //!   409 `source_gone`, `run_in_progress`, `resubmit_refused`) and answers the new job. Otherwise strata's retry, 409
 //!   `conflict` for any job but a failed one.
 //! - `POST …/{id}/cancel` (knowledge_manager) → `IngestJob` (`cancelled` / `cancelling`); 409 `conflict` once ended.
@@ -186,8 +186,9 @@ async fn one(
     Ok(Json(view_of(&st, &t, &job).await?))
 }
 
-/// The first slot of a failed step of `job` whose canonical service is missing or incomplete in the tenant's
-/// `tenant_service_endpoint` registry.
+/// The first slot of a failed step of `job` that is empty: no complete tenant `tenant_service_endpoint` row and
+/// strata last reported the slot `unconfigured` (an absent, `default` or `tenant` observation is the deployment
+/// default, which strata resolves).
 async fn empty_slot(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Option<String>> {
     let mut slots: Vec<String> = job
         .get("steps")
@@ -206,20 +207,28 @@ async fn empty_slot(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Opti
     }
     let mut tx = t.begin(&st.db).await?;
     let rows = crate::services::rows(&mut tx, t.tenant).await?;
+    let observed_rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT slot, observed ->> 'source' FROM tenant_service_slot_state WHERE tenant_id = $1",
+    )
+    .bind(t.tenant)
+    .fetch_all(&mut *tx)
+    .await?;
+    let observed: HashMap<String, Option<String>> = observed_rows.into_iter().collect();
     tx.commit().await?;
     Ok(slots.into_iter().find(|slot_name| {
         let Some(slot) = crate::providers::kinds::Slot::parse(slot_name) else {
             return true;
         };
         let key = slot.service_key();
-        !rows.iter().any(|r| {
+        let complete = rows.iter().any(|r| {
             r.service == key
                 && r.destination_url.is_some()
                 && r.model.is_some()
                 && crate::services::spec(key).is_none_or(|s| {
                     !s.required_fields.iter().any(|f| f == "token") || r.token_sealed.is_some()
                 })
-        })
+        });
+        !complete && observed.get(slot_name).and_then(|s| s.as_deref()) == Some("unconfigured")
     }))
 }
 

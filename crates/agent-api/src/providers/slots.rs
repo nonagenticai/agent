@@ -394,9 +394,16 @@ pub fn observed_of(cap: Option<&Value>) -> Value {
 }
 
 /// The value `cap` strata reports for the canonical registration of `slot` (what the reconciler compares against).
+/// A registration whose destination slot sync skips (platform-internal/non-public) is never pushed to strata, so
+/// its expected value is the deployment default and the reconciler reports no drift against it.
 pub fn expected_cap(slot: Slot, row: Option<&EndpointRow>) -> Value {
     match row {
-        Some(r) if r.destination_url.is_some() && r.model.is_some() => {
+        Some(r)
+            if r.destination_url.is_some()
+                && r.model.is_some()
+                && crate::services::slot_sync_skip_reason(r.destination_url.as_deref())
+                    .is_none() =>
+        {
             let kind = kind_for_slot(slot, r.provider.as_deref());
             let dialect = slot.dialect(kind).unwrap_or(kind);
             json!({

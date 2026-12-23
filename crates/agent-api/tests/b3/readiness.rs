@@ -16,6 +16,7 @@ use agent_api::readiness::{
 };
 use agent_api::release::bundle::Requires;
 use axum::http::StatusCode;
+use serde_json::json;
 use uuid::Uuid;
 
 struct W {
@@ -120,6 +121,23 @@ impl W {
         let out = st.readiness.gate(&mut tx, &cx, None).await;
         tx.rollback().await.unwrap();
         out.map_err(|e| e.status_and_code())
+    }
+
+    /// What strata last reported for `slot` (`tenant_service_slot_state.observed`).
+    async fn observe(&self, slot: &str, source: &str) {
+        sqlx::query(
+            "INSERT INTO tenant_service_slot_state (tenant_id, slot, observed_fpr, observed, observed_at) \
+             VALUES ($1, $2, 'none', $3, now()) \
+             ON CONFLICT (tenant_id, slot) DO UPDATE \
+                SET observed = EXCLUDED.observed, observed_fpr = EXCLUDED.observed_fpr, \
+                    observed_at = EXCLUDED.observed_at",
+        )
+        .bind(self.tenant())
+        .bind(slot)
+        .bind(json!({ "source": source }))
+        .execute(&self.e.owner)
+        .await
+        .unwrap();
     }
 
     /// Register a canonical tenant service with a destination and model.
@@ -282,11 +300,14 @@ fn dor(a: &Assessment, key: &str) -> (ReadinessStatus, String) {
 
 // ---- providers ------------------------------------------------------------------------------------------------------
 
-/// BYO tenant-services v1 has no deployment-default fallback: legacy provider_slot rows reset to the default are
-/// not tenant registrations and are not migrated, so a missing canonical service blocks readiness.
+/// A required slot blocks only when strata reported it `unconfigured` and no complete tenant service row exists;
+/// an optional slot (`transcribe`) never blocks even when unconfigured.
 #[tokio::test]
 async fn missing_required_slot_is_blocking_slot_not_deployed() {
     let w = world().await;
+    for slot in ["embed", "ocr", "transcribe"] {
+        w.observe(slot, "unconfigured").await;
+    }
     w.configure("llm_medium", "chat-model").await;
     let slots = [
         "strata_rag.embed",
@@ -349,9 +370,71 @@ async fn configured_services_count_as_deployed() {
     assert_eq!(slots_of(&a), ["strata_rag.ocr"]);
 }
 
+/// With no observation the deployment default is assumed: `default` and `tenant` sources count as deployed too.
+#[tokio::test]
+async fn deployment_default_counts_as_deployed() {
+    let w = world().await;
+    w.observe("embed", "default").await;
+    w.observe("chat", "tenant").await;
+    let slots = ["strata_rag.embed", "strata_rag.chat", "strata_rag.rerank"];
+    let a = w.assess(AreaKey::Providers, ReadOf::Draft, &slots).await;
+    assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
+    assert_eq!(
+        dor(&a, "dor_slots"),
+        (ReadinessStatus::Done, "3 slots deployed".to_string())
+    );
+    // a slot no service holds is never deployed (fail loud, not silently passed)
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.ocr"])
+        .await;
+    assert_eq!(slots_of(&a), ["strata_rag.ocr"]);
+}
+
+/// A tenant service row with a missing destination URL or model is not a deployment; completing it clears the slot
+/// even when strata last reported it `unconfigured`.
+#[tokio::test]
+async fn incomplete_service_row_is_not_deployed() {
+    let w = world().await;
+    w.observe("embed", "unconfigured").await;
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint (tenant_id, service, id, updated_by) \
+         VALUES ($1, 'embedding', $2, 't12')",
+    )
+    .bind(w.tenant())
+    .bind(Uuid::new_v4())
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert_eq!(slots_of(&a), ["strata_rag.embed"]);
+
+    sqlx::query(
+        "UPDATE tenant_service_endpoint SET destination_url = 'https://p.example/v1' \
+          WHERE tenant_id = $1 AND service = 'embedding'",
+    )
+    .bind(w.tenant())
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert_eq!(slots_of(&a), ["strata_rag.embed"]);
+
+    w.configure("embedding", "e-1").await;
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
+}
+
 #[tokio::test]
 async fn platform_owned_tenant_is_not_exempt_from_slot_deployment() {
     let w = world().await;
+    w.observe("embed", "unconfigured").await;
+    w.observe("vision", "unconfigured").await;
     let slots = ["strata_rag.embed", "strata_ingest.vision"];
     let before = w.assess(AreaKey::Providers, ReadOf::Draft, &slots).await;
     assert_eq!(slots_of(&before), slots, "a customer tenant is blocked");
@@ -374,6 +457,7 @@ async fn readiness_reads_pinned_model_set_not_tenant_slot() {
         .await;
     w.generation(root, None).await;
     w.kind("returns", true, Some("kb/policy"), &[]).await;
+    w.observe("embed", "unconfigured").await;
     // the tenant registers an embedding model now, but the job's pinned generation was built on the default
     w.configure("embedding", "e-tenant").await;
     let a = w
@@ -392,6 +476,47 @@ async fn readiness_reads_pinned_model_set_not_tenant_slot() {
         .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
         .await;
     assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
+}
+
+/// A pinned generation whose field for a required slot is null runs the deployment default: the slot is deployed
+/// unless strata last reported it `unconfigured` (an absent observation counts as the deployment default).
+#[tokio::test]
+async fn pinned_generation_default_slot_follows_observed_source() {
+    let w = world().await;
+    let root = w.store("kb", "group", None, None).await;
+    w.store("policy", "leaf", Some(root), Some(Uuid::new_v4()))
+        .await;
+    w.generation(root, None).await;
+    w.kind("returns", true, Some("kb/policy"), &[]).await;
+
+    // no observation yet: the deployment default counts as deployed
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
+
+    // observed default and tenant registrations count as deployed
+    for source in ["default", "tenant"] {
+        w.observe("embed", source).await;
+        let a = w
+            .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+            .await;
+        assert!(a.blocking.is_empty(), "{source}: {:?}", slots_of(&a));
+    }
+
+    // observed unconfigured is missing
+    w.observe("embed", "unconfigured").await;
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert_eq!(slots_of(&a), ["strata_rag.embed"]);
+    assert_eq!(
+        dor(&a, "dor_slots"),
+        (
+            ReadinessStatus::Missing,
+            "Missing: strata_rag.embed".to_string()
+        )
+    );
 }
 
 /// An absent `llm_small` service row is no gap (the tenant simply has no model configured); a row with its token
