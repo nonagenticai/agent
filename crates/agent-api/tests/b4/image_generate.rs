@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_api::conversations::store as conv_store;
+use agent_api::runtime::conditions::{CondOp, Condition};
 use agent_api::runtime::design::DesignCache;
 use agent_api::runtime::domain::{OpCall, OpState, call_id};
 use agent_api::runtime::runner::Runner;
@@ -585,6 +586,46 @@ async fn failed_and_throttled_renders_do_not_consume_the_image_budget() {
     // Successful renders still cap at three per window.
     let res = rn
         .handle(&op_call(&w, "ok-4", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error, "{res:?}");
+    assert_eq!(res.outcome_code.as_deref(), Some("image_rate_limited"));
+    assert!(!res.retryable);
+    assert_eq!(w.artifacts.uploads().len(), 3);
+}
+
+/// A render whose postcondition is false still consumes the budget: step 10b records `state = 'ok'` with
+/// `outcome_code = 'postcondition_failed'` after the attachment, message and transaction commit, so the image was
+/// rendered and stored. Three such calls must cap a fourth, not let a false postcondition bypass the cap.
+#[tokio::test]
+async fn postcondition_failed_renders_still_consume_the_image_budget() {
+    let w = world("image-generate-postcondition-budget", Mode::Ok).await;
+    let (rn, _rx) = runner(&w);
+    let never_holds = |step: &str| Condition {
+        id: "never_holds".into(),
+        fact: format!("steps.{step}.out.attachment"),
+        op: CondOp::Absent,
+        value: None,
+    };
+    for step in ["dc-1", "dc-2", "dc-3"] {
+        let mut call = op_call(&w, step, json!({"prompt": PROMPT}));
+        call.postconditions = vec![never_holds(step)];
+        let res = rn.handle(&call).await.unwrap();
+        assert_eq!(res.state, OpState::Ok, "{step}: {res:?}");
+        assert_eq!(res.outcome_code.as_deref(), Some("postcondition_failed"));
+        assert!(
+            res.output.is_some(),
+            "{step}: the render output is still stored"
+        );
+    }
+    assert_eq!(
+        w.artifacts.uploads().len(),
+        3,
+        "three images were rendered and stored"
+    );
+    // The three rendered-and-stored calls consumed the budget even though each ended postcondition_failed.
+    let res = rn
+        .handle(&op_call(&w, "dc-4", json!({"prompt": PROMPT})))
         .await
         .unwrap();
     assert_eq!(res.state, OpState::Error, "{res:?}");
