@@ -503,6 +503,17 @@ fn only_the_test_server_saturation_503_is_retried() {
             StatusCode::CONFLICT,
             json!({"error": {"code": "job_exists", "message": "x"}}),
         ),
+        // the exact saturation body under another status is still a real failure
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"code": "unavailable",
+                "message": "the database is unavailable; try again shortly"}}),
+        ),
+        (
+            StatusCode::CONFLICT,
+            json!({"error": {"code": "unavailable",
+                "message": "the database is unavailable; try again shortly"}}),
+        ),
         (StatusCode::CREATED, json!({})),
     ];
     for (status, body) in others {
@@ -511,4 +522,103 @@ fn only_the_test_server_saturation_503_is_retried() {
             "{status} {body}"
         );
     }
+}
+
+fn saturation_body() -> Value {
+    json!({"error": {"code": "unavailable",
+        "message": "the database is unavailable; try again shortly"}})
+}
+
+/// [`common::design_contract::retry_db_saturation`]: retries ONLY the saturation refusal, at most 3 attempts with
+/// 5 s then 10 s of backoff, and returns the last response when every attempt is refused.
+#[tokio::test]
+async fn contract_job_retry_is_bounded_with_5s_then_10s_backoff() {
+    let mut attempts = 0u64;
+    let mut sleeps: Vec<u64> = Vec::new();
+    let (status, body) = common::design_contract::retry_db_saturation(
+        || {
+            attempts += 1;
+            let n = attempts;
+            async move {
+                let mut b = saturation_body();
+                b["error"]["attempt"] = json!(n);
+                (StatusCode::SERVICE_UNAVAILABLE, b)
+            }
+        },
+        |secs| {
+            sleeps.push(secs);
+            async {}
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body["error"]["attempt"], 3,
+        "returns the last response: {body}"
+    );
+    assert_eq!(attempts, 3, "3 attempts max");
+    assert_eq!(sleeps, [5, 10], "5 s then 10 s backoff");
+}
+
+/// A refusal that is not the saturation 503 fails at once: no retry, no sleep, returns that response.
+#[tokio::test]
+async fn contract_job_retry_stops_immediately_on_any_other_refusal() {
+    for (status, body) in [
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"code": "internal", "message": "boom"}}),
+        ),
+        (StatusCode::INTERNAL_SERVER_ERROR, saturation_body()),
+        (
+            StatusCode::CONFLICT,
+            json!({"error": {"code": "unavailable",
+                "message": "the database is unavailable; try again shortly"}}),
+        ),
+    ] {
+        let mut attempts = 0u64;
+        let mut sleeps: Vec<u64> = Vec::new();
+        let got = common::design_contract::retry_db_saturation(
+            || {
+                attempts += 1;
+                let body = body.clone();
+                async move { (status, body) }
+            },
+            |secs| {
+                sleeps.push(secs);
+                async {}
+            },
+        )
+        .await;
+        assert_eq!(got, (status, body));
+        assert_eq!(attempts, 1, "no retry on {status}");
+        assert!(sleeps.is_empty(), "no backoff on {status}");
+    }
+}
+
+/// A saturation refusal followed by a success succeeds on attempt 2, after one 5 s backoff.
+#[tokio::test]
+async fn contract_job_retry_succeeds_on_attempt_two() {
+    let mut attempts = 0u64;
+    let mut sleeps: Vec<u64> = Vec::new();
+    let (status, body) = common::design_contract::retry_db_saturation(
+        || {
+            attempts += 1;
+            let n = attempts;
+            async move {
+                if n == 2 {
+                    (StatusCode::CREATED, json!({"key": "j1"}))
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, saturation_body())
+                }
+            }
+        },
+        |secs| {
+            sleeps.push(secs);
+            async {}
+        },
+    )
+    .await;
+    assert_eq!((status, body), (StatusCode::CREATED, json!({"key": "j1"})));
+    assert_eq!(attempts, 2);
+    assert_eq!(sleeps, [5]);
 }
