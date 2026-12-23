@@ -800,7 +800,7 @@ pub fn validate_write(
         for f in &spec.required_any_of {
             let provided = match f.as_str() {
                 "destination_url" => destination.is_some(),
-                "token" => supplied_token.is_some() || clear_token,
+                "token" => supplied_token.is_some(),
                 "provider" => provider.is_some(),
                 "api_format" => api_format.is_some(),
                 "model" => model.is_some(),
@@ -907,11 +907,11 @@ pub fn validate_write(
             Some(u)
         }
         None => {
-            // strata overrides are optional base/token pairs; a token-only PUT (a token or
-            // clear_token, with no destination_url) uses the deployment URL, so the stored
-            // tenant destination is cleared. Every other service required one above.
+            // strata overrides are optional base/token pairs; a token-only PUT (a token
+            // with no destination_url) uses the deployment URL, so the stored tenant
+            // destination is cleared. Every other service required one above.
             if spec.strata_standard_dependency {
-                if supplied_token.is_some() || clear_token {
+                if supplied_token.is_some() {
                     None
                 } else {
                     existing.and_then(|r| r.destination_url.clone())
@@ -1025,16 +1025,15 @@ pub async fn save_endpoint(
         .is_some_and(|r| r.destination_url.is_some() && row_slot_sync_block_reason(r).is_none());
     sync_slot(c, tenant, &row, token_replaced, had_public_destination).await?;
     if let Some(slot) = slot_for_service(&row.service) {
-        let from = existing.and_then(|r| r.model.as_deref());
-        crate::knowledge::model_changes::on_slot_saved(
-            c,
-            tenant,
-            slot,
-            from,
-            row.model.as_deref(),
-            by,
-        )
-        .await?;
+        let from = existing
+            .filter(|r| row_slot_sync_block_reason(r).is_none())
+            .and_then(|r| r.model.as_deref());
+        let to = if row_slot_sync_block_reason(&row).is_none() {
+            row.model.as_deref()
+        } else {
+            None
+        };
+        crate::knowledge::model_changes::on_slot_saved(c, tenant, slot, from, to, by).await?;
     }
     Ok(row)
 }
@@ -1055,22 +1054,21 @@ pub async fn delete_endpoint(
             .execute(&mut *c)
             .await?;
     if r.rows_affected() > 0 {
+        // Skip only an internal/platform destination that was never pushed. A format-blocked chat
+        // row may hold an older pushed registration (e.g. before the chat dialect check), so its
+        // deletion always queues the removal.
         let skipped = existing
             .as_ref()
-            .is_some_and(|r| row_slot_sync_block_reason(r).is_some());
+            .is_some_and(|r| slot_sync_skip_reason(r.destination_url.as_deref()).is_some());
         if !skipped {
             sync_slot_removed(c, tenant, service).await?;
         }
         if let Some(slot) = slot_for_service(service) {
-            crate::knowledge::model_changes::on_slot_saved(
-                c,
-                tenant,
-                slot,
-                existing.as_ref().and_then(|r| r.model.as_deref()),
-                None,
-                by,
-            )
-            .await?;
+            let from = existing
+                .as_ref()
+                .filter(|r| row_slot_sync_block_reason(r).is_none())
+                .and_then(|r| r.model.as_deref());
+            crate::knowledge::model_changes::on_slot_saved(c, tenant, slot, from, None, by).await?;
         }
     }
     let _ = keyring;

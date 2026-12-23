@@ -1910,7 +1910,7 @@ async fn strata_token_only_put_clears_url() {
     assert_eq!(plane.base_url(), fake.rag_url.trim_end_matches('/'));
     assert_eq!(plane.bearer(), Some("t4"));
 
-    // clear_token with no destination clears the URL too.
+    // clear_token alone does not satisfy required_any_of (destination_url or token).
     let (s, b) = call(
         &e,
         "PUT",
@@ -1919,9 +1919,23 @@ async fn strata_token_only_put_clears_url() {
         json!({"clear_token": true}),
     )
     .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["code"], "missing_required_field", "{b}");
+    let (s, b) = common::send(
+        &e.app,
+        common::get("/api/services/strata_rag", Some(&admin)),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert!(b["destination_url"].is_null(), "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+
+    // DELETE removes the override and falls back to the standard dependency.
+    let (s, b) = call(&e, "DELETE", "/api/services/strata_rag", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "standard_dependency", "{b}");
     assert_eq!(b["token_present"], false, "{b}");
+    assert!(b["destination_url"].is_null(), "{b}");
 }
 
 #[tokio::test]
@@ -3748,4 +3762,88 @@ async fn non_openai_chat_format_slot_is_not_synced_as_openai() {
         "{}",
         pending[0]
     );
+}
+
+#[tokio::test]
+async fn delete_format_blocked_chat_row_queues_slot_removal() {
+    let (e, tenant, admin, _observer) = world().await;
+    common::services::put(
+        &e,
+        tenant,
+        "llm_medium",
+        Some("acme"),
+        "anthropic_messages",
+        "https://provider.example/v1",
+        "m",
+        "slot-secret",
+    )
+    .await;
+    // A registration pushed before the chat-dialect check left a tenant baseline in strata.
+    sqlx::query(
+        "INSERT INTO tenant_service_slot_state \
+            (tenant_id, slot, pushed_version, pushed_fpr, pushed_at, observed_fpr, observed, observed_at) \
+         VALUES ($1, 'chat', 1, 'pushedfpr0000000', now(), 'pushedfpr0000000', \
+                 jsonb_build_object('source', 'tenant', 'model', 'm'), now())",
+    )
+    .bind(tenant)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    let (s, b) = call(&e, "DELETE", "/api/services/llm_medium", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put' \
+            AND status = 'pending' \
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let entry = &payload["slots"][0];
+    assert_eq!(entry["slot"], "chat", "{entry}");
+    assert_eq!(entry["configured"], false, "{entry}");
+    assert!(entry["base_url"].is_null(), "{entry}");
+}
+
+#[tokio::test]
+async fn tenant_models_treats_blocked_slot_rows_as_default() {
+    use agent_api::providers::kinds::Slot;
+
+    let (e, tenant, _admin, _observer) = world().await;
+    common::services::put(
+        &e,
+        tenant,
+        "llm_medium",
+        Some("acme"),
+        "anthropic_messages",
+        "https://provider.example/v1",
+        "chat-model",
+        "chat-secret",
+    )
+    .await;
+    common::services::put(
+        &e,
+        tenant,
+        "embedding",
+        Some("acme"),
+        "openai_embeddings",
+        "https://api.nonagentic.ai/v1",
+        "embed-model",
+        "embed-secret",
+    )
+    .await;
+
+    let mut conn = e.owner.acquire().await.unwrap();
+    let (models, refs) = agent_api::knowledge::generations::tenant_models(&mut conn, tenant)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(models.get(Slot::Chat), None);
+    assert_eq!(models.get(Slot::Embed), None);
+    assert_eq!(refs["chat"], json!({"source": "default"}));
+    assert_eq!(refs["embed"], json!({"source": "default"}));
 }
