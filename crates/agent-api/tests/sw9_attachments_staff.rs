@@ -7,11 +7,12 @@ use crate::common;
 
 use std::io::Cursor;
 
+use agent_api::attachments::artifacts::{ArtifactsClient, DeleteOutcome, Licence};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use common::artifacts_fake::Mode;
 use common::conv::{self, Ctx, code};
-use common::{insert_tenant, insert_user, person};
+use common::{insert_tenant, insert_user, minter, person};
 use http_body_util::BodyExt;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use serde_json::{Value, json};
@@ -949,13 +950,45 @@ async fn age_intents(c: &Ctx, age: &str) {
 
 /// What a process that died right after the upload leaves: the committed intent and the tagged artifact, no row.
 async fn crashed_upload(c: &Ctx) -> (Uuid, Uuid) {
-    use agent_api::attachments::artifacts::ArtifactsClient;
     let accepted = agent_api::attachments::validate::accept(&pdf("", &[]), "a.pdf").unwrap();
     let client = ArtifactsClient::for_state(&c.e.state);
     let lic = client.licence_of(c.t).await.unwrap().unwrap();
     let att = Uuid::new_v4();
     client.open_intent(c.t, att).await.unwrap();
     let artifact = client.upload(&lic, att, &accepted).await.unwrap();
+    (att, artifact)
+}
+
+/// The tenant's minted `App::Agent` bearer (the runner's upload credential, with its own licence subject), granted
+/// on both the bundle minter and artifact_service.
+const SWEEP_AGENT_TOKEN: &str = "agent-bundle-token-sw9-sweep";
+const SWEEP_AGENT_SUBJECT: &str = "subject-agent-bundle-sw9";
+
+async fn bundle_licence(c: &Ctx) -> Licence {
+    minter::grant_shared(c.t, "agent", SWEEP_AGENT_TOKEN);
+    c.artifacts
+        .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
+    agent_api::conveyor::artifacts_licence(&c.e.state, c.t)
+        .await
+        .unwrap()
+}
+
+/// Upload `att` with `lic` (for the bundle bearer: `X-Visibility: user` under the minted subject).
+async fn upload_on(c: &Ctx, lic: &Licence, att: Uuid) -> Uuid {
+    let accepted = agent_api::attachments::validate::accept(&pdf("", &[]), "a.pdf").unwrap();
+    ArtifactsClient::for_state(&c.e.state)
+        .upload(lic, att, &accepted)
+        .await
+        .unwrap()
+}
+
+/// What a process that died right after a runner upload leaves: the committed intent and the `X-Visibility: user`
+/// artifact stored on the minted `App::Agent` bundle bearer.
+async fn crashed_upload_on_bundle(c: &Ctx, bundle: &Licence) -> (Uuid, Uuid) {
+    let att = Uuid::new_v4();
+    let client = ArtifactsClient::for_state(&c.e.state);
+    client.open_intent(c.t, att).await.unwrap();
+    let artifact = upload_on(c, bundle, att).await;
     (att, artifact)
 }
 
@@ -1152,5 +1185,218 @@ async fn a_normal_put_leaves_no_intent_and_a_failed_one_leaves_none_either() {
         .unwrap();
     assert_eq!((o.resolved, o.failed), (1, 0));
     assert!(!c.artifacts.holds(meta2.artifact_id) && c.artifacts.holds(meta.artifact_id));
+    assert!(intents(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_bundle_bearer_intent_is_found_and_deleted_through_the_minted_bearer() {
+    use std::sync::atomic::Ordering;
+    let c = conv::setup().await;
+    let bundle = bundle_licence(&c).await;
+    let (att, artifact) = crashed_upload_on_bundle(&c, &bundle).await;
+    age_intents(&c, "1 hour").await;
+    // The standalone stored licence has another subject: the bundle-uploaded `X-Visibility: user` row is invisible
+    // to it (lookup finds nothing, delete answers 404) and must not settle the intent.
+    let client = ArtifactsClient::for_state(&c.e.state);
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    assert!(
+        client
+            .find_by_attachment(&stored, att)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client.delete_outcome(&stored, artifact).await.unwrap(),
+        DeleteOutcome::NotFound
+    );
+    assert!(c.artifacts.holds(artifact));
+
+    let o = agent_api::attachments::sweep::process_intents(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (1, 0));
+    assert!(
+        !c.artifacts.holds(artifact),
+        "the orphan is deleted through the minted bearer"
+    );
+    assert!(intents(&c).await.is_empty());
+    assert_eq!(c.artifacts.bad_auth.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn tombstone_processing_deletes_a_bundle_bearer_artifact_and_settles_it() {
+    let c = conv::setup().await;
+    let bundle = bundle_licence(&c).await;
+    let artifact = upload_on(&c, &bundle, Uuid::new_v4()).await;
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    // The stored licence alone answers 404 for the bundle-uploaded row: 404 from one credential does not settle it.
+    let client = ArtifactsClient::for_state(&c.e.state);
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    assert_eq!(
+        client.delete_outcome(&stored, artifact).await.unwrap(),
+        DeleteOutcome::NotFound
+    );
+    assert!(c.artifacts.holds(artifact));
+
+    let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(artifact));
+    assert!(tombstones(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_stored_licence_artifacts_still_find_and_delete_through_the_fallback() {
+    let c = conv::setup().await;
+    let bundle = bundle_licence(&c).await;
+    let client = ArtifactsClient::for_state(&c.e.state);
+
+    // Legacy intent: uploaded through the store's `put` on the standalone stored licence.
+    let (att, artifact) = crashed_upload(&c).await;
+    age_intents(&c, "1 hour").await;
+    assert!(
+        client
+            .find_by_attachment(&bundle, att)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client.delete_outcome(&bundle, artifact).await.unwrap(),
+        DeleteOutcome::NotFound
+    );
+    assert!(c.artifacts.holds(artifact));
+    let o = agent_api::attachments::sweep::process_intents(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(artifact));
+    assert!(intents(&c).await.is_empty());
+
+    // Legacy tombstone: the minted bearer answers 404 first; the stored-licence fallback deletes it.
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    let legacy_att = Uuid::new_v4();
+    let legacy_artifact = upload_on(&c, &stored, legacy_att).await;
+    assert!(
+        client
+            .find_by_attachment(&bundle, legacy_att)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client
+            .delete_outcome(&bundle, legacy_artifact)
+            .await
+            .unwrap(),
+        DeleteOutcome::NotFound
+    );
+    assert!(c.artifacts.holds(legacy_artifact));
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(legacy_artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(legacy_artifact));
+    assert!(tombstones(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_delete_of_a_bundle_bearer_artifact_keeps_the_tombstone_pending() {
+    use std::sync::atomic::Ordering;
+    let c = conv::setup().await;
+    let bundle = bundle_licence(&c).await;
+    let artifact = upload_on(&c, &bundle, Uuid::new_v4()).await;
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    c.artifacts.delete_fails.store(true, Ordering::SeqCst);
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (0, 1));
+    let (attempts, errored): (i32, bool) = sqlx::query_as(
+        "SELECT attempts, last_error_at IS NOT NULL FROM conversation_attachment_tombstone",
+    )
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!((attempts, errored), (1, true));
+    assert!(c.artifacts.holds(artifact));
+    assert_eq!(tombstones(&c).await, [artifact]);
+    // Inside the back-off nothing is tried again; after it, with the service back, the tombstone is worked off.
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (0, 0));
+    sqlx::query(
+        "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    c.artifacts.delete_fails.store(false, Ordering::SeqCst);
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(artifact));
+    assert!(tombstones(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_delete_keeps_the_bundle_bearer_intent_pending() {
+    use std::sync::atomic::Ordering;
+    let c = conv::setup().await;
+    let bundle = bundle_licence(&c).await;
+    let (att, artifact) = crashed_upload_on_bundle(&c, &bundle).await;
+    age_intents(&c, "1 hour").await;
+    c.artifacts.delete_fails.store(true, Ordering::SeqCst);
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (0, 1));
+    assert_eq!(intents(&c).await, [att]);
+    assert!(c.artifacts.holds(artifact));
+    // Inside the back-off nothing is tried again; after it, with the service back, the intent resolves.
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (0, 0));
+    sqlx::query(
+        "UPDATE conversation_attachment_upload_intent SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    c.artifacts.delete_fails.store(false, Ordering::SeqCst);
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(artifact));
     assert!(intents(&c).await.is_empty());
 }
