@@ -1388,7 +1388,8 @@ async fn a_web_chat_delivery_reaches_the_customer_through_every_edge_replica() {
         // the id the accepting edge named
         assert!(seen.contains("id: out-"), "{seen}");
     }
-    // a delivered answer carrying retry_after_s keeps the hint through the edge's customer SSE proxy
+    // a directly delivered answer (notify_customer/direct-delivery carrier, not the synchronous webchat turn)
+    // carrying retry_after_s keeps the hint through the edge's customer SSE proxy
     assert!(
         staff::notify_customer(
             &c.e.state,
@@ -2148,9 +2149,10 @@ async fn webchat_message_accept_language_fills_an_absent_session_locale() {
     assert_eq!(stored.as_deref(), Some("de"));
 }
 
-/// Full hop: a stored `reply` case event with `retry_after_s: 5` is read by `RuntimeBackend.reply_retry_after`
-/// into `Outcome::Replied`, returned by core's internal inbound, and relayed by the core-linked edge as the widget
-/// JSON `retry_after_s` plus the HTTP `Retry-After` header.
+/// Hop coverage (the path existed at `ff057585`; this is not a previous-head mutation control): a stored `reply`
+/// case event with `retry_after_s: 5` is read by `RuntimeBackend.reply_retry_after` into `Outcome::Replied`,
+/// returned by core's internal inbound, and relayed by the core-linked edge as the widget JSON `retry_after_s` plus
+/// the HTTP `Retry-After` header.
 #[tokio::test]
 async fn a_stored_reply_retry_after_reaches_core_inbound_and_the_webchat_edge() {
     let c = conv::setup_runtime(redis_env::api_vars("ci-wc-retry-chain").await).await;

@@ -68,8 +68,10 @@ pub const TOMBSTONE_EVERY: Duration = Duration::from_secs(60);
 /// `AUTH_TENANT_PROOF_MODE=enforce` that is 401 `TENANT_PROOF_REQUIRED`, tested by
 /// `test_an_introspection_exception_is_refused_not_500`), so one refusal is not proof of a revoked credential.
 /// Tracked separately from `attempts` in `refusal_attempts` (migration 0304): only consecutive archived stored-token
-/// refusals increment it; any non-refusal failure resets it to 0. With the existing backoff (30 s × 2^attempts)
-/// five consecutive refusals span about 15 minutes before the fifth settles retained.
+/// refusals increment it; any non-refusal failure resets it to 0. `attempts` still increments on every pending settle
+/// (refusal or other failure) and still drives the due backoff (30 s × 2^attempts, capped at 1 h): five consecutive
+/// refusals from a fresh row span about 15 minutes (30 s × 2^1…2^4) before the fifth settles retained; after prior
+/// non-refusal failures the same five refusals take longer because `attempts` starts higher.
 pub const ARCHIVED_REFUSALS_BEFORE_RETAINED: i32 = 5;
 
 /// Delete the swept rows: how many.

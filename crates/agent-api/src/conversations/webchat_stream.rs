@@ -154,7 +154,10 @@ pub async fn published(
 
 /// [`published`] for a staff reply that carries files (SW-9): the frame gains `attachments` (refs only; the widget
 /// fetches the bytes through the edge). A reply of only files (no text) is still published. `retry_after_s`, when
-/// present on a delivered answer, rides the customer frame so the widget backs off for the requested interval.
+/// present on a directly delivered answer (e.g. `answer_sweeper` → `staff::notify_customer`), rides the customer
+/// frame so the widget backs off for the requested interval. The synchronous webchat turn reply is returned by the
+/// edge's HTTP JSON/header (core-linked) or in-process JSON/header/SSE `done` frame instead; it does not publish a
+/// customer SSE frame.
 #[allow(clippy::too_many_arguments)]
 pub async fn published_with_attachments(
     st: &AppState,

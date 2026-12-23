@@ -208,8 +208,10 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
     assert!(by_id("m_3").get("name").is_none(), "{seen}");
 }
 
-/// A delivered answer carrying `retry_after_s` (e.g. the stuck-accept sweeper answering a throttled image turn)
-/// carries the hint on the customer webchat SSE frame's data.
+/// Direct-delivery carrier test: an answer delivered through `answer_sweeper::deliver_answer` →
+/// `staff::notify_customer` → `webchat_stream::published` carrying `retry_after_s` puts the hint on the customer
+/// webchat SSE frame data (and the edge proxy relays it). This is not the synchronous webchat turn reply path, which
+/// returns the hint in HTTP JSON/`Retry-After` (core-linked) or in-process JSON/header/SSE `done` frame.
 #[tokio::test]
 async fn a_delivered_answer_carries_retry_after_to_the_customer_stream() {
     let c = conv::setup().await;
