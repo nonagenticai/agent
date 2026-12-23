@@ -961,16 +961,18 @@ fn gate(st: &EdgeState, headers: &HeaderMap) -> Option<Response> {
 
 /// Decode an `/internal/*` body into its typed request: 413 `payload_too_large` above [`MAX_INTERNAL_BYTES`],
 /// 400 `invalid_body` when it is not that JSON shape.
-fn internal_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+fn internal_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Box<Response>> {
     if body.len() > MAX_INTERNAL_BYTES {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            axum::Json(json!({"error": {"code": "payload_too_large"}})),
-        )
-            .into_response());
+        return Err(Box::new(
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(json!({"error": {"code": "payload_too_large"}})),
+            )
+                .into_response(),
+        ));
     }
     serde_json::from_slice::<T>(body)
-        .map_err(|_| seam_error(StatusCode::BAD_REQUEST, "invalid_body"))
+        .map_err(|_| Box::new(seam_error(StatusCode::BAD_REQUEST, "invalid_body")))
 }
 
 /// `POST /internal/deliver`: one message to a customer conversation (a staff reply, a handover notice, a CSAT ask).
@@ -980,7 +982,7 @@ async fn deliver(State(st): State<EdgeState>, headers: HeaderMap, body: Bytes) -
     }
     let mut req = match internal_body::<DeliverReq>(&body) {
         Ok(req) => req,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let refs = std::mem::take(&mut req.message.attachments);
     let msg = match req.message.kind {
@@ -1104,7 +1106,7 @@ async fn worker_note(State(st): State<EdgeState>, headers: HeaderMap, body: Byte
     }
     let req = match internal_body::<WorkerNoteReq>(&body) {
         Ok(req) => req,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let kind = ChannelKind::Helpdesk;
     let binding = st
@@ -1180,7 +1182,7 @@ async fn notify_workers(State(st): State<EdgeState>, headers: HeaderMap, body: B
     }
     let req = match internal_body::<NotifyWorkersReq>(&body) {
         Ok(req) => req,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let mut results = Vec::with_capacity(req.targets.len());
     for t in &req.targets {
