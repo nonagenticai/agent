@@ -249,7 +249,7 @@ async fn client_for(
     let (http, _url) = crate::services::pinned_client(&base, timeout)
         .await
         .map_err(|e| refused(e.code()))?;
-    let effective_tenant = r.provider_id.is_none() && r.effective_tenant.is_some();
+    let effective_tenant = r.effective_tenant.is_some();
     Ok(Some(LlmPassthrough {
         http,
         url: base,

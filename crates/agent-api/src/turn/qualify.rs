@@ -363,8 +363,10 @@ pub struct Model {
     funding: String,
     /// The API format of the tenant service endpoint (`openai_chat`, `anthropic_messages`, ...).
     pub api_format: String,
-    /// The tenant the platform model bills (`X-Effective-Tenant-Id`); `None` for a tenant's own provider.
+    /// The tenant the router bills (`X-Effective-Tenant-Id`); `None` for a tenant's own third-party provider.
     effective_tenant: Option<Uuid>,
+    /// The `X-Actor-Id` sent with [`router_identity_headers`](crate::providers::llm::router_identity_headers).
+    actor: Option<Uuid>,
     /// Set only when `token` is the tenant's own minted bundle token ([`ResolvedLlm::tenant_licence`]) and the model
     /// was built with state ([`model`]): how a 401 re-mints it.
     renew: Option<Renewal>,
@@ -429,6 +431,7 @@ pub async fn model_in(
         funding: r.funding.to_string(),
         api_format: r.api_format,
         effective_tenant: r.effective_tenant,
+        actor: r.actor,
         renew: None,
     }))
 }
@@ -629,10 +632,9 @@ async fn send(
             call = crate::services::formats::apply_auth(call, &m.api_format, Some(token));
         }
         if let Some(t) = m.effective_tenant {
-            call = call.header(
-                crate::providers::llm::EFFECTIVE_TENANT_HEADER,
-                t.to_string(),
-            );
+            for (k, v) in crate::providers::llm::router_identity_headers(t, m.actor) {
+                call = call.header(k, v);
+            }
         }
         crate::observability::upstream_http("llm", "qualify".into(), call.send()).await
     })

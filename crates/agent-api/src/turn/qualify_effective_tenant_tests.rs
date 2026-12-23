@@ -47,6 +47,7 @@ fn model_at(url: &str, provider_id: &str, funding: &str, effective_tenant: Optio
         funding: funding.into(),
         api_format: "openai_chat".into(),
         effective_tenant,
+        actor: None,
         renew: None,
     }
 }
@@ -148,4 +149,34 @@ async fn model_builds_a_keyed_byo_service_model_without_router_identity() {
     assert_eq!(usage.model, "m");
     assert_eq!(usage.funding, "tenant_byo");
     assert_eq!(*seen.lock().unwrap(), [[None, None, None]]);
+}
+
+// Guards the inference-router project attribution: a tenant-billed call carries the whole router identity
+// (X-App-Id, X-Project-Id, X-Actor-Id) beside X-Effective-Tenant-Id, not only the tenant header.
+#[tokio::test]
+async fn extract_carries_the_router_identity_when_billed_to_a_tenant() {
+    let (url, seen) = identity_upstream().await;
+    let tenant = Uuid::new_v4();
+    let actor = Uuid::new_v4();
+    let m = Model {
+        http: reqwest::Client::new(),
+        url,
+        token: "tok".into(),
+        model: "m".into(),
+        provider_id: "llm_small".into(),
+        funding: "tenant_byo".into(),
+        api_format: "openai_chat".into(),
+        effective_tenant: Some(tenant),
+        actor: Some(actor),
+        renew: None,
+    };
+    let _ = call(&m).await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [[
+            Some("agent".to_string()),
+            Some(crate::providers::llm::tenant_level_project_id(tenant).to_string()),
+            Some(actor.to_string()),
+        ]]
+    );
 }

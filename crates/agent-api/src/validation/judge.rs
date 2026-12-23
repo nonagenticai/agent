@@ -924,6 +924,8 @@ pub struct OpenAiJudge {
     funding: &'static str,
     local_gpu: bool,
     api_format: String,
+    effective_tenant: Option<Uuid>,
+    actor: Option<Uuid>,
 }
 
 impl OpenAiJudge {
@@ -956,6 +958,8 @@ impl OpenAiJudge {
             funding: r.funding,
             local_gpu: r.funding == "local_gpu",
             api_format,
+            effective_tenant: r.effective_tenant,
+            actor: r.actor,
         })
     }
 
@@ -982,8 +986,13 @@ impl OpenAiJudge {
         let sent = tokio::time::timeout_at(
             deadline,
             llm::send_with_transient_retry(|| {
-                let req = self.http.post(&self.url).json(body);
-                let req = crate::services::formats::apply_auth(req, &self.api_format, token);
+                let mut req = self.http.post(&self.url).json(body);
+                req = crate::services::formats::apply_auth(req, &self.api_format, token);
+                if let Some(t) = self.effective_tenant {
+                    for (k, v) in llm::router_identity_headers(t, self.actor) {
+                        req = req.header(k, v);
+                    }
+                }
                 req.send()
             }),
         )
