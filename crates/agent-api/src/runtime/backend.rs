@@ -53,13 +53,14 @@ use crate::state::AppState;
 use crate::turn::{self, AuthorRole, Inbound};
 
 /// How long a channel request waits for the runtime's reply by default: under the edge's own bound on `inbound`
-/// (`INBOUND_TIMEOUT` 120 s). Runtime configuration `RUNTIME_REPLY_WAIT_S` overrides it (a whole number of seconds,
-/// clamped to `1..INBOUND_TIMEOUT` so it always fires before the transport bound).
-pub const REPLY_WAIT: Duration = Duration::from_secs(100);
+/// (`INBOUND_TIMEOUT` 240 s) and the gateway's 300 s `/api/webchat/` route timeout. Sized for a slow model answer
+/// (measured 90-117 s for the product question, 2026-12-23). Runtime configuration `RUNTIME_REPLY_WAIT_S` overrides
+/// it (a whole number of seconds, clamped to `1..INBOUND_TIMEOUT` so it always fires before the transport bound).
+pub const REPLY_WAIT: Duration = Duration::from_secs(180);
 const _: () = assert!(REPLY_WAIT.as_secs() < crate::channels::core::INBOUND_TIMEOUT.as_secs());
 
 /// `RUNTIME_REPLY_WAIT_S` as a bounded duration: parse failure uses [`REPLY_WAIT`]; the result is clamped to
-/// `1..INBOUND_TIMEOUT` (the core inbound bound, 120 s). The effective wait is read once per process.
+/// `1..INBOUND_TIMEOUT` (the core inbound bound, 240 s). The effective wait is read once per process.
 pub fn reply_wait() -> Duration {
     static WAIT: OnceLock<Duration> = OnceLock::new();
     *WAIT.get_or_init(|| reply_wait_from(|k| std::env::var(k).ok()))
@@ -1019,6 +1020,12 @@ mod tests {
 
     #[test]
     fn reply_wait_defaults_and_clamps_below_the_inbound_bound() {
+        assert_eq!(REPLY_WAIT, Duration::from_secs(180));
+        assert_eq!(
+            crate::channels::core::INBOUND_TIMEOUT,
+            Duration::from_secs(240)
+        );
+        assert!(REPLY_WAIT < crate::channels::core::INBOUND_TIMEOUT);
         assert_eq!(reply_wait_from(|_| None), REPLY_WAIT);
         assert_eq!(
             reply_wait_from(|k| (k == "RUNTIME_REPLY_WAIT_S").then(|| "60".into())),
