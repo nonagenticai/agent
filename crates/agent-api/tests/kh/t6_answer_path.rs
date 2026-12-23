@@ -117,6 +117,7 @@ async fn fx(test: &str, live: bool, served: bool) -> Fx {
     e.state.webhooks = Some(webhooks.clone());
     e.app = agent_api::router(e.state.clone());
     insert_tenant(&e.owner, t, "Alpha").await;
+    crate::common::services::seed_strata_services(&e.owner, t).await;
     // B7 gate 2 fails closed: Alpha runs turns, so it holds a fresh active licence verdict
     crate::common::licence_active(&e.owner, t).await;
     insert_user(&e.owner, "u-member", t, "tenant_user").await;

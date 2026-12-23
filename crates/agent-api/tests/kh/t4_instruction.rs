@@ -689,6 +689,7 @@ async fn cut(db: &PgPool, family: &str) -> i32 {
 async fn job_from(e: &TestEnv, version: i32) -> ContractJob {
     let t = Uuid::new_v4();
     insert_tenant(&e.owner, t, &format!("KH T4 {t}")).await;
+    crate::common::services::seed_strata_services(&e.owner, t).await;
     let mut r = req(
         "POST",
         "/api/jobs",
