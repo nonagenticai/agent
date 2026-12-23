@@ -155,6 +155,7 @@ async fn a_rearmed_write_records_the_retrys_route() {
         object_change: None,
         instance_id: None,
         template: None,
+        retry_after_s: None,
     };
 
     let mut tx = scoped(&fx).await;

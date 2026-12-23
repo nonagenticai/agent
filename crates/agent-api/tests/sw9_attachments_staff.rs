@@ -2420,7 +2420,7 @@ async fn active_intent_deleted_by_the_bearer_settles_despite_a_stale_stored_toke
     c.artifacts
         .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
     let bundle = bundle_licence(&c).await;
-    let (att, artifact) = crashed_upload_on_bundle(&c, &bundle).await;
+    let (_att, artifact) = crashed_upload_on_bundle(&c, &bundle).await;
     age_intents(&c, "1 hour").await;
     let stale =
         c.e.state
