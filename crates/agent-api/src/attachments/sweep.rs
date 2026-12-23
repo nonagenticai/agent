@@ -446,12 +446,17 @@ async fn resolve_intent(
         }
     }
     // A partial failure never drops the intent while any artifact could remain: every reachable lookup must have
-    // succeeded and every found artifact delete must have succeeded (2xx/404).
-    if failed || !creds.complete {
+    // succeeded and every found artifact delete must have succeeded (2xx/404). A confirmed 2xx delete proves removal
+    // even when a credential could not be obtained (e.g. a legacy tenant with no bundle mint, stored-licence only);
+    // an incomplete credential set only blocks an absence-only settle.
+    if failed {
         return Settle::Pending;
     }
     if removed {
         return Settle::Deleted;
+    }
+    if !creds.complete {
+        return Settle::Pending;
     }
     if archived_refused {
         if refusal_attempts.saturating_add(1) >= ARCHIVED_REFUSALS_BEFORE_RETAINED {

@@ -2460,6 +2460,84 @@ async fn active_intent_with_a_stale_stored_token_stays_pending_until_recovery() 
     assert!(intents(&c).await.is_empty());
 }
 
+/// A tenant with no bundle-minter grant (a stored-licence-only legacy tenant whose `App::Agent` mint is refused/
+/// unavailable) still settles a confirmed 2xx delete: the incomplete credential set only blocks absence-only settles.
+#[tokio::test]
+async fn stored_licence_only_tenant_without_a_minted_bearer_settles_a_confirmed_delete() {
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    // No `m.grant(c.t, "agent", ...)`: the minted bearer is unavailable, so the sweep holds only the stored licence.
+    let (_att, artifact) = crashed_upload(&c).await;
+    age_intents(&c, "1 hour").await;
+    let o = agent_api::attachments::sweep::process_intents(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.resolved, o.retained, o.failed),
+        (1, 0, 0),
+        "a confirmed stored-credential 2xx delete settles even with an incomplete credential set"
+    );
+    assert!(!c.artifacts.holds(artifact));
+    assert!(intents(&c).await.is_empty());
+    assert_eq!(
+        c.artifacts.delete_attempts(),
+        vec![(artifact, stored_subject())],
+        "only the stored licence was reachable and it deleted the artifact 2xx"
+    );
+}
+
+/// With the same refused mint, an ACTIVE tenant's stale stored token is a reachable refusal: the intent stays
+/// pending (fail-closed) and only resolves once the stored credential recovers and deletes 2xx.
+#[tokio::test]
+async fn active_stale_stored_token_with_mint_unavailable_keeps_pending_until_recovery() {
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    let (att, artifact) = crashed_upload(&c).await;
+    age_intents(&c, "1 hour").await;
+    let stale =
+        c.e.state
+            .identity
+            .cipher
+            .seal(c.t, "revoked-stored-licence-token")
+            .unwrap();
+    sqlx::query("UPDATE tenants SET licence_token_encrypted = $2 WHERE id = $1")
+        .bind(c.t)
+        .bind(stale)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.resolved, o.retained, o.failed),
+        (0, 0, 1),
+        "a reachable stored-token refusal keeps the intent pending even with no minted bearer"
+    );
+    assert_eq!(intents(&c).await, [att]);
+    assert!(c.artifacts.holds(artifact));
+    // recovery: the stored token is accepted again and deletes 2xx
+    c.artifacts
+        .allow(c.t, "revoked-stored-licence-token", &stored_subject());
+    sqlx::query(
+        "UPDATE conversation_attachment_upload_intent SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.resolved, o.retained, o.failed),
+        (1, 0, 0),
+        "the recovered stored credential deletes 2xx and settles"
+    );
+    assert!(!c.artifacts.holds(artifact));
+    assert!(intents(&c).await.is_empty());
+}
+
 /// Prior non-refusal failures (bearer 5xx) count toward lifetime `attempts`, never toward the consecutive
 /// archived-refusal streak: after two such failures one archived 401 stays pending (not immediately Retained).
 #[tokio::test]
