@@ -57,6 +57,12 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(600);
 pub const TOMBSTONE_BATCH: i32 = 50;
 /// How often the tombstone worker runs. Short: a deleted conversation's files should not linger.
 pub const TOMBSTONE_EVERY: Duration = Duration::from_secs(60);
+/// Consecutive 401/403 refusals from an archived tenant's stored credential before the owner credential is treated
+/// as permanently gone (terminal retained). artifact_service answers 401 during a transient licence-introspection
+/// outage (`_authorization_licence` classifies an introspection failure as inactive; under
+/// `AUTH_TENANT_PROOF_MODE=enforce` that is 401 `TENANT_PROOF_REQUIRED`, tested by
+/// `test_an_introspection_exception_is_refused_not_500`), so one refusal is not proof of a revoked credential.
+pub const ARCHIVED_REFUSALS_BEFORE_RETAINED: i32 = 3;
 
 /// Delete the swept rows: how many.
 pub async fn sweep(db: &PgPool) -> Result<i32, sqlx::Error> {
@@ -78,19 +84,20 @@ pub struct Tombstones {
 
 /// Work the due tombstones: delete each artifact at artifact_service and settle its tombstone.
 pub async fn process_tombstones(st: &AppState) -> Result<Tombstones, sqlx::Error> {
-    let due: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT tenant_id, artifact_id FROM agent_attachment_tombstones_due($1)")
-            .bind(TOMBSTONE_BATCH)
-            .fetch_all(&st.db)
-            .await?;
+    let due: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(
+        "SELECT tenant_id, artifact_id, attempts FROM agent_attachment_tombstones_due($1)",
+    )
+    .bind(TOMBSTONE_BATCH)
+    .fetch_all(&st.db)
+    .await?;
     let client = ArtifactsClient::for_state(st);
     let mut out = Tombstones::default();
-    for (tenant, artifact) in due {
+    for (tenant, artifact, attempts) in due {
         let creds = sweep_credentials(st, &client, tenant).await;
         if creds.licences.is_empty() {
-            tracing::warn!(%tenant, "attachment_delete_without_licence");
+            tracing::debug!(%tenant, "attachment_delete_without_licence");
         }
-        match delete_artifact(&client, &creds, artifact).await {
+        match delete_artifact(&client, &creds, artifact, attempts).await {
             Settle::Deleted => {
                 sqlx::query("SELECT agent_attachment_tombstone_done($1, $2)")
                     .bind(tenant)
@@ -152,14 +159,15 @@ pub struct Intents {
 /// `att:<attachment id>` at artifact_service and deleted (none found = done), and the intent is dropped. A failure
 /// keeps the intent with `attempts` + `last_error_at` (same back-off as the tombstones).
 pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
-    let due: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT tenant_id, attachment_id FROM agent_attachment_intents_due($1)")
-            .bind(TOMBSTONE_BATCH)
-            .fetch_all(&st.db)
-            .await?;
+    let due: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(
+        "SELECT tenant_id, attachment_id, attempts FROM agent_attachment_intents_due($1)",
+    )
+    .bind(TOMBSTONE_BATCH)
+    .fetch_all(&st.db)
+    .await?;
     let client = ArtifactsClient::for_state(st);
     let mut out = Intents::default();
-    for (tenant, att) in due {
+    for (tenant, att, attempts) in due {
         let claimed: bool = sqlx::query_scalar("SELECT agent_attachment_intent_claim($1, $2)")
             .bind(tenant)
             .bind(att)
@@ -169,7 +177,7 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
             // the upload finished and closed its intent between the list and the claim
             continue;
         }
-        match resolve_intent(st, &client, tenant, att).await {
+        match resolve_intent(st, &client, tenant, att, attempts).await {
             Settle::Deleted => {
                 sqlx::query("SELECT agent_attachment_intent_done($1, $2)")
                     .bind(tenant)
@@ -329,18 +337,24 @@ async fn delete_artifact(
     client: &ArtifactsClient,
     creds: &SweepCredentials,
     artifact: Uuid,
+    attempts: i32,
 ) -> Settle {
     if creds.licences.is_empty() {
         return Settle::Pending;
     }
     let mut failed = false;
     let mut owner_gone = creds.owner_gone;
+    let final_refusal = attempts.saturating_add(1) >= ARCHIVED_REFUSALS_BEFORE_RETAINED;
     for cred in &creds.licences {
         match client.delete_outcome(&cred.licence, artifact).await {
             Ok(DeleteOutcome::Deleted) => return Settle::Deleted,
             Ok(DeleteOutcome::NotFound) => {}
             Ok(DeleteOutcome::Refused) if cred.kind == CredentialKind::Stored && creds.archived => {
-                owner_gone = true;
+                if final_refusal {
+                    owner_gone = true;
+                } else {
+                    failed = true;
+                }
             }
             Ok(DeleteOutcome::Refused) | Err(_) => failed = true,
         }
@@ -365,40 +379,53 @@ async fn resolve_intent(
     client: &ArtifactsClient,
     tenant: Uuid,
     att: Uuid,
+    attempts: i32,
 ) -> Settle {
     let creds = sweep_credentials(st, client, tenant).await;
     if creds.licences.is_empty() {
-        tracing::warn!(%tenant, attachment = %att, "attachment_intent_without_licence");
+        tracing::debug!(%tenant, attachment = %att, "attachment_intent_without_licence");
         return Settle::Pending;
     }
     let mut failed = false;
     let mut removed = false;
     let mut owner_gone = creds.owner_gone;
+    let final_refusal = attempts.saturating_add(1) >= ARCHIVED_REFUSALS_BEFORE_RETAINED;
     for cred in &creds.licences {
         let stored_refused = cred.kind == CredentialKind::Stored && creds.archived;
         match client.find_by_attachment_outcome(&cred.licence, att).await {
             Err(_) => failed = true,
-            Ok(LookupOutcome::Refused) if stored_refused => owner_gone = true,
+            Ok(LookupOutcome::Refused) if stored_refused => {
+                if final_refusal {
+                    owner_gone = true;
+                } else {
+                    failed = true;
+                }
+            }
             Ok(LookupOutcome::Refused) => failed = true,
             Ok(LookupOutcome::Found(found)) => {
                 for artifact in found {
                     match client.delete_outcome(&cred.licence, artifact).await {
                         Ok(DeleteOutcome::Deleted) => removed = true,
                         Ok(DeleteOutcome::NotFound) => {}
-                        Ok(DeleteOutcome::Refused) if stored_refused => owner_gone = true,
+                        Ok(DeleteOutcome::Refused) if stored_refused => {
+                            if final_refusal {
+                                owner_gone = true;
+                            } else {
+                                failed = true;
+                            }
+                        }
                         Ok(DeleteOutcome::Refused) | Err(_) => failed = true,
                     }
                 }
             }
         }
     }
-    if failed {
-        return Settle::Pending;
-    }
+    // A confirmed 2xx delete proves removal even when another credential failed (e.g. a stale stored credential on
+    // an active tenant alongside a bearer-owned artifact); fail-closed applies only to absence-only settlements.
     if removed {
         return Settle::Deleted;
     }
-    if !creds.complete {
+    if failed || !creds.complete {
         return Settle::Pending;
     }
     if owner_gone {

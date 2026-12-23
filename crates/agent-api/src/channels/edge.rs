@@ -1319,6 +1319,7 @@ mod tests {
             case_id: "CASE-1".into(),
             text: "hi".into(),
             citations: Vec::new(),
+            retry_after_s: None,
         });
         assert_eq!(
             outbound_of(k, answered),

@@ -236,7 +236,14 @@ impl Interaction {
         if written {
             self.observe_ids(&job, conv, case_id, &reply_msg.text).await;
         }
-        let out = frames(conv, case_id, &reply_msg, trace.as_ref(), csat_asked);
+        let out = frames(
+            conv,
+            case_id,
+            &reply_msg,
+            trace.as_ref(),
+            csat_asked,
+            r.retry_after_s,
+        );
         let relayed = self
             .claim_and_relay(&r.reply_ref(), reply_msg.message_id, &out)
             .await?;
@@ -319,6 +326,9 @@ impl Interaction {
         let mut body = json!({"message_id": s.message_id});
         if let Some(t) = trace {
             body["trace"] = serde_json::to_value(t)?;
+        }
+        if let Some(s) = r.retry_after_s {
+            body["retry_after_s"] = json!(s);
         }
         case_event(tx, job.id, case_id, "reply", body).await?;
         analytics::record_grounding(
@@ -491,6 +501,7 @@ fn frames(
     m: &StoredMsg,
     trace: Option<&ReplyTrace>,
     csat_asked: bool,
+    retry_after_s: Option<u64>,
 ) -> Vec<ChatFrame> {
     let frame = |event: &str, data: Value| ChatFrame {
         conversation_id: conv.to_string(),
@@ -503,6 +514,9 @@ fn frames(
     });
     if let Some(t) = trace {
         data["trace"] = serde_json::to_value(t).unwrap_or(Value::Null);
+    }
+    if let Some(s) = retry_after_s {
+        data["retry_after_s"] = json!(s);
     }
     let mut out = vec![frame("message", data)];
     if csat_asked {

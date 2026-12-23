@@ -105,6 +105,8 @@ pub enum Outcome {
         case_id: Option<String>,
         text: String,
         citations: Vec<serde_json::Value>,
+        /// The reply's `Retry-After` seconds, when the resolved case carried one (e.g. a throttled image turn).
+        retry_after_s: Option<u64>,
     },
     /// The turn queued a handover item (a request gate's handover): a person answers. `eta_minutes` is the reply
     /// ETA from the job's handover policy/business hours when configured.
@@ -339,6 +341,9 @@ impl RuntimeBackend {
                 case_id: first.case_id.clone(),
                 text: first.text.clone(),
                 citations,
+                retry_after_s: self
+                    .reply_retry_after(&mut *tx, scope.job_id, first.message_id)
+                    .await?,
             })
         } else if ownership::silenced(&ownership::read(&mut tx, conversation_id).await?.owner) {
             // SW-1: anyone but the agent owns the conversation; an open item says who answers
@@ -361,6 +366,27 @@ impl RuntimeBackend {
         };
         tx.commit().await?;
         Ok(out)
+    }
+
+    /// The `Retry-After` seconds the interaction daemon stored with reply `message_id`'s `reply` case event, when the
+    /// resolution carried one. Tenant RLS and the job-scoped transaction confine the read.
+    async fn reply_retry_after(
+        &self,
+        c: &mut PgConnection,
+        job_id: Uuid,
+        message_id: Uuid,
+    ) -> ApiResult<Option<u64>> {
+        let raw: Option<i64> = sqlx::query_scalar(
+            "SELECT (body->>'retry_after_s')::bigint FROM case_event \
+              WHERE job_id = $1 AND kind = 'reply' AND body ? 'retry_after_s' \
+                AND body->>'message_id' = $2 \
+              ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(job_id)
+        .bind(message_id.to_string())
+        .fetch_optional(&mut *c)
+        .await?;
+        Ok(raw.and_then(|n| u64::try_from(n).ok()))
     }
 
     /// Queue the stored customer message `message_id` of `conv` (R6's accepted message, or one whose turn never
@@ -588,7 +614,7 @@ pub async fn runtime_ready(st: &AppState, req: &InteractionRequest) -> Result<()
 pub async fn runtime_turn(
     st: &AppState,
     req: &InteractionRequest,
-) -> ApiResult<(String, Vec<serde_json::Value>)> {
+) -> ApiResult<(String, Vec<serde_json::Value>, Option<u64>)> {
     let scope = JobScope {
         tenant: req.tenant,
         job_id: req.job_id,
@@ -684,14 +710,21 @@ pub async fn runtime_turn(
             .await?
         }
     };
-    let (text, citations) = match outcome {
+    let (text, citations, retry_after_s) = match outcome {
         // never "": an empty turn is the can't-help message (PUB-2)
         Outcome::Replied {
-            text, citations, ..
-        } => (crate::runtime::reply::with_floor(&text), citations),
-        Outcome::Queued { .. } | Outcome::StaffControl => (String::new(), Vec::new()),
+            text,
+            citations,
+            retry_after_s,
+            ..
+        } => (
+            crate::runtime::reply::with_floor(&text),
+            citations,
+            retry_after_s,
+        ),
+        Outcome::Queued { .. } | Outcome::StaffControl => (String::new(), Vec::new(), None),
     };
-    Ok((text, citations))
+    Ok((text, citations, retry_after_s))
 }
 
 /// An async request's `callback_url` (read from its delivery row, which intake validated) becomes the conversation's
@@ -936,17 +969,19 @@ pub fn runtime_stream(
 ) -> BoxStream<'static, Result<BackendEvent, BackendError>> {
     stream::once(async move {
         let events = match runtime_turn(&st, &req).await {
-            Ok((text, citations)) if text.is_empty() => {
+            Ok((text, citations, retry_after_s)) if text.is_empty() => {
                 vec![Ok(BackendEvent::Done {
                     usage: None,
                     citations,
+                    retry_after_s,
                 })]
             }
-            Ok((text, citations)) => vec![
+            Ok((text, citations, retry_after_s)) => vec![
                 Ok(BackendEvent::Delta(text)),
                 Ok(BackendEvent::Done {
                     usage: None,
                     citations,
+                    retry_after_s,
                 }),
             ],
             Err(e) => vec![Err(backend_error(e))],

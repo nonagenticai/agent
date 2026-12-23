@@ -11,15 +11,21 @@ use std::time::Duration;
 
 use agent_api::conversations::store as conv_store;
 use agent_api::runtime::conditions::{CondOp, Condition};
-use agent_api::runtime::design::DesignCache;
-use agent_api::runtime::domain::{OpCall, OpState, call_id};
+use agent_api::runtime::design::{DesignCache, RuntimeDesign};
+use agent_api::runtime::domain::{
+    CaseOutcome, OpCall, OpState, Phase, ProcedureRef, QualifiedRequest, REQUEST_QUALIFIED,
+    REQUEST_RESOLVED, Resolution, Step, call_id,
+};
+use agent_api::runtime::interaction::{ChatFrame, Delivery, Interaction};
+use agent_api::runtime::orchestrator::{Orchestrator, ProcedureSource};
 use agent_api::runtime::runner::Runner;
-use agent_api::runtime::{Env, Scope};
+use agent_api::runtime::{Env, Envelope, Scope};
 use axum::extract::{Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use futures_util::StreamExt;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -428,11 +434,11 @@ async fn image_generate_stores_an_attachment_and_returns_metadata_only() {
     );
 }
 
-/// The real runner path preserves the conveyor's `Retry-After` on the user-facing outcome: a 503
-/// `action-upstream-throttled` with `Retry-After: 5` reaches `OpResult.retry_after_s` (and its `op.result` wire);
-/// the same refusal without the header leaves the field absent.
+/// The real runner path preserves the conveyor's `Retry-After` on the runner `OpResult` (and its `op.result` wire):
+/// a 503 `action-upstream-throttled` with `Retry-After: 5` reaches `OpResult.retry_after_s`; the same refusal
+/// without the header leaves the field absent.
 #[tokio::test]
-async fn a_throttled_host_preserves_retry_after_on_the_user_facing_outcome() {
+async fn a_throttled_host_preserves_retry_after_on_the_runner_op_result() {
     let w = world("image-generate-retry-after", Mode::ThrottledRetryAfter).await;
     let (rn, _rx) = runner(&w);
     let res = rn
@@ -459,6 +465,128 @@ async fn a_throttled_host_preserves_retry_after_on_the_user_facing_outcome() {
         wire2.get("retry_after_s").is_none(),
         "no Retry-After header leaves the field absent: {wire2}"
     );
+}
+
+/// A one-phase procedure running the real `image.generate` built-in through the real orchestrator → runner path.
+struct ImageProcedure;
+
+impl ProcedureSource for ImageProcedure {
+    fn plan(
+        &self,
+        _design: &RuntimeDesign,
+        _req: &QualifiedRequest,
+    ) -> Option<(Option<ProcedureRef>, Vec<Phase>)> {
+        Some((
+            None,
+            vec![Phase {
+                steps: vec![Step::op(
+                    "draw",
+                    "image.generate",
+                    None,
+                    json!({"prompt": PROMPT}),
+                )],
+            }],
+        ))
+    }
+}
+
+/// End-to-end through the real runner, orchestrator and interaction daemon: a throttled image.generate
+/// (`503 action-upstream-throttled` + `Retry-After: 5`, mock conveyor) carries `retry_after_s: 5` in the published
+/// `request.resolved` resolution, the stored `reply` case event, and the webchat `message` frame payload.
+#[tokio::test]
+async fn a_throttled_image_turn_carries_retry_after_to_resolution_and_webchat_frame() {
+    let w = world("image-generate-retry-after-e2e", Mode::ThrottledRetryAfter).await;
+    let scope = Scope::new(w.tenant, w.job_key.clone(), Env::Test).unwrap();
+    let bus = w.root.scoped(&scope);
+    let mut ps = bus.client().get_async_pubsub().await.unwrap();
+    ps.subscribe(bus.streams.chat()).await.unwrap();
+    let mut chat = ps.into_on_message();
+
+    let (rn, _rx) = runner(&w);
+    let orch = Orchestrator::new(
+        bus.clone(),
+        w.rt.clone(),
+        w.e.state.design.clone(),
+        Arc::new(DesignCache::default()),
+        ImageProcedure,
+    )
+    .unwrap()
+    .with_consumer("image-e2e-orchestrator")
+    .with_consume(r::fast());
+
+    let req: QualifiedRequest = serde_json::from_value(json!({
+        "case_id": "CS-1",
+        "conversation_id": w.conv,
+        "area": "order-support",
+        "context_space": "retail:order-support:returns",
+        "request_type": "return",
+        "slots": {},
+        "customer_id": "C-1",
+        "identity_level": 0,
+        "message_id": w.msg,
+    }))
+    .unwrap();
+    orch.on_qualified(
+        Envelope::new(&req.topic(REQUEST_QUALIFIED), "drain", &req.case_id, &req).unwrap(),
+    )
+    .await
+    .unwrap();
+    let op_calls = r::wait_entries(&bus, &bus.streams.op(), 1, |e| {
+        e.event() == Some("op.call") && e.correlation_id == "CS-1"
+    })
+    .await;
+    let call: OpCall = op_calls[0].payload_as().unwrap();
+    assert_eq!(call.operation, "image.generate");
+
+    // Real runner produces the op.result with the preserved Retry-After; deliver it to the real orchestrator.
+    let res = rn.handle(&call).await.unwrap();
+    assert_eq!(res.outcome_code.as_deref(), Some("image_throttled"));
+    assert_eq!(res.retry_after_s, Some(5));
+    let op_result = Envelope::new("op.result", "runner", &call.case_id, &res).unwrap();
+    orch.on_result(op_result).await.unwrap();
+
+    let resolved = r::wait_entries(&bus, &bus.streams.customer(&req.area), 1, |e| {
+        e.event() == Some(REQUEST_RESOLVED) && e.correlation_id == "CS-1"
+    })
+    .await;
+    let resolved_env = &resolved[0];
+    let resolution: Resolution = resolved_env.payload_as().unwrap();
+    assert_eq!(resolution.outcome, CaseOutcome::Failed, "{resolution:?}");
+    assert_eq!(resolution.code.as_deref(), Some("image_throttled"));
+    assert_eq!(resolution.retry_after_s, Some(5), "{resolution:?}");
+
+    // Real interaction daemon writes the reply and publishes the webchat `message` frame.
+    let daemon = Interaction::new(w.rt.clone(), w.e.state.design.clone(), bus.clone()).unwrap();
+    let delivery = daemon.handle(resolved_env).await.unwrap().unwrap();
+    assert!(matches!(delivery, Delivery::Replied { .. }), "{delivery:?}");
+    let frame = tokio::time::timeout(Duration::from_secs(5), chat.next())
+        .await
+        .expect("a webchat frame arrives")
+        .expect("the pubsub stream is live");
+    let text: String = frame.get_payload().unwrap();
+    let frame: ChatFrame = serde_json::from_str(&text).unwrap();
+    assert_eq!(frame.event, "message");
+    assert_eq!(
+        frame.data["retry_after_s"],
+        json!(5),
+        "the webchat frame payload carries Retry-After: {frame:?}"
+    );
+    let reply_body: Value = sqlx::query_scalar(
+        "SELECT body FROM case_event WHERE case_id = 'CS-1' AND kind = 'reply' ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(reply_body["retry_after_s"], json!(5), "{reply_body}");
+    let reply_text: String = sqlx::query_scalar(
+        "SELECT text FROM conversation_message WHERE conversation_id = $1 AND role = 'agent' AND author = 'agent' \
+          ORDER BY at_ms DESC LIMIT 1",
+    )
+    .bind(&w.conv)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert!(!reply_text.trim().is_empty());
 }
 
 #[tokio::test]

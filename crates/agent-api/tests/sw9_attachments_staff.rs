@@ -2144,13 +2144,46 @@ async fn archived_tenant_with_a_revoked_stored_token_settles_terminally_retained
         "the stored token is still presented to try its delete (it may still be valid)"
     );
     let st = &c.e.state;
+    let limit = agent_api::attachments::sweep::ARCHIVED_REFUSALS_BEFORE_RETAINED;
+    for n in 1..limit {
+        if n > 1 {
+            sqlx::query(
+                "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+            )
+            .execute(&c.e.owner)
+            .await
+            .unwrap();
+        }
+        let o = agent_api::attachments::sweep::process_tombstones(st)
+            .await
+            .unwrap();
+        assert_eq!(
+            (o.deleted, o.retained, o.failed),
+            (0, 0, 1),
+            "refusal {n}/{limit} is still retried, not settled"
+        );
+        assert_eq!(tombstones(&c).await, [tomb_artifact]);
+        assert_eq!(
+            c.artifacts
+                .bad_auth
+                .load(std::sync::atomic::Ordering::SeqCst),
+            n as usize,
+            "one refusal attempt per tick"
+        );
+    }
+    sqlx::query(
+        "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
     let o = agent_api::attachments::sweep::process_tombstones(st)
         .await
         .unwrap();
     assert_eq!(
         (o.deleted, o.retained, o.failed),
         (0, 1, 0),
-        "a 401 from the archived tenant's stored token is a terminal retained settle, not deleted"
+        "after {limit} consecutive 401/403 refusals the archived owner is terminal retained, not deleted"
     );
     assert!(tombstones(&c).await.is_empty());
     assert!(c.artifacts.holds(tomb_artifact));
@@ -2158,21 +2191,46 @@ async fn archived_tenant_with_a_revoked_stored_token_settles_terminally_retained
         c.artifacts
             .bad_auth
             .load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "the revoked stored token was presented once (401)"
+        limit as usize,
+        "the revoked stored token was presented once per tick"
     );
     assert_eq!(
         c.artifacts.delete_attempts(),
-        vec![(tomb_artifact, SWEEP_AGENT_SUBJECT.to_string())],
-        "only the minted bearer got past auth"
+        vec![(tomb_artifact, SWEEP_AGENT_SUBJECT.to_string()); limit as usize],
+        "only the minted bearer got past auth, once per refused tick"
     );
+    for n in 1..limit {
+        if n > 1 {
+            sqlx::query(
+                "UPDATE conversation_attachment_upload_intent SET last_error_at = now() - interval '2 hours'",
+            )
+            .execute(&c.e.owner)
+            .await
+            .unwrap();
+        }
+        let o = agent_api::attachments::sweep::process_intents(st)
+            .await
+            .unwrap();
+        assert_eq!(
+            (o.resolved, o.retained, o.failed),
+            (0, 0, 1),
+            "intent refusal {n}/{limit} is still retried"
+        );
+        assert_eq!(intents(&c).await, [intent_artifact.0]);
+    }
+    sqlx::query(
+        "UPDATE conversation_attachment_upload_intent SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
     let o = agent_api::attachments::sweep::process_intents(st)
         .await
         .unwrap();
     assert_eq!(
         (o.resolved, o.retained, o.failed),
         (0, 1, 0),
-        "the intent settles terminally retained too"
+        "the intent settles terminally retained after the refusal limit too"
     );
     assert!(intents(&c).await.is_empty());
     assert!(c.artifacts.holds(intent_artifact.1));
@@ -2180,8 +2238,8 @@ async fn archived_tenant_with_a_revoked_stored_token_settles_terminally_retained
         c.artifacts
             .bad_auth
             .load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "the intent lookup presented the revoked stored token once"
+        2 * limit as usize,
+        "the intent lookup presented the revoked stored token once per tick"
     );
     let attempts = c.artifacts.delete_attempts();
     let o = agent_api::attachments::sweep::process_tombstones(st)
@@ -2196,10 +2254,196 @@ async fn archived_tenant_with_a_revoked_stored_token_settles_terminally_retained
         c.artifacts
             .bad_auth
             .load(std::sync::atomic::Ordering::SeqCst),
-        2,
+        2 * limit as usize,
         "no repeated attempts across ticks"
     );
     assert_eq!(c.artifacts.delete_attempts(), attempts);
+}
+
+/// A transient 401/403 (artifact_service's licence introspection outage under proof enforce) must not immediately
+/// abandon a parked archived credential: before the refusal limit a recovered credential still deletes 2xx.
+#[tokio::test]
+async fn archived_tenant_recovers_a_refused_stored_token_before_the_refusal_limit() {
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    m.grant(c.t, "agent", SWEEP_AGENT_TOKEN);
+    c.artifacts
+        .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
+    agent_api::conveyor::artifacts_licence(&c.e.state, c.t)
+        .await
+        .unwrap();
+    let client = ArtifactsClient::for_state(&c.e.state);
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    let artifact = upload_on(&c, &stored, Uuid::new_v4()).await;
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let stale =
+        c.e.state
+            .identity
+            .cipher
+            .seal(c.t, "revoked-stored-licence-token")
+            .unwrap();
+    sqlx::query(
+        "UPDATE tenants SET licence_token_encrypted = $2, status = 'archived', archived_at = now(), \
+                updated_at = now(), updated_by = 'test' WHERE id = $1",
+    )
+    .bind(c.t)
+    .bind(stale)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.deleted, o.retained, o.failed),
+        (0, 0, 1),
+        "one refusal is retried, not terminal"
+    );
+    // The licence authority recovers: the same token is now accepted (subject = the stored subject).
+    c.artifacts
+        .allow(c.t, "revoked-stored-licence-token", &stored_subject());
+    sqlx::query(
+        "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.deleted, o.retained, o.failed),
+        (1, 0, 0),
+        "the recovered credential actually deletes the artifact"
+    );
+    assert!(!c.artifacts.holds(artifact));
+    assert!(tombstones(&c).await.is_empty());
+}
+
+/// An archived tenant whose stored token cannot be opened can never be resealed (`licensing/reseal.rs` skips
+/// archived tenants): the sweep treats it as permanently gone after the bearer attempt and settles terminated
+/// retained in one tick, with no retry loop.
+#[tokio::test]
+async fn archived_tenant_with_an_unreadable_stored_token_settles_terminally_retained() {
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    m.grant(c.t, "agent", SWEEP_AGENT_TOKEN);
+    c.artifacts
+        .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
+    agent_api::conveyor::artifacts_licence(&c.e.state, c.t)
+        .await
+        .unwrap();
+    let client = ArtifactsClient::for_state(&c.e.state);
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    let tomb_artifact = upload_on(&c, &stored, Uuid::new_v4()).await;
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(tomb_artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let intent_artifact = {
+        let att = Uuid::new_v4();
+        client.open_intent(c.t, att).await.unwrap();
+        let artifact = upload_on(&c, &stored, att).await;
+        age_intents(&c, "1 hour").await;
+        (att, artifact)
+    };
+    // Valid ciphertext shape, unknown key: unreadable; then archive the tenant (terminal).
+    sqlx::query(
+        "UPDATE tenants SET licence_token_encrypted = 'v2:k1:AAAA', status = 'archived', \
+                archived_at = now(), updated_at = now(), updated_by = 'test' WHERE id = $1",
+    )
+    .bind(c.t)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let (licence, archived) = client.stored_licence_state(c.t).await.unwrap();
+    assert!(archived);
+    assert!(
+        matches!(licence, StoredLicence::ClearedPermanent),
+        "an archived unreadable stored token is permanently gone"
+    );
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.deleted, o.retained, o.failed),
+        (0, 1, 0),
+        "terminal retained after the bearer attempt"
+    );
+    assert!(tombstones(&c).await.is_empty());
+    assert!(c.artifacts.holds(tomb_artifact));
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.retained, o.failed), (0, 1, 0));
+    assert!(intents(&c).await.is_empty());
+    assert!(c.artifacts.holds(intent_artifact.1));
+    assert_eq!(
+        c.artifacts
+            .bad_auth
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no unreadable stored token was presented"
+    );
+    let attempts = c.artifacts.delete_attempts();
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.retained, o.failed), (0, 0, 0));
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.retained, o.failed), (0, 0, 0));
+    assert_eq!(c.artifacts.delete_attempts(), attempts, "no retry loop");
+}
+
+/// A confirmed 2xx delete by the minted bearer settles an intent even when the active tenant's stored credential
+/// fails with 401: removal is proven, so the failure of the other credential cannot keep it pending forever.
+#[tokio::test]
+async fn active_intent_deleted_by_the_bearer_settles_despite_a_stale_stored_token() {
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    m.grant(c.t, "agent", SWEEP_AGENT_TOKEN);
+    c.artifacts
+        .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
+    let bundle = bundle_licence(&c).await;
+    let (att, artifact) = crashed_upload_on_bundle(&c, &bundle).await;
+    age_intents(&c, "1 hour").await;
+    let stale =
+        c.e.state
+            .identity
+            .cipher
+            .seal(c.t, "revoked-stored-licence-token")
+            .unwrap();
+    sqlx::query("UPDATE tenants SET licence_token_encrypted = $2 WHERE id = $1")
+        .bind(c.t)
+        .bind(stale)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let o = agent_api::attachments::sweep::process_intents(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.resolved, o.retained, o.failed),
+        (1, 0, 0),
+        "the bearer's 2xx delete proves removal despite the stored credential's refusal"
+    );
+    assert!(!c.artifacts.holds(artifact));
+    assert!(intents(&c).await.is_empty());
 }
 
 /// An active tenant that is wrongly marked `platform_owned` still holds a valid stored licence; only `archived` is

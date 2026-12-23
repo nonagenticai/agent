@@ -1666,6 +1666,7 @@ impl Runner {
                 .then(|| Value::Object(out.output.clone())),
             instance_id: out.instance_id.as_deref(),
             template: out.template.as_deref(),
+            retry_after_s: out.retry_after_s,
         };
         let fresh = match &pending {
             Some(id) => ops::finish_pending(&mut tx, job.id, id, &f).await?,

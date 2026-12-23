@@ -278,6 +278,7 @@ impl InteractionBackend for Grounded {
             Ok(BackendEvent::Done {
                 usage: None,
                 citations: Vec::new(),
+                retry_after_s: None,
             }),
         ])
         .boxed()
@@ -298,6 +299,7 @@ impl InteractionBackend for Grounded {
                     sources: vec![json!({"title": "Delivery"})],
                     dont_know: false,
                 }),
+                retry_after_s: None,
             })
         })
     }

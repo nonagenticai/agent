@@ -38,6 +38,7 @@ impl InteractionBackend for Hello {
             Ok(BackendEvent::Done {
                 usage: None,
                 citations: Vec::new(),
+                retry_after_s: None,
             }),
         ])
         .boxed()

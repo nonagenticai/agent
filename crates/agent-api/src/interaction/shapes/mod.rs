@@ -83,6 +83,7 @@ pub fn hello() -> Vec<Result<BackendEvent, BackendError>> {
                 output_tokens: 2,
             }),
             citations: Vec::new(),
+            retry_after_s: None,
         }),
     ]
 }

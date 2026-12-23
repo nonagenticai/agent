@@ -379,6 +379,8 @@ pub enum BackendEvent {
     Done {
         usage: Option<Usage>,
         citations: Vec<serde_json::Value>,
+        /// The upstream's `Retry-After` seconds on a throttled turn, when the answer carried one.
+        retry_after_s: Option<u64>,
     },
 }
 
@@ -471,6 +473,8 @@ pub struct InteractionResult {
     /// caller that stores the answer as an agent reply records it in that transaction
     /// (crate::knowledge::analytics::record_grounding, §0 R3). `None`: nothing reported, nothing recorded.
     pub grounding: Option<crate::knowledge::analytics::ReplyGrounding>,
+    /// The upstream's `Retry-After` seconds on a throttled turn, when the answer carried one.
+    pub retry_after_s: Option<u64>,
 }
 
 #[cfg(test)]

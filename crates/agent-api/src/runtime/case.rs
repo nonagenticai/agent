@@ -463,6 +463,29 @@ impl CaseStore {
     }
 
     /// The status of one dispatched call (`{"call_id","step","operation","phase","attempt","status"}`).
+    /// Remember the latest `Retry-After` seconds an operation result of `case_id` carried (removed when a later
+    /// result has none), so the case's resolution carries the throttled turn's hint.
+    pub async fn set_retry_after(&self, case_id: &str, retry_after_s: Option<u64>) -> Result<()> {
+        let mut c = self.bus.conn();
+        let key = self.key(case_id);
+        match retry_after_s {
+            Some(s) => {
+                let _: () = c.hset(&key, "retry_after_s", s).await?;
+            }
+            None => {
+                let _: () = c.hdel(&key, "retry_after_s").await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The `Retry-After` seconds remembered for `case_id`, when the latest operation result carried one.
+    pub async fn retry_after(&self, case_id: &str) -> Result<Option<u64>> {
+        let mut c = self.bus.conn();
+        let raw: Option<String> = c.hget(self.key(case_id), "retry_after_s").await?;
+        Ok(raw.and_then(|s| s.parse().ok()))
+    }
+
     pub async fn set_call_status(
         &self,
         case_id: &str,

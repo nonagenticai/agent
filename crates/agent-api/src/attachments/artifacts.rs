@@ -143,9 +143,10 @@ pub enum StoredLicence {
     /// the replacement is not stored yet, or a revoke was confirmed. The licences subject is stable across a
     /// re-issue, so a stored-licence-owned artifact may still exist; a 404 from the other credentials is not proof.
     Cleared,
-    /// Previously held and cleared for good: the tenant is `archived` (the terminal tenant status, enforced by
-    /// `tenants_guard`) and no stored token remains. The tenant can never mint a stored licence again, so no
-    /// stored-licence credential can ever exist; an absence-only sweep settle is terminal-retained, never deleted.
+    /// Permanently gone on an `archived` tenant (the terminal tenant status, enforced by `tenants_guard`): the
+    /// stored licence was cleared with no token left, or a stored token cannot be opened and can never be resealed
+    /// (`licensing/reseal.rs` skips archived tenants). The tenant can never mint a usable stored licence again, so
+    /// no stored-licence credential can ever exist; an absence-only sweep settle is terminal-retained, never deleted.
     ClearedPermanent,
     /// A sealed licence token is stored but cannot be opened (unknown key, corrupt value): not absence.
     Unreadable,
@@ -305,8 +306,16 @@ impl ArtifactsClient {
         let licence = match self.identity.cipher.open(tenant, &sealed) {
             Ok(token) => StoredLicence::Present(Licence { tenant, token }),
             Err(e) => {
-                tracing::warn!(%tenant, error = %e, "attachment_licence_unreadable");
-                StoredLicence::Unreadable
+                if archived {
+                    // An archived tenant can never mint or reseal its stored token (`licensing/reseal.rs` skips
+                    // archived tenants), so an unreadable token there can never heal: treat it as permanently gone
+                    // and let the sweep settle after the bearer attempt (retained, never deleted).
+                    tracing::debug!(%tenant, error = %e, "attachment_licence_unreadable_archived");
+                    StoredLicence::ClearedPermanent
+                } else {
+                    tracing::warn!(%tenant, error = %e, "attachment_licence_unreadable");
+                    StoredLicence::Unreadable
+                }
             }
         };
         Ok((licence, archived))
