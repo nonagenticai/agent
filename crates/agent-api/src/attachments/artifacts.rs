@@ -115,6 +115,17 @@ pub enum DeleteOutcome {
     NotFound,
 }
 
+/// The tenant's standalone stored licence as read from `tenants`, preserving the difference between permanent
+/// absence and a sealed token that cannot be opened.
+pub enum StoredLicence {
+    /// Readable and opened: the credential of rows uploaded through the store's `put`.
+    Present(Licence),
+    /// No tenant row, or the tenant has no stored licence token.
+    Absent,
+    /// A sealed licence token is stored but cannot be opened (unknown key, corrupt value): not absence.
+    Unreadable,
+}
+
 /// A tenant's licence as the credential of one call. No `Debug`: the token is a secret.
 pub struct Licence {
     pub tenant: Uuid,
@@ -216,6 +227,31 @@ impl ArtifactsClient {
         let l = self.licence(&mut tx).await?;
         tx.commit().await?;
         Ok(l)
+    }
+
+    /// The tenant's standalone stored licence in its own short transaction (the sweep has no request), distinguishing
+    /// permanent absence from a stored token that cannot be opened. A read failure is `Err`.
+    pub async fn stored_licence_of(&self, tenant: Uuid) -> ApiResult<StoredLicence> {
+        let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
+        let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id, licence_token_encrypted FROM tenants WHERE id = app_current_tenant()",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some((tenant, sealed)) = row else {
+            return Ok(StoredLicence::Absent);
+        };
+        let Some(sealed) = sealed else {
+            return Ok(StoredLicence::Absent);
+        };
+        match self.identity.cipher.open(tenant, &sealed) {
+            Ok(token) => Ok(StoredLicence::Present(Licence { tenant, token })),
+            Err(e) => {
+                tracing::warn!(%tenant, error = %e, "attachment_licence_unreadable");
+                Ok(StoredLicence::Unreadable)
+            }
+        }
     }
 
     fn url(&self, path: &str) -> String {

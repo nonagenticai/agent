@@ -7,7 +7,7 @@ use crate::common;
 
 use std::io::Cursor;
 
-use agent_api::attachments::artifacts::{ArtifactsClient, DeleteOutcome, Licence};
+use agent_api::attachments::artifacts::{ArtifactsClient, DeleteOutcome, Licence, StoredLicence};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use common::artifacts_fake::Mode;
@@ -973,6 +973,11 @@ async fn bundle_licence(c: &Ctx) -> Licence {
         .unwrap()
 }
 
+/// The licence subject of the tenant's standalone stored licence in the artifact fake.
+fn stored_subject() -> String {
+    format!("subject:{}", conv::ALPHA_LICENCE)
+}
+
 /// Upload `att` with `lic` (for the bundle bearer: `X-Visibility: user` under the minted subject).
 async fn upload_on(c: &Ctx, lic: &Licence, att: Uuid) -> Uuid {
     let accepted = agent_api::attachments::validate::accept(&pdf("", &[]), "a.pdf").unwrap();
@@ -1211,6 +1216,7 @@ async fn a_bundle_bearer_intent_is_found_and_deleted_through_the_minted_bearer()
         DeleteOutcome::NotFound
     );
     assert!(c.artifacts.holds(artifact));
+    let delete_before = c.artifacts.delete_attempts().len();
 
     let o = agent_api::attachments::sweep::process_intents(&c.e.state)
         .await
@@ -1219,6 +1225,11 @@ async fn a_bundle_bearer_intent_is_found_and_deleted_through_the_minted_bearer()
     assert!(
         !c.artifacts.holds(artifact),
         "the orphan is deleted through the minted bearer"
+    );
+    assert_eq!(
+        &c.artifacts.delete_attempts()[delete_before..],
+        &[(artifact, SWEEP_AGENT_SUBJECT.to_string())],
+        "the intent deletes with the credential that found the artifact"
     );
     assert!(intents(&c).await.is_empty());
     assert_eq!(c.artifacts.bad_auth.load(Ordering::SeqCst), 0);
@@ -1245,12 +1256,18 @@ async fn tombstone_processing_deletes_a_bundle_bearer_artifact_and_settles_it() 
         DeleteOutcome::NotFound
     );
     assert!(c.artifacts.holds(artifact));
+    let delete_before = c.artifacts.delete_attempts().len();
 
     let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
         .await
         .unwrap();
     assert_eq!((o.deleted, o.failed), (1, 0));
     assert!(!c.artifacts.holds(artifact));
+    assert_eq!(
+        &c.artifacts.delete_attempts()[delete_before..],
+        &[(artifact, SWEEP_AGENT_SUBJECT.to_string())],
+        "a 2xx from the minted bearer short-circuits the stored credential"
+    );
     assert!(tombstones(&c).await.is_empty());
 }
 
@@ -1309,11 +1326,20 @@ async fn legacy_stored_licence_artifacts_still_find_and_delete_through_the_fallb
     .execute(&c.e.owner)
     .await
     .unwrap();
+    let delete_before = c.artifacts.delete_attempts().len();
     let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
         .await
         .unwrap();
     assert_eq!((o.deleted, o.failed), (1, 0));
     assert!(!c.artifacts.holds(legacy_artifact));
+    assert_eq!(
+        &c.artifacts.delete_attempts()[delete_before..],
+        &[
+            (legacy_artifact, SWEEP_AGENT_SUBJECT.to_string()),
+            (legacy_artifact, stored_subject()),
+        ],
+        "the minted bearer's 404 advances to the stored-licence fallback"
+    );
     assert!(tombstones(&c).await.is_empty());
 }
 
@@ -1399,4 +1425,185 @@ async fn a_failed_delete_keeps_the_bundle_bearer_intent_pending() {
     assert_eq!((o.resolved, o.failed), (1, 0));
     assert!(!c.artifacts.holds(artifact));
     assert!(intents(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn bundle_delete_failure_with_stored_404_keeps_the_tombstone_pending() {
+    let c = conv::setup().await;
+    let bundle = bundle_licence(&c).await;
+    let artifact = upload_on(&c, &bundle, Uuid::new_v4()).await;
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    // Only the minted bearer answers 500; the stored standalone licence answers 404 (another subject).
+    c.artifacts.fail_delete_for_subject(SWEEP_AGENT_SUBJECT);
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.deleted, o.failed),
+        (0, 1),
+        "a 500 is not proof of absence"
+    );
+    assert!(c.artifacts.holds(artifact));
+    assert_eq!(tombstones(&c).await, [artifact]);
+    assert_eq!(
+        c.artifacts.delete_attempts(),
+        vec![
+            (artifact, SWEEP_AGENT_SUBJECT.to_string()),
+            (artifact, stored_subject()),
+        ],
+        "both credentials were attempted"
+    );
+    // After the back-off with the bearer healthy again, a 2xx deletes it and settles the tombstone.
+    c.artifacts.clear_delete_failures();
+    sqlx::query(
+        "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(artifact));
+    assert!(tombstones(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn minter_unavailable_keeps_the_tombstone_and_intent_pending() {
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    let gone = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(gone)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let att = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO conversation_attachment_upload_intent (tenant_id, attachment_id, created_at) \
+         VALUES ($1, $2, now() - interval '1 hour')",
+    )
+    .bind(c.t)
+    .bind(att)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    // Transient mint failure (bundle-token answers 401 past the retry): the credential that could own the artifact is
+    // missing, so the stored licence's 404/empty list cannot prove it gone.
+    m.lock().reject_mints_401 = 100;
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (0, 1));
+    assert_eq!(tombstones(&c).await, [gone]);
+    assert_eq!(
+        c.artifacts.delete_attempts(),
+        vec![(gone, stored_subject())],
+        "only the stored credential was available"
+    );
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (0, 1));
+    assert_eq!(intents(&c).await, [att]);
+
+    // The minter recovers: a complete credential set proves the artifact gone (both answer 404 / empty).
+    m.lock().reject_mints_401 = 0;
+    m.grant(c.t, "agent", "minter-recovered-bundle-token");
+    c.artifacts.allow(
+        c.t,
+        "minter-recovered-bundle-token",
+        "subject-minter-recovered",
+    );
+    sqlx::query(
+        "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE conversation_attachment_upload_intent SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (1, 0));
+    assert!(tombstones(&c).await.is_empty());
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (1, 0));
+    assert!(intents(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn stored_licence_unreadable_with_bundle_available_keeps_pending_unless_bundle_deletes() {
+    let c = conv::setup().await;
+    let bundle = bundle_licence(&c).await;
+    let client = ArtifactsClient::for_state(&c.e.state);
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    let legacy_artifact = upload_on(&c, &stored, Uuid::new_v4()).await;
+    let bundle_artifact = upload_on(&c, &bundle, Uuid::new_v4()).await;
+    // The stored token is now unreadable (valid CHECK shape, unknown key / corrupt ciphertext).
+    sqlx::query("UPDATE tenants SET licence_token_encrypted = 'v2:k1:AAAA' WHERE id = $1")
+        .bind(c.t)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.stored_licence_of(c.t).await.unwrap(),
+        StoredLicence::Unreadable
+    ));
+    for artifact in [legacy_artifact, bundle_artifact] {
+        sqlx::query(
+            "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+        )
+        .bind(c.t)
+        .bind(artifact)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    }
+    let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
+        .await
+        .unwrap();
+    // The bundle row is provably removed by the minted bearer's 2xx; the legacy row's 404 cannot settle while the
+    // stored credential is unreadable.
+    assert_eq!((o.deleted, o.failed), (1, 1));
+    assert!(!c.artifacts.holds(bundle_artifact));
+    assert!(
+        c.artifacts.holds(legacy_artifact),
+        "an unreadable stored licence keeps the legacy tombstone pending"
+    );
+    assert_eq!(tombstones(&c).await, [legacy_artifact]);
+    assert!(
+        c.artifacts
+            .delete_attempts()
+            .iter()
+            .all(|(_, subject)| subject == SWEEP_AGENT_SUBJECT),
+        "the unreadable stored credential was never presented"
+    );
+    let (attempts, errored): (i32, bool) = sqlx::query_as(
+        "SELECT attempts, last_error_at IS NOT NULL FROM conversation_attachment_tombstone",
+    )
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!((attempts, errored), (1, true));
 }
