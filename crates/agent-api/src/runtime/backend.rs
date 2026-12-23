@@ -342,7 +342,7 @@ impl RuntimeBackend {
                 text: first.text.clone(),
                 citations,
                 retry_after_s: self
-                    .reply_retry_after(&mut *tx, scope.job_id, first.message_id)
+                    .reply_retry_after(&mut tx, scope.job_id, first.message_id)
                     .await?,
             })
         } else if ownership::silenced(&ownership::read(&mut tx, conversation_id).await?.owner) {
