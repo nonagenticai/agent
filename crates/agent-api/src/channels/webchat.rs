@@ -1651,6 +1651,7 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, TurnErro
             text,
             citations,
             retry_after_s: retry,
+            ..
         }) => {
             retry_after_s = retry;
             ("answered", Some(text), Some(conversation_id), citations)
