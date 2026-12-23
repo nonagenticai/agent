@@ -307,6 +307,8 @@ pub struct OpenAiDrafter {
     provider_id: String,
     funding: String,
     api_format: String,
+    effective_tenant: Option<Uuid>,
+    actor: Option<Uuid>,
 }
 
 impl std::fmt::Debug for OpenAiDrafter {
@@ -371,6 +373,8 @@ impl OpenAiDrafter {
             provider_id: provider_id.to_owned(),
             funding: funding.to_owned(),
             api_format: "openai_chat".to_string(),
+            effective_tenant: None,
+            actor: None,
         })
     }
 
@@ -459,6 +463,8 @@ impl OpenAiDrafter {
             provider_id,
             funding: r.funding.to_owned(),
             api_format: r.api_format,
+            effective_tenant: r.effective_tenant,
+            actor: r.actor,
         })
     }
 
@@ -515,6 +521,11 @@ impl OpenAiDrafter {
             if !self.token.is_empty() {
                 req =
                     crate::services::formats::apply_auth(req, &self.api_format, Some(&self.token));
+            }
+            if let Some(t) = self.effective_tenant {
+                for (k, v) in crate::providers::llm::router_identity_headers(t, self.actor) {
+                    req = req.header(k, v);
+                }
             }
             crate::observability::upstream_http("llm", op.clone(), req.send())
         })

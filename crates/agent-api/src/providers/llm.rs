@@ -215,13 +215,14 @@ pub struct ResolvedLlm {
     pub key: Option<LlmKey>,
     /// A `tts` binding's voice (B3 T4d); `None` = the gateway's default.
     pub voice: Option<String>,
-    /// The tenant a platform-funded call is billed to, sent as `X-Effective-Tenant-Id` (the inference-router
-    /// attributes the cost to it; vLLM ignores it). `Some` only for the internal OpenAI-compatible model; `None` for
-    /// Laya and for every tenant provider: a tenant's own (BYO, third-party) provider never sees our tenant id.
+    /// The tenant a call is billed to, sent as `X-Effective-Tenant-Id` (the inference-router attributes the cost
+    /// to it; vLLM ignores it). `Some` for the internal OpenAI-compatible model and for a service endpoint registered
+    /// with the `inference_router` format (the router also attributes the project from the same identity headers);
+    /// `None` for Laya and for every other tenant provider, which never see our tenant id.
     pub effective_tenant: Option<Uuid>,
-    /// The actor a platform-funded call is attributed to (`X-Actor-Id`, [`router_identity_headers`]): agent's own
-    /// service account (`SERVICE_ACTOR_ID`) until a call site with a human `sub` in scope replaces it
-    /// ([`caller_actor`]). Like [`Self::effective_tenant`], `None` for Laya and every tenant provider.
+    /// The actor a call is attributed to (`X-Actor-Id`, [`router_identity_headers`]): agent's own service account
+    /// (`SERVICE_ACTOR_ID`) until a call site with a human `sub` in scope replaces it ([`caller_actor`]). Like
+    /// [`Self::effective_tenant`], `None` for Laya and every other tenant provider.
     pub actor: Option<Uuid>,
     /// `Some` only when `key` is a tenant bundle token: an upstream 401 then drops the cached token, mints a fresh
     /// one and retries once (crate::turn::qualify::extract). `None` for every BYO service token.
@@ -434,6 +435,7 @@ async fn resolve_with(
     tenant: Uuid,
     use_: Use,
     keyring: Option<&Keyring>,
+    service_actor: Option<Uuid>,
 ) -> ApiResult<Option<ResolvedLlm>> {
     let service = service_for_use(use_);
     let ep = crate::services::resolve_endpoint(&mut *c, keyring, tenant, service).await?;
@@ -445,6 +447,11 @@ async fn resolve_with(
     } else {
         None
     };
+    // The estate inference-router is registered like any other BYO service, but it attributes the spend's project
+    // from the caller-identity headers (`X-App-Id`, `X-Project-Id`, `X-Actor-Id`, `X-Effective-Tenant-Id`). Without
+    // them its cost events carry no project (measured 2026-12-22: the agent's inference-router endpoints billed to
+    // svc-agent-api with project_id NULL). Every other BYO endpoint keeps the ordinary third-party lane with none.
+    let router = ep.api_format == "inference_router";
     Ok(Some(ResolvedLlm {
         provider_id: Some(ep.id),
         base_url: ep.destination_url,
@@ -453,8 +460,8 @@ async fn resolve_with(
         funding: "tenant_byo",
         key: ep.token.map(LlmKey),
         voice,
-        effective_tenant: None,
-        actor: None,
+        effective_tenant: router.then_some(tenant),
+        actor: if router { service_actor } else { None },
         tenant_licence: None,
         api_format: ep.api_format,
         service: service.to_string(),
@@ -496,7 +503,14 @@ pub async fn resolve(
     use_: Use,
     _of: &DesignOf,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    resolve_with(&mut *c, tenant, use_, st.provider_keyring.as_deref()).await
+    resolve_with(
+        &mut *c,
+        tenant,
+        use_,
+        st.provider_keyring.as_deref(),
+        st.cfg.internal_providers.service_actor_id,
+    )
+    .await
 }
 
 /// [`resolve`] with its inputs spelled out (crate::interaction::ProviderBackend holds no `AppState`).
@@ -508,7 +522,14 @@ pub async fn resolve_in(
     use_: Use,
     _of: &DesignOf,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    resolve_with(&mut *c, tenant, use_, ctx.keyring).await
+    resolve_with(
+        &mut *c,
+        tenant,
+        use_,
+        ctx.keyring,
+        ctx.internal.service_actor_id,
+    )
+    .await
 }
 
 /// 503 `llm_inference_not_provisioned`: retained for callers that still classify the legacy code.
