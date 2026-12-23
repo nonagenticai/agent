@@ -619,7 +619,13 @@ async fn a_failed_remote_delete_keeps_the_tombstone_and_is_retried_after_the_bac
 
 #[tokio::test]
 async fn a_tombstone_for_an_artifact_that_is_gone_counts_as_done_and_one_without_a_licence_stays() {
-    let c = conv::setup().await;
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    // A complete credential set (minted bearer + stored licence): both answer 404 for an unknown artifact, so it is
+    // provably gone.
+    m.grant(c.t, "agent", SWEEP_AGENT_TOKEN);
+    c.artifacts
+        .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
     let gone = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
@@ -632,8 +638,8 @@ async fn a_tombstone_for_an_artifact_that_is_gone_counts_as_done_and_one_without
     let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
         .await
         .unwrap();
-    assert_eq!((o.deleted, o.failed), (1, 0), "the fake answers 404");
-    // no licence: nothing may be sent (never a bare tenant header), the tombstone waits
+    assert_eq!((o.deleted, o.failed), (1, 0), "both credentials answer 404");
+    // No licence at all (stored cleared and bearer refused): nothing may be sent, the tombstone waits.
     sqlx::query(
         "UPDATE tenants SET licence_id = NULL, licence_token_encrypted = NULL WHERE id = $1",
     )
@@ -641,6 +647,10 @@ async fn a_tombstone_for_an_artifact_that_is_gone_counts_as_done_and_one_without
     .execute(&c.e.owner)
     .await
     .unwrap();
+    c.e.state
+        .bundle_minter
+        .invalidate(c.t, agent_api::tenants::app_licence::App::Agent);
+    m.lock().tokens.remove(&(c.t, "agent".to_string()));
     sqlx::query(
         "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
     )
@@ -649,12 +659,12 @@ async fn a_tombstone_for_an_artifact_that_is_gone_counts_as_done_and_one_without
     .execute(&c.e.owner)
     .await
     .unwrap();
-    let before = c.artifacts.deletes().len();
+    let before = c.artifacts.delete_attempts().len();
     let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
         .await
         .unwrap();
     assert_eq!((o.deleted, o.failed), (0, 1));
-    assert_eq!(c.artifacts.deletes().len(), before);
+    assert_eq!(c.artifacts.delete_attempts().len(), before);
     assert_eq!(tombstones(&c).await, [gone]);
 }
 
@@ -1041,6 +1051,8 @@ async fn a_crash_between_upload_and_row_is_resolved_by_the_sweep_through_the_tag
 #[tokio::test]
 async fn an_old_intent_without_an_artifact_is_simply_cleared() {
     let c = conv::setup().await;
+    // Complete credential set: the minted bearer must also answer (empty) before absence is proof.
+    bundle_licence(&c).await;
     let att = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO conversation_attachment_upload_intent (tenant_id, attachment_id, created_at) \
@@ -1549,6 +1561,80 @@ async fn minter_unavailable_keeps_the_tombstone_and_intent_pending() {
         .await
         .unwrap();
     assert_eq!((o.resolved, o.failed), (1, 0));
+    assert!(intents(&c).await.is_empty());
+}
+
+#[tokio::test]
+async fn refused_bundle_mint_keeps_tombstone_and_intent_pending_until_the_bearer_is_obtainable() {
+    let m = minter::start();
+    let c = conv::setup_with(|v| minter::env(&m, v)).await;
+    m.grant(c.t, "agent", SWEEP_AGENT_TOKEN);
+    c.artifacts
+        .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
+    let bundle = agent_api::conveyor::artifacts_licence(&c.e.state, c.t)
+        .await
+        .unwrap();
+    let (att, intent_artifact) = crashed_upload_on_bundle(&c, &bundle).await;
+    age_intents(&c, "1 hour").await;
+    let tomb_artifact = upload_on(&c, &bundle, Uuid::new_v4()).await;
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(tomb_artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    // A Refused mint (404 app_not_in_bundle, "not in the bundle yet") does not prove the tenant never held a bundle
+    // bearer: drop the cached token and make the app temporarily not in the bundle.
+    c.e.state
+        .bundle_minter
+        .invalidate(c.t, agent_api::tenants::app_licence::App::Agent);
+    m.lock().not_in_bundle.insert("agent".to_string());
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (0, 1));
+    assert_eq!(tombstones(&c).await, [tomb_artifact]);
+    assert!(c.artifacts.holds(tomb_artifact));
+    assert_eq!(
+        c.artifacts.delete_attempts(),
+        vec![(tomb_artifact, stored_subject())],
+        "only the stored credential answered (404) while the bundle mint was refused"
+    );
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (0, 1));
+    assert_eq!(intents(&c).await, [att]);
+    assert!(c.artifacts.holds(intent_artifact));
+
+    // Once the bearer is obtainable again, its bundle credentials delete and settle both rows.
+    m.lock().not_in_bundle.remove("agent");
+    sqlx::query(
+        "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE conversation_attachment_upload_intent SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(tomb_artifact));
+    assert!(tombstones(&c).await.is_empty());
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(intent_artifact));
     assert!(intents(&c).await.is_empty());
 }
 

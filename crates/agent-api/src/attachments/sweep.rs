@@ -17,9 +17,11 @@
 //! runner uploads generated attachments with it, and `X-Visibility: user` rows are visible only to that licence
 //! subject), then the tenant's standalone stored licence for rows uploaded through it. A 404 from one credential does
 //! not prove the artifact is gone; the delete succeeds when the service answers 2xx or every credential answers 404.
-//! Credential acquisition is fail-closed: a transient mint failure or an unreadable stored licence leaves the
-//! credential set incomplete and keeps the tombstone/intent pending (unless a 2xx delete proves removal), because a
-//! 404 or empty answer from the remaining credentials is not proof. The tombstone is dropped on success and kept with
+//! Credential acquisition is fail-closed: ANY mint failure (including `MintError::Refused`: 4xx codes such as 408/429
+//! or `no_app_licence`/`app_not_in_bundle` do not prove the tenant never held a bundle bearer) or an unreadable stored
+//! licence leaves the credential set incomplete and keeps the tombstone/intent pending (unless a 2xx delete proves
+//! removal), because a 404 or empty answer from the remaining credentials is not proof. The tombstone is dropped on
+//! success and kept with
 //! `attempts` + `last_error_at` on failure (back-off 30 s *
 //! 2^attempts, at most 1 h; the due list and the updates are definer functions, the credentials come from the tenant's
 //! own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|failed}` and the gauge
@@ -31,7 +33,7 @@ use uuid::Uuid;
 
 use super::artifacts::{ArtifactsClient, DeleteOutcome, Licence, StoredLicence};
 use crate::state::AppState;
-use crate::tenants::app_licence::{App, MintError};
+use crate::tenants::app_licence::App;
 
 /// How often the sweep runs.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(600);
@@ -156,10 +158,11 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
 /// uploaded through the store's `put`).
 struct SweepCredentials {
     licences: Vec<Licence>,
-    /// False when a credential that could own an artifact could not be obtained for a transient or unknown reason
-    /// (mint unavailable or unconfigured, stored-licence read or decrypt failure): an absence answer from the obtained
-    /// credentials cannot prove an artifact gone. A permanent absence (`MintError::Refused`, no stored licence) leaves
-    /// this true so the remaining credential is a complete view.
+    /// False when a credential that could own an artifact could not be obtained: ANY mint failure (`Refused` included
+    /// — its 4xx codes include retryable 408/429 and bundle states that do not prove the tenant never held a bundle
+    /// bearer), or a stored-licence read/decrypt failure. An absence answer from the obtained credentials cannot prove
+    /// an artifact gone; only a 2xx delete does. A permanently absent stored licence (no token stored) leaves this true
+    /// so the remaining credential is a complete view.
     complete: bool,
 }
 
@@ -178,11 +181,9 @@ async fn sweep_credentials(
                 minted.token.expose().to_owned(),
             ));
         }
-        Err(MintError::Refused { status, code }) => {
-            // permanent absence: this tenant has no App::Agent licence to own a runner upload
-            tracing::debug!(%tenant, status, code = %code, "attachment_sweep_bearer_refused");
-        }
         Err(error) => {
+            // No mint failure proves the tenant never held a bundle bearer: 4xx Refused includes retryable 408/429
+            // and bundle/provisioning states. Keep the set incomplete so only a 2xx delete can settle.
             complete = false;
             tracing::warn!(%tenant, error = ?error, "attachment_sweep_bearer_unavailable");
         }
@@ -226,29 +227,32 @@ async fn delete_artifact(
 }
 
 /// Delete every artifact tagged for attachment `att` of `tenant`, trying each obtained credential and deleting with
-/// the one that found it. Settles only when the credential set was complete and every lookup and delete succeeded (or
-/// the artifact was already gone); anything else keeps the intent pending for retry.
+/// the one that found it. A 2xx delete proves removal and settles even when another credential could not be obtained;
+/// an absence-only answer settles only when the credential set was complete and every lookup/delete succeeded. Any
+/// error keeps the intent pending for retry.
 async fn resolve_intent(st: &AppState, client: &ArtifactsClient, tenant: Uuid, att: Uuid) -> bool {
     let creds = sweep_credentials(st, client, tenant).await;
     if creds.licences.is_empty() {
         tracing::warn!(%tenant, attachment = %att, "attachment_intent_without_licence");
         return false;
     }
-    let mut settled = creds.complete;
+    let mut failed = false;
+    let mut removed = false;
     for lic in &creds.licences {
         match client.find_by_attachment(lic, att).await {
-            Err(_) => settled = false,
+            Err(_) => failed = true,
             Ok(found) => {
                 for artifact in found {
                     match client.delete_outcome(lic, artifact).await {
-                        Ok(DeleteOutcome::Deleted) | Ok(DeleteOutcome::NotFound) => {}
-                        Err(_) => settled = false,
+                        Ok(DeleteOutcome::Deleted) => removed = true,
+                        Ok(DeleteOutcome::NotFound) => {}
+                        Err(_) => failed = true,
                     }
                 }
             }
         }
     }
-    settled
+    !failed && (creds.complete || removed)
 }
 
 /// The sweep, then the tombstones it (and every other deletion) left.
