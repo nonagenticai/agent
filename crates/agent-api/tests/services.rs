@@ -3352,6 +3352,10 @@ async fn slot_sync_skip_to_platform_internal_cancels_stale_public_push_and_queue
     assert_eq!(entry["configured"], false, "{entry}");
     assert!(entry["base_url"].is_null(), "{entry}");
     for (_, status, payload) in &rows {
+        if status == "cancelled" {
+            // The superseded row keeps its historical payload; it is never claimed or sent.
+            continue;
+        }
         let text = payload.to_string();
         assert!(!text.contains("provider.example"), "{status}: {text}");
         assert!(!text.contains("api.nonagentic.ai"), "{status}: {text}");

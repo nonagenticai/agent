@@ -1430,7 +1430,7 @@ mod tests {
     fn bindings_skip_platform_internal_destinations() {
         for (service, url) in [
             ("embedding", "https://api.nonagentic.ai/inference-router"),
-            ("reranker", "https://reranker.corp.lan/v1"),
+            ("reranker", "https://cache.local/v1"),
             ("llm_medium", "https://10.0.0.5/v1"),
         ] {
             assert!(
