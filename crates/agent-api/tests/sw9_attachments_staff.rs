@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use common::artifacts_fake::Mode;
 use common::conv::{self, Ctx, code};
+use common::fakes::{self, lock};
 use common::{insert_tenant, insert_user, minter, person};
 use http_body_util::BodyExt;
 use image::{DynamicImage, ImageFormat, RgbImage};
@@ -1692,4 +1693,196 @@ async fn stored_licence_unreadable_with_bundle_available_keeps_pending_unless_bu
     .await
     .unwrap();
     assert_eq!((attempts, errored), (1, true));
+}
+
+/// A stored licence cleared by a real re-issue while the replacement mint fails (licences 503) is a transition, not
+/// a definitive absence: the old licence subject is stable across a re-issue, so a 404 from the minted bearer alone
+/// must not settle a stored-licence-owned tombstone or intent. Once the tick mints the replacement, the same subject
+/// deletes both artifacts and settles the rows.
+#[tokio::test]
+async fn stored_licence_cleared_in_a_reissue_window_keeps_tombstone_and_intent_pending_until_it_returns()
+ {
+    let up = fakes::upstream().await;
+    let m = minter::start();
+    let c = conv::setup_with(|v| {
+        fakes::identity_env(&up, v);
+        minter::env(&m, v);
+    })
+    .await;
+    // The runner's minted App::Agent bearer: a different licence subject from the standalone stored licence.
+    m.grant(c.t, "agent", SWEEP_AGENT_TOKEN);
+    c.artifacts
+        .allow(c.t, SWEEP_AGENT_TOKEN, SWEEP_AGENT_SUBJECT);
+    agent_api::conveyor::artifacts_licence(&c.e.state, c.t)
+        .await
+        .unwrap();
+    let client = ArtifactsClient::for_state(&c.e.state);
+    let stored = client.licence_of(c.t).await.unwrap().unwrap();
+    // A tombstoned artifact and an aged upload intent, both uploaded on the stored licence's subject.
+    let tomb_artifact = upload_on(&c, &stored, Uuid::new_v4()).await;
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(c.t)
+    .bind(tomb_artifact)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let intent_artifact = {
+        let att = Uuid::new_v4();
+        client.open_intent(c.t, att).await.unwrap();
+        let artifact = upload_on(&c, &stored, att).await;
+        age_intents(&c, "1 hour").await;
+        (att, artifact)
+    };
+    // The real re-issue clears licence_id + stored token and records the revocation, then the mint fails (licences
+    // 503): the tenant is left in the re-issue window with no stored licence token.
+    lock(&up.mock).mint_down = true;
+    let (s, b) = common::send(
+        &c.e.app,
+        common::json(
+            "POST",
+            &format!("/api/tenants/{}/licence/reissue", c.t),
+            Some(&common::super_admin()),
+            json!({"expected_licence_id": format!("lic-test-{}", c.t)}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["results"][0]["status"], "pending", "{b}");
+    assert_eq!(b["results"][0]["old_revoke"], "revoked", "{b}");
+    let (id, token): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT licence_id, licence_token_encrypted FROM tenants WHERE id = $1")
+            .bind(c.t)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert!(
+        id.is_none() && token.is_none(),
+        "the re-issue cleared the stored licence"
+    );
+    assert!(
+        matches!(
+            client.stored_licence_of(c.t).await.unwrap(),
+            StoredLicence::Cleared
+        ),
+        "a stored licence cleared for a re-issue is not a definitive absence"
+    );
+    // The minted bearer answers 404 / finds nothing, but it cannot prove a stored-licence-owned row gone.
+    let st = &c.e.state;
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.deleted, o.failed),
+        (0, 1),
+        "the window keeps the tombstone pending"
+    );
+    assert!(c.artifacts.holds(tomb_artifact));
+    assert_eq!(tombstones(&c).await, [tomb_artifact]);
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.resolved, o.failed),
+        (0, 1),
+        "the window keeps the intent pending"
+    );
+    assert_eq!(intents(&c).await, [intent_artifact.0]);
+    assert!(c.artifacts.holds(intent_artifact.1));
+    assert_eq!(
+        c.artifacts.delete_attempts(),
+        vec![(tomb_artifact, SWEEP_AGENT_SUBJECT.to_string())],
+        "only the minted bearer was presented while the stored licence was in transition"
+    );
+    // The tick mints the replacement; its stored licence keeps the same subject and deletes both artifacts.
+    lock(&up.mock).mint_down = false;
+    agent_api::signup::provisioning::reconcile(st)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            client.stored_licence_of(c.t).await.unwrap(),
+            StoredLicence::Present(_)
+        ),
+        "the tick stored the replacement licence"
+    );
+    let sealed: String =
+        sqlx::query_scalar("SELECT licence_token_encrypted FROM tenants WHERE id = $1")
+            .bind(c.t)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    let new_token = c.e.state.identity.cipher.open(c.t, &sealed).unwrap();
+    c.artifacts.allow(c.t, &new_token, &stored_subject());
+    sqlx::query(
+        "UPDATE conversation_attachment_tombstone SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE conversation_attachment_upload_intent SET last_error_at = now() - interval '2 hours'",
+    )
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_tombstones(st)
+        .await
+        .unwrap();
+    assert_eq!((o.deleted, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(tomb_artifact));
+    assert!(tombstones(&c).await.is_empty());
+    let o = agent_api::attachments::sweep::process_intents(st)
+        .await
+        .unwrap();
+    assert_eq!((o.resolved, o.failed), (1, 0));
+    assert!(!c.artifacts.holds(intent_artifact.1));
+    assert!(intents(&c).await.is_empty());
+}
+
+/// A tenant that never held a stored licence keeps the definitive-absence contract: the minted bearer's 404 settles
+/// a tombstone (there is no stored-licence subject that could own a row).
+#[tokio::test]
+async fn a_tenant_that_never_held_a_stored_licence_settles_absence_on_a_404() {
+    let c = conv::setup().await;
+    // A fresh tenant with no stored token, licence id, parked revoke, revocation tombstone or licence audit row.
+    let t2 = Uuid::new_v4();
+    insert_tenant(&c.e.owner, t2, "Beta").await;
+    const BETA_TOKEN: &str = "agent-bundle-token-beta";
+    minter::grant_shared(t2, "agent", BETA_TOKEN);
+    c.artifacts.allow(t2, BETA_TOKEN, "subject-beta-bundle");
+    let client = ArtifactsClient::for_state(&c.e.state);
+    assert!(
+        matches!(
+            client.stored_licence_of(t2).await.unwrap(),
+            StoredLicence::Absent
+        ),
+        "never held a stored licence = definitive absence"
+    );
+    let gone = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO conversation_attachment_tombstone (tenant_id, artifact_id) VALUES ($1, $2)",
+    )
+    .bind(t2)
+    .bind(gone)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let o = agent_api::attachments::sweep::process_tombstones(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o.deleted, o.failed),
+        (1, 0),
+        "a definitive absence still settles on a 404"
+    );
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT artifact_id FROM conversation_attachment_tombstone WHERE tenant_id = $1",
+    )
+    .bind(t2)
+    .fetch_all(&c.e.owner)
+    .await
+    .unwrap();
+    assert!(left.is_empty());
 }
