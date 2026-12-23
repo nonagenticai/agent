@@ -800,7 +800,7 @@ pub fn validate_write(
         for f in &spec.required_any_of {
             let provided = match f.as_str() {
                 "destination_url" => destination.is_some(),
-                "token" => supplied_token.is_some(),
+                "token" => supplied_token.is_some() || clear_token,
                 "provider" => provider.is_some(),
                 "api_format" => api_format.is_some(),
                 "model" => model.is_some(),
@@ -907,10 +907,15 @@ pub fn validate_write(
             Some(u)
         }
         None => {
-            // strata overrides are optional base/token pairs: an update without a URL keeps the
-            // existing override URL (if any); every other service required one above.
+            // strata overrides are optional base/token pairs; a token-only PUT (a token or
+            // clear_token, with no destination_url) uses the deployment URL, so the stored
+            // tenant destination is cleared. Every other service required one above.
             if spec.strata_standard_dependency {
-                existing.and_then(|r| r.destination_url.clone())
+                if supplied_token.is_some() || clear_token {
+                    None
+                } else {
+                    existing.and_then(|r| r.destination_url.clone())
+                }
             } else {
                 None
             }
@@ -1016,9 +1021,8 @@ pub async fn save_endpoint(
         .fetch_one(&mut *c)
         .await?;
     let token_replaced = matches!(write.token, TokenChange::Replace(_));
-    let had_public_destination = existing.is_some_and(|r| {
-        r.destination_url.is_some() && slot_sync_skip_reason(r.destination_url.as_deref()).is_none()
-    });
+    let had_public_destination = existing
+        .is_some_and(|r| r.destination_url.is_some() && row_slot_sync_block_reason(r).is_none());
     sync_slot(c, tenant, &row, token_replaced, had_public_destination).await?;
     if let Some(slot) = slot_for_service(&row.service) {
         let from = existing.and_then(|r| r.model.as_deref());
@@ -1053,7 +1057,7 @@ pub async fn delete_endpoint(
     if r.rows_affected() > 0 {
         let skipped = existing
             .as_ref()
-            .is_some_and(|r| slot_sync_skip_reason(r.destination_url.as_deref()).is_some());
+            .is_some_and(|r| row_slot_sync_block_reason(r).is_some());
         if !skipped {
             sync_slot_removed(c, tenant, service).await?;
         }
@@ -1091,10 +1095,8 @@ fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
 pub fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
     let raw = url?.trim();
     let parsed = Url::parse(raw).ok()?;
-    let host = parsed
-        .host_str()?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let raw_host = crate::netguard::bare_host(&parsed);
+    let host = raw_host.trim_end_matches('.');
     if host == "api.nonagentic.ai" {
         return Some("platform_internal_destination");
     }
@@ -1115,6 +1117,34 @@ pub fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
     None
 }
 
+/// Why a slot service registration must not be pushed to strata: its destination is skipped by
+/// [`slot_sync_skip_reason`], or it is a chat registration whose format strata's OpenAI chat dialect
+/// cannot speak (only `openai_chat` is compatible).
+pub fn slot_sync_block_reason(
+    service: &str,
+    api_format: Option<&str>,
+    destination_url: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(reason) = slot_sync_skip_reason(destination_url) {
+        return Some(reason);
+    }
+    if slot_for_service(service) == Some(crate::providers::kinds::Slot::Chat)
+        && api_format != Some("openai_chat")
+    {
+        return Some("unsupported_chat_format");
+    }
+    None
+}
+
+/// [`slot_sync_block_reason`] for a stored endpoint row.
+pub fn row_slot_sync_block_reason(row: &EndpointRow) -> Option<&'static str> {
+    slot_sync_block_reason(
+        &row.service,
+        row.api_format.as_deref(),
+        row.destination_url.as_deref(),
+    )
+}
+
 /// Mirror a saved slot service into a `connections_put` outbox row for strata. The sealed token stays on
 /// `tenant_service_endpoint`; a newly supplied token sets `key_ref` to that row id, while an unchanged token omits
 /// `api_key` so strata keeps the stored key for the same base URL (contract `slot_sync.omit_secret`).
@@ -1129,7 +1159,7 @@ async fn sync_slot(
     let Some(slot) = slot_for_service(&row.service) else {
         return Ok(());
     };
-    if let Some(reason) = slot_sync_skip_reason(row.destination_url.as_deref()) {
+    if let Some(reason) = row_slot_sync_block_reason(row) {
         let host = row
             .destination_url
             .as_deref()
@@ -2010,6 +2040,22 @@ mod tests {
         assert_eq!(
             slot_sync_skip_reason(Some("https://198.51.100.10/v1")),
             Some("non_public_destination")
+        );
+        for url in [
+            "https://[fd12:3456::10]/v1",
+            "https://[::ffff:10.0.0.5]/v1",
+            "https://[fe80::1]/v1",
+            "https://[::1]/v1",
+        ] {
+            assert_eq!(
+                slot_sync_skip_reason(Some(url)),
+                Some("non_public_destination"),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://[2606:4700:4700::1111]/v1")),
+            None
         );
         assert_eq!(
             slot_sync_skip_reason(Some("https://provider.example/v1")),
