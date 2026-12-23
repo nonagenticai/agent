@@ -57,6 +57,8 @@ use crate::interaction::{InteractionBackend, collect};
 
 /// A webhook body above this is 413 before any parsing (provider webhooks are well under it).
 pub const MAX_WEBHOOK_BYTES: usize = 256 * 1024;
+/// An edge `/internal/*` body above this is 413 before any parsing (core's seam payloads are far smaller).
+pub const MAX_INTERNAL_BYTES: usize = 256 * 1024;
 
 /// Fixed customer-facing texts. Never echo provider errors to a customer.
 pub const NOT_CONNECTED: &str =
@@ -957,13 +959,28 @@ fn gate(st: &EdgeState, headers: &HeaderMap) -> Option<Response> {
     (!core.key.verify(headers)).then(|| seam_error(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
+/// Decode an `/internal/*` body into its typed request: 413 `payload_too_large` above [`MAX_INTERNAL_BYTES`],
+/// 400 `invalid_body` when it is not that JSON shape.
+fn internal_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    if body.len() > MAX_INTERNAL_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(json!({"error": {"code": "payload_too_large"}})),
+        )
+            .into_response());
+    }
+    serde_json::from_slice::<T>(body)
+        .map_err(|_| seam_error(StatusCode::BAD_REQUEST, "invalid_body"))
+}
+
 /// `POST /internal/deliver`: one message to a customer conversation (a staff reply, a handover notice, a CSAT ask).
 async fn deliver(State(st): State<EdgeState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(r) = gate(&st, &headers) {
         return r;
     }
-    let Ok(mut req) = serde_json::from_slice::<DeliverReq>(&body) else {
-        return seam_error(StatusCode::BAD_REQUEST, "invalid_body");
+    let mut req = match internal_body::<DeliverReq>(&body) {
+        Ok(req) => req,
+        Err(r) => return r,
     };
     let refs = std::mem::take(&mut req.message.attachments);
     let msg = match req.message.kind {
@@ -1085,8 +1102,9 @@ async fn worker_note(State(st): State<EdgeState>, headers: HeaderMap, body: Byte
     if let Some(r) = gate(&st, &headers) {
         return r;
     }
-    let Ok(req) = serde_json::from_slice::<WorkerNoteReq>(&body) else {
-        return seam_error(StatusCode::BAD_REQUEST, "invalid_body");
+    let req = match internal_body::<WorkerNoteReq>(&body) {
+        Ok(req) => req,
+        Err(r) => return r,
     };
     let kind = ChannelKind::Helpdesk;
     let binding = st
@@ -1160,8 +1178,9 @@ async fn notify_workers(State(st): State<EdgeState>, headers: HeaderMap, body: B
     if let Some(r) = gate(&st, &headers) {
         return r;
     }
-    let Ok(req) = serde_json::from_slice::<NotifyWorkersReq>(&body) else {
-        return seam_error(StatusCode::BAD_REQUEST, "invalid_body");
+    let req = match internal_body::<NotifyWorkersReq>(&body) {
+        Ok(req) => req,
+        Err(r) => return r,
     };
     let mut results = Vec::with_capacity(req.targets.len());
     for t in &req.targets {
@@ -1358,5 +1377,15 @@ mod tests {
             outbound_of(k, Err(CoreError::Code("rate_limited".into()))),
             (Some(Outbound::Text(TRY_LATER.into())), None)
         );
+    }
+
+    #[test]
+    fn internal_bodies_are_size_limited_before_deserialization() {
+        let too_big = Bytes::from(vec![b' '; MAX_INTERNAL_BYTES + 1]);
+        let r = internal_body::<DeliverReq>(&too_big).unwrap_err();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bad = Bytes::from_static(b"{not json");
+        let r = internal_body::<DeliverReq>(&bad).unwrap_err();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 }

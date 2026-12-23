@@ -638,8 +638,7 @@ fn activity_of<'a>(j: &'a IndustryJourney, key: &str) -> ApiResult<&'a JourneyAc
 
 fn channel_of(j: &IndustryJourney, key: &str) -> ApiResult<JourneyChannel> {
     let not_found = || missing("channel_not_found", format!("No channel {key}."));
-    let ck: ChannelKey =
-        serde_json::from_value(Value::String(key.to_owned())).map_err(|_| not_found())?;
+    let ck = ChannelKey::parse(key).ok_or_else(not_found)?;
     j.channels
         .iter()
         .find(|c| c.key == ck)

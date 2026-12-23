@@ -129,6 +129,21 @@ pub enum ChannelKey {
     Signing,
 }
 
+impl ChannelKey {
+    /// Parse the snake_case wire key (`chat`, `contact_form`, …), None for an unknown one.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "chat" => Self::Chat,
+            "email" => Self::Email,
+            "contact_form" => Self::ContactForm,
+            "phone" => Self::Phone,
+            "visit" => Self::Visit,
+            "signing" => Self::Signing,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelStatus {
@@ -382,6 +397,24 @@ mod tests {
             "out_of_scope": false, "themes": []
         }));
         assert!(s.is_err());
+    }
+
+    #[test]
+    fn channel_key_parse_matches_the_wire_names() {
+        for key in [
+            ChannelKey::Chat,
+            ChannelKey::Email,
+            ChannelKey::ContactForm,
+            ChannelKey::Phone,
+            ChannelKey::Visit,
+            ChannelKey::Signing,
+        ] {
+            let wire = serde_json::to_value(key).unwrap();
+            let wire = wire.as_str().unwrap();
+            assert_eq!(ChannelKey::parse(wire), Some(key), "{wire}");
+        }
+        assert_eq!(ChannelKey::parse("contact-form"), None);
+        assert_eq!(ChannelKey::parse(""), None);
     }
 
     #[test]

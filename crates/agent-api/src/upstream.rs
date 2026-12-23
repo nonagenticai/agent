@@ -1,7 +1,10 @@
 //! One upstream HTTP call to an in-cluster service (strata_rag, strata_ingest) and its error mapping (B3, after
-//! care-bus-agents@96c608c `crates/carebus-api/src/upstream.rs`; plan §1, §0 R3). strata URLs are config, so these
-//! calls never go through crate::netguard; tenant-entered hosts do (crate::providers::check_url +
-//! `netguard::pinned_client`).
+//! care-bus-agents@96c608c `crates/carebus-api/src/upstream.rs`; plan §1, §0 R3). The base URL is the deployment
+//! config (`STRATA_*_URL`) or a tenant service-endpoint override already admitted by the destination policy
+//! (`services::policy::pinned_client`: https only, no URL credentials, loopback/link-local/metadata/multicast
+//! refused, DNS resolved once and the connection pinned, redirects never followed). Every request URL is checked
+//! to stay on that base's origin ([`request_url`]); path pieces are UUIDs or `strata::enc`-percent-encoded.
+//! Tenant-entered provider/webhook hosts go through crate::providers::check_url + `netguard::pinned_client`.
 //!
 //! Mapping ([`Call::send`], [`refusal`]):
 //! - 2xx: the JSON body (`204` or an empty body is `null`); an unreadable 2xx body is 503 `unavailable`.
@@ -18,7 +21,7 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use reqwest::Method;
+use reqwest::{Method, Url};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -240,7 +243,10 @@ impl<'a> Call<'a> {
         payload: Payload,
     ) -> ApiResult<Reply> {
         let name = self.name;
-        let url = crate::services::formats::join_url(self.base, self.path);
+        let Some(url) = request_url(self.base, self.path) else {
+            tracing::warn!(upstream = name, op = self.op, "upstream_url_refused");
+            return Err(unavailable(name));
+        };
         let default = match payload {
             Payload::Multipart(_) => LONG_TIMEOUT,
             _ => DEFAULT_TIMEOUT,
@@ -300,6 +306,25 @@ impl<'a> Call<'a> {
             retry_after,
         })
     }
+}
+
+/// The request URL for `base` + `path`. Only an http(s) base with a host is accepted, and the joined URL must
+/// keep exactly that origin (scheme, host and port): a path can add or replace only the path/query on the
+/// validated base and can never redirect the call elsewhere.
+fn request_url(base: &str, path: &str) -> Option<Url> {
+    let base = Url::parse(base).ok()?;
+    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+        return None;
+    }
+    let joined = crate::services::formats::join_url(base.as_str(), path);
+    let url = Url::parse(&joined).ok()?;
+    if url.scheme() != base.scheme()
+        || url.host_str() != base.host_str()
+        || url.port_or_known_default() != base.port_or_known_default()
+    {
+        return None;
+    }
+    Some(url)
 }
 
 /// 503 `unavailable` naming the upstream.
@@ -593,6 +618,33 @@ mod tests {
         );
         assert!(headers(Some(Uuid::nil())).get(LICENCE_HEADER).is_none());
         assert!(headers(None).get(LICENCE_HEADER).is_none());
+    }
+
+    #[test]
+    fn request_url_keeps_the_base_origin_and_refuses_bad_bases() {
+        let ok = request_url("https://strata-rag.internal:8443/api", "/api/stores/x").unwrap();
+        assert_eq!(ok.as_str(), "https://strata-rag.internal:8443/api/stores/x");
+        let plain = request_url("http://strata-rag.test", "/api/query").unwrap();
+        assert_eq!(plain.as_str(), "http://strata-rag.test/api/query");
+        for bad in [
+            "",
+            "strata-rag.test",
+            "file:///etc/passwd",
+            "ftp://strata.test/x",
+        ] {
+            assert!(request_url(bad, "/api/x").is_none(), "{bad}");
+        }
+        for path in [
+            "//evil.test/x",
+            "/\\evil.test/x",
+            "/@evil.test/x",
+            "/../evil.test/x",
+            "https://evil.test/x",
+        ] {
+            let u = request_url("https://strata.test", path).unwrap();
+            assert_eq!(u.host_str(), Some("strata.test"), "{path}");
+            assert_eq!(u.scheme(), "https");
+        }
     }
 
     #[test]
