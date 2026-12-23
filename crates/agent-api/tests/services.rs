@@ -1831,6 +1831,114 @@ async fn strata_override_requires_tenant_token_and_policy_checks_destination() {
 }
 
 #[tokio::test]
+async fn strata_token_only_put_clears_url() {
+    let fake = common::strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        with_keys(v);
+        fake.env(&[tenant], v);
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, &format!("Strata token {tenant}")).await;
+    common::insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    let admin = common::person(ADMIN, &[]);
+
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"destination_url": "https://10.0.0.5", "token": "t1"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = common::send(
+        &e.app,
+        common::get("/api/services/strata_rag", Some(&admin)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["destination_url"], "https://10.0.0.5", "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+
+    // Token-only PUT clears the stored tenant destination: the deployment URL is used with t2.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"token": "t2"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = common::send(
+        &e.app,
+        common::get("/api/services/strata_rag", Some(&admin)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert!(b["destination_url"].is_null(), "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+    let plane = strata::plane(&e.state, tenant, Service::Rag).await.unwrap();
+    assert_eq!(plane.base_url(), fake.rag_url.trim_end_matches('/'));
+    assert_eq!(plane.bearer(), Some("t2"));
+
+    // Explicit null/blank destination with a token also clears it.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"destination_url": "https://10.0.0.5", "token": "t3"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"destination_url": "   ", "token": "t4"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["destination_url"].is_null(), "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+    let plane = strata::plane(&e.state, tenant, Service::Rag).await.unwrap();
+    assert_eq!(plane.base_url(), fake.rag_url.trim_end_matches('/'));
+    assert_eq!(plane.bearer(), Some("t4"));
+
+    // clear_token alone does not satisfy required_any_of (destination_url or token).
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"clear_token": true}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["code"], "missing_required_field", "{b}");
+    let (s, b) = common::send(
+        &e.app,
+        common::get("/api/services/strata_rag", Some(&admin)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+
+    // DELETE removes the override and falls back to the standard dependency.
+    let (s, b) = call(&e, "DELETE", "/api/services/strata_rag", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "standard_dependency", "{b}");
+    assert_eq!(b["token_present"], false, "{b}");
+    assert!(b["destination_url"].is_null(), "{b}");
+}
+
+#[tokio::test]
 async fn slot_sync_preserves_unsent_token_key_ref_and_omits_it_after_confirmation() {
     let (e, tenant, admin, _observer) = world().await;
     let body = json!({
@@ -3422,4 +3530,320 @@ async fn slot_sync_skip_preserves_multi_slot_pending_row_and_replaces_own_entry(
         !payload.to_string().contains("api.nonagentic.ai"),
         "{payload}"
     );
+}
+
+#[tokio::test]
+async fn slot_sync_skips_ipv6_ula_literal_destinations_and_reconcile_expects_default() {
+    use agent_api::providers::kinds::Slot;
+    use agent_api::providers::slots;
+    use agent_api::provision::reconcile::run_once;
+
+    let fake = common::strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        with_keys(v);
+        fake.env(&[tenant], v);
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, &format!("IPv6 {tenant}")).await;
+    common::insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    let admin = common::person(ADMIN, &[]);
+
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/embedding",
+        &admin,
+        json!({
+            "destination_url": "https://[fd12:3456::10]/v1",
+            "model": "e-1",
+            "token": "embed-secret"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_medium",
+        &admin,
+        json!({
+            "destination_url": "https://[fd12:3456::10]/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "chat-model",
+            "token": "chat-secret"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provision_outbox \
+          WHERE tenant_id = $1 AND op = 'connections_put'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 0,
+        "IPv6 ULA destinations must not queue a strata push"
+    );
+
+    let mut conn = e.owner.acquire().await.unwrap();
+    let embed = services::row(&mut conn, tenant, "embedding")
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = services::row(&mut conn, tenant, "llm_medium")
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    for (slot, row) in [(Slot::Embed, &embed), (Slot::Chat, &chat)] {
+        let expected = slots::expected_cap(slot, Some(row));
+        assert_eq!(expected, json!({"source": "default"}), "{slot:?}");
+        assert_eq!(
+            slots::remote_fpr(Some(&expected)),
+            slots::remote_fpr(None),
+            "{slot:?}"
+        );
+    }
+
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!((r.tenants, r.drift_found, r.failed), (1, 0, 0), "{r:?}");
+    let d: Option<Value> = sqlx::query_scalar(
+        "SELECT drift FROM provision_state WHERE tenant_id = $1 AND target = 'strata_rag'",
+    )
+    .bind(tenant)
+    .fetch_optional(&e.owner)
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(d, None);
+}
+
+#[tokio::test]
+async fn non_openai_chat_format_slot_is_not_synced_as_openai() {
+    use agent_api::providers::kinds::Slot;
+    use agent_api::providers::slots;
+    use agent_api::provision::reconcile::run_once;
+
+    let fake = common::strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        with_keys(v);
+        fake.env(&[tenant], v);
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, &format!("Chat format {tenant}")).await;
+    common::insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    let admin = common::person(ADMIN, &[]);
+
+    for format in [
+        "anthropic_messages",
+        "google_generate_content",
+        "inference_router",
+    ] {
+        let (s, b) = call(
+            &e,
+            "PUT",
+            "/api/services/llm_medium",
+            &admin,
+            json!({
+                "destination_url": "https://provider.example/v1",
+                "provider": "acme",
+                "api_format": format,
+                "model": "m",
+                "token": "slot-secret"
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{format}: {b}");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM provision_outbox \
+              WHERE tenant_id = $1 AND op = 'connections_put'",
+        )
+        .bind(tenant)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "{format} must not queue a connections_put");
+
+        let mut conn = e.owner.acquire().await.unwrap();
+        let row = services::row(&mut conn, tenant, "llm_medium")
+            .await
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            slots::expected_cap(Slot::Chat, Some(&row)),
+            json!({"source": "default"}),
+            "{format} expected_cap"
+        );
+        let view = slots::slot_json(Slot::Chat, Some(&row), None, None);
+        assert_eq!(view["configured"], false, "{format}: {view}");
+        assert_eq!(view["source"], "default", "{format}: {view}");
+
+        let r = run_once(&e.state).await.unwrap();
+        assert_eq!(
+            (r.tenants, r.drift_found, r.failed),
+            (1, 0, 0),
+            "{format}: {r:?}"
+        );
+    }
+
+    // Switching a public openai_chat registration to an unsupported chat format cancels the
+    // superseded push and queues the removal so strata falls back to its default.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_medium",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "m",
+            "token": "slot-secret"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let first: Uuid = sqlx::query_scalar(
+        "SELECT id FROM provision_outbox \
+          WHERE tenant_id = $1 AND op = 'connections_put' ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_medium",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "anthropic_messages",
+            "model": "m",
+            "token": "slot-secret"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let rows: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "SELECT id, status::text, payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND op = 'connections_put' ORDER BY created_at, id",
+    )
+    .bind(tenant)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    let old = rows
+        .iter()
+        .find(|(id, _, _)| *id == first)
+        .expect("superseded row");
+    assert_eq!(old.1, "cancelled", "{rows:?}");
+    let pending: Vec<&Value> = rows
+        .iter()
+        .filter(|(_, status, _)| status == "pending")
+        .map(|(_, _, payload)| payload)
+        .collect();
+    assert_eq!(pending.len(), 1, "{rows:?}");
+    let entry = &pending[0]["slots"][0];
+    assert_eq!(entry["slot"], "chat", "{entry}");
+    assert_eq!(entry["configured"], false, "{entry}");
+    assert!(entry["base_url"].is_null(), "{entry}");
+    assert!(
+        !pending[0].to_string().contains("openai_compatible"),
+        "{}",
+        pending[0]
+    );
+}
+
+#[tokio::test]
+async fn delete_format_blocked_chat_row_queues_slot_removal() {
+    let (e, tenant, admin, _observer) = world().await;
+    common::services::put(
+        &e,
+        tenant,
+        "llm_medium",
+        Some("acme"),
+        "anthropic_messages",
+        "https://provider.example/v1",
+        "m",
+        "slot-secret",
+    )
+    .await;
+    // A registration pushed before the chat-dialect check left a tenant baseline in strata.
+    sqlx::query(
+        "INSERT INTO tenant_service_slot_state \
+            (tenant_id, slot, pushed_version, pushed_fpr, pushed_at, observed_fpr, observed, observed_at) \
+         VALUES ($1, 'chat', 1, 'pushedfpr0000000', now(), 'pushedfpr0000000', \
+                 jsonb_build_object('source', 'tenant', 'model', 'm'), now())",
+    )
+    .bind(tenant)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    let (s, b) = call(&e, "DELETE", "/api/services/llm_medium", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put' \
+            AND status = 'pending' \
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let entry = &payload["slots"][0];
+    assert_eq!(entry["slot"], "chat", "{entry}");
+    assert_eq!(entry["configured"], false, "{entry}");
+    assert!(entry["base_url"].is_null(), "{entry}");
+}
+
+#[tokio::test]
+async fn tenant_models_treats_blocked_slot_rows_as_default() {
+    use agent_api::providers::kinds::Slot;
+
+    let (e, tenant, _admin, _observer) = world().await;
+    common::services::put(
+        &e,
+        tenant,
+        "llm_medium",
+        Some("acme"),
+        "anthropic_messages",
+        "https://provider.example/v1",
+        "chat-model",
+        "chat-secret",
+    )
+    .await;
+    common::services::put(
+        &e,
+        tenant,
+        "embedding",
+        Some("acme"),
+        "openai_embeddings",
+        "https://api.nonagentic.ai/v1",
+        "embed-model",
+        "embed-secret",
+    )
+    .await;
+
+    let mut conn = e.owner.acquire().await.unwrap();
+    let (models, refs) = agent_api::knowledge::generations::tenant_models(&mut conn, tenant)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(models.get(Slot::Chat), None);
+    assert_eq!(models.get(Slot::Embed), None);
+    assert_eq!(refs["chat"], json!({"source": "default"}));
+    assert_eq!(refs["embed"], json!({"source": "default"}));
 }

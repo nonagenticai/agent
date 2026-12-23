@@ -175,6 +175,80 @@ async fn reconciler_skips_suspended_and_archived() {
 }
 
 #[tokio::test]
+async fn platform_owned_tenant_is_reconciled() {
+    let t = Uuid::new_v4();
+    let (e, fake) = world(&[t]).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    pushed(&e, t, "bge-m3").await;
+    strata_holds(&fake, t, "mistral-embed");
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!((r.tenants, r.drift_found, r.failed), (1, 1, 0), "{r:?}");
+    assert!(drift(&e, t, "strata_rag").await.is_some());
+
+    // Aligned again: the stale drift row clears even though the tenant is platform-owned.
+    strata_holds(&fake, t, "bge-m3");
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!(
+        (r.tenants, r.drift_found, r.drift_cleared, r.failed),
+        (1, 0, 1, 0),
+        "{r:?}"
+    );
+    assert_eq!(drift(&e, t, "strata_rag").await, None);
+}
+
+#[tokio::test]
+async fn preexisting_drift_for_skipped_destination_is_cleared() {
+    let t = Uuid::new_v4();
+    let (e, fake) = world(&[t]).await;
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, \
+             token_sealed, token_fpr, token_aad, updated_by) \
+         VALUES ($1, 'embedding', $2, 'openai_compatible', 'openai_embeddings', \
+                 'https://10.0.0.5/v1', 'bge-m3', 'v2:p1:AAAA', 'abcd1234', \
+                 $1::text || ':service_token:' || $2::text, 'test')",
+    )
+    .bind(t)
+    .bind(Uuid::new_v4())
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO provision_state (tenant_id, target, drift) \
+         VALUES ($1, 'strata_rag', $2) \
+         ON CONFLICT (tenant_id, target) DO UPDATE SET drift = EXCLUDED.drift, updated_at = now()",
+    )
+    .bind(t)
+    .bind(json!([{
+        "slot": "embed", "local_version": 1, "remote_version": 2,
+        "detected_at": "2026-10-01T00:00:00Z", "ours": "old", "remote": "older"
+    }]))
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    lock(&fake.rag).tenant_providers.insert(
+        t,
+        json!({
+            "embed": {"source": "default"},
+            "rerank": {"source": "default"},
+            "chat": {"source": "default"}
+        }),
+    );
+
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!(
+        (r.tenants, r.drift_found, r.drift_cleared, r.failed),
+        (1, 0, 1, 0),
+        "{r:?}"
+    );
+    assert_eq!(drift(&e, t, "strata_rag").await, None);
+}
+
+#[tokio::test]
 async fn platform_internal_slot_destination_is_not_reported_as_drift() {
     let t = Uuid::new_v4();
     let (e, fake) = world(&[t]).await;

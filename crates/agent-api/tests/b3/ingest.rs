@@ -535,6 +535,65 @@ async fn retry_failed_step_with_deployment_default_slot_is_not_refused() {
     }
 }
 
+/// A complete row at a destination whose slot sync skips is never pushed to strata: with strata reporting the
+/// slot `unconfigured`, retry is refused 409 `slot_not_configured`; the observed deployment default reaches strata.
+#[tokio::test]
+async fn skipped_destination_slot_is_empty_and_409() {
+    let w = world().await;
+    let sid = Uuid::new_v4();
+    w.store("t6.slot.skip.leaf", "leaf", None, Some(sid)).await;
+    w.observe("ocr", "unconfigured").await;
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, \
+             token_sealed, token_fpr, token_aad, updated_by) \
+         VALUES ($1, 'ocr', $2, 'mistral_ocr', '/v1/ocr', 'https://10.0.0.5/v1', 'mistral-ocr-latest', \
+                 'v2:p1:AAAA', 'abcd1234', $3 || ':service_token:' || $2::text, 'test')",
+    )
+    .bind(w.tenant)
+    .bind(Uuid::new_v4())
+    .bind(w.tenant.to_string())
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let failed_job = || {
+        w.job(
+            sid,
+            "failed",
+            json!({"kind": "upload", "filename": "scan.pdf"}),
+            json!({}),
+            json!([
+                {"kind": "convert", "key": "", "status": "completed", "attempt": 1},
+                {"kind": "ocr_pages", "key": "p0", "status": "failed", "attempt": 3,
+                 "error": {"code": "unsupported_no_provider", "message": "no ocr provider"}},
+            ]),
+        )
+    };
+    let id = failed_job();
+    let path = format!("/api/knowledge/ingest-jobs/{id}/retry");
+    let (s, b) = w.call(&w.km, "POST", &path).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(code(&b), "slot_not_configured");
+    assert_eq!(b["error"]["slot"], "ocr");
+    assert!(
+        w.ingest_calls("POST", &format!("/api/ingest/jobs/{id}/retry"))
+            .is_empty()
+    );
+
+    // Observed default: the deployment default governs and the retry reaches strata.
+    w.observe("ocr", "default").await;
+    let id = failed_job();
+    let (s, b) = w
+        .call(
+            &w.km,
+            "POST",
+            &format!("/api/knowledge/ingest-jobs/{id}/retry"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "queued");
+}
+
 #[tokio::test]
 async fn cancel_passthrough_200_cancelling() {
     let w = world().await;

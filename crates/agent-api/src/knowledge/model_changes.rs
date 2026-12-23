@@ -415,12 +415,12 @@ struct Binding {
 }
 
 /// The slot service row's binding fields when it can be pushed to strata: a configured slot service with a
-/// destination and model whose host is public (platform-internal destinations are never pushed).
+/// destination and model whose slot sync is not blocked (public host, and chat only in the `openai_chat` format).
 fn binding_fields(r: &services::EndpointRow) -> Option<(Slot, &str, &str)> {
     let slot = Slot::for_service(&r.service)?;
     let base_url = r.destination_url.as_deref()?;
     let model = r.model.as_deref()?;
-    if services::slot_sync_skip_reason(Some(base_url)).is_some() {
+    if services::row_slot_sync_block_reason(r).is_some() {
         return None;
     }
     Some((slot, base_url, model))
@@ -1462,5 +1462,25 @@ mod tests {
             ))
             .is_none()
         );
+    }
+
+    #[test]
+    fn bindings_skip_unsupported_chat_formats() {
+        for format in [
+            "anthropic_messages",
+            "google_generate_content",
+            "inference_router",
+        ] {
+            let mut r = endpoint("llm_medium", Some("https://provider.example/v1"), Some("m"));
+            r.api_format = Some(format.into());
+            assert!(
+                binding_fields(&r).is_none(),
+                "llm_medium ({format}) must not be bound as strata chat"
+            );
+        }
+        let ok = endpoint("llm_medium", Some("https://provider.example/v1"), Some("m"));
+        let (slot, base_url, model) = binding_fields(&ok).unwrap();
+        assert_eq!(slot, Slot::Chat);
+        assert_eq!((base_url, model), ("https://provider.example/v1", "m"));
     }
 }

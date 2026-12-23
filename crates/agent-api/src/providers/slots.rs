@@ -394,15 +394,15 @@ pub fn observed_of(cap: Option<&Value>) -> Value {
 }
 
 /// The value `cap` strata reports for the canonical registration of `slot` (what the reconciler compares against).
-/// A registration whose destination slot sync skips (platform-internal/non-public) is never pushed to strata, so
-/// its expected value is the deployment default and the reconciler reports no drift against it.
+/// A registration whose slot sync is blocked (platform-internal/non-public destination, or a chat format strata's
+/// OpenAI chat dialect cannot speak) is never pushed to strata, so its expected value is the deployment default and
+/// the reconciler reports no drift against it.
 pub fn expected_cap(slot: Slot, row: Option<&EndpointRow>) -> Value {
     match row {
         Some(r)
             if r.destination_url.is_some()
                 && r.model.is_some()
-                && crate::services::slot_sync_skip_reason(r.destination_url.as_deref())
-                    .is_none() =>
+                && crate::services::row_slot_sync_block_reason(r).is_none() =>
         {
             let kind = kind_for_slot(slot, r.provider.as_deref());
             let dialect = slot.dialect(kind).unwrap_or(kind);
@@ -453,7 +453,12 @@ pub fn slot_json(
     state: Option<&SlotState>,
     withheld: Option<&Value>,
 ) -> Value {
-    let configured = row.is_some_and(|r| r.model.is_some() && r.destination_url.is_some());
+    // A row whose slot sync is blocked is never pushed to strata (the deployment default governs).
+    let configured = row.is_some_and(|r| {
+        r.model.is_some()
+            && r.destination_url.is_some()
+            && crate::services::row_slot_sync_block_reason(r).is_none()
+    });
     let own = row.filter(|_| configured);
     let source = if configured { "tenant" } else { "default" };
     json!({
