@@ -1016,7 +1016,10 @@ pub async fn save_endpoint(
         .fetch_one(&mut *c)
         .await?;
     let token_replaced = matches!(write.token, TokenChange::Replace(_));
-    sync_slot(c, tenant, &row, token_replaced).await?;
+    let had_public_destination = existing.is_some_and(|r| {
+        r.destination_url.is_some() && slot_sync_skip_reason(r.destination_url.as_deref()).is_none()
+    });
+    sync_slot(c, tenant, &row, token_replaced, had_public_destination).await?;
     if let Some(slot) = slot_for_service(&row.service) {
         let from = existing.and_then(|r| r.model.as_deref());
         crate::knowledge::model_changes::on_slot_saved(
@@ -1120,6 +1123,7 @@ async fn sync_slot(
     tenant: Uuid,
     row: &EndpointRow,
     token_replaced: bool,
+    had_public_destination: bool,
 ) -> ApiResult<()> {
     use crate::providers::slots::SlotDesign;
     let Some(slot) = slot_for_service(&row.service) else {
@@ -1132,12 +1136,34 @@ async fn sync_slot(
             .map(crate::providers::slots::host_of)
             .unwrap_or_else(|| "the provider".into());
         let target = crate::providers::slots::target_of(slot);
-        // A failed/dead push for this slot alone is cleared here: the skipped destination is not an operator
-        // alert. Rows that also carry another slot are left for that slot's next save.
+        // Whether strata can hold an older public registration for this slot (a prior public save, an unsent or
+        // failed push, or a pushed/observed baseline): it must be removed so strata falls back to its default.
+        let removal_needed: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM provision_outbox \
+                  WHERE tenant_id = $1 AND target = $2 AND op = 'connections_put' \
+                    AND status IN ('pending', 'failed', 'dead') \
+                    AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'slots') e \
+                                 WHERE e->>'slot' = $3) \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM tenant_service_slot_state \
+                  WHERE tenant_id = $1 AND slot = $3 \
+                    AND (pushed_fpr <> 'none' OR observed ->> 'source' = 'tenant'))",
+        )
+        .bind(tenant)
+        .bind(target.as_str())
+        .bind(slot.as_str())
+        .fetch_one(&mut *c)
+        .await?;
+        // Superseded pending/failed/dead pushes of this slot alone are cancelled: they carry an old public URL
+        // and the skipped destination is not an operator alert. Rows that also carry another slot are left for
+        // that slot's next save; the removal push below preserves their other-slot entries.
         sqlx::query(
             "UPDATE provision_outbox SET status = 'cancelled', completed_at = now(), updated_at = now() \
               WHERE tenant_id = $1 AND target = $2 AND op = 'connections_put' \
-                AND status IN ('failed', 'dead') \
+                AND status IN ('pending', 'failed', 'dead') \
+                AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'slots') e \
+                             WHERE e->>'slot' = $3) \
                 AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'slots') e \
                                  WHERE e->>'slot' <> $3)",
         )
@@ -1146,6 +1172,11 @@ async fn sync_slot(
         .bind(slot.as_str())
         .execute(&mut *c)
         .await?;
+        if had_public_destination || removal_needed {
+            // A configured=false entry removes the tenant registration (strata falls back to its default); the
+            // removed public URL is never sent, and the skipped internal URL is never queued.
+            crate::providers::slots::enqueue_push(c, tenant, slot, None, 0, None).await?;
+        }
         tracing::info!(
             service = %row.service,
             host = %host,

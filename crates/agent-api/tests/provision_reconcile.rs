@@ -173,3 +173,33 @@ async fn reconciler_skips_suspended_and_archived() {
         assert!(!asked, "strata was asked about skipped tenant {t}");
     }
 }
+
+#[tokio::test]
+async fn platform_internal_slot_destination_is_not_reported_as_drift() {
+    let t = Uuid::new_v4();
+    let (e, fake) = world(&[t]).await;
+    lock(&fake.rag).tenant_providers.insert(
+        t,
+        json!({
+            "embed": {"source": "default"},
+            "rerank": {"source": "default"},
+            "chat": {"source": "default"}
+        }),
+    );
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, \
+             token_sealed, token_fpr, token_aad, updated_by) \
+         VALUES ($1, 'llm_medium', $2, 'inference-router', 'inference_router', \
+                 'https://api.nonagentic.ai/inference-router', 'local-llm', \
+                 'v2:p1:AAAA', 'abcd1234', $1::text || ':service_token:' || $2::text, 'test')",
+    )
+    .bind(t)
+    .bind(Uuid::new_v4())
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!((r.tenants, r.drift_found, r.failed), (1, 0, 0), "{r:?}");
+    assert_eq!(drift(&e, t, "strata_rag").await, None);
+}

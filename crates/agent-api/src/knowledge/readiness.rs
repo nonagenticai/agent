@@ -8,10 +8,12 @@
 //! - D93: the job's model for a slot is its PINNED generation's (crate::knowledge::generations, per `cx.design`: the
 //!   draft pin for `of=draft`, the snapshot's for a release / live) for every root store its knowledge kinds bind;
 //!   only a job that binds no generation reads the tenant's `tenant_service_endpoint` registration for the slot's
-//!   canonical service. A pinned model or a configured service row (destination URL and model present) counts as
-//!   deployed; a missing/incomplete registration is `slot_not_deployed`. BYO tenant-services v1 has no
-//!   deployment-default fallback: legacy provider_slot rows reset to the deployment default are not tenant
-//!   registrations and are not migrated, so a missing canonical service blocks.
+//!   canonical service (`Slot::service_key`). A pinned model or a complete service row (destination URL and model
+//!   present) counts as deployed; a pinned slot with no model is the deployment default, and an incomplete row is
+//!   `slot_not_deployed`. With no model and no complete row, strata runs the deployment default (`source='default'`,
+//!   `tenant`, or no observation yet — a fresh tenant is not blocked by a fact nobody has read): the slot is NOT
+//!   deployed only when strata last reported it `unconfigured` (`tenant_service_slot_state.observed`, the successor
+//!   of `provider_slot_remote`).
 //! - go-live gaps: `key_required` (a configured model service whose required token is missing: every call
 //!   through [`llm::resolve`] answers `token_required`); `embed_push_withheld` (review I4) while the newest push
 //!   withheld the published embed model.
@@ -241,6 +243,15 @@ async fn pinned_sets(
     Ok(sets)
 }
 
+/// What strata last reported per slot (`tenant_service_slot_state.observed ->> 'source'`).
+async fn observed_sources(c: &mut PgConnection) -> ApiResult<BTreeMap<String, Option<String>>> {
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT slot, observed ->> 'source' FROM tenant_service_slot_state")
+            .fetch_all(&mut *c)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// `strata_rag.embed` → the slot, when the dependency is the service that holds it.
 fn parse_required(s: &str) -> Option<(&str, &str, Slot)> {
     let (dep, name) = s.split_once('.')?;
@@ -266,6 +277,7 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
     }
     let views = kind_views(&mut *c, cx).await?;
     let sets = pinned_sets(&mut *c, cx, &views).await?;
+    let observed = observed_sources(&mut *c).await?;
     let tenant: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
         .bind(cx.job.id)
         .fetch_optional(&mut *c)
@@ -276,7 +288,7 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
     };
     let mut out = Vec::new();
     for required in &cx.requires.slots {
-        let Some((_, _name, slot)) = parse_required(required) else {
+        let Some((_, name, slot)) = parse_required(required) else {
             // a slot no service holds can never be deployed: fail loud
             out.push(missing_slot(required));
             continue;
@@ -284,14 +296,19 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
         if !slot.required() {
             continue;
         }
-        let has_model = if sets.is_empty() {
-            services.iter().any(|r| {
-                r.service == slot.service_key() && r.destination_url.is_some() && r.model.is_some()
-            })
+        let observed_unconfigured =
+            observed.get(name).and_then(|s| s.as_deref()) == Some("unconfigured");
+        let deployed = if sets.is_empty() {
+            match services.iter().find(|r| r.service == slot.service_key()) {
+                Some(r) => r.destination_url.is_some() && r.model.is_some(),
+                None => !observed_unconfigured,
+            }
         } else {
-            sets.iter().all(|m| m.get(slot).is_some())
+            // A pinned generation's null field is the deployment default: a slot with no model in the
+            // generation is deployed unless strata last reported it `unconfigured`.
+            sets.iter().all(|m| m.get(slot).is_some()) || !observed_unconfigured
         };
-        if !has_model {
+        if !deployed {
             out.push(missing_slot(required));
         }
     }
