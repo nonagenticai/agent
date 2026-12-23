@@ -2158,70 +2158,65 @@ async fn a_stored_reply_retry_after_reaches_core_inbound_and_the_webchat_edge() 
     let ip = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"v-retry-chain-1"));
     let (sid, session) = c.session(&ip).await.expect("a webchat session opens");
     let wire = webchat::session_conversation_id(&sid);
-    let (core, case_id) = c.customer_case(&wire, "m-init-1", "hello").await;
+    let (core, case_id) = c
+        .customer_case(&wire, "m-retry-chain-1", "hello retry chain")
+        .await;
     sqlx::query("UPDATE web_chat_session SET conversation_id = $2 WHERE id = $1::uuid")
         .bind(&sid)
         .bind(&core)
         .execute(&c.e.owner)
         .await
         .unwrap();
-    let max_at: i64 = sqlx::query_scalar(
-        "SELECT max(at_ms) FROM conversation_message WHERE tenant_id = $1 AND conversation_id = $2",
-    )
-    .bind(c.t)
-    .bind(&core)
-    .fetch_one(&c.e.owner)
-    .await
-    .unwrap();
-    let customer_id = Uuid::now_v7();
-    let reply_id = Uuid::now_v7();
+    // The turn is qualified and still running: no reply exists when the edge's answer call arrives.
     sqlx::query(
-        "INSERT INTO conversation_message \
-            (tenant_id, job_id, conversation_id, message_id, role, author, text, case_id, at_ms, external_id) \
-         VALUES ($1, $2, $3, $4, 'customer', 'Femke', 'hello retry chain', $5, $6, 'm-retry-chain-1')",
+        "INSERT INTO case_event (tenant_id, job_id, case_id, kind, body) VALUES ($1, $2, $3, 'qualified', '{}')",
     )
     .bind(c.t)
     .bind(c.job)
-    .bind(&core)
-    .bind(customer_id)
     .bind(&case_id)
-    .bind(max_at + 10)
     .execute(&c.e.owner)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO conversation_message \
-            (tenant_id, job_id, conversation_id, message_id, role, author, text, case_id, at_ms) \
-         VALUES ($1, $2, $3, $4, 'agent', 'agent', 'The image service is busy right now.', $5, $6)",
-    )
-    .bind(c.t)
-    .bind(c.job)
-    .bind(&core)
-    .bind(reply_id)
-    .bind(&case_id)
-    .bind(max_at + 20)
-    .execute(&c.e.owner)
-    .await
-    .unwrap();
-    for (kind, body) in [
-        ("qualified", json!({})),
-        (
-            "reply",
-            json!({"message_id": reply_id.to_string(), "retry_after_s": 5}),
-        ),
-    ] {
-        sqlx::query(
-            "INSERT INTO case_event (tenant_id, job_id, case_id, kind, body) VALUES ($1, $2, $3, $4, $5)",
+    let owner = c.e.owner.clone();
+    let (tenant, job) = (c.t, c.job);
+    let (conv_id, case) = (core.clone(), case_id.clone());
+    let finish = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let max_at: i64 = sqlx::query_scalar(
+            "SELECT max(at_ms) FROM conversation_message WHERE tenant_id = $1 AND conversation_id = $2",
         )
-        .bind(c.t)
-        .bind(c.job)
-        .bind(&case_id)
-        .bind(kind)
-        .bind(body)
-        .execute(&c.e.owner)
+        .bind(tenant)
+        .bind(&conv_id)
+        .fetch_one(&owner)
         .await
         .unwrap();
-    }
+        let reply_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO case_event (tenant_id, job_id, case_id, kind, body) \
+             VALUES ($1, $2, $3, 'reply', $4)",
+        )
+        .bind(tenant)
+        .bind(job)
+        .bind(&case)
+        .bind(json!({"message_id": reply_id.to_string(), "retry_after_s": 5}))
+        .execute(&owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_message \
+                (tenant_id, job_id, conversation_id, message_id, role, author, text, case_id, at_ms) \
+             VALUES ($1, $2, $3, $4, 'agent', 'agent', 'The image service is busy right now.', $5, $6)",
+        )
+        .bind(tenant)
+        .bind(job)
+        .bind(&conv_id)
+        .bind(reply_id)
+        .bind(&case)
+        .bind(max_at + 10)
+        .execute(&owner)
+        .await
+        .unwrap();
+    });
     let req = edge_post(
         "/api/webchat/messages",
         json!({
@@ -2232,6 +2227,7 @@ async fn a_stored_reply_retry_after_reaches_core_inbound_and_the_webchat_edge() 
         Some(&session),
     );
     let r = edge.clone().oneshot(req).await.unwrap();
+    finish.await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(
         r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
