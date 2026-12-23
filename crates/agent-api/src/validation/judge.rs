@@ -521,7 +521,8 @@ fn compose_answer(
                         continue;
                     }
                     let score = hit_score(&hit);
-                    if score < MIN_HIT_SCORE {
+                    // identical to the runtime `above_floor` (`score >= floor`): a NaN score is no hit, not a pass
+                    if score.is_nan() || score < MIN_HIT_SCORE {
                         continue;
                     }
                     let citation = hit
@@ -1358,6 +1359,19 @@ mod tests {
         let answer = compose_answer(vec![leaf_answer(vec![reranked_low, dense_only])]).unwrap();
         assert!(answer.response.starts_with("Second"), "{}", answer.response);
         assert_eq!(answer.cited[0], "Second doc");
+    }
+
+    #[test]
+    fn a_nan_score_is_dropped_like_the_runtime_floor() {
+        let mut nan = hit(1, "NaN scored passage", "NaN doc", 0.0);
+        nan.scores.dense = Some(f32::NAN);
+        assert_eq!(
+            compose_answer(vec![leaf_answer(vec![nan])]).unwrap(),
+            Answer {
+                response: String::new(),
+                cited: Vec::new()
+            }
+        );
     }
 
     #[test]

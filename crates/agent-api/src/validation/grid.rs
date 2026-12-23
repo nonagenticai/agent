@@ -430,3 +430,49 @@ pub async fn latest_json(
         }),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partially_graded_grid_stays_done_and_an_empty_one_fails() {
+        // one graded question is enough for `done`: the rows that failed keep their pending state (a re-run fills them)
+        let partial = cuts::RunCounts {
+            total: 2,
+            graded: 1,
+            failed: 1,
+            not_reached: 0,
+            first_error: Some("rate_limited"),
+        };
+        assert_eq!(grade_result(partial, 2).unwrap(), partial);
+        // a grid that graded nothing is failed with the answer failure's code
+        let all_failed = cuts::RunCounts {
+            total: 2,
+            graded: 0,
+            failed: 1,
+            not_reached: 1,
+            first_error: Some("unavailable"),
+        };
+        let err = grade_result(all_failed, 2).unwrap_err();
+        assert!(
+            matches!(&err, ApiError::Unavailable("unavailable", _, _)),
+            "{err:?}"
+        );
+        // an error code that does not fit the column constraint becomes `not_graded`
+        let bad_code = cuts::RunCounts {
+            graded: 0,
+            failed: 1,
+            first_error: Some("Not A Code"),
+            ..cuts::RunCounts::default()
+        };
+        let err = grade_result(bad_code, 1).unwrap_err();
+        assert!(
+            matches!(&err, ApiError::Unavailable("not_graded", _, _)),
+            "{err:?}"
+        );
+        // no questions (never queued in practice): nothing to grade is not a failure
+        let empty = cuts::RunCounts::default();
+        assert_eq!(grade_result(empty, 0).unwrap(), empty);
+    }
+}
