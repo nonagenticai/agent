@@ -622,8 +622,8 @@ mod tests {
 
     #[test]
     fn request_url_keeps_the_base_origin_and_refuses_bad_bases() {
-        let ok = request_url("https://strata-rag.internal:8443/api", "/api/stores/x").unwrap();
-        assert_eq!(ok.as_str(), "https://strata-rag.internal:8443/api/stores/x");
+        let ok = request_url("https://strata-rag.example:8443/api", "/api/stores/x").unwrap();
+        assert_eq!(ok.as_str(), "https://strata-rag.example:8443/api/stores/x");
         let plain = request_url("http://strata-rag.test", "/api/query").unwrap();
         assert_eq!(plain.as_str(), "http://strata-rag.test/api/query");
         for bad in [
