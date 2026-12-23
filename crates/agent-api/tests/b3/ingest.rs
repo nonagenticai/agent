@@ -174,6 +174,23 @@ impl W {
             .unwrap()
     }
 
+    /// What strata last reported for `slot` (`tenant_service_slot_state.observed`).
+    async fn observe(&self, slot: &str, source: &str) {
+        sqlx::query(
+            "INSERT INTO tenant_service_slot_state (tenant_id, slot, observed_fpr, observed, observed_at) \
+             VALUES ($1, $2, 'none', $3, now()) \
+             ON CONFLICT (tenant_id, slot) DO UPDATE \
+                SET observed = EXCLUDED.observed, observed_fpr = EXCLUDED.observed_fpr, \
+                    observed_at = EXCLUDED.observed_at",
+        )
+        .bind(self.tenant)
+        .bind(slot)
+        .bind(json!({ "source": source }))
+        .execute(&self.e.owner)
+        .await
+        .unwrap();
+    }
+
     /// The tenant's oldest upload.
     async fn first_upload(&self) -> UploadRow {
         sqlx::query_as(
@@ -415,13 +432,14 @@ async fn retry_non_failed_409_conflict_passthrough() {
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
-/// BYO tenant-services v1 has no deployment-default fallback: a failed step whose canonical service row is
-/// missing is `slot_not_configured` (a legacy default slot is not migrated to the registry).
+/// A failed step whose canonical service row is missing and whose slot strata last reported `unconfigured` is
+/// `slot_not_configured`; a complete tenant service row clears it.
 #[tokio::test]
 async fn retry_failed_step_with_empty_slot_409_slot_not_configured() {
     let w = world().await;
     let sid = Uuid::new_v4();
     w.store("t6.slot.leaf", "leaf", None, Some(sid)).await;
+    w.observe("ocr", "unconfigured").await;
     let id = w.job(
         sid,
         "failed",
@@ -467,6 +485,54 @@ async fn retry_failed_step_with_empty_slot_409_slot_not_configured() {
         1
     );
     assert_eq!(w.audit_count("ingest.retried").await, 1);
+}
+
+/// A failed step whose slot is the deployment default (observed `default`/`tenant`, or not observed yet) is not
+/// empty: the retry reaches strata instead of 409 `slot_not_configured`.
+#[tokio::test]
+async fn retry_failed_step_with_deployment_default_slot_is_not_refused() {
+    let w = world().await;
+    let sid = Uuid::new_v4();
+    w.store("t6.slot.default.leaf", "leaf", None, Some(sid))
+        .await;
+    let failed = |w: &W| {
+        w.job(
+            sid,
+            "failed",
+            json!({"kind": "upload", "filename": "scan.pdf"}),
+            json!({}),
+            json!([
+                {"kind": "convert", "key": "", "status": "completed", "attempt": 1},
+                {"kind": "ocr_pages", "key": "p0", "status": "failed", "attempt": 3,
+                 "error": {"code": "unsupported_no_provider", "message": "no ocr provider"}},
+            ]),
+        )
+    };
+    // no observation yet: the deployment default counts as deployed
+    let id = failed(&w);
+    let (s, b) = w
+        .call(
+            &w.km,
+            "POST",
+            &format!("/api/knowledge/ingest-jobs/{id}/retry"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "queued");
+    // observed default and tenant registrations count as deployed too
+    for source in ["default", "tenant"] {
+        w.observe("ocr", source).await;
+        let id = failed(&w);
+        let (s, b) = w
+            .call(
+                &w.km,
+                "POST",
+                &format!("/api/knowledge/ingest-jobs/{id}/retry"),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{source}: {b}");
+        assert_eq!(b["status"], "queued");
+    }
 }
 
 #[tokio::test]

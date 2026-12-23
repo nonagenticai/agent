@@ -414,15 +414,24 @@ struct Binding {
     key: Option<SecretText>,
 }
 
+/// The slot service row's binding fields when it can be pushed to strata: a configured slot service with a
+/// destination and model whose host is public (platform-internal destinations are never pushed).
+fn binding_fields(r: &services::EndpointRow) -> Option<(Slot, &str, &str)> {
+    let slot = Slot::for_service(&r.service)?;
+    let base_url = r.destination_url.as_deref()?;
+    let model = r.model.as_deref()?;
+    if services::slot_sync_skip_reason(Some(base_url)).is_some() {
+        return None;
+    }
+    Some((slot, base_url, model))
+}
+
 /// The tenant's configured slot services with an endpoint, tokens opened with their stored AAD scope.
 async fn bindings(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResult<Vec<Binding>> {
     let rows = services::rows(&mut *c, tenant).await?;
     let mut out = Vec::new();
     for r in rows {
-        let Some(slot) = Slot::for_service(&r.service) else {
-            continue;
-        };
-        let (Some(base_url), Some(model)) = (r.destination_url.clone(), r.model.clone()) else {
+        let Some((slot, base_url, model)) = binding_fields(&r) else {
             continue;
         };
         let kind = crate::providers::slots::kind_for_slot(slot, r.provider.as_deref()).to_string();
@@ -430,8 +439,8 @@ async fn bindings(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResul
         out.push(Binding {
             slot,
             kind,
-            base_url,
-            model,
+            base_url: base_url.to_string(),
+            model: model.to_string(),
             key,
         });
     }
@@ -1397,5 +1406,61 @@ mod tests {
         }];
         let v = entries_json(&e).unwrap();
         assert_eq!(entries_of(&v).unwrap(), e);
+    }
+
+    fn endpoint(service: &str, url: Option<&str>, model: Option<&str>) -> services::EndpointRow {
+        services::EndpointRow {
+            id: Uuid::new_v4(),
+            service: service.into(),
+            provider: Some("openai_compatible".into()),
+            api_format: Some("openai_chat".into()),
+            destination_url: url.map(str::to_string),
+            model: model.map(str::to_string),
+            token_sealed: None,
+            token_fpr: None,
+            token_aad: None,
+            settings: json!({}),
+            updated_at: Utc::now(),
+            updated_by: "test".into(),
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn bindings_skip_platform_internal_destinations() {
+        for (service, url) in [
+            ("embedding", "https://api.nonagentic.ai/inference-router"),
+            ("reranker", "https://reranker.corp.lan/v1"),
+            ("llm_medium", "https://10.0.0.5/v1"),
+        ] {
+            assert!(
+                binding_fields(&endpoint(service, Some(url), Some("m"))).is_none(),
+                "{service} at {url} must not be bound in strata"
+            );
+        }
+        let public = endpoint(
+            "embedding",
+            Some("https://provider.example/v1"),
+            Some("e-1"),
+        );
+        let (slot, base_url, model) = binding_fields(&public).unwrap();
+        assert_eq!(slot, Slot::Embed);
+        assert_eq!((base_url, model), ("https://provider.example/v1", "e-1"));
+        assert!(
+            binding_fields(&endpoint(
+                "docling",
+                Some("https://provider.example/v1"),
+                Some("m")
+            ))
+            .is_none()
+        );
+        assert!(
+            binding_fields(&endpoint(
+                "embedding",
+                Some("https://provider.example/v1"),
+                None
+            ))
+            .is_none()
+        );
     }
 }

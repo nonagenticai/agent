@@ -9,10 +9,11 @@
 //!   draft pin for `of=draft`, the snapshot's for a release / live) for every root store its knowledge kinds bind;
 //!   only a job that binds no generation reads the tenant's `tenant_service_endpoint` registration for the slot's
 //!   canonical service (`Slot::service_key`). A pinned model or a complete service row (destination URL and model
-//!   present) counts as deployed; an incomplete row is `slot_not_deployed`. With no row, strata runs the deployment
-//!   default (`source='default'`, `tenant`, or no observation yet — a fresh tenant is not blocked by a fact nobody
-//!   has read): the slot is NOT deployed only when strata last reported it `unconfigured`
-//!   (`tenant_service_slot_state.observed`, the successor of `provider_slot_remote`).
+//!   present) counts as deployed; a pinned slot with no model is the deployment default, and an incomplete row is
+//!   `slot_not_deployed`. With no model and no complete row, strata runs the deployment default (`source='default'`,
+//!   `tenant`, or no observation yet — a fresh tenant is not blocked by a fact nobody has read): the slot is NOT
+//!   deployed only when strata last reported it `unconfigured` (`tenant_service_slot_state.observed`, the successor
+//!   of `provider_slot_remote`).
 //! - go-live gaps: `key_required` (a configured model service whose required token is missing: every call
 //!   through [`llm::resolve`] answers `token_required`); `embed_push_withheld` (review I4) while the newest push
 //!   withheld the published embed model.
@@ -295,13 +296,17 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
         if !slot.required() {
             continue;
         }
+        let observed_unconfigured =
+            observed.get(name).and_then(|s| s.as_deref()) == Some("unconfigured");
         let deployed = if sets.is_empty() {
             match services.iter().find(|r| r.service == slot.service_key()) {
                 Some(r) => r.destination_url.is_some() && r.model.is_some(),
-                None => observed.get(name).and_then(|s| s.as_deref()) != Some("unconfigured"),
+                None => !observed_unconfigured,
             }
         } else {
-            sets.iter().all(|m| m.get(slot).is_some())
+            // A pinned generation's null field is the deployment default: a slot with no model in the
+            // generation is deployed unless strata last reported it `unconfigured`.
+            sets.iter().all(|m| m.get(slot).is_some()) || !observed_unconfigured
         };
         if !deployed {
             out.push(missing_slot(required));

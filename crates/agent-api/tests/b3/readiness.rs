@@ -478,6 +478,47 @@ async fn readiness_reads_pinned_model_set_not_tenant_slot() {
     assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
 }
 
+/// A pinned generation whose field for a required slot is null runs the deployment default: the slot is deployed
+/// unless strata last reported it `unconfigured` (an absent observation counts as the deployment default).
+#[tokio::test]
+async fn pinned_generation_default_slot_follows_observed_source() {
+    let w = world().await;
+    let root = w.store("kb", "group", None, None).await;
+    w.store("policy", "leaf", Some(root), Some(Uuid::new_v4()))
+        .await;
+    w.generation(root, None).await;
+    w.kind("returns", true, Some("kb/policy"), &[]).await;
+
+    // no observation yet: the deployment default counts as deployed
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
+
+    // observed default and tenant registrations count as deployed
+    for source in ["default", "tenant"] {
+        w.observe("embed", source).await;
+        let a = w
+            .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+            .await;
+        assert!(a.blocking.is_empty(), "{source}: {:?}", slots_of(&a));
+    }
+
+    // observed unconfigured is missing
+    w.observe("embed", "unconfigured").await;
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert_eq!(slots_of(&a), ["strata_rag.embed"]);
+    assert_eq!(
+        dor(&a, "dor_slots"),
+        (
+            ReadinessStatus::Missing,
+            "Missing: strata_rag.embed".to_string()
+        )
+    );
+}
+
 /// An absent `llm_small` service row is no gap (the tenant simply has no model configured); a row with its token
 /// stored leaves the board clean too.
 #[tokio::test]

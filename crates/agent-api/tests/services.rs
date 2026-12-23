@@ -3275,3 +3275,147 @@ async fn slot_sync_skips_platform_internal_destination_without_outbox_row() {
         "platform-internal destination must not queue a strata slot push"
     );
 }
+
+#[tokio::test]
+async fn slot_sync_skip_to_platform_internal_cancels_stale_public_push_and_queues_removal() {
+    let (e, tenant, admin, _observer) = world().await;
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_medium",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "m",
+            "token": "slot-secret"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let stale: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "SELECT id, status::text, payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put' \
+          ORDER BY created_at, id",
+    )
+    .bind(tenant)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(stale[0].1, "pending");
+    assert_eq!(
+        stale[0].2["slots"][0]["base_url"],
+        "https://provider.example/v1"
+    );
+
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_medium",
+        &admin,
+        json!({
+            "destination_url": "https://api.nonagentic.ai/inference-router",
+            "provider": "inference-router",
+            "api_format": "inference_router",
+            "model": "local-llm",
+            "token": "slot-secret"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let rows: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "SELECT id, status::text, payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put' \
+          ORDER BY created_at, id",
+    )
+    .bind(tenant)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    let old = rows
+        .iter()
+        .find(|(id, _, _)| *id == stale[0].0)
+        .expect("the superseded pending row");
+    assert_eq!(old.1, "cancelled", "stale public push cancelled: {rows:?}");
+    let pending: Vec<&Value> = rows
+        .iter()
+        .filter(|(_, status, _)| status == "pending")
+        .map(|(_, _, payload)| payload)
+        .collect();
+    assert_eq!(pending.len(), 1, "{rows:?}");
+    assert_eq!(pending[0]["slots"].as_array().unwrap().len(), 1);
+    let entry = &pending[0]["slots"][0];
+    assert_eq!(entry["slot"], "chat", "{entry}");
+    assert_eq!(entry["configured"], false, "{entry}");
+    assert!(entry["base_url"].is_null(), "{entry}");
+    for (_, status, payload) in &rows {
+        let text = payload.to_string();
+        assert!(!text.contains("provider.example"), "{status}: {text}");
+        assert!(!text.contains("api.nonagentic.ai"), "{status}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn slot_sync_skip_preserves_multi_slot_pending_row_and_replaces_own_entry() {
+    let (e, tenant, admin, _observer) = world().await;
+    let row_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO provision_outbox (tenant_id, target, op, dedupe_key, payload, created_by) \
+         VALUES ($1, 'strata_rag', 'connections_put', 'strata_rag:connections_put', $2, 'test') \
+         RETURNING id",
+    )
+    .bind(tenant)
+    .bind(json!({"slots": [
+        {"slot": "chat", "configured": true, "kind": "openai_compatible",
+         "base_url": "https://provider.example/v1", "model": "m", "key_ref": null,
+         "version": 1, "release": null},
+        {"slot": "embed", "configured": true, "kind": "openai_compatible",
+         "base_url": "https://embed.example/v1", "model": "e", "key_ref": null,
+         "version": 1, "release": null}
+    ]}))
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_medium",
+        &admin,
+        json!({
+            "destination_url": "https://api.nonagentic.ai/inference-router",
+            "provider": "inference-router",
+            "api_format": "inference_router",
+            "model": "local-llm",
+            "token": "slot-secret"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (status, payload): (String, Value) =
+        sqlx::query_as("SELECT status::text, payload FROM provision_outbox WHERE id = $1")
+            .bind(row_id)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        status, "pending",
+        "a pending row carrying another slot is not cancelled"
+    );
+    let slots = payload["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2, "{payload}");
+    let chat = slots.iter().find(|e| e["slot"] == "chat").unwrap();
+    assert_eq!(chat["configured"], false, "{chat}");
+    assert!(chat["base_url"].is_null(), "{chat}");
+    let embed = slots.iter().find(|e| e["slot"] == "embed").unwrap();
+    assert_eq!(embed["base_url"], "https://embed.example/v1", "{embed}");
+    assert!(
+        !payload.to_string().contains("provider.example"),
+        "{payload}"
+    );
+    assert!(
+        !payload.to_string().contains("api.nonagentic.ai"),
+        "{payload}"
+    );
+}
