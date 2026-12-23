@@ -92,6 +92,8 @@ struct Inner {
     delete_attempts: Vec<(Uuid, String)>,
     /// Licence subjects whose `DELETE` answers 500 (a subject-specific fault; other credentials still work).
     delete_fail_subjects: HashSet<String>,
+    /// Artifact ids whose `DELETE` answers 500 (a per-artifact fault for partial-delete intent tests).
+    delete_fail_artifacts: HashSet<Uuid>,
     /// Every licence token the fake accepts, with its tenant and licence subject.
     tokens: Vec<Token>,
 }
@@ -159,9 +161,19 @@ impl Artifacts {
             .insert(subject.to_string());
     }
     /// Clear every `DELETE` fault: the global flag and all per-subject ones.
+    /// Answer `DELETE` with 500 for one artifact id; other artifacts/credentials still work.
+    pub fn fail_delete_for_artifact(&self, artifact: Uuid) {
+        self.inner
+            .lock()
+            .unwrap()
+            .delete_fail_artifacts
+            .insert(artifact);
+    }
     pub fn clear_delete_failures(&self) {
         self.delete_fails.store(false, Ordering::SeqCst);
-        self.inner.lock().unwrap().delete_fail_subjects.clear();
+        let mut g = self.inner.lock().unwrap();
+        g.delete_fail_subjects.clear();
+        g.delete_fail_artifacts.clear();
     }
     pub fn bytes_of(&self, artifact: Uuid) -> Option<Vec<u8>> {
         self.inner
@@ -436,7 +448,10 @@ async fn remove(
     let failed_global = a.delete_fails.load(Ordering::SeqCst);
     let mut g = a.inner.lock().unwrap();
     g.delete_attempts.push((id, subject.clone()));
-    if failed_global || g.delete_fail_subjects.contains(&subject) {
+    if failed_global
+        || g.delete_fail_subjects.contains(&subject)
+        || g.delete_fail_artifacts.contains(&id)
+    {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     g.deletes.push(id);

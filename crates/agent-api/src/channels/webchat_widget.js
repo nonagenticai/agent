@@ -1896,11 +1896,59 @@
   }
 
   var busy = false;
+  var cooling = false;
+  var hintTimer = null;
+  var hintText = "";
+  var MAX_HINT_MS = 300000;
+  function applySendDisabled() {
+    sendBtn.disabled = busy || cooling;
+  }
   function setBusy(b) {
     busy = b;
-    sendBtn.disabled = b;
+    applySendDisabled();
     typing.hidden = !b;
     if (b) scrollDown();
+  }
+
+  /* A Retry-After hint carried by an answered response or a customer stream frame: show the localized wait,
+     disable sending, and clear both when the interval elapses. Invalid/non-positive hints are ignored. */
+  function hintMsFromSeconds(seconds) {
+    if (typeof seconds !== "number" || !isFinite(seconds) || seconds <= 0) return null;
+    return Math.min(seconds * 1000, MAX_HINT_MS);
+  }
+  function applyRetryHintMs(ms) {
+    if (typeof ms !== "number" || !isFinite(ms) || ms <= 0) return false;
+    var bounded = Math.min(ms, MAX_HINT_MS);
+    var seconds = Math.max(1, Math.ceil(bounded / 1000));
+    var msg = t("rateLimitedWait", { seconds: seconds });
+    cooling = true;
+    hintText = msg;
+    applySendDisabled();
+    setStatus(msg);
+    if (hintTimer !== null) {
+      clearTimeout(hintTimer);
+      hintTimer = null;
+    }
+    hintTimer = setTimeout(function () {
+      hintTimer = null;
+      cooling = false;
+      hintText = "";
+      applySendDisabled();
+      if (status.textContent === msg) setStatus("");
+    }, bounded);
+    return true;
+  }
+  function applyRetryHintSeconds(seconds) {
+    var ms = hintMsFromSeconds(seconds);
+    return ms === null ? false : applyRetryHintMs(ms);
+  }
+  /* Retry-After header on a 200 answered response (in-process JSON/SSE), as ms. Null when absent/invalid. */
+  function answeredHeaderHintMs(res) {
+    if (!res || res.status !== 200 || !res.ok) return null;
+    if (!res.headers || typeof res.headers.get !== "function") return null;
+    var parsed = parseRetryAfter(res.headers.get("retry-after"), Date.now());
+    if (parsed === null || parsed <= 0) return null;
+    return Math.min(parsed, MAX_HINT_MS);
   }
 
   function setOpen(open, quiet) {
@@ -1964,7 +2012,12 @@
         return null;
       }
       if (frame.event === "done")
-        return { done: true, citations: frame.data && Array.isArray(frame.data.citations) ? frame.data.citations : [] };
+        return {
+          done: true,
+          citations: frame.data && Array.isArray(frame.data.citations) ? frame.data.citations : [],
+          retryAfterS:
+            frame.data && typeof frame.data.retry_after_s === "number" ? frame.data.retry_after_s : null
+        };
       if (frame.event === "error") return { error: (frame.data && frame.data.code) || "error" };
       return null;
     };
@@ -2052,6 +2105,7 @@
     } catch (err) {
       d = null;
     }
+    if (d && typeof d.retry_after_s === "number") applyRetryHintSeconds(d.retry_after_s);
     if (d && d.kind === "surface" && Array.isArray(d.surface)) {
       if (SURF && SURF.applyEnvelopes(state.surfaces, d.surface)) {
         save();
@@ -2574,6 +2628,10 @@
       return c.status === "ready";
     });
     if (busy) return;
+    if (cooling) {
+      if (hintText) setStatus(hintText);
+      return;
+    }
     if (typed && waiting) {
       setStatus(t("waitForFile"));
       return;
@@ -2614,6 +2672,7 @@
     var failure = null;
     var handled = false;
     var duplicate = false;
+    var retryHintMs = null;
     var sent = await post(text, id, false, sentIds, false);
     try {
       var res = sent.res;
@@ -2638,6 +2697,7 @@
         if (r && typeof r.id === "string" && r.id) answerId = r.id;
         else if (r && typeof r.message_id === "string" && r.message_id) answerId = r.message_id;
         if (r && typeof r.eta_minutes === "number") etaMinutes = r.eta_minutes;
+        if (r && typeof r.retry_after_s === "number") retryHintMs = hintMsFromSeconds(r.retry_after_s);
         duplicate = !!(r && r.status === "duplicate");
         handled = true;
       } else {
@@ -2652,7 +2712,9 @@
         });
         if (outcome.error) failure = { code: outcome.error, status: 200 };
         else if (Array.isArray(outcome.citations)) citations = outcome.citations;
+        if (typeof outcome.retryAfterS === "number") retryHintMs = hintMsFromSeconds(outcome.retryAfterS);
       }
+      if (!failure && retryHintMs === null && res && res.ok) retryHintMs = answeredHeaderHintMs(res);
     } catch (e) {
       failure = { code: "network", status: 0 };
     }
@@ -2694,6 +2756,7 @@
       });
     else render();
     input.focus();
+    if (!failure && retryHintMs !== null) applyRetryHintMs(retryHintMs);
     /* A resend whose first answer was lost comes back `duplicate`: the stored history holds that answer. */
     if (duplicate) resume();
     else openEvents();
@@ -2703,6 +2766,10 @@
   /* One POST of a rendered card's action; the edge validates it against this conversation's stored surface and
      runs the turn with the action's typed context (A2UI 1.0). */
   async function postAction(action, id, retried, rateRetried) {
+    if (cooling) {
+      if (hintText) setStatus(hintText);
+      return { failure: null, cooling: true };
+    }
     var f = await ensureSession();
     if (f) return { failure: f };
     var res;
@@ -2762,7 +2829,12 @@
       var failure = null;
       var duplicate = false;
       var handled = false;
+      var retryHintMs = null;
       var sent = await postAction(action, id, false, false);
+      if (sent && sent.cooling) {
+        setBusy(false);
+        return;
+      }
       try {
         var res = sent.res;
         if (sent.failure) {
@@ -2781,6 +2853,7 @@
           if (r && typeof r.id === "string" && r.id) answerId = r.id;
           else if (r && typeof r.message_id === "string" && r.message_id) answerId = r.message_id;
           if (r && typeof r.eta_minutes === "number") etaMinutes = r.eta_minutes;
+          if (r && typeof r.retry_after_s === "number") retryHintMs = hintMsFromSeconds(r.retry_after_s);
           duplicate = !!(r && r.status === "duplicate");
           handled = true;
         } else {
@@ -2790,7 +2863,9 @@
           });
           if (outcome.error) failure = { code: outcome.error, status: 200 };
           else if (Array.isArray(outcome.citations)) citations = outcome.citations;
+          if (typeof outcome.retryAfterS === "number") retryHintMs = hintMsFromSeconds(outcome.retryAfterS);
         }
+        if (!failure && retryHintMs === null && res && res.ok) retryHintMs = answeredHeaderHintMs(res);
       } catch (e) {
         failure = { code: "network", status: 0 };
       }
@@ -2812,6 +2887,7 @@
           etaMinutes: etaMinutes
         });
       else render();
+      if (!failure && retryHintMs !== null) applyRetryHintMs(retryHintMs);
       if (duplicate) resume();
       else openEvents();
     })();

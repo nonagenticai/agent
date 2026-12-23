@@ -394,6 +394,10 @@ pub struct HubEvent {
     /// A2UI 1.0: the surface's cumulative envelopes on a `surface` frame. Absent on every other kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<serde_json::Value>,
+    /// A customer-facing `Retry-After` hint in seconds, when the delivery carried one (e.g. a throttled answer the
+    /// sweeper delivered after its accept). The widget backs off and disables send for the interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 /// The id of a message the edge accepted for a web chat (`/internal/deliver`): `m_` + a uuid v7.
@@ -444,6 +448,10 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
         None if !attachments.is_empty() || surface.is_some() => "",
         None => return None,
     };
+    let retry_after_s = v["retry_after_s"]
+        .as_u64()
+        .filter(|s| *s > 0)
+        .map(|s| s.min(300));
     Some(HubEvent {
         // an SSE id never carries a control character (axum refuses one)
         id: v["id"]
@@ -460,6 +468,7 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
             .map(|n| n.chars().take(MAX_NAME_CHARS).collect()),
         attachments,
         surface,
+        retry_after_s,
     })
 }
 
@@ -3095,6 +3104,25 @@ mod tests {
     }
 
     #[test]
+    fn message_frames_pass_retry_after_through() {
+        let ev = upstream_event(
+            "event: message\ndata: {\"id\":\"m_1\",\"kind\":\"text\",\"text\":\"busy\",\"retry_after_s\":5}",
+        )
+        .unwrap();
+        assert_eq!(ev.retry_after_s, Some(5));
+        let none = upstream_event(
+            "event: message\ndata: {\"id\":\"m_2\",\"kind\":\"text\",\"text\":\"hi\"}",
+        )
+        .unwrap();
+        assert_eq!(none.retry_after_s, None);
+        let clamped = upstream_event(
+            "event: message\ndata: {\"id\":\"m_3\",\"kind\":\"text\",\"text\":\"busy\",\"retry_after_s\":999}",
+        )
+        .unwrap();
+        assert_eq!(clamped.retry_after_s, Some(300));
+    }
+
+    #[test]
     fn a_widget_version_is_eight_hex_and_moves_with_the_bytes() {
         let v = widget_version_of(b"console.log(1)");
         assert_eq!(v.len(), 8);
@@ -3654,5 +3682,107 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["status"], "answered");
         assert_eq!(body["retry_after_s"], json!(5), "{body}");
+    }
+
+    /// In-process (no core) edge: a throttled answer carries `retry_after_s` in the JSON response and its HTTP
+    /// `Retry-After` header, and in the SSE `done` frame payload.
+    #[tokio::test]
+    async fn in_process_answered_turn_carries_retry_after_in_json_header_and_done_frame() {
+        use crate::interaction::InteractionBackend;
+        use tower::ServiceExt;
+
+        struct Hint;
+        impl InteractionBackend for Hint {
+            fn respond(
+                &self,
+                _req: InteractionRequest,
+            ) -> BoxStream<'static, Result<BackendEvent, BackendError>> {
+                stream::iter(vec![
+                    Ok(BackendEvent::Delta("The image service is busy.".into())),
+                    Ok(BackendEvent::Done {
+                        usage: None,
+                        citations: Vec::new(),
+                        retry_after_s: Some(5),
+                    }),
+                ])
+                .boxed()
+            }
+        }
+        let key = "wk_aaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut st =
+            crate::channels::EdgeState::new(crate::channels::Registry::default(), Arc::new(Hint));
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            key.to_string(),
+            Scope {
+                tenant: Uuid::nil(),
+                job_id: Uuid::nil(),
+                job_key: "j1".into(),
+            },
+        );
+        let mut origins = BTreeSet::new();
+        origins.insert("https://shop.example".to_string());
+        st.webchat = Some(Arc::new(WebChat::new(WebChatConfig {
+            bindings,
+            allowed_origins: origins,
+            public_url: DEFAULT_PUBLIC_URL.into(),
+        })));
+        let app = crate::channels::router(st);
+        let request = |mid: &str, stream: bool| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/webchat/messages")
+                .header("content-type", "application/json")
+                .header("origin", "https://shop.example")
+                .body(Body::from(
+                    json!({
+                        "widget_key": key,
+                        "visitor_id": "visitor-12345678",
+                        "message_id": mid,
+                        "messages": [{"role": "user", "text": "draw a fox"}],
+                        "stream": stream,
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let r = app
+            .clone()
+            .oneshot(request("m-json-0001", false))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "the HTTP response carries Retry-After"
+        );
+        let bytes = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["text"], "The image service is busy.");
+        assert_eq!(body["retry_after_s"], json!(5), "{body}");
+
+        let r = app
+            .clone()
+            .oneshot(request("m-sse-00001", true))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let done = text
+            .split("\n\n")
+            .find(|b| b.contains("event: done"))
+            .unwrap_or_else(|| panic!("no done frame in {text}"));
+        let data = done
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap_or_else(|| panic!("no done data in {text}"));
+        let v: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(v["retry_after_s"], json!(5), "{text}");
     }
 }

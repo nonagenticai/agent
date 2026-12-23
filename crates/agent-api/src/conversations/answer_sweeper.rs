@@ -348,8 +348,21 @@ pub async fn deliver_answer(
     resp: &InboundResp,
 ) -> ApiResult<()> {
     match resp {
-        InboundResp::Answered { text, .. } => {
-            deliver(st, scope, conversation_id, DeliverKind::Text, text, None).await;
+        InboundResp::Answered {
+            text,
+            retry_after_s,
+            ..
+        } => {
+            deliver(
+                st,
+                scope,
+                conversation_id,
+                DeliverKind::Text,
+                text,
+                None,
+                *retry_after_s,
+            )
+            .await;
         }
         InboundResp::Queued {
             notice: true,
@@ -363,6 +376,7 @@ pub async fn deliver_answer(
             DeliverKind::HandoverNotice,
             "",
             *eta_minutes,
+            None,
         )
         .await =>
         {
@@ -388,12 +402,21 @@ async fn deliver(
     kind: DeliverKind,
     text: &str,
     eta_minutes: Option<u32>,
+    retry_after_s: Option<u64>,
 ) -> bool {
     let mut failed = 0;
     loop {
         let sent = tokio::time::timeout(
             DELIVERY_TIMEOUT,
-            staff::notify_customer(st, scope, conversation_id, kind, text, eta_minutes),
+            staff::notify_customer(
+                st,
+                scope,
+                conversation_id,
+                kind,
+                text,
+                eta_minutes,
+                retry_after_s,
+            ),
         )
         .await;
         match sent {

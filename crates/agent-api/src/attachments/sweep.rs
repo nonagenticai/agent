@@ -29,18 +29,23 @@
 //! stored licence. A stored token still present on an archived tenant (offboard archives first and parks/revokes
 //! after commit, leaving `licence_token_encrypted` populated) is still presented after the minted bearer: while
 //! revoke is only parked it may still delete with 2xx, and a 404 proves absence for its subject. When it is
-//! permanently refused (401/403), or when the archived tenant has no stored token left at all
-//! (`StoredLicence::ClearedPermanent`), the owner credential is permanently gone: an absence-only answer settles the
-//! row **terminally as retained** rather than deleted, because the blob may still exist at artifact_service and no
-//! credential can ever delete it. The row is dropped like a settled one so it never retries; telemetry records the
-//! honest outcome (`outcome=retained` metrics, `retained` result counts, one structured warning per terminal settle
-//! with reason `owner_credential_permanently_gone`). Active and suspended tenants keep the fail-closed retry on
-//! 401/403 and the re-issue-window protection (`StoredLicence::Cleared`).
+//! permanently refused (401/403), the refusal must repeat for `ARCHIVED_REFUSALS_BEFORE_RETAINED` consecutive
+//! archived-refusal settles (`refusal_attempts`, cleared by any non-refusal failure) before the owner credential is
+//! treated as permanently gone — artifact_service also answers 401 during a transient licence-introspection outage.
+//! An archived tenant whose stored token is unreadable or cleared
+//! (`StoredLicence::ClearedPermanent`) has no stored credential that can ever heal (reseal skips archived tenants),
+//! so it settles after the bearer attempt in one tick. Once the owner credential is gone, an absence-only answer
+//! settles the row **terminally as retained** rather than deleted (unless a 2xx delete proved removal), because the
+//! blob may still exist at artifact_service and no credential can ever delete it. The row is dropped like a settled
+//! one so it never retries; telemetry records the honest outcome (`outcome=retained` metrics, `retained` result
+//! counts, one structured warning per terminal settle with reason `owner_credential_permanently_gone`). Active and
+//! suspended tenants keep the fail-closed retry on 401/403 and the re-issue-window protection
+//! (`StoredLicence::Cleared`).
 //!
 //! The tombstone is dropped on success/retained settlement and kept with `attempts` + `last_error_at` on failure
 //! (back-off 30 s * 2^attempts, at most 1 h; the due list and the updates are definer functions, the credentials come
-//! from the tenant's own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|retained|failed}`,
-//! `agent_attachment_intents_total{outcome=resolved|retained|failed}` and the gauges
+//! from the tenant's own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|retained|refused|failed}`,
+//! `agent_attachment_intents_total{outcome=resolved|retained|refused|failed}` and the gauges
 //! `agent_attachment_tombstones_pending` / `agent_attachment_intents_pending`.
 use std::time::Duration;
 
@@ -62,7 +67,10 @@ pub const TOMBSTONE_EVERY: Duration = Duration::from_secs(60);
 /// outage (`_authorization_licence` classifies an introspection failure as inactive; under
 /// `AUTH_TENANT_PROOF_MODE=enforce` that is 401 `TENANT_PROOF_REQUIRED`, tested by
 /// `test_an_introspection_exception_is_refused_not_500`), so one refusal is not proof of a revoked credential.
-pub const ARCHIVED_REFUSALS_BEFORE_RETAINED: i32 = 3;
+/// Tracked separately from `attempts` in `refusal_attempts` (migration 0304): only consecutive archived stored-token
+/// refusals increment it; any non-refusal failure resets it to 0. With the existing backoff (30 s × 2^attempts)
+/// five consecutive refusals span about 15 minutes before the fifth settles retained.
+pub const ARCHIVED_REFUSALS_BEFORE_RETAINED: i32 = 5;
 
 /// Delete the swept rows: how many.
 pub async fn sweep(db: &PgPool) -> Result<i32, sqlx::Error> {
@@ -84,20 +92,21 @@ pub struct Tombstones {
 
 /// Work the due tombstones: delete each artifact at artifact_service and settle its tombstone.
 pub async fn process_tombstones(st: &AppState) -> Result<Tombstones, sqlx::Error> {
-    let due: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(
-        "SELECT tenant_id, artifact_id, attempts FROM agent_attachment_tombstones_due($1)",
+    let due: Vec<(Uuid, Uuid, i32, i32)> = sqlx::query_as(
+        "SELECT tenant_id, artifact_id, attempts, refusal_attempts \
+           FROM agent_attachment_tombstones_due($1)",
     )
     .bind(TOMBSTONE_BATCH)
     .fetch_all(&st.db)
     .await?;
     let client = ArtifactsClient::for_state(st);
     let mut out = Tombstones::default();
-    for (tenant, artifact, attempts) in due {
+    for (tenant, artifact, _attempts, refusal_attempts) in due {
         let creds = sweep_credentials(st, &client, tenant).await;
         if creds.licences.is_empty() {
             tracing::debug!(%tenant, "attachment_delete_without_licence");
         }
-        match delete_artifact(&client, &creds, artifact, attempts).await {
+        match delete_artifact(&client, &creds, artifact, refusal_attempts).await {
             Settle::Deleted => {
                 sqlx::query("SELECT agent_attachment_tombstone_done($1, $2)")
                     .bind(tenant)
@@ -123,6 +132,16 @@ pub async fn process_tombstones(st: &AppState) -> Result<Tombstones, sqlx::Error
                     reason = "owner_credential_permanently_gone",
                     "attachment_tombstone_retained"
                 );
+            }
+            Settle::RefusedPending => {
+                sqlx::query("SELECT agent_attachment_tombstone_refused($1, $2)")
+                    .bind(tenant)
+                    .bind(artifact)
+                    .execute(&st.db)
+                    .await?;
+                out.failed += 1;
+                metrics::counter!("agent_attachment_tombstones_total", "outcome" => "refused")
+                    .increment(1);
             }
             Settle::Pending => {
                 sqlx::query("SELECT agent_attachment_tombstone_failed($1, $2)")
@@ -159,15 +178,16 @@ pub struct Intents {
 /// `att:<attachment id>` at artifact_service and deleted (none found = done), and the intent is dropped. A failure
 /// keeps the intent with `attempts` + `last_error_at` (same back-off as the tombstones).
 pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
-    let due: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(
-        "SELECT tenant_id, attachment_id, attempts FROM agent_attachment_intents_due($1)",
+    let due: Vec<(Uuid, Uuid, i32, i32)> = sqlx::query_as(
+        "SELECT tenant_id, attachment_id, attempts, refusal_attempts \
+           FROM agent_attachment_intents_due($1)",
     )
     .bind(TOMBSTONE_BATCH)
     .fetch_all(&st.db)
     .await?;
     let client = ArtifactsClient::for_state(st);
     let mut out = Intents::default();
-    for (tenant, att, attempts) in due {
+    for (tenant, att, _attempts, refusal_attempts) in due {
         let claimed: bool = sqlx::query_scalar("SELECT agent_attachment_intent_claim($1, $2)")
             .bind(tenant)
             .bind(att)
@@ -177,7 +197,7 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
             // the upload finished and closed its intent between the list and the claim
             continue;
         }
-        match resolve_intent(st, &client, tenant, att, attempts).await {
+        match resolve_intent(st, &client, tenant, att, refusal_attempts).await {
             Settle::Deleted => {
                 sqlx::query("SELECT agent_attachment_intent_done($1, $2)")
                     .bind(tenant)
@@ -203,6 +223,16 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
                     reason = "owner_credential_permanently_gone",
                     "attachment_intent_retained"
                 );
+            }
+            Settle::RefusedPending => {
+                sqlx::query("SELECT agent_attachment_intent_refused($1, $2)")
+                    .bind(tenant)
+                    .bind(att)
+                    .execute(&st.db)
+                    .await?;
+                out.failed += 1;
+                metrics::counter!("agent_attachment_intents_total", "outcome" => "refused")
+                    .increment(1);
             }
             Settle::Pending => {
                 sqlx::query("SELECT agent_attachment_intent_failed($1, $2)")
@@ -265,7 +295,10 @@ enum Settle {
     /// Terminal settle without proof of removal: the archived tenant's stored-licence owner credential is
     /// permanently gone, so the blob may remain and no credential can ever delete it.
     Retained,
-    /// Retry later with the same back-off.
+    /// The archived stored credential was refused and the settle stays pending: increment the consecutive refusal
+    /// counter (never a lifetime `attempts` check).
+    RefusedPending,
+    /// Retry later with the same back-off; a non-refusal failure resets the consecutive refusal counter.
     Pending,
 }
 
@@ -337,24 +370,19 @@ async fn delete_artifact(
     client: &ArtifactsClient,
     creds: &SweepCredentials,
     artifact: Uuid,
-    attempts: i32,
+    refusal_attempts: i32,
 ) -> Settle {
     if creds.licences.is_empty() {
         return Settle::Pending;
     }
     let mut failed = false;
-    let mut owner_gone = creds.owner_gone;
-    let final_refusal = attempts.saturating_add(1) >= ARCHIVED_REFUSALS_BEFORE_RETAINED;
+    let mut archived_refused = false;
     for cred in &creds.licences {
         match client.delete_outcome(&cred.licence, artifact).await {
             Ok(DeleteOutcome::Deleted) => return Settle::Deleted,
             Ok(DeleteOutcome::NotFound) => {}
             Ok(DeleteOutcome::Refused) if cred.kind == CredentialKind::Stored && creds.archived => {
-                if final_refusal {
-                    owner_gone = true;
-                } else {
-                    failed = true;
-                }
+                archived_refused = true;
             }
             Ok(DeleteOutcome::Refused) | Err(_) => failed = true,
         }
@@ -362,7 +390,13 @@ async fn delete_artifact(
     if failed || !creds.complete {
         return Settle::Pending;
     }
-    if owner_gone {
+    if archived_refused {
+        if refusal_attempts.saturating_add(1) >= ARCHIVED_REFUSALS_BEFORE_RETAINED {
+            Settle::Retained
+        } else {
+            Settle::RefusedPending
+        }
+    } else if creds.owner_gone {
         Settle::Retained
     } else {
         Settle::Deleted
@@ -370,16 +404,18 @@ async fn delete_artifact(
 }
 
 /// Delete every artifact tagged for attachment `att` of `tenant`, trying each obtained credential and deleting with
-/// the one that found it. A 2xx delete proves removal and settles even when another credential could not be obtained;
-/// an absence-only answer settles only when the credential set was complete and every lookup/delete succeeded. On an
-/// archived tenant a 401/403 from the stored credential is permanent and settles absence as terminal-retained. Any
-/// other error keeps the intent pending for retry.
+/// the one that found it. Settlement is fail-closed: every reachable lookup must succeed and every found artifact's
+/// delete must answer 2xx/404 before the intent can settle. A partial failure keeps it pending even when another
+/// delete answered 2xx. On an archived tenant a 401/403 from the stored credential means its owner credential is
+/// permanently gone: the bearer lookups/deletes must still all succeed, and the intent settles `Deleted` only when an
+/// artifact was actually removed (2xx) — an absence-only answer runs the consecutive-refusal limit and settles
+/// terminal-retained. Any other error keeps the intent pending for retry.
 async fn resolve_intent(
     st: &AppState,
     client: &ArtifactsClient,
     tenant: Uuid,
     att: Uuid,
-    attempts: i32,
+    refusal_attempts: i32,
 ) -> Settle {
     let creds = sweep_credentials(st, client, tenant).await;
     if creds.licences.is_empty() {
@@ -388,47 +424,40 @@ async fn resolve_intent(
     }
     let mut failed = false;
     let mut removed = false;
-    let mut owner_gone = creds.owner_gone;
-    let final_refusal = attempts.saturating_add(1) >= ARCHIVED_REFUSALS_BEFORE_RETAINED;
+    let mut archived_refused = false;
     for cred in &creds.licences {
         let stored_refused = cred.kind == CredentialKind::Stored && creds.archived;
         match client.find_by_attachment_outcome(&cred.licence, att).await {
             Err(_) => failed = true,
-            Ok(LookupOutcome::Refused) if stored_refused => {
-                if final_refusal {
-                    owner_gone = true;
-                } else {
-                    failed = true;
-                }
-            }
+            Ok(LookupOutcome::Refused) if stored_refused => archived_refused = true,
             Ok(LookupOutcome::Refused) => failed = true,
             Ok(LookupOutcome::Found(found)) => {
                 for artifact in found {
                     match client.delete_outcome(&cred.licence, artifact).await {
                         Ok(DeleteOutcome::Deleted) => removed = true,
                         Ok(DeleteOutcome::NotFound) => {}
-                        Ok(DeleteOutcome::Refused) if stored_refused => {
-                            if final_refusal {
-                                owner_gone = true;
-                            } else {
-                                failed = true;
-                            }
-                        }
+                        Ok(DeleteOutcome::Refused) if stored_refused => archived_refused = true,
                         Ok(DeleteOutcome::Refused) | Err(_) => failed = true,
                     }
                 }
             }
         }
     }
-    // A confirmed 2xx delete proves removal even when another credential failed (e.g. a stale stored credential on
-    // an active tenant alongside a bearer-owned artifact); fail-closed applies only to absence-only settlements.
-    if removed {
-        return Settle::Deleted;
-    }
+    // A partial failure never drops the intent while any artifact could remain: every reachable lookup must have
+    // succeeded and every found artifact delete must have succeeded (2xx/404).
     if failed || !creds.complete {
         return Settle::Pending;
     }
-    if owner_gone {
+    if removed {
+        return Settle::Deleted;
+    }
+    if archived_refused {
+        if refusal_attempts.saturating_add(1) >= ARCHIVED_REFUSALS_BEFORE_RETAINED {
+            Settle::Retained
+        } else {
+            Settle::RefusedPending
+        }
+    } else if creds.owner_gone {
         Settle::Retained
     } else {
         Settle::Deleted

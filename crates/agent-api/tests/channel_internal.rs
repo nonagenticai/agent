@@ -1376,6 +1376,7 @@ async fn a_web_chat_delivery_reaches_the_customer_through_every_edge_replica() {
             DeliverKind::CsatRequest,
             "How did we do? Reply 1-5",
             None,
+            None,
         )
         .await
     );
@@ -1386,6 +1387,27 @@ async fn a_web_chat_delivery_reaches_the_customer_through_every_edge_replica() {
         assert!(seen.contains(r#""kind":"csat_request""#), "{seen}");
         // the id the accepting edge named
         assert!(seen.contains("id: out-"), "{seen}");
+    }
+    // a delivered answer carrying retry_after_s keeps the hint through the edge's customer SSE proxy
+    assert!(
+        staff::notify_customer(
+            &c.e.state,
+            &scope,
+            &id,
+            DeliverKind::Text,
+            "The image service is busy; try again shortly.",
+            None,
+            Some(5),
+        )
+        .await
+    );
+    for body in &mut bodies {
+        let seen = read_until(body, "retry_after_s").await;
+        assert!(seen.contains(r#""retry_after_s":5"#), "{seen}");
+        assert!(
+            seen.contains("The image service is busy; try again shortly."),
+            "{seen}"
+        );
     }
 }
 
@@ -2124,4 +2146,101 @@ async fn webchat_message_accept_language_fills_an_absent_session_locale() {
             .await
             .unwrap();
     assert_eq!(stored.as_deref(), Some("de"));
+}
+
+/// Full hop: a stored `reply` case event with `retry_after_s: 5` is read by `RuntimeBackend.reply_retry_after`
+/// into `Outcome::Replied`, returned by core's internal inbound, and relayed by the core-linked edge as the widget
+/// JSON `retry_after_s` plus the HTTP `Retry-After` header.
+#[tokio::test]
+async fn a_stored_reply_retry_after_reaches_core_inbound_and_the_webchat_edge() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-retry-chain").await).await;
+    let edge = edge_and_core(&c).await;
+    let ip = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"v-retry-chain-1"));
+    let (sid, session) = c.session(&ip).await.expect("a webchat session opens");
+    let wire = webchat::session_conversation_id(&sid);
+    let (core, case_id) = c.customer_case(&wire, "m-init-1", "hello").await;
+    sqlx::query("UPDATE web_chat_session SET conversation_id = $2 WHERE id = $1::uuid")
+        .bind(&sid)
+        .bind(&core)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let max_at: i64 = sqlx::query_scalar(
+        "SELECT max(at_ms) FROM conversation_message WHERE tenant_id = $1 AND conversation_id = $2",
+    )
+    .bind(c.t)
+    .bind(&core)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    let customer_id = Uuid::now_v7();
+    let reply_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO conversation_message \
+            (tenant_id, job_id, conversation_id, message_id, role, author, text, case_id, at_ms, external_id) \
+         VALUES ($1, $2, $3, $4, 'customer', 'Femke', 'hello retry chain', $5, $6, 'm-retry-chain-1')",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(&core)
+    .bind(customer_id)
+    .bind(&case_id)
+    .bind(max_at + 10)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_message \
+            (tenant_id, job_id, conversation_id, message_id, role, author, text, case_id, at_ms) \
+         VALUES ($1, $2, $3, $4, 'agent', 'agent', 'The image service is busy right now.', $5, $6)",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(&core)
+    .bind(reply_id)
+    .bind(&case_id)
+    .bind(max_at + 20)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    for (kind, body) in [
+        ("qualified", json!({})),
+        (
+            "reply",
+            json!({"message_id": reply_id.to_string(), "retry_after_s": 5}),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO case_event (tenant_id, job_id, case_id, kind, body) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(c.t)
+        .bind(c.job)
+        .bind(&case_id)
+        .bind(kind)
+        .bind(body)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    }
+    let req = edge_post(
+        "/api/webchat/messages",
+        json!({
+            "widget_key": "wk_test", "visitor_id": "v-retry-chain-1",
+            "message_id": "m-retry-chain-1",
+            "messages": [{"role": "user", "text": "hello retry chain"}],
+        }),
+        Some(&session),
+    );
+    let r = edge.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("5"),
+        "the edge HTTP response carries Retry-After"
+    );
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    let b: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(b["status"], "answered", "{b}");
+    assert_eq!(b["text"], "The image service is busy right now.", "{b}");
+    assert_eq!(b["retry_after_s"], json!(5), "{b}");
 }

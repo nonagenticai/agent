@@ -6,7 +6,8 @@ use crate::common;
 
 use std::time::Duration;
 
-use agent_api::channels::core::DeliverKind;
+use agent_api::channels::core::{DeliverKind, InboundResp};
+use agent_api::conversations::answer_sweeper;
 use agent_api::conversations::hub::Frame;
 use agent_api::conversations::webchat_stream::{EVENT, STREAM_SLOTS, published};
 use agent_api::interaction::{ConversationRef, Scope};
@@ -152,6 +153,7 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         Some(" Mara "),
         "m_1",
         None,
+        None,
     )
     .await;
     published(
@@ -163,6 +165,7 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         "Blank name",
         Some("  "),
         "m_2",
+        None,
         None,
     )
     .await;
@@ -176,6 +179,7 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         None,
         "m_3",
         Some(15),
+        None,
     )
     .await;
     let seen = read_until(&mut body, "m_3").await;
@@ -202,4 +206,51 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         "{seen}"
     );
     assert!(by_id("m_3").get("name").is_none(), "{seen}");
+}
+
+/// A delivered answer carrying `retry_after_s` (e.g. the stuck-accept sweeper answering a throttled image turn)
+/// carries the hint on the customer webchat SSE frame's data.
+#[tokio::test]
+async fn a_delivered_answer_carries_retry_after_to_the_customer_stream() {
+    let c = conv::setup().await;
+    let (id, case_id) = c.customer_case("wc-1", "m1", "Hello").await;
+    let q = format!("tenant={}&job_id={}&binding_id={}", c.t, c.job, c.wc);
+    let url = format!("/api/internal/channel/webchat/conversations/{id}/events?{q}");
+    let r = tokio::time::timeout(WAIT, c.e.app.clone().oneshot(get(&url, Some(EDGE_KEY))))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let s = Scope {
+        tenant: c.t,
+        job_id: c.job,
+        job_key: "j1".to_string(),
+    };
+    let answer = InboundResp::Answered {
+        conversation_id: id.clone(),
+        case_id,
+        text: "The image service is busy right now.".into(),
+        citations: Vec::new(),
+        retry_after_s: Some(5),
+    };
+    answer_sweeper::deliver_answer(&c.e.state, &s, &id, &answer)
+        .await
+        .unwrap();
+    let seen = read_until(&mut body, "retry_after_s").await;
+    let events: Vec<serde_json::Value> = seen
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str(d.trim()).ok())
+        .collect();
+    let event = events
+        .iter()
+        .find(|v| v["text"] == "The image service is busy right now.")
+        .unwrap_or_else(|| panic!("no answer event in {seen}"));
+    assert_eq!(event["kind"], "text", "{seen}");
+    assert_eq!(
+        event["retry_after_s"],
+        json!(5),
+        "the customer stream frame carries the hint: {seen}"
+    );
 }

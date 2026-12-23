@@ -134,6 +134,7 @@ pub async fn published(
     name: Option<&str>,
     external_id: &str,
     eta_minutes: Option<u32>,
+    retry_after_s: Option<u64>,
 ) {
     published_with_attachments(
         st,
@@ -146,12 +147,14 @@ pub async fn published(
         external_id,
         &[],
         eta_minutes,
+        retry_after_s,
     )
     .await;
 }
 
 /// [`published`] for a staff reply that carries files (SW-9): the frame gains `attachments` (refs only; the widget
-/// fetches the bytes through the edge). A reply of only files (no text) is still published.
+/// fetches the bytes through the edge). A reply of only files (no text) is still published. `retry_after_s`, when
+/// present on a delivered answer, rides the customer frame so the widget backs off for the requested interval.
 #[allow(clippy::too_many_arguments)]
 pub async fn published_with_attachments(
     st: &AppState,
@@ -164,6 +167,7 @@ pub async fn published_with_attachments(
     external_id: &str,
     attachments: &[AttachmentRef],
     eta_minutes: Option<u32>,
+    retry_after_s: Option<u64>,
 ) {
     if cref.channel != CHANNEL {
         return;
@@ -200,6 +204,9 @@ pub async fn published_with_attachments(
     }
     if let Some(eta) = eta_minutes {
         data["eta_minutes"] = json!(eta);
+    }
+    if let Some(s) = retry_after_s {
+        data["retry_after_s"] = json!(s);
     }
     sse_hub::publish(st, &scope, s.job_id, conversation_id, EVENT, data).await;
 }
