@@ -473,3 +473,42 @@ async fn other_tenant_cannot_delete_import() {
         .unwrap();
     assert_eq!(still, 1);
 }
+
+/// The test-server saturation refusal is the only `POST /api/jobs` answer the contract helper retries; every
+/// other refusal must fail the test at once (`common::design_contract::db_saturation_refusal`).
+#[test]
+fn only_the_test_server_saturation_503_is_retried() {
+    let sat = json!({"error": {"code": "unavailable",
+        "message": "the database is unavailable; try again shortly"}});
+    assert!(common::design_contract::db_saturation_refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &sat
+    ));
+    let others = [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"code": "unconfigured",
+                "message": "the database is unavailable; try again shortly"}}),
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"code": "unavailable",
+                "message": "keycloak is unavailable; try again shortly"}}),
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"code": "internal", "message": "x"}}),
+        ),
+        (
+            StatusCode::CONFLICT,
+            json!({"error": {"code": "job_exists", "message": "x"}}),
+        ),
+        (StatusCode::CREATED, json!({})),
+    ];
+    for (status, body) in others {
+        assert!(
+            !common::design_contract::db_saturation_refusal(status, &body),
+            "{status} {body}"
+        );
+    }
+}

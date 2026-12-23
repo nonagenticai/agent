@@ -106,6 +106,15 @@ pub async fn new_job_latest(e: &TestEnv) -> ContractJob {
     new_job_for_on(e, Uuid::new_v4(), t).await
 }
 
+/// Is this HTTP refusal the shared test Postgres's transient connection-saturation 503? It is exactly what
+/// `impl From<sqlx::Error> for ApiError` (`crates/agent-api/src/error.rs`) answers for `PoolTimedOut | PoolClosed |
+/// Io`; every other refusal — other codes, other 503 messages, other statuses — is a real failure.
+pub fn db_saturation_refusal(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && body["error"]["code"] == "unavailable"
+        && body["error"]["message"] == "the database is unavailable; try again shortly"
+}
+
 /// [`new_job_for`] on the template `template` = (layer, version).
 pub async fn new_job_for_on(e: &TestEnv, tenant: Uuid, template: (String, i32)) -> ContractJob {
     super::platform::offering(e).await;
@@ -116,15 +125,29 @@ pub async fn new_job_for_on(e: &TestEnv, tenant: Uuid, template: (String, i32)) 
     // A cut requires the job's embedding/reranking/chat services to be configured (BYO registry);
     // fixtures that do not exercise the service registry start with placeholder rows.
     super::services::seed_strata_services(&e.owner, tenant).await;
-    let mut r = req(
-        "POST",
-        "/api/jobs",
-        Some(&super_admin()),
-        json!({"template": format!("{}@v{}", template.0, template.1)}),
-    );
-    r.headers_mut()
-        .insert("x-active-tenant-id", tenant.to_string().parse().unwrap());
-    let (status, body) = send(&e.app, r).await;
+    // A 503 `unavailable` from `crates/agent-api/src/error.rs` is the shared test server's connection-saturation
+    // refusal (`PoolTimedOut`, like the ones `connect_waited`/`state_waited` wait out at boot). Retry only that exact
+    // signature, with the same 5 s / 10 s backoff: any other status, code or message is a real failure and fails at
+    // once. Retrying is safe — the handler commits only right before answering 201, so a 503 leaves no job row.
+    let mut last = None;
+    for attempt in 1..=3u64 {
+        let mut r = req(
+            "POST",
+            "/api/jobs",
+            Some(&super_admin()),
+            json!({"template": format!("{}@v{}", template.0, template.1)}),
+        );
+        r.headers_mut()
+            .insert("x-active-tenant-id", tenant.to_string().parse().unwrap());
+        let (status, body) = send(&e.app, r).await;
+        if !db_saturation_refusal(status, &body) || attempt == 3 {
+            last = Some((status, body));
+            break;
+        }
+        eprintln!("POST /api/jobs attempt {attempt}/3 hit test-server saturation; waiting");
+        tokio::time::sleep(std::time::Duration::from_secs(5 * attempt)).await;
+    }
+    let (status, body) = last.expect("the retry loop runs at least once");
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let key = body["key"].as_str().expect("JobSummary.key").to_string();
     let id: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE tenant_id = $1 AND key = $2")
