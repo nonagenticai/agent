@@ -12,8 +12,11 @@
 //!
 //! **Rate cap.** The host is single-flight with a 5 s cooldown and shares the GPU with vLLM/laya, and the op is
 //! public and spends, so a conversation can render at most [`MAX_PER_CONVERSATION`] images per
-//! [`RATE_WINDOW_SECS`] window (3 per 5 minutes), counted from the operation calls of the conversation's cases
-//! ([`RATE_LIMITED`] past it, never auto-retried). Invalid-input and rate-limited refusals do not consume the budget.
+//! [`RATE_WINDOW_SECS`] window (3 per 5 minutes), counted from the conversation's successful renders (plus its
+//! in-flight attempts) ([`RATE_LIMITED`] past it, never auto-retried). Only rows the runner stores as `pending` or
+//! `ok` consume the budget — an `ok` call whose postconditions failed (`postcondition_failed`) rendered and stored
+//! the image and still counts. Every refusal and failure (`error` / `denied`: invalid input, the rate cap itself, a
+//! throttled or unavailable host, a refused image, an infrastructure error) leaves the budget untouched.
 //!
 //! The runner's `agent_runtime` role cannot open the tenant's stored licence: the artifact upload presents a minted
 //! per-tenant [`App::Agent`](crate::tenants::app_licence::App::Agent) bearer
@@ -78,9 +81,13 @@ impl Runner {
                 None => return failed("invalid_input", "seed must be a non-negative integer."),
             },
         };
-        // 2. Rate cap: the conversation's image operations in the window (this call's pending row included, so at
-        //    most MAX_PER_CONVERSATION rows may exist; the call that makes the count exceed it is refused before
-        //    any render). Invalid-input and rate-limited refusals do not consume the budget.
+        // 2. Rate cap: the conversation's successful renders and in-flight attempts in the window (this call's
+        //    pending row included, so at most MAX_PER_CONVERSATION rows may be active/successful; the call that
+        //    makes the count exceed it is refused before any render). Every row the runner stored as `pending` or
+        //    `ok` consumes the budget — including an `ok` call with `outcome_code = 'postcondition_failed'` (step
+        //    10b marks a stored render after commit). Every `error`/`denied` outcome (invalid_input,
+        //    image_rate_limited, image_throttled, image_unavailable, image_refused, image_unconfigured,
+        //    conveyor_*, upstream_unavailable, attachment errors) is excluded.
         let recent: i64 = {
             let (mut tx, _) = match self.begin().await {
                 Ok(x) => x,
@@ -98,8 +105,7 @@ impl Runner {
                   WHERE oc.tenant_id = app_current_tenant() AND oc.job_id = app_current_job() \
                     AND ac.conversation_id = $1 AND oc.operation = 'image.generate' \
                     AND oc.started_at > now() - ($2::bigint * interval '1 second') \
-                    AND (oc.outcome_code IS NULL \
-                         OR oc.outcome_code NOT IN ('invalid_input', 'image_rate_limited'))",
+                    AND oc.state IN ('pending', 'ok')",
             )
             .bind(&call.conversation_id)
             .bind(RATE_WINDOW_SECS)

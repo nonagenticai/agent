@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_api::conversations::store as conv_store;
+use agent_api::runtime::conditions::{CondOp, Condition};
 use agent_api::runtime::design::DesignCache;
 use agent_api::runtime::domain::{OpCall, OpState, call_id};
 use agent_api::runtime::runner::Runner;
@@ -45,6 +46,7 @@ fn png() -> Vec<u8> {
 enum Mode {
     Ok,
     Throttled,
+    Unavailable,
 }
 
 #[derive(Clone, Debug)]
@@ -92,14 +94,26 @@ async fn action(
         &headers,
         body.clone(),
     );
-    if *st.mode.lock().unwrap() == Mode::Throttled {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "type": "action-upstream-throttled", "title": "Service Unavailable",
-                "status": 503, "detail": "jeveration is throttled with 429"
-            })),
-        );
+    match *st.mode.lock().unwrap() {
+        Mode::Throttled => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "type": "action-upstream-throttled", "title": "Service Unavailable",
+                    "status": 503, "detail": "jeveration is throttled with 429"
+                })),
+            );
+        }
+        Mode::Unavailable => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "type": "action-circuit-open", "title": "Service Unavailable",
+                    "status": 503, "detail": "jeveration host circuit is open"
+                })),
+            );
+        }
+        Mode::Ok => {}
     }
     let seed = body["input"]["seed"].as_u64().unwrap_or(99);
     // `image_b64` is not base64 on purpose: the client must read the stored document, not the passthrough field.
@@ -530,4 +544,92 @@ async fn a_conversation_is_capped_at_three_images_per_window() {
         detail.contains("at most 3 images") && detail.contains("try again"),
         "a documented cap with a retryable message: {detail}"
     );
+}
+
+/// Failed renders do not consume the conversation's image budget: three throttled host answers (and three
+/// unavailable answers) leave the budget untouched, so the next request renders; only successful renders count and
+/// still cap at three per window.
+#[tokio::test]
+async fn failed_and_throttled_renders_do_not_consume_the_image_budget() {
+    let w = world("image-generate-failed-budget", Mode::Throttled).await;
+    let (rn, _rx) = runner(&w);
+    for step in ["throttled-1", "throttled-2", "throttled-3"] {
+        let res = rn
+            .handle(&op_call(&w, step, json!({"prompt": PROMPT})))
+            .await
+            .unwrap();
+        assert_eq!(res.state, OpState::Error, "{step}: {res:?}");
+        assert_eq!(res.outcome_code.as_deref(), Some("image_throttled"));
+    }
+    *w.conveyor.mode.lock().unwrap() = Mode::Unavailable;
+    for step in ["unavailable-1", "unavailable-2", "unavailable-3"] {
+        let res = rn
+            .handle(&op_call(&w, step, json!({"prompt": PROMPT})))
+            .await
+            .unwrap();
+        assert_eq!(res.state, OpState::Error, "{step}: {res:?}");
+        assert_eq!(res.outcome_code.as_deref(), Some("image_unavailable"));
+    }
+    assert!(
+        w.artifacts.uploads().is_empty(),
+        "no failed render stored anything"
+    );
+    // The host recovers: after six failed calls the next render is still allowed (no budget was consumed).
+    *w.conveyor.mode.lock().unwrap() = Mode::Ok;
+    for step in ["ok-1", "ok-2", "ok-3"] {
+        let res = rn
+            .handle(&op_call(&w, step, json!({"prompt": PROMPT})))
+            .await
+            .unwrap();
+        assert_eq!(res.state, OpState::Ok, "{step}: {res:?}");
+    }
+    // Successful renders still cap at three per window.
+    let res = rn
+        .handle(&op_call(&w, "ok-4", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error, "{res:?}");
+    assert_eq!(res.outcome_code.as_deref(), Some("image_rate_limited"));
+    assert!(!res.retryable);
+    assert_eq!(w.artifacts.uploads().len(), 3);
+}
+
+/// A render whose postcondition is false still consumes the budget: step 10b records `state = 'ok'` with
+/// `outcome_code = 'postcondition_failed'` after the attachment, message and transaction commit, so the image was
+/// rendered and stored. Three such calls must cap a fourth, not let a false postcondition bypass the cap.
+#[tokio::test]
+async fn postcondition_failed_renders_still_consume_the_image_budget() {
+    let w = world("image-generate-postcondition-budget", Mode::Ok).await;
+    let (rn, _rx) = runner(&w);
+    let never_holds = |step: &str| Condition {
+        id: "never_holds".into(),
+        fact: format!("steps.{step}.out.attachment"),
+        op: CondOp::Absent,
+        value: None,
+    };
+    for step in ["dc-1", "dc-2", "dc-3"] {
+        let mut call = op_call(&w, step, json!({"prompt": PROMPT}));
+        call.postconditions = vec![never_holds(step)];
+        let res = rn.handle(&call).await.unwrap();
+        assert_eq!(res.state, OpState::Ok, "{step}: {res:?}");
+        assert_eq!(res.outcome_code.as_deref(), Some("postcondition_failed"));
+        assert!(
+            res.output.is_some(),
+            "{step}: the render output is still stored"
+        );
+    }
+    assert_eq!(
+        w.artifacts.uploads().len(),
+        3,
+        "three images were rendered and stored"
+    );
+    // The three rendered-and-stored calls consumed the budget even though each ended postcondition_failed.
+    let res = rn
+        .handle(&op_call(&w, "dc-4", json!({"prompt": PROMPT})))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Error, "{res:?}");
+    assert_eq!(res.outcome_code.as_deref(), Some("image_rate_limited"));
+    assert!(!res.retryable);
+    assert_eq!(w.artifacts.uploads().len(), 3);
 }
