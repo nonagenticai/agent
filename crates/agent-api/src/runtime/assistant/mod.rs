@@ -81,11 +81,12 @@ impl Default for Budget {
 }
 
 /// How long one assistant turn on a web-chat conversation may run. The edge caps one web-chat answer at
-/// `EDGE_ANSWER_TIMEOUT_S` (default 120 s) and the runtime waits for the reply at most `RUNTIME_REPLY_WAIT_S`
-/// (default 100 s, crate::runtime::backend::REPLY_WAIT); a turn longer than the wait runs on after the customer's
-/// request has already failed, so the web-chat channel is bounded below the wait. Other channels keep the job's
-/// `turn_budget_s` (5..=600) or [`TURN_BUDGET`]. A job's `turn_budget_s` is still honoured below this bound.
-pub const WEBCHAT_TURN_BUDGET: Duration = Duration::from_secs(90);
+/// `EDGE_ANSWER_TIMEOUT_S` (default 240 s) and the runtime waits for the reply at most `RUNTIME_REPLY_WAIT_S`
+/// (default 180 s, crate::runtime::backend::REPLY_WAIT); a turn longer than the wait runs on after the customer's
+/// request has already failed, so the web-chat channel is bounded below the wait (and matches the 150 s knowledge
+/// synthesis budget). Other channels keep the job's `turn_budget_s` (5..=600) or [`TURN_BUDGET`]. A job's
+/// `turn_budget_s` is still honoured below this bound.
+pub const WEBCHAT_TURN_BUDGET: Duration = Duration::from_secs(150);
 const _: () = assert!(
     WEBCHAT_TURN_BUDGET.as_secs() < crate::runtime::backend::REPLY_WAIT.as_secs(),
     "the web-chat turn bound stays under the runtime reply wait"
@@ -186,6 +187,7 @@ mod tests {
         };
         let web = budget_for_channel(configured, Some("web_chat"));
         assert_eq!(web.turn, WEBCHAT_TURN_BUDGET);
+        assert_eq!(WEBCHAT_TURN_BUDGET, Duration::from_secs(150));
         assert_eq!(web.max_tool_calls, 4, "tool-call budget is not clamped");
         let api = budget_for_channel(configured, Some("api"));
         assert_eq!(api, configured, "other channels keep the configured budget");
