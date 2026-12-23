@@ -836,6 +836,7 @@ impl Runner {
                         route_kind: Some(route),
                         latency_ms: Some(0),
                         instance_id,
+                        retry_after_s: None,
                     });
                 }
                 Pending::InFlight { call_id } => {
@@ -1665,6 +1666,7 @@ impl Runner {
                 .then(|| Value::Object(out.output.clone())),
             instance_id: out.instance_id.as_deref(),
             template: out.template.as_deref(),
+            retry_after_s: out.retry_after_s,
         };
         let fresh = match &pending {
             Some(id) => ops::finish_pending(&mut tx, job.id, id, &f).await?,
@@ -1734,6 +1736,7 @@ impl Runner {
             route_kind: Some(row.route.to_owned()),
             latency_ms: Some(out.latency_ms),
             instance_id: out.instance_id.clone(),
+            retry_after_s: out.retry_after_s,
         })
     }
 }

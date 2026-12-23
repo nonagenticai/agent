@@ -167,6 +167,7 @@ impl InteractionBackend for Fixed {
             Ok(BackendEvent::Done {
                 usage: None,
                 citations: Vec::new(),
+                retry_after_s: None,
             }),
         ])
         .boxed()

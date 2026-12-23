@@ -1200,6 +1200,9 @@ impl<P: ProcedureSource> Orchestrator<P> {
             tracing::warn!(case_id = %r.case_id, call_id = %r.call_id, "op.result for an unknown case; dropped");
             return Ok(());
         };
+        self.cases
+            .set_retry_after(&r.case_id, r.retry_after_s)
+            .await?;
         // B4 known customer: an answer of the context phase
         if r.step.starts_with(super::customer_context::STEP_PREFIX) {
             return self.context_result(&req, r).await;
@@ -1222,7 +1225,8 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 &r.call_id,
                 &json!({"call_id": r.call_id, "phase": r.phase, "step": r.step, "operation": r.operation,
                         "attempt": r.attempt, "status": r.state, "outcome_code": r.outcome_code,
-                        "instance_id": r.instance_id, "latency_ms": r.latency_ms}),
+                        "instance_id": r.instance_id, "latency_ms": r.latency_ms,
+                        "retry_after_s": r.retry_after_s}),
             )
             .await?;
         if self.cases.phase(&r.case_id).await? == CasePhase::HandedOver {
@@ -2357,7 +2361,8 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 &r.call_id,
                 &json!({"call_id": r.call_id, "phase": r.phase, "step": r.step, "operation": r.operation,
                         "attempt": r.attempt, "status": r.state, "outcome_code": r.outcome_code,
-                        "instance_id": r.instance_id, "latency_ms": r.latency_ms}),
+                        "instance_id": r.instance_id, "latency_ms": r.latency_ms,
+                        "retry_after_s": r.retry_after_s}),
             )
             .await?;
         if self.cases.phase(&r.case_id).await? == CasePhase::HandedOver {
@@ -2403,7 +2408,9 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 let trigger = format!("{} could not get a declared input", r.operation);
                 return self.hand_over(req, plan, "tool_failed", &trigger).await;
             }
-            OpState::Denied | OpState::Error => assistant::tools::refusal(code.unwrap_or("error")),
+            OpState::Denied | OpState::Error => {
+                assistant::tools::refusal_with_retry_after(code.unwrap_or("error"), r.retry_after_s)
+            }
         };
         self.cases
             .record_result(&r.case_id, round, &r.step, &output)
@@ -2699,6 +2706,7 @@ impl<P: ProcedureSource> Orchestrator<P> {
         if let Some(days) = self.local_days(plan, &facts).await {
             facts.insert("local_days".into(), days);
         }
+        let retry_after_s = self.cases.retry_after(&req.case_id).await.ok().flatten();
         let proposed = Resolution {
             case_id: req.case_id.clone(),
             conversation_id: req.conversation_id.clone(),
@@ -2706,6 +2714,7 @@ impl<P: ProcedureSource> Orchestrator<P> {
             request_type: req.request_type.clone(),
             outcome,
             code: code.map(str::to_owned),
+            retry_after_s,
             reason,
             facts,
             procedure: plan.and_then(Plan::procedure_label),

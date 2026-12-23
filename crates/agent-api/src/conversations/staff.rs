@@ -551,6 +551,7 @@ async fn deliver(
                 &cursor,
                 &view.attachments,
                 None,
+                None,
             )
             .await;
             let mut tx = store::begin_job(&st.db, s.tenant, s.job_id).await?;
@@ -652,6 +653,7 @@ pub async fn notify_customer(
     kind: DeliverKind,
     text: &str,
     eta_minutes: Option<u32>,
+    retry_after_s: Option<u64>,
 ) -> bool {
     let Some(edge) = st.edge.clone() else {
         return true;
@@ -684,6 +686,7 @@ pub async fn notify_customer(
                 None,
                 &external_id,
                 eta_minutes,
+                retry_after_s,
             )
             .await;
             true

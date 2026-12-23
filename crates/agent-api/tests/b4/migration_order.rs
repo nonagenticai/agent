@@ -43,9 +43,10 @@ const B4_LOW: [i64; 6] = [62, 64, 65, 66, 68, 69];
 /// `language`, so it runs after 0128's REVOKE.
 /// 0302 (post-cutover contract drop, issue #198) drops the legacy provider/slot tables that 0065 and 0123 grant
 /// on, so it belongs with the release applied after B4's earlier grants even though it is numbered higher.
-const B4_HIGH: [i64; 26] = [
+/// 0303/0304 redefine 0223's attachment sweep due functions and failure functions, so they run after 0223.
+const B4_HIGH: [i64; 28] = [
     123, 128, 129, 131, 137, 154, 179, 181, 182, 183, 184, 196, 200, 205, 221, 223, 233, 236, 253,
-    287, 288, 289, 292, 296, 301, 302,
+    287, 288, 289, 292, 296, 301, 302, 303, 304,
 ];
 
 fn is_b4(v: i64) -> bool {

@@ -394,6 +394,10 @@ pub struct HubEvent {
     /// A2UI 1.0: the surface's cumulative envelopes on a `surface` frame. Absent on every other kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<serde_json::Value>,
+    /// A customer-facing `Retry-After` hint in seconds, when the delivery carried one (e.g. a throttled answer the
+    /// sweeper delivered after its accept). The widget backs off and disables send for the interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 /// The id of a message the edge accepted for a web chat (`/internal/deliver`): `m_` + a uuid v7.
@@ -444,6 +448,10 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
         None if !attachments.is_empty() || surface.is_some() => "",
         None => return None,
     };
+    let retry_after_s = v["retry_after_s"]
+        .as_u64()
+        .filter(|s| *s > 0)
+        .map(|s| s.min(300));
     Some(HubEvent {
         // an SSE id never carries a control character (axum refuses one)
         id: v["id"]
@@ -460,6 +468,7 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
             .map(|n| n.chars().take(MAX_NAME_CHARS).collect()),
         attachments,
         surface,
+        retry_after_s,
     })
 }
 
@@ -1501,9 +1510,16 @@ async fn handle_message(
             if !citations.is_empty() {
                 body["citations"] = json!(citations);
             }
+            if let Some(s) = r.retry_after_s {
+                body["retry_after_s"] = json!(s);
+            }
             st.dedupe
                 .remember(ChannelKind::WebChat, &dedupe_key, body.clone());
-            Json(body).into_response()
+            let mut resp = Json(body).into_response();
+            if let Some(s) = r.retry_after_s {
+                resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(s));
+            }
+            resp
         }
         Ok(Err(e)) => {
             st.dedupe.forget(ChannelKind::WebChat, &dedupe_key);
@@ -1588,6 +1604,8 @@ struct TurnDone {
     conversation_id: Option<String>,
     /// Core's citations for the answer, in core's shape (filtered by `public_citations` at the edge).
     citations: Vec<serde_json::Value>,
+    /// Core's `Retry-After` seconds for a throttled turn, when the answer carried one.
+    retry_after_s: Option<u64>,
 }
 
 /// A failed core turn: the edge's response for the JSON route, and the public error code the AG-UI route streams
@@ -1635,13 +1653,18 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, TurnErro
         accept_language: t.accept_language,
     };
     let mut kind: Option<&'static str> = None;
+    let mut retry_after_s: Option<u64> = None;
     let (status, text, conversation_id, citations) = match core.webchat_inbound(&req).await {
         Ok(InboundResp::Answered {
             conversation_id,
             text,
             citations,
+            retry_after_s: retry,
             ..
-        }) => ("answered", Some(text), Some(conversation_id), citations),
+        }) => {
+            retry_after_s = retry;
+            ("answered", Some(text), Some(conversation_id), citations)
+        }
         Ok(InboundResp::Queued {
             conversation_id,
             notice,
@@ -1722,6 +1745,7 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, TurnErro
         kind,
         conversation_id,
         citations,
+        retry_after_s,
     })
 }
 
@@ -1827,15 +1851,21 @@ async fn core_message(
         None => presented.map(|p| p.2),
     };
     let conversation_id = token.as_ref().map(|_| conversation_id);
-    Json(answer_body(
+    let mut resp = Json(answer_body(
         done.status,
         done.text,
         done.kind,
         conversation_id,
         token,
         done.citations,
+        done.retry_after_s,
     ))
-    .into_response()
+    .into_response();
+    if let Some(s) = done.retry_after_s {
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(s));
+    }
+    resp
 }
 
 /// One AG-UI message: the standard RunAgentInput shape (`{id?, role, content}` where `content` is a string or an
@@ -2127,11 +2157,15 @@ fn answer_body(
     conversation_id: Option<String>,
     token: Option<String>,
     citations: Vec<serde_json::Value>,
+    retry_after_s: Option<u64>,
 ) -> serde_json::Value {
     let mut body = json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token});
     let citations = public_citations(&citations);
     if !citations.is_empty() {
         body["citations"] = json!(citations);
+    }
+    if let Some(s) = retry_after_s {
+        body["retry_after_s"] = json!(s);
     }
     body
 }
@@ -2820,7 +2854,11 @@ fn stream_answer_recorded(
                         tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
                         return Some((error_event(code), None));
                     }
-                    Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
+                    Ok(Some(Ok(BackendEvent::Done {
+                        citations,
+                        retry_after_s,
+                        ..
+                    }))) => {
                         // Filter through `public_citations` before deciding emptiness: a source with a title but no
                         // followable URL still names a document, so only a source with neither a title nor an
                         // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
@@ -2831,14 +2869,20 @@ fn stream_answer_recorded(
                             if !public.is_empty() {
                                 body["citations"] = json!(public.clone());
                             }
+                            if let Some(s) = retry_after_s {
+                                body["retry_after_s"] = json!(s);
+                            }
                             r.dedupe.remember(ChannelKind::WebChat, &r.key, body);
                             r.completed = true;
                         }
-                        let data = if public.is_empty() {
-                            "{}".to_string()
-                        } else {
-                            json!({ "citations": public }).to_string()
-                        };
+                        let mut payload = serde_json::Map::new();
+                        if !public.is_empty() {
+                            payload.insert("citations".into(), json!(public));
+                        }
+                        if let Some(s) = retry_after_s {
+                            payload.insert("retry_after_s".into(), json!(s));
+                        }
+                        let data = serde_json::Value::Object(payload).to_string();
                         return Some((Event::default().event("done").data(data), None));
                     }
                     Ok(Some(Ok(BackendEvent::Delta(t)))) if t.is_empty() => continue,
@@ -3057,6 +3101,25 @@ mod tests {
         .unwrap();
         assert_eq!(text.kind, "text");
         assert!(text.surface.is_none());
+    }
+
+    #[test]
+    fn message_frames_pass_retry_after_through() {
+        let ev = upstream_event(
+            "event: message\ndata: {\"id\":\"m_1\",\"kind\":\"text\",\"text\":\"busy\",\"retry_after_s\":5}",
+        )
+        .unwrap();
+        assert_eq!(ev.retry_after_s, Some(5));
+        let none = upstream_event(
+            "event: message\ndata: {\"id\":\"m_2\",\"kind\":\"text\",\"text\":\"hi\"}",
+        )
+        .unwrap();
+        assert_eq!(none.retry_after_s, None);
+        let clamped = upstream_event(
+            "event: message\ndata: {\"id\":\"m_3\",\"kind\":\"text\",\"text\":\"busy\",\"retry_after_s\":999}",
+        )
+        .unwrap();
+        assert_eq!(clamped.retry_after_s, Some(300));
     }
 
     #[test]
@@ -3376,6 +3439,7 @@ mod tests {
                 json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
                 json!({}),
             ],
+            None,
         );
         assert_eq!(body["status"], "answered");
         assert_eq!(body["text"], "Here are the steps");
@@ -3389,8 +3453,19 @@ mod tests {
             ])
         );
         assert!(!body.to_string().contains("excerpt"), "{body}");
-        let none = answer_body("queued", None, None, None, None, Vec::new());
+        assert!(body.get("retry_after_s").is_none(), "no hint by default");
+        let none = answer_body("queued", None, None, None, None, Vec::new(), None);
         assert!(none.get("citations").is_none(), "{none}");
+        let throttled = answer_body(
+            "answered",
+            Some("Please try again shortly.".into()),
+            None,
+            Some("c-1".into()),
+            Some("t".into()),
+            Vec::new(),
+            Some(5),
+        );
+        assert_eq!(throttled["retry_after_s"], json!(5), "{throttled}");
     }
 
     #[tokio::test]
@@ -3407,6 +3482,7 @@ mod tests {
             Ok(BackendEvent::Done {
                 usage: None,
                 citations: sources.as_array().cloned().unwrap_or_default(),
+                retry_after_s: None,
             }),
         ])
         .boxed();
@@ -3434,6 +3510,7 @@ mod tests {
         let events = futures_util::stream::iter(vec![Ok(BackendEvent::Done {
             usage: None,
             citations: Vec::new(),
+            retry_after_s: None,
         })])
         .boxed();
         let body = stream_answer(events, Duration::from_secs(5))
@@ -3464,6 +3541,7 @@ mod tests {
         let events = futures_util::stream::iter(vec![Ok(BackendEvent::Done {
             usage: None,
             citations: citations.as_array().cloned().unwrap_or_default(),
+            retry_after_s: None,
         })])
         .boxed();
         let body = stream_answer(events, Duration::from_secs(5))
@@ -3535,5 +3613,176 @@ mod tests {
             Some("de-DE, de;q=0.9")
         );
         assert_eq!(accept_language(&HeaderMap::new()), None);
+    }
+
+    /// The core-linked webchat edge relays `retry_after_s` from core's answered turn into the widget JSON response
+    /// and the HTTP `Retry-After` header.
+    #[tokio::test]
+    async fn a_core_answered_turn_carries_retry_after_in_the_webchat_json_and_header() {
+        let app = Router::new().route(
+            "/api/internal/channel/inbound",
+            post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let conversation = body["conversation"]["id"]
+                        .as_str()
+                        .unwrap_or("wc_missing")
+                        .to_string();
+                    axum::Json(json!({
+                        "status": "answered",
+                        "conversation_id": conversation,
+                        "case_id": "CS-1",
+                        "text": "The image service is busy right now. Please try again shortly.",
+                        "retry_after_s": 5
+                    }))
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let key = InternalKey::new("webchat-test-internal-key-0123456789").unwrap();
+        let core = CoreLink::new(format!("http://{addr}"), key).unwrap();
+        let message = WireBody {
+            widget_key: "wk_test".into(),
+            visitor_id: "visitor-123".into(),
+            messages: vec![WireMessage {
+                role: "user".into(),
+                text: "draw a fox".into(),
+            }],
+            stream: false,
+            conversation_id: None,
+            token: None,
+            message_id: Some("m-12345678".into()),
+            attachments: Vec::new(),
+            action: None,
+        };
+        let wire = WireSession {
+            session_id: Some("sess-12345678".into()),
+            party_id: "wc:sess-12345678".into(),
+            token: None,
+            ip_hash: "ab".into(),
+        };
+        let scope = Scope {
+            tenant: Uuid::nil(),
+            job_id: Uuid::nil(),
+            job_key: "j1".into(),
+        };
+        let resp = core_message(&core, &message, &scope, Some(Uuid::nil()), wire, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "the HTTP response carries Retry-After"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "answered");
+        assert_eq!(body["retry_after_s"], json!(5), "{body}");
+    }
+
+    /// In-process (no core) edge: a throttled answer carries `retry_after_s` in the JSON response and its HTTP
+    /// `Retry-After` header, and in the SSE `done` frame payload.
+    #[tokio::test]
+    async fn in_process_answered_turn_carries_retry_after_in_json_header_and_done_frame() {
+        use crate::interaction::InteractionBackend;
+        use tower::ServiceExt;
+
+        struct Hint;
+        impl InteractionBackend for Hint {
+            fn respond(
+                &self,
+                _req: InteractionRequest,
+            ) -> BoxStream<'static, Result<BackendEvent, BackendError>> {
+                stream::iter(vec![
+                    Ok(BackendEvent::Delta("The image service is busy.".into())),
+                    Ok(BackendEvent::Done {
+                        usage: None,
+                        citations: Vec::new(),
+                        retry_after_s: Some(5),
+                    }),
+                ])
+                .boxed()
+            }
+        }
+        let key = "wk_aaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut st =
+            crate::channels::EdgeState::new(crate::channels::Registry::default(), Arc::new(Hint));
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            key.to_string(),
+            Scope {
+                tenant: Uuid::nil(),
+                job_id: Uuid::nil(),
+                job_key: "j1".into(),
+            },
+        );
+        let mut origins = BTreeSet::new();
+        origins.insert("https://shop.example".to_string());
+        st.webchat = Some(Arc::new(WebChat::new(WebChatConfig {
+            bindings,
+            allowed_origins: origins,
+            public_url: DEFAULT_PUBLIC_URL.into(),
+        })));
+        let app = crate::channels::router(st);
+        let request = |mid: &str, stream: bool| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/webchat/messages")
+                .header("content-type", "application/json")
+                .header("origin", "https://shop.example")
+                .body(Body::from(
+                    json!({
+                        "widget_key": key,
+                        "visitor_id": "visitor-12345678",
+                        "message_id": mid,
+                        "messages": [{"role": "user", "text": "draw a fox"}],
+                        "stream": stream,
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let r = app
+            .clone()
+            .oneshot(request("m-json-0001", false))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "the HTTP response carries Retry-After"
+        );
+        let bytes = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["text"], "The image service is busy.");
+        assert_eq!(body["retry_after_s"], json!(5), "{body}");
+
+        let r = app
+            .clone()
+            .oneshot(request("m-sse-00001", true))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let done = text
+            .split("\n\n")
+            .find(|b| b.contains("event: done"))
+            .unwrap_or_else(|| panic!("no done frame in {text}"));
+        let data = done
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap_or_else(|| panic!("no done data in {text}"));
+        let v: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(v["retry_after_s"], json!(5), "{text}");
     }
 }

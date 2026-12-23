@@ -62,6 +62,10 @@ pub const PROMPT_MAX_CHARS: usize = 4000;
 /// The refusal code when the image host is busy or in its cooldown (`429`, or the conveyor's
 /// `503 action-upstream-throttled`): the caller may try again in a few seconds; nothing retries automatically.
 pub const IMAGE_THROTTLED: &str = "image_throttled";
+/// The longest `Retry-After` (seconds) a throttled image action passes on to the caller. The conveyor's problem
+/// response carries the host cooldown; a larger (or malformed) value is clamped so a caller is never told to wait
+/// unboundedly.
+pub const MAX_RETRY_AFTER_SECS: u64 = 300;
 /// The refusal code when the image host is not configured for the tenant.
 pub const IMAGE_UNCONFIGURED: &str = "image_unconfigured";
 /// The refusal code when the image host refused the request.
@@ -504,6 +508,7 @@ impl ConveyorClient {
             )
         })?;
         let status = resp.status();
+        let retry_after = retry_after_secs(resp.headers());
         let bytes = resp.bytes().await.map_err(|_| {
             ApiError::Unavailable(
                 IMAGE_UNAVAILABLE,
@@ -512,7 +517,7 @@ impl ConveyorClient {
             )
         })?;
         if !status.is_success() {
-            return Err(image_action_error(status.as_u16(), &bytes));
+            return Err(image_action_error(status.as_u16(), &bytes, retry_after));
         }
         let answer: Value = serde_json::from_slice(&bytes).map_err(|_| {
             ApiError::BadGateway(
@@ -618,11 +623,30 @@ impl ConveyorClient {
     }
 }
 
+/// The action response's `Retry-After` header in seconds, clamped to [`MAX_RETRY_AFTER_SECS`]. Accepts delay-seconds
+/// (`5`, trimmed) or an IMF-fixdate (`Wed, 23 Dec 2026 16:00:05 GMT`, converted to a delay; a date in the past is
+/// `0`). A missing, non-UTF-8 or otherwise invalid value is `None`.
+fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    let wait = when.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some((wait.num_seconds().max(0) as u64).min(MAX_RETRY_AFTER_SECS))
+}
+
 /// A non-2xx conveyor action answer as the image op's coded refusal. The conveyor answers RFC 9457 problem JSON
 /// (`type` is the code, `detail` the message); the older `{error: {code, message}}` shape is read too. The
 /// upstream's own body is never echoed. A busy/cooldown host (`503 action-upstream-throttled`, `429`) is
-/// [`IMAGE_THROTTLED`], a retryable refusal the caller may repeat after a few seconds; nothing retries it here.
-fn image_action_error(status: u16, body: &[u8]) -> ApiError {
+/// [`IMAGE_THROTTLED`], a retryable refusal the caller may repeat after a few seconds (the response's `Retry-After`
+/// seconds, clamped, when the conveyor sent one; `ApiError::Unavailable` carries it to the API response header);
+/// nothing retries it here.
+fn image_action_error(status: u16, body: &[u8], retry_after: Option<u64>) -> ApiError {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let code = v
         .get("type")
@@ -634,7 +658,7 @@ fn image_action_error(status: u16, body: &[u8]) -> ApiError {
         (503, "action-upstream-throttled") | (429, _) => ApiError::Unavailable(
             IMAGE_THROTTLED,
             "The image service is busy right now. Please try again in a few seconds.".into(),
-            None,
+            retry_after,
         ),
         (503, "action-service-unconfigured") | (_, "service_unconfigured") => {
             ApiError::Unavailable(
@@ -1084,6 +1108,158 @@ mod tests {
             assert_eq!((s.as_u16(), code), (503, IMAGE_THROTTLED));
             assert!(e.to_string().contains("try again"), "{e}");
             assert_eq!(*hits.lock().unwrap(), 1, "no automatic retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn jeveration_throttled_carries_a_clamped_retry_after_header_when_present() {
+        use axum::response::IntoResponse;
+
+        for (status, body, header, want) in [
+            (
+                503u16,
+                json!({"type": "action-upstream-throttled", "title": "Service Unavailable",
+                       "status": 503, "detail": "jeveration is throttled with 429"}),
+                Some("5"),
+                Some(5u64),
+            ),
+            (
+                429,
+                json!({"type": "usage_quota_exceeded", "detail": "cap reached"}),
+                Some(" 7 "),
+                Some(7),
+            ),
+            (
+                503,
+                json!({"type": "action-upstream-throttled", "detail": "busy"}),
+                Some("99999"),
+                Some(MAX_RETRY_AFTER_SECS),
+            ),
+            (
+                503,
+                json!({"type": "action-upstream-throttled", "detail": "busy"}),
+                Some("soon"),
+                None,
+            ),
+            (
+                503,
+                json!({"type": "action-upstream-throttled", "detail": "busy"}),
+                Some("-1"),
+                None,
+            ),
+            (
+                503,
+                json!({"type": "action-upstream-throttled", "detail": "busy"}),
+                None,
+                None,
+            ),
+            (
+                503,
+                json!({"type": "action-upstream-throttled", "detail": "busy"}),
+                Some("Wed, 23 Dec 2099 16:00:05 GMT"),
+                Some(MAX_RETRY_AFTER_SECS),
+            ),
+        ] {
+            let st = axum::http::StatusCode::from_u16(status).unwrap();
+            let app = Router::new().route(
+                JEVERATION_ACTION,
+                post(move || {
+                    let body = body.clone();
+                    async move {
+                        let mut resp = (st, Json(body)).into_response();
+                        if let Some(v) = header {
+                            resp.headers_mut().insert(
+                                axum::http::header::RETRY_AFTER,
+                                axum::http::HeaderValue::from_static(v),
+                            );
+                        }
+                        resp
+                    }
+                }),
+            );
+            let base = serve(app).await;
+            let e = client(base)
+                .jeveration_text_to_image("a red fox", None)
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), IMAGE_THROTTLED);
+            assert!(
+                matches!(&e, ApiError::Unavailable(_, _, retry) if *retry == want),
+                "HTTP {status} with Retry-After {header:?}: expected {want:?}, got {e:?}"
+            );
+            let resp = e.into_response();
+            let sent = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            assert_eq!(
+                sent.as_deref(),
+                want.map(|s| s.to_string()).as_deref(),
+                "the API response carries Retry-After as other Unavailable errors do"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn jeveration_non_throttle_refusals_ignore_retry_after() {
+        use axum::response::IntoResponse;
+
+        // A past HTTP-date parses as an immediate retry (0 s), not an error.
+        let past = chrono::DateTime::parse_from_rfc2822("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_str(&past.to_rfc2822()).unwrap(),
+        );
+        assert_eq!(retry_after_secs(&headers), Some(0));
+
+        for (status, body, code) in [
+            (
+                503u16,
+                json!({"type": "action-circuit-open", "detail": "circuit open"}),
+                IMAGE_UNAVAILABLE,
+            ),
+            (
+                422,
+                json!({"type": "action-external-refused", "detail": "refused"}),
+                IMAGE_REFUSED,
+            ),
+        ] {
+            let st = axum::http::StatusCode::from_u16(status).unwrap();
+            let app = Router::new().route(
+                JEVERATION_ACTION,
+                post(move || {
+                    let body = body.clone();
+                    async move {
+                        let mut resp = (st, Json(body)).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::RETRY_AFTER,
+                            axum::http::HeaderValue::from_static("9"),
+                        );
+                        resp
+                    }
+                }),
+            );
+            let base = serve(app).await;
+            let e = client(base)
+                .jeveration_text_to_image("a red fox", None)
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), code, "HTTP {status}: {e}");
+            if let ApiError::Unavailable(_, _, retry) = &e {
+                assert!(
+                    retry.is_none(),
+                    "only the throttled mapping carries Retry-After"
+                );
+            }
+            let resp = e.into_response();
+            assert!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .is_none(),
+                "HTTP {status} does not set Retry-After for {code}"
+            );
         }
     }
 

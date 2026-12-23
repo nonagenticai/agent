@@ -1656,6 +1656,7 @@ async fn post(
         DeliverKind::Text,
         text,
         None,
+        None,
     )
     .await;
     // A retry that found the row already stored must not fire the callback twice.
