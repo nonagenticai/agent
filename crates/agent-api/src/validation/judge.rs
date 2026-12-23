@@ -1351,8 +1351,9 @@ mod tests {
 
     #[test]
     fn rerank_score_wins_over_dense_when_ranking_across_kinds() {
-        // rerank 0.32 lowers the first hit below the dense-only second (0.5); rerank is the ranking score
-        let reranked_low = hit_with_rerank(1, "First", "First doc", 0.95, 0.32);
+        // rerank 0.40 lowers the first hit below the dense-only second (0.50) while staying above the runtime
+        // floor; rerank is the ranking score
+        let reranked_low = hit_with_rerank(1, "First", "First doc", 0.95, 0.40);
         let dense_only = hit(2, "Second", "Second doc", 0.50);
         let answer = compose_answer(vec![leaf_answer(vec![reranked_low, dense_only])]).unwrap();
         assert!(answer.response.starts_with("Second"), "{}", answer.response);
@@ -1364,7 +1365,7 @@ mod tests {
         let weak = hit(1, "Weakly matching pack guidance", "Guide", 0.20);
         let negative = hit(2, "Unrelated pack", "Pack", -0.05);
         assert_eq!(
-            compose_answer(vec![leaf_answer(vec![weak, negative])]).unwrap(),
+            compose_answer(vec![leaf_answer(vec![weak.clone(), negative.clone()])]).unwrap(),
             Answer {
                 response: String::new(),
                 cited: Vec::new()
