@@ -18,10 +18,11 @@
 //! subject), then the tenant's standalone stored licence for rows uploaded through it. A 404 from one credential does
 //! not prove the artifact is gone; the delete succeeds when the service answers 2xx or every credential answers 404.
 //! Credential acquisition is fail-closed: ANY mint failure (including `MintError::Refused`: 4xx codes such as 408/429
-//! or `no_app_licence`/`app_not_in_bundle` do not prove the tenant never held a bundle bearer) or an unreadable stored
-//! licence leaves the credential set incomplete and keeps the tombstone/intent pending (unless a 2xx delete proves
-//! removal), because a 404 or empty answer from the remaining credentials is not proof. The tombstone is dropped on
-//! success and kept with
+//! or `no_app_licence`/`app_not_in_bundle` do not prove the tenant never held a bundle bearer), an unreadable stored
+//! licence, or a stored licence that was cleared while a replacement is being issued (a re-issue / re-mint window:
+//! the tenant previously held one, so a stored-licence-owned artifact may still exist) leaves the credential set
+//! incomplete and keeps the tombstone/intent pending (unless a 2xx delete proves removal), because a 404 or empty
+//! answer from the remaining credentials is not proof. The tombstone is dropped on success and kept with
 //! `attempts` + `last_error_at` on failure (back-off 30 s *
 //! 2^attempts, at most 1 h; the due list and the updates are definer functions, the credentials come from the tenant's
 //! own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|failed}` and the gauge
@@ -160,9 +161,11 @@ struct SweepCredentials {
     licences: Vec<Licence>,
     /// False when a credential that could own an artifact could not be obtained: ANY mint failure (`Refused` included
     /// — its 4xx codes include retryable 408/429 and bundle states that do not prove the tenant never held a bundle
-    /// bearer), or a stored-licence read/decrypt failure. An absence answer from the obtained credentials cannot prove
-    /// an artifact gone; only a 2xx delete does. A permanently absent stored licence (no token stored) leaves this true
-    /// so the remaining credential is a complete view.
+    /// bearer), a stored-licence read/decrypt failure, or a stored licence cleared in a re-issue/re-mint window
+    /// (`StoredLicence::Cleared`: the licence subject is stable across a re-issue, so its rows may still exist until
+    /// the replacement is stored). An absence answer from the obtained credentials cannot prove an artifact gone;
+    /// only a 2xx delete does. A definitive absence (the tenant never held a stored licence) leaves this true so the
+    /// remaining credential is a complete view.
     complete: bool,
 }
 
@@ -191,6 +194,10 @@ async fn sweep_credentials(
     match client.stored_licence_of(tenant).await {
         Ok(StoredLicence::Present(lic)) => licences.push(lic),
         Ok(StoredLicence::Absent) => {}
+        Ok(StoredLicence::Cleared) => {
+            complete = false;
+            tracing::warn!(%tenant, "attachment_sweep_stored_licence_in_transition");
+        }
         Ok(StoredLicence::Unreadable) => {
             complete = false;
             tracing::warn!(%tenant, "attachment_sweep_stored_licence_unreadable");
