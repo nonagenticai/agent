@@ -1,24 +1,24 @@
-//! Provider slots (plan B3 T4, D69 draft, interim for W5 A1/A2 — G2): the tenant's rag/ingest providers
-//! (`embed`, `rerank`, `chat` in strata_rag; `ocr`, `vision`, `transcribe` in strata_ingest).
+//! Provider slots backed by the BYO tenant service registry (tenant-services v1; issue #198): the six rag/ingest
+//! capabilities (`embed`, `rerank`, `chat` in strata_rag; `ocr`, `vision`, `transcribe` in strata_ingest) each map to
+//! one canonical `tenant_service_endpoint` key (`embedding`, `reranker`, `llm_medium`, `ocr`, `vlm`, `asr`).
 //!
-//! - The working row (`provider_slot`, migration 0051) is the draft of the tenant-wide ledger kind `provider_slot`
-//!   (crate::providers::targets): a save writes it through `design::track_tenant`, never strata.
-//! - When a job publishes a release that bundles a slot change, the kind's `published` hook queues outbox op
-//!   `connections_put` ([`enqueue_push`]); the sender (crate::provision::senders::connections) replaces the
-//!   service's whole provider set in strata with the published value and records what it pushed ([`record_pushed`]).
-//! - Drift (G2): `GET /api/tenant/providers` of each service is fingerprinted ([`remote_fpr`]) and kept in
-//!   `provider_slot_remote` ([`record_observed`]); a slot whose observed fingerprint differs from the pushed one has
-//!   drifted (`changed_by: "another app"`, `remote_version = pushed_version + 1`, synthetic until A2).
-//! - A push carries every published entry of the service strata has not confirmed yet (`unsent`, review I2): the
-//!   pending row's, an in-flight row's, failed / dead rows' and the entries the last successful push withheld; an entry
-//!   strata confirmed is kept as strata reports it (a later drift is never overwritten). One pending row per service:
-//!   a new publish UPDATEs its payload (crate::provision::enqueue).
+//! - A save or delete of a slot service queues outbox op `connections_put` ([`enqueue_push`] /
+//!   [`enqueue_push_omitting_key`]); the sender (crate::provision::senders::connections) replaces the service's whole
+//!   provider set in strata with the registration and opens the sealed token from `tenant_service_endpoint` (using
+//!   the exact `token_aad` scope, so backfilled legacy tokens still open).
+//! - A push carries every entry of the service strata has not confirmed yet (`unsent`, review I2): the pending
+//!   row's, an in-flight row's, failed / dead rows' and the entries the last successful push withheld; an entry
+//!   strata confirmed is kept as strata reports it (a later drift is never overwritten). One pending row per
+//!   service: a new save UPDATEs its payload (crate::provision::enqueue).
 //! - A withheld embed entry (crate::provision::senders::connections) shows on the embed slot (`withheld`, [`withheld`])
 //!   and as a readiness warning; [`requeue_withheld`] queues it again (a published or accepted model change, the
-//!   model-change sweeper, `POST /api/providers/slots/{slot}/push`).
+//!   model-change sweeper).
+//! - The read-only slot views (`views`, `view`) and the footprint derive their configured state from
+//!   `tenant_service_endpoint`; the surviving push/observation baseline lives in `tenant_service_slot_state`
+//!   (migrated from `provider_slot_remote` in 0302) and feeds the reconciler, `held_key` and `effective_models`.
 //!
-//! Keys: sealed in `provider_slot_secret` (crate::providers::secret, AAD `<tenant>:slot_key:<id>`); a value, a view,
-//! an outbox payload and an audit row carry `{set, fingerprint}` or the secret row id only.
+//! Tokens are write-only in `tenant_service_endpoint` (`v2:` sealed); a value, a view, an outbox payload and an
+//! audit row carry `{set, fingerprint}` or the service endpoint row id only.
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,7 @@ use super::kinds::{self, Slot};
 use crate::audit::Actor;
 use crate::error::{ApiError, ApiResult};
 use crate::provision::{self, NewRow, Target};
+use crate::services::EndpointRow;
 use crate::state::AppState;
 use crate::strata::{self, Service, ingest, rag};
 
@@ -43,20 +44,19 @@ pub const PUBLISHER: &str = "service:agent-api-release";
 /// `changed_by` of a drift until W5 A2 names the writer.
 pub const ANOTHER_APP: &str = "another app";
 
-/// The design value of a configured slot (the fixture's `SlotDesign` + `secret_id`).
+/// The design value of a configured slot (kept for the push payload and the model-change machinery).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotDesign {
     pub kind: String,
     pub base_url: Option<String>,
     pub model: String,
-    /// The `provider_slot_secret` row whose key the slot uses.
+    /// The `tenant_service_endpoint` row whose sealed token the slot uses (`key_ref` in a push).
     pub secret_id: Option<Uuid>,
     /// strata holds a key agent never saw (an adopted drift): pushes send no `api_key` and strata keeps its own.
     pub key_kept: bool,
-    /// The fingerprint of `secret_id`'s key (read from the secret row; never written from a value).
+    /// The fingerprint of the stored token (read from the endpoint row; never written from a value).
     pub fingerprint: Option<String>,
-    /// The slot uses the deployment default (F-08 "Use default", T4b; 0057 `source = 'default'`): no kind, endpoint,
-    /// model or key of the tenant's (`kind` / `model` are empty).
+    /// The slot uses the deployment default (F-08 "Use default"): no kind, endpoint, model or key of the tenant's.
     pub default: bool,
 }
 
@@ -119,7 +119,7 @@ impl SlotDesign {
         if v.get("source").and_then(Value::as_str) == Some("default") {
             return Ok(Some(SlotDesign::deployment_default()));
         }
-        let bad = |f: &str| internal(format!("provider_slot value: {f} is missing or not valid"));
+        let bad = |f: &str| internal(format!("slot value: {f} is missing or not valid"));
         let text = |f: &str| v.get(f).and_then(Value::as_str).map(str::to_string);
         let kind = text("kind").ok_or_else(|| bad("kind"))?;
         let model = text("model").ok_or_else(|| bad("model"))?;
@@ -157,148 +157,199 @@ fn internal(what: String) -> ApiError {
     ApiError::Internal(anyhow::anyhow!(what))
 }
 
-/// 404 `slot_not_found`.
-pub fn parse_slot(s: &str) -> ApiResult<Slot> {
-    Slot::parse(s)
-        .ok_or_else(|| ApiError::Missing("slot_not_found", "No such provider slot.".into()))
-}
-
-/// The service name stored in `provider_slot.service` / an outbox row's target.
-pub fn target_of(slot: Slot) -> Target {
-    slot.service().target()
-}
-
-/// A working row with its key's fingerprint.
+/// One surviving slot push/observation row (`tenant_service_slot_state`, the successor of `provider_slot_remote`).
 #[derive(Clone, Debug, sqlx::FromRow)]
-pub struct SlotRow {
-    pub slot: String,
-    pub configured: bool,
-    pub kind: Option<String>,
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-    pub region: Option<String>,
-    pub version: i32,
-    pub secret_id: Option<Uuid>,
-    pub key_kept: bool,
-    pub fingerprint: Option<String>,
-    pub secret_at: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
-    /// `tenant` | `default` (0057).
-    pub source: String,
-}
-
-impl SlotRow {
-    /// The slot uses the deployment default (F-08).
-    pub fn is_default(&self) -> bool {
-        self.source == "default"
-    }
-
-    /// The design value (`None` while not configured).
-    pub fn design(&self) -> Option<SlotDesign> {
-        if !self.configured {
-            return None;
-        }
-        if self.is_default() {
-            return Some(SlotDesign::deployment_default());
-        }
-        Some(SlotDesign {
-            kind: self.kind.clone().unwrap_or_default(),
-            base_url: self.base_url.clone(),
-            model: self.model.clone().unwrap_or_default(),
-            secret_id: self.secret_id,
-            key_kept: self.key_kept,
-            fingerprint: self.fingerprint.clone(),
-            default: false,
-        })
-    }
-}
-
-/// The working row of `slot`; `lock` takes it `FOR UPDATE`.
-pub async fn row(
-    c: &mut PgConnection,
-    tenant: Uuid,
-    slot: Slot,
-    lock: bool,
-) -> ApiResult<Option<SlotRow>> {
-    let q = if lock {
-        "SELECT s.slot, s.configured, s.kind, s.base_url, s.model, s.region, s.version, s.secret_id, s.key_kept, \
-                k.fingerprint, k.created_at AS secret_at, s.updated_at, s.source \
-           FROM provider_slot s \
-           LEFT JOIN provider_slot_secret k ON k.tenant_id = s.tenant_id AND k.id = s.secret_id \
-          WHERE s.tenant_id = $1 AND s.slot = $2 \
-            FOR UPDATE OF s"
-    } else {
-        "SELECT s.slot, s.configured, s.kind, s.base_url, s.model, s.region, s.version, s.secret_id, s.key_kept, \
-                k.fingerprint, k.created_at AS secret_at, s.updated_at, s.source \
-           FROM provider_slot s \
-           LEFT JOIN provider_slot_secret k ON k.tenant_id = s.tenant_id AND k.id = s.secret_id \
-          WHERE s.tenant_id = $1 AND s.slot = $2"
-    };
-    Ok(sqlx::query_as(q)
-        .bind(tenant)
-        .bind(slot.as_str())
-        .fetch_optional(&mut *c)
-        .await?)
-}
-
-async fn rows(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<SlotRow>> {
-    Ok(sqlx::query_as(
-        "SELECT s.slot, s.configured, s.kind, s.base_url, s.model, s.region, s.version, s.secret_id, s.key_kept, \
-                k.fingerprint, k.created_at AS secret_at, s.updated_at, s.source \
-           FROM provider_slot s \
-           LEFT JOIN provider_slot_secret k ON k.tenant_id = s.tenant_id AND k.id = s.secret_id \
-          WHERE s.tenant_id = $1",
-    )
-    .bind(tenant)
-    .fetch_all(&mut *c)
-    .await?)
-}
-
-/// What agent last pushed to strata for a slot and what strata last reported.
-#[derive(Clone, Debug, sqlx::FromRow)]
-pub struct RemoteRow {
+pub struct SlotState {
     pub slot: String,
     pub pushed_version: i32,
     pub pushed_fpr: String,
     pub pushed_at: Option<DateTime<Utc>>,
+    pub pushed_release: Option<String>,
+    /// The endpoint row that was current when the baseline was recorded (informational; sealed/aad carry identity).
+    pub pushed_key_ref: Option<Uuid>,
+    /// The exact sealed key the last successful push sent (kept across later endpoint token rotation).
+    pub pushed_key_sealed: Option<String>,
+    /// The exact AAD scope that opens `pushed_key_sealed`.
+    pub pushed_key_aad: Option<String>,
     pub observed_fpr: Option<String>,
     pub observed: Option<Value>,
     pub observed_at: Option<DateTime<Utc>>,
 }
 
-impl RemoteRow {
-    /// strata reports something other than what agent pushed (G2).
-    pub fn drifted(&self) -> bool {
-        self.observed_fpr
-            .as_deref()
-            .is_some_and(|o| o != self.pushed_fpr)
-    }
-}
+const STATE_COLUMNS: &str = "slot, pushed_version, pushed_fpr, pushed_at, pushed_release, pushed_key_ref, \
+    pushed_key_sealed, pushed_key_aad, observed_fpr, observed, observed_at";
 
-/// The remote row of `slot`.
-pub async fn remote(
-    c: &mut PgConnection,
-    tenant: Uuid,
-    slot: Slot,
-) -> ApiResult<Option<RemoteRow>> {
-    Ok(sqlx::query_as(
-        "SELECT slot, pushed_version, pushed_fpr, pushed_at, observed_fpr, observed, observed_at \
-           FROM provider_slot_remote WHERE tenant_id = $1 AND slot = $2",
-    )
+/// The surviving push/observation state of one slot, if any.
+pub async fn state(c: &mut PgConnection, tenant: Uuid, slot: Slot) -> ApiResult<Option<SlotState>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {STATE_COLUMNS} FROM tenant_service_slot_state WHERE tenant_id = $1 AND slot = $2"
+    )))
     .bind(tenant)
     .bind(slot.as_str())
     .fetch_optional(&mut *c)
     .await?)
 }
 
-async fn remotes(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<RemoteRow>> {
-    Ok(sqlx::query_as(
-        "SELECT slot, pushed_version, pushed_fpr, pushed_at, observed_fpr, observed, observed_at \
-           FROM provider_slot_remote WHERE tenant_id = $1",
-    )
+/// Every surviving slot push/observation row of `tenant`.
+pub async fn states(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<SlotState>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {STATE_COLUMNS} FROM tenant_service_slot_state WHERE tenant_id = $1"
+    )))
     .bind(tenant)
     .fetch_all(&mut *c)
     .await?)
+}
+
+/// Record what strata reports for `slot` (`cap` = the capability object of its service's view). `observed_at` moves
+/// only when the fingerprint changes.
+pub async fn record_observed(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    slot: Slot,
+    cap: Option<&Value>,
+) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO tenant_service_slot_state (tenant_id, slot, observed_fpr, observed, observed_at) \
+         VALUES ($1, $2, $3, $4, clock_timestamp()) \
+         ON CONFLICT (tenant_id, slot) DO UPDATE \
+            SET observed = EXCLUDED.observed, \
+                observed_at = CASE WHEN tenant_service_slot_state.observed_fpr IS NOT DISTINCT FROM EXCLUDED.observed_fpr \
+                                   THEN tenant_service_slot_state.observed_at ELSE EXCLUDED.observed_at END, \
+                observed_fpr = EXCLUDED.observed_fpr",
+    )
+    .bind(tenant)
+    .bind(slot.as_str())
+    .bind(remote_fpr(cap))
+    .bind(observed_of(cap))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// The exact token/version identity the `connections_put` sender used for one slot entry. For an
+/// entry that sent `api_key` this is the endpoint row whose sealed token was opened; for a model-only
+/// entry it is the confirmed baseline token identity (matching the endpoint token, or the endpoint key
+/// included when they differ). When `clear_token` removed the endpoint token, `preserve_existing_key`
+/// tells [`record_pushed`] to copy the confirmed baseline key in the finishing transaction. Captured
+/// by the sender before the PUT and passed to [`record_pushed`] on success, because the endpoint row
+/// may change while the PUT is in flight.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PushedKey {
+    pub slot: String,
+    pub version: i32,
+    /// The endpoint row (or legacy baseline key id) that names the sealed token.
+    pub key_ref: Option<Uuid>,
+    pub key_sealed: Option<String>,
+    pub key_aad: Option<String>,
+    /// No token was sent and the endpoint token is gone (for example `clear_token`): preserve the
+    /// confirmed baseline's key identity while recording this push's response fingerprint/version.
+    pub preserve_existing_key: bool,
+}
+
+impl std::fmt::Debug for PushedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushedKey")
+            .field("slot", &self.slot)
+            .field("version", &self.version)
+            .field("key_ref", &self.key_ref)
+            .field("key_sealed", &self.key_sealed.as_ref().map(|_| "<sealed>"))
+            .field("key_aad", &self.key_aad.as_ref().map(|_| "<aad>"))
+            .field("preserve_existing_key", &self.preserve_existing_key)
+            .finish()
+    }
+}
+
+/// Record a successful push of `entry`: `cap` = the capability as strata stored it (the PUT's answer),
+/// and `key` = the exact token/version identity the sender captured for this entry. The baseline keeps
+/// that identity and the response fingerprint together; it never re-reads the current endpoint row
+/// (which may have moved while the PUT was in flight) or returns early leaving an unpaired baseline.
+pub async fn record_pushed(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    entry: &PushSlot,
+    key: &PushedKey,
+    cap: Option<&Value>,
+) -> ApiResult<()> {
+    let Some(slot) = Slot::parse(&entry.slot) else {
+        return Ok(());
+    };
+    // Serialise baseline updates with the sender's push lock and with other finish transactions.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(push_lock(tenant, target_of(slot)))
+        .execute(&mut *c)
+        .await?;
+    let (key_ref, key_sealed, key_aad) = if !entry.configured {
+        // A removal leaves strata no registration; there is no key to pin later.
+        (None, None, None)
+    } else if key.preserve_existing_key {
+        // No token was sent and the endpoint token is gone (token cleared): strata keeps the key
+        // the confirmed baseline recorded before this push. Resolve it here, in the finishing
+        // transaction, rather than capturing a possibly uncommitted baseline while sending.
+        let previous: Option<(Option<Uuid>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT pushed_key_ref, pushed_key_sealed, pushed_key_aad \
+               FROM tenant_service_slot_state WHERE tenant_id = $1 AND slot = $2",
+        )
+        .bind(tenant)
+        .bind(slot.as_str())
+        .fetch_optional(&mut *c)
+        .await?;
+        match previous {
+            Some((r, Some(s), Some(a))) => (r, Some(s), Some(a)),
+            _ => (None, None, None),
+        }
+    } else if key.key_sealed.is_some() {
+        (key.key_ref, key.key_sealed.clone(), key.key_aad.clone())
+    } else {
+        (None, None, None)
+    };
+    sqlx::query(
+        "INSERT INTO tenant_service_slot_state (tenant_id, slot, pushed_version, pushed_fpr, pushed_at, \
+              pushed_release, pushed_key_ref, pushed_key_sealed, pushed_key_aad, \
+              observed_fpr, observed, observed_at) \
+         VALUES ($1, $2, $3, $4, clock_timestamp(), $5, $6, $7, $8, $4, $9, clock_timestamp()) \
+         ON CONFLICT (tenant_id, slot) DO UPDATE \
+            SET pushed_version = EXCLUDED.pushed_version, pushed_fpr = EXCLUDED.pushed_fpr, \
+                pushed_at = EXCLUDED.pushed_at, pushed_release = EXCLUDED.pushed_release, \
+                pushed_key_ref = EXCLUDED.pushed_key_ref, pushed_key_sealed = EXCLUDED.pushed_key_sealed, \
+                pushed_key_aad = EXCLUDED.pushed_key_aad, observed_fpr = EXCLUDED.observed_fpr, \
+                observed = EXCLUDED.observed, observed_at = EXCLUDED.observed_at",
+    )
+    .bind(tenant)
+    .bind(slot.as_str())
+    .bind(key.version)
+    .bind(remote_fpr(cap))
+    .bind(&entry.release)
+    .bind(key_ref)
+    .bind(key_sealed)
+    .bind(key_aad)
+    .bind(observed_of(cap))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// 404 `slot_not_found`.
+pub fn parse_slot(s: &str) -> ApiResult<Slot> {
+    Slot::parse(s)
+        .ok_or_else(|| ApiError::Missing("slot_not_found", "No such provider slot.".into()))
+}
+
+/// The strata service that holds a slot (outbox row's target).
+pub fn target_of(slot: Slot) -> Target {
+    slot.service().target()
+}
+
+/// The UI kind for a canonical slot service registration: the stored provider when it names a supported kind of the
+/// slot, otherwise the slot's default kind.
+pub fn kind_for_slot(slot: Slot, provider: Option<&str>) -> &'static str {
+    provider
+        .and_then(|p| slot.external_kinds().iter().copied().find(|k| *k == p))
+        .unwrap_or_else(|| slot.default_kind())
+}
+
+/// The default UI kind for a canonical slot service, `None` for a non-slot service.
+pub fn kind_for_service(service: &str) -> Option<&'static str> {
+    Slot::for_service(service).map(|slot| kind_for_slot(slot, None))
 }
 
 /// A strata registration's fingerprint: SHA-256 of `base_url|dialect|model|has_api_key` (first 16 hex), or
@@ -342,104 +393,29 @@ pub fn observed_of(cap: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
-/// Record what strata reports for `slot` (`cap` = the capability object of its service's view). `observed_at` moves
-/// only when the fingerprint changes.
-pub async fn record_observed(
-    c: &mut PgConnection,
-    tenant: Uuid,
-    slot: Slot,
-    cap: Option<&Value>,
-) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO provider_slot_remote (tenant_id, slot, observed_fpr, observed, observed_at) \
-         VALUES ($1, $2, $3, $4, clock_timestamp()) \
-         ON CONFLICT (tenant_id, slot) DO UPDATE \
-            SET observed = EXCLUDED.observed, \
-                observed_at = CASE WHEN provider_slot_remote.observed_fpr IS NOT DISTINCT FROM EXCLUDED.observed_fpr \
-                                   THEN provider_slot_remote.observed_at ELSE EXCLUDED.observed_at END, \
-                observed_fpr = EXCLUDED.observed_fpr",
-    )
-    .bind(tenant)
-    .bind(slot.as_str())
-    .bind(remote_fpr(cap))
-    .bind(observed_of(cap))
-    .execute(&mut *c)
-    .await?;
-    Ok(())
-}
-
-/// Record a successful push of `entry`: `cap` = the capability as strata stored it (the PUT's answer).
-pub async fn record_pushed(
-    c: &mut PgConnection,
-    tenant: Uuid,
-    entry: &PushSlot,
-    cap: Option<&Value>,
-) -> ApiResult<()> {
-    let Some(slot) = Slot::parse(&entry.slot) else {
-        return Ok(());
-    };
-    sqlx::query(
-        "INSERT INTO provider_slot_remote (tenant_id, slot, pushed_version, pushed_fpr, pushed_at, pushed_release, \
-                                           observed_fpr, observed, observed_at, pushed_key_ref) \
-         VALUES ($1, $2, $3, $4, clock_timestamp(), $5, $4, $6, clock_timestamp(), $7) \
-         ON CONFLICT (tenant_id, slot) DO UPDATE \
-            SET pushed_version = EXCLUDED.pushed_version, pushed_fpr = EXCLUDED.pushed_fpr, \
-                pushed_at = EXCLUDED.pushed_at, pushed_release = EXCLUDED.pushed_release, \
-                observed_fpr = EXCLUDED.observed_fpr, observed = EXCLUDED.observed, \
-                observed_at = EXCLUDED.observed_at, pushed_key_ref = EXCLUDED.pushed_key_ref",
-    )
-    .bind(tenant)
-    .bind(slot.as_str())
-    .bind(entry.version)
-    .bind(remote_fpr(cap))
-    .bind(&entry.release)
-    .bind(observed_of(cap))
-    .bind(entry.key_ref.filter(|_| entry.configured))
-    .execute(&mut *c)
-    .await?;
-    Ok(())
-}
-
-/// After adopting a drift: what strata holds is what agent now has; `pushed_version` takes the synthetic remote
-/// version. Agent never saw the key strata holds now: no `pushed_key_ref`.
-pub async fn accept_observed(c: &mut PgConnection, tenant: Uuid, slot: Slot) -> ApiResult<()> {
-    sqlx::query(
-        "UPDATE provider_slot_remote \
-            SET pushed_fpr = observed_fpr, pushed_version = pushed_version + 1, pushed_key_ref = NULL \
-          WHERE tenant_id = $1 AND slot = $2 AND observed_fpr IS NOT NULL",
-    )
-    .bind(tenant)
-    .bind(slot.as_str())
-    .execute(&mut *c)
-    .await?;
-    Ok(())
-}
-
-/// The registration a drift reports, as the slot's design (adopting it): `None` = strata has no tenant registration
-/// for the slot (it was removed).
-pub fn remote_design(slot: Slot, r: &RemoteRow) -> Option<SlotDesign> {
-    let o = r.observed.as_ref()?;
-    if o.get("source").and_then(Value::as_str) != Some("tenant") {
-        return None;
+/// The value `cap` strata reports for the canonical registration of `slot` (what the reconciler compares against).
+pub fn expected_cap(slot: Slot, row: Option<&EndpointRow>) -> Value {
+    match row {
+        Some(r) if r.destination_url.is_some() && r.model.is_some() => {
+            let kind = kind_for_slot(slot, r.provider.as_deref());
+            let dialect = slot.dialect(kind).unwrap_or(kind);
+            json!({
+                "source": "tenant",
+                "base_url": r.destination_url,
+                "dialect": dialect,
+                "model": r.model,
+                "has_api_key": r.token_sealed.is_some(),
+            })
+        }
+        _ => json!({"source": "default"}),
     }
-    let s = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
-    Some(SlotDesign {
-        kind: slot.kind_of_dialect(&s("dialect").unwrap_or_default()),
-        base_url: s("base_url"),
-        model: s("model").unwrap_or_default(),
-        secret_id: None,
-        key_kept: o
-            .get("has_api_key")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        fingerprint: None,
-        default: false,
-    })
 }
 
-/// The `drift` of a slot view, or null.
-fn drift_json(slot: Slot, r: Option<&RemoteRow>) -> Value {
-    let Some(r) = r.filter(|r| r.drifted()) else {
+/// The `drift` of a slot view, or null: strata's observed fingerprint moved away from what the
+/// last successful push recorded (`tenant_service_slot_state`).
+fn drift_json(slot: Slot, state: Option<&SlotState>) -> Value {
+    let Some(r) = state.filter(|r| r.observed_fpr.as_deref().is_some_and(|o| o != r.pushed_fpr))
+    else {
         return Value::Null;
     };
     let mut d = json!({
@@ -447,30 +423,32 @@ fn drift_json(slot: Slot, r: Option<&RemoteRow>) -> Value {
         "changed_by": ANOTHER_APP,
         "at": r.observed_at,
     });
-    if let Some(x) = remote_design(slot, r) {
-        d["remote"] = json!({"kind": x.kind, "base_url": x.base_url, "model": x.model});
+    if let Some(o) = r
+        .observed
+        .as_ref()
+        .filter(|o| o.get("source").and_then(Value::as_str) == Some("tenant"))
+    {
+        let s = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
+        d["remote"] = json!({
+            "kind": slot.kind_of_dialect(&s("dialect").unwrap_or_default()),
+            "base_url": s("base_url"),
+            "model": s("model"),
+        });
     }
     d
 }
 
-/// The web `ProviderSlot` of a customer tenant's slot. `source` = `default` when the slot was reset to the
-/// deployment default (F-08): configured (deployed), no kind, endpoint or key, `model` = the default's. `withheld`
-/// (embed only, [`withheld`]): the published embed model strata does not run yet, and the roots that hold it back.
+/// The web `ProviderSlot` of a customer tenant's slot, from its `tenant_service_endpoint` row. `withheld` (embed
+/// only): the published embed model strata does not run yet, and the roots that hold it back.
 pub fn slot_json(
     slot: Slot,
-    row: Option<&SlotRow>,
-    r: Option<&RemoteRow>,
+    row: Option<&EndpointRow>,
+    state: Option<&SlotState>,
     withheld: Option<&Value>,
 ) -> Value {
-    let design = row.and_then(SlotRow::design);
-    let default = design.as_ref().is_some_and(|d| d.default);
-    let own = design.as_ref().filter(|d| !d.default);
-    let source = if default { "default" } else { "tenant" };
-    let model = if default {
-        slot.deployment_default().map(str::to_string)
-    } else {
-        own.map(|d| d.model.clone())
-    };
+    let configured = row.is_some_and(|r| r.model.is_some() && r.destination_url.is_some());
+    let own = row.filter(|_| configured);
+    let source = if configured { "tenant" } else { "default" };
     json!({
         "slot": slot.as_str(),
         "service": target_of(slot).as_str(),
@@ -478,37 +456,39 @@ pub fn slot_json(
         "purpose": slot.purpose(),
         "kinds": slot.external_kinds(),
         "source": source,
-        "configured": design.is_some(),
-        "kind": own.map(|d| d.kind.clone()),
-        "base_url": own.and_then(|d| d.base_url.clone()),
-        "model": model,
-        "version": row.map_or(0, |x| x.version),
+        "configured": configured,
+        "kind": own.map(|r| kind_for_slot(slot, r.provider.as_deref())),
+        "base_url": own.and_then(|r| r.destination_url.clone()),
+        "model": own.and_then(|r| r.model.clone()),
+        "version": row.map_or(0, |r| r.version),
         "secret": {
-            "set": design.as_ref().is_some_and(SlotDesign::key_set),
-            "updated_at": row.and_then(|x| x.secret_at),
-            "fingerprint": row.and_then(|x| x.fingerprint.clone()),
+            "set": row.is_some_and(|r| r.token_sealed.is_some()),
+            "updated_at": row.filter(|r| r.token_sealed.is_some()).map(|r| r.updated_at),
+            "fingerprint": row.and_then(|r| r.token_fpr.clone()),
         },
-        "updated_at": row.map(|x| x.updated_at),
-        "drift": drift_json(slot, r),
+        "updated_at": row.map(|r| r.updated_at),
+        "drift": drift_json(slot, state),
         "used_by": slot.used_by(),
-        "region": row.and_then(|x| x.region.clone()),
+        "region": Value::Null,
         "withheld": withheld.cloned().unwrap_or(Value::Null),
     })
 }
 
-/// Every slot of a customer tenant, in slot order, from the working and remote rows.
+/// Every slot of a customer tenant, in slot order, from its `tenant_service_endpoint` rows.
 pub async fn views(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<Value>> {
-    let rs = rows(&mut *c, tenant).await?;
-    let rm = remotes(&mut *c, tenant).await?;
+    let rows = crate::services::rows(&mut *c, tenant).await?;
+    let states = states(&mut *c, tenant).await?;
     let held = withheld(&mut *c, tenant).await?;
     Ok(Slot::ALL
         .into_iter()
-        .map(|s| {
+        .map(|slot| {
+            let row = rows.iter().find(|r| r.service == slot.service_key());
+            let state = states.iter().find(|r| r.slot == slot.as_str());
             slot_json(
-                s,
-                rs.iter().find(|x| x.slot == s.as_str()),
-                rm.iter().find(|x| x.slot == s.as_str()),
-                held.as_ref().filter(|_| s == Slot::Embed),
+                slot,
+                row,
+                state,
+                held.as_ref().filter(|_| slot == Slot::Embed),
             )
         })
         .collect())
@@ -516,14 +496,14 @@ pub async fn views(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<Value>> 
 
 /// One slot's view.
 pub async fn view(c: &mut PgConnection, tenant: Uuid, slot: Slot) -> ApiResult<Value> {
-    let r = row(&mut *c, tenant, slot, false).await?;
-    let rm = remote(&mut *c, tenant, slot).await?;
+    let row = crate::services::row(&mut *c, tenant, slot.service_key()).await?;
+    let state = state(&mut *c, tenant, slot).await?;
     let held = if slot == Slot::Embed {
         withheld(&mut *c, tenant).await?
     } else {
         None
     };
-    Ok(slot_json(slot, r.as_ref(), rm.as_ref(), held.as_ref()))
+    Ok(slot_json(slot, row.as_ref(), state.as_ref(), held.as_ref()))
 }
 
 /// strata's `GET /api/tenant/providers` of `service` for `tenant`, or `None` (not configured here, no token pair,
@@ -597,7 +577,8 @@ pub fn host_of(u: &str) -> String {
         .unwrap_or_else(|| "the provider".to_string())
 }
 
-/// One slot of a `connections_put` payload: the published value, never a key (`key_ref` names the sealed key row).
+/// One slot of a `connections_put` payload: the published value, never a key (`key_ref` names the sealed token's
+/// `tenant_service_endpoint` row id).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushSlot {
     pub slot: String,
@@ -606,10 +587,10 @@ pub struct PushSlot {
     pub kind: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
-    /// The `provider_slot_secret` row whose key is sent as `api_key`; `None` = no `api_key` (strata keeps the key it
-    /// holds for the same `base_url`).
+    /// The `tenant_service_endpoint` row whose sealed token is sent as `api_key`; `None` = no `api_key` (strata keeps
+    /// the key it holds for the same `base_url`).
     pub key_ref: Option<Uuid>,
-    /// The working row's version when it was published.
+    /// The endpoint row's working version when it was pushed.
     pub version: i32,
     /// The release that published it.
     pub release: Option<String>,
@@ -631,8 +612,8 @@ pub fn push_lock(tenant: Uuid, target: Target) -> String {
     format!("{OP}:{tenant}:{}", target.as_str())
 }
 
-/// Queue the push of `slot`'s published value `design` in the caller's transaction: `None` (not configured) and the
-/// deployment default (F-08) remove the tenant registration (no `api_key`). The row carries every other entry of the
+/// Queue the push of `slot`'s registration `design` in the caller's transaction: `None` (not configured) and the
+/// deployment default remove the tenant registration (no `api_key`). The row carries every other entry of the
 /// service strata has not confirmed yet (`unsent`); this entry replaces one of its slot. `release` = the release that
 /// published it (`None`: a reset, pushed at once).
 pub async fn enqueue_push(
@@ -643,11 +624,13 @@ pub async fn enqueue_push(
     version: i32,
     release: Option<&str>,
 ) -> ApiResult<Uuid> {
-    enqueue_push_inner(c, tenant, slot, design, version, release, true).await
+    enqueue_push_inner(c, tenant, slot, design, version, release, KeyMode::Include).await
 }
 
 /// Like [`enqueue_push`], but the entry carries no `key_ref`: `api_key` is omitted and strata keeps
-/// the stored key for the same base URL (contract `slot_sync.omit_secret: preserve_existing`).
+/// the stored key for the same base URL (contract `slot_sync.omit_secret: preserve_existing`). A
+/// still-unsent `key_ref` for this slot (a pending token rotation) is carried onto the new payload so
+/// the token reaches strata before the omitted-key update.
 pub async fn enqueue_push_omitting_key(
     c: &mut PgConnection,
     tenant: Uuid,
@@ -656,7 +639,48 @@ pub async fn enqueue_push_omitting_key(
     version: i32,
     release: Option<&str>,
 ) -> ApiResult<Uuid> {
-    enqueue_push_inner(c, tenant, slot, design, version, release, false).await
+    enqueue_push_inner(
+        c,
+        tenant,
+        slot,
+        design,
+        version,
+        release,
+        KeyMode::OmitPreservingPending,
+    )
+    .await
+}
+
+/// Omit `api_key` after `clear_token`: the removed token must not be carried over from an earlier
+/// unsent rotation; the sender preserves the confirmed baseline key while recording the push.
+pub async fn enqueue_push_cleared(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    slot: Slot,
+    design: Option<&SlotDesign>,
+    version: i32,
+    release: Option<&str>,
+) -> ApiResult<Uuid> {
+    enqueue_push_inner(
+        c,
+        tenant,
+        slot,
+        design,
+        version,
+        release,
+        KeyMode::OmitAfterClear,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum KeyMode {
+    /// Carry the slot's key_ref (the usual save with a token).
+    Include,
+    /// Omit api_key, but preserve a still-unsent key_ref for the same slot.
+    OmitPreservingPending,
+    /// Omit api_key after clear_token, never reviving a pending key_ref.
+    OmitAfterClear,
 }
 
 async fn enqueue_push_inner(
@@ -666,7 +690,7 @@ async fn enqueue_push_inner(
     design: Option<&SlotDesign>,
     version: i32,
     release: Option<&str>,
-    include_key: bool,
+    key_mode: KeyMode,
 ) -> ApiResult<Uuid> {
     let design = design.filter(|d| !d.default);
     let entry = PushSlot {
@@ -675,17 +699,22 @@ async fn enqueue_push_inner(
         kind: design.map(|d| d.kind.clone()),
         base_url: design.and_then(|d| d.base_url.clone()),
         model: design.map(|d| d.model.clone()),
-        key_ref: if include_key {
-            design.and_then(|d| d.secret_id)
-        } else {
-            None
+        key_ref: match key_mode {
+            KeyMode::Include => design.and_then(|d| d.secret_id),
+            KeyMode::OmitPreservingPending | KeyMode::OmitAfterClear => None,
         },
         version,
         release: release.map(str::to_string),
     };
-    enqueue_entry(c, tenant, target_of(slot), Some(entry))
-        .await?
-        .ok_or_else(|| internal("a push with an entry queued nothing".to_string()))
+    enqueue_entry(
+        c,
+        tenant,
+        target_of(slot),
+        Some(entry),
+        matches!(key_mode, KeyMode::OmitPreservingPending),
+    )
+    .await?
+    .ok_or_else(|| internal("a push with an entry queued nothing".to_string()))
 }
 
 /// The result field of a push naming the entries it withheld (crate::provision::senders::connections).
@@ -756,15 +785,26 @@ async fn enqueue_entry(
     tenant: Uuid,
     target: Target,
     entry: Option<PushSlot>,
+    preserve_pending_key: bool,
 ) -> ApiResult<Option<Uuid>> {
     let key = dedupe_key(target);
-    // serialise concurrent publishes of one tenant's service, so neither drops the other's slot
+    // serialise concurrent saves of one tenant's service, so neither drops the other's slot
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("{OP}_enqueue:{tenant}:{}", target.as_str()))
         .execute(&mut *c)
         .await?;
     let mut slots = unsent(&mut *c, tenant, &key).await?;
-    if let Some(e) = entry {
+    if let Some(mut e) = entry {
+        if preserve_pending_key && e.configured && e.key_ref.is_none() {
+            // An earlier unsent token rotation for this same slot must not be dropped by a later
+            // omit-key (model-only) save: carry its key_ref onto the new payload.
+            if let Some(previous) = slots
+                .iter()
+                .find(|s| s.slot == e.slot && s.configured && s.key_ref.is_some())
+            {
+                e.key_ref = previous.key_ref;
+            }
+        }
         slots.retain(|s| s.slot != e.slot);
         slots.push(e);
     }
@@ -789,14 +829,14 @@ async fn enqueue_entry(
     .map(Some)
 }
 
-/// Queue again what strata has not confirmed for `target` (`unsent`): the retry of a failed, dead or withheld push
-/// (`POST /api/providers/slots/{slot}/push`). The row id, `None` = nothing is waiting.
+/// Queue again what strata has not confirmed for `target` (`unsent`): the retry of a failed, dead or withheld push.
+/// The row id, `None` = nothing is waiting.
 pub async fn requeue(
     c: &mut PgConnection,
     tenant: Uuid,
     target: Target,
 ) -> ApiResult<Option<Uuid>> {
-    enqueue_entry(c, tenant, target, None).await
+    enqueue_entry(c, tenant, target, None, false).await
 }
 
 /// A succeeded push: its result and when it completed.
@@ -851,7 +891,7 @@ pub async fn requeue_withheld(c: &mut PgConnection, tenant: Uuid) -> ApiResult<O
     if withheld(&mut *c, tenant).await?.is_none() {
         return Ok(None);
     }
-    enqueue_entry(c, tenant, target_of(Slot::Embed), None).await
+    enqueue_entry(c, tenant, target_of(Slot::Embed), None, false).await
 }
 
 #[cfg(test)]

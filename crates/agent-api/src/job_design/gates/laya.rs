@@ -251,38 +251,54 @@ impl LayaClient {
     /// The client for a resolved `gates` provider: always through the tenant-service destination policy.
     pub async fn for_resolved(
         r: &ResolvedLlm,
+        policy: &Policy,
+        tenant: Uuid,
+    ) -> Result<Self, LayaError> {
+        Self::for_resolved_with_timeout(r, policy, tenant, gate_budget()).await
+    }
+
+    /// [`for_resolved`] with an explicit per-call timeout (the instruction-model failover needs more than the
+    /// classifier's default gate budget).
+    pub async fn for_resolved_with_timeout(
+        r: &ResolvedLlm,
         _policy: &Policy,
         _tenant: Uuid,
+        timeout: Duration,
     ) -> Result<Self, LayaError> {
-        let (http, _url, _reason) =
-            crate::services::policy::pinned_client(&r.base_url, gate_budget())
-                .await
-                .map_err(|e| match e {
-                    crate::services::policy::Admission::Refused(code) => {
-                        LayaError::Unreachable(format!("destination_not_allowed: {code}"))
-                    }
-                    crate::services::policy::Admission::Unreachable => {
-                        LayaError::Unreachable("unreachable".into())
-                    }
-                })?;
+        let (http, _url, _reason) = crate::services::policy::pinned_client(&r.base_url, timeout)
+            .await
+            .map_err(|e| match e {
+                crate::services::policy::Admission::Refused(code) => {
+                    LayaError::Unreachable(format!("destination_not_allowed: {code}"))
+                }
+                crate::services::policy::Admission::Unreachable => {
+                    LayaError::Unreachable("unreachable".into())
+                }
+            })?;
         let api_format = if r.api_format.is_empty() {
             "systemone_jev"
         } else {
             r.api_format.as_str()
         };
-        Self::new_with_format(
+        Ok(Self::new_with_format(
             http,
             &r.base_url,
             &r.model,
             r.key.as_ref().map(|k| k.expose().to_owned()),
             api_format,
-        )
+        )?
+        .with_timeout(timeout))
     }
 
     /// The per-call timeout (default [`gate_budget`]).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// The timeout one call runs within.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     pub fn model(&self) -> &str {

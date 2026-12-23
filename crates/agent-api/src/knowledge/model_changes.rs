@@ -1,7 +1,7 @@
 //! Model changes (B3 T4a; D83, D92, D93; plan §5.8): a tenant slot's model moves, every job pinning the old model
 //! gets a pending change, and each job rebuilds and publishes on its own.
 //!
-//! - [`on_slot_saved`] (called by `saveProviderSlot` / reset in its write transaction): one `model_change` (scope
+//! - [`on_slot_saved`] (called by the tenant-services save/delete in its write transaction): one `model_change` (scope
 //!   `tenant`, the slot's `rebuild`, crate::knowledge::generations::rebuild_of) and one `model_change_job` per job whose
 //!   DRAFT pin of some root store runs another model than the new one; older open changes of the slot are dismissed.
 //!   Jobs already on the new model get no row. Nothing reaches strata here.
@@ -39,9 +39,10 @@ use crate::audit::{self, Actor, Event};
 use crate::design::{self, DesignOf, DraftWrite, JobRef, Label, Registry};
 use crate::error::{ApiError, ApiResult};
 use crate::providers::kinds::Slot;
-use crate::providers::secret::{self, SecretKind, SecretText};
+use crate::providers::secret::SecretText;
 use crate::providers::slots::PUBLISHER;
 use crate::provision::senders::store_delete;
+use crate::services;
 use crate::state::AppState;
 use crate::strata::rag::{self, NewStore, StoreKind};
 use crate::strata::{self, Plane, Service, StrataStoreId, ingest};
@@ -85,8 +86,7 @@ fn already_reembedding() -> ApiError {
 fn superseded() -> ApiError {
     ApiError::Conflict(
         "change_superseded",
-        "A newer change of this provider slot replaced this one; rebuild and accept that one."
-            .into(),
+        "A newer change of this service replaced this one; rebuild and accept that one.".into(),
     )
 }
 
@@ -405,7 +405,7 @@ pub async fn catch_up(c: &mut PgConnection, tenant: Uuid, by: &str) -> ApiResult
 // ---------------------------------------------------------------------------------------------------------------
 // Rebuild (reembedJobStore)
 
-/// One configured slot's working registration, its key opened (never logged; no `Debug`).
+/// One configured slot's registration, its token opened (never logged; no `Debug`).
 struct Binding {
     slot: Slot,
     kind: String,
@@ -414,44 +414,19 @@ struct Binding {
     key: Option<SecretText>,
 }
 
-#[derive(sqlx::FromRow)]
-struct BindingRow {
-    slot: String,
-    kind: Option<String>,
-    base_url: Option<String>,
-    model: Option<String>,
-    secret_id: Option<Uuid>,
-    key_sealed: Option<String>,
-}
-
-/// The tenant's configured slots with an endpoint, keys opened.
+/// The tenant's configured slot services with an endpoint, tokens opened with their stored AAD scope.
 async fn bindings(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResult<Vec<Binding>> {
-    let rows: Vec<BindingRow> = sqlx::query_as(
-        "SELECT s.slot, s.kind, s.base_url, s.model, s.secret_id, k.key_sealed \
-           FROM provider_slot s \
-           LEFT JOIN provider_slot_secret k ON k.tenant_id = s.tenant_id AND k.id = s.secret_id \
-          WHERE s.tenant_id = $1 AND s.configured",
-    )
-    .bind(tenant)
-    .fetch_all(&mut *c)
-    .await?;
+    let rows = services::rows(&mut *c, tenant).await?;
     let mut out = Vec::new();
     for r in rows {
-        let (Some(slot), Some(kind), Some(base_url), Some(model)) =
-            (Slot::parse(&r.slot), r.kind, r.base_url, r.model)
-        else {
+        let Some(slot) = Slot::for_service(&r.service) else {
             continue;
         };
-        let key = match (r.secret_id, r.key_sealed) {
-            (Some(id), Some(sealed)) => Some(secret::open(
-                st.provider_keyring.as_deref(),
-                tenant,
-                SecretKind::SlotKey,
-                id,
-                &sealed,
-            )?),
-            _ => None,
+        let (Some(base_url), Some(model)) = (r.destination_url.clone(), r.model.clone()) else {
+            continue;
         };
+        let kind = crate::providers::slots::kind_for_slot(slot, r.provider.as_deref()).to_string();
+        let key = services::open_token_text(st.provider_keyring.as_deref(), tenant, &r)?;
         out.push(Binding {
             slot,
             kind,

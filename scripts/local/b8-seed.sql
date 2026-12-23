@@ -1,6 +1,7 @@
 -- B8 local acceptance seed. Run AFTER agent-api has booted once (its boot migrates and applies seed v8):
 --   psql "$OWNER_URL" -v ON_ERROR_STOP=1 -v platform=<uuid> -v demo=<uuid> -v other=<uuid> -v provider=<uuid> \
---        -v llm_url=http://127.0.0.1:<port> -f scripts/local/b8-seed.sql
+--        -v llm_url=http://127.0.0.1:<port> -v token_sealed=<v2:...> -v token_fpr=<8hex> \
+--        -f scripts/local/b8-seed.sql
 -- Idempotent (ON CONFLICT DO NOTHING). Runs as the database owner, so RLS does not apply (like the Rust tests'
 -- `insert_tenant` / `insert_user` / `licence_active` fixtures in crates/agent-api/tests/common/mod.rs).
 
@@ -25,11 +26,15 @@ INSERT INTO users (sub, tenant_id, roles, display_name, updated_by) VALUES
   ('b8-ta2', :'other', ARRAY['tenant_admin','job_designer','release_manager','knowledge_manager','integrations_manager','support_manager','support_agent','operator'], 'B8 Other Admin', 'b8-acceptance')
 ON CONFLICT DO NOTHING;
 
--- GENERATOR_PROVIDER_ID: the platform tenant's own provider record (the API refuses to create one for the
--- platform-owned tenant, providers/llm.rs `refuse_internal`). No key: the fake takes none.
-INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, updated_by)
-VALUES (:'platform', :'provider', 'b8-fake-generator', 'openai', :'llm_url' || '/v1', ARRAY['fake-gen'], 'b8-acceptance')
-ON CONFLICT DO NOTHING;
+-- The platform tenant's generator service registration in the BYO tenant-services registry. The platform drafter
+-- resolves `llm_medium` from `tenant_service_endpoint`; the fake LLM accepts the sealed token (the local script seals
+-- it with the generated ProviderSecret keyring).
+INSERT INTO tenant_service_endpoint
+  (tenant_id, service, id, provider, api_format, destination_url, model, token_sealed, token_fpr, token_aad,
+   settings, updated_by)
+VALUES (:'platform', 'llm_medium', :'provider', 'openai', 'openai_chat', :'llm_url' || '/v1', 'fake-gen',
+        :'token_sealed', :'token_fpr', :'platform' || ':service_token:' || :'provider', '{}'::jsonb, 'b8-acceptance')
+ON CONFLICT (tenant_id, service) DO NOTHING;
 
 -- A1/A3: an industry nobody started (an `industry` layer with no rows) so `not_started` is listed.
 INSERT INTO layer (key, scope, industry, family, label)

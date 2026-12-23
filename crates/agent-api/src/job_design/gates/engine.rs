@@ -8,8 +8,11 @@
 //!   `of` the run reads); no transaction is open during the Laya call. Unbound → every asked question `skipped`
 //!   (allow), and so is a process without the provider keyring (T12: a runtime daemon started without
 //!   `PROVIDER_SECRET_KEYS` cannot open a key, so it runs no gate). A binding that cannot serve (409 `provider_deleted` / kind mismatch / `secret_unreadable`, 503 without
-//!   the keyring) is a Laya failure: the fail policy decides (`failed_closed` hands over). A database failure is the
-//!   caller's error.
+//!   the keyring) is a Laya failure: the fail policy decides (`failed_closed` hands over). For R1 only, when Laya
+//!   fails or has no usable answer and the tenant's `llm_small` is a chat format, that instruction model is asked
+//!   the same questions as a failover (the chat decision format in [`LayaClient`]) before the fail policy applies.
+//!   An R1 non-allow verdict is also contested by that instruction model: if it answers allow, the allow stands;
+//!   if it also blocks or cannot answer, Laya's verdict stands. A database failure is the caller's error.
 //! - Usage: one `usage_event` row per Laya call (`source = "gate"`), written with metering emit OFF whatever the
 //!   deployment says: Laya is billed by license-authz on the Laya licence, so agent writes no outbox / billing row
 //!   (plan "Global constraints", no double billing).
@@ -41,6 +44,8 @@ use crate::usage::{self, LlmUsage, MeteringConfig, UsageEvent};
 
 /// The provider-secret refusal of a process without the keyring (`providers::secret::keyring`).
 const UNCONFIGURED: &str = "provider_secret_key_unconfigured";
+/// The R1 instruction-model failover's per-call budget (larger than the classifier's gate budget).
+const R1_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// The `usage_event.source` of a Laya call.
 pub const USAGE_SOURCE: &str = "gate";
@@ -242,6 +247,46 @@ async fn provider(
     )
 }
 
+/// The R1 failover provider: the tenant's `llm_small` when it is a chat format. `Ok(None)` when it is not
+/// registered, not a chat format or not usable; a database failure is the caller's error.
+async fn fallback_provider(
+    st: &AppState,
+    tenant: Uuid,
+    job: &JobRef,
+    of: &DesignOf,
+) -> ApiResult<Option<Bound>> {
+    let mut tx = store::begin_job(&st.db, tenant, job.id).await?;
+    let resolved = match llm::resolve(&mut tx, st, tenant, job, Use::Qualify, of).await {
+        Ok(Some(r)) if crate::services::formats::is_chat_format(&r.api_format) => r,
+        Ok(_) => {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        Err(ApiError::Unavailable(..) | ApiError::Unprocessable(..) | ApiError::Conflict(..)) => {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    tx.commit().await?;
+    Ok(LayaClient::for_resolved_with_timeout(
+        &resolved,
+        &st.cfg.connector_policy,
+        tenant,
+        R1_FALLBACK_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|client| Bound {
+        client,
+        provider_id: resolved.provider_id.map_or_else(
+            || crate::turn::qualify::INTERNAL_PROVIDER.to_owned(),
+            |p| p.to_string(),
+        ),
+        funding: resolved.funding,
+    }))
+}
+
 /// The metering label of a point's call (`usage_event.use`).
 fn usage_label(p: GatePoint) -> &'static str {
     match p {
@@ -255,8 +300,37 @@ fn clamp_i64(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// Run one gate point: select, resolve, ask Laya (one call, within the gate budget), record the usage of the call
-/// and, with `input.log`, write the verdict log. A database failure is an error; a Laya failure is a verdict.
+/// One provider call made during a point (for usage metering: every actual model call gets a usage row).
+struct CallUse {
+    bound: Bound,
+    tokens_in: u64,
+    tokens_out: u64,
+    latency_ms: u64,
+    model: Option<String>,
+}
+
+impl CallUse {
+    fn of(bound: Bound, result: &PointResult) -> Self {
+        Self {
+            tokens_in: result.input_tokens,
+            tokens_out: result.output_tokens,
+            latency_ms: result.latency_ms,
+            model: result.model.clone(),
+            bound,
+        }
+    }
+
+    fn model_name(&self) -> String {
+        self.model
+            .clone()
+            .unwrap_or_else(|| self.bound.client.model().to_owned())
+    }
+}
+
+/// Run one gate point: select, resolve, ask Laya (one call, within the client's budget), record the usage of every
+/// call made and, with `input.log`, write the verdict log. A database failure is an error; a Laya failure is a
+/// verdict. For R1, the tenant's instruction model (`llm_small`, chat format) contests a non-allow verdict and is
+/// the failover when Laya fails or returns no usable answer.
 pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun> {
     let sel = select(input.questions, input.point, input.tool);
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
@@ -265,43 +339,104 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     } else {
         provider(st, input.tenant, input.job, input.of).await?
     };
-    // T12: an unbound point (no `gates` provider, or none reachable from this process) runs no gate and logs nothing
-    let has_provider = !matches!(bound, Ok(None));
-    let state = input.state;
-    let (mut result, call) = match bound {
+    // T12: an unbound point (no `gates` provider, or none reachable from this process) runs no gate and logs
+    // nothing; a bound provider that fails is a verdict (the fail policy decides).
+    let primary_bound = !matches!(&bound, Ok(None));
+    let state = input.state.clone();
+    let mut calls: Vec<CallUse> = Vec::new();
+    let result = match bound {
         Err(e) => {
             let mut r = PointResult::failed(&sel.asked, &e);
             evaluate::apply_deterministic(&sel.asked, &state, &mut r);
-            (r, None)
+            if input.point == GatePoint::R1
+                && let Some(fb) = fallback_provider(st, input.tenant, input.job, input.of).await?
+            {
+                let alt = evaluate::evaluate(Some(&fb.client), state, &sel.asked).await;
+                calls.push(CallUse::of(fb, &alt));
+                alt
+            } else {
+                r
+            }
         }
-        Ok(None) => (evaluate::evaluate(None, state, &sel.asked).await, None),
-        Ok(Some(b)) => (
-            evaluate::evaluate(Some(&b.client), state, &sel.asked).await,
-            Some(b),
-        ),
+        Ok(None) => evaluate::evaluate(None, state, &sel.asked).await,
+        Ok(Some(b)) => {
+            let first = evaluate::evaluate(Some(&b.client), state.clone(), &sel.asked).await;
+            let mut primary = Some(b);
+            if first.outcome == Outcome::Answered {
+                if input.point == GatePoint::R1
+                    && first.decision != GateDecision::Allow
+                    && let Some(fb) =
+                        fallback_provider(st, input.tenant, input.job, input.of).await?
+                {
+                    let alt = evaluate::evaluate(Some(&fb.client), state, &sel.asked).await;
+                    let override_allow =
+                        alt.outcome == Outcome::Answered && alt.decision == GateDecision::Allow;
+                    calls.push(CallUse::of(fb, &alt));
+                    if override_allow {
+                        if let Some(p) = primary.take() {
+                            calls.insert(0, CallUse::of(p, &first));
+                        }
+                        return finish_evaluate(st, input, sel, asked, alt, calls, primary_bound)
+                            .await;
+                    }
+                }
+                if let Some(p) = primary.take() {
+                    calls.push(CallUse::of(p, &first));
+                }
+                first
+            } else {
+                if let Some(p) = primary.take() {
+                    calls.push(CallUse::of(p, &first));
+                }
+                if input.point == GatePoint::R1
+                    && let Some(fb) =
+                        fallback_provider(st, input.tenant, input.job, input.of).await?
+                {
+                    let alt = evaluate::evaluate(Some(&fb.client), state, &sel.asked).await;
+                    calls.push(CallUse::of(fb, &alt));
+                    alt
+                } else {
+                    first
+                }
+            }
+        }
     };
+    finish_evaluate(st, input, sel, asked, result, calls, primary_bound).await
+}
+
+/// Persist one point's usage rows (one per model call made) and its verdict log (the end of [`evaluate`]).
+#[allow(clippy::too_many_arguments)]
+async fn finish_evaluate(
+    st: &AppState,
+    input: EvalInput<'_>,
+    sel: Selection<'_>,
+    asked: Vec<String>,
+    mut result: PointResult,
+    calls: Vec<CallUse>,
+    primary_bound: bool,
+) -> ApiResult<GateRun> {
+    let has_provider = primary_bound || !calls.is_empty();
     let mut skipped = sel.skipped;
     skipped.append(&mut result.skipped);
     result.skipped = skipped;
+    let model = result
+        .model
+        .clone()
+        .or_else(|| calls.last().map(CallUse::model_name));
     let mut run = GateRun {
         point: input.point,
-        model: call.as_ref().map(|b| {
-            result
-                .model
-                .clone()
-                .unwrap_or_else(|| b.client.model().to_owned())
-        }),
+        model,
         result,
         asked,
-        called: call.is_some(),
+        called: !calls.is_empty(),
         evaluation_id: None,
     };
     let logged = input.log.filter(|_| has_provider && !run.asked.is_empty());
-    if call.is_none() && logged.is_none() {
+    if calls.is_empty() && logged.is_none() {
         return Ok(run);
     }
     let mut tx = store::begin_job(&st.db, input.tenant, input.job.id).await?;
-    if let Some(b) = &call {
+    for c in &calls {
         usage::emit(
             &mut tx,
             &MeteringConfig::default(),
@@ -314,12 +449,12 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
                 case_id: input.usage.case_id,
                 actor: input.usage.actor,
                 usage: &LlmUsage {
-                    provider_id: b.provider_id.clone(),
-                    model: run.model.clone().unwrap_or_default(),
-                    funding: b.funding.to_owned(),
-                    tokens_in: clamp_i64(run.result.input_tokens),
-                    tokens_out: clamp_i64(run.result.output_tokens),
-                    latency_ms: clamp_i64(run.result.latency_ms),
+                    provider_id: c.bound.provider_id.clone(),
+                    model: c.model_name(),
+                    funding: c.bound.funding.to_owned(),
+                    tokens_in: clamp_i64(c.tokens_in),
+                    tokens_out: clamp_i64(c.tokens_out),
+                    latency_ms: clamp_i64(c.latency_ms),
                 },
             },
         )

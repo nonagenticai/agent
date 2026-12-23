@@ -669,6 +669,7 @@ async fn r1_asks_laya_about_the_reply() {
                 case_id: "CS-R1",
                 reply: "Your parcel arrives tomorrow.",
                 operations: &ops,
+                context: None,
                 design: &d,
             },
         )

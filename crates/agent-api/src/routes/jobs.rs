@@ -920,7 +920,8 @@ async fn repoint(
         ));
     }
     let drafted: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM draft_ledger WHERE tenant_id = $1 AND job_id = $2)",
+        "SELECT EXISTS (SELECT 1 FROM draft_ledger WHERE tenant_id = $1 AND job_id = $2 \
+            AND kind NOT IN ('llm_use', 'provider_slot'))",
     )
     .bind(tenant)
     .bind(j.job_id)

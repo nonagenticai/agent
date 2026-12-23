@@ -80,7 +80,7 @@ pub struct AppState {
     /// Async interactions' signed callbacks (crate::interaction::webhook): `None` while `INTERACTION_WEBHOOK_KEY` is
     /// unset (a `callback_url` is 409 `webhooks_not_configured`); tests replace it to reach a local receiver.
     pub webhooks: Option<Arc<Webhooks>>,
-    /// The ProviderSecret keyring (B3, crate::providers::secret): provider keys, slot keys, source credentials;
+    /// The ProviderSecret keyring (B3, crate::providers::secret): service tokens, legacy AAD scopes, source credentials;
     /// `None` while `PROVIDER_SECRET_KEYS` is unset (every secret read/write is 503
     /// `provider_secret_key_unconfigured`). The strata URLs and tokens are `cfg.strata`.
     pub provider_keyring: Option<Arc<Keyring>>,

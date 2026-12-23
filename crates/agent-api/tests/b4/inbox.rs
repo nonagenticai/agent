@@ -39,6 +39,7 @@ async fn create_job(e: &TestEnv, tenant: Uuid, layer: &str, version: i32) -> Job
 async fn new_tenant(e: &TestEnv, name: &str) -> Uuid {
     let t = Uuid::new_v4();
     common::insert_tenant(&e.owner, t, &format!("{name} {t}")).await;
+    common::services::seed_strata_services(&e.owner, t).await;
     common::licence_active(&e.owner, t).await;
     t
 }

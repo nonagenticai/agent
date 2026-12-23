@@ -81,6 +81,131 @@ async fn the_purge_lists_every_table_that_carries_tenant_id() {
 }
 
 #[tokio::test]
+async fn agent_tenant_purge_deletes_recovery_rows_through_the_owner_definer() {
+    let e = common::env_with(|_| {}).await;
+    insert_tenant(&e.owner, A, "Recovery A").await;
+    insert_tenant(&e.owner, B, "Recovery B").await;
+    for tenant in [A, B] {
+        sqlx::query(
+            "INSERT INTO legacy_unbackfilled_provider_slot_recovery (tenant_id, slot, slot_data) \
+             VALUES ($1, 'embed', $2)",
+        )
+        .bind(tenant)
+        .bind(json!({"slot": "embed", "source": "tenant"}))
+        .execute(&e.owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO legacy_unbackfilled_llm_use_recovery (tenant_id, \"use\", binding_data) \
+             VALUES ($1, 'qualify', $2)",
+        )
+        .bind(tenant)
+        .bind(json!({"use": "qualify"}))
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+
+    let listed: Vec<String> = sqlx::query_scalar("SELECT unnest(agent_tenant_tables())")
+        .fetch_all(&e.owner)
+        .await
+        .unwrap();
+    for table in [
+        "legacy_unbackfilled_provider_slot_recovery",
+        "legacy_unbackfilled_llm_use_recovery",
+    ] {
+        assert!(
+            listed.iter().any(|t| t == table),
+            "{table} must be listed for tenant erasure"
+        );
+    }
+    let direct_reads: (bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege('agent_platform', 'legacy_unbackfilled_provider_slot_recovery', 'SELECT'), \
+                has_table_privilege('agent_platform', 'legacy_unbackfilled_llm_use_recovery', 'SELECT')",
+    )
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        direct_reads,
+        (false, false),
+        "the recovery tables are owner-only, not runtime-readable"
+    );
+
+    // The platform role can execute the SECURITY DEFINER purge but cannot reach the recovery tables
+    // directly; the deletion therefore comes from the function owner's definer path.
+    let mut tx = e.state.db.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE agent_platform")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT agent_tenant_purge($1)")
+        .bind(A)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let slot_left_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM legacy_unbackfilled_provider_slot_recovery \
+          WHERE tenant_id = $1 AND slot = 'embed'",
+    )
+    .bind(A)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let slot_left_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM legacy_unbackfilled_provider_slot_recovery \
+          WHERE tenant_id = $1 AND slot = 'embed'",
+    )
+    .bind(B)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        slot_left_a, 0,
+        "provider slot recovery kept the erased tenant's row"
+    );
+    assert_eq!(
+        slot_left_b, 1,
+        "provider slot recovery lost the sibling's row"
+    );
+    let binding_left_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM legacy_unbackfilled_llm_use_recovery \
+          WHERE tenant_id = $1 AND \"use\" = 'qualify'",
+    )
+    .bind(A)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let binding_left_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM legacy_unbackfilled_llm_use_recovery \
+          WHERE tenant_id = $1 AND \"use\" = 'qualify'",
+    )
+    .bind(B)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        binding_left_a, 0,
+        "llm use recovery kept the erased tenant's row"
+    );
+    assert_eq!(binding_left_b, 1, "llm use recovery lost the sibling's row");
+    let tenants_a: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
+        .bind(A)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    let tenants_b: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1")
+        .bind(B)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+    assert_eq!(tenants_a, 0);
+    assert_eq!(tenants_b, 1);
+}
+
+#[tokio::test]
 async fn erasure_is_closed_without_the_allowlist() {
     let e = common::env_with(|_| {}).await;
     archived(&e.owner, A, "Erase me").await;

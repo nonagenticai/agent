@@ -347,11 +347,13 @@ async fn conflict_board(
     for r in every.iter().filter(|r| all || r.status == "open") {
         items.push(card(&mut tx, &jr, &mut names, r, live.get(&r.id)).await?);
     }
-    let draft_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
-            .bind(jr.id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let draft_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft_ledger WHERE job_id = $1 \
+            AND kind NOT IN ('llm_use', 'provider_slot')",
+    )
+    .bind(jr.id)
+    .fetch_one(&mut *tx)
+    .await?;
     let current_release: Option<String> =
         sqlx::query_scalar("SELECT current_release_id FROM jobs WHERE id = $1")
             .bind(jr.id)

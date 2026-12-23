@@ -189,10 +189,6 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("column", "source", "supersedes", "SELECT"),
     ("column", "source", "target_store_id", "SELECT"),
     ("column", "source", "tenant_id", "SELECT"),
-    ("column", "provider_slot_secret", "created_at", "SELECT"),
-    ("column", "provider_slot_secret", "fingerprint", "SELECT"),
-    ("column", "provider_slot_secret", "id", "SELECT"),
-    ("column", "provider_slot_secret", "tenant_id", "SELECT"),
     ("column", "provision_outbox", "created_at", "SELECT"),
     // KH T7 (0137): the knowledge search's store listing (`stores::all`, the `ensuring` flag)
     ("column", "provision_outbox", "dedupe_key", "SELECT"),
@@ -377,8 +373,6 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "layer_tag", "", "SELECT"),
     ("table", "layer_tag_row", "", "SELECT"),
     ("table", "layer_untagged", "", "SELECT"),
-    ("table", "llm_provider", "", "SELECT"),
-    ("table", "llm_use_binding", "", "SELECT"),
     ("table", "metering_outbox", "", "INSERT"),
     ("table", "metering_outbox_id_seq", "", "USAGE"),
     ("table", "operation_call", "", "INSERT"),
@@ -390,8 +384,6 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     // 0128: the knowledge search's pack leaves (`kinds::cached_leaves`, `kinds::release_leaves`)
     ("table", "platform_pack_leaf", "", "SELECT"),
     ("table", "release_pack_leaf", "", "SELECT"),
-    ("table", "provider_slot", "", "SELECT"),
-    ("table", "provider_slot_remote", "", "SELECT"),
     // 0296: the runtime resolves BYO tenant service endpoints (sealed tokens are opened by the API/daemon keyring)
     ("table", "tenant_service_endpoint", "", "SELECT"),
     ("table", "release_baseline", "", "SELECT"),
@@ -634,8 +626,6 @@ async fn runtime_role_cannot_read_signup_or_licence_tables() {
         "SELECT count(*) FROM tenant_licence_verdict",
         "UPDATE tenant_licence_verdict SET status = 'active'",
         "SELECT count(*) FROM platform_audit",
-        "SELECT key_sealed FROM provider_slot_secret",
-        "SELECT * FROM provider_slot_secret",
         "SELECT count(*) FROM tenant_data_key",
         // B4 T6 (0123): the runner opens a live system's credential, but never its author, never a write
         "SELECT updated_by FROM connector_credential",
@@ -692,11 +682,6 @@ async fn runtime_role_cannot_read_signup_or_licence_tables() {
         .await
         .expect("agent_runtime reads the tenant row's granted columns");
     assert_eq!((id, status.as_str()), (t, "active"));
-    // provider_slot_secret: the metadata columns read (design::diff's slot join), never key_sealed (denied above)
-    sqlx::query("SELECT id, fingerprint, created_at FROM provider_slot_secret")
-        .execute(&mut *tx)
-        .await
-        .expect("agent_runtime reads a slot key's metadata");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
         .fetch_one(&mut *tx)
         .await

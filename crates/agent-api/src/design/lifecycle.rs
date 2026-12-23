@@ -47,7 +47,7 @@ pub async fn lifecycle(
     }
     let published: Option<String> = sqlx::query_scalar(
         "SELECT published_in FROM published_change WHERE job_id = $1 AND key = ANY($2) \
-          ORDER BY id DESC LIMIT 1",
+            AND kind NOT IN ('llm_use', 'provider_slot') ORDER BY id DESC LIMIT 1",
     )
     .bind(job.id)
     .bind(keys.to_vec())

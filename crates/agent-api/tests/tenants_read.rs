@@ -824,20 +824,25 @@ async fn portfolio_and_footprint_use_live_read_models() {
     );
 
     sqlx::query(
-        "INSERT INTO provider_slot (tenant_id, slot, service, configured, kind, model, version, updated_by) \
-         VALUES ($1, 'embed', 'strata_rag', true, 'openai', 'bge-m3', 2, 'test')",
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, updated_by) \
+         VALUES ($1, 'embedding', $2, 'openai_compatible', 'openai_embeddings', \
+                 'https://embed.example/v1', 'bge-m3', 'test')",
     )
     .bind(t)
+    .bind(Uuid::new_v4())
     .execute(&e.owner)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO llm_provider (tenant_id, id, name, kind, base_url, models, last_test, updated_by) \
-         VALUES ($1, $2, 'My LLM', 'openai', 'https://llm.example/v1', ARRAY['m'], $3, 'test')",
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, \
+             token_sealed, token_fpr, token_aad, updated_by) \
+         VALUES ($1, 'llm_small', $2, 'My LLM', 'openai_chat', 'https://llm.example/v1', 'm', \
+                 'v2:p1:AAAA', 'abcd1234', $1::text || ':service_token:' || $2::text, 'test')",
     )
     .bind(t)
     .bind(Uuid::new_v4())
-    .bind(json!({"ok": true, "at": "2026-12-01T00:00:00Z", "detail": "ok", "models": ["m"]}))
     .execute(&e.owner)
     .await
     .unwrap();
@@ -855,13 +860,18 @@ async fn portfolio_and_footprint_use_live_read_models() {
     assert_eq!(embed["service"], "strata_rag", "{embed}");
     assert_eq!(embed["configured"], true, "{embed}");
     assert_eq!(embed["model"], "bge-m3", "{embed}");
-    assert_eq!(embed["version"], 2, "{embed}");
+    assert_eq!(embed["version"], 1, "{embed}");
     assert_eq!(embed["drift"], false, "{embed}");
     let providers = fp["llm_providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 1, "{fp}");
-    assert_eq!(providers[0]["name"], "My LLM");
-    assert_eq!(providers[0]["token_mode"], "tenant_key");
-    assert_eq!(providers[0]["test_ok"], true);
+    assert_eq!(providers.len(), 2, "{fp}");
+    let llm = providers
+        .iter()
+        .find(|p| p["service"] == "llm_small")
+        .unwrap_or_else(|| panic!("no llm_small provider: {fp}"));
+    assert_eq!(llm["name"], "My LLM");
+    assert_eq!(llm["token_mode"], "tenant_key");
+    assert_eq!(llm["token_present"], true);
+    assert_eq!(llm["test_ok"], Value::Null);
     assert_eq!(fp["bundle"]["key"], "agent");
     assert_eq!(
         fp["bundle"]["apps"],

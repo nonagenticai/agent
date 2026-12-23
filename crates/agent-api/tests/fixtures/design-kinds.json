@@ -563,56 +563,6 @@
     ]
   },
   {
-    "kind": "llm_use",
-    "scope": "tenant",
-    "projection": false,
-    "samples": [
-      {
-        "ref": {
-          "use": "reply"
-        },
-        "key": "llm-use:reply"
-      },
-      {
-        "ref": {
-          "use": "classify"
-        },
-        "key": "llm-use:classify"
-      },
-      {
-        "ref": {
-          "use": "summarise"
-        },
-        "key": "llm-use:summarise"
-      }
-    ]
-  },
-  {
-    "kind": "provider_slot",
-    "scope": "tenant",
-    "projection": false,
-    "samples": [
-      {
-        "ref": {
-          "slot": "chat"
-        },
-        "key": "slot:chat"
-      },
-      {
-        "ref": {
-          "slot": "embed"
-        },
-        "key": "slot:embed"
-      },
-      {
-        "ref": {
-          "slot": "rerank"
-        },
-        "key": "slot:rerank"
-      }
-    ]
-  },
-  {
     "kind": "mapping_override",
     "scope": "tenant",
     "projection": false,

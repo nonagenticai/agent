@@ -352,11 +352,13 @@ pub async fn approve(
     design::ensure_baseline(&mut *c, reg, &jr).await?;
     let mut snapshot = design::take_snapshot(&mut *c, reg, &jr, &DesignOf::Draft).await?;
     snapshot.sort_by(|a, b| a.key.cmp(&b.key));
-    let draft_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
-            .bind(jr.id)
-            .fetch_one(&mut *c)
-            .await?;
+    let draft_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft_ledger WHERE job_id = $1 \
+            AND kind NOT IN ('llm_use', 'provider_slot')",
+    )
+    .bind(jr.id)
+    .fetch_one(&mut *c)
+    .await?;
     let hash = release_hash(&compiled.bundle_hash, &pins, &snapshot)?;
     // the place kinds the draft ledger holds edits for (step 7: an edit of a kind a release does not store)
     let mut edited: Vec<String> = Vec::new();
@@ -499,7 +501,7 @@ pub async fn approve(
         "INSERT INTO release_bundled_draft \
                 (tenant_id, job_id, release_id, key, ledger_id, kind, ref, area, page, label, after, at, by_sub) \
          SELECT tenant_id, job_id, $2, key, id, kind, ref, area, page, label, after, at, by_sub \
-           FROM draft_ledger WHERE job_id = $1",
+           FROM draft_ledger WHERE job_id = $1 AND kind NOT IN ('llm_use', 'provider_slot')",
     )
     .bind(jr.id)
     .bind(&id)

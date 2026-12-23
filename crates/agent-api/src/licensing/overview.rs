@@ -188,7 +188,7 @@ pub async fn overview(st: &AppState) -> ApiResult<Value> {
 
 /// The P20 credential-key card (spec 17 F-37): for the TenantData and ProviderSecret keyrings, the kids each
 /// still seals and how many stored values sit on a non-current kid. `counts` is `(purpose, kid, sealed)` from
-/// `agent_credential_kek_counts()`; the ProviderSecret purposes (`llm_key`, `slot_key`, `source_cred`) fold under
+/// `agent_credential_kek_counts()`; the ProviderSecret purposes (`service_token`, `source_cred`) fold under
 /// `provider_secret`. Configured kids come first (stable order), then any kid a stored value names that the ring
 /// does not hold (`configured: false`: that value does not open). No value and no key material is returned.
 fn credential_keys_json(
@@ -319,8 +319,8 @@ mod tests {
             ("tenant_data".to_string(), "k2".to_string(), 3),
             // A stored value naming a kid the ring no longer holds: counted, configured=false.
             ("tenant_data".to_string(), "kx".to_string(), 1),
-            // ProviderSecret's three purposes fold under provider_secret.
-            ("llm_key".to_string(), "p1".to_string(), 4),
+            // ProviderSecret's purposes fold under provider_secret.
+            ("service_token".to_string(), "p1".to_string(), 4),
             ("source_cred".to_string(), "p0".to_string(), 5),
         ];
         let out = credential_keys_json(Some(&tenant), Some(&provider), &counts);
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(kx["configured"], false);
         assert_eq!(kx["sealed"], 1);
         assert_eq!(out[1]["purpose"], "provider_secret");
-        // llm_key p1=4 is on the current kid; source_cred p0=5 is behind.
+        // service_token p1=4 is on the current kid; source_cred p0=5 is behind.
         assert_eq!(out[1]["behind"], 5);
         let rows = out[1]["kids"].as_array().unwrap();
         assert_eq!(rows.iter().find(|k| k["kid"] == "p1").unwrap()["sealed"], 4);

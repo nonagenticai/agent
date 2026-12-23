@@ -415,6 +415,8 @@ async fn retry_non_failed_409_conflict_passthrough() {
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
+/// BYO tenant-services v1 has no deployment-default fallback: a failed step whose canonical service row is
+/// missing is `slot_not_configured` (a legacy default slot is not migrated to the registry).
 #[tokio::test]
 async fn retry_failed_step_with_empty_slot_409_slot_not_configured() {
     let w = world().await;
@@ -431,14 +433,6 @@ async fn retry_failed_step_with_empty_slot_409_slot_not_configured() {
              "error": {"code": "unsupported_no_provider", "message": "no ocr provider"}},
         ]),
     );
-    sqlx::query(
-        "INSERT INTO provider_slot (tenant_id, slot, service, configured, updated_by) \
-         VALUES ($1, 'ocr', 'strata_ingest', false, 'test')",
-    )
-    .bind(w.tenant)
-    .execute(&w.e.owner)
-    .await
-    .unwrap();
     let path = format!("/api/knowledge/ingest-jobs/{id}/retry");
     let (s, b) = w.call(&w.km, "POST", &path).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
@@ -449,12 +443,20 @@ async fn retry_failed_step_with_empty_slot_409_slot_not_configured() {
             .is_empty()
     );
 
-    // configured: strata retries it
-    sqlx::query("UPDATE provider_slot SET configured = true, kind = 'mistral', model = 'mistral-ocr-latest' WHERE tenant_id = $1 AND slot = 'ocr'")
-        .bind(w.tenant)
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
+    // configured: the canonical ocr service row is complete and strata retries it
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, \
+             token_sealed, token_fpr, token_aad, updated_by) \
+         VALUES ($1, 'ocr', $2, 'mistral_ocr', '/v1/ocr', 'https://ocr.example/v1', 'mistral-ocr-latest', \
+                 'v2:p1:AAAA', 'abcd1234', $3 || ':service_token:' || $2::text, 'test')",
+    )
+    .bind(w.tenant)
+    .bind(Uuid::new_v4())
+    .bind(w.tenant.to_string())
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
     let (s, b) = w.call(&w.km, "POST", &path).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["status"], "queued");

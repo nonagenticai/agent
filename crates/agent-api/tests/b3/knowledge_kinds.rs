@@ -76,6 +76,7 @@ async fn world() -> W {
     let tenant = Uuid::new_v4();
     let e = common::env_with(|v| fake.env(&[tenant], v)).await;
     insert_tenant(&e.owner, tenant, &format!("T10 kinds {tenant}")).await;
+    common::services::seed_strata_services(&e.owner, tenant).await;
     let job = new_job(&e, tenant, "care_a").await;
     let designer = member(&e, tenant, "job_designer").await;
     let obs = member(&e, tenant, "tenant_user").await;

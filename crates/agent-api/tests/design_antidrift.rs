@@ -61,19 +61,6 @@ const DESIGN_TABLES: &[DesignTable] = &[
         kinds: &["selection"],
         targets: "src/release/targets.rs",
     },
-    // B3 T3 (D69): the tenant-wide use bindings
-    DesignTable {
-        table: "llm_use_binding",
-        column: None,
-        kinds: &["llm_use"],
-        targets: "src/providers/targets.rs",
-    },
-    DesignTable {
-        table: "provider_slot",
-        column: None,
-        kinds: &["provider_slot"],
-        targets: "src/providers/targets.rs",
-    },
     // B3 T10 (D68, R10): knowledge-kind bindings
     DesignTable {
         table: "job_knowledge_kind",

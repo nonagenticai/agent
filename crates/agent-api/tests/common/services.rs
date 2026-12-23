@@ -227,6 +227,37 @@ pub async fn tts(
     .await
 }
 
+/// Seed the three model services every job release's W5 slots need (`embedding`, `reranker`,
+/// `llm_medium`) with placeholder rows so fixtures that are not exercising the service registry
+/// can still cut a release. Tests that exercise specific services overwrite these rows via [`put`]
+/// or [`remove`] them first. Idempotent.
+pub async fn seed_strata_services(owner: &PgPool, tenant: Uuid) {
+    for (service, format, model) in [
+        ("embedding", "openai_embeddings", "test-embed"),
+        ("reranker", "cohere_rerank", "test-rerank"),
+        ("llm_medium", "openai_chat", "test-chat"),
+    ] {
+        sqlx::query(
+            "WITH id AS (SELECT gen_random_uuid() AS v) \
+             INSERT INTO tenant_service_endpoint \
+                (tenant_id, service, id, provider, api_format, destination_url, model, \
+                 token_sealed, token_fpr, token_aad, settings, updated_by) \
+             SELECT $1, $2, id.v, 'test', $3, 'https://provider.example/v1', $4, \
+                    'v2:p1:seed', '00000000', $1::text || ':service_token:' || id.v::text, \
+                    '{}'::jsonb, 'test' \
+               FROM id \
+             ON CONFLICT (tenant_id, service) DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(service)
+        .bind(format)
+        .bind(model)
+        .execute(owner)
+        .await
+        .expect("seed strata model service");
+    }
+}
+
 /// Clear one service row (owner pool).
 pub async fn remove(e: &TestEnv, tenant: Uuid, service: &str) {
     sqlx::query("DELETE FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2")

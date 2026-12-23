@@ -606,6 +606,7 @@ async fn setup_inner(tweak: impl FnOnce(&mut HashMap<String, String>), live: boo
     e.app = agent_api::router(e.state.clone());
     let t = Uuid::new_v4();
     insert_tenant(&e.owner, t, "Alpha").await;
+    super::services::seed_strata_services(&e.owner, t).await;
     // B7 gate 2 fails closed: Alpha runs turns, so it holds a fresh active licence verdict
     super::licence_active(&e.owner, t).await;
     // SW-9: Alpha holds a sealed licence, the credential of its attachment bytes at artifact_service

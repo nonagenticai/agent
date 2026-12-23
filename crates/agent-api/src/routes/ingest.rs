@@ -8,8 +8,9 @@
 //!   page (strata's cursor). 422 `invalid_status`; 404 `store_not_found`; an unbound store answers an empty page.
 //! - `GET /api/knowledge/ingest-jobs/{id}` (member) → `IngestJob`; another tenant's job is strata's 404 `not_found`.
 //! - `POST …/{id}/retry` (knowledge_manager) → `IngestJob`. 409 `slot_not_configured` (with `slot`) when a failed
-//!   step's provider slot is still empty in the working slots (a slot no row names is the deployment default, which
-//!   strata resolves). A failed api / datatable job is re-run as a new source run (T8: strata keeps no credentials;
+//!   step's canonical service is not configured in `tenant_service_endpoint` (BYO has no deployment-default
+//!   fallback: legacy provider_slot rows reset to default are not migrated). A failed api / datatable job is
+//!   re-run as a new source run (T8: strata keeps no credentials;
 //!   409 `source_gone`, `run_in_progress`, `resubmit_refused`) and answers the new job. Otherwise strata's retry, 409
 //!   `conflict` for any job but a failed one.
 //! - `POST …/{id}/cancel` (knowledge_manager) → `IngestJob` (`cancelled` / `cancelling`); 409 `conflict` once ended.
@@ -185,7 +186,8 @@ async fn one(
     Ok(Json(view_of(&st, &t, &job).await?))
 }
 
-/// The first slot of a failed step of `job` that the working slots hold empty (`configured = false`).
+/// The first slot of a failed step of `job` whose canonical service is missing or incomplete in the tenant's
+/// `tenant_service_endpoint` registry.
 async fn empty_slot(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Option<String>> {
     let mut slots: Vec<String> = job
         .get("steps")
@@ -203,14 +205,22 @@ async fn empty_slot(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Opti
         return Ok(None);
     }
     let mut tx = t.begin(&st.db).await?;
-    let empty: Option<String> = sqlx::query_scalar(
-        "SELECT slot FROM provider_slot WHERE slot = ANY($1) AND NOT configured ORDER BY slot LIMIT 1",
-    )
-    .bind(&slots)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let rows = crate::services::rows(&mut tx, t.tenant).await?;
     tx.commit().await?;
-    Ok(empty)
+    Ok(slots.into_iter().find(|slot_name| {
+        let Some(slot) = crate::providers::kinds::Slot::parse(slot_name) else {
+            return true;
+        };
+        let key = slot.service_key();
+        !rows.iter().any(|r| {
+            r.service == key
+                && r.destination_url.is_some()
+                && r.model.is_some()
+                && crate::services::spec(key).is_none_or(|s| {
+                    !s.required_fields.iter().any(|f| f == "token") || r.token_sealed.is_some()
+                })
+        })
+    }))
 }
 
 /// `retryIngestJob`.
@@ -227,7 +237,7 @@ async fn retry(
         return Err(ApiError::Conflict(
             "slot_not_configured",
             format!(
-                "The {slot} slot is still empty; configure it on Providers → Ingest slots first, or the retry \
+                "The {slot} slot is still empty; configure its service on Services first, or the retry \
                  fails the same way."
             ),
         )

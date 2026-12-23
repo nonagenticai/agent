@@ -123,32 +123,16 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
     let gates_binding = if provider_bound {
         true
     } else {
-        // The tenant-services registry (#196) is the canonical binding: a registered decision_model serves the
-        // gates use. Migrated tenants may still carry a legacy llm_use binding; keep honouring it.
-        let registered = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM tenant_service_endpoint \
-              WHERE service = 'decision_model' AND destination_url IS NOT NULL AND model IS NOT NULL)",
-        )
-        .fetch_one(&mut *c)
-        .await?;
-        if registered {
-            true
-        } else {
-            design::value(
-                &mut *c,
-                cx.reg,
-                cx.job,
-                &cx.design,
-                "llm_use",
-                &crate::providers::targets::use_ref(crate::providers::llm::Use::Gates.as_str()),
-            )
-            .await?
-            .and_then(|v| {
-                v.get("provider_id")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_owned)
-            })
-            .is_some()
+        let tenant: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
+                .bind(cx.job.id)
+                .fetch_optional(&mut *c)
+                .await?;
+        match tenant {
+            Some(t) => crate::services::row(&mut *c, t, "decision_model")
+                .await?
+                .is_some_and(|r| r.destination_url.is_some() && r.model.is_some()),
+            None => false,
         }
     };
     let unbound = asked > 0 && !gates_binding;
@@ -184,13 +168,13 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
             "gate provider".to_owned(),
             "No gate provider is bound".to_owned(),
             format!(
-                "{asked} of {n} gate questions are on, but no gate provider is bound: every gate is skipped, \
-                 so the agent will not stop for safety, credentials or escalation. Bind a Laya provider for \
-                 Gates and keep the reviewed thresholds."
+                "{asked} of {n} gate questions are on, but no gate service is configured: every gate is skipped, \
+                 so the agent will not stop for safety, credentials or escalation. Register a decision_model \
+                 service on Services and keep the reviewed thresholds."
             ),
             GATES_NO_PROVIDER,
-            "Bind a gate provider",
-            "/admin/providers".to_owned(),
+            "Bind a gate service",
+            "/admin/services".to_owned(),
         ));
     }
     area.summary = if unbound {

@@ -310,6 +310,9 @@ async fn published_list(
     let mut names = Names::default();
     let mut out = Vec::with_capacity(rows.len());
     for p in rows {
+        if design::is_retired_kind(&p.kind) {
+            continue;
+        }
         let t = reg.target(&p.kind)?;
         let r: DraftRef = ref_of(p.place_ref)?;
         let before = snap_from_json(p.before)?;

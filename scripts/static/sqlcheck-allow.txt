@@ -1,6 +1,4 @@
 # sqlcheck known failures: <path>\t<sha1 of decoded SQL>. Regenerate with --update-allowlist.
-crates/agent-api/tests/b4/demo.rs	d1eee5b7408e0bc0cd45a5e57114cb9dd78e8b7e
-crates/agent-api/tests/b4/demo_faults.rs	e14980e83e136452f927c23be9cf97f65468d64e
 crates/agent-api/tests/design_engine.rs	09258bb408c608fa19562b8b566b4ad9caeb47e3
 crates/agent-api/tests/design_engine.rs	25341a7611b47f81d1ba18e7194f7b63921dbbab
 crates/agent-api/tests/design_engine.rs	2d34a81b3b71c1ef9695e00975c3bd0d7efe4bbd
@@ -29,3 +27,27 @@ crates/agent-api/tests/schema.rs	433a82240586f5d190ab04619b6616616afe806d
 crates/agent-api/tests/schema.rs	9bcc3ca6c41fcab882c8fe849c2162710d89e591
 crates/agent-api/tests/schema.rs	e5d8bf4b814cf9ffb2d31b28698bce63abb70358
 crates/agent-api/tests/schema.rs	eec0d602267f3c314a77a4782ee15f27d33cfd14
+crates/agent-api/tests/services.rs	0192d926802f6639af395d2a564b51da62aef496
+crates/agent-api/tests/services.rs	099ba78f99556c60ca895087d25717a3c9be52f5
+crates/agent-api/tests/services.rs	19737314b17f5a646ccfcff46787b94f53bdec03
+crates/agent-api/tests/services.rs	2857ffdc4cabb11c74a26f9b3b1f488733f0512b
+crates/agent-api/tests/services.rs	29539d15f74791e8b7f2b5ce9703db7ca23236bb
+crates/agent-api/tests/services.rs	3d85fe1fbe3a0d731a7d43cced7ea2ddb5574742
+crates/agent-api/tests/services.rs	422fdcbccf511141f801a794fbfdf83aaa163c99
+crates/agent-api/tests/services.rs	42cd18bc1a179c391dcdeca6b7e583dce2f06e2b
+crates/agent-api/tests/services.rs	460496256f67711f10cfb747dae6f4b6c6b0b1e1
+crates/agent-api/tests/services.rs	5268489b87d6149d6e6358cde6c466325497973e
+crates/agent-api/tests/services.rs	6b2821a6184974eeef67dd66461ec5aaae8acbac
+crates/agent-api/tests/services.rs	7ef1f79f85002c0ef3d23a84205eb2b2a71cfdc2
+crates/agent-api/tests/services.rs	7fa62e1112ceac8b567bfac81fc705b8b6414358
+crates/agent-api/tests/services.rs	8033b9f85b11600b0d56027d763b192218d53163
+crates/agent-api/tests/services.rs	869c5446fa8ccc931735059c180638d50cdaa8b3
+crates/agent-api/tests/services.rs	9057e7553883b705797393d3592b094036f0acaa
+crates/agent-api/tests/services.rs	945d2c38abbf2033272fe54dbe72e111cd625ad6
+crates/agent-api/tests/services.rs	9677f5090c7161e0c45572598162cdcf8216eb8f
+crates/agent-api/tests/services.rs	98bd32155d038701ea76de141fc0494b131c0dd4
+crates/agent-api/tests/services.rs	a0b010a7a9dde9160fac3d443349c273b68b8af6
+crates/agent-api/tests/services.rs	a58009b0258d8626d5917f639bfde3248347f48d
+crates/agent-api/tests/services.rs	b5c4117df882630615e35e020d67c7a0eb165a0b
+crates/agent-api/tests/services.rs	bfba553b466f2ce5967fea05648e0a85ee6b175b
+crates/agent-api/tests/services.rs	dae460d43d3169144091ef2d98db5312810775ec

@@ -2,9 +2,10 @@
 //! short statement), send each OUTSIDE any transaction, classify the answer, and finish it with the lease token it
 //! was claimed with (`provision_finish` inside `begin_scoped(row.tenant_id)`), together with the sender's
 //! `on_success` writes and the audit row (`provision.succeeded|failed|dead`, actor `service:agent-api-drainer`). A
-//! finish whose lease was lost changes nothing and is discarded. A retry whose dedupe key already has a newer pending
-//! row is finished `superseded` (the newer row carries its desired state). Tick 5 s, batch 10, lease 120 s, per
-//! replica. Every [`SWEEP_EVERY`] ticks (and on the first) the drainer also runs the model-change sweeper
+//! finish whose lease was lost changes nothing and is discarded. A retry whose dedupe key already has a newer row
+//! (pending, in flight, or already terminal) is finished `superseded` (the newer row carries its desired state).
+//! Tick 5 s, batch 10, lease 120 s, per replica. Every [`SWEEP_EVERY`] ticks (and on the first) the drainer also runs
+//! the model-change sweeper
 //! (crate::knowledge::model_changes::sweep; no CronJob, no GPU call).
 use std::collections::HashMap;
 use std::time::Duration;
@@ -295,12 +296,13 @@ async fn finish(
     st: &AppState,
     row: &OutboxRow,
     sender: &dyn super::Sender,
-    r: &SendResult,
+    attempt: &super::SendAttempt,
     v: &Verdict,
 ) -> ApiResult<bool> {
     let Some(token) = row.lease_token else {
         return Ok(false);
     };
+    let r = attempt.result();
     let (status, next, counted, code, result): (
         &str,
         Option<DateTime<Utc>>,
@@ -322,16 +324,19 @@ async fn finish(
         Verdict::Dead(code) => ("dead", None, true, Some(code.as_str()), None),
     };
     let mut tx = begin_scoped(&st.db, row.tenant_id).await?;
-    // a retry goes back to `pending`, but a newer row of the same dedupe key may already be pending (queued while this
-    // one was in flight; it carries this row's desired state): this one is superseded instead, so the one-pending
-    // index (`provision_outbox_one_pending`) is never violated and the newer row is not blocked (review B3 I2)
+    // a retry goes back to `pending`, but a newer row of the same dedupe key may already exist (queued while this one
+    // was in flight, and possibly already succeeded or terminal): this one is superseded instead of retrying stale
+    // state forever, so the one-pending index (`provision_outbox_one_pending`) is never violated and the newer row is
+    // not blocked (review B3 I2; Wait/secret_version_changed stale-row fix).
     let (status, next) = if status == "pending" {
         let newer: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM provision_outbox \
-                             WHERE tenant_id = $1 AND dedupe_key = $2 AND status = 'pending' AND id <> $3)",
+                             WHERE tenant_id = $1 AND dedupe_key = $2 \
+                               AND (created_at, id) > ($3, $4))",
         )
         .bind(row.tenant_id)
         .bind(&row.dedupe_key)
+        .bind(row.created_at)
         .bind(row.id)
         .fetch_one(&mut *tx)
         .await?;
@@ -368,8 +373,8 @@ async fn finish(
             .detail("attempts", row.attempts)
     };
     match v {
-        Verdict::Succeeded(res) => {
-            sender.on_success(&mut tx, row, res).await?;
+        Verdict::Succeeded(_) => {
+            sender.on_success_attempt(&mut tx, row, attempt).await?;
             audit::record(&mut tx, &actor, event("provision.succeeded")).await?;
         }
         Verdict::FailFast(code) => {
@@ -425,9 +430,9 @@ pub async fn drain_once(st: &AppState) -> DrainReport {
         let Some(sender) = st.senders.get(&row.op) else {
             continue;
         };
-        let r = sender.send(st, row).await;
-        let v = classify(&r, row.attempts, row.max_attempts, entropy());
-        match finish(st, row, sender.as_ref(), &r, &v).await {
+        let attempt = sender.send_attempt(st, row).await;
+        let v = classify(attempt.result(), row.attempts, row.max_attempts, entropy());
+        match finish(st, row, sender.as_ref(), &attempt, &v).await {
             Ok(false) => report.discarded += 1,
             Ok(true) => match v {
                 Verdict::Succeeded(_) => report.succeeded += 1,

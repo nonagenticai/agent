@@ -49,6 +49,7 @@ async fn world() -> World {
     let e = common::env_with(with_keys).await;
     let t = Uuid::new_v4();
     insert_tenant(&e.owner, t, "Tenant a").await;
+    common::services::seed_strata_services(&e.owner, t).await;
     insert_user(&e.owner, "u-im-a", t, "integrations_manager").await;
     insert_user(&e.owner, "u-obs-a", t, "tenant_user").await;
     ops_world::template(&e).await;

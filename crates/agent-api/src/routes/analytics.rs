@@ -464,7 +464,8 @@ async fn release_windows(c: &mut PgConnection, job: Uuid) -> ApiResult<Vec<Value
     }
     let mut changes: HashMap<String, Vec<String>> = HashMap::new();
     for (r, label) in sqlx::query_as::<_, (String, String)>(
-        "SELECT release_id, label FROM release_bundled_draft WHERE job_id = $1 ORDER BY at, ledger_id",
+        "SELECT release_id, label FROM release_bundled_draft WHERE job_id = $1 \
+            AND kind NOT IN ('llm_use', 'provider_slot') ORDER BY at, ledger_id",
     )
     .bind(job)
     .fetch_all(&mut *c)
@@ -582,7 +583,8 @@ async fn test_env(c: &mut PgConnection, job: Uuid, draft_rev: i64) -> ApiResult<
         .await?;
     let mut trying: Vec<String> = Vec::new();
     for label in sqlx::query_scalar::<_, String>(
-        "SELECT label FROM draft_ledger WHERE job_id = $1 ORDER BY at, id",
+        "SELECT label FROM draft_ledger WHERE job_id = $1 \
+            AND kind NOT IN ('llm_use', 'provider_slot') ORDER BY at, id",
     )
     .bind(job)
     .fetch_all(&mut *c)

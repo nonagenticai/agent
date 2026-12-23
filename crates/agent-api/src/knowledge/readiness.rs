@@ -4,18 +4,17 @@
 //! **Providers** ([`ProvidersReadiness`]):
 //! - blocking `slot_not_deployed` (a [`MissingItem`] `{dependency: strata_rag|strata_ingest, slot}`) for each W5 slot
 //!   the checked bundle requires (`cx.requires.slots`) that has nothing deployed behind it. `transcribe` is optional
-//!   (`Slot::required`) and never blocks; nonagentic's own tenant (D70, `tenants.platform_owned`) never blocks.
+//!   (`Slot::required`) and never blocks; a platform-owned tenant is not exempt (BYO has no fallback).
 //! - D93: the job's model for a slot is its PINNED generation's (crate::knowledge::generations, per `cx.design`: the
 //!   draft pin for `of=draft`, the snapshot's for a release / live) for every root store its knowledge kinds bind;
-//!   only a job that binds no generation reads the tenant slot's design value (`provider_slot`, same `cx.design`).
-//!   A design value (`source='default'` included, T4b) or a pinned model counts as deployed. A slot with no model of
-//!   the tenant's runs strata's deployment default: it is NOT deployed only when strata last reported it
-//!   `unconfigured` (`provider_slot_remote.observed`, kept by the slots view and every push). No observation yet =
-//!   the deployment default is assumed (a fresh tenant is not blocked by a fact nobody has read).
-//! - go-live gaps: `key_required` (`qualify`
-//!   bound to a provider without a key: every turn answers `TURN_FAILED`) and one gap per binding
-//!   [`llm::resolve`] would refuse (`provider_deleted`, a kind that cannot serve the use; [`llm::problems`]);
-//!   `embed_push_withheld` (review I4) while the newest push withheld the published embed model.
+//!   only a job that binds no generation reads the tenant's `tenant_service_endpoint` registration for the slot's
+//!   canonical service. A pinned model or a configured service row (destination URL and model present) counts as
+//!   deployed; a missing/incomplete registration is `slot_not_deployed`. BYO tenant-services v1 has no
+//!   deployment-default fallback: legacy provider_slot rows reset to the deployment default are not tenant
+//!   registrations and are not migrated, so a missing canonical service blocks.
+//! - go-live gaps: `key_required` (a configured model service whose required token is missing: every call
+//!   through [`llm::resolve`] answers `token_required`); `embed_push_withheld` (review I4) while the newest push
+//!   withheld the published embed model.
 //!
 //! **Knowledge** ([`KnowledgeReadiness`]):
 //! - blocking `knowledge_unbound` (D110/D115, KH T8; a [`MissingItem`] `{dependency: knowledge, slot:
@@ -66,8 +65,7 @@ use crate::error::ApiResult;
 use crate::platform::templates::TemplatePin;
 use crate::providers::kinds::Slot;
 use crate::providers::llm::{self, Use};
-use crate::providers::slots::{self, SlotDesign};
-use crate::providers::targets::slot_ref;
+use crate::providers::slots;
 use crate::readiness::board::{area_shell, job_path, step};
 use crate::readiness::{
     AreaKey, AreaStatus, Assessment, Blocks, Enforced, Fixer, KNOWLEDGE_DEPENDENCY, MissingItem,
@@ -243,15 +241,6 @@ async fn pinned_sets(
     Ok(sets)
 }
 
-/// What strata last reported per slot (`provider_slot_remote.observed ->> 'source'`).
-async fn observed_sources(c: &mut PgConnection) -> ApiResult<BTreeMap<String, Option<String>>> {
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT slot, observed ->> 'source' FROM provider_slot_remote")
-            .fetch_all(&mut *c)
-            .await?;
-    Ok(rows.into_iter().collect())
-}
-
 /// `strata_rag.embed` → the slot, when the dependency is the service that holds it.
 fn parse_required(s: &str) -> Option<(&str, &str, Slot)> {
     let (dep, name) = s.split_once('.')?;
@@ -262,16 +251,11 @@ fn parse_required(s: &str) -> Option<(&str, &str, Slot)> {
 /// `slot_not_deployed` for `required` (`<dependency>.<slot>`).
 fn missing_slot(required: &str) -> MissingItem {
     let (dependency, slot) = required.split_once('.').unwrap_or((required, required));
-    let tab = if dependency == "strata_ingest" {
-        "ingest"
-    } else {
-        "knowledge"
-    };
     MissingItem {
         dependency: dependency.to_string(),
         slot: slot.to_string(),
         detail: format!("W5 slot {required} has no deployment"),
-        href: format!("/admin/providers?tab={tab}"),
+        href: "/admin/services".to_string(),
     }
 }
 
@@ -282,10 +266,17 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
     }
     let views = kind_views(&mut *c, cx).await?;
     let sets = pinned_sets(&mut *c, cx, &views).await?;
-    let observed = observed_sources(&mut *c).await?;
+    let tenant: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
+        .bind(cx.job.id)
+        .fetch_optional(&mut *c)
+        .await?;
+    let services = match tenant {
+        Some(t) => crate::services::rows(&mut *c, t).await?,
+        None => Vec::new(),
+    };
     let mut out = Vec::new();
     for required in &cx.requires.slots {
-        let Some((_, name, slot)) = parse_required(required) else {
+        let Some((_, _name, slot)) = parse_required(required) else {
             // a slot no service holds can never be deployed: fail loud
             out.push(missing_slot(required));
             continue;
@@ -294,24 +285,13 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
             continue;
         }
         let has_model = if sets.is_empty() {
-            let v = design::value(
-                &mut *c,
-                cx.reg,
-                cx.job,
-                &cx.design,
-                "provider_slot",
-                &slot_ref(slot),
-            )
-            .await?;
-            SlotDesign::from_value(v.as_ref())?.is_some()
+            services.iter().any(|r| {
+                r.service == slot.service_key() && r.destination_url.is_some() && r.model.is_some()
+            })
         } else {
             sets.iter().all(|m| m.get(slot).is_some())
         };
-        let unconfigured = observed
-            .get(name)
-            .and_then(|s| s.as_deref())
-            .is_some_and(|s| s == "unconfigured");
-        if !has_model && unconfigured {
+        if !has_model {
             out.push(missing_slot(required));
         }
     }
@@ -396,7 +376,7 @@ async fn withheld_gap(
              Providers page)."
         ),
         "Open the model changes".to_string(),
-        "/admin/providers?tab=knowledge".to_string(),
+        "/admin/services".to_string(),
     )))
 }
 
@@ -963,12 +943,9 @@ mod tests {
             (m.dependency.as_str(), m.slot.as_str()),
             ("strata_rag", "embed")
         );
-        assert_eq!(m.href, "/admin/providers?tab=knowledge");
+        assert_eq!(m.href, "/admin/services");
         assert_eq!(m.detail, "W5 slot strata_rag.embed has no deployment");
-        assert_eq!(
-            missing_slot("strata_ingest.ocr").href,
-            "/admin/providers?tab=ingest"
-        );
+        assert_eq!(missing_slot("strata_ingest.ocr").href, "/admin/services");
     }
 
     #[test]

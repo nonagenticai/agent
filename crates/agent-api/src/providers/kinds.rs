@@ -12,8 +12,8 @@
 //! platform's deployment configuration (`INTERNAL_MLX_TEXT_URL` / `INTERNAL_MLX_MEDIA_URL` /
 //! `INTERNAL_PGX_VLLM_URL`), never tenant input.
 //!
-//! Speech kinds (B3 T4d, D101/D102): the `asr` / `tts` uses bind an LLM provider record (crate::providers::llm) of
-//! kind `w2v` or `openai`; [`speech_contract`] names the crate::voice wire contract each speaks.
+//! Speech kinds (B3 T4d, D101/D102): the `asr` / `tts` uses resolve through `tenant_service_endpoint`; the
+//! wire contract follows the registered format, and [`speech_contract`] names the legacy kind mapping.
 use super::llm::Kind;
 use crate::config::SpeechProviderKind;
 use crate::strata::Service;
@@ -66,6 +66,28 @@ impl Slot {
             Slot::Embed | Slot::Rerank | Slot::Chat => Service::Rag,
             Slot::Ocr | Slot::Vision | Slot::Transcribe => Service::Ingest,
         }
+    }
+
+    /// The canonical tenant-services key whose registration feeds this slot.
+    pub fn service_key(self) -> &'static str {
+        match self {
+            Slot::Embed => "embedding",
+            Slot::Rerank => "reranker",
+            Slot::Chat => "llm_medium",
+            Slot::Ocr => "ocr",
+            Slot::Vision => "vlm",
+            Slot::Transcribe => "asr",
+        }
+    }
+
+    /// The slot a canonical service key feeds, when it is one of the six slot services.
+    pub fn for_service(service: &str) -> Option<Self> {
+        Slot::ALL.into_iter().find(|s| s.service_key() == service)
+    }
+
+    /// The UI kind shown for a service registration when no explicit provider kind is supplied.
+    pub fn default_kind(self) -> &'static str {
+        self.external_kinds()[0]
     }
 
     /// The slots a service holds, in slot order.

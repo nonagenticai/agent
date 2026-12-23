@@ -298,12 +298,14 @@ pub struct EndpointRow {
     pub settings: Value,
     pub updated_at: DateTime<Utc>,
     pub updated_by: String,
+    /// Monotonic per-row working version (0302); historical provider_slot.version for backfilled slots.
+    pub version: i32,
 }
 
 macro_rules! columns {
     () => {
         "id, service, provider, api_format, destination_url, model, token_sealed, token_fpr, \
-         token_aad, settings, updated_at, updated_by"
+         token_aad, settings, updated_at, updated_by, version"
     };
 }
 
@@ -350,30 +352,38 @@ pub async fn rows(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<EndpointR
     Ok(sqlx::query_as(SQL).bind(tenant).fetch_all(&mut *c).await?)
 }
 
+/// The plaintext of a stored token opened with its exact `token_aad` scope (or the service-token fallback).
+pub fn open_stored_token(
+    keyring: Option<&Keyring>,
+    tenant: Uuid,
+    id: Uuid,
+    sealed: &str,
+    token_aad: Option<&str>,
+) -> ApiResult<secret::SecretText> {
+    let fallback = secret::aad(tenant, SecretKind::ServiceToken, id);
+    let aad = token_aad.unwrap_or(&fallback);
+    secret::open_aad(keyring, aad, sealed)
+}
+
+/// A row's sealed token as `SecretText`; `None` when none is stored.
+pub fn open_token_text(
+    keyring: Option<&Keyring>,
+    tenant: Uuid,
+    row: &EndpointRow,
+) -> ApiResult<Option<secret::SecretText>> {
+    let Some(sealed) = row.token_sealed.as_deref() else {
+        return Ok(None);
+    };
+    open_stored_token(keyring, tenant, row.id, sealed, row.token_aad.as_deref()).map(Some)
+}
+
 /// The plaintext of a row's sealed token; `None` when none is stored.
 pub fn open_token(
     keyring: Option<&Keyring>,
     tenant: Uuid,
     row: &EndpointRow,
 ) -> ApiResult<Option<String>> {
-    let Some(sealed) = row.token_sealed.as_deref() else {
-        return Ok(None);
-    };
-    let kr = secret::keyring(keyring)?;
-    let fallback = secret::aad(tenant, SecretKind::ServiceToken, row.id);
-    let aad = row.token_aad.as_deref().unwrap_or(&fallback);
-    let bytes = kr.open(aad.as_bytes(), sealed).map_err(|_| {
-        ApiError::Conflict(
-            "secret_unreadable",
-            "the stored service token can no longer be read; enter it again".into(),
-        )
-    })?;
-    String::from_utf8(bytes).map(Some).map_err(|_| {
-        ApiError::Conflict(
-            "secret_unreadable",
-            "the stored service token can no longer be read; enter it again".into(),
-        )
-    })
+    Ok(open_token_text(keyring, tenant, row)?.map(|t| t.expose().to_string()))
 }
 
 /// A tenant's strata override row, when it has one.
@@ -985,7 +995,8 @@ pub async fn save_endpoint(
                 destination_url = EXCLUDED.destination_url, model = EXCLUDED.model, \
                 token_sealed = EXCLUDED.token_sealed, token_fpr = EXCLUDED.token_fpr, \
                 token_aad = EXCLUDED.token_aad, settings = EXCLUDED.settings, \
-                updated_at = clock_timestamp(), updated_by = EXCLUDED.updated_by \
+                updated_at = clock_timestamp(), updated_by = EXCLUDED.updated_by, \
+                version = tenant_service_endpoint.version + 1 \
          RETURNING ",
         columns!()
     );
@@ -1004,7 +1015,20 @@ pub async fn save_endpoint(
         .bind(by)
         .fetch_one(&mut *c)
         .await?;
-    sync_slot(c, keyring, tenant, &row, &write.token, by).await?;
+    let token_replaced = matches!(write.token, TokenChange::Replace(_));
+    sync_slot(c, tenant, &row, token_replaced).await?;
+    if let Some(slot) = slot_for_service(&row.service) {
+        let from = existing.and_then(|r| r.model.as_deref());
+        crate::knowledge::model_changes::on_slot_saved(
+            c,
+            tenant,
+            slot,
+            from,
+            row.model.as_deref(),
+            by,
+        )
+        .await?;
+    }
     Ok(row)
 }
 
@@ -1016,6 +1040,7 @@ pub async fn delete_endpoint(
     service: &str,
     by: &str,
 ) -> ApiResult<bool> {
+    let existing = row(&mut *c, tenant, service).await?;
     let r =
         sqlx::query("DELETE FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2")
             .bind(tenant)
@@ -1023,23 +1048,30 @@ pub async fn delete_endpoint(
             .execute(&mut *c)
             .await?;
     if r.rows_affected() > 0 {
-        sync_slot_removed(c, tenant, service, by).await?;
+        let skipped = existing
+            .as_ref()
+            .is_some_and(|r| slot_sync_skip_reason(r.destination_url.as_deref()).is_some());
+        if !skipped {
+            sync_slot_removed(c, tenant, service).await?;
+        }
+        if let Some(slot) = slot_for_service(service) {
+            crate::knowledge::model_changes::on_slot_saved(
+                c,
+                tenant,
+                slot,
+                existing.as_ref().and_then(|r| r.model.as_deref()),
+                None,
+                by,
+            )
+            .await?;
+        }
     }
     let _ = keyring;
     Ok(r.rows_affected() > 0)
 }
 
 fn slot_for_service(service: &str) -> Option<crate::providers::kinds::Slot> {
-    use crate::providers::kinds::Slot;
-    match service {
-        "llm_medium" => Some(Slot::Chat),
-        "embedding" => Some(Slot::Embed),
-        "reranker" => Some(Slot::Rerank),
-        "ocr" => Some(Slot::Ocr),
-        "vlm" => Some(Slot::Vision),
-        "asr" => Some(Slot::Transcribe),
-        _ => None,
-    }
+    crate::providers::kinds::Slot::for_service(service)
 }
 
 fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
@@ -1050,47 +1082,125 @@ fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
     }
 }
 
+/// Why a slot service's destination must not be pushed to strata (`provider_host_not_allowed`): strata only
+/// accepts a public host. Platform-internal destinations (`api.nonagentic.ai`, `*.internal`, `*.cluster.local`,
+/// private/tailnet IP literals) are skipped explicitly instead of failing the outbox row and alerting operators.
+pub fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
+    let raw = url?.trim();
+    let parsed = Url::parse(raw).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "api.nonagentic.ai" {
+        return Some("platform_internal_destination");
+    }
+    if host == "internal"
+        || host.ends_with(".internal")
+        || host.ends_with(".cluster.local")
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return Some("internal_destination");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && !crate::netguard::is_public(ip)
+    {
+        return Some("non_public_destination");
+    }
+    None
+}
+
+/// Mirror a saved slot service into a `connections_put` outbox row for strata. The sealed token stays on
+/// `tenant_service_endpoint`; a newly supplied token sets `key_ref` to that row id, while an unchanged token omits
+/// `api_key` so strata keeps the stored key for the same base URL (contract `slot_sync.omit_secret`).
 async fn sync_slot(
     c: &mut PgConnection,
-    keyring: Option<&Keyring>,
     tenant: Uuid,
     row: &EndpointRow,
-    token: &TokenChange,
-    by: &str,
+    token_replaced: bool,
 ) -> ApiResult<()> {
+    use crate::providers::slots::SlotDesign;
     let Some(slot) = slot_for_service(&row.service) else {
         return Ok(());
     };
-    let kind = slot_kind(&row.service, row.api_format.as_deref());
-    let token_arg: Option<Option<&str>> = match token {
-        TokenChange::Keep => None,
-        TokenChange::Clear => Some(None),
-        TokenChange::Replace(t) => Some(Some(t.as_str())),
+    if let Some(reason) = slot_sync_skip_reason(row.destination_url.as_deref()) {
+        let host = row
+            .destination_url
+            .as_deref()
+            .map(crate::providers::slots::host_of)
+            .unwrap_or_else(|| "the provider".into());
+        let target = crate::providers::slots::target_of(slot);
+        // A failed/dead push for this slot alone is cleared here: the skipped destination is not an operator
+        // alert. Rows that also carry another slot are left for that slot's next save.
+        sqlx::query(
+            "UPDATE provision_outbox SET status = 'cancelled', completed_at = now(), updated_at = now() \
+              WHERE tenant_id = $1 AND target = $2 AND op = 'connections_put' \
+                AND status IN ('failed', 'dead') \
+                AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'slots') e \
+                                 WHERE e->>'slot' <> $3)",
+        )
+        .bind(tenant)
+        .bind(target.as_str())
+        .bind(slot.as_str())
+        .execute(&mut *c)
+        .await?;
+        tracing::info!(
+            service = %row.service,
+            host = %host,
+            reason,
+            "slot_sync_skipped"
+        );
+        return Ok(());
+    }
+    let design = SlotDesign {
+        kind: slot_kind(&row.service, row.api_format.as_deref()).to_string(),
+        base_url: row.destination_url.clone(),
+        model: row.model.clone().unwrap_or_default(),
+        secret_id: if token_replaced && row.token_sealed.is_some() {
+            Some(row.id)
+        } else {
+            None
+        },
+        key_kept: false,
+        fingerprint: row.token_fpr.clone(),
+        default: false,
     };
-    crate::providers::targets::sync_slot_from_service(
-        c,
-        keyring,
-        tenant,
-        slot,
-        kind,
-        row.destination_url.as_deref(),
-        row.model.as_deref(),
-        token_arg,
-        by,
-    )
-    .await
+    if token_replaced && row.token_sealed.is_some() {
+        crate::providers::slots::enqueue_push(c, tenant, slot, Some(&design), row.version, None)
+            .await?;
+    } else if row.token_sealed.is_some() {
+        crate::providers::slots::enqueue_push_omitting_key(
+            c,
+            tenant,
+            slot,
+            Some(&design),
+            row.version,
+            None,
+        )
+        .await?;
+    } else {
+        crate::providers::slots::enqueue_push_cleared(
+            c,
+            tenant,
+            slot,
+            Some(&design),
+            row.version,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
-async fn sync_slot_removed(
-    c: &mut PgConnection,
-    tenant: Uuid,
-    service: &str,
-    by: &str,
-) -> ApiResult<()> {
+/// Queue the removal of a slot registration whose tenant service row was deleted.
+async fn sync_slot_removed(c: &mut PgConnection, tenant: Uuid, service: &str) -> ApiResult<()> {
     let Some(slot) = slot_for_service(service) else {
         return Ok(());
     };
-    crate::providers::targets::sync_slot_removed(c, tenant, slot, by).await
+    crate::providers::slots::enqueue_push(c, tenant, slot, None, 0, None).await?;
+    Ok(())
 }
 
 // ---- probe ---------------------------------------------------------------------------------------------------------
@@ -1249,7 +1359,7 @@ pub async fn probe_standard_dependency(st: &AppState, tenant: Uuid, service: &st
     probe(service, "native", &base, token.as_deref()).await
 }
 
-// ---- slot sync DTOs for targets.rs --------------------------------------------------------------------------------
+// ---- slot sync DTOs ------------------------------------------------------------------------------------------------
 
 /// Convert a service write into the strata slot kind/dialect pair used by the connections sender.
 pub fn slot_sync_for(service: &str) -> Option<(String, String)> {
@@ -1818,6 +1928,7 @@ mod tests {
             settings: json!({}),
             updated_at: Utc::now(),
             updated_by: "t".into(),
+            version: 1,
         };
         let base = json!({
             "destination_url": "https://api.example.com/v1",
@@ -1849,5 +1960,30 @@ mod tests {
         );
         let e = validate_write("llm_small", None, &base).unwrap_err();
         assert_eq!(e.code, "token_required");
+    }
+
+    #[test]
+    fn slot_sync_skips_platform_internal_and_non_public_destinations() {
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://api.nonagentic.ai/inference-router")),
+            Some("platform_internal_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://inference-router.internal/v1")),
+            Some("internal_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://10.0.0.5/v1")),
+            Some("non_public_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://198.51.100.10/v1")),
+            Some("non_public_destination")
+        );
+        assert_eq!(
+            slot_sync_skip_reason(Some("https://provider.example/v1")),
+            None
+        );
+        assert_eq!(slot_sync_skip_reason(None), None);
     }
 }

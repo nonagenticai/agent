@@ -302,10 +302,13 @@ pub async fn agent_status(st: &AppState, j: &JobCtx, job: &JobRef) -> ApiResult<
         .bind(job.id)
         .fetch_one(&mut *tx)
         .await?;
-    let changes: i64 = sqlx::query_scalar("SELECT count(*) FROM draft_ledger WHERE job_id = $1")
-        .bind(job.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let changes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft_ledger WHERE job_id = $1 \
+            AND kind NOT IN ('llm_use', 'provider_slot')",
+    )
+    .bind(job.id)
+    .fetch_one(&mut *tx)
+    .await?;
     // the draft is compiled only when the answer needs it: nothing is live yet, or the draft moved past the release
     let blockers = if current.is_none() || changes > 0 {
         st.readiness

@@ -1,5 +1,5 @@
 //! B5 T9 — the Laya client (`job_design::gates::laya`), the pure evaluator (`gates::evaluate`, web `gateRules.ts`),
-//! the per-point state (`gates::state`) and the internal Laya provider (D70, `providers::llm::internal_resolved`).
+//! the per-point state (`gates::state`) and the BYO `decision_model` service resolution.
 //! Laya is an axum fake on loopback (ok / bool / slow / 503 / 422 / malformed), never the real service.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

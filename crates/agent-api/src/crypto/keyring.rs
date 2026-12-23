@@ -35,7 +35,7 @@ const KID_MAX: usize = 32;
 pub enum Purpose {
     /// The wrapping keys (KEKs) of the per-tenant data keys (crate::connectors::custody).
     TenantData,
-    /// Provider and source secrets (B3, crate::providers::secret): LLM provider keys, slot keys, source credentials.
+    /// Provider and source secrets (B3, crate::providers::secret): tenant service tokens and source credentials.
     ProviderSecret,
     /// Tenant licence tokens (B7 T1, crate::crypto::licence; AAD = the tenant id).
     LicenceToken,

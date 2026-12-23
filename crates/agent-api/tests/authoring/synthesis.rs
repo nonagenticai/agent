@@ -2307,6 +2307,9 @@ async fn journey_draft_accept_starts_tenant_generator_run() {
 #[tokio::test]
 async fn journey_draft_accept_without_generator_service_keeps_proposal_open() {
     let fx = journey_fixture(false).await;
+    // The contract fixture seeds a placeholder llm_medium for release cuts; this test needs no
+    // generator service at all.
+    common::services::remove(&fx.e, fx.tenant, "llm_medium").await;
     let session = insert_session_row(&fx.e, fx.tenant, "u-admin", "review", None).await;
     let payload = json!({
         "job_key": fx.job_key,

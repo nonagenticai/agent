@@ -9,6 +9,7 @@ pub mod reconcile;
 pub mod routes;
 pub mod senders;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -64,6 +65,52 @@ pub struct NewRow {
     pub payload: Value,
 }
 
+/// One send attempt: its classified result plus sender-owned follow-up state for `on_success` (for example the
+/// exact token/version identity a connection push used). The context lives only in memory between `send` and the
+/// finishing transaction; it is never persisted, audited or logged.
+pub struct SendAttempt {
+    result: SendResult,
+    context: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl SendAttempt {
+    pub fn new(result: SendResult) -> Self {
+        Self {
+            result,
+            context: None,
+        }
+    }
+
+    pub fn with_context<T: Any + Send + Sync>(result: SendResult, context: T) -> Self {
+        Self {
+            result,
+            context: Some(Box::new(context)),
+        }
+    }
+
+    pub fn result(&self) -> &SendResult {
+        &self.result
+    }
+
+    pub fn into_result(self) -> SendResult {
+        self.result
+    }
+
+    /// The success body of `SendResult::Http` (2xx) or `SendResult::Done`.
+    pub fn success_body(&self) -> Option<&Value> {
+        match &self.result {
+            SendResult::Http { status, body, .. } if (200..=299).contains(status) => Some(body),
+            SendResult::Done(body) => Some(body),
+            _ => None,
+        }
+    }
+
+    pub fn context<T: Any>(&self) -> Option<&T> {
+        let context: &(dyn Any + Send + Sync) = self.context.as_deref()?;
+        (context as &dyn Any).downcast_ref::<T>()
+    }
+}
+
 /// Delivers the rows of one op. `send` runs after the claim committed, outside any transaction (HTTP timeout below
 /// the 120 s lease); `on_success` runs in the finishing transaction (scoped to the row's tenant).
 pub trait Sender: Send + Sync {
@@ -76,6 +123,30 @@ pub trait Sender: Send + Sync {
         _result: &'a Value,
     ) -> BoxFuture<'a, ApiResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Extended send: carries sender-owned context to [`Sender::on_success_attempt`]. Default wraps [`Sender::send`].
+    fn send_attempt<'a>(
+        &'a self,
+        st: &'a AppState,
+        row: &'a OutboxRow,
+    ) -> BoxFuture<'a, SendAttempt> {
+        Box::pin(async move { SendAttempt::new(self.send(st, row).await) })
+    }
+
+    /// Extended success hook; default forwards the success body to [`Sender::on_success`].
+    fn on_success_attempt<'a>(
+        &'a self,
+        tx: &'a mut PgConnection,
+        row: &'a OutboxRow,
+        attempt: &'a SendAttempt,
+    ) -> BoxFuture<'a, ApiResult<()>> {
+        Box::pin(async move {
+            let Some(result) = attempt.success_body() else {
+                return Ok(());
+            };
+            self.on_success(tx, row, result).await
+        })
     }
 }
 

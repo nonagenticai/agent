@@ -391,6 +391,9 @@ async fn platform_start_needs_a_hierarchy_and_a_super_admin() {
 #[tokio::test]
 async fn tenant_run_without_generator_use_is_503_unconfigured() {
     let x = setup().await;
+    // The contract fixture seeds a placeholder llm_medium for release cuts; this test exercises
+    // a tenant with no generator service.
+    common::services::remove(&x.e, x.f.tenant, "llm_medium").await;
     let (s, b) = call(
         &x,
         "POST",
@@ -1466,6 +1469,9 @@ async fn other_tenant_other_job_and_platform_runs_are_404_run_not_found() {
 #[tokio::test]
 async fn tenant_draft_unbound_generator_is_503_unconfigured() {
     let x = setup().await;
+    // The contract fixture seeds a placeholder llm_medium for release cuts; this test exercises
+    // a tenant with no generator service.
+    common::services::remove(&x.e, x.f.tenant, "llm_medium").await;
     let id = tenant_run(&x, x.f.tenant, x.f.job.job_id, &x.f.job.job_key).await;
     let (s, b) = call(&x, "POST", &tpath(&x, id, "/draft"), &jd(), json!({})).await;
     assert_eq!(

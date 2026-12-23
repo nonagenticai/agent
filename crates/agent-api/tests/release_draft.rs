@@ -1304,3 +1304,207 @@ async fn lifecycle_draft_in_release_live_discarded() {
         (KeysLifecycle::Live(R1.to_string()), vec![])
     );
 }
+
+/// Issue #198: retired `llm_use` / `provider_slot` rows may survive in immutable historical snapshots/baselines
+/// and stale mutable rows may still be read before cleanup. None may 500 the design/release read paths.
+#[tokio::test]
+async fn retired_design_kinds_in_history_are_skipped_tolerantly() {
+    let f = setup().await;
+    let j1 = f.j1.job_id;
+    seed(&f, j1, "a", json!(1)).await;
+
+    // Historical baseline with the two retired kinds alongside a live kind.
+    sqlx::query(
+        "UPDATE jobs SET baseline_kinds = ARRAY['scratch', 'llm_use', 'provider_slot'] WHERE id = $1",
+    )
+    .bind(j1)
+    .execute(&f.e.owner)
+    .await
+    .unwrap();
+    for (key, kind, r, v) in [
+        ("scratch:a", "scratch", json!({"name": "a"}), json!(1)),
+        (
+            "llm-use:reply",
+            "llm_use",
+            json!({"use": "reply"}),
+            json!({"provider_id": "p1"}),
+        ),
+        (
+            "slot:embed",
+            "provider_slot",
+            json!({"slot": "embed"}),
+            json!({"configured": true}),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO release_baseline (tenant_id, job_id, key, kind, ref, snap) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(f.tenant)
+        .bind(j1)
+        .bind(key)
+        .bind(kind)
+        .bind(r)
+        .bind(json!({"v": v}))
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+    }
+    // Stale mutable draft rows for the retired kinds.
+    for (key, kind, r, v) in [
+        (
+            "llm-use:reply",
+            "llm_use",
+            json!({"use": "reply"}),
+            json!({"provider_id": "p1"}),
+        ),
+        (
+            "slot:embed",
+            "provider_slot",
+            json!({"slot": "embed"}),
+            json!({"configured": true}),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO draft_ledger (tenant_id, job_id, key, kind, ref, area, page, label, before, after, by_sub) \
+             VALUES ($1, $2, $3, $4, $5, 'providers', 'T6', 'Legacy', NULL, $6, $7)",
+        )
+        .bind(f.tenant)
+        .bind(j1)
+        .bind(key)
+        .bind(kind)
+        .bind(r)
+        .bind(json!({"v": v}))
+        .bind(DESIGNER)
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+    }
+
+    let (st, live) = http_get(&f, &uri("j1", "design/live")).await;
+    assert_eq!(st, StatusCode::OK, "{live}");
+    let values = live["values"].as_array().unwrap();
+    assert_eq!(values.len(), 1, "retired baseline rows are skipped: {live}");
+    assert_eq!(values[0]["key"], "scratch:a");
+    let (st, diff) = http_get(&f, &uri("j1", "design/diff")).await;
+    assert_eq!(st, StatusCode::OK, "{diff}");
+    assert_eq!(diff["rows"], json!([]), "{diff}");
+    let (st, draft) = http_get(&f, &uri("j1", "draft")).await;
+    assert_eq!(st, StatusCode::OK, "{draft}");
+    assert_eq!(
+        draft["count"], 0,
+        "retired ledger rows are skipped: {draft}"
+    );
+    let (st, draft_diff) = http_get(&f, &uri("j1", "draft/diff")).await;
+    assert_eq!(st, StatusCode::OK, "{draft_diff}");
+    assert_eq!(draft_diff, json!([]));
+
+    // A retired release snapshot and bundled draft do not break release design/detail or published history.
+    release(&f, j1, R1, "current", 1).await;
+    sqlx::query(
+        "UPDATE job_release SET snapshot_kinds = ARRAY['scratch', 'scratch_tenant', 'llm_use', 'provider_slot'] \
+          WHERE job_id = $1 AND release_id = $2",
+    )
+    .bind(j1)
+    .bind(R1)
+    .execute(&f.e.owner)
+    .await
+    .unwrap();
+    for (key, kind, r, v) in [
+        ("scratch:a", "scratch", json!({"name": "a"}), json!(1)),
+        (
+            "llm-use:reply",
+            "llm_use",
+            json!({"use": "reply"}),
+            json!({"provider_id": "p1"}),
+        ),
+        (
+            "slot:embed",
+            "provider_slot",
+            json!({"slot": "embed"}),
+            json!({"configured": true}),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO release_snapshot (tenant_id, job_id, release_id, key, kind, ref, snap) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(f.tenant)
+        .bind(j1)
+        .bind(R1)
+        .bind(key)
+        .bind(kind)
+        .bind(r)
+        .bind(json!({"v": v}))
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO release_bundled_draft (tenant_id, job_id, release_id, key, ledger_id, kind, ref, area, page, \
+                                            label, after, at, by_sub) \
+         VALUES ($1, $2, $3, 'llm-use:reply', 9999, 'llm_use', '{\"use\":\"reply\"}', 'providers', 'T6', \
+                 'Legacy', '{\"v\":{\"provider_id\":\"p1\"}}', now(), $4)",
+    )
+    .bind(f.tenant)
+    .bind(j1)
+    .bind(R1)
+    .bind(DESIGNER)
+    .execute(&f.e.owner)
+    .await
+    .unwrap();
+    let old_pub: i64 = sqlx::query_scalar(
+        "INSERT INTO published_change (tenant_id, job_id, key, kind, ref, area, page, label, before, after, at, \
+                                       by_sub, published_in, published_by) \
+         VALUES ($1, $2, 'llm-use:reply', 'llm_use', '{\"use\":\"reply\"}', 'providers', 'T6', 'Legacy', \
+                 NULL, '{\"v\":{\"provider_id\":\"p1\"}}', now(), $3, $4, $3) RETURNING id",
+    )
+    .bind(f.tenant)
+    .bind(j1)
+    .bind(DESIGNER)
+    .bind(R1)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    make_current(&f, j1, R1).await;
+
+    let (st, live) = http_get(&f, &uri("j1", "design/live")).await;
+    assert_eq!(st, StatusCode::OK, "{live}");
+    let values = live["values"].as_array().unwrap();
+    assert_eq!(values.len(), 1, "{live}");
+    assert_eq!(values[0]["key"], "scratch:a");
+    let (st, rel_design) = http_get(&f, &uri("j1", &format!("releases/{R1}/design"))).await;
+    assert_eq!(st, StatusCode::OK, "{rel_design}");
+    let values = rel_design["values"].as_array().unwrap();
+    assert_eq!(values.len(), 1, "{rel_design}");
+    assert_eq!(values[0]["key"], "scratch:a");
+    let (st, detail) = http_get(&f, &uri("j1", &format!("releases/{R1}"))).await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["drafts"],
+        json!([]),
+        "retired bundled drafts are skipped: {detail}"
+    );
+    let (st, published_list) = http_get(&f, &uri("j1", "draft/published")).await;
+    assert_eq!(st, StatusCode::OK, "{published_list}");
+    assert!(
+        !published_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == format!("pub-{old_pub}")),
+        "retired published changes are skipped: {published_list}"
+    );
+
+    // Discarding everything removes stale retired draft rows too.
+    let (st, b) = http_delete(&f, &uri("j1", "draft")).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft_ledger WHERE job_id = $1 AND kind IN ('llm_use', 'provider_slot')",
+    )
+    .bind(j1)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}

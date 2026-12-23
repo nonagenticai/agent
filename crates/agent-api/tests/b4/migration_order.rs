@@ -41,9 +41,11 @@ const B4_LOW: [i64; 6] = [62, 64, 65, 66, 68, 69];
 /// `conversation_attachment` constraints and grants the runtime writes on it, so it runs after 0065, 0205 and 0223.
 /// 0301 edges 0128's `agent_runtime` column grants on `source` and `knowledge_upload` with `id` and
 /// `language`, so it runs after 0128's REVOKE.
-const B4_HIGH: [i64; 25] = [
+/// 0302 (post-cutover contract drop, issue #198) drops the legacy provider/slot tables that 0065 and 0123 grant
+/// on, so it belongs with the release applied after B4's earlier grants even though it is numbered higher.
+const B4_HIGH: [i64; 26] = [
     123, 128, 129, 131, 137, 154, 179, 181, 182, 183, 184, 196, 200, 205, 221, 223, 233, 236, 253,
-    287, 288, 289, 292, 296, 301,
+    287, 288, 289, 292, 296, 301, 302,
 ];
 
 fn is_b4(v: i64) -> bool {

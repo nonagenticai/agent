@@ -1,7 +1,6 @@
-//! The authoring assistant's LLM client: the tenant's `generator` provider (D89, `tenant_byo`),
-//! resolved at tenant level from `llm_use_binding` (no job required — an authoring session may
-//! run before any job exists). The platform-owned tenant (D70) resolves through the same
-//! `providers::llm::resolve` path the generator uses to its internal provider (`local_gpu`).
+//! The authoring assistant's LLM client: the tenant's `llm_medium` service (D89, `tenant_byo`),
+//! resolved from `tenant_service_endpoint` (no job required — an authoring session may run before any
+//! job exists). The platform-owned tenant resolves through the same `providers::llm::resolve` path.
 //! Calls are OpenAI-compatible chat completions through the netguard (the internal provider is
 //! called directly on a platform client), with the same transient retry and usage accounting as
 //! the generator's tenant drafter.

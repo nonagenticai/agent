@@ -87,6 +87,9 @@ async fn places_in(
     }
     for s in snaps {
         for r in s.iter() {
+            if crate::design::is_retired_kind(&r.kind) {
+                continue;
+            }
             if seen.insert(r.key.clone()) {
                 out.push(DesignPlace {
                     key: r.key.clone(),

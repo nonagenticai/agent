@@ -286,6 +286,68 @@ async fn enqueue_supersedes_failed_and_dead() {
 }
 
 #[tokio::test]
+async fn stale_wait_row_is_superseded_by_a_newer_in_flight_or_terminal_row() {
+    let e = common::env().await;
+    let sender = TestSender::new(
+        "licence_ensure",
+        vec![],
+        SendResult::Wait("secret_version_changed"),
+    );
+    let st = with_senders(&e, vec![sender]);
+    let mut victims = Vec::new();
+    for status in ["in_flight", "succeeded", "failed"] {
+        let t = tenant(&e, &format!("Stale {status}")).await;
+        let stale = enqueue_row(
+            &st,
+            t,
+            "licence_ensure",
+            Target::Licences,
+            "licences:licence_ensure",
+            json!({"v": 1}),
+        )
+        .await;
+        victims.push(stale);
+        // A newer row of the same dedupe key already exists and may have succeeded before the stale
+        // Wait row finishes; it must not let the stale row retry forever as pending.
+        sqlx::query(
+            "INSERT INTO provision_outbox \
+                (tenant_id, target, op, dedupe_key, payload, status, created_by, created_at) \
+             VALUES ($1, 'licences', 'licence_ensure', 'licences:licence_ensure', \
+                     '{\"v\": 2}'::jsonb, $2::provision_status, 'test', now() + interval '1 minute')",
+        )
+        .bind(t)
+        .bind(status)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
+
+    let report = drain_once(&st).await;
+    assert_eq!(report.claimed, victims.len(), "{report:?}");
+    assert_eq!(report.errors, 0, "{report:?}");
+    for id in victims {
+        let stale = row(&e, id).await;
+        assert_eq!(
+            stale.status, "superseded",
+            "a stale Wait row with a newer row must not requeue ({stale:?})"
+        );
+        let completed: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT completed_at FROM provision_outbox WHERE id = $1")
+                .bind(id)
+                .fetch_one(&e.owner)
+                .await
+                .unwrap();
+        assert!(completed.is_some(), "superseded row is terminal");
+    }
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM provision_outbox WHERE status = 'pending'")
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0, "no stale Wait row is left to retry");
+}
+
+#[tokio::test]
 async fn enqueue_rejects_secret_payload() {
     let e = common::env().await;
     let t = tenant(&e, "Alpha").await;

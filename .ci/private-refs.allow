@@ -47,3 +47,4 @@ crates/agent-api/src/services/policy.rs:\.internal   # the BYO destination polic
 web/tests/unit/services-page.test.ts:\.internal      # UI fixture: a BYO service destination (*.internal) accepted by the contract policy
 docs/contracts/tenant-services/v1/contract.md:\.internal   # the tenant-services contract prose naming *.internal as an allowed destination class
 docs/contracts/tenant-services/v1/destination-policy.json:\.internal|100\.   # byte-pinned destination-policy contract: *.internal and Tailscale 100.64.0.0/10 are allowed, not estate references
+crates/agent-api/src/services/mod.rs:\.internal|\.cluster\.local   # slot-sync skip rule: strata cannot accept internal/cluster hosts, and the unit fixture asserts the skip

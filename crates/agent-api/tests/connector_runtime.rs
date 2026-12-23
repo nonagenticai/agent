@@ -147,6 +147,7 @@ async fn world() -> World {
     let e = common::env_with(with_keys).await;
     let t = Uuid::new_v4();
     insert_tenant(&e.owner, t, "Runtime").await;
+    common::services::seed_strata_services(&e.owner, t).await;
     insert_user(&e.owner, "u-im", t, "integrations_manager").await;
     let mut st = e.state.clone();
     st.connectors = Transport::new(Policy {

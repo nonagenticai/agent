@@ -16,7 +16,6 @@ use agent_api::readiness::{
 };
 use agent_api::release::bundle::Requires;
 use axum::http::StatusCode;
-use serde_json::json;
 use uuid::Uuid;
 
 struct W {
@@ -28,6 +27,12 @@ struct W {
 async fn world() -> W {
     let e = common::env_with(common::services::with_keys).await;
     let f = design_contract::new_job(&e).await;
+    // These tests exercise the missing-service readiness path: start from an empty registry.
+    sqlx::query("DELETE FROM tenant_service_endpoint WHERE tenant_id = $1")
+        .bind(f.tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let w = W { e, f };
     let st = &w.e.state;
     let mut tx = w.f.job.begin(&st.db).await.unwrap();
@@ -117,37 +122,32 @@ impl W {
         out.map_err(|e| e.status_and_code())
     }
 
-    /// What strata last reported for `slot` (`provider_slot_remote.observed`).
-    async fn observe(&self, slot: &str, source: &str) {
+    /// Register a canonical tenant service with a destination and model.
+    async fn configure(&self, service: &str, model: &str) {
         sqlx::query(
-            "INSERT INTO provider_slot_remote (tenant_id, slot, observed_fpr, observed, observed_at) \
-             VALUES ($1, $2, 'none', $3, now()) \
-             ON CONFLICT (tenant_id, slot) DO UPDATE \
-                SET observed = EXCLUDED.observed, observed_fpr = EXCLUDED.observed_fpr, \
-                    observed_at = EXCLUDED.observed_at",
+            "INSERT INTO tenant_service_endpoint \
+                (tenant_id, service, id, provider, api_format, destination_url, model, updated_by) \
+             VALUES ($1, $2, $3, 'openai_compatible', 'openai_chat', 'https://p.example/v1', $4, 't12') \
+             ON CONFLICT (tenant_id, service) DO UPDATE \
+                SET destination_url = EXCLUDED.destination_url, model = EXCLUDED.model, \
+                    updated_at = clock_timestamp(), updated_by = EXCLUDED.updated_by",
         )
         .bind(self.tenant())
-        .bind(slot)
-        .bind(json!({ "source": source }))
+        .bind(service)
+        .bind(Uuid::new_v4())
+        .bind(model)
         .execute(&self.e.owner)
         .await
         .unwrap();
     }
 
-    /// The tenant's working (draft) row of `slot`, configured with `model`.
-    async fn configure(&self, slot: &str, service: &str, model: &str) {
-        sqlx::query(
-            "INSERT INTO provider_slot (tenant_id, slot, service, configured, kind, base_url, model, version, \
-                                        updated_by) \
-             VALUES ($1, $2, $3, true, 'openai_compatible', 'https://p.example/v1', $4, 1, 't12')",
-        )
-        .bind(self.tenant())
-        .bind(slot)
-        .bind(service)
-        .bind(model)
-        .execute(&self.e.owner)
-        .await
-        .unwrap();
+    async fn remove(&self, service: &str) {
+        sqlx::query("DELETE FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2")
+            .bind(self.tenant())
+            .bind(service)
+            .execute(&self.e.owner)
+            .await
+            .unwrap();
     }
 
     /// A knowledge store of the tenant (`kind` leaf | group); returns its id.
@@ -282,12 +282,12 @@ fn dor(a: &Assessment, key: &str) -> (ReadinessStatus, String) {
 
 // ---- providers ------------------------------------------------------------------------------------------------------
 
+/// BYO tenant-services v1 has no deployment-default fallback: legacy provider_slot rows reset to the default are
+/// not tenant registrations and are not migrated, so a missing canonical service blocks readiness.
 #[tokio::test]
 async fn missing_required_slot_is_blocking_slot_not_deployed() {
     let w = world().await;
-    for slot in ["embed", "ocr", "transcribe"] {
-        w.observe(slot, "unconfigured").await;
-    }
+    w.configure("llm_medium", "chat-model").await;
     let slots = [
         "strata_rag.embed",
         "strata_rag.chat",
@@ -297,9 +297,9 @@ async fn missing_required_slot_is_blocking_slot_not_deployed() {
     let a = w.assess(AreaKey::Providers, ReadOf::Draft, &slots).await;
     assert_eq!(slots_of(&a), ["strata_rag.embed", "strata_ingest.ocr"]);
     let embed = &a.blocking[0];
-    assert_eq!(embed.href, "/admin/providers?tab=knowledge");
+    assert_eq!(embed.href, "/admin/services");
     assert_eq!(embed.detail, "W5 slot strata_rag.embed has no deployment");
-    assert_eq!(a.blocking[1].href, "/admin/providers?tab=ingest");
+    assert_eq!(a.blocking[1].href, "/admin/services");
     assert_eq!(a.area.status, AreaStatus::Gap);
     assert_eq!((a.area.ready, a.area.total), (2, 4));
     assert_eq!(
@@ -314,12 +314,12 @@ async fn missing_required_slot_is_blocking_slot_not_deployed() {
         )
     );
 
-    // the draft configures embed: the draft is deployed, the live design (the baseline) is not
-    w.configure("embed", "strata_rag", "e-1").await;
+    // configuring the embedding service clears its blocking item for every design (tenant-wide registry)
+    w.configure("embedding", "e-1").await;
     let draft = w.assess(AreaKey::Providers, ReadOf::Draft, &slots).await;
     assert_eq!(slots_of(&draft), ["strata_ingest.ocr"]);
     let live = w.assess(AreaKey::Providers, ReadOf::Release, &slots).await;
-    assert_eq!(slots_of(&live), ["strata_rag.embed", "strata_ingest.ocr"]);
+    assert_eq!(slots_of(&live), ["strata_ingest.ocr"]);
 
     // the production registry refuses the publish on it
     assert_eq!(
@@ -330,10 +330,11 @@ async fn missing_required_slot_is_blocking_slot_not_deployed() {
 }
 
 #[tokio::test]
-async fn deployment_default_counts_as_deployed() {
+async fn configured_services_count_as_deployed() {
     let w = world().await;
-    w.observe("embed", "default").await;
-    w.observe("chat", "tenant").await;
+    w.configure("embedding", "e-1").await;
+    w.configure("llm_medium", "chat-model").await;
+    w.configure("reranker", "r-1").await;
     let slots = ["strata_rag.embed", "strata_rag.chat", "strata_rag.rerank"];
     let a = w.assess(AreaKey::Providers, ReadOf::Draft, &slots).await;
     assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
@@ -351,8 +352,6 @@ async fn deployment_default_counts_as_deployed() {
 #[tokio::test]
 async fn platform_owned_tenant_is_not_exempt_from_slot_deployment() {
     let w = world().await;
-    w.observe("embed", "unconfigured").await;
-    w.observe("vision", "unconfigured").await;
     let slots = ["strata_rag.embed", "strata_ingest.vision"];
     let before = w.assess(AreaKey::Providers, ReadOf::Draft, &slots).await;
     assert_eq!(slots_of(&before), slots, "a customer tenant is blocked");
@@ -375,25 +374,20 @@ async fn readiness_reads_pinned_model_set_not_tenant_slot() {
         .await;
     w.generation(root, None).await;
     w.kind("returns", true, Some("kb/policy"), &[]).await;
-    w.observe("embed", "unconfigured").await;
-    // the tenant slot runs a model now, but the job's pinned generation was built on the (absent) default
-    w.configure("embed", "strata_rag", "e-tenant").await;
+    // the tenant registers an embedding model now, but the job's pinned generation was built on the default
+    w.configure("embedding", "e-tenant").await;
     let a = w
         .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
         .await;
     assert_eq!(slots_of(&a), ["strata_rag.embed"]);
 
-    // the pinned generation runs a model and the tenant slot is gone: deployed
+    // the pinned generation runs a model and the tenant service row is gone: deployed
     sqlx::query("UPDATE store_generation SET embed = 'e-1' WHERE store_id = $1")
         .bind(root)
         .execute(&w.e.owner)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM provider_slot WHERE tenant_id = $1 AND slot = 'embed'")
-        .bind(w.tenant())
-        .execute(&w.e.owner)
-        .await
-        .unwrap();
+    w.remove("embedding").await;
     let a = w
         .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
         .await;

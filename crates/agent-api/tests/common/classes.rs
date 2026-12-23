@@ -84,15 +84,14 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("job_setting_override", Class::Tenant),
     ("business_rule", Class::Tenant),
     ("business_rule_history", Class::Tenant),
-    // 0050 (B3 T3): LLM providers and their use bindings
-    ("llm_provider", Class::Tenant),
-    ("llm_use_binding", Class::Tenant),
-    // 0051 (B3 T4): provider slots, their sealed keys and what strata holds
-    ("provider_slot", Class::Tenant),
-    ("provider_slot_secret", Class::Tenant),
-    ("provider_slot_remote", Class::Tenant),
-    // 0296: BYO tenant service registry (sealed write-only tokens)
+    // 0300: BYO tenant service registry (sealed write-only tokens); the legacy provider/slot tables were dropped
+    // in 0302 (issue #198)
     ("tenant_service_endpoint", Class::Tenant),
+    // 0302: surviving slot push/observation baseline (migrated from provider_slot_remote)
+    ("tenant_service_slot_state", Class::Tenant),
+    // 0302: owner-only recovery of configured tenant slots / bound LLM bindings with no endpoint row
+    ("legacy_unbackfilled_provider_slot_recovery", Class::Definer),
+    ("legacy_unbackfilled_llm_use_recovery", Class::Definer),
     // 0052 (B3 T5): the knowledge-store tree and direct uploads
     ("knowledge_store", Class::Tenant),
     ("knowledge_upload", Class::Tenant),

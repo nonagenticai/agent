@@ -1,50 +1,28 @@
-//! LLM providers (B3 T3; D70, D69, D89; port of care-bus-agents@96c608c `routes/llm_providers.rs`): the provider
-//! records a tenant enters (live data, table `llm_provider`) and the uses bound to them (design, kind `llm_use`,
-//! crate::providers::targets).
+//! LLM runtime resolution (B3 T3; D70, D69, D89; tenant-services v1): resolves the canonical service row
+//! (`tenant_service_endpoint`) serving one use of a tenant.
 //!
-//! - [`resolve`] (B4 runtime, B5 gates, B3 T4d speech + interaction backend): the provider + model + key serving one
-//!   use of one job in a design (`DesignOf::Live` = the job's active snapshot, `Draft` = the working rows). The
-//!   platform-owned tenant (D70 `gpuHostingOf = internal`) stores no provider: its OpenAI-compatible LLM uses resolve
-//!   to the internal pgx vLLM from config (`INTERNAL_LLM_*`), called with the platform service key; its `gates` use
-//!   resolves to Laya through the public gateway (`INTERNAL_LAYA_*`, B5 T9) when `INTERNAL_LAYA_KEY` is set; its
-//!   speech uses resolve to nothing (its speech is the platform gateway, `VOICE_PLATFORM_TENANTS`, D102). [`resolve_in`] is the
-//!   same with its inputs spelled out ([`ResolveCtx`]), for callers that hold no `AppState` (the interaction backend).
-//!   A bound use whose provider was deleted (a rollback or an old cut brought it back) is 409 `provider_deleted`, and
-//!   one whose provider's kind cannot serve the use is 409 with [`Use::refusal`]'s code: both are counted
-//!   (`agent_llm_resolve_refused_total{code}`) and logged, never read as "unbound" (no silent keyword fallback).
-//! - [`resolve_by_id`] (B8 generator): one provider record by id.
-//! - [`live_users`]: the jobs whose live design binds a provider; [`holders`]: every job + use that binds it live or
-//!   in an approved, unapplied cut (delete and a kind change refuse while one does).
-//! - [`live_problems`]: a job's live bindings that cannot serve (the providers view, T12 readiness).
-//! - [`probe_tenant`] / [`probe_internal`]: the provider test (`GET {base}/models`, Laya `GET {base}/v1/models`, 5 s).
-//!   A tenant-entered host is called only through `netguard::pinned_client`; a provider failure is `ok: false`,
-//!   never a 5xx. The detail names the status, the model count, the time and which token was sent, never the URL,
-//!   the token, an upstream body or an error text.
+//! - [`resolve`] (B4 runtime, B5 gates, B3 T4d speech + interaction backend): the service + model + key serving one
+//!   use. The platform-owned tenant (D70) resolves the same way through its `llm_medium`/`decision_model` rows; every
+//!   canonical model service is BYO and a missing row is the typed 503 `unconfigured`. [`resolve_in`] is the same
+//!   with its inputs spelled out ([`ResolveCtx`]), for callers that hold no `AppState` (the interaction backend).
+//! - `live_problems` and the legacy provider CRUD/design helpers were removed with the legacy provider and slot
+//!   tables (issue #198). Resolution never reads a platform fallback.
+//! - [`LlmKey`]/[`ResolvedLlm`] carry the resolved endpoint; [`send_with_transient_retry`] retries transient
+//!   upstream failures; [`router_identity_headers`] names the billed tenant on platform-funded calls.
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
-use reqwest::Url;
-use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::secret::{self, SecretKind};
-use super::targets::use_ref;
-use super::{UrlField, check_url};
 use crate::config::InternalProvidersConfig;
 use crate::crypto::keyring::Keyring;
-use crate::design::{self, DesignOf, JobRef, Registry};
+use crate::design::{DesignOf, JobRef, Registry};
 use crate::error::{ApiError, ApiResult};
-use crate::netguard::{self, Policy};
 use crate::state::AppState;
 use crate::tenants::app_licence::App;
 
-/// The provider test's whole budget (connect + answer).
-pub const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// At most this many model names come back from a test.
-const MAX_MODELS: usize = 200;
 /// The id of the virtual internal provider (D70) the platform-owned tenant sees: no row has it.
 pub const INTERNAL_PROVIDER_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0070);
 /// Its display name and region.
@@ -112,7 +90,7 @@ pub enum Use {
     Tts,
 }
 
-/// Every use 0050 stores (`llm_use_binding.use`): what [`live_users`] scans.
+/// Every use the runtime resolves through a canonical service key.
 pub const STORED_USES: [&str; 5] = ["qualify", "gates", "generator", "asr", "tts"];
 
 impl Use {
@@ -414,116 +392,6 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(wait.num_seconds().max(0) as u64).min(RETRY_AFTER_CAP))
 }
 
-/// One stored provider. Not `Debug`: it carries the sealed key.
-#[derive(Clone, sqlx::FromRow)]
-pub struct ProviderRow {
-    pub id: Uuid,
-    pub name: String,
-    pub kind: String,
-    pub base_url: String,
-    pub models: Vec<String>,
-    pub region: Option<String>,
-    pub secret_sealed: Option<String>,
-    pub secret_fpr: Option<String>,
-    pub secret_updated_at: Option<DateTime<Utc>>,
-    pub last_test: Option<Value>,
-    pub updated_at: DateTime<Utc>,
-    pub updated_by: String,
-    /// Soft-deleted (0050): kept so a snapshot naming it resolves to `provider_deleted`.
-    pub deleted_at: Option<DateTime<Utc>>,
-}
-
-impl ProviderRow {
-    /// The stored kind, or a 500 (a kind 0050's CHECK admits but this build cannot parse).
-    pub fn kind(&self) -> ApiResult<Kind> {
-        Kind::parse(&self.kind).ok_or_else(|| {
-            ApiError::Internal(anyhow::anyhow!(
-                "llm_provider {} has kind {} this build does not serve",
-                self.id,
-                self.kind
-            ))
-        })
-    }
-}
-
-const PROVIDER_COLUMNS_ONE: &str = "SELECT id, name, kind, base_url, models, region, secret_sealed, secret_fpr, \
-    secret_updated_at, last_test, updated_at, updated_by, deleted_at FROM llm_provider \
-    WHERE id = $1 AND deleted_at IS NULL";
-const PROVIDER_FOR_UPDATE: &str = "SELECT id, name, kind, base_url, models, region, secret_sealed, secret_fpr, \
-    secret_updated_at, last_test, updated_at, updated_by, deleted_at FROM llm_provider \
-    WHERE id = $1 AND deleted_at IS NULL FOR UPDATE";
-const PROVIDER_KEY_SHARE: &str = "SELECT id, name, kind, base_url, models, region, secret_sealed, secret_fpr, \
-    secret_updated_at, last_test, updated_at, updated_by, deleted_at FROM llm_provider \
-    WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE";
-const PROVIDERS_ALL: &str = "SELECT id, name, kind, base_url, models, region, secret_sealed, secret_fpr, \
-    secret_updated_at, last_test, updated_at, updated_by, deleted_at FROM llm_provider \
-    WHERE deleted_at IS NULL ORDER BY name, id";
-/// Deleted rows too: what a design value names ([`check_binding`]).
-const PROVIDER_ANY: &str = "SELECT id, name, kind, base_url, models, region, secret_sealed, secret_fpr, \
-    secret_updated_at, last_test, updated_at, updated_by, deleted_at FROM llm_provider WHERE id = $1";
-
-/// How a provider row is read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lock {
-    None,
-    /// Delete and update: blocks a concurrent bind of it.
-    Update,
-    /// Bind: blocks a concurrent delete of it.
-    KeyShare,
-}
-
-/// One live (not deleted) provider of the transaction's tenant (RLS).
-pub async fn provider(
-    c: &mut PgConnection,
-    id: Uuid,
-    lock: Lock,
-) -> ApiResult<Option<ProviderRow>> {
-    let sql = match lock {
-        Lock::None => PROVIDER_COLUMNS_ONE,
-        Lock::Update => PROVIDER_FOR_UPDATE,
-        Lock::KeyShare => PROVIDER_KEY_SHARE,
-    };
-    Ok(sqlx::query_as::<_, ProviderRow>(sql)
-        .bind(id)
-        .fetch_optional(&mut *c)
-        .await?)
-}
-
-/// Every live (not deleted) provider of the transaction's tenant, by name.
-pub async fn providers(c: &mut PgConnection) -> ApiResult<Vec<ProviderRow>> {
-    Ok(sqlx::query_as::<_, ProviderRow>(PROVIDERS_ALL)
-        .fetch_all(&mut *c)
-        .await?)
-}
-
-/// D70: the tenant is nonagentic's own (`tenants.platform_owned`). Only the column says so: boot never changes it,
-/// and `AGENT_PLATFORM_TENANT_ID` names the platform-scope tenant (knowledge plane, platform generator runs) without
-/// making that ordinary registered tenant platform-owned.
-pub async fn platform_owned(c: &mut PgConnection, _st: &AppState, tenant: Uuid) -> ApiResult<bool> {
-    platform_owned_in(c, tenant).await
-}
-
-/// The column read behind [`platform_owned`].
-async fn platform_owned_in(c: &mut PgConnection, tenant: Uuid) -> ApiResult<bool> {
-    let owned: Option<bool> =
-        sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
-            .bind(tenant)
-            .fetch_optional(&mut *c)
-            .await?;
-    Ok(owned.unwrap_or(false))
-}
-
-/// The stored key of `p`, opened (503 without the keyring, 409 `secret_unreadable`).
-pub fn open_key(kr: Option<&Keyring>, tenant: Uuid, p: &ProviderRow) -> ApiResult<Option<LlmKey>> {
-    match &p.secret_sealed {
-        None => Ok(None),
-        Some(s) => {
-            let t = secret::open(kr, tenant, SecretKind::LlmKey, p.id, s)?;
-            Ok(Some(LlmKey(t.expose().to_string())))
-        }
-    }
-}
-
 /// The canonical service key that serves a runtime use (contract `tier_mappings.agent`).
 pub fn service_for_use(use_: Use) -> &'static str {
     match use_ {
@@ -542,6 +410,23 @@ pub fn kind_for_format(api_format: &str) -> Kind {
         "/api/tts/synthesize" => Kind::W2v,
         _ => Kind::Openai,
     }
+}
+
+/// D70: the tenant is nonagentic's own (`tenants.platform_owned`). Only the column says so: boot never changes it,
+/// and `AGENT_PLATFORM_TENANT_ID` names the platform-scope tenant (knowledge plane, platform generator runs) without
+/// making that ordinary registered tenant platform-owned.
+pub async fn platform_owned(c: &mut PgConnection, _st: &AppState, tenant: Uuid) -> ApiResult<bool> {
+    platform_owned_in(c, tenant).await
+}
+
+/// The column read behind [`platform_owned`].
+async fn platform_owned_in(c: &mut PgConnection, tenant: Uuid) -> ApiResult<bool> {
+    let owned: Option<bool> =
+        sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
+            .bind(tenant)
+            .fetch_optional(&mut *c)
+            .await?;
+    Ok(owned.unwrap_or(false))
 }
 
 async fn resolve_with(
@@ -640,372 +525,6 @@ pub const INFERENCE_NOT_PROVISIONED_CODE: &str = "llm_inference_not_provisioned"
 
 /// Counter of [`resolve`] refusals, by `code`.
 pub const RESOLVE_REFUSED_TOTAL: &str = "agent_llm_resolve_refused_total";
-
-/// Check a design value of `use_`: `false` = not bound (no provider id or no model); 409
-/// `provider_deleted` when the provider is soft-deleted or has no row; 409 [`Use::refusal`]'s code when its kind
-/// cannot serve the use.
-async fn check_binding(c: &mut PgConnection, use_: Use, v: &Value) -> ApiResult<bool> {
-    let Some(pid) = v
-        .get("provider_id")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-    else {
-        return Ok(false);
-    };
-    if v.get("model").and_then(Value::as_str).is_none() {
-        return Ok(false);
-    }
-    let row = sqlx::query_as::<_, ProviderRow>(PROVIDER_ANY)
-        .bind(pid)
-        .fetch_optional(&mut *c)
-        .await?;
-    let provider = match row {
-        Some(p) if p.deleted_at.is_none() => p,
-        gone => {
-            let name = gone.map_or_else(|| pid.to_string(), |p| p.name);
-            return Err(ApiError::Conflict(
-                "provider_deleted",
-                format!(
-                    "{} is bound to {name}, which was deleted: bind another provider and publish.",
-                    use_.label()
-                ),
-            ));
-        }
-    };
-    if let Some((code, why)) = use_.refusal(provider.kind()?) {
-        return Err(ApiError::Conflict(
-            code,
-            format!("{} is bound to {}: {why}", use_.label(), provider.name),
-        ));
-    }
-    Ok(true)
-}
-
-/// One live binding of a job that cannot serve (I1/I3): the providers view lists them, T12 readiness reads them.
-#[derive(Clone, Debug, Serialize)]
-pub struct LiveProblem {
-    pub job: String,
-    #[serde(rename = "use")]
-    pub use_name: &'static str,
-    pub code: &'static str,
-    pub message: String,
-}
-
-/// The live bindings of `job` that [`resolve`] refuses (`provider_deleted`, a kind that cannot serve the use).
-pub async fn live_problems(
-    c: &mut PgConnection,
-    reg: &Registry,
-    job: &JobRef,
-) -> ApiResult<Vec<LiveProblem>> {
-    problems(c, reg, job, &DesignOf::Live).await
-}
-
-/// The bindings of `job`'s design `of` that [`resolve`] would refuse (B3 T12 readiness reads the design it checks).
-pub async fn problems(
-    c: &mut PgConnection,
-    reg: &Registry,
-    job: &JobRef,
-    of: &DesignOf,
-) -> ApiResult<Vec<LiveProblem>> {
-    let mut out = Vec::new();
-    for u in Use::ALL {
-        let v = design::value(&mut *c, reg, job, of, "llm_use", &use_ref(u.as_str())).await?;
-        let Some(v) = v else {
-            continue;
-        };
-        match check_binding(&mut *c, u, &v).await {
-            Ok(_) => {}
-            Err(ApiError::Conflict(code, message)) => out.push(LiveProblem {
-                job: job.key.clone(),
-                use_name: u.as_str(),
-                code,
-                message,
-            }),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(out)
-}
-
-#[derive(sqlx::FromRow)]
-struct JobKey {
-    id: Uuid,
-    key: String,
-}
-
-/// Every job of the transaction's tenant, by key.
-pub async fn jobs(c: &mut PgConnection) -> ApiResult<Vec<JobRef>> {
-    let jobs: Vec<JobKey> = sqlx::query_as("SELECT id, key FROM jobs ORDER BY key")
-        .fetch_all(&mut *c)
-        .await?;
-    Ok(jobs
-        .into_iter()
-        .map(|j| JobRef {
-            id: j.id,
-            key: j.key,
-        })
-        .collect())
-}
-
-/// Lock every job of the transaction's tenant in `id` order (the one lock order: tenants → users → jobs): `FOR
-/// SHARE` holds off a concurrent apply (`release::apply` locks its job `FOR UPDATE`) while a guard reads the
-/// snapshots; `exclusive` takes `FOR UPDATE` (a handler that then runs `design::track_tenant`, which does too).
-pub async fn lock_jobs(c: &mut PgConnection, exclusive: bool) -> ApiResult<()> {
-    let sql = if exclusive {
-        "SELECT id FROM jobs ORDER BY id FOR UPDATE"
-    } else {
-        "SELECT id FROM jobs ORDER BY id FOR SHARE"
-    };
-    sqlx::query(sql).fetch_all(&mut *c).await?;
-    Ok(())
-}
-
-fn names(v: Option<&Value>, provider_id: &str) -> bool {
-    v.and_then(|x| x.get("provider_id")).and_then(Value::as_str) == Some(provider_id)
-}
-
-/// [`names`] at the place `r` of a whole-kind read ([`design::values_of_kind`]).
-fn names_at(rows: &[design::DesignRow], r: &design::DraftRef, provider_id: &str) -> bool {
-    names(
-        rows.iter()
-            .find(|row| &row.r#ref == r)
-            .and_then(|row| row.snap.as_ref()),
-        provider_id,
-    )
-}
-
-/// The keys of the jobs whose LIVE design (`DesignOf::Live`: the active snapshot, or the baseline of a job never
-/// released) binds any use to `provider_id`, by key. Run in a transaction scoped to the tenant.
-pub async fn live_users(
-    c: &mut PgConnection,
-    reg: &Registry,
-    provider_id: Uuid,
-) -> ApiResult<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
-    for h in holders(c, reg, provider_id).await? {
-        if h.live && !out.contains(&h.job) {
-            out.push(h.job);
-        }
-    }
-    Ok(out)
-}
-
-/// One job + use binding a provider ([`holders`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Holder {
-    pub job: String,
-    pub use_name: String,
-    /// In the live design; `false` = only in an approved, unapplied cut (applying it would make it live).
-    pub live: bool,
-}
-
-#[derive(sqlx::FromRow)]
-struct ApprovedCut {
-    job_id: Uuid,
-    release_id: String,
-}
-
-/// Every job + use that binds `provider_id` in its LIVE design or in an approved, unapplied cut (`job_release.state
-/// = 'approved'`: its snapshot and the drafts it bundled), in job key order. A guard (delete, kind change) locks
-/// the jobs first ([`lock_jobs`]) so no apply runs between this read and its commit. Run in a transaction scoped to
-/// the tenant.
-pub async fn holders(
-    c: &mut PgConnection,
-    reg: &Registry,
-    provider_id: Uuid,
-) -> ApiResult<Vec<Holder>> {
-    let want = provider_id.to_string();
-    let jobs = jobs(&mut *c).await?;
-    let cuts: Vec<ApprovedCut> = sqlx::query_as(
-        "SELECT job_id, release_id FROM job_release WHERE state = 'approved' ORDER BY job_id, release_id",
-    )
-    .fetch_all(&mut *c)
-    .await?;
-    // the drafts an approved cut bundled (stored `{"v": value}`)
-    let bundled: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT d.job_id, COALESCE(d.ref->>'use', '') FROM release_bundled_draft d \
-           JOIN job_release r ON r.tenant_id = d.tenant_id AND r.job_id = d.job_id AND r.release_id = d.release_id \
-          WHERE r.state = 'approved' AND d.kind = 'llm_use' AND d.after->'v'->>'provider_id' = $1",
-    )
-    .bind(&want)
-    .fetch_all(&mut *c)
-    .await?;
-    let mut out: Vec<Holder> = Vec::new();
-    let mut push = |job: &str, use_name: &str, live: bool| match out
-        .iter_mut()
-        .find(|h| h.job == job && h.use_name == use_name)
-    {
-        Some(h) => h.live |= live,
-        None => out.push(Holder {
-            job: job.to_string(),
-            use_name: use_name.to_string(),
-            live,
-        }),
-    };
-    for jr in &jobs {
-        // One read of the kind per design, not one per use: values_of_kind returns every `llm_use`
-        // place from the same snapshot the per-place read would load.
-        let live = design::values_of_kind(&mut *c, reg, jr, &DesignOf::Live, "llm_use").await?;
-        let mut cut_rows: Vec<Vec<design::DesignRow>> = Vec::new();
-        for cut in cuts.iter().filter(|x| x.job_id == jr.id) {
-            let of = DesignOf::Release(cut.release_id.clone());
-            cut_rows.push(design::values_of_kind(&mut *c, reg, jr, &of, "llm_use").await?);
-        }
-        for u in STORED_USES {
-            let r = use_ref(u);
-            if names_at(&live, &r, &want) {
-                push(jr.key.as_str(), u, true);
-            }
-            for rows in &cut_rows {
-                if names_at(rows, &r, &want) {
-                    push(jr.key.as_str(), u, false);
-                }
-            }
-        }
-        for (_, u) in bundled.iter().filter(|(j, _)| *j == jr.id) {
-            push(jr.key.as_str(), u.as_str(), false);
-        }
-    }
-    Ok(out)
-}
-
-/// A provider test's answer (`testLlmProvider` drops `models`).
-#[derive(Clone, Debug, Serialize)]
-pub struct ProbeResult {
-    pub ok: bool,
-    pub at: DateTime<Utc>,
-    pub detail: String,
-    pub models: Vec<String>,
-}
-
-impl ProbeResult {
-    /// A failure without a call.
-    pub fn failed(detail: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            at: Utc::now(),
-            detail: detail.into(),
-            models: Vec::new(),
-        }
-    }
-}
-
-/// Model names from an OpenAI-style `{"data":[{"id":…}]}` or a `{"models":[…]}` list of names or objects.
-pub fn model_names(v: &Value) -> Vec<String> {
-    let items = v
-        .get("data")
-        .or_else(|| v.get("models"))
-        .and_then(Value::as_array)
-        .or_else(|| v.as_array());
-    let Some(items) = items else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|m| match m {
-            Value::String(s) => Some(s.clone()),
-            o => o
-                .get("id")
-                .or_else(|| o.get("name"))
-                .and_then(Value::as_str)
-                .map(String::from),
-        })
-        .filter(|n| !n.is_empty() && n.chars().count() <= 200)
-        .take(MAX_MODELS)
-        .collect()
-}
-
-/// `GET url` with `key` as bearer, at most [`TEST_TIMEOUT`]; `note` says which token was sent.
-async fn probe(client: &reqwest::Client, url: Url, key: Option<&str>, note: &str) -> ProbeResult {
-    let started = Instant::now();
-    let mut req = client.get(url).timeout(TEST_TIMEOUT);
-    if let Some(k) = key {
-        req = req.bearer_auth(k);
-    }
-    let sent =
-        crate::observability::upstream_http("llm_provider", "models".to_string(), req.send()).await;
-    let mut resp = match sent {
-        Ok(r) => r,
-        Err(e) => {
-            let why = if e.is_timeout() {
-                format!("no answer within {} s", TEST_TIMEOUT.as_secs())
-            } else {
-                "the provider could not be reached".to_string()
-            };
-            return ProbeResult::failed(format!("{why} ({note})"));
-        }
-    };
-    let status = resp.status();
-    let mut models = Vec::new();
-    if status.is_success() {
-        let mut body: Vec<u8> = Vec::new();
-        let mut whole = true;
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    if body.len() + chunk.len() > netguard::MAX_BODY_BYTES {
-                        whole = false;
-                        break;
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    whole = false;
-                    break;
-                }
-            }
-        }
-        if whole {
-            models = serde_json::from_slice::<Value>(&body)
-                .map(|v| model_names(&v))
-                .unwrap_or_default();
-        }
-    }
-    let ms = started.elapsed().as_millis();
-    let mut detail = format!(
-        "HTTP {} · {} models in {ms} ms ({note})",
-        status.as_u16(),
-        models.len()
-    );
-    if status.as_u16() == 401 || status.as_u16() == 403 {
-        detail.push_str(": the key was rejected");
-    }
-    ProbeResult {
-        ok: status.is_success(),
-        at: Utc::now(),
-        detail,
-        models,
-    }
-}
-
-/// Probe a tenant-entered provider: the models URL passes `providers::check_url` (422 `invalid_base_url` /
-/// `invalid_target`) and is called through `netguard::pinned_client` (one lookup, every answer public, pinned, no
-/// redirects). A name resolving to a non-public address is 422 `invalid_target`; one that does not resolve is
-/// `ok: false`.
-pub async fn probe_tenant(
-    policy: &Policy,
-    tenant: Uuid,
-    kind: Kind,
-    base_url: &str,
-    key: Option<&str>,
-    note: &str,
-) -> ApiResult<ProbeResult> {
-    let url = check_url(
-        &kind.models_url(base_url),
-        policy,
-        tenant,
-        UrlField::BaseUrl,
-    )?;
-    let client = match netguard::pinned_client(&url, policy, tenant, TEST_TIMEOUT).await {
-        Ok(c) => c,
-        Err(e) if e.code == "invalid_target" => {
-            return Err(ApiError::Unprocessable("invalid_target", e.detail));
-        }
-        Err(e) => return Ok(ProbeResult::failed(format!("{} ({note})", e.detail))),
-    };
-    Ok(probe(&client, url, key, note).await)
-}
 
 #[cfg(test)]
 mod tests {

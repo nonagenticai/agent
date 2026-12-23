@@ -56,6 +56,7 @@ async fn world() -> W {
     let tenant = Uuid::new_v4();
     let e = common::env_with(|v| fake.env(&[tenant], v)).await;
     insert_tenant(&e.owner, tenant, &format!("T11 grounding {tenant}")).await;
+    common::services::seed_strata_services(&e.owner, tenant).await;
     let mut r = json(
         "POST",
         "/api/jobs",

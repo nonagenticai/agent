@@ -20,7 +20,7 @@ use agent_model::kinds::catalog::SideEffect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::laya::{LayaAnswer, LayaClient, LayaError, LayaReply, gate_budget};
+use super::laya::{LayaAnswer, LayaClient, LayaError, LayaReply};
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
     AnswerProbability, EffGateQuestion, GateAction, GateDecision, GateEvalAnswer, GateFail,
@@ -398,7 +398,7 @@ impl PointResult {
     }
 }
 
-/// Ask `questions` (all at one gate point) about `state`: one Laya call within [`gate_budget`], no call when nothing
+/// Ask `questions` (all at one gate point) about `state`: one model call within the client's timeout, no call when nothing
 /// is asked or `client` is `None` (unbound). The deterministic safety nets ([`apply_deterministic`]) run on every
 /// result, whether Laya answered, failed or is unbound: safety never depends on the model alone.
 pub async fn evaluate(
@@ -416,7 +416,7 @@ pub async fn evaluate(
     };
     let started = Instant::now();
     let reply =
-        match tokio::time::timeout(gate_budget(), client.ask(state.clone(), questions)).await {
+        match tokio::time::timeout(client.timeout(), client.ask(state.clone(), questions)).await {
             Ok(r) => r,
             Err(_) => Err(LayaError::Timeout),
         };

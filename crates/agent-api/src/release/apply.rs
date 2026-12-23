@@ -215,9 +215,9 @@ async fn published_effect(
             .bind(job.id)
             .fetch_all(&mut *c)
             .await?;
-    let rows = sqlx::query_as::<_, PubRow>(
+    let rows: Vec<PubRow> = sqlx::query_as::<_, PubRow>(
         "SELECT id, key, kind, ref AS place_ref, area, page, label, published_in, published_at, rolled_back \
-           FROM published_change WHERE job_id = $1 ORDER BY id",
+           FROM published_change WHERE job_id = $1 AND kind NOT IN ('llm_use', 'provider_slot') ORDER BY id",
     )
     .bind(job.id)
     .fetch_all(&mut *c)
@@ -415,7 +415,8 @@ pub async fn apply(
     let bundled: Vec<Bundled> = if was_approved {
         sqlx::query_as::<_, Bundled>(
             "SELECT key, kind, ref AS place_ref, area, page, label, at, by_sub FROM release_bundled_draft \
-              WHERE job_id = $1 AND release_id = $2 ORDER BY at, ledger_id",
+              WHERE job_id = $1 AND release_id = $2 AND kind NOT IN ('llm_use', 'provider_slot') \
+              ORDER BY at, ledger_id",
         )
         .bind(jr.id)
         .bind(id)

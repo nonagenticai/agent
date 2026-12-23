@@ -128,15 +128,6 @@ pub const TENANT: &[&str] = &[
     "model_change.reembed", // B3 T4a (D83: a person starts a rebuild)
     "operation.denied",     // B4 T6a (per-case cap: operation, code, case_id)
     "operation_call.check", // B4 T13 (checkUnknownOutcome: verdict, operation, case_id)
-    "provider.bind",        // B3 T3 (D69 draft)
-    "provider.create",      // B3 T3 (key: set|none)
-    "provider.delete",      // B3 T3
-    "provider.test",        // B3 T3 (stored provider only)
-    "provider.update",      // B3 T3 (key: kept|cleared|replaced)
-    "provider_slot.adopt_remote", // B3 T4 (D69 draft)
-    "provider_slot.push",   // B3 review I4 (retry an unconfirmed push: slot, outbox_id)
-    "provider_slot.reset",  // B3 T4b (F-08: slot, from_source)
-    "provider_slot.save",   // B3 T4 (D69 draft; key: set|kept|none)
     "provision.cancelled",  // B1
     "provision.dead",       // B1
     "provision.enqueued",   // B1
