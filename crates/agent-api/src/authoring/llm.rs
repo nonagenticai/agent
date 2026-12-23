@@ -25,6 +25,8 @@ pub struct AuthoringLlm {
     pub provider_id: String,
     pub funding: String,
     api_format: String,
+    effective_tenant: Option<Uuid>,
+    actor: Option<Uuid>,
 }
 
 impl std::fmt::Debug for AuthoringLlm {
@@ -71,6 +73,8 @@ pub struct PendingLlm {
     base_url: String,
     key: String,
     api_format: String,
+    effective_tenant: Option<Uuid>,
+    actor: Option<Uuid>,
 }
 
 impl PendingLlm {
@@ -97,6 +101,8 @@ impl PendingLlm {
             provider_id: self.provider_id,
             funding: self.funding,
             api_format: self.api_format,
+            effective_tenant: self.effective_tenant,
+            actor: self.actor,
         })
     }
 }
@@ -134,6 +140,8 @@ impl AuthoringLlm {
             base_url: r.base_url,
             key: key.expose().to_owned(),
             api_format: r.api_format,
+            effective_tenant: r.effective_tenant,
+            actor: r.actor,
         })
     }
 
@@ -184,6 +192,11 @@ impl AuthoringLlm {
             if !self.token.is_empty() {
                 req =
                     crate::services::formats::apply_auth(req, &self.api_format, Some(&self.token));
+            }
+            if let Some(t) = self.effective_tenant {
+                for (k, v) in llm::router_identity_headers(t, self.actor) {
+                    req = req.header(k, v);
+                }
             }
             crate::observability::upstream_http("llm", "authoring".to_string(), req.send())
         })

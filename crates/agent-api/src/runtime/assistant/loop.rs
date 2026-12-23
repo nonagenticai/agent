@@ -73,8 +73,10 @@ pub struct Model {
     /// The API format of the tenant service endpoint.
     pub api_format: String,
     /// Sent as `X-Effective-Tenant-Id` (crate::providers::llm::ResolvedLlm::effective_tenant): the platform's own
-    /// model only, never a tenant provider.
+    /// model and the inference-router service endpoint, never a third-party tenant provider.
     effective_tenant: Option<Uuid>,
+    /// The `X-Actor-Id` sent with [`router_identity_headers`](crate::providers::llm::router_identity_headers).
+    actor: Option<Uuid>,
 }
 
 impl Model {
@@ -135,6 +137,7 @@ pub async fn model_in(
         funding: r.funding.to_string(),
         api_format: r.api_format,
         effective_tenant: r.effective_tenant,
+        actor: r.actor,
     }))
 }
 
@@ -348,10 +351,9 @@ pub async fn chat(m: &Model, body: &Value) -> (Result<Reply, &'static str>, LlmU
             call = crate::services::formats::apply_auth(call, &m.api_format, Some(&m.token));
         }
         if let Some(t) = m.effective_tenant {
-            call = call.header(
-                crate::providers::llm::EFFECTIVE_TENANT_HEADER,
-                t.to_string(),
-            );
+            for (k, v) in crate::providers::llm::router_identity_headers(t, m.actor) {
+                call = call.header(k, v);
+            }
         }
         crate::observability::upstream_http("llm", "assistant".into(), call.send())
     })
@@ -717,6 +719,7 @@ mod tests {
             funding: "local_gpu".into(),
             api_format: "openai_chat".into(),
             effective_tenant,
+            actor: None,
         }
     }
 
