@@ -130,10 +130,12 @@ pub enum StoredLicence {
     /// the replacement is not stored yet, or a revoke was confirmed. The licences subject is stable across a
     /// re-issue, so a stored-licence-owned artifact may still exist; a 404 from the other credentials is not proof.
     Cleared,
-    /// Previously held and cleared for good: the tenant can never hold a stored tenant licence again. It is
-    /// `archived` (the terminal tenant status, enforced by `tenants_guard`) or `platform_owned` (holds no licence by
-    /// design and is skipped by the licence reconciler). No stored-licence credential can ever exist again, so the
-    /// sweep may treat it as definitive absence.
+    /// Previously held and cleared for good, or a stale stored token left on a terminal tenant: the tenant can never
+    /// hold a usable stored tenant licence again. It is `archived` (the terminal tenant status, enforced by
+    /// `tenants_guard`) or `platform_owned` (holds no licence by design and is skipped by the licence reconciler).
+    /// A token still stored on an archived tenant is a stale remnant (offboard parks and revokes the licence without
+    /// clearing the column); the sweep must not present it. No stored-licence credential can ever exist again, so
+    /// the sweep may treat it as definitive absence.
     ClearedPermanent,
     /// A sealed licence token is stored but cannot be opened (unknown key, corrupt value): not absence.
     Unreadable,
@@ -245,19 +247,28 @@ impl ArtifactsClient {
     /// The tenant's standalone stored licence in its own short transaction (the sweep has no request), distinguishing
     /// permanent absence (the tenant never held a stored licence) from a cleared in-transition window (a re-issue /
     /// re-mint or its crash repair removed the token while a replacement is issued, so a stored-licence-owned artifact
-    /// may still exist), a cleared licence that can never return (an archived or platform-owned tenant:
-    /// [`StoredLicence::ClearedPermanent`]) and a stored token that cannot be opened. A read failure is `Err`.
+    /// may still exist), a cleared licence or stale token that can never return (an archived or platform-owned
+    /// tenant: [`StoredLicence::ClearedPermanent`], which is returned without opening the stale token) and a stored
+    /// token that cannot be opened. A read failure is `Err`.
     pub async fn stored_licence_of(&self, tenant: Uuid) -> ApiResult<StoredLicence> {
         let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
-        let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT id, licence_token_encrypted FROM tenants WHERE id = app_current_tenant()",
+        let row: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(
+            "SELECT id, licence_token_encrypted, (status = 'archived' OR platform_owned) \
+               FROM tenants WHERE id = app_current_tenant()",
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((tenant, sealed)) = row else {
+        let Some((tenant, sealed, terminal)) = row else {
             tx.commit().await?;
             return Ok(StoredLicence::Absent);
         };
+        if terminal && sealed.is_some() {
+            // A terminal tenant can never mint or repair its stored licence. Offboard parks and revokes the licence
+            // without clearing the column, so a token still stored on an archived/platform-owned tenant is a stale
+            // remnant (artifact_service answers 401/403, or it no longer owns a valid subject): never present it.
+            tx.commit().await?;
+            return Ok(StoredLicence::ClearedPermanent);
+        }
         let Some(sealed) = sealed else {
             // No stored token now. This is a definitive absence only when the tenant never held a stored licence:
             // a re-issue / re-mint clears licence_id + token in the same transaction as its revocation tombstone
@@ -266,15 +277,14 @@ impl ArtifactsClient {
             // persist while the replacement is minted. When the tenant can never mint again (archived is terminal
             // in 0032's `tenants_guard`; the platform-owned tenant holds no licence by design and the reconciler
             // skips it in 0282), the cleared licence is permanent rather than a transition window.
-            let (held, terminal): (bool, bool) = sqlx::query_as(
+            let held: bool = sqlx::query_scalar(
                 "SELECT t.licence_id IS NOT NULL \
                         OR cardinality(t.licence_revoke_pending) > 0 \
                         OR EXISTS (SELECT 1 FROM licence_revocation r WHERE r.tenant_id = t.id) \
                         OR EXISTS (SELECT 1 FROM audit_event a \
                                     WHERE a.tenant_id = t.id AND a.resource_id = t.id::text \
                                       AND a.action IN ('license.issue', 'license.revoke') \
-                                      AND a.status = 'success'), \
-                        t.status = 'archived' OR t.platform_owned \
+                                      AND a.status = 'success') \
                    FROM tenants t WHERE t.id = $1",
             )
             .bind(tenant)

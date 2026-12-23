@@ -22,10 +22,11 @@
 //! licence, or a stored licence that was cleared while a replacement is being issued (a re-issue / re-mint window:
 //! the tenant previously held one, so a stored-licence-owned artifact may still exist) leaves the credential set
 //! incomplete and keeps the tombstone/intent pending (unless a 2xx delete proves removal), because a 404 or empty
-//! answer from the remaining credentials is not proof. A stored licence cleared for a tenant that can never be
-//! minted again (`StoredLicence::ClearedPermanent`: archived, the terminal tenant status, or the platform-owned
-//! tenant that holds none by design) is a definitive absence: the remaining minted-bearer credential is the complete
-//! view, so an absence-only answer settles the row instead of retrying forever. The tombstone is dropped on success and kept with
+//! answer from the remaining credentials is not proof. A stored licence cleared (or a stale stored token left by
+//! offboard) for a tenant that can never be minted again (`StoredLicence::ClearedPermanent`: archived, the terminal
+//! tenant status, or the platform-owned tenant that holds none by design) is a definitive absence: the stale token
+//! is never presented, the remaining minted-bearer credential is the complete view, and an absence-only answer
+//! settles the row instead of retrying forever. The tombstone is dropped on success and kept with
 //! `attempts` + `last_error_at` on failure (back-off 30 s *
 //! 2^attempts, at most 1 h; the due list and the updates are definer functions, the credentials come from the tenant's
 //! own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|failed}` and the gauge
@@ -204,8 +205,9 @@ async fn sweep_credentials(
         }
         Ok(StoredLicence::ClearedPermanent) => {
             // The tenant can never mint a stored licence again (archived or platform-owned), so no stored-licence
-            // credential can own or delete an artifact: the obtained bearer is the complete view. A non-2xx or
-            // unavailable bearer still keeps the tombstone/intent pending.
+            // credential can own or delete an artifact and any token still stored is stale (never presented): the
+            // obtained bearer is the complete view. A non-2xx or unavailable bearer still keeps the tombstone/intent
+            // pending.
             tracing::warn!(%tenant, "attachment_sweep_stored_licence_permanently_cleared");
         }
         Ok(StoredLicence::Unreadable) => {
