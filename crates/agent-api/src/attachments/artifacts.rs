@@ -117,7 +117,8 @@ pub enum DeleteOutcome {
 
 /// The tenant's standalone stored licence as read from `tenants`, preserving the difference between a licence the
 /// tenant never held (permanent absence), a stored licence that was cleared while its replacement is being issued
-/// (a re-issue / re-mint window), and a sealed token that cannot be opened.
+/// (a re-issue / re-mint window), a stored licence cleared for a tenant that can never be minted again (archived or
+/// platform-owned), and a sealed token that cannot be opened.
 pub enum StoredLicence {
     /// Readable and opened: the credential of rows uploaded through the store's `put`.
     Present(Licence),
@@ -129,6 +130,11 @@ pub enum StoredLicence {
     /// the replacement is not stored yet, or a revoke was confirmed. The licences subject is stable across a
     /// re-issue, so a stored-licence-owned artifact may still exist; a 404 from the other credentials is not proof.
     Cleared,
+    /// Previously held and cleared for good: the tenant can never hold a stored tenant licence again. It is
+    /// `archived` (the terminal tenant status, enforced by `tenants_guard`) or `platform_owned` (holds no licence by
+    /// design and is skipped by the licence reconciler). No stored-licence credential can ever exist again, so the
+    /// sweep may treat it as definitive absence.
+    ClearedPermanent,
     /// A sealed licence token is stored but cannot be opened (unknown key, corrupt value): not absence.
     Unreadable,
 }
@@ -239,7 +245,8 @@ impl ArtifactsClient {
     /// The tenant's standalone stored licence in its own short transaction (the sweep has no request), distinguishing
     /// permanent absence (the tenant never held a stored licence) from a cleared in-transition window (a re-issue /
     /// re-mint or its crash repair removed the token while a replacement is issued, so a stored-licence-owned artifact
-    /// may still exist) and a stored token that cannot be opened. A read failure is `Err`.
+    /// may still exist), a cleared licence that can never return (an archived or platform-owned tenant:
+    /// [`StoredLicence::ClearedPermanent`]) and a stored token that cannot be opened. A read failure is `Err`.
     pub async fn stored_licence_of(&self, tenant: Uuid) -> ApiResult<StoredLicence> {
         let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
         let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
@@ -256,25 +263,28 @@ impl ArtifactsClient {
             // a re-issue / re-mint clears licence_id + token in the same transaction as its revocation tombstone
             // (crate::licensing::reissue) or its parked revoke, and the crash repair records a `license.revoke`
             // audit row in the transaction that clears them (crate::licensing::verdict::reconcile); both markers
-            // persist while the replacement is minted.
-            let held: bool = sqlx::query_scalar(
+            // persist while the replacement is minted. When the tenant can never mint again (archived is terminal
+            // in 0032's `tenants_guard`; the platform-owned tenant holds no licence by design and the reconciler
+            // skips it in 0282), the cleared licence is permanent rather than a transition window.
+            let (held, terminal): (bool, bool) = sqlx::query_as(
                 "SELECT t.licence_id IS NOT NULL \
                         OR cardinality(t.licence_revoke_pending) > 0 \
                         OR EXISTS (SELECT 1 FROM licence_revocation r WHERE r.tenant_id = t.id) \
                         OR EXISTS (SELECT 1 FROM audit_event a \
                                     WHERE a.tenant_id = t.id AND a.resource_id = t.id::text \
                                       AND a.action IN ('license.issue', 'license.revoke') \
-                                      AND a.status = 'success') \
+                                      AND a.status = 'success'), \
+                        t.status = 'archived' OR t.platform_owned \
                    FROM tenants t WHERE t.id = $1",
             )
             .bind(tenant)
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
-            return Ok(if held {
-                StoredLicence::Cleared
-            } else {
-                StoredLicence::Absent
+            return Ok(match (held, terminal) {
+                (false, _) => StoredLicence::Absent,
+                (true, true) => StoredLicence::ClearedPermanent,
+                (true, false) => StoredLicence::Cleared,
             });
         };
         tx.commit().await?;
