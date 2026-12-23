@@ -13,17 +13,27 @@
 //!
 //! Then the tombstone worker: every deleted attachment row (this sweep, a conversation cascade, a staff
 //! delete) left a `conversation_attachment_tombstone` through the 0223 trigger. Each tick deletes the due tombstones'
-//! artifacts at artifact_service on the owning tenant's licence (404 = done), drops the tombstone on success and keeps
-//! it with `attempts` + `last_error_at` on failure (back-off 30 s * 2^attempts, at most 1 h; the due list and the
-//! updates are definer functions, the delete runs under the tenant's own scoped transaction for its licence). Metrics:
-//! `agent_attachment_tombstones_total{outcome=deleted|failed}` and the gauge `agent_attachment_tombstones_pending`.
+//! artifacts at artifact_service with the tenant's credentials in order — the minted `App::Agent` bearer first (the
+//! runner uploads generated attachments with it, and `X-Visibility: user` rows are visible only to that licence
+//! subject), then the tenant's standalone stored licence for rows uploaded through it. A 404 from one credential does
+//! not prove the artifact is gone; the delete succeeds when the service answers 2xx or every credential answers 404.
+//! Credential acquisition is fail-closed: ANY mint failure (including `MintError::Refused`: 4xx codes such as 408/429
+//! or `no_app_licence`/`app_not_in_bundle` do not prove the tenant never held a bundle bearer) or an unreadable stored
+//! licence leaves the credential set incomplete and keeps the tombstone/intent pending (unless a 2xx delete proves
+//! removal), because a 404 or empty answer from the remaining credentials is not proof. The tombstone is dropped on
+//! success and kept with
+//! `attempts` + `last_error_at` on failure (back-off 30 s *
+//! 2^attempts, at most 1 h; the due list and the updates are definer functions, the credentials come from the tenant's
+//! own scoped transaction). Metrics: `agent_attachment_tombstones_total{outcome=deleted|failed}` and the gauge
+//! `agent_attachment_tombstones_pending`.
 use std::time::Duration;
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::artifacts::ArtifactsClient;
+use super::artifacts::{ArtifactsClient, DeleteOutcome, Licence, StoredLicence};
 use crate::state::AppState;
+use crate::tenants::app_licence::App;
 
 /// How often the sweep runs.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(600);
@@ -56,7 +66,11 @@ pub async fn process_tombstones(st: &AppState) -> Result<Tombstones, sqlx::Error
     let client = ArtifactsClient::for_state(st);
     let mut out = Tombstones::default();
     for (tenant, artifact) in due {
-        if client.delete_for(tenant, artifact).await.is_ok() {
+        let creds = sweep_credentials(st, &client, tenant).await;
+        if creds.licences.is_empty() {
+            tracing::warn!(%tenant, "attachment_delete_without_licence");
+        }
+        if delete_artifact(&client, &creds, artifact).await {
             sqlx::query("SELECT agent_attachment_tombstone_done($1, $2)")
                 .bind(tenant)
                 .bind(artifact)
@@ -113,7 +127,7 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
             // the upload finished and closed its intent between the list and the claim
             continue;
         }
-        if resolve_intent(&client, tenant, att).await {
+        if resolve_intent(st, &client, tenant, att).await {
             sqlx::query("SELECT agent_attachment_intent_done($1, $2)")
                 .bind(tenant)
                 .bind(att)
@@ -139,25 +153,106 @@ pub async fn process_intents(st: &AppState) -> Result<Intents, sqlx::Error> {
     Ok(out)
 }
 
-/// Delete every artifact tagged for attachment `att` of `tenant`; `false` when anything failed (no licence included).
-async fn resolve_intent(client: &ArtifactsClient, tenant: Uuid, att: Uuid) -> bool {
-    let lic = match client.licence_of(tenant).await {
-        Ok(Some(l)) => l,
-        Ok(None) => {
-            tracing::warn!(%tenant, attachment = %att, "attachment_intent_without_licence");
-            return false;
+/// The tenant credentials one sweep operation may present, in order: the minted `App::Agent` bearer (the runner's
+/// upload credential, whose licence subject owns `X-Visibility: user` rows), then the standalone stored licence (rows
+/// uploaded through the store's `put`).
+struct SweepCredentials {
+    licences: Vec<Licence>,
+    /// False when a credential that could own an artifact could not be obtained: ANY mint failure (`Refused` included
+    /// — its 4xx codes include retryable 408/429 and bundle states that do not prove the tenant never held a bundle
+    /// bearer), or a stored-licence read/decrypt failure. An absence answer from the obtained credentials cannot prove
+    /// an artifact gone; only a 2xx delete does. A permanently absent stored licence (no token stored) leaves this true
+    /// so the remaining credential is a complete view.
+    complete: bool,
+}
+
+/// Obtain the tenant's sweep credentials. No token is ever logged.
+async fn sweep_credentials(
+    st: &AppState,
+    client: &ArtifactsClient,
+    tenant: Uuid,
+) -> SweepCredentials {
+    let mut licences = Vec::new();
+    let mut complete = true;
+    match st.bundle_minter.mint(tenant, App::Agent).await {
+        Ok(minted) => {
+            licences.push(Licence::from_token(
+                tenant,
+                minted.token.expose().to_owned(),
+            ));
         }
-        Err(_) => return false,
-    };
-    let Ok(found) = client.find_by_attachment(&lic, att).await else {
-        return false;
-    };
-    for artifact in found {
-        if client.delete(&lic, artifact).await.is_err() {
-            return false;
+        Err(error) => {
+            // No mint failure proves the tenant never held a bundle bearer: 4xx Refused includes retryable 408/429
+            // and bundle/provisioning states. Keep the set incomplete so only a 2xx delete can settle.
+            complete = false;
+            tracing::warn!(%tenant, error = ?error, "attachment_sweep_bearer_unavailable");
         }
     }
-    true
+    match client.stored_licence_of(tenant).await {
+        Ok(StoredLicence::Present(lic)) => licences.push(lic),
+        Ok(StoredLicence::Absent) => {}
+        Ok(StoredLicence::Unreadable) => {
+            complete = false;
+            tracing::warn!(%tenant, "attachment_sweep_stored_licence_unreadable");
+        }
+        Err(e) => {
+            complete = false;
+            tracing::warn!(%tenant, error = %e, "attachment_sweep_licence_read_failed");
+        }
+    }
+    SweepCredentials { licences, complete }
+}
+
+/// Delete `artifact` with the obtained credentials in order. A 2xx proves removal and settles immediately; otherwise
+/// the tombstone can settle only when at least one credential was obtained, the credential set was complete, and every
+/// obtained credential answered 404 (a 404 from one subject does not prove another subject's row is gone). A non-404
+/// failure or a missing credential keeps the deletion pending for retry.
+async fn delete_artifact(
+    client: &ArtifactsClient,
+    creds: &SweepCredentials,
+    artifact: Uuid,
+) -> bool {
+    if creds.licences.is_empty() {
+        return false;
+    }
+    let mut all_not_found = true;
+    for lic in &creds.licences {
+        match client.delete_outcome(lic, artifact).await {
+            Ok(DeleteOutcome::Deleted) => return true,
+            Ok(DeleteOutcome::NotFound) => {}
+            Err(_) => all_not_found = false,
+        }
+    }
+    all_not_found && creds.complete
+}
+
+/// Delete every artifact tagged for attachment `att` of `tenant`, trying each obtained credential and deleting with
+/// the one that found it. A 2xx delete proves removal and settles even when another credential could not be obtained;
+/// an absence-only answer settles only when the credential set was complete and every lookup/delete succeeded. Any
+/// error keeps the intent pending for retry.
+async fn resolve_intent(st: &AppState, client: &ArtifactsClient, tenant: Uuid, att: Uuid) -> bool {
+    let creds = sweep_credentials(st, client, tenant).await;
+    if creds.licences.is_empty() {
+        tracing::warn!(%tenant, attachment = %att, "attachment_intent_without_licence");
+        return false;
+    }
+    let mut failed = false;
+    let mut removed = false;
+    for lic in &creds.licences {
+        match client.find_by_attachment(lic, att).await {
+            Err(_) => failed = true,
+            Ok(found) => {
+                for artifact in found {
+                    match client.delete_outcome(lic, artifact).await {
+                        Ok(DeleteOutcome::Deleted) => removed = true,
+                        Ok(DeleteOutcome::NotFound) => {}
+                        Err(_) => failed = true,
+                    }
+                }
+            }
+        }
+    }
+    !failed && (creds.complete || removed)
 }
 
 /// The sweep, then the tombstones it (and every other deletion) left.
