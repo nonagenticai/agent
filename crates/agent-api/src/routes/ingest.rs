@@ -8,8 +8,8 @@
 //!   page (strata's cursor). 422 `invalid_status`; 404 `store_not_found`; an unbound store answers an empty page.
 //! - `GET /api/knowledge/ingest-jobs/{id}` (member) → `IngestJob`; another tenant's job is strata's 404 `not_found`.
 //! - `POST …/{id}/retry` (knowledge_manager) → `IngestJob`. 409 `slot_not_configured` (with `slot`) when a failed
-//!   step's canonical service has no complete `tenant_service_endpoint` row and strata last reported the slot
-//!   `unconfigured` (a slot with no observation is the deployment default, which strata resolves). A failed api /
+//!   step's canonical service has no complete, syncable `tenant_service_endpoint` row and strata last reported the
+//!   slot `unconfigured` (a slot with no observation is the deployment default, which strata resolves). A failed api /
 //!   datatable job is re-run as a new source run (T8: strata keeps no credentials;
 //!   409 `source_gone`, `run_in_progress`, `resubmit_refused`) and answers the new job. Otherwise strata's retry, 409
 //!   `conflict` for any job but a failed one.
@@ -186,9 +186,10 @@ async fn one(
     Ok(Json(view_of(&st, &t, &job).await?))
 }
 
-/// The first slot of a failed step of `job` that is empty: no complete tenant `tenant_service_endpoint` row and
-/// strata last reported the slot `unconfigured` (an absent, `default` or `tenant` observation is the deployment
-/// default, which strata resolves).
+/// The first slot of a failed step of `job` that is empty: no complete (and syncable) tenant
+/// `tenant_service_endpoint` row and strata last reported the slot `unconfigured` (an absent, `default` or
+/// `tenant` observation is the deployment default, which strata resolves; a row whose destination/format slot
+/// sync skips is never pushed, so it does not count as complete).
 async fn empty_slot(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Option<String>> {
     let mut slots: Vec<String> = job
         .get("steps")
@@ -224,6 +225,7 @@ async fn empty_slot(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Opti
             r.service == key
                 && r.destination_url.is_some()
                 && r.model.is_some()
+                && crate::services::row_slot_sync_block_reason(r).is_none()
                 && crate::services::spec(key).is_none_or(|s| {
                     !s.required_fields.iter().any(|f| f == "token") || r.token_sealed.is_some()
                 })

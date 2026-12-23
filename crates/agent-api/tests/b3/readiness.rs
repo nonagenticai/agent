@@ -430,6 +430,42 @@ async fn incomplete_service_row_is_not_deployed() {
     assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
 }
 
+/// A complete row whose destination slot sync skips is never pushed to strata: it does not count as deployed
+/// when strata reports the slot `unconfigured` (the deployment default governs and observed state decides).
+#[tokio::test]
+async fn skipped_destination_complete_row_is_not_deployed() {
+    let w = world().await;
+    w.observe("embed", "unconfigured").await;
+    w.configure("embedding", "e-1").await;
+    sqlx::query(
+        "UPDATE tenant_service_endpoint SET destination_url = 'https://10.0.0.5/v1' \
+          WHERE tenant_id = $1 AND service = 'embedding'",
+    )
+    .bind(w.tenant())
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert_eq!(slots_of(&a), ["strata_rag.embed"]);
+    assert_eq!(
+        dor(&a, "dor_slots"),
+        (
+            ReadinessStatus::Missing,
+            "Missing: strata_rag.embed".to_string()
+        )
+    );
+    assert_eq!(a.area.status, AreaStatus::Gap);
+
+    // The skipped row is never pushed, so strata's observed default is deployed.
+    w.observe("embed", "default").await;
+    let a = w
+        .assess(AreaKey::Providers, ReadOf::Draft, &["strata_rag.embed"])
+        .await;
+    assert!(a.blocking.is_empty(), "{:?}", slots_of(&a));
+}
+
 #[tokio::test]
 async fn platform_owned_tenant_is_not_exempt_from_slot_deployment() {
     let w = world().await;

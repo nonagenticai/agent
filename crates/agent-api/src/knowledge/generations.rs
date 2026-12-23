@@ -266,9 +266,12 @@ pub async fn tenant_models(c: &mut PgConnection, tenant: Uuid) -> ApiResult<(Mod
     let mut set = ModelSet::default();
     let mut refs = Map::new();
     for slot in Slot::ALL {
-        let row = rows
-            .iter()
-            .find(|r| r.service == slot.service_key() && r.model.is_some());
+        let row = rows.iter().find(|r| {
+            r.service == slot.service_key()
+                && r.destination_url.is_some()
+                && r.model.is_some()
+                && crate::services::row_slot_sync_block_reason(r).is_none()
+        });
         let entry = match row {
             Some(r) => {
                 set = set.with(slot, r.model.as_deref());
