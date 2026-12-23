@@ -35,7 +35,7 @@ pub struct EdgeConfig {
     pub bind: String,
     /// `LOG_FORMAT`, `EDGE_METRICS_BIND` (default `0.0.0.0:9099`).
     pub obs: ObsConfig,
-    /// `EDGE_ANSWER_TIMEOUT_S` (default 120): one answer's bound before the customer gets the fixed "try again".
+    /// `EDGE_ANSWER_TIMEOUT_S` (default 240): one answer's bound before the customer gets the fixed "try again".
     pub answer_timeout_s: u64,
     pub webchat: Option<webchat::WebChatConfig>,
     /// `TELEGRAM_CHANNEL_API_BASE` (B7 T15b). Telegram bindings are core-only (BYO bot), so the connector is
@@ -71,7 +71,7 @@ impl EdgeConfig {
             Some("pretty") => LogFormat::Pretty,
             Some(_) => anyhow::bail!("LOG_FORMAT must be json or pretty"),
         };
-        let answer_timeout_s: u64 = number(&trimmed, "EDGE_ANSWER_TIMEOUT_S", 120)?;
+        let answer_timeout_s: u64 = number(&trimmed, "EDGE_ANSWER_TIMEOUT_S", 240)?;
         if answer_timeout_s < 1 {
             anyhow::bail!("EDGE_ANSWER_TIMEOUT_S must be at least 1");
         }
@@ -200,6 +200,18 @@ mod tests {
         assert_eq!(c.missing.len(), 1);
         let st = c.build().unwrap();
         assert!(st.registry.statuses().is_empty());
+    }
+
+    #[test]
+    fn default_answer_timeout_matches_the_edge_timeout_chain() {
+        let c = EdgeConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(c.answer_timeout_s, 240);
+        let st = c.build().unwrap();
+        assert_eq!(st.answer_deadline, Duration::from_secs(240));
+        assert!(st.answer_deadline < Duration::from_secs(300));
+        let c = EdgeConfig::from_lookup(|k| (k == "EDGE_ANSWER_TIMEOUT_S").then(|| "90".into()))
+            .unwrap();
+        assert_eq!(c.answer_timeout_s, 90);
     }
 
     #[test]

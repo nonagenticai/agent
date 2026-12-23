@@ -157,17 +157,19 @@ fn connector_for(
     st.registry.for_binding(c, binding)
 }
 
-/// The default bound on one answer before the customer gets [`TRY_LATER`]: 120 s (`EDGE_ANSWER_TIMEOUT_S` overrides
+/// The default bound on one answer before the customer gets [`TRY_LATER`]: 240 s (`EDGE_ANSWER_TIMEOUT_S` overrides
 /// it in crate::channels::config, at least 1 s). The web-chat timeout chain is ordered
-/// `WEBCHAT_TURN_BUDGET` (90 s) < `RUNTIME_REPLY_WAIT_S` (default 100 s, < `INBOUND_TIMEOUT` 120 s) <= this bound
-/// (120 s); a non-web-chat assistant turn keeps its job `turn_budget_s` (5..=600) or the 1,800 s default.
-pub const DEFAULT_ANSWER_DEADLINE: Duration = Duration::from_secs(120);
+/// `WEBCHAT_TURN_BUDGET` (150 s) < `RUNTIME_REPLY_WAIT_S` (default 180 s) < `INBOUND_TIMEOUT` (240 s) <= this bound
+/// (240 s) < the gateway's 300 s `/api/webchat/` route timeout; a non-web-chat assistant turn keeps its job
+/// `turn_budget_s` (5..=600) or the 1,800 s default.
+pub const DEFAULT_ANSWER_DEADLINE: Duration = Duration::from_secs(240);
 const _: () = assert!(
     crate::runtime::backend::REPLY_WAIT.as_secs()
         < crate::channels::core::INBOUND_TIMEOUT.as_secs()
 );
 const _: () =
     assert!(crate::channels::core::INBOUND_TIMEOUT.as_secs() <= DEFAULT_ANSWER_DEADLINE.as_secs());
+const _: () = assert!(DEFAULT_ANSWER_DEADLINE.as_secs() < 300);
 
 #[derive(Clone)]
 pub struct EdgeState {
@@ -1269,7 +1271,8 @@ mod tests {
         let backend: Arc<dyn InteractionBackend> = Arc::new(crate::interaction::Unconfigured);
         let st = EdgeState::new(Registry::default(), backend);
         assert_eq!(st.answer_deadline, DEFAULT_ANSWER_DEADLINE);
-        assert_eq!(DEFAULT_ANSWER_DEADLINE, Duration::from_secs(120));
+        assert_eq!(DEFAULT_ANSWER_DEADLINE, Duration::from_secs(240));
+        assert!(DEFAULT_ANSWER_DEADLINE < Duration::from_secs(300));
         assert!(
             crate::runtime::assistant::WEBCHAT_TURN_BUDGET < crate::runtime::backend::REPLY_WAIT
         );
