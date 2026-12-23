@@ -27,6 +27,12 @@ struct W {
 async fn world() -> W {
     let e = common::env_with(common::services::with_keys).await;
     let f = design_contract::new_job(&e).await;
+    // These tests exercise the missing-service readiness path: start from an empty registry.
+    sqlx::query("DELETE FROM tenant_service_endpoint WHERE tenant_id = $1")
+        .bind(f.tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let w = W { e, f };
     let st = &w.e.state;
     let mut tx = w.f.job.begin(&st.db).await.unwrap();

@@ -113,6 +113,9 @@ pub async fn new_job_for_on(e: &TestEnv, tenant: Uuid, template: (String, i32)) 
     insert_tenant(&e.owner, tenant, &format!("Contract {tenant}")).await;
     // B7 gate 2 fails closed: the job's tenant runs turns, so it holds a fresh active licence verdict
     super::licence_active(&e.owner, tenant).await;
+    // A cut requires the job's embedding/reranking/chat services to be configured (BYO registry);
+    // fixtures that do not exercise the service registry start with placeholder rows.
+    super::services::seed_strata_services(&e.owner, tenant).await;
     let mut r = req(
         "POST",
         "/api/jobs",

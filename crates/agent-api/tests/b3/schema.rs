@@ -618,6 +618,8 @@ async fn tenant_service_endpoint_and_slot_state_checks_and_isolation() {
     .await
     .unwrap();
     assert_eq!(seen, (0, 0));
+    tx.rollback().await.unwrap();
+    let mut tx = begin_scoped(&e.state.db, other).await.unwrap();
     let sneak = sqlx::query(
         "INSERT INTO tenant_service_endpoint (tenant_id, service, id, updated_by) \
          VALUES ($1, 'llm_small', $2, 'test')",
@@ -628,6 +630,8 @@ async fn tenant_service_endpoint_and_slot_state_checks_and_isolation() {
     .await
     .unwrap_err();
     assert_eq!(sqlstate(&sneak).as_deref(), Some("42501"), "{sneak}");
+    tx.rollback().await.unwrap();
+    let mut tx = begin_scoped(&e.state.db, other).await.unwrap();
     let sneak_state =
         sqlx::query("INSERT INTO tenant_service_slot_state (tenant_id, slot) VALUES ($1, 'embed')")
             .bind(t)
@@ -639,4 +643,5 @@ async fn tenant_service_endpoint_and_slot_state_checks_and_isolation() {
         Some("42501"),
         "{sneak_state}"
     );
+    tx.rollback().await.unwrap();
 }

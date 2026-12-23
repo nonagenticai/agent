@@ -18,6 +18,7 @@ fn in_tenant(mut r: Request<Body>, t: Uuid) -> Request<Body> {
 async fn tenant(e: &common::TestEnv) -> Uuid {
     let t = Uuid::new_v4();
     insert_tenant(&e.owner, t, "Alpha").await;
+    common::services::seed_strata_services(&e.owner, t).await;
     insert_user(&e.owner, "u-admin", t, "tenant_admin").await;
     insert_user(&e.owner, "u-user", t, "tenant_user").await;
     t

@@ -2560,7 +2560,7 @@ async fn model_only_save_racing_token_rotation_records_exact_token_baseline_and_
         "model": "old-model", "dims": 1024, "has_api_key": true
     });
     let old_fpr = slots::remote_fpr(Some(&old_cap));
-    let root = {
+    let _root = {
         let mut g = common::strata_fake::lock(&fake.rag);
         g.tenant_providers.insert(
             tenant,
@@ -2644,6 +2644,12 @@ async fn model_only_save_racing_token_rotation_records_exact_token_baseline_and_
         }
         other => panic!("expected 200 for rotation push, got {other:?}"),
     };
+    // A root created after the rotation follows the rotated tenant registration; it is the root
+    // the later model-only save must pin with the baseline key.
+    let second_root = {
+        let mut g = common::strata_fake::lock(&fake.rag);
+        g.add_store(tenant, None, "router", "kb2")
+    };
 
     // Real model-only save while the token-rotation push is finishing: endpoint v3, key_ref None,
     // token bytes unchanged. Mark the rotation row terminal so this test reaches the key_ref-None
@@ -2717,7 +2723,7 @@ async fn model_only_save_racing_token_rotation_records_exact_token_baseline_and_
     let reqs = fake.rag_requests();
     let pin = reqs[requests_before..]
         .iter()
-        .find(|q| q.method == "PUT" && q.path == format!("/api/stores/{root}/providers"))
+        .find(|q| q.method == "PUT" && q.path == format!("/api/stores/{second_root}/providers"))
         .unwrap_or_else(|| panic!("no pin PUT after rotation baseline: {reqs:?}"));
     assert_eq!(
         pin.body["embed"]["api_key"],
@@ -2755,7 +2761,12 @@ async fn model_only_save_racing_token_rotation_records_exact_token_baseline_and_
     assert_eq!(model_state.3, model_only_ep.token_sealed);
     assert_eq!(model_state.4, model_only_ep.token_aad);
 
-    // A further model-only save still finds a coherent baseline and pins with the same key.
+    // A root created after the model-only push follows that registration; the further model-only
+    // save must pin it with the same baseline key.
+    let third_root = {
+        let mut g = common::strata_fake::lock(&fake.rag);
+        g.add_store(tenant, None, "router", "kb3")
+    };
     save_embedding(&e, &admin, "final-model", "   ").await;
     let final_payload: Value = sqlx::query_scalar(
         "SELECT payload FROM provision_outbox \
@@ -2781,7 +2792,7 @@ async fn model_only_save_racing_token_rotation_records_exact_token_baseline_and_
     let reqs = fake.rag_requests();
     let pin = reqs[requests_before..]
         .iter()
-        .find(|q| q.method == "PUT" && q.path == format!("/api/stores/{root}/providers"))
+        .find(|q| q.method == "PUT" && q.path == format!("/api/stores/{third_root}/providers"))
         .unwrap_or_else(|| panic!("no pin PUT after model-only baseline: {reqs:?}"));
     assert_eq!(pin.body["embed"]["api_key"], json!("new-embed-key"));
     assert_eq!(pin.body["embed"]["model"], json!("model-only-model"));
