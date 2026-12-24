@@ -638,7 +638,7 @@ pub async fn extract(
             Ok(v) => {
                 let v = crate::services::formats::decode_chat_response(&m.api_format, v);
                 let message_id = draft.and_then(|d| d.message_id.as_deref()).unwrap_or("");
-                Ok(read_answer(&v, &mut usage, max_tokens, message_id).0)
+                Ok(read_answer(&v, &mut usage, MAX_TOKENS, message_id).0)
             }
         },
     };

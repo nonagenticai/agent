@@ -1898,7 +1898,7 @@ pub async fn probe_with_draft(
             None,
             None,
             None,
-            Some(refusal.code().to_string()),
+            Some(refusal.code()),
         ));
     }
     if draft.spec.strata_standard_dependency

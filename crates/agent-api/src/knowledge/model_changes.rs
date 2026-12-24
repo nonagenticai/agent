@@ -1446,7 +1446,7 @@ mod tests {
             Some("https://provider.example/v1"),
             Some("e-1"),
         );
-        let (slot, base_url, model) = binding_fields(&public).await.unwrap();
+        let (slot, base_url, model, _) = binding_fields(&public).await.unwrap();
         assert_eq!(slot, Slot::Embed);
         assert_eq!((base_url, model), ("https://provider.example/v1", "e-1"));
         let docling = endpoint("docling", Some("https://provider.example/v1"), Some("m"));
@@ -1470,7 +1470,7 @@ mod tests {
             );
         }
         let ok = endpoint("llm_medium", Some("https://provider.example/v1"), Some("m"));
-        let (slot, base_url, model) = binding_fields(&ok).await.unwrap();
+        let (slot, base_url, model, _) = binding_fields(&ok).await.unwrap();
         assert_eq!(slot, Slot::Chat);
         assert_eq!((base_url, model), ("https://provider.example/v1", "m"));
     }

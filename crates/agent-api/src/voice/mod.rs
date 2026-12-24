@@ -408,7 +408,7 @@ pub async fn provider_clients(
 
 /// A client for one resolved speech provider (`None`: not usable as one — see [`provider_clients`]).
 async fn provider_client(
-    st: &AppState,
+    _st: &AppState,
     _tenant: Uuid,
     r: &ResolvedLlm,
     stage: Stage,
@@ -416,12 +416,7 @@ async fn provider_client(
     let Some(key) = r.key.as_ref() else {
         return Ok(None);
     };
-    let timeout_s = st
-        .cfg
-        .voice
-        .as_ref()
-        .map_or(PROVIDER_TIMEOUT_S, |v| v.timeout_s);
-    let timeout = Duration::from_secs(timeout_s);
+    let timeout = Duration::from_secs(PROVIDER_TIMEOUT_S);
     let base = r.base_url.trim_end_matches('/').to_string();
     let (http, _url) = match crate::services::pinned_client(&base, timeout).await {
         Ok((http, url)) => (http, url),

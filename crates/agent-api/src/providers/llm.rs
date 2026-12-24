@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::config::InternalProvidersConfig;
 use crate::crypto::keyring::Keyring;
 use crate::design::{DesignOf, JobRef, Registry};
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use crate::state::AppState;
 use crate::tenants::app_licence::App;
 
