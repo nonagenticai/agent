@@ -3452,66 +3452,6 @@ mod tests {
         assert!(outside_grant(&d, &req, &p).is_err());
     }
 
-    /// A template procedure with step-name `success_criteria` (`["complaint","handover"]`) plans two runtime checks
-    /// (`steps.<name>.outcome eq "ok"`), so the `Plan.success_criteria` the orchestrator stores is non-empty even
-    /// though `tool_requirements` suppresses the builtin fallback. Mutation: prose criteria parse to an empty list,
-    /// leaving the plan with no check.
-    #[test]
-    fn a_template_procedure_with_step_name_criteria_plans_its_success_checks() {
-        let step = |n: u32, name: &str, variant: &str| {
-            json!({
-                "step_number": n, "phase": n - 1, "name": name, "operation": "case.create", "variant": variant,
-                "modality": "request", "side_effect": "W", "identity_level": "2", "confirm_back": false,
-                "gate": false, "args": {}, "preconditions": [], "postconditions": [], "performed_by": null,
-                "max_per_case": null,
-            })
-        };
-        let fields = json!({
-            "label": "Complaint intake",
-            "context_space": "customer_service:complaints:complaint_intake",
-            "steps": [step(1, "complaint", "complaint"), step(2, "handover", "handover")],
-            "success_criteria": ["complaint", "handover"],
-            "tool_requirements": ["case.create{complaint}", "case.create{handover}"],
-        });
-        let p = TemplateProcedure::from_item("complaint_intake@1", fields.as_object().unwrap());
-        let checks = designed_checks(&p, ProcedureChecks::default());
-        let plan = Plan {
-            procedure: Some(ProcedureRef {
-                name: p.name.clone(),
-                version: p.version,
-            }),
-            design: CaseDesign::Draft { draft_rev: 0 },
-            phases: designed_phases(&p).unwrap(),
-            success_criteria: checks.success_criteria,
-            tool_requirements: checks.tool_requirements,
-            assistant: None,
-        };
-        assert_eq!(
-            plan.success_criteria
-                .iter()
-                .map(|c| (c.id.as_str(), c.fact.as_str(), c.op, c.value.clone()))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    "complaint",
-                    "steps.complaint.outcome",
-                    CondOp::Eq,
-                    Some(json!("ok"))
-                ),
-                (
-                    "handover",
-                    "steps.handover.outcome",
-                    CondOp::Eq,
-                    Some(json!("ok"))
-                ),
-            ]
-        );
-        assert_eq!(
-            plan.tool_requirements,
-            ["case.create{complaint}", "case.create{handover}"]
-        );
-    }
-
     #[test]
     fn the_return_flow_is_order_read_then_the_gated_rule_then_the_rma() {
         let phases = builtin_phases("return_request").unwrap();

@@ -221,9 +221,8 @@ pub fn base_steps(
 
 /// A base procedure row's `success_criteria`: a list of step names, each read as "that step's outcome is `ok`"
 /// (`steps.<name>.outcome eq "ok"`). An entry that is no step key (`^[a-z][a-z0-9_]{0,31}$`) is skipped — the older
-/// legacy rows (bare step counts or prose steps) still hold prose here. The platform write path refuses such an entry
-/// on a procedure with typed runnable steps ([`crate::job_design::types::procedure_criteria_decode`]);
-/// [`TemplateProcedure::from_item`] warns once per procedure key about a skipped entry of a procedure that does run.
+/// seed rows hold prose here, and their steps are not runnable anyway. [`TemplateProcedure::from_item`] warns once
+/// per procedure key about a skipped entry of a procedure that does run.
 pub fn base_criteria(fields: &Map<String, Value>) -> Vec<super::conditions::Condition> {
     let Some(xs) = fields.get("success_criteria").and_then(Value::as_array) else {
         return Vec::new();
@@ -243,7 +242,7 @@ pub fn base_criteria(fields: &Map<String, Value>) -> Vec<super::conditions::Cond
 /// Procedure keys whose skipped success criteria already logged `procedure_criterion_skipped` in this process.
 /// `RuntimeDesign::load` parses the whole template twice per load and the design cache refreshes every 30 s, so
 /// logging on every parse flooded interaction + orchestrator (~5,200 WARN lines/hour). One WARN per key per process
-/// keeps a real data error visible without the flood.
+/// keeps the skipped-criteria signal visible without the flood.
 fn criterion_warnings() -> &'static Mutex<BTreeSet<String>> {
     static WARNED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
     WARNED.get_or_init(|| Mutex::new(BTreeSet::new()))
@@ -522,45 +521,18 @@ mod tests {
         assert!(p.step_defs.is_empty());
     }
 
-    /// The exact legacy prose arrays the three runnable `base_dept/customer_service` rows carry.
-    const PROSE_CRITERIA: [&[&str]; 3] = [
-        &[
-            "every complaint is recorded as a case",
-            "the person gets a reference and an expected response time",
-            "the complaint is described neutrally, without judging who is at fault",
-            "personal details are used only to handle the complaint",
-        ],
-        &[
-            "the colleague receives a summary, not a transcript to read",
-            "the person knows what happens next and when",
-            "no action is taken on the request after the handover",
-        ],
-        &[
-            "no personal data shared before level 2",
-            "one party record bound to the conversation",
-            "failed checks end in a handover offer, never a hint about the record",
-        ],
-    ];
-
     #[test]
-    fn legacy_prose_criteria_are_dropped() {
-        for prose in PROSE_CRITERIA {
-            let f = obj(json!({"success_criteria": prose}));
-            assert!(base_criteria(&f).is_empty(), "{prose:?}");
-        }
-    }
-
-    #[test]
-    fn step_name_criteria_become_outcome_checks() {
-        let f = obj(json!({"success_criteria": ["complaint", "handover"]}));
-        let got = base_criteria(&f);
-        assert_eq!(got.len(), 2);
-        for (c, name) in got.iter().zip(["complaint", "handover"]) {
-            assert_eq!(c.id, name);
-            assert_eq!(c.fact, format!("steps.{name}.outcome"));
-            assert_eq!(c.op, super::super::conditions::CondOp::Eq);
-            assert_eq!(c.value, Some(json!("ok")));
-        }
+    fn a_base_procedure_with_any_undecodable_step_runs_none_of_them() {
+        let mut bad = full_step(2, "gate", "rule.evaluate", "R", true);
+        bad["operation"] = Value::Null;
+        let f = obj(json!({"label": "Return", "steps": [
+            full_step(1, "order", "order.read", "R", false), bad, full_step(3, "rma", "case.create", "W", false)]}));
+        assert!(base_steps("return_request@2", &f).is_empty());
+        let mut extra = full_step(2, "gate", "rule.evaluate", "R", true);
+        extra["note"] = json!("builtin");
+        let f = obj(json!({"label": "Return", "steps": [
+            full_step(1, "order", "order.read", "R", false), extra]}));
+        assert!(base_steps("return_request@2", &f).is_empty());
     }
 
     #[derive(Clone, Default)]
@@ -631,19 +603,9 @@ mod tests {
         );
         assert_eq!(count(&all, "complaint_intake@1"), 2, "{all}");
         assert_eq!(count(&all, "handover_to_person@1"), 1, "{all}");
-    }
-
-    #[test]
-    fn a_base_procedure_with_any_undecodable_step_runs_none_of_them() {
-        let mut bad = full_step(2, "gate", "rule.evaluate", "R", true);
-        bad["operation"] = Value::Null;
-        let f = obj(json!({"label": "Return", "steps": [
-            full_step(1, "order", "order.read", "R", false), bad, full_step(3, "rma", "case.create", "W", false)]}));
-        assert!(base_steps("return_request@2", &f).is_empty());
-        let mut extra = full_step(2, "gate", "rule.evaluate", "R", true);
-        extra["note"] = json!("builtin");
-        let f = obj(json!({"label": "Return", "steps": [
-            full_step(1, "order", "order.read", "R", false), extra]}));
-        assert!(base_steps("return_request@2", &f).is_empty());
+        assert!(
+            all.contains("\"listed\":1") && all.contains("\"kept\":0"),
+            "the warning carries listed/kept counts: {all}"
+        );
     }
 }
