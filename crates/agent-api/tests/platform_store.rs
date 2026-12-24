@@ -698,13 +698,14 @@ async fn typed_procedure_criteria_must_name_its_steps() {
         matches!(&bad, Err(e) if e.code() == "invalid_row"),
         "{bad:?}"
     );
-    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+    let errors = extra(bad);
+    assert_eq!(errors["errors"][0]["field"], "success_criteria");
     assert!(
-        extra(bad)["errors"][0]["message"]
+        errors["errors"][0]["message"]
             .as_str()
             .unwrap()
             .contains("every complaint"),
-        "{bad:?}"
+        "{errors:?}"
     );
 
     // a patch carrying the same typed steps and prose criteria is refused the same way
