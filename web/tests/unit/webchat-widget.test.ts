@@ -831,3 +831,133 @@ describe('webchat widget retry_after_s hints', () => {
 		w.dom.window.close();
 	});
 });
+
+describe('webchat widget core SSE answers', () => {
+	it('persists conversation_id and token from the core SSE done frame and sends them on the next message', async () => {
+		const firstStream = [
+			': connected',
+			'event: delta\ndata: {"text":"Hello "}',
+			'event: delta\ndata: {"text":"streaming answer"}',
+			`event: done\ndata: ${JSON.stringify({
+				status: 'answered',
+				conversation_id: CONV,
+				token: 'conv-token',
+			})}`,
+			'',
+		].join('\n\n');
+		const secondStream = [
+			': connected',
+			`event: delta\ndata: ${JSON.stringify({ text: 'How did we do?' })}`,
+			`event: done\ndata: ${JSON.stringify({
+				status: 'answered',
+				kind: 'csat_request',
+				conversation_id: CONV,
+				token: 'conv-token',
+			})}`,
+			'',
+		].join('\n\n');
+		let messagePosts = 0;
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: true });
+				}
+				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') {
+					messagePosts += 1;
+					return sseRes(messagePosts === 1 ? firstStream : secondStream);
+				}
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'hello there';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		const messageCalls = () =>
+			w.rec.calls.filter((c) => c.url.endsWith('/api/webchat/messages') && c.method === 'POST');
+		expect(messageCalls()).toHaveLength(1);
+		expect(w.list().textContent).toContain('Hello streaming answer');
+		expect(readStored(w.win).conv).toBe(CONV);
+		expect(readStored(w.win).token).toBe('conv-token');
+		expect(messageCalls()[0]?.body.conversation_id).toBeUndefined();
+		expect(messageCalls()[0]?.body.token).toBeUndefined();
+		// the next message presents the conversation id and token the done frame carried
+		w.input().value = 'rate it';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(messageCalls()).toHaveLength(2);
+		expect(messageCalls()[1]?.body.conversation_id).toBe(CONV);
+		expect(messageCalls()[1]?.body.token).toBe('conv-token');
+		expect(w.list().textContent).toContain('How did we do?');
+		const stored = readStored(w.win);
+		expect(stored.messages.at(-1)).toMatchObject({
+			role: 'assistant',
+			text: 'How did we do?',
+			csat: true,
+		});
+		w.dom.window.close();
+	});
+
+	it('applies retry_after_s from a core SSE error frame', async () => {
+		const sse = [
+			': connected',
+			`event: error\ndata: ${JSON.stringify({ code: 'rate_limited', retry_after_s: 2 })}`,
+			'',
+		].join('\n\n');
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages')) return sseRes(sse);
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'draw a fox';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(w.status().textContent).toContain('2 seconds');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(true);
+		w.dom.window.close();
+	});
+
+	it('maps an HTTP 524 from the proxy to the timeout message and keeps the message for retry', async () => {
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages')) {
+					return {
+						status: 524,
+						ok: false,
+						headers: headers({ 'content-type': 'text/plain' }),
+						json: async () => {
+							throw new Error('not json');
+						},
+						text: async () => 'error code: 524',
+						body: null,
+					};
+				}
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'a slow question';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(w.status().textContent).toContain('That took too long');
+		expect(readStored(w.win).pending).toMatchObject({ text: 'a slow question' });
+		w.dom.window.close();
+	});
+});
