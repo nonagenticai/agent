@@ -97,7 +97,7 @@ async fn services_api_is_write_only_for_tokens_and_guards_destinations() {
     // Role guard uses the contract error shape.
     let (s, b) = common::send(&e.app, common::get("/api/services", Some(&observer))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-    assert_eq!(b["code"], "forbidden", "{b}");
+    assert_eq!(b["type"], "forbidden", "{b}");
 
     // A first save with a token succeeds; no response ever carries the token.
     let (s, b) = call(
@@ -206,7 +206,7 @@ async fn services_api_is_write_only_for_tokens_and_guards_destinations() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    assert_eq!(b["code"], "clear_token_conflict", "{b}");
+    assert_eq!(b["type"], "clear_token_conflict", "{b}");
     let (s, b) = call(
         &e,
         "PUT",
@@ -238,8 +238,8 @@ async fn services_api_is_write_only_for_tokens_and_guards_destinations() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    assert_eq!(b["code"], "destination_not_allowed", "{b}");
-    assert_eq!(b["fields"][0]["field"], "destination_url", "{b}");
+    assert_eq!(b["type"], "destination_not_allowed", "{b}");
+    assert_eq!(b["errors"][0]["field"], "destination_url", "{b}");
 
     // The probe accepts a draft destination/token, reports destination_not_allowed for loopback,
     // and never echoes the draft token or persists it.
@@ -337,7 +337,7 @@ async fn services_api_is_write_only_for_tokens_and_guards_destinations() {
     ] {
         let (s, b) = call(&e, "PUT", uri, &admin, body).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {b}");
-        assert_eq!(b["code"], want, "{uri}: {b}");
+        assert_eq!(b["type"], want, "{uri}: {b}");
     }
 
     // Runtime resolution reads the tenant service row: Use::Qualify -> llm_small and opens the token.
@@ -1663,8 +1663,8 @@ async fn optional_fields_are_enforced_and_cleared_required_token_is_typed() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    assert_eq!(b["code"], "invalid_field", "{b}");
-    assert_eq!(b["fields"][0]["field"], "provider", "{b}");
+    assert_eq!(b["type"], "invalid_field", "{b}");
+    assert_eq!(b["errors"][0]["field"], "provider", "{b}");
     let (s, b) = call(
         &e,
         "POST",
@@ -1674,7 +1674,7 @@ async fn optional_fields_are_enforced_and_cleared_required_token_is_typed() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    assert_eq!(b["code"], "invalid_field", "{b}");
+    assert_eq!(b["type"], "invalid_field", "{b}");
 
     // clear_token keeps its contract behavior (deletes the token) on a required-token service;
     // runtime resolution then answers the typed token_required instead of "provider missing".
@@ -1920,7 +1920,7 @@ async fn strata_token_only_put_clears_url() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    assert_eq!(b["code"], "missing_required_field", "{b}");
+    assert_eq!(b["type"], "missing_required_field", "{b}");
     let (s, b) = common::send(
         &e.app,
         common::get("/api/services/strata_rag", Some(&admin)),
@@ -2153,6 +2153,7 @@ async fn embed_pin_uses_pushed_key_baseline_across_token_rotation_and_keeps_it_w
         key_ref: Some(ep_id),
         version: 1,
         release: None,
+        dims: None,
     };
     let row = make_row(new_entry.clone());
     let sent = ConnectionsPut.send(&e.state, &row).await;

@@ -20,7 +20,7 @@
 //! `interaction` process serves the scope (its heartbeat's `serving` map, crate::runtime::heartbeat; `REDIS_URL`
 //! set); a heartbeat read that fails counts as not served. A customer message for a job with no live release is 409
 //! `job_not_live` ([`job_live`]); one for a live job whose scope is not served is 503 `unavailable` — never a generic
-//! model reply (`AppState.interaction`, the platform passthrough, answers only the staff playground).
+//! model reply (`AppState.interaction` answers only the staff playground).
 //! [`runtime_stream`] is the interaction API's runtime path (API clients, MCP, voice, email relay, async webhooks:
 //! crate::interaction::respond): it creates the request's conversation first ([`conversation_channel`]: `api`, or
 //! `email` / `voice` from those connectors' own `ConversationRef`; the ref = that id, else the request id, so a

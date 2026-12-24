@@ -2122,19 +2122,6 @@ impl<P: ProcedureSource> Orchestrator<P> {
                 tracing::warn!(case_id = %req.case_id, code, "assistant: the qualify binding cannot serve");
                 None
             }
-            // no inference-router licence for the tenant yet (fail closed): the assistant is unavailable, a person
-            // takes the case
-            Err(e) if e.code() == crate::providers::llm::INFERENCE_NOT_PROVISIONED_CODE => {
-                tracing::warn!(case_id = %req.case_id, "assistant: llm_inference_not_provisioned");
-                return self
-                    .hand_over(
-                        req,
-                        plan,
-                        assistant::LLM_UNAVAILABLE,
-                        "the tenant's language model access is not provisioned",
-                    )
-                    .await;
-            }
             Err(e) => return Err(e.into()),
         };
         let model = match resolved {

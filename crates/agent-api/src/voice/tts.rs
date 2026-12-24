@@ -3,7 +3,7 @@
 //! - `w2v`: `POST {tts_url}/api/tts/synthesize` with JSON `{text, provider: "kokoro", voice, output_format: "wav"}`.
 //! - `openai_compatible`: `POST {tts_url}/audio/speech` with JSON `{model, input, voice, response_format: "wav"}`.
 //!
-//! The answer is the WAV bytes. `Authorization: Bearer {VOICE_TOKEN}`. Counted as upstream `tts` / `synthesize`
+//! The answer is the WAV bytes. `Authorization: Bearer {token}`. Counted as upstream `tts` / `synthesize`
 //! (crate::observability::upstream_http). Only statuses are logged.
 use serde_json::json;
 
@@ -13,10 +13,11 @@ use crate::config::SpeechProviderKind;
 /// The TTS provider a w2v gateway is asked for.
 pub const W2V_PROVIDER: &str = "kokoro";
 
-/// The URL and JSON body of a synthesis call: `voice` when the turn names one, else the configured default.
+/// The URL and JSON body of a synthesis call: `voice` when the turn names one, else the configured default;
+/// `language` is sent when `tts.settings.language` was configured.
 pub fn request(c: &VoiceClient, text: &str, voice: Option<&str>) -> (String, serde_json::Value) {
     let voice = voice.unwrap_or(c.tts_voice.as_str());
-    match c.kind {
+    let (url, mut body) = match c.kind {
         SpeechProviderKind::W2v => (
             {
                 let path = c
@@ -47,7 +48,11 @@ pub fn request(c: &VoiceClient, text: &str, voice: Option<&str>) -> (String, ser
                 "response_format": "wav",
             }),
         ),
+    };
+    if let Some(language) = &c.tts_language {
+        body["language"] = json!(language);
     }
+    (url, body)
 }
 
 /// WAV bytes of `text`.
@@ -88,21 +93,24 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::config::VoiceConfig;
 
     fn client(kind: SpeechProviderKind, tts: &str) -> VoiceClient {
-        VoiceClient::from_config(&VoiceConfig {
+        VoiceClient {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap(),
             kind,
             asr_url: "http://unused".into(),
             tts_url: tts.into(),
+            asr_path: None,
+            tts_path: None,
             token: "voice-tok".into(),
             asr_model: "whisper-1".into(),
             tts_model: "tts-hd".into(),
             tts_voice: "af_heart".into(),
-            timeout_s: 10,
-            platform_tenants: Vec::new(),
-        })
-        .unwrap()
+            tts_language: None,
+        }
     }
 
     #[derive(Default)]

@@ -1,13 +1,11 @@
 <script lang="ts">
-	// T7 model card: which models strata_rag searches with for THIS tenant (D70). Nothing is platform-fixed: the
-	// embedding and rerank models are the provider + model bound to the tenant's embed / rerank slots, else the
-	// platform's models strata serves it (the internal tenant binds mlx_api). Read here; changed on Services for
-	// the embedding / reranker model services.
+	// T7 model card: which models strata_rag searches with for THIS tenant. The embedding and rerank models are the
+	// provider + model bound to the tenant's embed / rerank slots, else the platform's models strata serves it. Read
+	// here; changed on Services for the embedding / reranker model services.
 	import { onMount } from 'svelte';
 	import { api } from '$lib/app.svelte';
 	import { Resource } from '$lib/load.svelte';
 	import type { ModelBinding, RetrievalModels } from '$lib/api/types/retrieval';
-	import { gpuKindLabel } from '$lib/api/types/tenant';
 	import Card from '$lib/ui/Card.svelte';
 	import KeyValues from '$lib/ui/KeyValues.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
@@ -15,17 +13,20 @@
 	const models = new Resource<RetrievalModels>(() => api().retrievalModels());
 	onMount(() => void models.refresh());
 
+	const KIND_LABEL: Record<string, string> = {
+		openai_compatible: 'OpenAI-compatible',
+		voyage: 'Voyage AI',
+		cohere: 'Cohere',
+		mistral_ocr: 'Mistral OCR',
+		azure_document_intelligence: 'Azure Document Intelligence',
+	};
+	const kindLabel = (kind: string | null): string => (kind ? (KIND_LABEL[kind] ?? kind) : '');
+
 	/** "mistral-embed · OpenAI-compatible · EU (Paris)", or why the slot does nothing. */
 	const bound = (b: ModelBinding, extra: string | null): string =>
 		!b.configured || !b.model
 			? `Not bound: searches that need the ${b.slot} slot fail`
-			: [
-					b.model,
-					gpuKindLabel(b.kind ?? ''),
-					extra,
-					b.region,
-					b.platform && !b.internal ? 'platform model' : null,
-				]
+			: [b.model, kindLabel(b.kind), extra, b.region, b.platform ? 'platform model' : null]
 					.filter(Boolean)
 					.join(' · ');
 </script>
@@ -52,9 +53,7 @@
 			/>
 		</div>
 		<p class="note" data-testid="t7-models-note">
-			{#if m.embedding.internal}
-				nonagentic's own tenant: search runs on mlx_api (its LLM on the pgx vLLM).
-			{:else if m.embedding.platform}
+			{#if m.embedding.platform}
 				The platform's search models, under your licence; bind your own on Services to replace them.
 			{:else}
 				Your own providers, with your tokens.

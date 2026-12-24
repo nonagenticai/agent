@@ -205,10 +205,11 @@ export function strataNote(source: ServiceSource): string {
 	return 'Optional override: set a destination URL or token.';
 }
 
-/** `ApiError` (with any contract `fields`) as one line for the row. */
+/** `ApiError` (with any contract field `errors`) as one line for the row. */
 export function errorText(e: unknown): string {
 	if (e instanceof ApiError) {
-		const fields = Array.isArray(e.details.fields) ? (e.details.fields as Partial<ServiceErrorField>[]) : [];
+		const raw = e.details.errors ?? e.details.fields;
+		const fields = Array.isArray(raw) ? (raw as Partial<ServiceErrorField>[]) : [];
 		const parts = fields
 			.filter((f) => f && typeof f.field === 'string')
 			.map((f) => `${f.field}: ${f.code ?? 'invalid'}${f.detail ? ` — ${f.detail}` : ''}`);

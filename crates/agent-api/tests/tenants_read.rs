@@ -566,7 +566,6 @@ async fn footprint_history_filters_lifecycle_actions() {
     let slots = body["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 6, "the six carrier slots are listed");
     assert!(slots.iter().all(|s| s["configured"] == false), "{slots:?}");
-    assert_eq!(body["llm_providers"], json!([]));
     assert_eq!(body["bundle"]["key"], "agent");
     assert_eq!(
         body["bundle"]["apps"],
@@ -862,16 +861,10 @@ async fn portfolio_and_footprint_use_live_read_models() {
     assert_eq!(embed["model"], "bge-m3", "{embed}");
     assert_eq!(embed["version"], 1, "{embed}");
     assert_eq!(embed["drift"], false, "{embed}");
-    let providers = fp["llm_providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 2, "{fp}");
-    let llm = providers
-        .iter()
-        .find(|p| p["service"] == "llm_small")
-        .unwrap_or_else(|| panic!("no llm_small provider: {fp}"));
-    assert_eq!(llm["name"], "My LLM");
-    assert_eq!(llm["token_mode"], "tenant_key");
-    assert_eq!(llm["token_present"], true);
-    assert_eq!(llm["test_ok"], Value::Null);
+    assert!(
+        !fp.as_object().unwrap().keys().any(|k| k.starts_with("llm")),
+        "{fp}"
+    );
     assert_eq!(fp["bundle"]["key"], "agent");
     assert_eq!(
         fp["bundle"]["apps"],

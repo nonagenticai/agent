@@ -128,8 +128,32 @@ export function errorOf(status: number, value: unknown): ApiError {
 		obj?.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
 			? (obj.error as Record<string, unknown>)
 			: null;
-	// Most routes wrap the error object as `{error: {code, message, …}}`; the tenant-services
-	// contract returns it at the top level as `{code, message, fields?}`.
+	// RFC 9457 problem details (`application/problem+json`), the `/api/services*` error shape:
+	// `{type, title, status, detail, errors?}`. `type` carries the contract code, `detail` the message
+	// and `errors` the field errors.
+	if (
+		obj &&
+		typeof obj.type === 'string' &&
+		typeof obj.code !== 'string' &&
+		(obj.detail !== undefined || obj.title !== undefined || typeof obj.status === 'number')
+	) {
+		const code = obj.type;
+		const message =
+			typeof obj.detail === 'string'
+				? obj.detail
+				: typeof obj.title === 'string'
+					? obj.title
+					: `Request failed (${status})`;
+		const details: Record<string, unknown> = { ...obj };
+		delete details.type;
+		delete details.detail;
+		delete details.title;
+		delete details.status;
+		if (isLicenceRefusal(status, code, details)) return new LicenceError(code, message, details, status);
+		return new ApiError(status, code, message, details);
+	}
+	// Most other routes wrap the error object as `{error: {code, message, …}}`; legacy tenant-services
+	// fixtures returned it at the top level as `{code, message, fields?}`.
 	const err = nested && typeof nested.code === 'string' ? nested : obj;
 	const code = err?.code;
 	if (typeof code === 'string') {

@@ -6,8 +6,7 @@
 //! - [`backend`]: the [`InteractionBackend`] trait (B4's runtime implements it; `answer` = the sync answer with the
 //!   grounding the backend reports), [`collect`] (sync = drain the stream) and [`Unconfigured`] (409
 //!   `provider_not_configured`).
-//! - [`llm`]: [`LlmPassthrough`], the platform backend (an OpenAI-compatible chat-completions stream), serving only
-//!   the owner test tenants in `INTERACTION_LLM_TENANTS` (D102).
+//! - [`llm`]: [`LlmPassthrough`], the OpenAI-compatible chat-completions stream for a job's own `qualify` service.
 //! - [`respond`] (D109, KH T6, A4): the ONE dispatch every caller uses. A request with a party of any role (an API
 //!   key, a connector's customer, a body `party`) is a B4 runtime turn
 //!   (crate::runtime::backend::runtime_stream: its conversation created first, then `turn::accept_message`;
@@ -17,11 +16,10 @@
 //!   a request without a party — the
 //!   staff draft playground: a job member calling without a party — goes to `AppState.interaction`. No caller path
 //!   reaches [`LlmPassthrough`].
-//! - [`ProviderBackend`] (B3 T4d, D101/D102): `AppState.interaction`, the staff playground's backend. The platform
-//!   passthrough is tried first for its allow-listed tenants; every other tenant is answered by the provider its
-//!   job's LIVE design binds to the `qualify` use (the provider B4's runner uses; crate::providers::llm::resolve),
-//!   streamed OpenAI-compatible through a client pinned to that provider's host (crate::netguard). Unbound, keyless
-//!   or gone: 409 `provider_not_configured`.
+//! - [`ProviderBackend`] (B3 T4d, D101/D102): `AppState.interaction`, the staff playground's backend. A tenant is
+//!   answered by the provider its job's LIVE design binds to the `qualify` use (the provider B4's runner uses;
+//!   crate::providers::llm::resolve), streamed OpenAI-compatible through a client pinned to that provider's host
+//!   (crate::netguard). Unbound, keyless or gone: 409 `provider_not_configured`.
 //! - [`shapes`]: the wire shapes (native, OpenAI Responses, OpenAI chat-completions) as pure translations.
 //! - [`routes`]: `POST /api/jobs/{job}/{interactions,responses,chat/completions}`.
 //!
@@ -29,7 +27,7 @@
 //! [`Scope`], call [`InteractionRequest::validate`], then [`respond`]`(state, req)` and read the stream (or
 //! [`collect`] it). Never `state.interaction` directly: that skips the runtime dispatch.
 //!
-//! Platform-hosted backends are allow-listed test-tenant stand-ins (D102); tenants bring their own providers (B3).
+//! Every tenant brings its own providers through `tenant_service_endpoint` (B3).
 //!
 //! Customer text is data: never in a log line, an audit detail or a metric label.
 use std::collections::HashSet;
@@ -92,7 +90,7 @@ pub fn respond(
     }
 }
 
-/// The bound on one whole provider call (streamed body included) when `INTERACTION_LLM_TIMEOUT_S` is not configured.
+/// The bound on one whole provider call (streamed body included).
 pub const PROVIDER_TIMEOUT_S: u64 = 120;
 
 /// What [`ProviderBackend`] reads a job's provider with (the parts of `AppState` it needs; it lives inside it).
@@ -104,17 +102,15 @@ pub struct ProviderDeps {
     pub policy: Policy,
 }
 
-/// The backend the config names: a [`ProviderBackend`], with the platform [`LlmPassthrough`] tried first when
-/// `INTERACTION_LLM_URL` and `INTERACTION_LLM_TOKEN` are set (the missing names are logged, never a value).
+/// The backend the config names: a [`ProviderBackend`] over each job's own `qualify` service (BYO only).
 pub fn from_config(
     cfg: &Config,
     deps: ProviderDeps,
 ) -> anyhow::Result<Arc<dyn InteractionBackend>> {
-    // BYO only: the old INTERACTION_LLM_* platform passthrough is not a fallback for any tenant.
     Ok(Arc::new(ProviderBackend::new(cfg, deps, None)))
 }
 
-/// B3 T4d (D101/D102): the platform passthrough for its allow-listed tenants, else the job's own `qualify` provider.
+/// B3 T4d (D101/D102): the job's own `qualify` provider.
 pub struct ProviderBackend {
     platform: Option<LlmPassthrough>,
     inner: Arc<Inner>,
@@ -126,17 +122,13 @@ struct Inner {
 }
 
 impl ProviderBackend {
-    /// `platform`: the passthrough tried first for the tenants on its list (`INTERACTION_LLM_TENANTS`).
-    pub fn new(cfg: &Config, deps: ProviderDeps, platform: Option<LlmPassthrough>) -> Self {
-        let timeout_s = cfg
-            .interaction_llm
-            .as_ref()
-            .map_or(PROVIDER_TIMEOUT_S, |c| c.timeout_s);
+    /// `platform`: a test-only passthrough seam; production always passes `None`.
+    pub fn new(_cfg: &Config, deps: ProviderDeps, platform: Option<LlmPassthrough>) -> Self {
         Self {
             platform,
             inner: Arc::new(Inner {
                 deps,
-                timeout: Duration::from_secs(timeout_s),
+                timeout: Duration::from_secs(PROVIDER_TIMEOUT_S),
             }),
         }
     }
@@ -314,6 +306,7 @@ mod tests {
             funding: "tenant_byo",
             key: Some(crate::providers::llm::LlmKey::for_test("sk-byo-key")),
             voice: None,
+            language: None,
             effective_tenant: None,
             actor: None,
             tenant_licence: None,

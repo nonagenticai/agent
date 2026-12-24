@@ -75,9 +75,10 @@ async fn extract_names_the_tenant_to_the_platform_model_and_never_to_a_tenant_pr
     let tenant = Uuid::new_v4();
     assert_ne!(tenant, Uuid::nil());
 
-    let internal = model_at(&url, INTERNAL_PROVIDER, "local_gpu", Some(tenant));
+    let platform = Uuid::new_v4().to_string();
+    let internal = model_at(&url, &platform, "local_gpu", Some(tenant));
     let usage = call(&internal).await;
-    assert_eq!(usage.provider_id, INTERNAL_PROVIDER);
+    assert_eq!(usage.provider_id, platform);
 
     let byo = model_at(&url, &Uuid::new_v4().to_string(), "tenant_byo", None);
     let usage = call(&byo).await;
@@ -134,6 +135,7 @@ async fn model_builds_a_keyed_byo_service_model_without_router_identity() {
         funding: "tenant_byo",
         key: Some(crate::providers::llm::LlmKey::for_test("sk-byo-test")),
         voice: None,
+        language: None,
         effective_tenant: None,
         actor: None,
         tenant_licence: None,

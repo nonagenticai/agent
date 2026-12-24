@@ -47,11 +47,12 @@
     },
     "dto": {
       "ServiceError": {
+        "content_type": "application/problem+json",
         "fields": {
-          "code": {
+          "detail": {
             "type": "string"
           },
-          "fields": {
+          "errors": {
             "items": {
               "code": "string",
               "detail": "string",
@@ -60,7 +61,23 @@
             "optional": true,
             "type": "array"
           },
-          "message": {
+          "instance": {
+            "nullable": true,
+            "optional": true,
+            "type": "string"
+          },
+          "request_id": {
+            "nullable": true,
+            "optional": true,
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
             "type": "string"
           }
         }

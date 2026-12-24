@@ -86,9 +86,12 @@ Probe `source` adds `draft` when a draft was used. Probe states: `reachable` (2x
 `unauthorized` (401/403), `unexpected_status` (other status, including unfollowed 3xx),
 `unreachable` (DNS/connect/TLS/timeout), `destination_not_allowed` (policy refusal), `unconfigured`.
 
-Errors use `{"code":"...","message":"...","fields":[{"field":"...","code":"...","detail":"..."}]}`
-(`fields` optional). Codes: `unknown_service`, `missing_required_field`, `token_required`,
-`invalid_field`, `invalid_format`, `unknown_setting`, `invalid_setting`, `clear_token_conflict`,
+Errors are RFC 9457 problem details with content type `application/problem+json`:
+`{"type":"<code>","title":"<HTTP status reason>","status":422,"detail":"<message>","errors":[{"field":"...","code":"...","detail":"..."}]}`.
+`type` carries the contract code below, `detail` the human message, and `errors[].code` the field
+code; `errors`, `instance` and `request_id` are optional (`instance`/`request_id` may be null).
+Codes: `unknown_service`, `missing_required_field`, `token_required`, `invalid_field`,
+`invalid_format`, `unknown_setting`, `invalid_setting`, `clear_token_conflict`,
 `destination_not_allowed`, `unconfigured` (503 on invocation), `forbidden`.
 
 ## Token semantics
@@ -147,5 +150,5 @@ and pins in all three repos together.
 
 | File | SHA-256 |
 |---|---|
-| `catalogue.json` | `7092654efa5c4958c2583c9b28ea497d14357dab60287c9aa5ef993cbdc071cb` |
+| `catalogue.json` | `55917435d05f837bea30ecc2d882777dba11350bf2733b7aaddc6b71e1575d61` |
 | `destination-policy.json` | `bf1d9082552955492bfe56c9337a523827de2ac1bf3d7702491f6e7170f729b4` |

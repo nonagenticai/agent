@@ -109,16 +109,12 @@ pub async fn fields(st: &AppState, ask: &Ask<'_>, q: &InputQuestion) -> (Filled,
     let task = prompt::task_with_job_context(TASK, &design.settings);
     let system =
         prompt::assemble(&prompt::Snapshot::from(&design), None, None).with_task(TASK_KEY, &task);
-    let mut body = json!({
+    let body = json!({
         "model": model.model.clone(),
         "messages": [system.message(), {"role": "user", "content": user_message(&history, q)}],
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
     });
-    if model.internal() {
-        // thinking off for the platform's own model: its reasoning tokens would spend the answer budget
-        body = crate::turn::qualify::for_internal(body);
-    }
     match tokio::time::timeout(ANSWER_BUDGET, chat::chat(&model, &body)).await {
         Ok((Ok(reply), usage)) => match parse_reply(&q.requested_schema, &reply.content) {
             Some(values) => (Filled::Values(values), Some(usage)),

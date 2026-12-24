@@ -22,7 +22,7 @@
 			key: 'local_gpu',
 			name: 'Internal GPU',
 			cls: 's-ok',
-			who: 'nonagentic’s own tenant only (D70): the pgx vLLM and mlx_api. Customer tenants use their own providers.',
+			who: 'platform-funded compute for nonagentic’s own tenant (D70). Customer tenants use their own providers.',
 			idle: 'No turns ran on the internal GPUs.',
 		},
 		{

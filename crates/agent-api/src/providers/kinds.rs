@@ -1,16 +1,12 @@
 //! The provider-slot manifest (plan B3 T4, interim for W5 A1): the six rag/ingest slots, which service holds each,
 //! what the UI shows for it, which provider kinds a tenant may pick, and how a UI kind maps to the strata `dialect`.
-//! Mirrored from `web/src/lib/fixtures/tenant.ts` `SLOT_DEFS` / `SLOT_ORDER`, `web/src/lib/api/types/tenant.ts`
-//! `GPU_PROVIDER_KINDS` and `web/src/lib/api/areas/readiness.ts` `SLOT_USE` (the required slots).
+//! Mirrored from the tenant-services catalogue and `web/src/lib/api/areas/readiness.ts` `SLOT_USE` (the required
+//! slots).
 //!
 //! Dialects are what strata implements (strata_rag `7c2f1ad` `providers::Capability::implemented_dialect`: embed and
 //! chat `openai`, rerank `cohere`; strata_ingest `ce9590e` `config::DIALECTS`: ocr `mistral`, vision and transcribe
 //! `openai`). A UI kind with no strata dialect for the slot is not offered (`azure_document_intelligence` for `ocr`:
 //! strata_ingest would refuse it 422 `dialect_not_allowed` on every push).
-//!
-//! The internal kinds (D70) `mlx_api` and `pgx_vllm` serve nonagentic's own tenant only; their endpoints are the
-//! platform's deployment configuration (`INTERNAL_MLX_TEXT_URL` / `INTERNAL_MLX_MEDIA_URL` /
-//! `INTERNAL_PGX_VLLM_URL`), never tenant input.
 //!
 //! Speech kinds (B3 T4d, D101/D102): the `asr` / `tts` uses resolve through `tenant_service_endpoint`; the
 //! wire contract follows the registered format, and [`speech_contract`] names the legacy kind mapping.
@@ -18,9 +14,8 @@ use super::llm::Kind;
 use crate::config::SpeechProviderKind;
 use crate::strata::Service;
 
-/// The region shown for an internal slot.
-pub const INTERNAL_REGION: &str = "EU (platform)";
-/// strata_rag's embedding size: an embed registration must declare it.
+/// strata_rag's default embedding size: an embed registration declares it unless its
+/// `settings.dimensions` overrides it.
 pub const EMBED_DIMS: i64 = 1024;
 
 /// One provider slot.
@@ -148,16 +143,8 @@ impl Slot {
         }
     }
 
-    /// The internal kind of nonagentic's own tenant (fixture `internalKindFor`).
-    pub fn internal_kind(self) -> &'static str {
-        match self {
-            Slot::Chat => "pgx_vllm",
-            _ => "mlx_api",
-        }
-    }
-
-    /// The internal kind's model for this slot (fixture `kindModels(..)[0]`), shown when strata does not say.
-    pub fn internal_model(self) -> &'static str {
+    /// The deployment default model for this slot, shown when strata does not say.
+    pub fn deployment_model(self) -> &'static str {
         match self {
             Slot::Embed => "BAAI/bge-m3",
             Slot::Rerank => "BAAI/bge-reranker-v2-m3",
@@ -170,18 +157,23 @@ impl Slot {
 
     /// The model strata serves a tenant with no registration of this slot (its deployment default; F-08 "Use
     /// default", T4b), `None` when this platform deploys none for the slot (`transcribe`: audio needs a tenant
-    /// provider). The defaults are the internal tenant's mlx_api / pgx vLLM models.
+    /// provider). The defaults are the deployment platform's models.
     pub fn deployment_default(self) -> Option<&'static str> {
         match self {
             Slot::Transcribe => None,
-            s => Some(s.internal_model()),
+            s => Some(s.deployment_model()),
         }
     }
 
     /// strata_rag's `stores.embed_model` identity of an embed registration of `model` without a `model_id`
-    /// (strata `ProviderSpec::embed_model_id`: `<model>@<dims>`).
+    /// (strata `ProviderSpec::embed_model_id`: `<model>@<dims>`), with the default dims.
     pub fn embed_model_id(model: &str) -> String {
-        format!("{model}@{EMBED_DIMS}")
+        Self::embed_model_id_with(model, EMBED_DIMS)
+    }
+
+    /// [`Slot::embed_model_id`] with an explicit dims value.
+    pub fn embed_model_id_with(model: &str, dims: i64) -> String {
+        format!("{model}@{dims}")
     }
 
     /// The strata dialect of `kind` in this slot, `None` when the slot does not take that kind.
@@ -206,28 +198,21 @@ impl Slot {
             .map_or_else(|| dialect.to_string(), str::to_string)
     }
 
-    /// strata_rag embed registrations declare the vector size.
+    /// strata_rag embed registrations declare the vector size (the default when no setting says otherwise).
     pub fn dims(self) -> Option<i64> {
-        (self == Slot::Embed).then_some(EMBED_DIMS)
+        self.dims_for(&serde_json::Value::Null)
     }
-}
 
-/// True for a kind only nonagentic's own tenant binds (fixture `isInternalKind`).
-pub fn is_internal_kind(kind: &str) -> bool {
-    matches!(kind, "mlx_api" | "pgx_vllm")
-}
-
-/// Display name of a kind (fixture `gpuKindLabel`).
-pub fn kind_label(kind: &str) -> &str {
-    match kind {
-        "mlx_api" => "mlx_api (internal)",
-        "pgx_vllm" => "pgx vLLM (internal)",
-        "openai_compatible" => "OpenAI-compatible",
-        "voyage" => "Voyage AI",
-        "cohere" => "Cohere",
-        "mistral_ocr" => "Mistral OCR",
-        "azure_document_intelligence" => "Azure Document Intelligence",
-        other => other,
+    /// The vector size of this slot from a registration's closed `settings`: `settings.dimensions` when
+    /// present and positive, else [`EMBED_DIMS`]; `None` for every slot but `embed`.
+    pub fn dims_for(self, settings: &serde_json::Value) -> Option<i64> {
+        (self == Slot::Embed).then(|| {
+            settings
+                .get("dimensions")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|d| *d >= 1)
+                .unwrap_or(EMBED_DIMS)
+        })
     }
 }
 
@@ -242,7 +227,7 @@ pub fn speech_contract(kind: Kind) -> Option<SpeechProviderKind> {
     }
 }
 
-/// The voice a `tts` binding without one speaks in (the `VOICE_TTS_VOICE` defaults, crate::config).
+/// The voice a `tts` binding without one speaks in (the contract defaults).
 pub fn default_voice(contract: SpeechProviderKind) -> &'static str {
     match contract {
         SpeechProviderKind::W2v => "af_heart",
@@ -289,10 +274,7 @@ mod tests {
             assert_eq!(Slot::parse(s.as_str()), Some(s));
             for k in s.external_kinds() {
                 assert!(s.dialect(k).is_some(), "{s:?} {k}");
-                assert!(!is_internal_kind(k));
             }
-            assert!(is_internal_kind(s.internal_kind()));
-            assert_eq!(s.dialect(s.internal_kind()), None);
         }
         assert_eq!(Slot::Rerank.dialect("voyage"), Some("cohere"));
         assert_eq!(Slot::Ocr.dialect("azure_document_intelligence"), None);
@@ -302,6 +284,16 @@ mod tests {
         assert_eq!(Slot::Transcribe.deployment_default(), None);
         assert_eq!(Slot::Embed.deployment_default(), Some("BAAI/bge-m3"));
         assert_eq!(Slot::embed_model_id("e-1"), "e-1@1024");
+        assert_eq!(Slot::embed_model_id_with("e-1", 512), "e-1@512");
+        assert_eq!(Slot::Embed.dims(), Some(1024));
+        assert_eq!(
+            Slot::Embed.dims_for(&serde_json::json!({"dimensions": 512})),
+            Some(512)
+        );
+        assert_eq!(
+            Slot::Chat.dims_for(&serde_json::json!({"dimensions": 512})),
+            None
+        );
         assert_eq!(
             Slot::of(Service::Ingest),
             [Slot::Ocr, Slot::Vision, Slot::Transcribe]

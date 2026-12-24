@@ -51,7 +51,7 @@ fn host_is_exact_api(host: &str) -> bool {
 
 fn host_is_internal(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    h == "internal" || h.ends_with(".internal")
+    h.ends_with(".internal")
 }
 
 /// `ipv4_mapped_ipv6: evaluate_as_ipv4`: normalize an IPv4-mapped IPv6 address to IPv4 first.
@@ -193,18 +193,58 @@ pub fn allow_test_host_resolution(host: &str, ips: &[IpAddr]) {
     let _ = (host, ips);
 }
 
+/// Test-only: register a hostname whose DNS lookup fails (debug builds only; a no-op in release).
+pub fn fail_test_host_resolution(host: &str) {
+    #[cfg(debug_assertions)]
+    test_hosts::fail(host);
+    #[cfg(not(debug_assertions))]
+    let _ = host;
+}
+
+/// Test-only probe invoked when the slot-sync resolver runs for a hostname (debug builds only). An
+/// integration test can observe the transaction state at that exact moment.
+pub fn set_test_host_resolution_probe<F, Fut>(probe: F)
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    #[cfg(debug_assertions)]
+    test_hosts::set_probe(probe);
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = probe;
+    }
+}
+
+/// Run the registered test probe, when any (debug builds only).
+pub(crate) async fn run_test_host_resolution_probe(host: &str) {
+    #[cfg(debug_assertions)]
+    test_hosts::run_probe(host).await;
+    #[cfg(not(debug_assertions))]
+    let _ = host;
+}
+
 /// Test-only hostname resolution for the slot-sync destination check (debug builds only). An explicit
 /// registration wins; RFC 2606 reserved documentation/test names (`*.example`, `*.test`, `*.invalid`)
 /// resolve to a public address so offline fixtures that mean "a public provider" stay deterministic.
 #[cfg(debug_assertions)]
 mod test_hosts {
     use std::collections::HashMap;
+    use std::future::Future;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::{Mutex, OnceLock};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    fn map() -> &'static Mutex<HashMap<String, Vec<IpAddr>>> {
-        static MAP: OnceLock<Mutex<HashMap<String, Vec<IpAddr>>>> = OnceLock::new();
+    type Probe = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+    fn map() -> &'static Mutex<HashMap<String, Option<Vec<IpAddr>>>> {
+        static MAP: OnceLock<Mutex<HashMap<String, Option<Vec<IpAddr>>>>> = OnceLock::new();
         MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn probe_slot() -> &'static Mutex<Option<Probe>> {
+        static PROBE: OnceLock<Mutex<Option<Probe>>> = OnceLock::new();
+        PROBE.get_or_init(|| Mutex::new(None))
     }
 
     fn norm(host: &str) -> String {
@@ -215,10 +255,42 @@ mod test_hosts {
         map()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(norm(host), ips.to_vec());
+            .insert(norm(host), Some(ips.to_vec()));
     }
 
-    pub fn resolve(host: &str) -> Option<Vec<IpAddr>> {
+    pub fn fail(host: &str) {
+        map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(norm(host), None);
+    }
+
+    pub fn set_probe<F, Fut>(probe: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let boxed: Probe = Arc::new(
+            move |host: String| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(probe(host))
+            },
+        );
+        *probe_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(boxed);
+    }
+
+    pub async fn run_probe(host: &str) {
+        let probe = probe_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(p) = probe {
+            p(host.to_string()).await;
+        }
+    }
+
+    pub fn resolve(host: &str) -> Option<Option<Vec<IpAddr>>> {
         let h = norm(host);
         if let Some(ips) = map()
             .lock()
@@ -228,7 +300,7 @@ mod test_hosts {
             return Some(ips.clone());
         }
         if is_reserved_example_name(&h) {
-            return Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+            return Some(Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]));
         }
         None
     }
@@ -248,8 +320,8 @@ mod test_hosts {
     }
 }
 
-/// The debug test mapping of `host` (release builds: `None`).
-pub(crate) fn test_host_resolution(host: &str) -> Option<Vec<IpAddr>> {
+/// The debug test mapping of `host` (release builds: `None`). `Some(None)` is a forced DNS failure.
+pub(crate) fn test_host_resolution(host: &str) -> Option<Option<Vec<IpAddr>>> {
     #[cfg(debug_assertions)]
     {
         test_hosts::resolve(host)
@@ -364,6 +436,10 @@ pub fn check_url_static(raw: &str) -> Result<Url, Refusal> {
             let h = host.trim_end_matches('.').to_ascii_lowercase();
             if h == "localhost" || h.ends_with(".localhost") {
                 return Err(Refusal("loopback"));
+            }
+            // Only the `.internal` suffix is an allowed internal host name (`allow_host_suffixes`).
+            if h == "internal" {
+                return Err(Refusal("not_public"));
             }
         }
     }
@@ -549,7 +625,7 @@ mod tests {
         let hex = hex::encode(h.finalize());
         assert_eq!(
             hex,
-            "7092654efa5c4958c2583c9b28ea497d14357dab60287c9aa5ef993cbdc071cb"
+            "55917435d05f837bea30ecc2d882777dba11350bf2733b7aaddc6b71e1575d61"
         );
     }
 

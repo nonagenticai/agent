@@ -6,10 +6,10 @@
 //! keep their legacy `<tenant>:llm_key:<id>` or `<tenant>:slot_key:<id>` scope).
 //!
 //! `catalogue.json` and `destination-policy.json` are embedded as the byte-pinned contract. The
-//! services API validates against the catalogue, probes through [`policy`], and answers the contract's
-//! `{code, message, fields?}` error shape. Model services have no platform fallback: a missing row is
-//! the typed `unconfigured` (503 on invocation). Strata services fall back to the deployment's
-//! standard dependency when the tenant has no override row.
+//! services API validates against the catalogue, probes through [`policy`], and answers RFC 9457
+//! `application/problem+json` (`type` = code, `detail` = message, `errors` = field errors). Model
+//! services have no platform fallback: a missing row is the typed `unconfigured` (503 on invocation).
+//! Strata services fall back to the deployment's standard dependency when the tenant has no override row.
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -269,18 +269,30 @@ impl IntoResponse for ServiceError {
         if self.status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(code = self.code, "service endpoint internal error");
         }
+        // RFC 9457 problem details: `type` carries the contract code, `detail` the human message and
+        // `errors` the field-level codes (contract `ServiceError`).
         let mut obj = Map::new();
-        obj.insert("code".into(), json!(self.code));
-        obj.insert("message".into(), json!(self.message));
+        obj.insert("type".into(), json!(self.code));
+        obj.insert(
+            "title".into(),
+            json!(self.status.canonical_reason().unwrap_or("Error")),
+        );
+        obj.insert("status".into(), json!(self.status.as_u16()));
+        obj.insert("detail".into(), json!(self.message));
         if !self.fields.is_empty() {
-            let fields: Vec<Value> = self
+            let errors: Vec<Value> = self
                 .fields
                 .iter()
                 .map(|f| json!({"field": f.field, "code": f.code, "detail": f.detail}))
                 .collect();
-            obj.insert("fields".into(), Value::Array(fields));
+            obj.insert("errors".into(), Value::Array(errors));
         }
-        (self.status, Json(Value::Object(obj))).into_response()
+        let mut resp = (self.status, Json(Value::Object(obj))).into_response();
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/problem+json"),
+        );
+        resp
     }
 }
 
@@ -439,7 +451,15 @@ pub async fn resolve_endpoint(
     let Some(destination_url) = row.destination_url.clone() else {
         return Err(unconfigured(service));
     };
-    let model = row.model.clone().ok_or_else(|| unconfigured(service))?;
+    // `model` is required only when the catalogue lists it as a field of the service; model-less services
+    // (`jeveration`, `docling`, `unlimited_svg`) resolve from their destination row without one.
+    let model_required =
+        spec(service).is_some_and(|s| s.required_fields.iter().any(|f| f == "model"));
+    let model = match row.model.clone() {
+        Some(m) => m,
+        None if model_required => return Err(unconfigured(service)),
+        None => String::new(),
+    };
     let api_format = row
         .api_format
         .clone()
@@ -966,6 +986,7 @@ pub fn validate_write(
 
 /// Save a validated registration (insert or full update) and, for services with a slot sync target,
 /// mirror it into the tenant's strata slot row. Returns the stored row.
+#[allow(clippy::too_many_arguments)]
 pub async fn save_endpoint(
     c: &mut PgConnection,
     keyring: Option<&Keyring>,
@@ -973,6 +994,8 @@ pub async fn save_endpoint(
     existing: Option<&EndpointRow>,
     write: &ValidatedWrite,
     by: &str,
+    existing_block: Option<&'static str>,
+    row_block: Option<&'static str>,
 ) -> ApiResult<EndpointRow> {
     let id = existing.map_or_else(Uuid::now_v7, |r| r.id);
     let (token_sealed, token_fpr, token_aad) = match &write.token {
@@ -1024,17 +1047,19 @@ pub async fn save_endpoint(
         .await?;
     let token_replaced = matches!(write.token, TokenChange::Replace(_));
     let slot = slot_for_service(&row.service);
-    let row_blocked = match slot {
-        Some(_) => row_slot_sync_block_reason(&row).await,
-        None => None,
-    };
-    let existing_blocked = match existing.filter(|_| slot.is_some()) {
-        Some(r) => row_slot_sync_block_reason(r).await,
-        None => None,
-    };
+    let row_blocked = row_block.filter(|_| slot.is_some());
+    let existing_blocked = existing.filter(|_| slot.is_some()).and(existing_block);
     let had_public_destination =
         existing.is_some_and(|r| r.destination_url.is_some()) && existing_blocked.is_none();
-    sync_slot(c, tenant, &row, token_replaced, had_public_destination).await?;
+    sync_slot(
+        c,
+        tenant,
+        &row,
+        token_replaced,
+        had_public_destination,
+        row_blocked,
+    )
+    .await?;
     if let Some(slot) = slot {
         let from = existing
             .filter(|_| existing_blocked.is_none())
@@ -1056,6 +1081,7 @@ pub async fn delete_endpoint(
     tenant: Uuid,
     service: &str,
     by: &str,
+    existing_block: Option<&'static str>,
 ) -> ApiResult<bool> {
     let existing = row(&mut *c, tenant, service).await?;
     let r =
@@ -1065,30 +1091,18 @@ pub async fn delete_endpoint(
             .execute(&mut *c)
             .await?;
     if r.rows_affected() > 0 {
-        // Skip only an internal/platform destination that was never pushed. A format-blocked chat
-        // row may hold an older pushed registration (e.g. before the chat dialect check), so its
-        // deletion always queues the removal.
+        // The removal is decided by the baseline/outbox check (same as `sync_slot`), never by a
+        // destination skip reason: a row pushed before its host stopped resolving still holds a
+        // strata registration that must be cleared.
         let slot = slot_for_service(service);
-        let skipped = match existing.as_ref().filter(|_| slot.is_some()) {
-            Some(r) => slot_sync_skip_reason(r.destination_url.as_deref())
-                .await
-                .is_some(),
-            None => false,
-        };
-        if !skipped {
+        if slot.is_some() {
             sync_slot_removed(c, tenant, service).await?;
         }
         if let Some(slot) = slot {
-            let from = match existing.as_ref() {
-                Some(r) => {
-                    if row_slot_sync_block_reason(r).await.is_none() {
-                        r.model.as_deref()
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
+            let from = existing
+                .as_ref()
+                .filter(|_| existing_block.is_none())
+                .and_then(|r| r.model.as_deref());
             crate::knowledge::model_changes::on_slot_saved(c, tenant, slot, from, None, by).await?;
         }
     }
@@ -1112,16 +1126,19 @@ fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
 /// accepts a public host. Platform-internal destinations (`api.nonagentic.ai`, `*.internal`, `*.cluster.local`,
 /// private/tailnet IP literals) are skipped explicitly instead of failing the outbox row and alerting operators.
 /// A public-looking hostname is resolved with the destination-policy resolver and every answer must be public;
-/// an empty or any non-public answer skips the row as `non_public_destination` (a failed lookup as
-/// `unresolved_destination`).
+/// an empty or any non-public answer skips the row as `non_public_destination`. A DNS lookup failure is
+/// transient and retryable: it is not a skip, so it never cancels a pending push or enqueues a removal.
 pub async fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
     slot_sync_skip_reason_with(url, resolve_slot_host).await
 }
 
 /// The real slot-sync hostname resolver: the debug test mapping first, then the system resolver.
 async fn resolve_slot_host(host: String, port: u16) -> Option<Vec<std::net::IpAddr>> {
-    if let Some(ips) = policy::test_host_resolution(&host) {
-        return Some(ips);
+    policy::run_test_host_resolution_probe(&host).await;
+    match policy::test_host_resolution(&host) {
+        Some(Some(ips)) => return Some(ips),
+        Some(None) => return None,
+        None => {}
     }
     policy::lookup_host_addrs(&host, port, SLOT_SYNC_RESOLVE_TIMEOUT).await
 }
@@ -1157,7 +1174,9 @@ where
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
     match resolve(host.to_ascii_lowercase(), port).await {
-        None => Some("unresolved_destination"),
+        // A failed DNS lookup is transient: retry on the next save instead of treating the slot as
+        // permanently skipped (which would cancel a pending push and queue a removal).
+        None => None,
         Some(addrs)
             if addrs.is_empty() || addrs.iter().any(|ip| !crate::netguard::is_public(*ip)) =>
         {
@@ -1218,12 +1237,13 @@ async fn sync_slot(
     row: &EndpointRow,
     token_replaced: bool,
     had_public_destination: bool,
+    block_reason: Option<&'static str>,
 ) -> ApiResult<()> {
     use crate::providers::slots::SlotDesign;
     let Some(slot) = slot_for_service(&row.service) else {
         return Ok(());
     };
-    if let Some(reason) = row_slot_sync_block_reason(row).await {
+    if let Some(reason) = block_reason {
         let host = row
             .destination_url
             .as_deref()
@@ -1232,23 +1252,7 @@ async fn sync_slot(
         let target = crate::providers::slots::target_of(slot);
         // Whether strata can hold an older public registration for this slot (a prior public save, an unsent or
         // failed push, or a pushed/observed baseline): it must be removed so strata falls back to its default.
-        let removal_needed: bool = sqlx::query_scalar(
-            "SELECT EXISTS ( \
-                 SELECT 1 FROM provision_outbox \
-                  WHERE tenant_id = $1 AND target = $2 AND op = 'connections_put' \
-                    AND status IN ('pending', 'failed', 'dead') \
-                    AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'slots') e \
-                                 WHERE e->>'slot' = $3) \
-             ) OR EXISTS ( \
-                 SELECT 1 FROM tenant_service_slot_state \
-                  WHERE tenant_id = $1 AND slot = $3 \
-                    AND (pushed_fpr <> 'none' OR observed ->> 'source' = 'tenant'))",
-        )
-        .bind(tenant)
-        .bind(target.as_str())
-        .bind(slot.as_str())
-        .fetch_one(&mut *c)
-        .await?;
+        let removal_needed: bool = slot_removal_needed(c, tenant, slot).await?;
         // Superseded pending/failed/dead pushes of this slot alone are cancelled: they carry an old public URL
         // and the skipped destination is not an operator alert. Rows that also carry another slot are left for
         // that slot's next save; the removal push below preserves their other-slot entries.
@@ -1283,6 +1287,7 @@ async fn sync_slot(
         kind: slot_kind(&row.service, row.api_format.as_deref()).to_string(),
         base_url: row.destination_url.clone(),
         model: row.model.clone().unwrap_or_default(),
+        dims: slot.dims_for(&row.settings),
         secret_id: if token_replaced && row.token_sealed.is_some() {
             Some(row.id)
         } else {
@@ -1319,12 +1324,42 @@ async fn sync_slot(
     Ok(())
 }
 
-/// Queue the removal of a slot registration whose tenant service row was deleted.
+/// Whether strata can hold an older public registration for `slot` (a prior public save, an unsent or
+/// failed push, or a pushed/observed baseline): it must be removed so strata falls back to its default.
+async fn slot_removal_needed(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    slot: crate::providers::kinds::Slot,
+) -> ApiResult<bool> {
+    let target = crate::providers::slots::target_of(slot);
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM provision_outbox \
+              WHERE tenant_id = $1 AND target = $2 AND op = 'connections_put' \
+                AND status IN ('pending', 'failed', 'dead') \
+                AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'slots') e \
+                             WHERE e->>'slot' = $3) \
+         ) OR EXISTS ( \
+             SELECT 1 FROM tenant_service_slot_state \
+              WHERE tenant_id = $1 AND slot = $3 \
+                AND (pushed_fpr <> 'none' OR observed ->> 'source' = 'tenant'))",
+    )
+    .bind(tenant)
+    .bind(target.as_str())
+    .bind(slot.as_str())
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+/// Queue the removal of a slot registration whose tenant service row was deleted, when a strata baseline or
+/// unsent push exists.
 async fn sync_slot_removed(c: &mut PgConnection, tenant: Uuid, service: &str) -> ApiResult<()> {
     let Some(slot) = slot_for_service(service) else {
         return Ok(());
     };
-    crate::providers::slots::enqueue_push(c, tenant, slot, None, 0, None).await?;
+    if slot_removal_needed(c, tenant, slot).await? {
+        crate::providers::slots::enqueue_push(c, tenant, slot, None, 0, None).await?;
+    }
     Ok(())
 }
 
@@ -1596,6 +1631,9 @@ pub fn merge_test_draft(
         || draft_model.is_some()
         || draft_token.is_some()
         || map.get("settings").is_some_and(|v| !v.is_null());
+    // `source` is `draft` only when the probe target or credential is overridden. A draft naming
+    // only format/model/settings still probes the stored/standard-dependency URL with its token.
+    let source_draft = draft_dest.is_some() || draft_token.is_some();
 
     let destination_url = draft_dest.or_else(|| stored.and_then(|r| r.destination_url.clone()));
     let provider = draft_provider.or_else(|| stored.and_then(|r| r.provider.clone()));
@@ -1657,7 +1695,7 @@ pub fn merge_test_draft(
         // validation error: the draft is not saved.
         let _ = refusal;
     }
-    let source = if draft_used {
+    let source = if source_draft {
         "draft"
     } else if stored.is_some() {
         "tenant"
@@ -1849,6 +1887,20 @@ pub async fn probe_with_draft(
             outcome.detail.as_deref(),
         ));
     };
+    // The destination policy is evaluated before the missing-token-pair `unconfigured` short
+    // circuit: a disallowed draft URL reports destination_not_allowed, never unconfigured.
+    if let Err(refusal) = policy::check_destination_url(dest) {
+        return Ok(probe_view(
+            draft.source,
+            service,
+            Some(dest),
+            "destination_not_allowed",
+            None,
+            None,
+            None,
+            Some(refusal.code()),
+        ));
+    }
     if draft.spec.strata_standard_dependency
         && draft.destination_url.is_some()
         && draft.token.is_none()
@@ -2175,7 +2227,8 @@ mod tests {
                 std::future::ready(None::<Vec<std::net::IpAddr>>)
             })
             .await,
-            Some("unresolved_destination")
+            None,
+            "a DNS lookup failure is transient and never a permanent skip"
         );
     }
 

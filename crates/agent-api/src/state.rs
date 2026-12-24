@@ -70,8 +70,8 @@ pub struct AppState {
     pub tenant_keyring: Option<Arc<Keyring>>,
     /// Connector calls (B7 T6/T10): the netguard policy from `CONNECTOR_PRIVATE_TARGETS` + the OAuth token cache.
     pub connectors: connectors::transport::Transport,
-    /// What answers the staff draft playground (crate::interaction::ProviderBackend, B3 T4d): the platform passthrough
-    /// for `INTERACTION_LLM_TENANTS` (the passthrough's own list), else the job's own live `qualify` provider (none: 409 `provider_not_configured`).
+    /// What answers the staff draft playground (crate::interaction::ProviderBackend, B3 T4d): the job's own live
+    /// `qualify` provider (none: 409 `provider_not_configured`).
     /// D109: never a customer party — crate::interaction::respond sends those to the B4 runtime. Tests set a fake.
     pub interaction: Arc<dyn InteractionBackend>,
     /// Which speech services serve a job's voice turns (crate::voice::ProviderSpeech, B3 T4d): the job's own live
@@ -311,7 +311,7 @@ fn assemble(cfg: Config, db: PgPool, redis: Option<Bus>) -> Result<AppState> {
     let webhooks = crate::interaction::webhook::from_config(&cfg);
     let edge = EdgeLink::from_config(&cfg.edge, http.clone()).map(Arc::new);
     let registry = Arc::new(design::registry(compiler.clone()));
-    // B3 T4d (D101/D102): the job's own qualify provider; the platform passthrough (INTERACTION_LLM_TENANTS) first
+    // B3 T4d (D101/D102): the job's own qualify provider
     let interaction = crate::interaction::from_config(
         &cfg,
         crate::interaction::ProviderDeps {

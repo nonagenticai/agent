@@ -388,24 +388,26 @@ describe('draft -> DTO builders', () => {
 	});
 	it('errorText includes contract field details', () => {
 		const e = new ApiError(422, 'missing_required_field', 'Required field missing', {
-			fields: [{ field: 'token', code: 'token_required', detail: 'no token stored' }],
+			errors: [{ field: 'token', code: 'token_required', detail: 'no token stored' }],
 		});
 		expect(errorText(e)).toBe(
 			'Required field missing (missing_required_field) — token: token_required — no token stored',
 		);
 	});
-	it('parses the top-level services error body so code and fields survive', () => {
+	it('parses the RFC 9457 services problem body so code and errors survive', () => {
 		const body = {
-			code: 'missing_required_field',
-			message: 'The required field token is missing.',
-			fields: [{ field: 'token', code: 'token_required', detail: 'no token stored' }],
+			type: 'missing_required_field',
+			title: 'Unprocessable Entity',
+			status: 422,
+			detail: 'The required field token is missing.',
+			errors: [{ field: 'token', code: 'token_required', detail: 'no token stored' }],
 		};
 		const e = errorOf(422, body);
 		expect(e).toBeInstanceOf(ApiError);
 		expect(e.status).toBe(422);
 		expect(e.code).toBe('missing_required_field');
 		expect(e.message).toBe('The required field token is missing.');
-		expect(e.details.fields).toEqual(body.fields);
+		expect(e.details.errors).toEqual(body.errors);
 		expect(errorText(e)).toBe(
 			'The required field token is missing. (missing_required_field) — token: token_required — no token stored',
 		);

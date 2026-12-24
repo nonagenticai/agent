@@ -8,9 +8,8 @@
 //!   upsert every graded result (a person's verdict is never overwritten by the judge), meter each judge call
 //!   (`usage_event` source `validation`, use `judge`, attributed to the person who ran or approved) and record the
 //!   cut run. A question whose answer failed or that was not reached keeps its row (a re-run fills it).
-//! - **Judge**: the tenant's `decision_model` registration (`systemone_jev` uses [`LayaJudge`], a chat format
-//!   uses [`OpenAiJudge`]); when `decision_model` is Laya, the tenant's `llm_small` chat service ([`OpenAiJudge`])
-//!   is preferred, with `decision_model` as the fallback. A missing `decision_model` is the typed 503
+//! - **Judge**: the tenant's `decision_model` registration only (`systemone_jev` uses [`LayaJudge`], a chat format
+//!   uses [`OpenAiJudge`]); there is no substitute service. A missing `decision_model` is the typed 503
 //!   `unconfigured`.
 use std::collections::BTreeMap;
 use std::sync::Arc;

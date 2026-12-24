@@ -977,19 +977,7 @@ async fn kind_query(
 /// One `ModelBinding`: the tenant's `embedding` / `reranker` registration when configured, otherwise the platform
 /// model strata reports (`source: "default"`). `platform` = the model is the platform's, not a provider of the
 /// tenant's.
-async fn binding(
-    slot: &str,
-    internal: bool,
-    rows: &[crate::services::EndpointRow],
-    remote: &Value,
-) -> Value {
-    if internal {
-        return json!({
-            "slot": slot, "configured": true, "kind": "mlx_api",
-            "model": remote[slot]["model"].as_str(), "base_url": null, "region": null,
-            "version": 0, "internal": true, "platform": true,
-        });
-    }
+async fn binding(slot: &str, rows: &[crate::services::EndpointRow], remote: &Value) -> Value {
     let key = if slot == "embed" {
         "embedding"
     } else {
@@ -1014,17 +1002,17 @@ async fn binding(
             json!({
                 "slot": slot, "configured": true, "kind": kind, "model": r.model,
                 "base_url": r.destination_url, "region": null, "version": r.version,
-                "internal": false, "platform": false,
+                "platform": false,
             })
         }
         None if remote[slot]["source"] == "default" => json!({
             "slot": slot, "configured": true, "kind": null, "model": remote[slot]["model"].as_str(),
             "base_url": null, "region": null, "version": 0,
-            "internal": false, "platform": true,
+            "platform": true,
         }),
         None => json!({
             "slot": slot, "configured": false, "kind": null, "model": null, "base_url": null,
-            "region": null, "version": 0, "internal": false, "platform": false,
+            "region": null, "version": 0, "platform": false,
         }),
     }
 }
@@ -1032,7 +1020,6 @@ async fn binding(
 /// `retrievalModels`.
 async fn models(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
-    let internal = false;
     let rows = crate::services::rows(&mut tx, t.tenant).await?;
     let plane = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
         .await
@@ -1043,14 +1030,14 @@ async fn models(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json
         Some(p) => rag::providers_get(&st.http, p).await.unwrap_or(Value::Null),
         None => Value::Null,
     };
-    let mut embedding = binding("embed", internal, &rows, &remote).await;
+    let mut embedding = binding("embed", &rows, &remote).await;
     let dims = if embedding["model"].is_null() {
         Value::Null
     } else {
         json!(remote["embed"]["dims"].as_i64())
     };
     embedding["dimensions"] = dims;
-    let mut reranker = binding("rerank", internal, &rows, &remote).await;
+    let mut reranker = binding("rerank", &rows, &remote).await;
     reranker["candidates"] = json!(RERANK_CANDIDATES);
     Ok(Json(json!({
         "embedding": embedding,
