@@ -559,7 +559,20 @@ async fn no_questions_is_skipped_and_approve_queues_one_grid_run_after_commit() 
         (rows[1].0.as_str(), rows[1].1.as_str()),
         (next.as_str(), "approve")
     );
-    assert!(rows[1].2 == "done" || rows[1].2 == "failed", "{rows:?}");
+    assert_eq!(
+        rows[1].2, "failed",
+        "no strata configured: nothing was graded: {rows:?}"
+    );
+    let error_code: Option<String> = sqlx::query_scalar(
+        "SELECT error_code FROM validation_grid_run WHERE job_id = $1 AND release_id = $2 \
+          ORDER BY queued_at DESC LIMIT 1",
+    )
+    .bind(x.f.job.job_id)
+    .bind(&next)
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert!(error_code.is_some(), "a failed grid carries its error code");
     let state: String =
         sqlx::query_scalar("SELECT state FROM job_release WHERE job_id = $1 AND release_id = $2")
             .bind(x.f.job.job_id)
@@ -822,6 +835,71 @@ async fn cut_judge_without_decision_model_is_unconfigured() {
         err.status_and_code(),
         (StatusCode::SERVICE_UNAVAILABLE, "unconfigured")
     );
+}
+
+#[tokio::test]
+async fn grid_that_grades_no_question_fails_with_its_error_code() {
+    let (base, _rec) = cut_fake().await;
+    let e = common::env_with(common::services::with_keys).await;
+    let tenant = Uuid::new_v4();
+    let f = design_contract::new_job_for(&e, tenant).await;
+    insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    insert_user(&e.owner, DESIGNER, tenant, "job_designer").await;
+    insert_user(&e.owner, OBSERVER, tenant, "").await;
+    let x = Fx {
+        e,
+        f,
+        admin: person(ADMIN, &[]),
+        designer: person(DESIGNER, &[]),
+        observer: person(OBSERVER, &[]),
+    };
+    // a judge is configured, so grading starts; the job has no knowledge kinds, so every answer is the typed
+    // `no_knowledge` failure and no question can be graded
+    common::services::put(
+        &x.e,
+        tenant,
+        "decision_model",
+        Some("acme"),
+        "openai_chat",
+        &format!("{base}/v1"),
+        "tier-flash",
+        "tenant-judge-token",
+    )
+    .await;
+    let rel = design_contract::publish(&x.e, &x.f).await;
+    add(&x, "No knowledge plane can answer this").await;
+    let (s, b) = call(
+        &x,
+        "POST",
+        &format!("validation/{rel}/run"),
+        &x.admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    settle(&x, 1).await;
+    let rows = grid_rows(&x).await;
+    assert_eq!(
+        rows[0].2, "failed",
+        "a grid that graded nothing is failed, never done: {rows:?}"
+    );
+    let (status, error): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM validation_grid_run WHERE job_id = $1 AND release_id = $2 \
+          ORDER BY queued_at DESC LIMIT 1",
+    )
+    .bind(x.f.job.job_id)
+    .bind(&rel)
+    .fetch_one(&x.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(status, "failed");
+    assert!(
+        error.is_some(),
+        "the failed grid carries the answer's error code: {error:?}"
+    );
+    let v = read(&x, &format!("releases/{rel}/validation"), &x.observer).await;
+    assert_eq!(v["grid"]["status"], "failed", "{v}");
+    assert_eq!(v["rows"][0]["verdict"], "pending", "{v}");
 }
 
 struct OneBearer {

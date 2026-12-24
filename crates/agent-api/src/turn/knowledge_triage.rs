@@ -28,12 +28,12 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::design::JobRef;
+use crate::knowledge::ground::{self, MIN_HIT_SCORE};
 use crate::knowledge::kinds;
 use crate::runtime::design::RuntimeDesign;
 use crate::runtime::orchestrator::knowledge_scope;
-use crate::runtime::runner::builtin::{self, MIN_HIT_SCORE};
 use crate::state::AppState;
-use crate::strata::rag::{Hit, Layer, QueryReq};
+use crate::strata::rag::{Hit, QueryReq};
 
 /// The whole probe's budget. The eventual `knowledge.answer` searches again (and calls the answer model), but the
 /// probe must not hang a turn on a broken dependency. The first turn of a process can pay a cold draft pack refresh
@@ -105,15 +105,6 @@ pub fn pick(scored: &[(String, Option<f32>)], floor: f32) -> Option<String> {
     best.map(|(k, _)| k.clone())
 }
 
-/// The hit's rank across kinds (the answer step's own order: rerank, else dense, else lexical).
-fn score(hit: &Hit) -> f32 {
-    hit.scores
-        .rerank
-        .or(hit.scores.dense)
-        .or(hit.scores.lexical)
-        .unwrap_or(0.0)
-}
-
 /// The best hit score of one kind, counting only the hits the answer step counts (D109: the tenant's own, or a
 /// platform hit from a searched pin), at or above [`MIN_HIT_SCORE`]. `Err` is a **failed search**, which must be
 /// told apart from "searched, nothing reached the floor": live 2026-12-01 the same question scored 0.999 twice and
@@ -150,15 +141,12 @@ async fn best_for_kind(
         .resp
         .results
         .into_iter()
-        .filter(|h| match h.layer {
-            Layer::Tenant => true,
-            Layer::Platform => h.pack.as_ref().is_some_and(|p| searched.contains(p)),
-        })
+        .filter(|h| ground::permitted(h, &searched))
         .collect();
-    builtin::above_floor(&mut hits, MIN_HIT_SCORE);
+    ground::above_floor(&mut hits, MIN_HIT_SCORE);
     Ok(hits
         .iter()
-        .map(score)
+        .map(ground::score_of)
         .fold(None, |acc, s| Some(acc.map_or(s, |a: f32| a.max(s)))))
 }
 

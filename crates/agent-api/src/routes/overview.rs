@@ -91,18 +91,24 @@ pub fn failing_ops(ops: &[OpRow]) -> Vec<Value> {
         .collect()
 }
 
-/// The health row of a routed system from its 30-day calls.
+/// The health row of a routed system from its 30-day calls on the current release.
 fn system_row(instance: &str, ops: &[OpRow]) -> Value {
     let (calls, errors) = ops
         .iter()
         .filter(|o| o.instance_id.as_deref() == Some(instance))
         .fold((0, 0), |(c, e), o| (c + o.calls, e + o.errors));
     match ratio(errors, calls) {
-        None => health_row(instance, "ok", Some("no calls in 30 days".into())),
+        None => health_row(
+            instance,
+            "ok",
+            Some("no calls on the current release".into()),
+        ),
         Some(r) if r >= FAILING_RATE => health_row(
             instance,
             "degraded",
-            Some(format!("{errors} of {calls} calls failed in 30 days")),
+            Some(format!(
+                "{errors} of {calls} calls failed on the current release"
+            )),
         ),
         Some(_) => health_row(instance, "ok", None),
     }
@@ -217,7 +223,8 @@ async fn overview(JobMember(j): JobMember, State(st): State<AppState>) -> ApiRes
     health.push(probe_strata(&st).await);
     health.push(llm_health(&st, &j, &job).await?);
     for s in &db.systems {
-        health.push(system_row(s, &db.facts.ops));
+        // a system's health is the live release's health: failures on a retired release are history
+        health.push(system_row(s, &db.facts.live_ops));
     }
 
     // ---- attention (job_attention: the list the inbox and the agent status count too) ----
@@ -238,7 +245,7 @@ async fn overview(JobMember(j): JobMember, State(st): State<AppState>) -> ApiRes
         agents: agents.as_deref(),
         dead,
     });
-    let failing = failing_ops(&db.facts.ops);
+    let failing = failing_ops(&db.facts.live_ops);
 
     let (op_calls, op_errors) = db
         .facts
@@ -536,6 +543,9 @@ mod tests {
         ];
         assert_eq!(system_row("shop", &ops)["status"], "degraded");
         assert_eq!(system_row("carrier", &ops)["status"], "ok");
-        assert_eq!(system_row("crm", &ops)["detail"], "no calls in 30 days");
+        assert_eq!(
+            system_row("crm", &ops)["detail"],
+            "no calls on the current release"
+        );
     }
 }

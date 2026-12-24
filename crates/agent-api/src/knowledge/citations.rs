@@ -146,10 +146,7 @@ pub fn cited(answer: &str, count: usize) -> Vec<usize> {
 /// `count` passages removed (the citations travel beside the text), no space before punctuation, single spaces,
 /// trimmed.
 pub fn without_markers(answer: &str, count: usize) -> String {
-    let answer = match answer.find("</think>") {
-        Some(at) if answer.trim_start().starts_with("<think>") => &answer[at + "</think>".len()..],
-        _ => answer,
-    };
+    let answer = crate::providers::reply::strip_think(answer);
     let mut kept = String::with_capacity(answer.len());
     let mut last = 0;
     for (r, nums) in markers(answer) {
