@@ -323,6 +323,8 @@ fn decode_google(v: &Value) -> Value {
         .as_array()
         .map(|a| {
             a.iter()
+                // a thinking part (`"thought": true`) is the model's reasoning, never the answer
+                .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
                 .filter_map(|p| p.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join("")
@@ -502,6 +504,27 @@ mod tests {
         assert_eq!(decoded["choices"][0]["message"]["content"], "{\"ok\":true}");
         assert_eq!(decoded["usage"]["prompt_tokens"], 7);
         assert_eq!(decoded["usage"]["completion_tokens"], 3);
+    }
+
+    #[test]
+    fn google_thinking_parts_are_not_the_answer() {
+        let resp = json!({
+            "candidates": [{"content": {"parts": [
+                {"text": "plan the answer", "thought": true},
+                {"text": "hello"}
+            ]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1}
+        });
+        let decoded = decode_chat_response("google_generate_content", resp.clone());
+        assert_eq!(decoded["choices"][0]["message"]["content"], "hello");
+        let chunk = decode_stream_chunk("google_generate_content", &resp);
+        assert_eq!(chunk.text.as_deref(), Some("hello"));
+        // a thought-only reply is empty, never the trace
+        let only = decode_chat_response(
+            "google_generate_content",
+            json!({"candidates": [{"content": {"parts": [{"text": "plan", "thought": true}]}}]}),
+        );
+        assert_eq!(only["choices"][0]["message"]["content"], "");
     }
 
     #[test]

@@ -192,6 +192,8 @@ pub struct RunCounts {
     pub graded: usize,
     pub failed: usize,
     pub not_reached: usize,
+    /// The code of the first [`Outcome::Failed`] question (answer error or timeout): why a row kept its pending state.
+    pub first_error: Option<&'static str>,
 }
 
 /// The live answerer and judge of a release (own short transaction; nothing is held across an upstream call).
@@ -259,8 +261,11 @@ pub async fn store(
     for (q, o) in questions.iter().zip(outcomes) {
         let g = match o {
             Outcome::Graded(g) => g,
-            Outcome::Failed(_) => {
+            Outcome::Failed(code) => {
                 counts.failed += 1;
+                if counts.first_error.is_none() {
+                    counts.first_error = Some(*code);
+                }
                 continue;
             }
             Outcome::NotReached => {

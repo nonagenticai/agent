@@ -13,7 +13,6 @@
 //!
 //! [`grade`] runs the questions with a concurrency, a per-question timeout and an optional total budget: a question
 //! not started inside the budget is [`Outcome::NotReached`] (its row stays as it was; a re-run fills it).
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,8 +26,8 @@ use uuid::Uuid;
 
 use crate::design::{self, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
-use crate::knowledge::kinds;
 use crate::knowledge::stores::LeafSetAnswer;
+use crate::knowledge::{ground, kinds};
 use crate::netguard;
 use crate::providers::llm::{self, Kind, ResolvedLlm, Use};
 use crate::state::AppState;
@@ -383,23 +382,50 @@ impl Answerer for KnowledgeAnswerer {
                     .map_err(|e| e.code())
             })
             .await;
-            let searched = match self.language.as_deref().filter(|l| !l.is_empty()) {
-                Some(lang) => match language_maps(st, tenant, job.id).await {
-                    Ok((uploads, sources)) => filter_language(searched, lang, &uploads, &sources),
-                    Err(e) => {
-                        tracing::warn!(code = e.code(), "validation_language_maps_failed");
-                        searched
-                    }
-                },
-                None => searched,
-            };
-            compose_answer(searched)
+            let answers = collect_answers(searched)?;
+            // the runtime's grounding rules over the merged hits: D109 (a platform hit names a searched pin), the
+            // MIN_HIT_SCORE floor, one ranking over every kind, one hit per chunk, TOP_HITS (knowledge::ground)
+            let mut hits: Vec<Hit> = answers
+                .iter()
+                .flat_map(|a| {
+                    a.resp
+                        .results
+                        .iter()
+                        .filter(|h| ground::permitted(h, &a.searched))
+                        .cloned()
+                })
+                .collect();
+            // the runtime's locale rule: tenant hits narrowed to the job's language only when it serves several
+            if let Some(lang) = self.language.as_deref().filter(|l| !l.is_empty())
+                && let Err(e) =
+                    kinds::filter_hits_for_locale(st, tenant, job.id, lang, &mut hits).await
+            {
+                tracing::warn!(code = e.code(), "validation_locale_filter_failed");
+            }
+            Ok(answer_from_hits(ground::floor_and_rank(hits, TOP_HITS)))
         })
     }
 }
 
+/// The release's answers, checked the way the live runtime checks its kinds: any failed search fails the answer
+/// with its code, and a degraded answer (R11: a pinned pack left out) fails `knowledge_degraded` — never a partial
+/// answer built from only the kinds that happened to succeed.
+fn collect_answers(
+    searched: Vec<Result<LeafSetAnswer, &'static str>>,
+) -> Result<Vec<LeafSetAnswer>, &'static str> {
+    let mut answers = Vec::with_capacity(searched.len());
+    for res in searched {
+        let answer = res?;
+        if !answer.degraded.is_empty() {
+            return Err("knowledge_degraded");
+        }
+        answers.push(answer);
+    }
+    Ok(answers)
+}
+
 /// Search each kind over the grid's shared concurrency budget: at most [`KIND_CONCURRENCY`] searches in flight for
-/// one question, independent of how many kinds matched (the answers are then merged by [`compose_answer`]).
+/// one question, independent of how many kinds matched (the answers are then grounded together).
 async fn search_kinds<'a, F, Fut, T>(kinds: &'a [(String, String)], mut search: F) -> Vec<T>
 where
     F: FnMut(&'a str, &'a str) -> Fut,
@@ -415,161 +441,32 @@ where
         .await
 }
 
-/// A hit's rank across kinds, the same rule the runner's `knowledge.search` uses: rerank, else dense, else lexical.
-fn hit_score(h: &Hit) -> f32 {
-    h.scores
-        .rerank
-        .or(h.scores.dense)
-        .or(h.scores.lexical)
-        .unwrap_or(0.0)
-}
-
-/// The language maps the knowledge documents list uses (G5): upload id → language, source id → language.
-async fn language_maps(
-    st: &AppState,
-    tenant: Uuid,
-    job_id: Uuid,
-) -> ApiResult<(HashMap<Uuid, String>, HashMap<Uuid, String>)> {
-    let mut tx = super::cuts::begin_job(&st.db, tenant, job_id).await?;
-    let uploads: HashMap<Uuid, String> =
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM knowledge_upload")
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .collect();
-    let sources: HashMap<Uuid, String> =
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, language FROM source")
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .collect();
-    tx.commit().await?;
-    Ok((uploads, sources))
-}
-
-/// The language one hit's document was written in: an upload's language, else its metadata's, else the source
-/// row's, else `und` (the same rule as the knowledge documents list, G5).
-fn hit_language(
-    h: &Hit,
-    uploads: &HashMap<Uuid, String>,
-    sources: &HashMap<Uuid, String>,
-) -> String {
-    let meta = h.metadata.get("language").and_then(Value::as_str);
-    if let Some(sid) = h.source_id.as_deref() {
-        if let Some(l) = sid
-            .strip_prefix("upload:")
-            .and_then(|u| Uuid::parse_str(u).ok())
-            .and_then(|u| uploads.get(&u))
-        {
-            return l.clone();
-        }
-        if let Some(l) = Uuid::parse_str(sid).ok().and_then(|id| sources.get(&id)) {
-            return meta.map_or_else(|| l.clone(), str::to_string);
-        }
-    }
-    meta.unwrap_or("und").to_string()
-}
-
-/// Keep only hits written in `lang` (or an unknown `und`, and every platform pack hit) so a multilingual store
-/// answers validation questions in the job's primary language.
-fn filter_language(
-    searched: Vec<Result<LeafSetAnswer, &'static str>>,
-    lang: &str,
-    uploads: &HashMap<Uuid, String>,
-    sources: &HashMap<Uuid, String>,
-) -> Vec<Result<LeafSetAnswer, &'static str>> {
-    searched
-        .into_iter()
-        .map(|res| {
-            res.map(|mut a| {
-                a.resp.results.retain(|h| {
-                    matches!(h.layer, crate::strata::rag::Layer::Platform) || {
-                        let l = hit_language(h, uploads, sources);
-                        l == lang || l == "und"
-                    }
-                });
-                a
-            })
-        })
-        .collect()
-}
-
-/// Merge every kind's hits into one answer. Hits from all kinds are ranked by [`hit_score`] (highest first),
-/// deduplicated by `(text, citation)`, and the first [`TOP_HITS`] form the response and its `cited` list; lower
-/// hits are neither quoted nor cited. If no kind returned a hit and at least one failed, the last failure's code is
-/// the error; if some kinds failed but others returned hits, the hits still answer.
-fn compose_answer(
-    searched: Vec<Result<LeafSetAnswer, &'static str>>,
-) -> Result<Answer, &'static str> {
-    struct Candidate {
-        score: f32,
-        text: String,
-        citation: String,
-    }
-    let mut hits: Vec<Candidate> = Vec::new();
-    let mut failed: Option<&'static str> = None;
-    for res in searched {
-        match res {
-            Ok(answer) => {
-                for hit in answer.resp.results {
-                    let text = hit.text.trim().to_string();
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let score = hit_score(&hit);
-                    let citation = hit
-                        .title
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or(hit.source);
-                    let citation = citation.trim().to_string();
-                    hits.push(Candidate {
-                        score,
-                        text,
-                        citation,
-                    });
-                }
-            }
-            Err(code) => failed = Some(code),
-        }
-    }
-    if hits.is_empty() {
-        return match failed {
-            Some(code) => Err(code),
-            None => Ok(Answer {
-                response: String::new(),
-                cited: Vec::new(),
-            }),
-        };
-    }
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut top: Vec<Candidate> = Vec::new();
-    for hit in hits {
-        if top
-            .iter()
-            .any(|t| t.text == hit.text && t.citation == hit.citation)
-        {
+/// The validation `Answer` from the grounded hits: each passage's text joined, lower hits neither quoted nor
+/// cited; a citation is the hit's title (else its source), distinct; the response capped at [`MAX_RESPONSE`].
+fn answer_from_hits(hits: Vec<Hit>) -> Answer {
+    let mut cited: Vec<String> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    for h in hits {
+        let text = h.text.trim();
+        if text.is_empty() {
             continue;
         }
-        top.push(hit);
-        if top.len() == TOP_HITS {
-            break;
+        texts.push(text.to_owned());
+        let citation = h
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(h.source.as_str())
+            .trim();
+        if !citation.is_empty() && !cited.iter().any(|c| c == citation) {
+            cited.push(citation.to_owned());
         }
     }
-    let mut cited: Vec<String> = Vec::new();
-    for hit in &top {
-        if !hit.citation.is_empty() && !cited.contains(&hit.citation) {
-            cited.push(hit.citation.clone());
-        }
-    }
-    let mut response = top
-        .into_iter()
-        .map(|h| h.text)
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut response = texts.join("\n\n");
     if response.chars().count() > MAX_RESPONSE {
         response = response.chars().take(MAX_RESPONSE).collect();
     }
-    Ok(Answer { response, cited })
+    Answer { response, cited }
 }
 
 /// The judge's one Laya question (B8-2: "same answer?", yes / partly / no).
@@ -1178,14 +1075,14 @@ mod tests {
         .expect("Hit")
     }
 
-    fn leaf_answer(hits: Vec<Hit>) -> Result<LeafSetAnswer, &'static str> {
-        Ok(LeafSetAnswer {
+    fn leaf_answer(hits: Vec<Hit>) -> LeafSetAnswer {
+        LeafSetAnswer {
             resp: crate::strata::rag::QueryResp {
                 results: hits,
                 ..Default::default()
             },
             ..Default::default()
-        })
+        }
     }
 
     fn q(n: u128) -> Question {
@@ -1325,11 +1222,13 @@ mod tests {
         let web2 = hit(4, "Website delivery costs", "Website delivery", 0.88);
         let web3 = hit(5, "Website contact page", "Website contact", 0.80);
         let low = hit(6, "Low score document", "Other doc", 0.20);
-        let answer = compose_answer(vec![
-            leaf_answer(vec![base1, base2]),
-            leaf_answer(vec![web1, web2, web3, low]),
-        ])
-        .expect("answer");
+        let answer = answer_from_hits(ground::grounded_hits(
+            &[
+                leaf_answer(vec![base1, base2]),
+                leaf_answer(vec![web1, web2, web3, low]),
+            ],
+            TOP_HITS,
+        ));
         let lines: Vec<&str> = answer.response.split("\n\n").collect();
         assert_eq!(lines.len(), TOP_HITS, "{lines:?}");
         assert_eq!(lines[0], "Our website returns policy: 30 days.");
@@ -1344,20 +1243,63 @@ mod tests {
 
     #[test]
     fn rerank_score_wins_over_dense_when_ranking_across_kinds() {
-        // rerank 0.32 lowers the first hit below the dense-only second (0.5); rerank is the ranking score
-        let reranked_low = hit_with_rerank(1, "First", "First doc", 0.95, 0.32);
+        // rerank 0.40 lowers the first hit below the dense-only second (0.50) while staying above the runtime
+        // floor; rerank is the ranking score
+        let reranked_low = hit_with_rerank(1, "First", "First doc", 0.95, 0.40);
         let dense_only = hit(2, "Second", "Second doc", 0.50);
-        let answer = compose_answer(vec![leaf_answer(vec![reranked_low, dense_only])]).unwrap();
+        let answer = answer_from_hits(ground::grounded_hits(
+            &[leaf_answer(vec![reranked_low, dense_only])],
+            TOP_HITS,
+        ));
         assert!(answer.response.starts_with("Second"), "{}", answer.response);
         assert_eq!(answer.cited[0], "Second doc");
     }
 
     #[test]
-    fn duplicate_hits_across_kinds_are_quoted_and_cited_once() {
+    fn a_nan_score_is_dropped_like_the_runtime_floor() {
+        let mut nan = hit(1, "NaN scored passage", "NaN doc", 0.0);
+        nan.scores.dense = Some(f32::NAN);
+        assert_eq!(
+            answer_from_hits(ground::grounded_hits(&[leaf_answer(vec![nan])], TOP_HITS)),
+            Answer {
+                response: String::new(),
+                cited: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn hits_below_the_runtime_floor_are_not_passages() {
+        let weak = hit(1, "Weakly matching pack guidance", "Guide", 0.20);
+        let negative = hit(2, "Unrelated pack", "Pack", -0.05);
+        assert_eq!(
+            answer_from_hits(ground::grounded_hits(
+                &[leaf_answer(vec![weak.clone(), negative.clone()])],
+                TOP_HITS
+            )),
+            Answer {
+                response: String::new(),
+                cited: Vec::new()
+            }
+        );
+        let strong = hit(3, "Returns take 30 days.", "Returns policy", 0.85);
+        let answer = answer_from_hits(ground::grounded_hits(
+            &[leaf_answer(vec![weak, negative, strong])],
+            TOP_HITS,
+        ));
+        assert_eq!(answer.response, "Returns take 30 days.");
+        assert_eq!(answer.cited, ["Returns policy"]);
+    }
+
+    #[test]
+    fn one_hit_per_chunk_across_kinds_is_quoted_and_cited_once() {
         let a = hit(1, "Returns take 30 days.", "Returns policy", 0.9);
-        let b = hit(2, "Returns take 30 days.", "Returns policy", 0.85);
+        let b = hit(1, "Returns take 30 days.", "Returns policy", 0.85);
         let c = hit(3, "Other policy", "Other", 0.7);
-        let answer = compose_answer(vec![leaf_answer(vec![a]), leaf_answer(vec![b, c])]).unwrap();
+        let answer = answer_from_hits(ground::grounded_hits(
+            &[leaf_answer(vec![a]), leaf_answer(vec![b, c])],
+            TOP_HITS,
+        ));
         assert_eq!(
             answer.response.matches("Returns take 30 days.").count(),
             1,
@@ -1368,18 +1310,31 @@ mod tests {
     }
 
     #[test]
-    fn partial_failure_still_answers_and_all_failure_is_an_error() {
+    fn any_failed_or_degraded_kind_fails_the_answer() {
         let web = hit(1, "Returns take 30 days.", "Returns policy", 0.9);
-        let ok = compose_answer(vec![Err("rate_limited"), leaf_answer(vec![web])]).unwrap();
-        assert!(ok.response.contains("Returns take 30 days."));
-        assert_eq!(ok.cited, ["Returns policy"]);
+        // a partial answer over the kinds that succeeded can cite the wrong source: never answer with it
         assert_eq!(
-            compose_answer(vec![Err("rate_limited"), Err("unavailable")]).unwrap_err(),
-            "unavailable"
+            collect_answers(vec![
+                Err("rate_limited"),
+                Ok(leaf_answer(vec![web.clone()]))
+            ]),
+            Err("rate_limited")
+        );
+        assert_eq!(
+            collect_answers(vec![Err("rate_limited"), Err("unavailable")]),
+            Err("rate_limited")
+        );
+        // R11: a pinned pack left out fails the answer in the runtime (`knowledge_degraded`), so it fails here too
+        let mut degraded = leaf_answer(vec![web]);
+        degraded.degraded.push("policy@1".into());
+        assert_eq!(
+            collect_answers(vec![Ok(degraded)]),
+            Err("knowledge_degraded")
         );
         let empty: Vec<Result<LeafSetAnswer, &'static str>> = Vec::new();
+        assert!(collect_answers(empty).unwrap().is_empty());
         assert_eq!(
-            compose_answer(empty).unwrap(),
+            answer_from_hits(ground::grounded_hits(&[], TOP_HITS)),
             Answer {
                 response: String::new(),
                 cited: Vec::new()
@@ -1418,52 +1373,6 @@ mod tests {
             "peak in-flight kind searches {} exceeds {KIND_CONCURRENCY}",
             peak.load(Ordering::SeqCst)
         );
-    }
-
-    #[test]
-    fn multilingual_hits_are_filtered_to_the_job_language() {
-        let en_src = Uuid::from_u128(11);
-        let fr_src = Uuid::from_u128(12);
-        let mut sources: HashMap<Uuid, String> = HashMap::new();
-        sources.insert(en_src, "en".into());
-        sources.insert(fr_src, "fr".into());
-        let en: Hit = serde_json::from_value(json!({
-            "chunk_id": Uuid::from_u128(1), "document_id": Uuid::from_u128(1001),
-            "text": "Merqi runs your revenue motion.", "source": "website",
-            "title": "Merqi", "scores": {"dense": 0.8}, "source_id": en_src.to_string(),
-        }))
-        .unwrap();
-        let fr: Hit = serde_json::from_value(json!({
-            "chunk_id": Uuid::from_u128(2), "document_id": Uuid::from_u128(1002),
-            "text": "Merqi pilote votre moteur de revenus.", "source": "website",
-            "title": "Merqi", "scores": {"dense": 0.9}, "source_id": fr_src.to_string(),
-        }))
-        .unwrap();
-        let pack: Hit = serde_json::from_value(json!({
-            "chunk_id": Uuid::from_u128(3), "document_id": Uuid::from_u128(1003),
-            "text": "Policy text.", "source": "pack", "title": "base/policy@1",
-            "scores": {"dense": 0.7}, "layer": "platform", "pack": "base/policy@1",
-        }))
-        .unwrap();
-        let upload = Uuid::from_u128(5);
-        let mut uploads: HashMap<Uuid, String> = HashMap::new();
-        uploads.insert(upload, "nl".into());
-        let nl: Hit = serde_json::from_value(json!({
-            "chunk_id": Uuid::from_u128(4), "document_id": Uuid::from_u128(1004),
-            "text": "Merqi stuurt je omzet.", "source": "upload",
-            "title": "Merqi", "scores": {"dense": 0.6},
-            "source_id": format!("upload:{upload}"),
-        }))
-        .unwrap();
-        let out = filter_language(
-            vec![leaf_answer(vec![en, fr, pack, nl])],
-            "en",
-            &uploads,
-            &sources,
-        );
-        let hits = &out[0].as_ref().unwrap().resp.results;
-        let texts: Vec<&str> = hits.iter().map(|h| h.text.as_str()).collect();
-        assert_eq!(texts, ["Merqi runs your revenue motion.", "Policy text."]);
     }
 
     #[test]
