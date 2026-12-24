@@ -799,7 +799,19 @@ async fn resolve_endpoint_accepts_model_less_services() {
         ("docling", "https://docling.example/v1", "docling-key"),
         ("unlimited_svg", "https://svg.example/v1", "svg-key"),
     ] {
-        common::services::put(&e, tenant, service, None, "", url, "", token).await;
+        // Valid placeholders for the non-empty identifier columns the CHECK constraints ask
+        // for; the UPDATE below then clears both columns to NULL before resolve_endpoint runs.
+        common::services::put(
+            &e,
+            tenant,
+            service,
+            None,
+            "native",
+            url,
+            "placeholder",
+            token,
+        )
+        .await;
     }
     sqlx::query(
         "UPDATE tenant_service_endpoint SET model = NULL, api_format = NULL \
@@ -837,7 +849,7 @@ async fn resolve_endpoint_accepts_model_less_services() {
         Some("acme"),
         "openai_chat",
         "https://llm.example/v1",
-        "",
+        "placeholder",
         "small-key",
     )
     .await;

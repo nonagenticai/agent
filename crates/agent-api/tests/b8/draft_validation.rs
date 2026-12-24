@@ -1075,7 +1075,7 @@ async fn openai_chat_decision_model_judges_draft_validation_without_laya() {
 }
 
 #[tokio::test]
-async fn systemone_decision_model_prefers_the_llm_small_chat_judge_for_draft_validation() {
+async fn systemone_decision_model_judges_draft_validation_through_laya() {
     let (base, rec) = recording_fake().await;
     let x = setup_with_base(base, Uuid::new_v4(), JudgeMode::Systemone).await;
     let a = order_activity(&x);
@@ -1089,23 +1089,23 @@ async fn systemone_decision_model_prefers_the_llm_small_chat_judge_for_draft_val
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["runs"][0]["summary"]["pass"], 1, "{v}");
     assert_eq!(usage_count(&x, "judge").await, 2);
-    let calls = rec.judge_chat.lock().unwrap();
+    let calls = rec.laya_judge.lock().unwrap();
     assert_eq!(
         calls.len(),
         2,
-        "llm_small judges both sides when decision_model is the Laya classifier"
+        "decision_model judges both sides when it is the Laya classifier"
     );
     for (headers, body) in calls.iter() {
-        assert_eq!(body["model"], json!("m"));
+        assert_eq!(body["model"], json!("jev-test"));
         let auth = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        assert_eq!(auth.as_deref(), Some("Bearer sk-llm"));
+        assert_eq!(auth.as_deref(), Some("Bearer laya-test-token"));
     }
     assert!(
-        rec.laya_judge.lock().unwrap().is_empty(),
-        "Laya /v1/systemone is only used for gates when llm_small serves the judge"
+        rec.judge_chat.lock().unwrap().is_empty(),
+        "llm_small is not consulted for validation when decision_model is configured"
     );
 }
 
