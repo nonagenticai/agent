@@ -183,6 +183,99 @@ pub fn allow_test_loopback_port(port: u16) {
     let _ = port;
 }
 
+/// Test-only: register an exact hostname -> resolved addresses mapping for the slot-sync destination
+/// check (debug builds only; a no-op in release). Mirrors [`allow_test_loopback_port`]: an offline
+/// test can make a "public-looking" hostname resolve to a private address.
+pub fn allow_test_host_resolution(host: &str, ips: &[IpAddr]) {
+    #[cfg(debug_assertions)]
+    test_hosts::allow(host, ips);
+    #[cfg(not(debug_assertions))]
+    let _ = (host, ips);
+}
+
+/// Test-only hostname resolution for the slot-sync destination check (debug builds only). An explicit
+/// registration wins; RFC 2606 reserved documentation/test names (`*.example`, `*.test`, `*.invalid`)
+/// resolve to a public address so offline fixtures that mean "a public provider" stay deterministic.
+#[cfg(debug_assertions)]
+mod test_hosts {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Mutex, OnceLock};
+
+    fn map() -> &'static Mutex<HashMap<String, Vec<IpAddr>>> {
+        static MAP: OnceLock<Mutex<HashMap<String, Vec<IpAddr>>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn norm(host: &str) -> String {
+        host.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    pub fn allow(host: &str, ips: &[IpAddr]) {
+        map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(norm(host), ips.to_vec());
+    }
+
+    pub fn resolve(host: &str) -> Option<Vec<IpAddr>> {
+        let h = norm(host);
+        if let Some(ips) = map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&h)
+        {
+            return Some(ips.clone());
+        }
+        if is_reserved_example_name(&h) {
+            return Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        }
+        None
+    }
+
+    /// The RFC 2606 reserved documentation/test names: the `*.example`/`*.test`/`*.invalid`
+    /// suffixes and the `example.com` / `example.net` / `example.org` domains (and subdomains).
+    fn is_reserved_example_name(h: &str) -> bool {
+        h == "example.com"
+            || h.ends_with(".example.com")
+            || h == "example.net"
+            || h.ends_with(".example.net")
+            || h == "example.org"
+            || h.ends_with(".example.org")
+            || h.ends_with(".example")
+            || h.ends_with(".test")
+            || h.ends_with(".invalid")
+    }
+}
+
+/// The debug test mapping of `host` (release builds: `None`).
+pub(crate) fn test_host_resolution(host: &str) -> Option<Vec<IpAddr>> {
+    #[cfg(debug_assertions)]
+    {
+        test_hosts::resolve(host)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = host;
+        None
+    }
+}
+
+/// Resolve `host:port` with the system resolver (the same `tokio::net::lookup_host` the destination
+/// admission uses), returning every answer: an empty list stays `Some(vec![])`, only a DNS error or
+/// timeout is `None`.
+pub(crate) async fn lookup_host_addrs(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Option<Vec<IpAddr>> {
+    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .ok()?
+        .ok()?;
+    Some(addrs.map(|a| a.ip()).collect())
+}
+
 /// The debug-only loopback admission used by tests' local HTTP fakes. A local harness may list
 /// its fake ports in the debug-only environment variable `TENANT_SERVICES_TEST_LOOPBACK_PORTS`
 /// (comma-separated); release builds compile this module out and never read it.

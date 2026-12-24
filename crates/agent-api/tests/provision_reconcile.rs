@@ -3,8 +3,10 @@
 //! nothing is queued, and suspended / archived tenants are skipped. Real Postgres 18 (one container for this binary).
 use crate::common;
 
+use agent_api::providers::kinds::Slot;
 use agent_api::providers::slots;
 use agent_api::provision::reconcile::run_once;
+use agent_api::services::policy::allow_test_host_resolution;
 use common::strata_fake::{self, StrataFake, lock};
 use common::{TestEnv, insert_tenant};
 use serde_json::{Value, json};
@@ -276,4 +278,54 @@ async fn platform_internal_slot_destination_is_not_reported_as_drift() {
     let r = run_once(&e.state).await.unwrap();
     assert_eq!((r.tenants, r.drift_found, r.failed), (1, 0, 0), "{r:?}");
     assert_eq!(drift(&e, t, "strata_rag").await, None);
+}
+
+/// @verify=TSAF.1.3: a public-looking row whose hostname resolves to a private address is treated as
+/// skipped by the reconciler (deployment default expected, no drift against the tenant).
+#[tokio::test]
+async fn resolved_private_destination_reconcile_expects_default() {
+    let t = Uuid::new_v4();
+    let (e, fake) = world(&[t]).await;
+    allow_test_host_resolution(
+        "private-resolution.example",
+        &["10.0.0.5"
+            .parse::<std::net::IpAddr>()
+            .expect("private address")],
+    );
+    lock(&fake.rag).tenant_providers.insert(
+        t,
+        json!({
+            "embed": {"source": "default"},
+            "rerank": {"source": "default"},
+            "chat": {"source": "default"}
+        }),
+    );
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, \
+             token_sealed, token_fpr, token_aad, updated_by) \
+         VALUES ($1, 'embedding', $2, 'openai_compatible', 'openai_embeddings', \
+                 'https://private-resolution.example/v1', 'bge-m3', 'v2:p1:AAAA', 'abcd1234', \
+                 $1::text || ':service_token:' || $2::text, 'test')",
+    )
+    .bind(t)
+    .bind(Uuid::new_v4())
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let mut conn = e.owner.acquire().await.unwrap();
+    let row = agent_api::services::row(&mut conn, t, "embedding")
+        .await
+        .unwrap()
+        .expect("the embedding row");
+    assert_eq!(
+        slots::expected_cap(Slot::Embed, Some(&row)).await,
+        json!({"source": "default"}),
+        "a resolved-private destination expects the deployment default"
+    );
+    drop(conn);
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!((r.tenants, r.drift_found, r.failed), (1, 0, 0), "{r:?}");
+    assert_eq!(drift(&e, t, "strata_rag").await, None);
+    assert_eq!(writes(&fake), Vec::<String>::new());
 }

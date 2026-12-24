@@ -397,13 +397,19 @@ pub fn observed_of(cap: Option<&Value>) -> Value {
 /// A registration whose slot sync is blocked (platform-internal/non-public destination, or a chat format strata's
 /// OpenAI chat dialect cannot speak) is never pushed to strata, so its expected value is the deployment default and
 /// the reconciler reports no drift against it.
-pub fn expected_cap(slot: Slot, row: Option<&EndpointRow>) -> Value {
-    match row {
-        Some(r)
-            if r.destination_url.is_some()
+pub async fn expected_cap(slot: Slot, row: Option<&EndpointRow>) -> Value {
+    let row_ok = match row {
+        Some(r) => {
+            r.destination_url.is_some()
                 && r.model.is_some()
-                && crate::services::row_slot_sync_block_reason(r).is_none() =>
-        {
+                && crate::services::row_slot_sync_block_reason(r)
+                    .await
+                    .is_none()
+        }
+        None => false,
+    };
+    match row {
+        Some(r) if row_ok => {
             let kind = kind_for_slot(slot, r.provider.as_deref());
             let dialect = slot.dialect(kind).unwrap_or(kind);
             json!({
@@ -447,18 +453,23 @@ fn drift_json(slot: Slot, state: Option<&SlotState>) -> Value {
 
 /// The web `ProviderSlot` of a customer tenant's slot, from its `tenant_service_endpoint` row. `withheld` (embed
 /// only): the published embed model strata does not run yet, and the roots that hold it back.
-pub fn slot_json(
+pub async fn slot_json(
     slot: Slot,
     row: Option<&EndpointRow>,
     state: Option<&SlotState>,
     withheld: Option<&Value>,
 ) -> Value {
     // A row whose slot sync is blocked is never pushed to strata (the deployment default governs).
-    let configured = row.is_some_and(|r| {
-        r.model.is_some()
-            && r.destination_url.is_some()
-            && crate::services::row_slot_sync_block_reason(r).is_none()
-    });
+    let configured = match row {
+        Some(r) => {
+            r.model.is_some()
+                && r.destination_url.is_some()
+                && crate::services::row_slot_sync_block_reason(r)
+                    .await
+                    .is_none()
+        }
+        None => false,
+    };
     let own = row.filter(|_| configured);
     let source = if configured { "tenant" } else { "default" };
     json!({
@@ -491,19 +502,21 @@ pub async fn views(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<Value>> 
     let rows = crate::services::rows(&mut *c, tenant).await?;
     let states = states(&mut *c, tenant).await?;
     let held = withheld(&mut *c, tenant).await?;
-    Ok(Slot::ALL
-        .into_iter()
-        .map(|slot| {
-            let row = rows.iter().find(|r| r.service == slot.service_key());
-            let state = states.iter().find(|r| r.slot == slot.as_str());
+    let mut out = Vec::with_capacity(Slot::ALL.len());
+    for slot in Slot::ALL {
+        let row = rows.iter().find(|r| r.service == slot.service_key());
+        let state = states.iter().find(|r| r.slot == slot.as_str());
+        out.push(
             slot_json(
                 slot,
                 row,
                 state,
                 held.as_ref().filter(|_| slot == Slot::Embed),
             )
-        })
-        .collect())
+            .await,
+        );
+    }
+    Ok(out)
 }
 
 /// One slot's view.
@@ -515,7 +528,7 @@ pub async fn view(c: &mut PgConnection, tenant: Uuid, slot: Slot) -> ApiResult<V
     } else {
         None
     };
-    Ok(slot_json(slot, row.as_ref(), state.as_ref(), held.as_ref()))
+    Ok(slot_json(slot, row.as_ref(), state.as_ref(), held.as_ref()).await)
 }
 
 /// strata's `GET /api/tenant/providers` of `service` for `tenant`, or `None` (not configured here, no token pair,

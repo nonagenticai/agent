@@ -113,27 +113,17 @@ async fn assess_gates(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<A
     area.ready = if reviewed { count(n) } else { 0 };
     area.total = count(n);
     let mut go_live = Vec::new();
-    let provider_bound = sqlx::query_scalar::<_, bool>(
-        "SELECT t.platform_owned FROM jobs j JOIN tenants t ON t.id = j.tenant_id WHERE j.id = $1",
-    )
-    .bind(cx.job.id)
-    .fetch_optional(&mut *c)
-    .await?
-    .unwrap_or(false);
-    let gates_binding = if provider_bound {
-        true
-    } else {
-        let tenant: Option<uuid::Uuid> =
-            sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
-                .bind(cx.job.id)
-                .fetch_optional(&mut *c)
-                .await?;
-        match tenant {
-            Some(t) => crate::services::row(&mut *c, t, "decision_model")
-                .await?
-                .is_some_and(|r| r.destination_url.is_some() && r.model.is_some()),
-            None => false,
-        }
+    // BYO has no platform-owned exemption: the gates binding is a real `decision_model` row
+    // (destination and model) for the job's tenant, for every tenant.
+    let tenant: Option<uuid::Uuid> = sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
+        .bind(cx.job.id)
+        .fetch_optional(&mut *c)
+        .await?;
+    let gates_binding = match tenant {
+        Some(t) => crate::services::row(&mut *c, t, "decision_model")
+            .await?
+            .is_some_and(|r| r.destination_url.is_some() && r.model.is_some()),
+        None => false,
     };
     let unbound = asked > 0 && !gates_binding;
     let (status, detail) = if n == 0 {
