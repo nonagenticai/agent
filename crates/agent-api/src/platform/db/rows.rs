@@ -1,9 +1,11 @@
 //! Layer rows (`layer_row`, migration 0041): the revision write every platform edit goes through, and the row
 //! readers (head rows, revisions, one row, override targets, untagged drafts).
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use agent_model::canonical;
+use agent_model::compile::{LayerMeta, Selection, fold_order};
 use agent_model::kinds::{self, FieldError, Kind, Op};
+use agent_model::layer::LayerKey;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -77,97 +79,152 @@ fn errors_json(errors: &[FieldError]) -> Value {
     serde_json::to_value(errors).unwrap_or(Value::Null)
 }
 
-fn find_layer(all: &[Layer], pred: impl Fn(&Layer) -> bool) -> Option<&Layer> {
-    all.iter().find(|l| pred(l))
+fn compiled_layer_metas(all: &[Layer]) -> Vec<LayerMeta> {
+    all.iter()
+        .filter_map(|l| {
+            let key = LayerKey::parse_label(&l.key).ok()?;
+            Some(LayerMeta {
+                id: l.id.to_string(),
+                key,
+                extends: l.extends.clone(),
+                tag: None,
+                tagged_at: None,
+            })
+        })
+        .collect()
 }
 
-fn region_child<'a>(all: &'a [Layer], parent: &Layer, region: Option<&str>) -> Option<&'a Layer> {
-    let region = region?;
-    find_layer(all, |l| {
-        l.scope == parent.scope
-            && l.region.as_deref() == Some(region)
-            && l.family.as_str() == parent.key.as_str()
-    })
-}
-
-/// Earlier layers whose current procedure rows a patch in `own` extends, in compile fold order
-/// (`agent_model::compile::fold_order`: a department's archetype `base_dept` then the department, then the job).
-fn procedure_inherited_layers(own: &Layer, all: &[Layer]) -> Vec<Uuid> {
-    let mut out: Vec<Uuid> = Vec::new();
-    let mut push = |l: Option<&Layer>| {
-        if let Some(l) = l
-            && l.id != own.id
-            && !out.contains(&l.id)
-        {
-            out.push(l.id);
+/// The selections under which a write in `own` can fold, for `agent_model::compile::fold_order`: a `base_dept`
+/// write folds as the archetype of every department extending it, a department write folds under every region its
+/// selection can name (the base_dept archetype's and the department's region sub-layers), and a job write folds
+/// under the job's selection from its head's `template_selection`.
+fn procedure_scenarios(own: &Layer, all: &[Layer]) -> Vec<(Selection, Option<String>)> {
+    let mut out: Vec<(Selection, Option<String>)> = Vec::new();
+    let mut push = |sel: Selection, job: Option<String>| {
+        let same = out.iter().any(|(s, j)| {
+            s.industry == sel.industry
+                && s.departments == sel.departments
+                && s.region == sel.region
+                && j == &job
+        });
+        if !same {
+            out.push((sel, job));
         }
+    };
+    let selection = |industry: Option<&str>, dept: &str, region: Option<String>| Selection {
+        industry: industry.unwrap_or_default().to_owned(),
+        departments: vec![dept.to_owned()],
+        region,
+        ..Selection::default()
     };
     match own.scope.as_str() {
         "base_dept" => {
-            // a region sub-layer composes on its parent; `base` carries no procedure rows
-            if own.region.is_some() {
-                push(find_layer(all, |l| l.key == own.family));
+            let depts: Vec<&Layer> = all
+                .iter()
+                .filter(|l| {
+                    l.scope == "industry_dept"
+                        && l.region.is_none()
+                        && l.extends.as_deref() == own.department.as_deref()
+                })
+                .collect();
+            let mut regions: BTreeSet<String> = BTreeSet::new();
+            for l in all {
+                if let Some(r) = &l.region
+                    && l.scope == "base_dept"
+                    && l.department == own.department
+                {
+                    regions.insert(r.clone());
+                }
+            }
+            for dept in &depts {
+                for l in all {
+                    if let Some(r) = &l.region
+                        && l.scope == "industry_dept"
+                        && l.industry == dept.industry
+                        && l.department == dept.department
+                    {
+                        regions.insert(r.clone());
+                    }
+                }
+            }
+            for dept in depts {
+                let industry = dept.industry.as_deref();
+                if let Some(r) = own.region.clone() {
+                    push(selection(industry, &dept.key, Some(r)), None);
+                } else {
+                    push(selection(industry, &dept.key, None), None);
+                    for r in &regions {
+                        push(selection(industry, &dept.key, Some(r.clone())), None);
+                    }
+                }
             }
         }
         "industry_dept" => {
-            if let Some(a) = own.extends.as_deref().filter(|a| !a.is_empty()) {
-                let base = find_layer(all, |l| {
-                    l.scope == "base_dept"
-                        && l.department.as_deref() == Some(a)
-                        && l.region.is_none()
-                });
-                if let Some(base) = base {
-                    push(Some(base));
-                    push(region_child(all, base, own.region.as_deref()));
+            let dept_key = if own.region.is_some() {
+                own.family.clone()
+            } else {
+                own.key.clone()
+            };
+            let Some(parent) = all.iter().find(|l| l.key == dept_key) else {
+                return out;
+            };
+            let industry = own.industry.clone().or(parent.industry.clone());
+            let mut regions: Vec<Option<String>> = Vec::new();
+            if let Some(r) = own.region.clone() {
+                regions.push(Some(r));
+            } else {
+                let archetype = parent.extends.as_deref().filter(|a| !a.is_empty());
+                let mut set: BTreeSet<String> = BTreeSet::new();
+                for l in all {
+                    let Some(r) = &l.region else {
+                        continue;
+                    };
+                    let base_child = l.scope == "base_dept"
+                        && archetype.is_some()
+                        && l.department.as_deref() == archetype;
+                    let dept_child = l.scope == "industry_dept"
+                        && l.industry == parent.industry
+                        && l.department == parent.department;
+                    if base_child || dept_child {
+                        set.insert(r.clone());
+                    }
+                }
+                regions.push(None);
+                for r in set {
+                    regions.push(Some(r));
                 }
             }
-            if own.region.is_some() {
-                push(find_layer(all, |l| {
-                    l.scope == "industry_dept" && l.key == own.family
-                }));
+            for region in regions {
+                push(selection(industry.as_deref(), &dept_key, region), None);
             }
         }
         "job" => {
-            let head = find_layer(all, |l| {
-                l.scope == "job" && l.job == own.job && l.dimension_key.is_none()
-            });
-            if let Some(selection) = head
-                .and_then(|h| h.template_selection.clone())
-                .and_then(|v| serde_json::from_value::<agent_model::compile::Selection>(v).ok())
+            let head = all
+                .iter()
+                .find(|l| l.scope == "job" && l.job == own.job && l.dimension_key.is_none());
+            let mut sel = head
+                .and_then(|h| h.template_selection.as_ref())
+                .and_then(|v| crate::design::read::selection_of_value(v).ok())
+                .unwrap_or_default();
+            if own.dimension_key.as_deref() == Some("channel")
+                && let Some(v) = own.dimension_value.clone()
+                && !sel.dimensions.channel.contains(&v)
             {
-                let region = selection.region.as_deref();
-                for dept_key in &selection.departments {
-                    let Some(dept) = find_layer(all, |l| {
-                        l.scope == "industry_dept" && l.region.is_none() && &l.key == dept_key
-                    }) else {
-                        continue;
-                    };
-                    if let Some(a) = dept.extends.as_deref().filter(|a| !a.is_empty()) {
-                        let base = find_layer(all, |l| {
-                            l.scope == "base_dept"
-                                && l.department.as_deref() == Some(a)
-                                && l.region.is_none()
-                        });
-                        if let Some(base) = base {
-                            push(Some(base));
-                            push(region_child(all, base, region));
-                        }
-                    }
-                    push(Some(dept));
-                    push(region_child(all, dept, region));
-                }
+                sel.dimensions.channel.push(v);
             }
-            push(head);
+            push(sel, own.job.clone());
         }
         _ => {}
     }
     out
 }
 
-/// The fields a `procedure` row has after `op` (`add` or `patch`) at `layer`: for a `patch` over an existing or
-/// inherited row, the current rows of the layers that fold before (and including) this one are merged top-level in
-/// compile order (`compile.rs` `apply_overlay`: `entry.fields.extend(fields)`), then the patch fields are extended
-/// over them. An `add` is its own definition; a tombstone in the chain clears the entry, as in the fold.
+/// The effective fields of a `procedure` row after `op` (`add` or `patch`) at `layer`, one dict per selection under
+/// which the layer folds (`procedure_scenarios`), following `agent_model::compile::fold_order`:
+/// base_dept archetype (+ its region child), department (+ its region child), job head and channel layers. Within
+/// a fold the current rows extend top-level in order (`compile.rs` `apply_overlay`), a tombstone clears the entry,
+/// and at this layer the existing own revision (fields, not a tombstone) then the request fields extend. An `add` is
+/// its own definition.
 async fn effective_procedure_fields(
     conn: &mut PgConnection,
     layer: &Layer,
@@ -175,12 +232,14 @@ async fn effective_procedure_fields(
     key: &str,
     op: Op,
     fields: &Value,
-) -> ApiResult<Value> {
+) -> ApiResult<Vec<Value>> {
     if op != Op::Patch {
-        return Ok(fields.clone());
+        return Ok(vec![fields.clone()]);
     }
     let all = layers::layers(&mut *conn).await?;
-    let chain = procedure_inherited_layers(layer, &all);
+    let metas = compiled_layer_metas(&all);
+    let ids: HashMap<String, Uuid> = all.iter().map(|l| (l.id.to_string(), l.id)).collect();
+    let scenarios = procedure_scenarios(layer, &all);
     let rows: Vec<(Uuid, String, Value)> = sqlx::query_as(
         "SELECT layer_id, op, fields FROM layer_row \
           WHERE kind = $1 AND key = $2 AND is_current",
@@ -193,21 +252,72 @@ async fn effective_procedure_fields(
         .into_iter()
         .map(|(id, op, fields)| (id, (op, fields)))
         .collect();
-    let mut merged = serde_json::Map::new();
-    for id in chain.iter().chain(std::iter::once(&layer.id)) {
-        let Some((row_op, row_fields)) = current.get(id) else {
-            continue;
-        };
-        if row_op == Op::Tombstone.as_str() {
-            merged.clear();
-        } else if let Some(map) = row_fields.as_object() {
-            merged.extend(map.clone());
+    let mut out: Vec<Value> = Vec::new();
+    for (sel, job) in &scenarios {
+        let mut merged = serde_json::Map::new();
+        let mut saw_own = false;
+        let mut seen: Vec<Uuid> = Vec::new();
+        for step in fold_order(&metas, sel, job.as_deref(), &[]) {
+            let Some(meta) = step.layer() else {
+                continue;
+            };
+            let Some(id) = ids.get(&meta.id).copied() else {
+                continue;
+            };
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if id == layer.id {
+                saw_own = true;
+                // the layer's own prior revision is the existing row (a tombstone revision has no fields)
+                if let Some((row_op, row_fields)) = current.get(&id)
+                    && row_op != Op::Tombstone.as_str()
+                    && let Some(map) = row_fields.as_object()
+                {
+                    merged.extend(map.clone());
+                }
+                if let Some(patch) = fields.as_object() {
+                    merged.extend(patch.clone());
+                }
+            } else if let Some((row_op, row_fields)) = current.get(&id) {
+                if row_op == Op::Tombstone.as_str() {
+                    merged.clear();
+                } else if let Some(map) = row_fields.as_object() {
+                    merged.extend(map.clone());
+                }
+            }
+        }
+        if saw_own && !out.contains(&Value::Object(merged.clone())) {
+            out.push(Value::Object(merged));
         }
     }
-    if let Some(patch) = fields.as_object() {
-        merged.extend(patch.clone());
+    if out.is_empty() {
+        // the layer folds under no derived selection (e.g. a region sub-layer of a department no job selects):
+        // fall back to its region parent, its own current row and the patch
+        let mut merged = serde_json::Map::new();
+        if layer.region.is_some()
+            && let Some(parent) = all.iter().find(|l| l.key == layer.family)
+            && let Some((row_op, row_fields)) = current.get(&parent.id)
+        {
+            if row_op == Op::Tombstone.as_str() {
+                merged.clear();
+            } else if let Some(map) = row_fields.as_object() {
+                merged.extend(map.clone());
+            }
+        }
+        if let Some((row_op, row_fields)) = current.get(&layer.id)
+            && row_op != Op::Tombstone.as_str()
+            && let Some(map) = row_fields.as_object()
+        {
+            merged.extend(map.clone());
+        }
+        if let Some(patch) = fields.as_object() {
+            merged.extend(patch.clone());
+        }
+        out.push(Value::Object(merged));
     }
-    Ok(Value::Object(merged))
+    Ok(out)
 }
 
 /// Write one revision of (`layer_key`, `kind`, `key`) in the caller's `agent_platform` transaction:
@@ -321,18 +431,20 @@ pub async fn write_revision(
         // a runnable procedure's criteria must name its steps; validate the EFFECTIVE row, because a partial patch
         // can add prose criteria over inherited/own typed steps or typed steps over inherited prose criteria. A
         // legacy non-runnable row (a prose `steps` list) does not block unrelated partial patches.
-        let effective =
+        let effective_rows =
             effective_procedure_fields(&mut *conn, &layer, kind, key, op, &fields).await?;
-        if crate::job_design::types::procedure_steps_decode(&effective).is_ok()
-            && let Err(detail) = crate::job_design::types::procedure_criteria_decode(&effective)
-        {
-            let message = format!("The {kind} row {key} is not valid: {detail}");
-            let e = FieldError::new("invalid_value", Some("success_criteria"), detail);
-            return Err(unprocessable(
-                "invalid_row",
-                message,
-                errors_json(std::slice::from_ref(&e)),
-            ));
+        for effective in &effective_rows {
+            if crate::job_design::types::procedure_steps_decode(effective).is_ok()
+                && let Err(detail) = crate::job_design::types::procedure_criteria_decode(effective)
+            {
+                let message = format!("The {kind} row {key} is not valid: {detail}");
+                let e = FieldError::new("invalid_value", Some("success_criteria"), detail);
+                return Err(unprocessable(
+                    "invalid_row",
+                    message,
+                    errors_json(std::slice::from_ref(&e)),
+                ));
+            }
         }
     }
     // D107 (KH T3): a pack reference names a kind its layer, an ancestor or an extended archetype declares

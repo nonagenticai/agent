@@ -122,6 +122,48 @@ async fn arch_dept_layer(owner: &PgPool, industry: &str, dept: &str, archetype: 
     key
 }
 
+/// A `base_dept/<department>/region/<region>` sub-layer; its key.
+async fn base_dept_region_layer(owner: &PgPool, dept: &str, region: &str) -> String {
+    let parent = format!("base_dept/{dept}");
+    let key = format!("{parent}/region/{region}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, department, region, family) \
+         VALUES ($1, 'base_dept', $2, $3, $4)",
+    )
+    .bind(&key)
+    .bind(dept)
+    .bind(region)
+    .bind(&parent)
+    .execute(owner)
+    .await
+    .expect("insert a base_dept region sub-layer");
+    key
+}
+
+/// An `industry_dept/<industry>/<dept>/region/<region>` sub-layer; its key.
+async fn industry_dept_region_layer(
+    owner: &PgPool,
+    industry: &str,
+    dept: &str,
+    region: &str,
+) -> String {
+    let parent = format!("industry_dept/{industry}/{dept}");
+    let key = format!("{parent}/region/{region}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, industry, department, region, family) \
+         VALUES ($1, 'industry_dept', $2, $3, $4, $5)",
+    )
+    .bind(&key)
+    .bind(industry)
+    .bind(dept)
+    .bind(region)
+    .bind(&parent)
+    .execute(owner)
+    .await
+    .expect("insert an industry_dept region sub-layer");
+    key
+}
+
 /// `write_revision` in its own platform transaction, committed when it succeeds.
 async fn write(
     db: &PgPool,
@@ -1050,6 +1092,125 @@ async fn partial_procedure_patch_validates_effective_fields() {
     )
     .await
     .expect("an unrelated partial patch on a legacy bare-count row is accepted");
+}
+
+/// The effective-fields chain follows `compile::fold_order` for region sub-layers: a region sub-layer write sees
+/// the base_dept archetype before the parent department, and a non-region department patch sees the base_dept
+/// archetype's same-region child's typed steps. Mutation: omitting those inherited rows let a patch-only prose
+/// success_criteria through at the region sub-layer and over a base-dept region child's typed steps.
+#[tokio::test]
+async fn region_and_inherited_patches_validate_with_fold_order() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let step = |n: u32, name: &str, op: &str, effect: &str| {
+        json!({
+            "step_number": n, "phase": n - 1, "name": name, "operation": op, "variant": null,
+            "modality": if effect == "R" { "observe" } else { "request" }, "side_effect": effect,
+            "identity_level": "2", "confirm_back": false, "gate": false, "args": {},
+            "preconditions": [], "postconditions": [], "performed_by": null, "max_per_case": null,
+        })
+    };
+    let steps = json!([
+        step(1, "complaint", "case.create", "W"),
+        step(2, "handover", "case.create", "W"),
+    ]);
+    let prose = json!(["every complaint is recorded as a case"]);
+    let tool_requirements = json!(["case.create{complaint}", "case.create{handover}"]);
+
+    // region sub-layer of a department extending a typed base_dept archetype
+    let base = base_dept_layer(&e.owner, "t7_regarch").await;
+    let _dept = arch_dept_layer(&e.owner, "t7regind", "t7regdept", "t7_regarch").await;
+    let region = industry_dept_region_layer(&e.owner, "t7regind", "t7regdept", "nl").await;
+    write(
+        db,
+        &base,
+        Kind::Procedure,
+        "region_proc@1",
+        Op::Add,
+        json!({
+            "label": "Region procedure", "steps": steps.clone(),
+            "success_criteria": ["complaint", "handover"],
+            "tool_requirements": tool_requirements.clone(),
+        }),
+    )
+    .await
+    .expect("base_dept typed procedure");
+    let bad = write(
+        db,
+        &region,
+        Kind::Procedure,
+        "region_proc@1",
+        Op::Patch,
+        json!({"success_criteria": prose.clone()}),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+    write(
+        db,
+        &region,
+        Kind::Procedure,
+        "region_proc@1",
+        Op::Patch,
+        json!({"success_criteria": ["handover"]}),
+    )
+    .await
+    .expect("step-name criteria patch at the region sub-layer is accepted");
+
+    // non-region department patch over typed steps carried by the base_dept region child
+    let base2 = base_dept_layer(&e.owner, "t7_regarch2").await;
+    let base2_nl = base_dept_region_layer(&e.owner, "t7_regarch2", "nl").await;
+    let dept2 = arch_dept_layer(&e.owner, "t7regind", "t7regdept2", "t7_regarch2").await;
+    write(
+        db,
+        &base2,
+        Kind::Procedure,
+        "region_child_proc@1",
+        Op::Add,
+        json!({"label": "Region child procedure", "steps": 5}),
+    )
+    .await
+    .expect("base_dept bare-count row");
+    write(
+        db,
+        &base2_nl,
+        Kind::Procedure,
+        "region_child_proc@1",
+        Op::Patch,
+        json!({
+            "steps": steps.clone(), "success_criteria": ["complaint", "handover"],
+            "tool_requirements": tool_requirements,
+        }),
+    )
+    .await
+    .expect("base_dept region child typed steps");
+    let bad = write(
+        db,
+        &dept2,
+        Kind::Procedure,
+        "region_child_proc@1",
+        Op::Patch,
+        json!({"success_criteria": prose.clone()}),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+    write(
+        db,
+        &dept2,
+        Kind::Procedure,
+        "region_child_proc@1",
+        Op::Patch,
+        json!({"success_criteria": ["complaint", "handover"]}),
+    )
+    .await
+    .expect("valid step-name criteria over the base-dept region child steps is accepted");
 }
 
 #[tokio::test]
