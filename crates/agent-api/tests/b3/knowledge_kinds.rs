@@ -1907,9 +1907,10 @@ async fn validation_answer_filters_multilingual_hits_to_the_job_language() {
 }
 
 /// `kinds::filter_hits_for_locale` is a no-op for a single-language job (`jobs.languages.len() <= 1`): the
-/// validation answerer returns every hit the release searched.
+/// validation answerer returns the fr source and the nl upload the multilingual job drops (the grounded answer
+/// still keeps at most `TOP_HITS` = 3 hits, so the lowest-scored `und` hit is the one left out).
 #[tokio::test]
-async fn validation_answer_keeps_every_hit_on_a_single_language_job() {
+async fn validation_answer_keeps_language_unfiltered_on_a_single_language_job() {
     let w = locale_world().await;
     set_languages(&w, &["en"]).await;
     let answer = validation_answer(&w, "en").await;
@@ -1917,13 +1918,12 @@ async fn validation_answer_keeps_every_hit_on_a_single_language_job() {
         "Returns are accepted within 30 days.",
         "Les retours sont acceptés sous 30 jours.",
         "Retouren worden binnen 30 dagen geaccepteerd.",
-        "Opening hours are 9 to 5.",
     ] {
         assert!(answer.response.contains(text), "{text}: {answer:?}");
     }
     assert_eq!(
         answer.cited,
-        ["en policy", "fr policy", "nl upload", "und"],
+        ["en policy", "fr policy", "nl upload"],
         "{answer:?}"
     );
 }
