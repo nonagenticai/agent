@@ -682,8 +682,9 @@ async fn pulse_counts_prod_operation_calls_from_every_release() {
         .unwrap();
     }
     let o = ok(&fx, "/overview").await;
-    assert_eq!(o["pulse"]["op_calls_30d"], 4, "{o}");
-    assert_eq!(o["pulse"]["op_errors_30d"], 1, "{o}");
+    // every release, 30 days: 4 `shop` calls + the retired-release `legacy` failure; 2 errors (one per instance)
+    assert_eq!(o["pulse"]["op_calls_30d"], 5, "{o}");
+    assert_eq!(o["pulse"]["op_errors_30d"], 2, "{o}");
     // operation health reads the current release only: the retired release's failure is history, not an alert
     assert_eq!(o["pulse"]["failing_ops"], Value::Array(Vec::new()), "{o}");
     assert!(
@@ -740,7 +741,7 @@ async fn pulse_counts_prod_operation_calls_from_every_release() {
     assert_eq!(failing.len(), 1, "{o}");
     assert_eq!(failing[0]["code"], "refund.create", "{o}");
     assert_eq!(o["pulse"]["failing_ops"][0]["op"], "refund.create", "{o}");
-    assert_eq!(o["pulse"]["op_calls_30d"], 5, "{o}");
+    assert_eq!(o["pulse"]["op_calls_30d"], 6, "{o}");
     // a current-release failure degrades the routed system's health row (`shop`: 1 ok + 1 error on the current release)
     let shop = health(&o, "shop");
     assert_eq!(
