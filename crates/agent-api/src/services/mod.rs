@@ -42,6 +42,8 @@ pub const DESTINATION_POLICY_JSON: &str =
 
 /// The probe's whole budget.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The DNS budget of the slot-sync destination check.
+const SLOT_SYNC_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The saved fields' limits.
 const MAX_URL: usize = 2048;
 const MAX_SECRET: usize = 4096;
@@ -1021,14 +1023,23 @@ pub async fn save_endpoint(
         .fetch_one(&mut *c)
         .await?;
     let token_replaced = matches!(write.token, TokenChange::Replace(_));
-    let had_public_destination = existing
-        .is_some_and(|r| r.destination_url.is_some() && row_slot_sync_block_reason(r).is_none());
+    let slot = slot_for_service(&row.service);
+    let row_blocked = match slot {
+        Some(_) => row_slot_sync_block_reason(&row).await,
+        None => None,
+    };
+    let existing_blocked = match existing.filter(|_| slot.is_some()) {
+        Some(r) => row_slot_sync_block_reason(r).await,
+        None => None,
+    };
+    let had_public_destination =
+        existing.is_some_and(|r| r.destination_url.is_some()) && existing_blocked.is_none();
     sync_slot(c, tenant, &row, token_replaced, had_public_destination).await?;
-    if let Some(slot) = slot_for_service(&row.service) {
+    if let Some(slot) = slot {
         let from = existing
-            .filter(|r| row_slot_sync_block_reason(r).is_none())
+            .filter(|_| existing_blocked.is_none())
             .and_then(|r| r.model.as_deref());
-        let to = if row_slot_sync_block_reason(&row).is_none() {
+        let to = if row_blocked.is_none() {
             row.model.as_deref()
         } else {
             None
@@ -1057,17 +1068,27 @@ pub async fn delete_endpoint(
         // Skip only an internal/platform destination that was never pushed. A format-blocked chat
         // row may hold an older pushed registration (e.g. before the chat dialect check), so its
         // deletion always queues the removal.
-        let skipped = existing
-            .as_ref()
-            .is_some_and(|r| slot_sync_skip_reason(r.destination_url.as_deref()).is_some());
+        let slot = slot_for_service(service);
+        let skipped = match existing.as_ref().filter(|_| slot.is_some()) {
+            Some(r) => slot_sync_skip_reason(r.destination_url.as_deref())
+                .await
+                .is_some(),
+            None => false,
+        };
         if !skipped {
             sync_slot_removed(c, tenant, service).await?;
         }
-        if let Some(slot) = slot_for_service(service) {
-            let from = existing
-                .as_ref()
-                .filter(|r| row_slot_sync_block_reason(r).is_none())
-                .and_then(|r| r.model.as_deref());
+        if let Some(slot) = slot {
+            let from = match existing.as_ref() {
+                Some(r) => {
+                    if row_slot_sync_block_reason(r).await.is_none() {
+                        r.model.as_deref()
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
             crate::knowledge::model_changes::on_slot_saved(c, tenant, slot, from, None, by).await?;
         }
     }
@@ -1090,7 +1111,27 @@ fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
 /// Why a slot service's destination must not be pushed to strata (`provider_host_not_allowed`): strata only
 /// accepts a public host. Platform-internal destinations (`api.nonagentic.ai`, `*.internal`, `*.cluster.local`,
 /// private/tailnet IP literals) are skipped explicitly instead of failing the outbox row and alerting operators.
-pub fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
+/// A public-looking hostname is resolved with the destination-policy resolver and every answer must be public;
+/// an empty or any non-public answer skips the row as `non_public_destination` (a failed lookup as
+/// `unresolved_destination`).
+pub async fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
+    slot_sync_skip_reason_with(url, |host, port| resolve_slot_host(host, port)).await
+}
+
+/// The real slot-sync hostname resolver: the debug test mapping first, then the system resolver.
+async fn resolve_slot_host(host: String, port: u16) -> Option<Vec<std::net::IpAddr>> {
+    if let Some(ips) = policy::test_host_resolution(&host) {
+        return Some(ips);
+    }
+    policy::lookup_host_addrs(&host, port, SLOT_SYNC_RESOLVE_TIMEOUT).await
+}
+
+/// [`slot_sync_skip_reason`] with the hostname resolver injected (offline unit tests).
+async fn slot_sync_skip_reason_with<F, Fut>(url: Option<&str>, resolve: F) -> Option<&'static str>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<std::net::IpAddr>>>,
+{
     let raw = url?.trim();
     let parsed = Url::parse(raw).ok()?;
     let raw_host = crate::netguard::bare_host(&parsed);
@@ -1107,23 +1148,50 @@ pub fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
     {
         return Some("internal_destination");
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>()
-        && !crate::netguard::is_public(ip)
-    {
-        return Some("non_public_destination");
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return if crate::netguard::is_public(ip) {
+            None
+        } else {
+            Some("non_public_destination")
+        };
     }
-    None
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    match resolve(host.to_ascii_lowercase(), port).await {
+        None => Some("unresolved_destination"),
+        Some(addrs)
+            if addrs.is_empty() || addrs.iter().any(|ip| !crate::netguard::is_public(*ip)) =>
+        {
+            Some("non_public_destination")
+        }
+        Some(_) => None,
+    }
 }
 
 /// Why a slot service registration must not be pushed to strata: its destination is skipped by
 /// [`slot_sync_skip_reason`], or it is a chat registration whose format strata's OpenAI chat dialect
 /// cannot speak (only `openai_chat` is compatible).
-pub fn slot_sync_block_reason(
+pub async fn slot_sync_block_reason(
     service: &str,
     api_format: Option<&str>,
     destination_url: Option<&str>,
 ) -> Option<&'static str> {
-    if let Some(reason) = slot_sync_skip_reason(destination_url) {
+    slot_sync_block_reason_with(service, api_format, destination_url, |host, port| {
+        resolve_slot_host(host, port)
+    })
+    .await
+}
+
+async fn slot_sync_block_reason_with<F, Fut>(
+    service: &str,
+    api_format: Option<&str>,
+    destination_url: Option<&str>,
+    resolve: F,
+) -> Option<&'static str>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<std::net::IpAddr>>>,
+{
+    if let Some(reason) = slot_sync_skip_reason_with(destination_url, resolve).await {
         return Some(reason);
     }
     if slot_for_service(service) == Some(crate::providers::kinds::Slot::Chat)
@@ -1135,12 +1203,13 @@ pub fn slot_sync_block_reason(
 }
 
 /// [`slot_sync_block_reason`] for a stored endpoint row.
-pub fn row_slot_sync_block_reason(row: &EndpointRow) -> Option<&'static str> {
+pub async fn row_slot_sync_block_reason(row: &EndpointRow) -> Option<&'static str> {
     slot_sync_block_reason(
         &row.service,
         row.api_format.as_deref(),
         row.destination_url.as_deref(),
     )
+    .await
 }
 
 /// Mirror a saved slot service into a `connections_put` outbox row for strata. The sealed token stays on
@@ -1157,7 +1226,7 @@ async fn sync_slot(
     let Some(slot) = slot_for_service(&row.service) else {
         return Ok(());
     };
-    if let Some(reason) = row_slot_sync_block_reason(row) {
+    if let Some(reason) = row_slot_sync_block_reason(row).await {
         let host = row
             .destination_url
             .as_deref()
@@ -1275,12 +1344,15 @@ pub struct ProbeOutcome {
 
 impl ProbeOutcome {
     fn unconfigured() -> Self {
+        Self::unconfigured_with_detail(None)
+    }
+    fn unconfigured_with_detail(detail: Option<String>) -> Self {
         Self {
             state: "unconfigured",
             http_status: None,
             status_class: None,
             latency_ms: None,
-            detail: None,
+            detail,
         }
     }
     fn refused(reason: &str) -> Self {
@@ -1323,7 +1395,11 @@ pub async fn probe(
     token: Option<&str>,
 ) -> ProbeOutcome {
     let Some(url_string) = formats::probe_url(destination_url, api_format) else {
-        return ProbeOutcome::refused("insecure_scheme");
+        // No probe path for the format is not a destination refusal: the format is not one this
+        // contract can probe, so the probe makes no request and says which format it could not probe.
+        return ProbeOutcome::unconfigured_with_detail(Some(format!(
+            "no probe path for api_format {api_format:?}"
+        )));
     };
     // Validate syntax/static rules before the async client build, and surface the specific reason.
     if let Err(r) = policy::check_destination_url(&url_string) {
@@ -2021,22 +2097,22 @@ mod tests {
         assert_eq!(e.code, "token_required");
     }
 
-    #[test]
-    fn slot_sync_skips_platform_internal_and_non_public_destinations() {
+    #[tokio::test]
+    async fn slot_sync_skips_platform_internal_and_non_public_destinations() {
         assert_eq!(
-            slot_sync_skip_reason(Some("https://api.nonagentic.ai/inference-router")),
+            slot_sync_skip_reason(Some("https://api.nonagentic.ai/inference-router")).await,
             Some("platform_internal_destination")
         );
         assert_eq!(
-            slot_sync_skip_reason(Some("https://inference-router.internal/v1")),
+            slot_sync_skip_reason(Some("https://inference-router.internal/v1")).await,
             Some("internal_destination")
         );
         assert_eq!(
-            slot_sync_skip_reason(Some("https://10.0.0.5/v1")),
+            slot_sync_skip_reason(Some("https://10.0.0.5/v1")).await,
             Some("non_public_destination")
         );
         assert_eq!(
-            slot_sync_skip_reason(Some("https://198.51.100.10/v1")),
+            slot_sync_skip_reason(Some("https://198.51.100.10/v1")).await,
             Some("non_public_destination")
         );
         for url in [
@@ -2046,19 +2122,102 @@ mod tests {
             "https://[::1]/v1",
         ] {
             assert_eq!(
-                slot_sync_skip_reason(Some(url)),
+                slot_sync_skip_reason(Some(url)).await,
                 Some("non_public_destination"),
                 "{url}"
             );
         }
         assert_eq!(
-            slot_sync_skip_reason(Some("https://[2606:4700:4700::1111]/v1")),
+            slot_sync_skip_reason(Some("https://[2606:4700:4700::1111]/v1")).await,
             None
         );
         assert_eq!(
-            slot_sync_skip_reason(Some("https://provider.example/v1")),
+            slot_sync_skip_reason(Some("https://provider.example/v1")).await,
             None
         );
-        assert_eq!(slot_sync_skip_reason(None), None);
+        assert_eq!(slot_sync_skip_reason(None).await, None);
+    }
+
+    fn resolve_to(
+        ips: &[&str],
+    ) -> impl FnOnce(String, u16) -> std::future::Ready<Option<Vec<std::net::IpAddr>>> {
+        let ips: Vec<std::net::IpAddr> = ips.iter().map(|s| s.parse().expect("test ip")).collect();
+        move |_host: String, _port: u16| std::future::ready(Some(ips))
+    }
+
+    /// @verify=TSAF.1.1: a public-looking hostname resolving only to non-public addresses is skipped as
+    /// `non_public_destination`, so its slot is never queued for strata.
+    #[tokio::test]
+    async fn slot_sync_skips_hostname_resolving_non_public() {
+        for (url, ips) in [
+            ("https://provider.example/v1", &["10.0.0.5"][..]),
+            (
+                "https://mixed.example/v1",
+                &["93.184.216.34", "10.0.0.5"][..],
+            ),
+            ("https://ula.example/v1", &["fd12:3456::10"][..]),
+        ] {
+            assert_eq!(
+                slot_sync_skip_reason_with(Some(url), resolve_to(ips)).await,
+                Some("non_public_destination"),
+                "{url}"
+            );
+            assert_eq!(
+                slot_sync_block_reason_with("embedding", None, Some(url), resolve_to(ips)).await,
+                Some("non_public_destination"),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            slot_sync_skip_reason_with(Some("https://empty.example/v1"), resolve_to(&[])).await,
+            Some("non_public_destination"),
+            "an empty resolution is non-public"
+        );
+        assert_eq!(
+            slot_sync_skip_reason_with(Some("https://gone.example/v1"), |_h: String, _p: u16| {
+                std::future::ready(None::<Vec<std::net::IpAddr>>)
+            })
+            .await,
+            Some("unresolved_destination")
+        );
+    }
+
+    /// @verify=TSAF.1.2: a hostname resolving to a public address still syncs its embed slot.
+    #[tokio::test]
+    async fn slot_sync_syncs_public_host_resolved_destination() {
+        let public = ["93.184.216.34"];
+        assert_eq!(
+            slot_sync_skip_reason_with(Some("https://provider.example/v1"), resolve_to(&public))
+                .await,
+            None
+        );
+        assert_eq!(
+            slot_sync_block_reason_with(
+                "embedding",
+                Some("openai_embeddings"),
+                Some("https://provider.example/v1"),
+                resolve_to(&public),
+            )
+            .await,
+            None,
+            "the embed slot connection is queued"
+        );
+    }
+
+    /// @verify=TSAF.4.1: a probe whose format has no probe path is unconfigured (detail names the
+    /// format), never a destination refusal.
+    #[tokio::test]
+    async fn probe_without_probe_path_is_not_a_destination_refusal() {
+        let outcome = probe(
+            "llm_small",
+            "format_with_no_probe_path",
+            "https://93.184.216.34/v1",
+            None,
+        )
+        .await;
+        assert_ne!(outcome.state, "destination_not_allowed");
+        assert_eq!(outcome.state, "unconfigured");
+        let detail = outcome.detail.expect("detail names the format");
+        assert!(detail.contains("format_with_no_probe_path"), "{detail}");
     }
 }

@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::b4::b5_support as b5;
 use crate::common::design_contract::{self, ContractJob};
 use crate::common::platform;
-use crate::common::{TestEnv, json as req, send, super_admin};
+use crate::common::{TestEnv, get, json as req, send, super_admin};
 
 const OPDEFS: &str = include_str!("../../contracts/opdefs.json");
 
@@ -338,6 +338,40 @@ pub async fn template(e: &TestEnv) -> (String, i32) {
 pub async fn new_job(e: &TestEnv) -> ContractJob {
     let t = template(e).await;
     design_contract::new_job_for_on(e, Uuid::new_v4(), t).await
+}
+
+/// Disable every effective gate question of `f`'s job (owner-pool fixture rows): a runtime fixture that
+/// does not exercise gates runs with them off. A tenant with no `decision_model` row is now the typed 503
+/// `unconfigured` at a gate point (no silent allow), so the default library questions would otherwise fail
+/// a probe closed on its safety questions.
+pub async fn disable_gates(e: &TestEnv, f: &ContractJob, tok: &str) {
+    let (s, b) = send(
+        e,
+        get(&format!("/api/jobs/{}/gates", f.job.job_key), Some(tok)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let keys: Vec<String> = b["questions"]
+        .as_array()
+        .expect("JobGates.questions")
+        .iter()
+        .filter_map(|q| q["key"].as_str().map(str::to_owned))
+        .collect();
+    assert!(!keys.is_empty(), "the test template has gate questions");
+    for key in keys {
+        sqlx::query(
+            "INSERT INTO job_gate_question_setting (tenant_id, job_id, gate, enabled, updated_by) \
+             VALUES ($1, $2, $3, false, 'test') \
+             ON CONFLICT (tenant_id, job_id, gate) DO UPDATE \
+                SET enabled = false, updated_at = clock_timestamp()",
+        )
+        .bind(f.tenant)
+        .bind(f.job.job_id)
+        .bind(key.as_str())
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    }
 }
 
 async fn route(e: &TestEnv, f: &ContractJob, env: &str, rows: &[(&str, &str, &str)]) {

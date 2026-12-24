@@ -318,46 +318,39 @@ pub async fn attention(
         ));
     }
     // B3: a tenant service registration whose required token is missing (a configured model service with no
-    // token answers the typed token_required at call time). Read from `tenant_service_endpoint`.
-    let platform_owned: bool =
-        sqlx::query_scalar("SELECT platform_owned FROM tenants WHERE id = $1")
-            .bind(t.id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .unwrap_or(false);
-    if !platform_owned {
-        let rows = crate::services::rows(&mut *conn, t.id).await?;
-        for u in crate::providers::llm::Use::ALL {
-            let key = crate::providers::llm::service_for_use(u);
-            let Some(row) = rows.iter().find(|r| r.service == key) else {
-                continue;
+    // token answers the typed token_required at call time). Read from `tenant_service_endpoint` for every
+    // tenant: BYO has no platform-owned exemption.
+    let rows = crate::services::rows(&mut *conn, t.id).await?;
+    for u in crate::providers::llm::Use::ALL {
+        let key = crate::providers::llm::service_for_use(u);
+        let Some(row) = rows.iter().find(|r| r.service == key) else {
+            continue;
+        };
+        let needs_token = crate::services::spec(key)
+            .is_some_and(|s| s.required_fields.iter().any(|f| f == "token"));
+        let incomplete = row.destination_url.is_none() || row.model.is_none();
+        if (needs_token && row.token_sealed.is_none()) || incomplete {
+            let id = if u == crate::providers::llm::Use::Qualify {
+                "llm_service:qualify_key".to_string()
+            } else {
+                format!("llm_service:{key}:key")
             };
-            let needs_token = crate::services::spec(key)
-                .is_some_and(|s| s.required_fields.iter().any(|f| f == "token"));
-            let incomplete = row.destination_url.is_none() || row.model.is_none();
-            if (needs_token && row.token_sealed.is_none()) || incomplete {
-                let id = if u == crate::providers::llm::Use::Qualify {
-                    "llm_service:qualify_key".to_string()
-                } else {
-                    format!("llm_service:{key}:key")
-                };
-                out.push(item(
-                    id,
-                    "llm_service",
-                    "blocking",
-                    &format!("{} service is incomplete", u.label()),
-                    format!(
-                        "{key}: store a token, endpoint and model, otherwise customer messages are answered as \
-                         unavailable."
-                    ),
-                    "/admin/services",
-                    "Fix the service",
-                    None,
-                    None,
-                    "integrations_manager",
-                    None,
-                ));
-            }
+            out.push(item(
+                id,
+                "llm_service",
+                "blocking",
+                &format!("{} service is incomplete", u.label()),
+                format!(
+                    "{key}: store a token, endpoint and model, otherwise customer messages are answered as \
+                     unavailable."
+                ),
+                "/admin/services",
+                "Fix the service",
+                None,
+                None,
+                "integrations_manager",
+                None,
+            ));
         }
     }
     // B4: open case alerts (an unknown write outcome a person must check before any retry).
