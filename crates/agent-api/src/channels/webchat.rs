@@ -30,9 +30,12 @@
 //! key of the in-memory limiter.
 //!
 //! B12, with the core seam configured (crate::channels::core): the message route sends only the last message to
-//! agent-api's `inbound` and answers JSON `{status, text, conversation_id, token}` (never SSE); the first answer
-//! issues the conversation id (`wc_` + the first 32 hex of sha256(session id), B13; `wc_` + uuid v7 without a
-//! session) and a token (`<core conversation id>.<HMAC>`, key derived from
+//! agent-api's `inbound` and answers JSON `{status, text, conversation_id, token}`; with `stream: true` it opens an
+//! SSE stream at once (`: connected`, keep-alive 15 s), so a slow turn (up to core's 180 s reply wait) stays under
+//! Cloudflare's 125 s proxy read timeout (HTTP 524), then writes one `delta` with the answer text and a `done` frame
+//! carrying the same public fields (status, kind, conversation_id, token, citations, retry_after_s) — or one `error`
+//! `{code}` frame. The first answer issues the conversation id (`wc_` + the first 32 hex of sha256(session id), B13;
+//! `wc_` + uuid v7 without a session) and a token (`<core conversation id>.<HMAC>`, key derived from
 //! `EDGE_INTERNAL_KEY` for purpose `webchat`) that the widget keeps in sessionStorage and sends back. Later messages
 //! (staff replies, notices, CSAT) arrive on
 //!
@@ -64,7 +67,7 @@
 //! stateless edge-signed token of the same shape (per-process key: a restart invalidates it and the widget opens a
 //! new session) and keeps the in-process limits only. The in-process limits stay the first line on both paths.
 //! `ip_hash` = hex `sha256(salt ‖ ip)`, salt `WEBCHAT_IP_HASH_SALT`, else derived from `EDGE_INTERNAL_KEY`.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
@@ -394,6 +397,10 @@ pub struct HubEvent {
     /// A2UI 1.0: the surface's cumulative envelopes on a `surface` frame. Absent on every other kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<serde_json::Value>,
+    /// A customer-facing `Retry-After` hint in seconds, when the delivery carried one (e.g. a throttled answer the
+    /// sweeper delivered after its accept). The widget backs off and disables send for the interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 /// The id of a message the edge accepted for a web chat (`/internal/deliver`): `m_` + a uuid v7.
@@ -444,6 +451,10 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
         None if !attachments.is_empty() || surface.is_some() => "",
         None => return None,
     };
+    let retry_after_s = v["retry_after_s"]
+        .as_u64()
+        .filter(|s| *s > 0)
+        .map(|s| s.min(300));
     Some(HubEvent {
         // an SSE id never carries a control character (axum refuses one)
         id: v["id"]
@@ -460,6 +471,7 @@ pub fn upstream_event(block: &str) -> Option<HubEvent> {
             .map(|n| n.chars().take(MAX_NAME_CHARS).collect()),
         attachments,
         surface,
+        retry_after_s,
     })
 }
 
@@ -1421,12 +1433,12 @@ async fn handle_message(
     if !last_ok {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_messages");
     }
-    if let Some(core) = st.core.as_deref() {
+    if let Some(core) = st.core.as_ref() {
         let wire = WireSession {
             session_id: session.as_ref().map(|s| s.0.clone()),
             party_id,
             token: session.map(|s| s.1),
-            ip_hash: wc.ip_hash(Some(core), &ip),
+            ip_hash: wc.ip_hash(Some(&**core), &ip),
         };
         let accept_language = accept_language(headers);
         return core_message(core, &b, scope, binding_id, wire, accept_language).await;
@@ -1501,9 +1513,16 @@ async fn handle_message(
             if !citations.is_empty() {
                 body["citations"] = json!(citations);
             }
+            if let Some(s) = r.retry_after_s {
+                body["retry_after_s"] = json!(s);
+            }
             st.dedupe
                 .remember(ChannelKind::WebChat, &dedupe_key, body.clone());
-            Json(body).into_response()
+            let mut resp = Json(body).into_response();
+            if let Some(s) = r.retry_after_s {
+                resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(s));
+            }
+            resp
         }
         Ok(Err(e)) => {
             st.dedupe.forget(ChannelKind::WebChat, &dedupe_key);
@@ -1588,6 +1607,8 @@ struct TurnDone {
     conversation_id: Option<String>,
     /// Core's citations for the answer, in core's shape (filtered by `public_citations` at the edge).
     citations: Vec<serde_json::Value>,
+    /// Core's `Retry-After` seconds for a throttled turn, when the answer carried one.
+    retry_after_s: Option<u64>,
 }
 
 /// A failed core turn: the edge's response for the JSON route, and the public error code the AG-UI route streams
@@ -1635,13 +1656,18 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, TurnErro
         accept_language: t.accept_language,
     };
     let mut kind: Option<&'static str> = None;
+    let mut retry_after_s: Option<u64> = None;
     let (status, text, conversation_id, citations) = match core.webchat_inbound(&req).await {
         Ok(InboundResp::Answered {
             conversation_id,
             text,
             citations,
+            retry_after_s: retry,
             ..
-        }) => ("answered", Some(text), Some(conversation_id), citations),
+        }) => {
+            retry_after_s = retry;
+            ("answered", Some(text), Some(conversation_id), citations)
+        }
         Ok(InboundResp::Queued {
             conversation_id,
             notice,
@@ -1722,12 +1748,14 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, TurnErro
         kind,
         conversation_id,
         citations,
+        retry_after_s,
     })
 }
 
-/// B12: the last message through agent-api's `inbound`; JSON `{status, text, conversation_id, token}`.
+/// B12: the last message through agent-api's `inbound`; JSON `{status, text, conversation_id, token}`, or with
+/// `stream: true` the same public fields on an SSE stream that opens before core answers (see [`core_sse`]).
 async fn core_message(
-    core: &CoreLink,
+    core: &Arc<CoreLink>,
     b: &WireBody,
     scope: &Scope,
     binding_id: Option<Uuid>,
@@ -1799,6 +1827,51 @@ async fn core_message(
         };
         text = a2ui::action_prompt(&action);
     }
+    let presented_core = presented.as_ref().map(|p| p.1.clone());
+    let presented_token = presented.map(|p| p.2);
+    if b.stream {
+        // A stream is HTTP 200 once its first frame is written, so a session refusal must come before it opens:
+        // the same 401 `session_invalid` / 403 `session_blocked` / 503 the JSON route gets from `inbound`.
+        // A core binding always carries the session Bearer (`wire.token`).
+        if let Some(token) = wire.token.as_deref()
+            && let Err(r) =
+                stream_session_gate(core, scope, binding_id, token, presented_core.as_deref()).await
+        {
+            return r;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let core_for_turn = Arc::clone(core);
+        let widget_key = b.widget_key.clone();
+        let scope_for_turn = scope.clone();
+        let wire_conversation_id = conversation_id.clone();
+        let attachments = b.attachments.clone();
+        tokio::spawn(async move {
+            let done = core_turn(
+                &core_for_turn,
+                TurnReq {
+                    binding_id,
+                    external_id: &widget_key,
+                    scope: &scope_for_turn,
+                    conversation_id: &wire_conversation_id,
+                    message_id,
+                    text,
+                    wire,
+                    attachments,
+                    accept_language,
+                },
+            )
+            .await;
+            let _ = tx.send(done);
+        });
+        return core_sse(
+            Arc::clone(core),
+            rx,
+            binding_id,
+            conversation_id,
+            presented_token,
+            KEEP_ALIVE,
+        );
+    }
     let done = match core_turn(
         core,
         TurnReq {
@@ -1824,18 +1897,224 @@ async fn core_message(
             &conversation_id,
             &format!("{id}~{binding_id}"),
         )),
-        None => presented.map(|p| p.2),
+        None => presented_token,
     };
     let conversation_id = token.as_ref().map(|_| conversation_id);
-    Json(answer_body(
+    let mut resp = Json(answer_body(
         done.status,
         done.text,
         done.kind,
         conversation_id,
         token,
         done.citations,
+        done.retry_after_s,
     ))
-    .into_response()
+    .into_response();
+    if let Some(s) = done.retry_after_s {
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(s));
+    }
+    resp
+}
+
+/// The session admission check a streaming core message runs before its stream opens: `inbound` answers the JSON
+/// route's 401 `session_invalid` / 403 `session_blocked` / 503 only after it has checked the session, and a stream
+/// already carries 200. `presented` is the conversation token's `<core conversation id>~<binding>` when the widget
+/// sent one (checked against that conversation with the session-check route); on a first message the session-state
+/// route checks the session itself. Read-only: nothing is consumed or slid. `Err` is the response to send.
+#[allow(clippy::result_large_err)] // as checked_action: the error is the response to send
+async fn stream_session_gate(
+    core: &CoreLink,
+    scope: &Scope,
+    binding_id: Uuid,
+    session_token: &str,
+    presented: Option<&str>,
+) -> Result<(), Response> {
+    let check = match presented.and_then(|c| c.rsplit_once('~').map(|(conv, _)| conv.to_string())) {
+        Some(core_conversation) => core
+            .webchat_session_check(&WebChatSessionCheckReq {
+                tenant: scope.tenant,
+                job_id: scope.job_id,
+                binding_id,
+                conversation_id: core_conversation,
+                session_token: session_token.to_string(),
+            })
+            .await
+            .map(|_| ()),
+        None => core
+            .webchat_session_state(&WebChatSessionStateReq {
+                tenant: scope.tenant,
+                job_id: scope.job_id,
+                binding_id,
+                session_token: session_token.to_string(),
+            })
+            .await
+            .map(|_| ()),
+    };
+    match check {
+        Ok(()) => Ok(()),
+        Err(SeamError::Refused {
+            status,
+            code,
+            retry_after_s,
+            ..
+        }) => Err(seam_refusal(status, &code, retry_after_s).unwrap_or_else(|| {
+            tracing::warn!(channel = CHANNEL, status, code = %code, "webchat_session_gate_failed");
+            error(StatusCode::BAD_GATEWAY, "upstream_error")
+        })),
+        Err(SeamError::Unavailable(reason)) => {
+            tracing::warn!(channel = CHANNEL, reason = %reason, "webchat_session_gate_failed");
+            Err(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))
+        }
+    }
+}
+
+/// The completion of a spawned core turn, delivered to its SSE stream.
+type CoreTurnRx = tokio::sync::oneshot::Receiver<Result<TurnDone, TurnError>>;
+
+/// The state of a core turn's SSE stream: the open comment, the one turn's completion, then its frames (one
+/// `delta` and one `done`, or one `error`).
+enum CoreStream {
+    Opening(CoreTurnRx),
+    Waiting(CoreTurnRx),
+    Frames(VecDeque<Event>),
+}
+
+/// SSE for a core-backed message: `: connected` immediately (so the response head reaches Cloudflare and the
+/// browser before the turn finishes), `: ` keep-alives every `keep_alive` while core runs the turn (axum's
+/// keep-alive timer fires while the inner stream is pending), then the turn's `delta`/`done` frames — or one
+/// `error` frame with the public code. The deadline bounds the turn inside core (`INBOUND_TIMEOUT`), well inside
+/// the 300 s gateway route timeout; the keep-alive is what keeps Cloudflare's 125 s proxy read timeout from
+/// answering 524 on a slow answer.
+fn core_sse(
+    core: Arc<CoreLink>,
+    rx: CoreTurnRx,
+    binding_id: Uuid,
+    conversation_id: String,
+    presented_token: Option<String>,
+    keep_alive: Duration,
+) -> Response {
+    let frames = stream::unfold(CoreStream::Opening(rx), move |state| {
+        let core = Arc::clone(&core);
+        let conversation_id = conversation_id.clone();
+        let presented_token = presented_token.clone();
+        async move {
+            match state {
+                CoreStream::Opening(rx) => Some((
+                    Event::default().comment(SSE_OPEN_COMMENT),
+                    CoreStream::Waiting(rx),
+                )),
+                CoreStream::Waiting(rx) => {
+                    let outcome = match rx.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(TurnError::new(
+                            error(StatusCode::BAD_GATEWAY, "upstream_error"),
+                            "upstream_error",
+                        )),
+                    };
+                    let events = core_done_events(
+                        outcome,
+                        &core.key,
+                        binding_id,
+                        &conversation_id,
+                        presented_token,
+                    );
+                    let mut queue: VecDeque<Event> = events.into();
+                    queue.pop_front().map(|e| (e, CoreStream::Frames(queue)))
+                }
+                CoreStream::Frames(mut queue) => {
+                    queue.pop_front().map(|e| (e, CoreStream::Frames(queue)))
+                }
+            }
+        }
+    });
+    let mut r = Sse::new(frames.map(Ok::<_, Infallible>))
+        .keep_alive(KeepAlive::new().interval(keep_alive))
+        .into_response();
+    let h = r.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    r
+}
+
+/// The SSE frames of one finished core turn: the answer text as one `delta` (when there is text), then one `done`
+/// frame with the JSON answer's public fields (status, kind, conversation_id, token, public citations,
+/// retry_after_s) — or one `error` frame carrying the public code and any `retry_after_s`. The `done` frame's
+/// `conversation_id` and `token` are what the widget stores to open the conversation's stream and address later
+/// messages.
+fn core_done_events(
+    outcome: Result<TurnDone, TurnError>,
+    key: &InternalKey,
+    binding_id: Uuid,
+    conversation_id: &str,
+    presented_token: Option<String>,
+) -> Vec<Event> {
+    let done = match outcome {
+        Ok(done) => done,
+        Err(e) => {
+            let mut payload = serde_json::Map::new();
+            payload.insert("code".into(), json!(e.code));
+            if let Some(s) = e
+                .response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                payload.insert("retry_after_s".into(), json!(s));
+            }
+            return vec![
+                Event::default()
+                    .event("error")
+                    .data(serde_json::Value::Object(payload).to_string()),
+            ];
+        }
+    };
+    let token = match done.conversation_id {
+        Some(id) => Some(issue_token(
+            key,
+            conversation_id,
+            &format!("{id}~{binding_id}"),
+        )),
+        None => presented_token,
+    };
+    let conversation_id = token.as_ref().map(|_| conversation_id.to_string());
+    let mut events = Vec::new();
+    if let Some(text) = done.text.filter(|t| !t.is_empty()) {
+        events.push(
+            Event::default()
+                .event("delta")
+                .data(json!({"text": text}).to_string()),
+        );
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("status".into(), json!(done.status));
+    if let Some(kind) = done.kind {
+        payload.insert("kind".into(), json!(kind));
+    }
+    if let Some(id) = conversation_id {
+        payload.insert("conversation_id".into(), json!(id));
+    }
+    if let Some(t) = token {
+        payload.insert("token".into(), json!(t));
+    }
+    let citations = public_citations(&done.citations);
+    if !citations.is_empty() {
+        payload.insert("citations".into(), json!(citations));
+    }
+    if let Some(s) = done.retry_after_s {
+        payload.insert("retry_after_s".into(), json!(s));
+    }
+    events.push(
+        Event::default()
+            .event("done")
+            .data(serde_json::Value::Object(payload).to_string()),
+    );
+    events
 }
 
 /// One AG-UI message: the standard RunAgentInput shape (`{id?, role, content}` where `content` is a string or an
@@ -2127,11 +2406,15 @@ fn answer_body(
     conversation_id: Option<String>,
     token: Option<String>,
     citations: Vec<serde_json::Value>,
+    retry_after_s: Option<u64>,
 ) -> serde_json::Value {
     let mut body = json!({"status": status, "text": text, "kind": kind, "conversation_id": conversation_id, "token": token});
     let citations = public_citations(&citations);
     if !citations.is_empty() {
         body["citations"] = json!(citations);
+    }
+    if let Some(s) = retry_after_s {
+        body["retry_after_s"] = json!(s);
     }
     body
 }
@@ -2820,7 +3103,11 @@ fn stream_answer_recorded(
                         tracing::warn!(channel = CHANNEL, code, error = %e, "channel_answer_failed");
                         return Some((error_event(code), None));
                     }
-                    Ok(Some(Ok(BackendEvent::Done { citations, .. }))) => {
+                    Ok(Some(Ok(BackendEvent::Done {
+                        citations,
+                        retry_after_s,
+                        ..
+                    }))) => {
                         // Filter through `public_citations` before deciding emptiness: a source with a title but no
                         // followable URL still names a document, so only a source with neither a title nor an
                         // http(s) URL is dropped. The non-stream path filters the same way, so both agree that
@@ -2831,14 +3118,20 @@ fn stream_answer_recorded(
                             if !public.is_empty() {
                                 body["citations"] = json!(public.clone());
                             }
+                            if let Some(s) = retry_after_s {
+                                body["retry_after_s"] = json!(s);
+                            }
                             r.dedupe.remember(ChannelKind::WebChat, &r.key, body);
                             r.completed = true;
                         }
-                        let data = if public.is_empty() {
-                            "{}".to_string()
-                        } else {
-                            json!({ "citations": public }).to_string()
-                        };
+                        let mut payload = serde_json::Map::new();
+                        if !public.is_empty() {
+                            payload.insert("citations".into(), json!(public));
+                        }
+                        if let Some(s) = retry_after_s {
+                            payload.insert("retry_after_s".into(), json!(s));
+                        }
+                        let data = serde_json::Value::Object(payload).to_string();
                         return Some((Event::default().event("done").data(data), None));
                     }
                     Ok(Some(Ok(BackendEvent::Delta(t)))) if t.is_empty() => continue,
@@ -3057,6 +3350,25 @@ mod tests {
         .unwrap();
         assert_eq!(text.kind, "text");
         assert!(text.surface.is_none());
+    }
+
+    #[test]
+    fn message_frames_pass_retry_after_through() {
+        let ev = upstream_event(
+            "event: message\ndata: {\"id\":\"m_1\",\"kind\":\"text\",\"text\":\"busy\",\"retry_after_s\":5}",
+        )
+        .unwrap();
+        assert_eq!(ev.retry_after_s, Some(5));
+        let none = upstream_event(
+            "event: message\ndata: {\"id\":\"m_2\",\"kind\":\"text\",\"text\":\"hi\"}",
+        )
+        .unwrap();
+        assert_eq!(none.retry_after_s, None);
+        let clamped = upstream_event(
+            "event: message\ndata: {\"id\":\"m_3\",\"kind\":\"text\",\"text\":\"busy\",\"retry_after_s\":999}",
+        )
+        .unwrap();
+        assert_eq!(clamped.retry_after_s, Some(300));
     }
 
     #[test]
@@ -3376,6 +3688,7 @@ mod tests {
                 json!({"title": "Fork bomb", "provenance": {"source_url": "javascript:alert(1)"}}),
                 json!({}),
             ],
+            None,
         );
         assert_eq!(body["status"], "answered");
         assert_eq!(body["text"], "Here are the steps");
@@ -3389,8 +3702,19 @@ mod tests {
             ])
         );
         assert!(!body.to_string().contains("excerpt"), "{body}");
-        let none = answer_body("queued", None, None, None, None, Vec::new());
+        assert!(body.get("retry_after_s").is_none(), "no hint by default");
+        let none = answer_body("queued", None, None, None, None, Vec::new(), None);
         assert!(none.get("citations").is_none(), "{none}");
+        let throttled = answer_body(
+            "answered",
+            Some("Please try again shortly.".into()),
+            None,
+            Some("c-1".into()),
+            Some("t".into()),
+            Vec::new(),
+            Some(5),
+        );
+        assert_eq!(throttled["retry_after_s"], json!(5), "{throttled}");
     }
 
     #[tokio::test]
@@ -3407,6 +3731,7 @@ mod tests {
             Ok(BackendEvent::Done {
                 usage: None,
                 citations: sources.as_array().cloned().unwrap_or_default(),
+                retry_after_s: None,
             }),
         ])
         .boxed();
@@ -3434,6 +3759,7 @@ mod tests {
         let events = futures_util::stream::iter(vec![Ok(BackendEvent::Done {
             usage: None,
             citations: Vec::new(),
+            retry_after_s: None,
         })])
         .boxed();
         let body = stream_answer(events, Duration::from_secs(5))
@@ -3464,6 +3790,7 @@ mod tests {
         let events = futures_util::stream::iter(vec![Ok(BackendEvent::Done {
             usage: None,
             citations: citations.as_array().cloned().unwrap_or_default(),
+            retry_after_s: None,
         })])
         .boxed();
         let body = stream_answer(events, Duration::from_secs(5))
@@ -3535,5 +3862,564 @@ mod tests {
             Some("de-DE, de;q=0.9")
         );
         assert_eq!(accept_language(&HeaderMap::new()), None);
+    }
+
+    /// The core-linked webchat edge relays `retry_after_s` from core's answered turn into the widget JSON response
+    /// and the HTTP `Retry-After` header.
+    #[tokio::test]
+    async fn a_core_answered_turn_carries_retry_after_in_the_webchat_json_and_header() {
+        let app = Router::new().route(
+            "/api/internal/channel/inbound",
+            post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let conversation = body["conversation"]["id"]
+                        .as_str()
+                        .unwrap_or("wc_missing")
+                        .to_string();
+                    axum::Json(json!({
+                        "status": "answered",
+                        "conversation_id": conversation,
+                        "case_id": "CS-1",
+                        "text": "The image service is busy right now. Please try again shortly.",
+                        "retry_after_s": 5
+                    }))
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let key = InternalKey::new("webchat-test-internal-key-0123456789").unwrap();
+        let core = Arc::new(CoreLink::new(format!("http://{addr}"), key).unwrap());
+        let message = WireBody {
+            widget_key: "wk_test".into(),
+            visitor_id: "visitor-123".into(),
+            messages: vec![WireMessage {
+                role: "user".into(),
+                text: "draw a fox".into(),
+            }],
+            stream: false,
+            conversation_id: None,
+            token: None,
+            message_id: Some("m-12345678".into()),
+            attachments: Vec::new(),
+            action: None,
+        };
+        let wire = WireSession {
+            session_id: Some("sess-12345678".into()),
+            party_id: "wc:sess-12345678".into(),
+            token: None,
+            ip_hash: "ab".into(),
+        };
+        let scope = Scope {
+            tenant: Uuid::nil(),
+            job_id: Uuid::nil(),
+            job_key: "j1".into(),
+        };
+        let resp = core_message(&core, &message, &scope, Some(Uuid::nil()), wire, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "the HTTP response carries Retry-After"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "answered");
+        assert_eq!(body["retry_after_s"], json!(5), "{body}");
+    }
+
+    /// The `data:` JSON of one named SSE event in an accumulated response body.
+    fn frame_json(seen: &str, event: &str) -> serde_json::Value {
+        let marker = format!("event: {event}");
+        seen.split("\n\n")
+            .find(|block| block.lines().any(|line| line == marker.as_str()))
+            .and_then(|block| block.lines().find_map(|line| line.strip_prefix("data: ")))
+            .map(|data| serde_json::from_str(data).expect("json frame"))
+            .unwrap_or_else(|| panic!("no {event} frame in {seen}"))
+    }
+
+    /// Core-linked `stream: true`: the edge writes `: connected` before core's still-pending turn finishes, so a
+    /// slow answer sends bytes instead of sitting silent (Cloudflare's 125 s read timeout), and the finished
+    /// `delta`/`done` frames carry the JSON answer's public fields plus the conversation id and token the widget
+    /// stores. The session gate runs first (session-check for a presented conversation token).
+    #[tokio::test]
+    async fn a_core_streamed_message_opens_early_and_done_carries_the_conversation_token() {
+        use http_body_util::BodyExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let checks = Arc::new(AtomicUsize::new(0));
+        let states = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/api/internal/channel/webchat/session-check",
+                post({
+                    let checks = Arc::clone(&checks);
+                    move || {
+                        let checks = Arc::clone(&checks);
+                        async move {
+                            checks.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({"ok": true}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/internal/channel/webchat/session-state",
+                post({
+                    let states = Arc::clone(&states);
+                    move || {
+                        let states = Arc::clone(&states);
+                        async move {
+                            states.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({
+                                "session_id": "visitor-12345678",
+                                "session_token": "visitor-12345678.c2Vzc2lvbg",
+                                "expires_at": "2026-12-24T00:00:00Z"
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/internal/channel/inbound",
+                post({
+                    let gate = Arc::clone(&gate);
+                    move || {
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            gate.notified().await;
+                            axum::Json(json!({
+                                "status": "answered",
+                                "conversation_id": "conv-core-1",
+                                "case_id": "CS-1",
+                                "text": "A slow answer.",
+                                "citations": [{
+                                    "title": "Returns",
+                                    "excerpt": "customer data",
+                                    "provenance": {"source_url": "https://shop.example/returns"}
+                                }],
+                                "retry_after_s": 5
+                            }))
+                        }
+                    }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let key = InternalKey::new("webchat-test-internal-key-0123456789").unwrap();
+        let core = Arc::new(CoreLink::new(format!("http://{addr}"), key.clone()).unwrap());
+        let binding_id = Uuid::nil();
+        let wire_id = format!("wc_{}", "a".repeat(32));
+        let token = issue_token(&key, &wire_id, &format!("conv-core-1~{binding_id}"));
+        let message = WireBody {
+            widget_key: "wk_test".into(),
+            visitor_id: "visitor-123".into(),
+            messages: vec![WireMessage {
+                role: "user".into(),
+                text: "a slow question".into(),
+            }],
+            stream: true,
+            conversation_id: Some(wire_id.clone()),
+            token: Some(token),
+            message_id: Some("m-12345678".into()),
+            attachments: Vec::new(),
+            action: None,
+        };
+        let wire = WireSession {
+            session_id: Some("visitor-12345678".into()),
+            party_id: "wc:visitor-12345678".into(),
+            token: Some("visitor-12345678.c2Vzc2lvbg".into()),
+            ip_hash: "ab".into(),
+        };
+        let scope = Scope {
+            tenant: Uuid::nil(),
+            job_id: Uuid::nil(),
+            job_key: "j1".into(),
+        };
+        let resp = core_message(&core, &message, &scope, Some(binding_id), wire, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            1,
+            "session-check ran before the stream opened"
+        );
+        assert_eq!(states.load(Ordering::SeqCst), 0);
+        // the stream opens with `: connected` while core's turn is still pending
+        let mut body = resp.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("the stream opens before the turn finishes")
+            .expect("a first frame")
+            .expect("a good frame")
+            .into_data()
+            .expect("data frame");
+        assert_eq!(String::from_utf8_lossy(&first).as_ref(), ": connected\n\n");
+        gate.notify_one();
+        let mut seen = String::new();
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_secs(2), body.frame()).await
+        {
+            if let Ok(d) = frame.into_data() {
+                seen.push_str(&String::from_utf8_lossy(&d));
+            }
+        }
+        assert_eq!(
+            frame_json(&seen, "delta")["text"],
+            "A slow answer.",
+            "{seen}"
+        );
+        let done = frame_json(&seen, "done");
+        assert_eq!(done["status"], "answered", "{done}");
+        assert_eq!(done["conversation_id"], wire_id.as_str(), "{done}");
+        assert_eq!(done["retry_after_s"], json!(5), "{done}");
+        assert_eq!(
+            done["citations"],
+            json!([{"title": "Returns", "provenance": {"source_url": "https://shop.example/returns"}}]),
+            "{done}"
+        );
+        assert!(!done.to_string().contains("customer data"), "{done}");
+        let issued = done["token"].as_str().expect("done carries the token");
+        assert_eq!(
+            verify_token(&key, &wire_id, issued),
+            Some(format!("conv-core-1~{binding_id}")),
+            "{done}"
+        );
+    }
+
+    /// A first streamed core message (no conversation token yet): the session gate checks the session state and
+    /// the `done` frame issues the session's conversation id and a token naming core's conversation.
+    #[tokio::test]
+    async fn a_first_streamed_core_message_checks_the_session_state_and_issues_its_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let states = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/api/internal/channel/webchat/session-check",
+                post({
+                    let checks = Arc::clone(&checks);
+                    move || {
+                        let checks = Arc::clone(&checks);
+                        async move {
+                            checks.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({"ok": true}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/internal/channel/webchat/session-state",
+                post({
+                    let states = Arc::clone(&states);
+                    move || {
+                        let states = Arc::clone(&states);
+                        async move {
+                            states.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({
+                                "session_id": "visitor-12345678",
+                                "session_token": "visitor-12345678.c2Vzc2lvbg",
+                                "expires_at": "2026-12-24T00:00:00Z"
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/internal/channel/inbound",
+                post(|| async {
+                    axum::Json(json!({
+                        "status": "answered",
+                        "conversation_id": "conv-core-2",
+                        "case_id": "CS-2",
+                        "text": "First answer."
+                    }))
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let key = InternalKey::new("webchat-test-internal-key-0123456789").unwrap();
+        let core = Arc::new(CoreLink::new(format!("http://{addr}"), key.clone()).unwrap());
+        let binding_id = Uuid::nil();
+        let sid = "visitor-12345678";
+        let message = WireBody {
+            widget_key: "wk_test".into(),
+            visitor_id: sid.into(),
+            messages: vec![WireMessage {
+                role: "user".into(),
+                text: "first streamed question".into(),
+            }],
+            stream: true,
+            conversation_id: None,
+            token: None,
+            message_id: Some("m-12345678".into()),
+            attachments: Vec::new(),
+            action: None,
+        };
+        let wire = WireSession {
+            session_id: Some(sid.into()),
+            party_id: format!("wc:{sid}"),
+            token: Some(format!("{sid}.c2Vzc2lvbg")),
+            ip_hash: "ab".into(),
+        };
+        let scope = Scope {
+            tenant: Uuid::nil(),
+            job_id: Uuid::nil(),
+            job_key: "j1".into(),
+        };
+        let resp = core_message(&core, &message, &scope, Some(binding_id), wire, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(states.load(Ordering::SeqCst), 1);
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let seen = String::from_utf8_lossy(&bytes);
+        assert!(seen.contains(": connected"), "{seen}");
+        assert_eq!(
+            frame_json(&seen, "delta")["text"],
+            "First answer.",
+            "{seen}"
+        );
+        let done = frame_json(&seen, "done");
+        let wire_id = session_conversation_id(sid);
+        assert_eq!(done["status"], "answered", "{done}");
+        assert_eq!(done["conversation_id"], wire_id.as_str(), "{done}");
+        let issued = done["token"].as_str().expect("done carries the token");
+        assert_eq!(
+            verify_token(&key, &wire_id, issued),
+            Some(format!("conv-core-2~{binding_id}")),
+            "{done}"
+        );
+    }
+
+    /// While the turn's oneshot is pending the SSE stream emits keep-alive comments (`:`) on its interval; the
+    /// completed turn then sends its `delta` and `done`.
+    #[tokio::test]
+    async fn core_sse_keepalives_while_the_turn_is_pending() {
+        use http_body_util::BodyExt;
+
+        let key = InternalKey::new("webchat-test-internal-key-0123456789").unwrap();
+        let core = Arc::new(CoreLink::new("http://127.0.0.1:9", key.clone()).unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let binding_id = Uuid::nil();
+        let resp = core_sse(
+            core,
+            rx,
+            binding_id,
+            "wc_stream_test".into(),
+            None,
+            Duration::from_millis(10),
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("the open comment arrives at once")
+            .expect("a first frame")
+            .expect("a good frame")
+            .into_data()
+            .expect("data frame");
+        assert_eq!(String::from_utf8_lossy(&first).as_ref(), ": connected\n\n");
+        let mut seen = String::new();
+        let until = tokio::time::Instant::now() + Duration::from_millis(80);
+        while tokio::time::Instant::now() < until {
+            match tokio::time::timeout_at(until, body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(d) = frame.into_data() {
+                        seen.push_str(&String::from_utf8_lossy(&d));
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            seen.matches(":\n\n").count() >= 2,
+            "keep-alive comments while pending: {seen:?}"
+        );
+        let done = TurnDone {
+            status: "answered",
+            text: Some("Slow but complete.".into()),
+            kind: None,
+            conversation_id: Some("conv-core-3".into()),
+            citations: vec![json!({
+                "title": "Shipping",
+                "provenance": {"source_url": "https://shop.example/shipping"}
+            })],
+            retry_after_s: Some(3),
+        };
+        assert!(tx.send(Ok(done)).is_ok());
+        let mut tail = String::new();
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_secs(2), body.frame()).await
+        {
+            if let Ok(d) = frame.into_data() {
+                tail.push_str(&String::from_utf8_lossy(&d));
+            }
+        }
+        let all = format!("{seen}{tail}");
+        assert_eq!(
+            frame_json(&all, "delta")["text"],
+            "Slow but complete.",
+            "{all}"
+        );
+        let done = frame_json(&all, "done");
+        assert_eq!(done["status"], "answered", "{done}");
+        assert_eq!(done["conversation_id"], "wc_stream_test", "{done}");
+        assert_eq!(done["retry_after_s"], json!(3), "{done}");
+        assert_eq!(done["citations"][0]["title"], "Shipping", "{done}");
+        let issued = done["token"].as_str().expect("token on done");
+        assert_eq!(
+            verify_token(&key, "wc_stream_test", issued),
+            Some(format!("conv-core-3~{binding_id}")),
+            "{done}"
+        );
+    }
+
+    /// A failed core turn becomes one `error` frame carrying its public code and any `retry_after_s` from the
+    /// refusal's `Retry-After` header.
+    #[tokio::test]
+    async fn a_failed_core_turn_streams_an_error_frame_with_code_and_retry_after() {
+        let key = InternalKey::new("webchat-test-internal-key-0123456789").unwrap();
+        let core = Arc::new(CoreLink::new("http://127.0.0.1:9", key).unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let resp = core_sse(core, rx, Uuid::nil(), "wc_err".into(), None, KEEP_ALIVE);
+        let mut refused = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+        refused
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(7));
+        assert!(
+            tx.send(Err(TurnError::new(refused, "rate_limited")))
+                .is_ok()
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let seen = String::from_utf8_lossy(&bytes);
+        let err = frame_json(&seen, "error");
+        assert_eq!(err["code"], "rate_limited", "{err}");
+        assert_eq!(err["retry_after_s"], json!(7), "{err}");
+    }
+
+    /// In-process (no core) edge: a throttled answer carries `retry_after_s` in the JSON response and its HTTP
+    /// `Retry-After` header, and in the SSE `done` frame payload.
+    #[tokio::test]
+    async fn in_process_answered_turn_carries_retry_after_in_json_header_and_done_frame() {
+        use crate::interaction::InteractionBackend;
+        use tower::ServiceExt;
+
+        struct Hint;
+        impl InteractionBackend for Hint {
+            fn respond(
+                &self,
+                _req: InteractionRequest,
+            ) -> BoxStream<'static, Result<BackendEvent, BackendError>> {
+                stream::iter(vec![
+                    Ok(BackendEvent::Delta("The image service is busy.".into())),
+                    Ok(BackendEvent::Done {
+                        usage: None,
+                        citations: Vec::new(),
+                        retry_after_s: Some(5),
+                    }),
+                ])
+                .boxed()
+            }
+        }
+        let key = "wk_aaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut st =
+            crate::channels::EdgeState::new(crate::channels::Registry::default(), Arc::new(Hint));
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            key.to_string(),
+            Scope {
+                tenant: Uuid::nil(),
+                job_id: Uuid::nil(),
+                job_key: "j1".into(),
+            },
+        );
+        let mut origins = BTreeSet::new();
+        origins.insert("https://shop.example".to_string());
+        st.webchat = Some(Arc::new(WebChat::new(WebChatConfig {
+            bindings,
+            allowed_origins: origins,
+            public_url: DEFAULT_PUBLIC_URL.into(),
+        })));
+        let app = crate::channels::router(st);
+        let request = |mid: &str, stream: bool| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/webchat/messages")
+                .header("content-type", "application/json")
+                .header("origin", "https://shop.example")
+                .body(Body::from(
+                    json!({
+                        "widget_key": key,
+                        "visitor_id": "visitor-12345678",
+                        "message_id": mid,
+                        "messages": [{"role": "user", "text": "draw a fox"}],
+                        "stream": stream,
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let r = app
+            .clone()
+            .oneshot(request("m-json-0001", false))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "the HTTP response carries Retry-After"
+        );
+        let bytes = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["text"], "The image service is busy.");
+        assert_eq!(body["retry_after_s"], json!(5), "{body}");
+
+        let r = app
+            .clone()
+            .oneshot(request("m-sse-00001", true))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let done = text
+            .split("\n\n")
+            .find(|b| b.contains("event: done"))
+            .unwrap_or_else(|| panic!("no done frame in {text}"));
+        let data = done
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap_or_else(|| panic!("no done data in {text}"));
+        let v: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(v["retry_after_s"], json!(5), "{text}");
     }
 }

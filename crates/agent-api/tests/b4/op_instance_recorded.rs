@@ -317,6 +317,7 @@ async fn rearm_clears_and_finish_pending_assigns_the_instance() {
         object_change: None,
         instance_id: instance,
         template: instance.map(|_| TEMPLATE),
+        retry_after_s: None,
     };
     // attempt 1: pending → error on A
     let mut tx = scoped(&fx).await;

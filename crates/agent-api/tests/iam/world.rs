@@ -371,6 +371,7 @@ impl InteractionBackend for Playground {
             Ok(BackendEvent::Done {
                 usage: None,
                 citations: Vec::new(),
+                retry_after_s: None,
             }),
         ])
         .boxed()

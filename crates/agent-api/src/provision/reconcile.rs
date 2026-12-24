@@ -9,9 +9,9 @@
 //!   `tenant_service_endpoint`, `remote` = what strata reports now; `local_version` = 1, `remote_version` = 2
 //!   (synthetic until A2 carries real versions, the same rule as the slot view's drift). `detected_at` = when
 //!   strata's fingerprint last changed (kept from the previous pass's drift array for the same remote fingerprint).
-//! - Skipped: suspended and archived tenants (`agent_list_tenants()` status), platform-owned tenants (their slots
-//!   are the platform's, D70), and any target strata did not answer for (no URL, no token pair, unreachable): its
-//!   drift is left as it was.
+//! - Skipped: suspended and archived tenants (`agent_list_tenants()` status), and any target strata did not answer
+//!   for (no URL, no token pair, unreachable): its drift is left as it was. A platform-owned tenant is reconciled
+//!   like every other active tenant: BYO has no platform exemption (#232).
 //! - Not done here (retired by later decisions): the licence re-ensure of the P4 plan (D70 retired the bundle
 //!   minter; D77 mints and revokes tenant licences inline with the signup tick's licence reconciler as the
 //!   backstop, so no `licence_ensure` op or sender exists) and the A1 manifest-cache refresh (no A1 client exists).
@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::error::ApiResult;
 use crate::platform_db::begin_platform;
 use crate::providers::kinds::Slot;
-use crate::providers::{llm, slots};
+use crate::providers::slots;
 use crate::services;
 use crate::state::AppState;
 use crate::strata::Service;
@@ -42,7 +42,7 @@ pub const PACE: Duration = Duration::from_millis(500);
 /// What one [`run_once`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
-    /// Active customer tenants reconciled.
+    /// Active tenants reconciled (platform-owned included: BYO has no exemption).
     pub tenants: usize,
     /// Targets whose drift is set after this pass.
     pub drift_found: usize,
@@ -154,14 +154,6 @@ async fn reconcile_tenant(
     tenant: Uuid,
     report: &mut ReconcileReport,
 ) -> ApiResult<bool> {
-    {
-        let mut tx = begin_scoped(&st.db, tenant).await?;
-        let owned = llm::platform_owned(&mut tx, st, tenant).await?;
-        tx.commit().await?;
-        if owned {
-            return Ok(false);
-        }
-    }
     let mut views = Vec::new();
     for service in [Service::Rag, Service::Ingest] {
         match slots::fetch_remote(st, tenant, service).await {

@@ -247,6 +247,7 @@ async fn json_events(
                     queue.push_back(Ok(BackendEvent::Done {
                         usage,
                         citations: Vec::new(),
+                        retry_after_s: None,
                     }));
                 }
             }
@@ -428,6 +429,7 @@ impl Reader {
             self.queue.push_back(Ok(BackendEvent::Done {
                 usage: self.usage,
                 citations: Vec::new(),
+                retry_after_s: None,
             }));
         }
     }
@@ -742,6 +744,7 @@ mod tests {
                         output_tokens: 2
                     }),
                     citations: Vec::new(),
+                    retry_after_s: None,
                 }),
             ]
         );

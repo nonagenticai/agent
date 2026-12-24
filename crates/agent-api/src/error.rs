@@ -134,6 +134,14 @@ impl ApiError {
         self.status_and_code().1
     }
 
+    /// The `Retry-After` seconds an [`ApiError::Unavailable`] carries, when set.
+    pub fn retry_after_s(&self) -> Option<u64> {
+        match self {
+            ApiError::Unavailable(_, _, s) => *s,
+            _ => None,
+        }
+    }
+
     /// A coded error whose error object carries extra fields (add them with [`ApiError::with`]).
     pub fn detailed(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
         ApiError::Detailed {

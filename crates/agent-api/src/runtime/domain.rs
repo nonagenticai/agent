@@ -462,6 +462,9 @@ pub struct OpResult {
     /// The connector instance that ran the call (`None` for a built-in, a stub-less route or a stored outcome).
     #[serde(default)]
     pub instance_id: Option<String>,
+    /// The upstream's `Retry-After` (seconds) on a retryable refusal (e.g. `image_throttled`), when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 /// How a case ended (or paused for the customer), and the `agent_case.status` it is written as.
@@ -523,6 +526,10 @@ pub struct Resolution {
     /// A machine code (`deadline_exceeded`, `not_found`, the gate's `ineligible:<id>`, …); never raw error text.
     #[serde(default)]
     pub code: Option<String>,
+    /// The upstream's `Retry-After` (seconds) when a retryable refusal in the case carried one (e.g.
+    /// `image_throttled`); carried to the customer-facing resolution and webchat frame/response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
     /// The reason, never a URL or host. For `not_eligible` it is the platform rule's (`rule.evaluate`) authored,
     /// customer-facing text, which the reply shows; a connector's gate leaves it unset. For `failed` it is staff-facing ("order.read is unavailable", names an operation key): it goes
     /// to the handover item's trigger only, and `reply::compose` shows the customer a cause phrase instead.
@@ -889,6 +896,7 @@ mod tests {
             request_type: "return".into(),
             outcome: CaseOutcome::Resolved,
             code: None,
+            retry_after_s: None,
             reason: None,
             facts: Map::new(),
             procedure: None,

@@ -41,6 +41,9 @@ pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 
+/// Largest JSON-RPC body parsed for one MCP call; anything larger is refused before deserialization.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/jobs/{job}/mcp", post(mcp))
 }
@@ -92,6 +95,14 @@ pub enum Step {
 
 /// One JSON-RPC message (the raw body) addressed to the job of `scope`, everything but the backend call.
 pub fn dispatch(body: &[u8], scope: &Scope) -> Step {
+    if body.len() > MAX_BODY_BYTES {
+        return Step::Reply(error(
+            Value::Null,
+            INVALID_REQUEST,
+            "request body is too large",
+            None,
+        ));
+    }
     let Ok(msg) = serde_json::from_slice::<Value>(body) else {
         return Step::Reply(error(
             Value::Null,
@@ -448,5 +459,16 @@ mod tests {
         let text = err["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("provider_not_configured: "), "{text}");
         assert!(!text.contains("operator detail"));
+    }
+
+    #[test]
+    fn oversized_body_is_refused_before_parsing() {
+        let body = vec![b' '; MAX_BODY_BYTES + 1];
+        let r = match dispatch(&body, &scope()) {
+            Step::Reply(r) => r,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(&r), INVALID_REQUEST);
+        assert_eq!(r["error"]["message"], "request body is too large");
     }
 }

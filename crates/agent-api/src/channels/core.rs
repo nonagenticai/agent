@@ -208,6 +208,10 @@ pub enum InboundResp {
         /// cited nothing.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         citations: Vec<serde_json::Value>,
+        /// The reply's `Retry-After` seconds when the resolved case carried one (e.g. a throttled image turn); the
+        /// edge relays it on the widget response and its HTTP `Retry-After` header.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_s: Option<u64>,
     },
     /// The conversation is with a person. `notice` = newly queued: the edge sends the handover notice once.
     /// `eta_minutes` (when the job has a handover policy and business hours allow an estimate) is the reply ETA the
@@ -1408,6 +1412,7 @@ mod tests {
             case_id: String::new(),
             text: "hi".into(),
             citations: Vec::new(),
+            retry_after_s: None,
         })
         .unwrap();
         assert!(v.get("citations").is_none(), "{v}");

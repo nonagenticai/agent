@@ -1068,6 +1068,7 @@ fn runtime_resp(conversation_id: &str, o: Outcome) -> InboundResp {
             case_id,
             text,
             citations,
+            retry_after_s,
             ..
         } => InboundResp::Answered {
             conversation_id: conversation_id.to_string(),
@@ -1075,6 +1076,7 @@ fn runtime_resp(conversation_id: &str, o: Outcome) -> InboundResp {
             // never "": a widget whose release carries no answer still says so (PUB-2)
             text: crate::runtime::reply::with_floor(&text),
             citations,
+            retry_after_s,
         },
         Outcome::Queued {
             case_id,
@@ -1819,6 +1821,7 @@ mod tests {
                 case_id: Some("CS-1".into()),
                 text: "Here are the steps".into(),
                 citations: vec![json!({"title": "Remote access troubleshooting"})],
+                retry_after_s: None,
             },
         );
         let InboundResp::Answered {
@@ -1826,10 +1829,12 @@ mod tests {
             case_id,
             text,
             citations,
+            retry_after_s,
         } = out
         else {
             panic!("not an answered reply")
         };
+        assert_eq!(retry_after_s, None);
         assert_eq!(conversation_id, "conv-1");
         assert_eq!(case_id, "CS-1");
         assert_eq!(text, "Here are the steps");
@@ -1845,9 +1850,25 @@ mod tests {
                 case_id: None,
                 text: "hi".into(),
                 citations: Vec::new(),
+                retry_after_s: None,
             },
         );
         let v = serde_json::to_value(empty).unwrap();
         assert!(v.get("citations").is_none(), "{v}");
+        assert!(v.get("retry_after_s").is_none(), "{v}");
+
+        // a throttled turn carries its Retry-After seconds on the seam answer
+        let throttled = runtime_resp(
+            "conv-1",
+            Outcome::Replied {
+                message_id: Uuid::nil(),
+                case_id: Some("CS-1".into()),
+                text: "Please try again shortly.".into(),
+                citations: Vec::new(),
+                retry_after_s: Some(5),
+            },
+        );
+        let v = serde_json::to_value(throttled).unwrap();
+        assert_eq!(v["retry_after_s"], json!(5), "{v}");
     }
 }

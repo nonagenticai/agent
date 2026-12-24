@@ -9,11 +9,13 @@
 //!   draft pin for `of=draft`, the snapshot's for a release / live) for every root store its knowledge kinds bind;
 //!   only a job that binds no generation reads the tenant's `tenant_service_endpoint` registration for the slot's
 //!   canonical service (`Slot::service_key`). A pinned model or a complete service row (destination URL and model
-//!   present) counts as deployed; a pinned slot with no model is the deployment default, and an incomplete row is
-//!   `slot_not_deployed`. With no model and no complete row, strata runs the deployment default (`source='default'`,
-//!   `tenant`, or no observation yet — a fresh tenant is not blocked by a fact nobody has read): the slot is NOT
-//!   deployed only when strata last reported it `unconfigured` (`tenant_service_slot_state.observed`, the successor
-//!   of `provider_slot_remote`).
+//!   present, and slot sync not blocked by a skipped destination or unsupported chat format) counts as deployed; a
+//!   pinned slot with no model is the deployment default, and an incomplete row is `slot_not_deployed`. A row whose
+//!   slot sync is skipped is not deployed: the deployment default governs and strata's observed state decides. With
+//!   no model and no complete row, strata runs the deployment default (`source='default'`, `tenant`, or no
+//!   observation yet — a fresh tenant is not blocked by a fact nobody has read): the slot is NOT deployed only when
+//!   strata last reported it `unconfigured` (`tenant_service_slot_state.observed`, the successor of
+//!   `provider_slot_remote`).
 //! - go-live gaps: `key_required` (a configured model service whose required token is missing: every call
 //!   through [`llm::resolve`] answers `token_required`); `embed_push_withheld` (review I4) while the newest push
 //!   withheld the published embed model.
@@ -298,11 +300,20 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
         }
         let observed_unconfigured =
             observed.get(name).and_then(|s| s.as_deref()) == Some("unconfigured");
+        let row = services.iter().find(|r| r.service == slot.service_key());
+        let complete = row.is_some_and(|r| r.destination_url.is_some() && r.model.is_some());
+        let skipped = row.is_some_and(|r| crate::services::row_slot_sync_block_reason(r).is_some());
         let deployed = if sets.is_empty() {
-            match services.iter().find(|r| r.service == slot.service_key()) {
-                Some(r) => r.destination_url.is_some() && r.model.is_some(),
-                None => !observed_unconfigured,
+            if complete && !skipped {
+                true
+            } else if skipped {
+                // Never pushed to strata: the deployment default governs and the observed state decides.
+                !observed_unconfigured
+            } else {
+                row.is_none() && !observed_unconfigured
             }
+        } else if skipped {
+            !observed_unconfigured
         } else {
             // A pinned generation's null field is the deployment default: a slot with no model in the
             // generation is deployed unless strata last reported it `unconfigured`.

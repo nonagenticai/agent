@@ -34,7 +34,11 @@ pub async fn collect(
     while let Some(ev) = s.next().await {
         match ev? {
             BackendEvent::Delta(d) => text.push_str(&d),
-            BackendEvent::Done { usage, citations } => {
+            BackendEvent::Done {
+                usage,
+                citations,
+                retry_after_s,
+            } => {
                 // A backend that reports the answer's sources (the runtime) has them ride the event; they are the
                 // reply grounding's sources. A backend that does not (an LLM passthrough) reports none.
                 let grounding =
@@ -46,6 +50,7 @@ pub async fn collect(
                     text,
                     usage,
                     grounding,
+                    retry_after_s,
                 });
             }
         }
@@ -101,6 +106,7 @@ mod tests {
             Ok(BackendEvent::Done {
                 usage,
                 citations: Vec::new(),
+                retry_after_s: None,
             }),
         ])
         .boxed();
@@ -110,6 +116,7 @@ mod tests {
                 text: "Hello".into(),
                 usage,
                 grounding: None,
+                retry_after_s: None,
             }
         );
         let cut = stream::iter(vec![Ok(BackendEvent::Delta("x".into()))]).boxed();

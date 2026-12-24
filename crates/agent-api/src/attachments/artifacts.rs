@@ -113,11 +113,25 @@ pub enum DeleteOutcome {
     Deleted,
     /// 404: no artifact visible to this credential (gone, or hidden from its licence subject).
     NotFound,
+    /// 401 or 403: the service refused this credential (a revoked/stale licence, or a tenant-proof mismatch). The
+    /// credential is unusable as presented; callers decide whether that is permanent (an archived tenant's stored
+    /// licence) or retryable.
+    Refused,
+}
+
+/// What the list lookup of an attachment's artifacts answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LookupOutcome {
+    /// 200 (or 404 = none): the artifacts visible to this credential.
+    Found(Vec<Uuid>),
+    /// 401 or 403: the service refused this credential.
+    Refused,
 }
 
 /// The tenant's standalone stored licence as read from `tenants`, preserving the difference between a licence the
 /// tenant never held (permanent absence), a stored licence that was cleared while its replacement is being issued
-/// (a re-issue / re-mint window), and a sealed token that cannot be opened.
+/// (a re-issue / re-mint window), a stored licence cleared for good on an archived tenant, and a sealed token that
+/// cannot be opened.
 pub enum StoredLicence {
     /// Readable and opened: the credential of rows uploaded through the store's `put`.
     Present(Licence),
@@ -129,6 +143,11 @@ pub enum StoredLicence {
     /// the replacement is not stored yet, or a revoke was confirmed. The licences subject is stable across a
     /// re-issue, so a stored-licence-owned artifact may still exist; a 404 from the other credentials is not proof.
     Cleared,
+    /// Permanently gone on an `archived` tenant (the terminal tenant status, enforced by `tenants_guard`): the
+    /// stored licence was cleared with no token left, or a stored token cannot be opened and can never be resealed
+    /// (`licensing/reseal.rs` skips archived tenants). The tenant can never mint a usable stored licence again, so
+    /// no stored-licence credential can ever exist; an absence-only sweep settle is terminal-retained, never deleted.
+    ClearedPermanent,
     /// A sealed licence token is stored but cannot be opened (unknown key, corrupt value): not absence.
     Unreadable,
 }
@@ -239,24 +258,29 @@ impl ArtifactsClient {
     /// The tenant's standalone stored licence in its own short transaction (the sweep has no request), distinguishing
     /// permanent absence (the tenant never held a stored licence) from a cleared in-transition window (a re-issue /
     /// re-mint or its crash repair removed the token while a replacement is issued, so a stored-licence-owned artifact
-    /// may still exist) and a stored token that cannot be opened. A read failure is `Err`.
-    pub async fn stored_licence_of(&self, tenant: Uuid) -> ApiResult<StoredLicence> {
+    /// may still exist), a cleared licence that can never return (an archived tenant:
+    /// [`StoredLicence::ClearedPermanent`]) and a stored token that cannot be opened. Also answers whether the
+    /// tenant is `archived` (the terminal status), so the sweep can treat a stale stored token on an archived tenant
+    /// as a permanently refused owner credential. A read failure is `Err`.
+    pub async fn stored_licence_state(&self, tenant: Uuid) -> ApiResult<(StoredLicence, bool)> {
         let mut tx = crate::tenancy::begin_scoped(&self.db, tenant).await?;
-        let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT id, licence_token_encrypted FROM tenants WHERE id = app_current_tenant()",
+        let row: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(
+            "SELECT id, licence_token_encrypted, status = 'archived' \
+               FROM tenants WHERE id = app_current_tenant()",
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((tenant, sealed)) = row else {
+        let Some((tenant, sealed, archived)) = row else {
             tx.commit().await?;
-            return Ok(StoredLicence::Absent);
+            return Ok((StoredLicence::Absent, false));
         };
         let Some(sealed) = sealed else {
             // No stored token now. This is a definitive absence only when the tenant never held a stored licence:
             // a re-issue / re-mint clears licence_id + token in the same transaction as its revocation tombstone
             // (crate::licensing::reissue) or its parked revoke, and the crash repair records a `license.revoke`
             // audit row in the transaction that clears them (crate::licensing::verdict::reconcile); both markers
-            // persist while the replacement is minted.
+            // persist while the replacement is minted. When the tenant can never mint again (archived is terminal
+            // in 0032's `tenants_guard`), the cleared licence is permanent rather than a transition window.
             let held: bool = sqlx::query_scalar(
                 "SELECT t.licence_id IS NOT NULL \
                         OR cardinality(t.licence_revoke_pending) > 0 \
@@ -271,20 +295,35 @@ impl ArtifactsClient {
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
-            return Ok(if held {
-                StoredLicence::Cleared
-            } else {
-                StoredLicence::Absent
-            });
+            let licence = match (held, archived) {
+                (false, _) => StoredLicence::Absent,
+                (true, true) => StoredLicence::ClearedPermanent,
+                (true, false) => StoredLicence::Cleared,
+            };
+            return Ok((licence, archived));
         };
         tx.commit().await?;
-        match self.identity.cipher.open(tenant, &sealed) {
-            Ok(token) => Ok(StoredLicence::Present(Licence { tenant, token })),
+        let licence = match self.identity.cipher.open(tenant, &sealed) {
+            Ok(token) => StoredLicence::Present(Licence { tenant, token }),
             Err(e) => {
-                tracing::warn!(%tenant, error = %e, "attachment_licence_unreadable");
-                Ok(StoredLicence::Unreadable)
+                if archived {
+                    // An archived tenant can never mint or reseal its stored token (`licensing/reseal.rs` skips
+                    // archived tenants), so an unreadable token there can never heal: treat it as permanently gone
+                    // and let the sweep settle after the bearer attempt (retained, never deleted).
+                    tracing::debug!(%tenant, error = %e, "attachment_licence_unreadable_archived");
+                    StoredLicence::ClearedPermanent
+                } else {
+                    tracing::warn!(%tenant, error = %e, "attachment_licence_unreadable");
+                    StoredLicence::Unreadable
+                }
             }
-        }
+        };
+        Ok((licence, archived))
+    }
+
+    /// [`stored_licence_state`](Self::stored_licence_state)'s licence alone (without the archived flag).
+    pub async fn stored_licence_of(&self, tenant: Uuid) -> ApiResult<StoredLicence> {
+        Ok(self.stored_licence_state(tenant).await?.0)
     }
 
     fn url(&self, path: &str) -> String {
@@ -372,10 +411,11 @@ impl ArtifactsClient {
         Ok(Some(bytes.to_vec()))
     }
 
-    /// Delete `artifact`, reporting whether the service deleted it (2xx) or answered 404. A 404 does not prove the
-    /// artifact is gone when the caller has another credential with a different licence subject (a `X-Visibility:
-    /// user` row is hidden from every other subject): callers holding several credentials inspect [`DeleteOutcome`]
-    /// and try the next. Any other status or a transport failure is `Err(Fail::Storage)`.
+    /// Delete `artifact`, reporting whether the service deleted it (2xx), answered 404, or refused the credential
+    /// (401/403). A 404 does not prove the artifact is gone when the caller has another credential with a different
+    /// licence subject (a `X-Visibility: user` row is hidden from every other subject): callers holding several
+    /// credentials inspect [`DeleteOutcome`] and try the next. Any other status or a transport failure is
+    /// `Err(Fail::Storage)`.
     pub async fn delete_outcome(
         &self,
         lic: &Licence,
@@ -393,13 +433,20 @@ impl ArtifactsClient {
         if status.as_u16() == 404 {
             return Ok(DeleteOutcome::NotFound);
         }
+        if matches!(status.as_u16(), 401 | 403) {
+            return Ok(DeleteOutcome::Refused);
+        }
         tracing::warn!(status = status.as_u16(), "attachment_delete_refused");
         Err(Fail::Storage)
     }
 
-    /// Delete `artifact`. A 404 counts as done: it is gone (or never was) for this credential.
+    /// Delete `artifact`. A 404 counts as done: it is gone (or never was) for this credential. A refused credential
+    /// (401/403) is [`Fail::Storage`].
     pub async fn delete(&self, lic: &Licence, artifact: Uuid) -> Result<(), Fail> {
-        self.delete_outcome(lic, artifact).await.map(|_| ())
+        match self.delete_outcome(lic, artifact).await? {
+            DeleteOutcome::Deleted | DeleteOutcome::NotFound => Ok(()),
+            DeleteOutcome::Refused => Err(Fail::Storage),
+        }
     }
 
     /// Delete `artifact` of `tenant` on the tenant's own licence; any failure (no licence included) is an `Err`.
@@ -418,7 +465,12 @@ impl ArtifactsClient {
     /// The artifacts of attachment `att` (tag `att:<att>`), found through the project's list endpoint
     /// (`GET /projects/{PROJECT_ID}/artifacts?tags=att:<att>&limit=100`, artifact_service origin/main
     /// `src/routes/artifacts.py` `list_artifacts`: a JSON array of artifacts, each with its `id`). Normally none or one.
-    pub async fn find_by_attachment(&self, lic: &Licence, att: Uuid) -> Result<Vec<Uuid>, Fail> {
+    /// A 401/403 (refused credential) is [`LookupOutcome::Refused`]; any other failure is [`Fail::Storage`].
+    pub async fn find_by_attachment_outcome(
+        &self,
+        lic: &Licence,
+        att: Uuid,
+    ) -> Result<LookupOutcome, Fail> {
         let path = format!("/projects/{PROJECT_ID}/artifacts?tags=att:{att}&limit=100");
         let req = lic
             .auth()
@@ -426,7 +478,10 @@ impl ArtifactsClient {
             .timeout(self.cfg.timeout);
         let (status, body) = self.send(req, "find").await?;
         if status.as_u16() == 404 {
-            return Ok(Vec::new());
+            return Ok(LookupOutcome::Found(Vec::new()));
+        }
+        if matches!(status.as_u16(), 401 | 403) {
+            return Ok(LookupOutcome::Refused);
         }
         if !status.is_success() {
             tracing::warn!(status = status.as_u16(), "attachment_find_refused");
@@ -448,7 +503,16 @@ impl ArtifactsClient {
                     .and_then(|s| Uuid::parse_str(s).ok())
                     .ok_or(Fail::Storage)
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+            .map(LookupOutcome::Found)
+    }
+
+    /// The artifacts of attachment `att`, with a refused credential (401/403) as [`Fail::Storage`].
+    pub async fn find_by_attachment(&self, lic: &Licence, att: Uuid) -> Result<Vec<Uuid>, Fail> {
+        match self.find_by_attachment_outcome(lic, att).await? {
+            LookupOutcome::Found(ids) => Ok(ids),
+            LookupOutcome::Refused => Err(Fail::Storage),
+        }
     }
 
     /// Commit the intent to upload attachment `att` of `tenant` (0223), before any byte leaves. Own transaction on the

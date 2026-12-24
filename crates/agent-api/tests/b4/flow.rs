@@ -190,6 +190,7 @@ pub fn answer(call: &OpCall, state: OpState, code: &str, output: Value) -> Envel
         route_kind: Some("builtin".into()),
         latency_ms: Some(3),
         instance_id: None,
+        retry_after_s: None,
     };
     Envelope::new("op.result", "runner", &call.case_id, &res).unwrap()
 }

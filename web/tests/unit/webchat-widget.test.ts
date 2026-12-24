@@ -683,3 +683,438 @@ describe('webchat widget open API, click bindings and surfaces', () => {
 		w.dom.window.close();
 	});
 });
+
+describe('webchat widget retry_after_s hints', () => {
+	it('applies retry_after_s from an answered JSON response and blocks sending until it elapses', async () => {
+		let messagePosts = 0;
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url) => {
+				if (url.endsWith('/api/webchat/sessions')) {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages')) {
+					messagePosts += 1;
+					if (messagePosts === 1) {
+						return jsonRes(200, {
+							status: 'answered',
+							text: 'The image service is busy.',
+							conversation_id: CONV,
+							token: 'conv-token',
+							retry_after_s: 2,
+						});
+					}
+					return jsonRes(200, {
+						status: 'answered',
+						text: 'Done.',
+						conversation_id: CONV,
+						token: 'conv-token',
+					});
+				}
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'draw a fox';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		const messageCalls = () =>
+			w.rec.calls.filter((c) => c.url.endsWith('/api/webchat/messages') && c.method === 'POST');
+		expect(messageCalls()).toHaveLength(1);
+		expect(w.status().textContent).toContain('2 seconds');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(true);
+		expect(w.clock.pending().some((t) => t.delay === 2000)).toBe(true);
+		// a send during the retry window is refused locally, not posted
+		w.input().value = 'again';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(messageCalls()).toHaveLength(1);
+		w.clock.advance(2000);
+		await flush();
+		expect(w.status().textContent).toBe('');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(false);
+		w.input().value = 'again';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(messageCalls()).toHaveLength(2);
+		expect(w.list().textContent).toContain('Done.');
+		w.dom.window.close();
+	});
+
+	it('reads Retry-After on a 200 answered JSON response', async () => {
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url) => {
+				if (url.endsWith('/api/webchat/sessions')) {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages')) {
+					return jsonRes(
+						200,
+						{
+							status: 'answered',
+							text: 'Busy.',
+							conversation_id: CONV,
+							token: 'conv-token',
+						},
+						{ 'retry-after': '1' },
+					);
+				}
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'hello';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(w.status().textContent).toMatch(/1 second/);
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(true);
+		w.dom.window.close();
+	});
+
+	it('applies retry_after_s from an in-process SSE done frame', async () => {
+		const done = 'event: delta\ndata: {"text":"Busy."}\n\nevent: done\ndata: {"retry_after_s":2}\n\n';
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url) => {
+				if (url.endsWith('/api/webchat/sessions')) {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages')) return sseRes(done);
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'draw a fox';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(w.list().textContent).toContain('Busy.');
+		expect(w.status().textContent).toContain('2 seconds');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(true);
+		w.dom.window.close();
+	});
+
+	it('applies retry_after_s from a customer SSE message frame and clears it after the wait', async () => {
+		let eventCalls = 0;
+		const frame =
+			'event: message\nid: msg/1\ndata: {"id":"msg/1","kind":"text","text":"Please wait","retry_after_s":3}\n\n';
+		const w = loadWidget({
+			htmlLang: 'en',
+			stored: activeStored(),
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(200, { session_token: 'sess-1', display: {}, csat_enabled: true });
+				}
+				if (url.includes('/messages?')) return jsonRes(200, { messages: [], attachments: true });
+				if (url.includes('/events?')) {
+					eventCalls += 1;
+					if (eventCalls === 1) return sseRes(frame);
+					return jsonRes(403, { error: { code: 'forbidden' } });
+				}
+				return jsonRes(404, {});
+			},
+		});
+		await flush(10);
+		expect(w.list().textContent).toContain('Please wait');
+		expect(w.status().textContent).toContain('3 seconds');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(true);
+		w.clock.advance(3000);
+		await flush(10);
+		expect(w.status().textContent).toBe('');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(false);
+		w.dom.window.close();
+	});
+});
+
+describe('webchat widget core SSE answers', () => {
+	it('persists conversation_id and token from the core SSE done frame and sends them on the next message', async () => {
+		const firstStream = [
+			': connected',
+			'event: delta\ndata: {"text":"Hello "}',
+			'event: delta\ndata: {"text":"streaming answer"}',
+			`event: done\ndata: ${JSON.stringify({
+				status: 'answered',
+				conversation_id: CONV,
+				token: 'conv-token',
+			})}`,
+			'',
+		].join('\n\n');
+		const secondStream = [
+			': connected',
+			`event: delta\ndata: ${JSON.stringify({ text: 'How did we do?' })}`,
+			`event: done\ndata: ${JSON.stringify({
+				status: 'answered',
+				kind: 'csat_request',
+				conversation_id: CONV,
+				token: 'conv-token',
+			})}`,
+			'',
+		].join('\n\n');
+		let messagePosts = 0;
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: true });
+				}
+				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') {
+					messagePosts += 1;
+					return sseRes(messagePosts === 1 ? firstStream : secondStream);
+				}
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'hello there';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		const messageCalls = () =>
+			w.rec.calls.filter((c) => c.url.endsWith('/api/webchat/messages') && c.method === 'POST');
+		expect(messageCalls()).toHaveLength(1);
+		expect(w.list().textContent).toContain('Hello streaming answer');
+		expect(readStored(w.win).conv).toBe(CONV);
+		expect(readStored(w.win).token).toBe('conv-token');
+		expect(messageCalls()[0]?.body.conversation_id).toBeUndefined();
+		expect(messageCalls()[0]?.body.token).toBeUndefined();
+		// the next message presents the conversation id and token the done frame carried
+		w.input().value = 'rate it';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(messageCalls()).toHaveLength(2);
+		expect(messageCalls()[1]?.body.conversation_id).toBe(CONV);
+		expect(messageCalls()[1]?.body.token).toBe('conv-token');
+		expect(w.list().textContent).toContain('How did we do?');
+		const stored = readStored(w.win);
+		expect(stored.messages.at(-1)).toMatchObject({
+			role: 'assistant',
+			text: 'How did we do?',
+			csat: true,
+		});
+		w.dom.window.close();
+	});
+
+	it('applies retry_after_s from a core SSE error frame', async () => {
+		const sse = [
+			': connected',
+			`event: error\ndata: ${JSON.stringify({ code: 'rate_limited', retry_after_s: 2 })}`,
+			'',
+		].join('\n\n');
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages')) return sseRes(sse);
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'draw a fox';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(w.status().textContent).toContain('2 seconds');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(true);
+		expect(readStored(w.win).pending).toMatchObject({ text: 'draw a fox' });
+		w.dom.window.close();
+	});
+
+	it('keeps the pending message and its id across a core SSE unavailable error frame', async () => {
+		let messagePosts = 0;
+		const answered = [
+			': connected',
+			`event: delta\ndata: ${JSON.stringify({ text: 'Answered after retry.' })}`,
+			`event: done\ndata: ${JSON.stringify({
+				status: 'answered',
+				conversation_id: CONV,
+				token: 'conv-token',
+			})}`,
+			'',
+		].join('\n\n');
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') {
+					messagePosts += 1;
+					if (messagePosts === 1) {
+						const sse = [
+							': connected',
+							`event: error\ndata: ${JSON.stringify({ code: 'unavailable' })}`,
+							'',
+						].join('\n\n');
+						return sseRes(sse);
+					}
+					return sseRes(answered);
+				}
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'a slow question';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		const messageCalls = () =>
+			w.rec.calls.filter((c) => c.url.endsWith('/api/webchat/messages') && c.method === 'POST');
+		expect(messageCalls()).toHaveLength(1);
+		const firstId = messageCalls()[0]?.body.message_id;
+		expect(firstId).toBeTruthy();
+		expect(w.status().textContent).toContain('We could not reach the chat');
+		expect(readStored(w.win).pending).toMatchObject({ text: 'a slow question', id: firstId });
+		const retry = w.$('.status .retry') as HTMLButtonElement | null;
+		expect(retry).not.toBeNull();
+		w.click(retry as Element);
+		await flush();
+		expect(messageCalls()).toHaveLength(2);
+		expect(messageCalls()[1]?.body.message_id).toBe(firstId);
+		expect(w.list().textContent).toContain('Answered after retry.');
+		w.dom.window.close();
+	});
+
+	it('keeps the pending message id across a core SSE timeout error frame', async () => {
+		const sse = [': connected', `event: error\ndata: ${JSON.stringify({ code: 'timeout' })}`, ''].join(
+			'\n\n',
+		);
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') return sseRes(sse);
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'another slow question';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		const messageCalls = () =>
+			w.rec.calls.filter((c) => c.url.endsWith('/api/webchat/messages') && c.method === 'POST');
+		expect(messageCalls()).toHaveLength(1);
+		const firstId = messageCalls()[0]?.body.message_id;
+		expect(firstId).toBeTruthy();
+		expect(w.status().textContent).toContain('That took too long');
+		expect(readStored(w.win).pending).toMatchObject({ text: 'another slow question', id: firstId });
+		w.click(w.$('.status .retry') as Element);
+		await flush();
+		expect(messageCalls()).toHaveLength(2);
+		expect(messageCalls()[1]?.body.message_id).toBe(firstId);
+		w.dom.window.close();
+	});
+
+	it('applies retry_after_s from a surface action SSE error frame on failure', async () => {
+		const surfaceFrame = JSON.stringify({
+			id: 'srf_contact_card',
+			kind: 'surface',
+			text: '',
+			surface: [
+				{
+					version: '1.0',
+					createSurface: {
+						surfaceId: 'contact_card',
+						components: [
+							{ id: 'root', component: 'Card', child: 'col' },
+							{ id: 'col', component: 'Column', children: ['cta'] },
+							{
+								id: 'cta',
+								component: 'Button',
+								variant: 'primary',
+								child: 'btn',
+								action: { event: { name: 'contact_request', context: { kind: 'card' } } },
+							},
+							{ id: 'btn', component: 'Text', text: 'Contact us' },
+						],
+						dataModel: {},
+					},
+				},
+			],
+		});
+		const surfaceSse = `event: message\nid: srf_contact_card\ndata: ${surfaceFrame}\n\n`;
+		const errorSse = [
+			': connected',
+			`event: error\ndata: ${JSON.stringify({ code: 'rate_limited', retry_after_s: 2 })}`,
+			'',
+		].join('\n\n');
+		let actionPosts = 0;
+		const w = loadWidget({
+			htmlLang: 'en',
+			stored: activeStored(),
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(200, { session_token: 'sess-1', display: {}, csat_enabled: true });
+				}
+				if (url.includes('/messages?')) return jsonRes(200, { messages: [], attachments: true });
+				if (url.includes('/events?')) return sseRes(surfaceSse);
+				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') {
+					actionPosts += 1;
+					return sseRes(errorSse);
+				}
+				return jsonRes(404, {});
+			},
+		});
+		await flush(10);
+		const button = w.shadow?.querySelector('button.a2ui-btn') as HTMLButtonElement | null;
+		expect(button).not.toBeNull();
+		w.click(button as Element);
+		await flush();
+		expect(actionPosts).toBe(1);
+		expect(w.status().textContent).toContain('2 seconds');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(true);
+		expect(w.clock.pending().some((t) => t.delay === 2000)).toBe(true);
+		w.clock.advance(2000);
+		await flush();
+		expect(w.status().textContent).toBe('');
+		expect((w.$('.send') as HTMLButtonElement).disabled).toBe(false);
+		w.dom.window.close();
+	});
+
+	it('maps an HTTP 524 from the proxy to the timeout message and keeps the message for retry', async () => {
+		const w = loadWidget({
+			htmlLang: 'en',
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: false });
+				}
+				if (url.endsWith('/api/webchat/messages')) {
+					return {
+						status: 524,
+						ok: false,
+						headers: headers({ 'content-type': 'text/plain' }),
+						json: async () => {
+							throw new Error('not json');
+						},
+						text: async () => 'error code: 524',
+						body: null,
+					};
+				}
+				if (url.includes('/events')) return jsonRes(403, { error: { code: 'forbidden' } });
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'a slow question';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(w.status().textContent).toContain('That took too long');
+		expect(readStored(w.win).pending).toMatchObject({ text: 'a slow question' });
+		w.dom.window.close();
+	});
+});

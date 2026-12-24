@@ -355,8 +355,14 @@ fn signup_id(raw: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(raw).map_err(|_| signup_not_found(raw))
 }
 
+/// Largest optional signup-approval body (the approve/reject fields are tiny); larger is 400 before parsing.
+const MAX_OPTIONAL_BODY_BYTES: usize = 64 * 1024;
+
 /// An optional JSON body: none, `null` and `{}` all mean the defaults.
 fn optional_body<T: Default + serde::de::DeserializeOwned>(body: &Bytes) -> ApiResult<T> {
+    if body.len() > MAX_OPTIONAL_BODY_BYTES {
+        return Err(invalid("The request body is too large."));
+    }
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
@@ -921,5 +927,23 @@ async fn retry(
             "requeued": requeued,
             "steps": steps.iter().map(step_json).collect::<Vec<_>>(),
         }))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_body_has_a_size_limit() {
+        let too_big = Bytes::from(vec![b' '; MAX_OPTIONAL_BODY_BYTES + 1]);
+        let err = match optional_body::<ApproveBody>(&too_big) {
+            Ok(_) => panic!("an oversized body must be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), "invalid_body");
+        let ok: ApproveBody = optional_body(&Bytes::from_static(b"{}")).unwrap();
+        assert!(ok.tenant_name.is_none());
+        assert!(optional_body::<ApproveBody>(&Bytes::from_static(b"{bad")).is_err());
     }
 }

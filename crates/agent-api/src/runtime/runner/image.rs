@@ -28,7 +28,7 @@
 use serde_json::{Map, Value, json};
 
 use super::Runner;
-use super::ops::{OpOutcome, OpState, failed, outcome};
+use super::ops::{OpOutcome, OpState, failed, failed_api, outcome};
 use crate::attachments::AttachmentRef;
 use crate::attachments::store::{Direction, NewAttachment, PgAttachmentStore};
 use crate::channels::webchat::CHANNEL;
@@ -140,11 +140,11 @@ impl Runner {
         let conveyor =
             match crate::conveyor::ConveyorClient::for_tenant(&self.st, self.scope.tenant).await {
                 Ok(c) => c,
-                Err(e) => return failed(e.code(), e.to_string()),
+                Err(e) => return failed_api(&e),
             };
         let image = match conveyor.jeveration_text_to_image(prompt, seed).await {
             Ok(i) => i,
-            Err(e) => return failed(e.code(), e.to_string()),
+            Err(e) => return failed_api(&e),
         };
         let crate::conveyor::GeneratedImage {
             bytes,
@@ -179,7 +179,7 @@ impl Runner {
         //    the agent message and the attachment already linked to it (no UPDATE on the metadata row: 0296).
         let lic = match crate::conveyor::artifacts_licence(&self.st, self.scope.tenant).await {
             Ok(l) => l,
-            Err(e) => return failed(e.code(), e.to_string()),
+            Err(e) => return failed_api(&e),
         };
         let (mut tx, job) = match self.begin().await {
             Ok(x) => x,
@@ -236,7 +236,7 @@ impl Runner {
             .await
         {
             Ok(m) => m,
-            Err(e) => return failed(e.code(), e.to_string()),
+            Err(e) => return failed_api(&e),
         };
         // What the feed frames need, read inside the same transaction (the rows are uncommitted but visible).
         let channel = match store::conversation(&mut tx, &call.conversation_id).await {
@@ -320,6 +320,7 @@ impl Runner {
                 None,
                 &frame_id,
                 &refs,
+                None,
                 None,
             )
             .await;

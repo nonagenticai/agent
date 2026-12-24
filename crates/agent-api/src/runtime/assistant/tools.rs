@@ -365,7 +365,15 @@ pub fn split_op_key(op_key: &str) -> (String, Option<String>) {
 
 /// What the model reads for a refused or failed call: the outcome code only.
 pub fn refusal(code: &str) -> Value {
-    json!({ "error": code })
+    refusal_with_retry_after(code, None)
+}
+
+/// [`refusal`] with the upstream's `Retry-After` seconds when the refusal carried one (e.g. `image_throttled`).
+pub fn refusal_with_retry_after(code: &str, retry_after_s: Option<u64>) -> Value {
+    match retry_after_s {
+        Some(s) => json!({ "error": code, "retry_after_s": s }),
+        None => json!({ "error": code }),
+    }
 }
 
 #[cfg(test)]
@@ -542,6 +550,10 @@ mod tests {
             json!({"order_id": {"description": "order_id"}})
         );
         assert_eq!(refusal("not_entitled"), json!({"error": "not_entitled"}));
+        assert_eq!(
+            refusal_with_retry_after("image_throttled", Some(5)),
+            json!({"error": "image_throttled", "retry_after_s": 5})
+        );
     }
 
     /// A2: an input the declaration maps to state is neither offered nor accepted from the model.

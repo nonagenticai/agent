@@ -135,6 +135,7 @@ impl InteractionBackend for Hello {
                     output_tokens: 1,
                 }),
                 citations: Vec::new(),
+                retry_after_s: None,
             }),
         ])
         .boxed()

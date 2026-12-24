@@ -116,12 +116,18 @@ pub fn outcome(
         template: None,
         verified: None,
         latency_ms: 0,
+        retry_after_s: None,
     }
 }
 
 /// `error` with `code`.
 pub fn failed(code: &str, detail: impl Into<String>) -> OpOutcome {
     outcome(OpState::Error, Some(code), Some(detail.into()), Map::new())
+}
+
+/// [`failed`] from an [`ApiError`](crate::error::ApiError), preserving its `Retry-After` seconds when set.
+pub fn failed_api(e: &crate::error::ApiError) -> OpOutcome {
+    failed(e.code(), e.to_string()).with_retry_after(e.retry_after_s())
 }
 
 /// How many calls of one instance run at once in this process (step 9).
@@ -470,6 +476,8 @@ pub struct Final<'a> {
     pub object_change: Option<Value>,
     pub instance_id: Option<&'a str>,
     pub template: Option<&'a str>,
+    /// The upstream's `Retry-After` seconds on a retryable refusal, when the call carried one.
+    pub retry_after_s: Option<u64>,
 }
 
 /// Step 11: finish the `pending` row `call_id`, with the instance and template the executor answered (0154);
@@ -566,8 +574,12 @@ pub fn refs_of(input: &Map<String, Value>) -> Value {
 
 /// The `operation` case event of a finished call (ids and codes only, K50).
 pub fn event_body(row: &CallRow, f: &Final<'_>) -> Value {
-    json!({"call_id": row.call_id, "operation": row.operation, "route": row.route, "state": f.state,
-           "code": f.code, "latency_ms": f.latency_ms, "attempt": row.attempt})
+    let mut v = json!({"call_id": row.call_id, "operation": row.operation, "route": row.route, "state": f.state,
+           "code": f.code, "latency_ms": f.latency_ms, "attempt": row.attempt});
+    if let Some(s) = f.retry_after_s {
+        v["retry_after_s"] = json!(s);
+    }
+    v
 }
 
 // ---- connector case.create (B4 F4; B7 R10, 0098) -----------------------------------------------------------------

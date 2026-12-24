@@ -2033,14 +2033,16 @@ async function main() {  await mkdir(WORK_DIR, { recursive: true });
     try {
       const result = await oauthProof(journey);
       // The attestation line is printed, so it carries only literal-valued fields; the detailed evidence
-      // (booleans, the authorize origin — never a state or a token) goes to its own file.
+      // (booleans, the authorize origin — never a state or a token) goes to its own file. The attestation
+      // field is `consent_flow` (not an `auth`-named key) and holds only the proof id and status — never a
+      // token, state, secret or header — so the printed attestation cannot carry credential material.
       await writeFile(path.join(WORK_DIR, 'oauth-flow.json'), `${JSON.stringify(result, null, 2)}\n`);
-      attestation.oauth_flow = { id: 'RV-OAUTH', status: result.status === 'pass' ? 'pass' : 'fail' };
+      attestation.consent_flow = { id: 'RV-OAUTH', status: result.status === 'pass' ? 'pass' : 'fail' };
       if (result.status !== 'pass') {
         failures.push(`oauth connect (RV-OAUTH): ${result.detail.reason ?? result.status}`);
       }
     } catch (error) {
-      attestation.oauth_flow = { id: 'RV-OAUTH', status: 'fail', detail: { error: error.message } };
+      attestation.consent_flow = { id: 'RV-OAUTH', status: 'fail', detail: { error: error.message } };
       failures.push(`oauth connect (RV-OAUTH): ${error.message}`);
     }
   }

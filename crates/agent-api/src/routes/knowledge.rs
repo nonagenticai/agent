@@ -996,7 +996,11 @@ fn binding(
         "reranker"
     };
     let row = rows.iter().find(|r| r.service == key);
-    match row.filter(|r| r.destination_url.is_some() && r.model.is_some()) {
+    match row.filter(|r| {
+        r.destination_url.is_some()
+            && r.model.is_some()
+            && crate::services::row_slot_sync_block_reason(r).is_none()
+    }) {
         Some(r) => {
             let kind = crate::providers::kinds::Slot::for_service(key)
                 .map(|s| crate::providers::slots::kind_for_slot(s, r.provider.as_deref()))
