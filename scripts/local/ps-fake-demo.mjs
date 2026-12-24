@@ -186,7 +186,9 @@ const server = createServer(async (req, res) => {
 		if (path.startsWith('/admin/') || (path === '/customers' && url.searchParams.has('q'))) return await serveAdmin(req, res, path, url);
 		return await serveOp(req, res, path);
 	} catch (e) {
-		json(res, 500, { error: { code: 'fake_error', detail: String(e?.message ?? e) } });
+		// The exception detail stays on the server console; a response never carries stack or internal messages.
+		console.error(`ps-fake-demo request failed: ${e?.stack ?? e}`);
+		json(res, 500, { error: { code: 'fake_error' } });
 	}
 });
 

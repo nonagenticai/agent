@@ -112,7 +112,7 @@ fn place(pairs: &[(&str, &str)]) -> DraftRef {
 
 /// The wire role key; a role the web does not know is 404 `role_not_found` (its toolset cannot be shown).
 fn role_key(role: &str) -> Option<AgentRoleKey> {
-    serde_json::from_value(Value::String(role.to_owned())).ok()
+    AgentRoleKey::parse(role)
 }
 
 // ---- N4 -------------------------------------------------------------------------------------------------------------

@@ -106,6 +106,57 @@ pub async fn new_job_latest(e: &TestEnv) -> ContractJob {
     new_job_for_on(e, Uuid::new_v4(), t).await
 }
 
+/// Is this HTTP refusal the shared test Postgres's transient connection-saturation 503? It is exactly what
+/// `impl From<sqlx::Error> for ApiError` (`crates/agent-api/src/error.rs`) answers for `PoolTimedOut | PoolClosed |
+/// Io`; every other refusal — other codes, other 503 messages, other statuses — is a real failure.
+pub fn db_saturation_refusal(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && body["error"]["code"] == "unavailable"
+        && body["error"]["message"] == "the database is unavailable; try again shortly"
+}
+
+/// Attempts (including the first) for one `POST /api/jobs` in [`new_job_for_on`].
+const DB_RETRY_ATTEMPTS: u64 = 3;
+
+/// Send one `POST /api/jobs` attempt for `tenant` with `template`.
+async fn post_job_once(e: &TestEnv, tenant: Uuid, template: (String, i32)) -> (StatusCode, Value) {
+    let mut r = req(
+        "POST",
+        "/api/jobs",
+        Some(&super_admin()),
+        json!({"template": format!("{}@v{}", template.0, template.1)}),
+    );
+    r.headers_mut()
+        .insert("x-active-tenant-id", tenant.to_string().parse().unwrap());
+    send(&e.app, r).await
+}
+
+/// Retry [`post_job_once`] only on [`db_saturation_refusal`], at most [`DB_RETRY_ATTEMPTS`] attempts, waiting
+/// `5 * n` seconds after refusal `n` (5 s, then 10 s). The send and sleep are injected so a unit test can assert
+/// the control flow without waiting or a database. Returns the last response.
+pub async fn retry_db_saturation<A, Fut, S, Sleep>(
+    mut attempt: A,
+    mut sleep: S,
+) -> (StatusCode, Value)
+where
+    A: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (StatusCode, Value)>,
+    S: FnMut(u64) -> Sleep,
+    Sleep: std::future::Future<Output = ()>,
+{
+    for n in 1..=DB_RETRY_ATTEMPTS {
+        let (status, body) = attempt().await;
+        if !db_saturation_refusal(status, &body) || n == DB_RETRY_ATTEMPTS {
+            return (status, body);
+        }
+        eprintln!(
+            "POST /api/jobs attempt {n}/{DB_RETRY_ATTEMPTS} hit test-server saturation; waiting"
+        );
+        sleep(5 * n).await;
+    }
+    unreachable!("the loop returns on its last iteration")
+}
+
 /// [`new_job_for`] on the template `template` = (layer, version).
 pub async fn new_job_for_on(e: &TestEnv, tenant: Uuid, template: (String, i32)) -> ContractJob {
     super::platform::offering(e).await;
@@ -116,15 +167,19 @@ pub async fn new_job_for_on(e: &TestEnv, tenant: Uuid, template: (String, i32)) 
     // A cut requires the job's embedding/reranking/chat services to be configured (BYO registry);
     // fixtures that do not exercise the service registry start with placeholder rows.
     super::services::seed_strata_services(&e.owner, tenant).await;
-    let mut r = req(
-        "POST",
-        "/api/jobs",
-        Some(&super_admin()),
-        json!({"template": format!("{}@v{}", template.0, template.1)}),
-    );
-    r.headers_mut()
-        .insert("x-active-tenant-id", tenant.to_string().parse().unwrap());
-    let (status, body) = send(&e.app, r).await;
+    // A 503 `unavailable` from `crates/agent-api/src/error.rs` is the shared test server's connection-saturation
+    // refusal (`PoolTimedOut` / `PoolClosed` / `Io`, like the ones `connect_waited`/`state_waited` wait out at
+    // boot). Retry only that exact signature, at most 3 attempts with 5 s / 10 s backoff: any other status, code or
+    // message is a real failure and fails at once. Retrying is normally safe — `create_in_tenant` commits only right
+    // before answering 201, so `PoolTimedOut`/`PoolClosed` leave no job row — but an `Io` error during COMMIT is
+    // ambiguous: the server may have committed before the connection dropped, so a retry can leave a second job row
+    // with a `FirstFree` key in this test's fresh database. That is acceptable for a test fixture and documented
+    // here rather than worked around.
+    let (status, body) = retry_db_saturation(
+        move || post_job_once(e, tenant, template.clone()),
+        |secs| tokio::time::sleep(std::time::Duration::from_secs(secs)),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let key = body["key"].as_str().expect("JobSummary.key").to_string();
     let id: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE tenant_id = $1 AND key = $2")

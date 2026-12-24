@@ -1974,8 +1974,30 @@
     if (code === "timeout") return t("errTimeout");
     if (code === "session_blocked") return t("errPaused");
     if (code === "turnstile_failed" || code === "turnstile_required") return t("errVerify");
+    if (httpStatus === 504 || httpStatus === 524) return t("errTimeout");
     if (httpStatus === 0 || httpStatus === 503) return t("errUnreachable");
     return t("errGeneric");
+  }
+
+  /* The HTTP status the JSON route answered for a public error code. An SSE `error` frame carries only the code,
+     so map it back to keep transient(), the pending message id and messageFor() identical to the JSON path. */
+  function errorFrameStatus(code) {
+    if (code === "unavailable" || code === "not_available") return 503;
+    if (code === "rate_limited") return 429;
+    if (code === "timeout") return 504;
+    if (
+      code === "session_invalid" ||
+      code === "widget_unknown" ||
+      code === "assertion_invalid" ||
+      code === "assertion_replayed"
+    )
+      return 401;
+    if (code === "session_blocked" || code === "origin_not_allowed" || code === "invalid_token") return 403;
+    if (code === "not_found") return 404;
+    if (code === "attachment_quota" || code === "too_large") return 413;
+    if (code === "invalid_attachments" || code === "too_many_attachments") return 422;
+    /* an unmapped core refusal was a 502 `upstream_error` on the JSON path; keep it retryable */
+    return 502;
   }
 
   /* Parse one SSE block ("event: x\ndata: y"); returns {event, data} or null for comments / empty blocks. */
@@ -2004,21 +2026,32 @@
   }
 
   async function readStream(res, onDelta) {
-    /* Resolves to {done: true} or {error: code}. */
+    /* Resolves to {done: true, ...} or {error: code}. The core-backed stream's `done` frame carries the same public
+       fields as the JSON route's answer (status, kind, conversation_id, token, citations, retry_after_s); the
+       in-process stream's carries citations/retry_after_s only. */
     var handle = function (frame) {
       if (!frame) return null;
       if (frame.event === "delta" && frame.data && typeof frame.data.text === "string") {
         onDelta(frame.data.text);
         return null;
       }
-      if (frame.event === "done")
+      if (frame.event === "done") {
+        var d = frame.data || {};
         return {
           done: true,
-          citations: frame.data && Array.isArray(frame.data.citations) ? frame.data.citations : [],
-          retryAfterS:
-            frame.data && typeof frame.data.retry_after_s === "number" ? frame.data.retry_after_s : null
+          citations: Array.isArray(d.citations) ? d.citations : [],
+          retryAfterS: typeof d.retry_after_s === "number" ? d.retry_after_s : null,
+          conversationId: typeof d.conversation_id === "string" && d.conversation_id ? d.conversation_id : null,
+          token: typeof d.token === "string" && d.token ? d.token : null,
+          kind: d.kind === "csat_request" || d.kind === "handover_notice" ? d.kind : null,
+          status: typeof d.status === "string" ? d.status : null
         };
-      if (frame.event === "error") return { error: (frame.data && frame.data.code) || "error" };
+      }
+      if (frame.event === "error")
+        return {
+          error: (frame.data && frame.data.code) || "error",
+          retryAfterS: frame.data && typeof frame.data.retry_after_s === "number" ? frame.data.retry_after_s : null
+        };
       return null;
     };
     var buf = "";
@@ -2613,7 +2646,14 @@
 
   /* Transient failures keep the pending message (and its id) for the resend. */
   function transient(f) {
-    return f.status === 0 || f.status === 429 || f.status === 502 || f.status === 503 || f.status === 504;
+    return (
+      f.status === 0 ||
+      f.status === 429 ||
+      f.status === 502 ||
+      f.status === 503 ||
+      f.status === 504 ||
+      f.status === 524
+    );
   }
 
   /* `opts.files`: send the ready files as a message of their own (the follow-up of a first message). */
@@ -2710,8 +2750,18 @@
           markdown(answer, answerText);
           scrollDown();
         });
-        if (outcome.error) failure = { code: outcome.error, status: 200 };
-        else if (Array.isArray(outcome.citations)) citations = outcome.citations;
+        if (outcome.error) {
+          failure = { code: outcome.error, status: errorFrameStatus(outcome.error) };
+        } else {
+          handled = true;
+          if (outcome.conversationId && outcome.token) {
+            state.conv = outcome.conversationId;
+            state.token = outcome.token;
+          }
+          if (Array.isArray(outcome.citations)) citations = outcome.citations;
+          if (outcome.kind) answerKind = outcome.kind;
+          duplicate = outcome.status === "duplicate";
+        }
         if (typeof outcome.retryAfterS === "number") retryHintMs = hintMsFromSeconds(outcome.retryAfterS);
       }
       if (!failure && retryHintMs === null && res && res.ok) retryHintMs = answeredHeaderHintMs(res);
@@ -2756,7 +2806,7 @@
       });
     else render();
     input.focus();
-    if (!failure && retryHintMs !== null) applyRetryHintMs(retryHintMs);
+    if (retryHintMs !== null) applyRetryHintMs(retryHintMs);
     /* A resend whose first answer was lost comes back `duplicate`: the stored history holds that answer. */
     if (duplicate) resume();
     else openEvents();
@@ -2861,8 +2911,18 @@
             answerText += delta;
             scrollDown();
           });
-          if (outcome.error) failure = { code: outcome.error, status: 200 };
-          else if (Array.isArray(outcome.citations)) citations = outcome.citations;
+          if (outcome.error) {
+            failure = { code: outcome.error, status: errorFrameStatus(outcome.error) };
+          } else {
+            handled = true;
+            if (outcome.conversationId && outcome.token) {
+              state.conv = outcome.conversationId;
+              state.token = outcome.token;
+            }
+            if (Array.isArray(outcome.citations)) citations = outcome.citations;
+            if (outcome.kind) answerKind = outcome.kind;
+            duplicate = outcome.status === "duplicate";
+          }
           if (typeof outcome.retryAfterS === "number") retryHintMs = hintMsFromSeconds(outcome.retryAfterS);
         }
         if (!failure && retryHintMs === null && res && res.ok) retryHintMs = answeredHeaderHintMs(res);
@@ -2879,6 +2939,8 @@
           state.surfaces = {};
           render();
         }
+        /* the error frame's retry_after_s hint is applied on failure too, as in send() */
+        if (retryHintMs !== null) applyRetryHintMs(retryHintMs);
         return;
       }
       if (answerText)
@@ -2887,7 +2949,7 @@
           etaMinutes: etaMinutes
         });
       else render();
-      if (!failure && retryHintMs !== null) applyRetryHintMs(retryHintMs);
+      if (retryHintMs !== null) applyRetryHintMs(retryHintMs);
       if (duplicate) resume();
       else openEvents();
     })();

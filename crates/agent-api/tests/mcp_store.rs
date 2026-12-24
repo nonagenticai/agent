@@ -24,6 +24,11 @@ use crate::common;
 
 const TASKS: &str = "io.modelcontextprotocol/tasks";
 const KEY: &str = "t-ask:00000000000000aa";
+/// The stub server's `pollIntervalMs`. Long enough that the poller's "nothing else is due" ticks cannot race a
+/// loaded parallel suite (the earlier 2 s interval was observed to pass between adjacent ticks in a 3000 s run),
+/// and strictly inside `POLL_FLOOR..=POLL_CAP` so `wait_s` proves the server's value is used, not the 5 s default
+/// or a clamp.
+const POLL_INTERVAL_MS: u64 = 45_000;
 
 type Seen = Arc<Mutex<Vec<Value>>>;
 
@@ -52,7 +57,7 @@ impl Stub {
 
 fn task(id: &str, status: &str) -> Value {
     json!({"resultType": "complete", "taskId": id, "status": status, "createdAt": "2026-10-30T10:00:00Z",
-           "lastUpdatedAt": "2026-10-30T10:00:01Z", "ttlMs": 86_400_000, "pollIntervalMs": 2000})
+           "lastUpdatedAt": "2026-10-30T10:00:01Z", "ttlMs": 86_400_000, "pollIntervalMs": POLL_INTERVAL_MS})
 }
 
 /// `tasks/get`: t-work working, t-ask input_required (one approval), t-done completed, t-cancel working until
@@ -154,7 +159,7 @@ fn handle(id: &str) -> TaskHandle {
         task_id: id.into(),
         status: "working".into(),
         status_message: None,
-        poll_interval_ms: Some(2000),
+        poll_interval_ms: Some(POLL_INTERVAL_MS),
         ttl_ms: Some(86_400_000),
     }
 }
@@ -258,8 +263,8 @@ async fn the_poller_stores_each_status_and_honours_the_poll_interval() {
     assert_eq!(w.status, "working");
     assert!(!w.terminal);
     assert!(
-        (1.0..=3.0).contains(&w.wait_s),
-        "pollIntervalMs 2000 -> next poll in ~2 s: {w:?}"
+        (20.0..=45.0).contains(&w.wait_s),
+        "pollIntervalMs {POLL_INTERVAL_MS} -> next poll in ~45 s: {w:?}"
     );
 
     let a = row(&e, "t-ask").await;
@@ -281,7 +286,15 @@ async fn the_poller_stores_each_status_and_honours_the_poll_interval() {
     assert!(g.terminal);
     assert_eq!(g.result.unwrap()["outcome"], "lost");
 
-    // Nothing is due now; a terminal row is never claimed or polled again, even when forced due.
+    // The interval was verified above. Push the live rows' next poll far out before checking "nothing is due":
+    // a loaded parallel suite can pause between two ticks, and a row whose interval HAS elapsed is correctly due.
+    // Terminal rows are then forced due and must still never be claimed or polled again.
+    sqlx::query(
+        "UPDATE mcp_tasks SET poll_after = now() + interval '1 hour' WHERE task_id IN ('t-work', 't-ask')",
+    )
+    .execute(&e.owner)
+    .await
+    .unwrap();
     assert_eq!(p.tick().await.unwrap(), 0);
     make_due(&e.owner, "t-done").await;
     make_due(&e.owner, "t-gone").await;

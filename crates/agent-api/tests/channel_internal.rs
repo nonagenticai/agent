@@ -2242,3 +2242,110 @@ async fn a_stored_reply_retry_after_reaches_core_inbound_and_the_webchat_edge() 
     assert_eq!(b["text"], "The image service is busy right now.", "{b}");
     assert_eq!(b["retry_after_s"], json!(5), "{b}");
 }
+
+/// The `data:` JSON of one named SSE event in an accumulated SSE body.
+fn sse_frame(seen: &str, event: &str) -> Value {
+    let marker = format!("event: {event}");
+    seen.split("\n\n")
+        .find(|block| block.lines().any(|line| line == marker.as_str()))
+        .and_then(|block| block.lines().find_map(|line| line.strip_prefix("data: ")))
+        .map(|data| serde_json::from_str(data).expect("json frame"))
+        .unwrap_or_else(|| panic!("no {event} frame in {seen}"))
+}
+
+/// Core-linked `stream: true` on the public edge: the answer is SSE (`: connected`, `delta`, `done` with
+/// conversation_id + token); the next message presents them and streams on the same conversation. A refused
+/// session is still HTTP 401 JSON before any stream opens (not a 200 with an error frame).
+#[tokio::test]
+async fn a_core_webchat_message_streams_sse_and_keeps_its_conversation() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-post-stream").await).await;
+    let edge = edge_and_core(&c).await;
+    let unknown = format!("{}.bm90LWEtc2Vzc2lvbg", Uuid::new_v4());
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-stream-bad",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "messages": [{"role": "user", "text": "hello"}],
+                "stream": true,
+            }),
+            Some(&unknown),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{b}"
+    );
+    let (s, b) = send(
+        &edge,
+        edge_post(
+            "/api/webchat/sessions",
+            json!({"widget_key": "wk_test"}),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let session = b["session_token"].as_str().unwrap().to_string();
+    let body = |conv: Option<&str>, token: Option<&str>| {
+        let mut v = json!({
+            "widget_key": "wk_test", "visitor_id": "v-stream-1",
+            "message_id": format!("m-{}", Uuid::new_v4()),
+            "messages": [{"role": "user", "text": "hello streamed"}],
+            "stream": true,
+        });
+        if let Some(c) = conv {
+            v["conversation_id"] = json!(c);
+        }
+        if let Some(t) = token {
+            v["token"] = json!(t);
+        }
+        v
+    };
+    let r = edge
+        .clone()
+        .oneshot(edge_post(
+            "/api/webchat/messages",
+            body(None, None),
+            Some(&session),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    let seen = String::from_utf8_lossy(&bytes);
+    assert!(seen.contains(": connected"), "{seen}");
+    assert!(seen.contains("event: delta"), "{seen}");
+    let done = sse_frame(&seen, "done");
+    assert_eq!(done["status"], "answered", "{done}");
+    let conv = done["conversation_id"]
+        .as_str()
+        .expect("conversation_id on done")
+        .to_string();
+    let token = done["token"].as_str().expect("token on done").to_string();
+    assert!(conv.starts_with("wc_"), "{conv}");
+    let r = edge
+        .oneshot(edge_post(
+            "/api/webchat/messages",
+            body(Some(&conv), Some(&token)),
+            Some(&session),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    let seen = String::from_utf8_lossy(&bytes);
+    let done = sse_frame(&seen, "done");
+    assert_eq!(done["conversation_id"], conv.as_str(), "{done}");
+    assert_eq!(done["token"], token.as_str(), "{done}");
+}

@@ -57,6 +57,8 @@ use crate::interaction::{InteractionBackend, collect};
 
 /// A webhook body above this is 413 before any parsing (provider webhooks are well under it).
 pub const MAX_WEBHOOK_BYTES: usize = 256 * 1024;
+/// An edge `/internal/*` body above this is 413 before any parsing (core's seam payloads are far smaller).
+pub const MAX_INTERNAL_BYTES: usize = 256 * 1024;
 
 /// Fixed customer-facing texts. Never echo provider errors to a customer.
 pub const NOT_CONNECTED: &str =
@@ -957,10 +959,26 @@ fn gate(st: &EdgeState, headers: &HeaderMap) -> Option<Response> {
     (!core.key.verify(headers)).then(|| seam_error(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
+/// The 413 response for an `/internal/*` body above [`MAX_INTERNAL_BYTES`], checked before any parsing.
+fn internal_too_large(body: &Bytes) -> Option<Box<Response>> {
+    (body.len() > MAX_INTERNAL_BYTES).then(|| {
+        Box::new(
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(json!({"error": {"code": "payload_too_large"}})),
+            )
+                .into_response(),
+        )
+    })
+}
+
 /// `POST /internal/deliver`: one message to a customer conversation (a staff reply, a handover notice, a CSAT ask).
 async fn deliver(State(st): State<EdgeState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(r) = gate(&st, &headers) {
         return r;
+    }
+    if let Some(r) = internal_too_large(&body) {
+        return *r;
     }
     let Ok(mut req) = serde_json::from_slice::<DeliverReq>(&body) else {
         return seam_error(StatusCode::BAD_REQUEST, "invalid_body");
@@ -1085,6 +1103,9 @@ async fn worker_note(State(st): State<EdgeState>, headers: HeaderMap, body: Byte
     if let Some(r) = gate(&st, &headers) {
         return r;
     }
+    if let Some(r) = internal_too_large(&body) {
+        return *r;
+    }
     let Ok(req) = serde_json::from_slice::<WorkerNoteReq>(&body) else {
         return seam_error(StatusCode::BAD_REQUEST, "invalid_body");
     };
@@ -1159,6 +1180,9 @@ fn note_error(e: &ChannelError, sent: bool) -> Response {
 async fn notify_workers(State(st): State<EdgeState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(r) = gate(&st, &headers) {
         return r;
+    }
+    if let Some(r) = internal_too_large(&body) {
+        return *r;
     }
     let Ok(req) = serde_json::from_slice::<NotifyWorkersReq>(&body) else {
         return seam_error(StatusCode::BAD_REQUEST, "invalid_body");
@@ -1358,5 +1382,13 @@ mod tests {
             outbound_of(k, Err(CoreError::Code("rate_limited".into()))),
             (Some(Outbound::Text(TRY_LATER.into())), None)
         );
+    }
+
+    #[test]
+    fn internal_bodies_are_size_limited_before_deserialization() {
+        let too_big = Bytes::from(vec![b' '; MAX_INTERNAL_BYTES + 1]);
+        let r = internal_too_large(&too_big).unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(internal_too_large(&Bytes::from_static(b"{}")).is_none());
     }
 }
