@@ -173,7 +173,9 @@ impl SpeechResolver for PlatformSpeech {
 }
 
 /// The bound on one whole call to a tenant's speech gateway.
-pub const PROVIDER_TIMEOUT_S: u64 = 60;
+/// 330 s sits 60 s above the Envoy /tts/ route timeout (270 s), itself 60 s above
+/// the gateway's 210 s TTS_REQUEST_TIMEOUT_SECS.
+pub const PROVIDER_TIMEOUT_S: u64 = 330;
 
 /// A voice name a `tts` binding or a turn may carry: 1..=[`routes::MAX_VOICE`] characters of `[A-Za-z0-9_-]`.
 pub fn valid_voice(v: &str) -> bool {

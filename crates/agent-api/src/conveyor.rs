@@ -37,10 +37,12 @@ use crate::state::AppState;
 use crate::tenants::app_licence::App;
 use crate::upstream::Auth;
 
-/// `CONVEYOR_TIMEOUT_SECS` default. It matches `media.generate_svg`'s own budget
-/// (1_200_000 ms): a render is ~85 s, and the host serves one at a time for the
-/// whole estate, so the budget must cover the queue ahead of this call as well.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 1200;
+/// `CONVEYOR_TIMEOUT_SECS` default. It sits 60 s above `media.generate_svg`'s own
+/// 1200 s action budget (itself above the 900 s Unlimited-SVG host ceiling): a
+/// render is ~85 s (a hard one measured 482 s) and the host serves one at a time
+/// for the whole estate, so the budget covers the queue ahead of this call and
+/// still lets conveyor's typed timeout answer first.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 1260;
 /// A generic conveyor action call timeout (the transcript export actions answer quickly).
 const CONVEYOR_ACTION_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -95,10 +97,10 @@ impl ConveyorConfig {
         let secs: u64 =
             crate::config::number(trimmed, "CONVEYOR_TIMEOUT_SECS", DEFAULT_TIMEOUT_SECS)?;
         // The action itself budgets 1200 s (a full render plus the queue behind it on a
-        // host that serves one render at a time); a cap below that turns ordinary contention
-        // into a spurious `conveyor_unavailable`.
-        if !(1..=1_200).contains(&secs) {
-            anyhow::bail!("CONVEYOR_TIMEOUT_SECS must be between 1 and 1200");
+        // host that serves one render at a time); the cap is 1260 s (action + 60 s margin)
+        // so this client receives conveyor's typed timeout instead of racing it.
+        if !(1..=1_260).contains(&secs) {
+            anyhow::bail!("CONVEYOR_TIMEOUT_SECS must be between 1 and 1260");
         }
         Ok(Some(Self {
             base_url,
