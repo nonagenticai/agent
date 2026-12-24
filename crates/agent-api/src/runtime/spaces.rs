@@ -257,6 +257,15 @@ fn first_criterion_warning(key: &str) -> bool {
         .insert(key.to_owned())
 }
 
+/// Emit `procedure_criterion_skipped` the first time `key` is seen in this process; true when it was emitted.
+fn warn_criterion_skipped_once(key: &str, listed: usize, kept: usize) -> bool {
+    if !first_criterion_warning(key) {
+        return false;
+    }
+    tracing::warn!(procedure = key, listed, kept, "procedure_criterion_skipped");
+    true
+}
+
 /// Test hook: forget every warned procedure key (the dedupe is process-wide).
 #[cfg(test)]
 fn reset_criterion_warnings() {
@@ -293,13 +302,8 @@ impl TemplateProcedure {
             .get("success_criteria")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        if !step_defs.is_empty() && criteria.len() < listed && first_criterion_warning(key) {
-            tracing::warn!(
-                procedure = key,
-                listed,
-                kept = criteria.len(),
-                "procedure_criterion_skipped"
-            );
+        if !step_defs.is_empty() && criteria.len() < listed {
+            warn_criterion_skipped_once(key, listed, criteria.len());
         }
         TemplateProcedure {
             name: name.to_owned(),
@@ -559,27 +563,74 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn criterion_warning_is_emitted_once_per_procedure_key() {
-        reset_criterion_warnings();
+        let buf = Captured::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || w.clone())
+            .finish();
         let f = obj(json!({
             "label": "Complaint intake",
             "steps": [full_step(1, "complaint", "case.create", "W", false)],
             "success_criteria": ["every complaint is recorded as a case"],
         }));
-        let p = TemplateProcedure::from_item("complaint_intake@1", &f);
-        assert_eq!(p.step_defs.len(), 1);
-        assert!(p.success_criteria.is_empty(), "prose criteria are skipped");
-        // from_item consumed the one warning for this key; a second parse stays silent
-        assert!(!first_criterion_warning("complaint_intake@1"));
-        assert!(!first_criterion_warning("complaint_intake@1"));
-        // another key still warns once
-        assert!(first_criterion_warning("handover_to_person@1"));
-        assert!(!first_criterion_warning("handover_to_person@1"));
-        // the test reset makes the key warn again
-        reset_criterion_warnings();
-        assert!(first_criterion_warning("complaint_intake@1"));
-        reset_criterion_warnings();
+        let handover = obj(json!({
+            "label": "Handover",
+            "steps": [full_step(1, "handover", "case.create", "W", false)],
+            "success_criteria": ["the colleague receives a summary, not a transcript to read"],
+        }));
+        let (after_first, all) = tracing::subscriber::with_default(sub, || {
+            reset_criterion_warnings();
+            let p = TemplateProcedure::from_item("complaint_intake@1", &f);
+            assert_eq!(p.step_defs.len(), 1);
+            assert!(p.success_criteria.is_empty(), "prose criteria are skipped");
+            // the second and third parse of the same key emit nothing
+            TemplateProcedure::from_item("complaint_intake@1", &f);
+            TemplateProcedure::from_item("complaint_intake@1", &f);
+            let after_first = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            // another key emits its own single warning
+            TemplateProcedure::from_item("handover_to_person@1", &handover);
+            TemplateProcedure::from_item("handover_to_person@1", &handover);
+            // the test reset clears the dedupe: a fresh parse emits again
+            reset_criterion_warnings();
+            TemplateProcedure::from_item("complaint_intake@1", &f);
+            let all = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            reset_criterion_warnings();
+            (after_first, all)
+        });
+        let count = |s: &str, key: &str| {
+            s.lines()
+                .filter(|l| l.contains("procedure_criterion_skipped") && l.contains(key))
+                .count()
+        };
+        assert_eq!(
+            count(&after_first, "complaint_intake@1"),
+            1,
+            "{after_first}"
+        );
+        assert_eq!(
+            count(&after_first, "handover_to_person@1"),
+            0,
+            "{after_first}"
+        );
+        assert_eq!(count(&all, "complaint_intake@1"), 2, "{all}");
+        assert_eq!(count(&all, "handover_to_person@1"), 1, "{all}");
     }
 
     #[test]

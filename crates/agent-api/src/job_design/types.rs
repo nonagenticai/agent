@@ -259,19 +259,17 @@ pub fn procedure_steps_decode(fields: &serde_json::Value) -> Result<(), String> 
 /// (`^[a-z][a-z0-9_]{0,31}$`, `conditions::valid_id`) naming a step of that list. `base_criteria` reads such an
 /// entry as "that step's outcome is `ok`"; an entry it drops would leave a runnable procedure with no check
 /// (`designed_checks` keeps its `tool_requirements` and suppresses the builtin fallback). A legacy row whose `steps`
-/// is a bare count or a prose step list (the catalogue's `CountOrList` shape, which `procedure_steps_decode` also
-/// accepts) keeps its prose criteria: the write path does not refuse it.
+/// is a bare count (the catalogue's `CountOrList` shape) keeps its prose criteria. A `steps` list with an entry that
+/// does not decode as [`ProcedureStep`] is an error here too (the existing steps check refuses it first).
 pub fn procedure_criteria_decode(fields: &serde_json::Value) -> Result<(), String> {
     let Some(steps) = fields.get("steps").and_then(|s| s.as_array()) else {
         return Ok(());
     };
-    let Ok(defs) = steps
+    let defs = steps
         .iter()
         .map(|step| serde_json::from_value::<ProcedureStep>(step.clone()))
         .collect::<Result<Vec<_>, _>>()
-    else {
-        return Ok(());
-    };
+        .map_err(|e| format!("steps is not a typed ProcedureStep list: {e}"))?;
     let Some(xs) = fields.get("success_criteria").and_then(|c| c.as_array()) else {
         return Ok(());
     };
@@ -1217,20 +1215,26 @@ mod tests {
             })),
             Ok(())
         );
-        // a prose step list (entries that do not decode as ProcedureStep)
-        assert_eq!(
-            procedure_criteria_decode(&json!({
-                "steps": [{"step_number": 1, "name": "Acknowledge the complaint", "operation": null}],
-                "success_criteria": ["every complaint is recorded as a case"],
-            })),
-            Ok(())
-        );
         // no steps field at all
         assert_eq!(
             procedure_criteria_decode(&json!({
                 "success_criteria": ["the expected date is told to the party"]
             })),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn procedure_criteria_decode_refuses_a_prose_step_list() {
+        // entries that do not decode as ProcedureStep are refused here too (steps validation runs first)
+        let err = procedure_criteria_decode(&json!({
+            "steps": [{"step_number": 1, "name": "Acknowledge the complaint", "operation": null}],
+            "success_criteria": ["every complaint is recorded as a case"],
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("steps is not a typed ProcedureStep list"),
+            "{err}"
         );
     }
 }

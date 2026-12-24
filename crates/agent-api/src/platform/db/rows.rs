@@ -77,6 +77,139 @@ fn errors_json(errors: &[FieldError]) -> Value {
     serde_json::to_value(errors).unwrap_or(Value::Null)
 }
 
+fn find_layer<'a>(all: &'a [Layer], pred: impl Fn(&Layer) -> bool) -> Option<&'a Layer> {
+    all.iter().find(|l| pred(l))
+}
+
+fn region_child<'a>(all: &'a [Layer], parent: &Layer, region: Option<&str>) -> Option<&'a Layer> {
+    let region = region?;
+    find_layer(all, |l| {
+        l.scope == parent.scope
+            && l.region.as_deref() == Some(region)
+            && l.family.as_str() == parent.key.as_str()
+    })
+}
+
+/// Earlier layers whose current procedure rows a patch in `own` extends, in compile fold order
+/// (`agent_model::compile::fold_order`: a department's archetype `base_dept` then the department, then the job).
+fn procedure_inherited_layers(own: &Layer, all: &[Layer]) -> Vec<Uuid> {
+    let mut out: Vec<Uuid> = Vec::new();
+    let mut push = |l: Option<&Layer>| {
+        if let Some(l) = l
+            && l.id != own.id
+            && !out.contains(&l.id)
+        {
+            out.push(l.id);
+        }
+    };
+    match own.scope.as_str() {
+        "base_dept" => {
+            // a region sub-layer composes on its parent; `base` carries no procedure rows
+            if own.region.is_some() {
+                push(find_layer(all, |l| l.key == own.family));
+            }
+        }
+        "industry_dept" => {
+            if let Some(a) = own.extends.as_deref().filter(|a| !a.is_empty()) {
+                let base = find_layer(all, |l| {
+                    l.scope == "base_dept"
+                        && l.department.as_deref() == Some(a)
+                        && l.region.is_none()
+                });
+                if let Some(base) = base {
+                    push(Some(base));
+                    push(region_child(all, base, own.region.as_deref()));
+                }
+            }
+            if own.region.is_some() {
+                push(find_layer(all, |l| {
+                    l.scope == "industry_dept" && l.key == own.family
+                }));
+            }
+        }
+        "job" => {
+            let head = find_layer(all, |l| {
+                l.scope == "job" && l.job == own.job && l.dimension_key.is_none()
+            });
+            if let Some(selection) = head
+                .and_then(|h| h.template_selection.clone())
+                .and_then(|v| serde_json::from_value::<agent_model::compile::Selection>(v).ok())
+            {
+                let region = selection.region.as_deref();
+                for dept_key in &selection.departments {
+                    let Some(dept) = find_layer(all, |l| {
+                        l.scope == "industry_dept" && l.region.is_none() && &l.key == dept_key
+                    }) else {
+                        continue;
+                    };
+                    if let Some(a) = dept.extends.as_deref().filter(|a| !a.is_empty()) {
+                        let base = find_layer(all, |l| {
+                            l.scope == "base_dept"
+                                && l.department.as_deref() == Some(a)
+                                && l.region.is_none()
+                        });
+                        if let Some(base) = base {
+                            push(Some(base));
+                            push(region_child(all, base, region));
+                        }
+                    }
+                    push(Some(dept));
+                    push(region_child(all, dept, region));
+                }
+            }
+            push(head);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The fields a `procedure` row has after `op` (`add` or `patch`) at `layer`: for a `patch` over an existing or
+/// inherited row, the current rows of the layers that fold before (and including) this one are merged top-level in
+/// compile order (`compile.rs` `apply_overlay`: `entry.fields.extend(fields)`), then the patch fields are extended
+/// over them. An `add` is its own definition; a tombstone in the chain clears the entry, as in the fold.
+async fn effective_procedure_fields(
+    conn: &mut PgConnection,
+    layer: &Layer,
+    kind: Kind,
+    key: &str,
+    op: Op,
+    fields: &Value,
+) -> ApiResult<Value> {
+    if op != Op::Patch {
+        return Ok(fields.clone());
+    }
+    let all = layers::layers(&mut *conn).await?;
+    let chain = procedure_inherited_layers(layer, &all);
+    let rows: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "SELECT layer_id, op, fields FROM layer_row \
+          WHERE kind = $1 AND key = $2 AND is_current",
+    )
+    .bind(kind.as_str())
+    .bind(key)
+    .fetch_all(&mut *conn)
+    .await?;
+    let current: HashMap<Uuid, (String, Value)> = rows
+        .into_iter()
+        .map(|(id, op, fields)| (id, (op, fields)))
+        .collect();
+    let mut merged = serde_json::Map::new();
+    for id in chain.iter().chain(std::iter::once(&layer.id)) {
+        let Some((row_op, row_fields)) = current.get(id) else {
+            continue;
+        };
+        if row_op == Op::Tombstone.as_str() {
+            merged.clear();
+        } else if let Some(map) = row_fields.as_object() {
+            merged.extend(map.clone());
+        }
+    }
+    if let Some(patch) = fields.as_object() {
+        merged.extend(patch.clone());
+    }
+    Ok(Value::Object(merged))
+}
+
 /// Write one revision of (`layer_key`, `kind`, `key`) in the caller's `agent_platform` transaction:
 /// family lock, validation (404 `layer_not_found`; 422 `kind_not_allowed_in_layer`, `invalid_key`, `invalid_row`
 /// with `errors[]`, `pack_kind_undeclared` for a `knowledge_pack` naming an undeclared kind, D107), retire the current revision, insert `rev + 1` (1 for a new key) with its `fields_hash`, and
@@ -174,31 +307,33 @@ pub async fn write_revision(
             }
         }
     }
-    // a procedure's steps are read by the runtime as `ProcedureStep`s; one that does not decode is dropped there
-    if kind == Kind::Procedure
-        && op != Op::Tombstone
-        && let Err(detail) = crate::job_design::types::procedure_steps_decode(&fields)
-    {
-        let message = format!("The {kind} row {key} is not valid: {detail}");
-        let e = FieldError::new("invalid_value", Some("steps"), detail);
-        return Err(unprocessable(
-            "invalid_row",
-            message,
-            errors_json(std::slice::from_ref(&e)),
-        ));
-    }
-    // a runnable procedure's criteria must name its steps; a criterion the runtime drops leaves it unchecked
-    if kind == Kind::Procedure
-        && op != Op::Tombstone
-        && let Err(detail) = crate::job_design::types::procedure_criteria_decode(&fields)
-    {
-        let message = format!("The {kind} row {key} is not valid: {detail}");
-        let e = FieldError::new("invalid_value", Some("success_criteria"), detail);
-        return Err(unprocessable(
-            "invalid_row",
-            message,
-            errors_json(std::slice::from_ref(&e)),
-        ));
+    if kind == Kind::Procedure && op != Op::Tombstone {
+        // a procedure's steps are read by the runtime as `ProcedureStep`s; one that does not decode is dropped there
+        if let Err(detail) = crate::job_design::types::procedure_steps_decode(&fields) {
+            let message = format!("The {kind} row {key} is not valid: {detail}");
+            let e = FieldError::new("invalid_value", Some("steps"), detail);
+            return Err(unprocessable(
+                "invalid_row",
+                message,
+                errors_json(std::slice::from_ref(&e)),
+            ));
+        }
+        // a runnable procedure's criteria must name its steps; validate the EFFECTIVE row, because a partial patch
+        // can add prose criteria over inherited/own typed steps or typed steps over inherited prose criteria. A
+        // legacy non-runnable row (a prose `steps` list) does not block unrelated partial patches.
+        let effective =
+            effective_procedure_fields(&mut *conn, &layer, kind, key, op, &fields).await?;
+        if crate::job_design::types::procedure_steps_decode(&effective).is_ok()
+            && let Err(detail) = crate::job_design::types::procedure_criteria_decode(&effective)
+        {
+            let message = format!("The {kind} row {key} is not valid: {detail}");
+            let e = FieldError::new("invalid_value", Some("success_criteria"), detail);
+            return Err(unprocessable(
+                "invalid_row",
+                message,
+                errors_json(std::slice::from_ref(&e)),
+            ));
+        }
     }
     // D107 (KH T3): a pack reference names a kind its layer, an ancestor or an extended archetype declares
     if kind == Kind::KnowledgePack && op != Op::Tombstone {

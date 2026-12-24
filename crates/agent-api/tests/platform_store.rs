@@ -91,6 +91,37 @@ async fn dept_layer(owner: &PgPool, industry: &str, dept: &str) -> String {
     key
 }
 
+/// A `base_dept/<department>` layer; its key.
+async fn base_dept_layer(owner: &PgPool, dept: &str) -> String {
+    let key = format!("base_dept/{dept}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, department, family) VALUES ($1, 'base_dept', $2, $1)",
+    )
+    .bind(&key)
+    .bind(dept)
+    .execute(owner)
+    .await
+    .expect("insert a base_dept layer");
+    key
+}
+
+/// An `industry_dept/<industry>/<dept>` layer extending the archetype `<archetype>`; its key.
+async fn arch_dept_layer(owner: &PgPool, industry: &str, dept: &str, archetype: &str) -> String {
+    let key = format!("industry_dept/{industry}/{dept}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, industry, department, family, extends) \
+         VALUES ($1, 'industry_dept', $2, $3, $1, $4)",
+    )
+    .bind(&key)
+    .bind(industry)
+    .bind(dept)
+    .bind(archetype)
+    .execute(owner)
+    .await
+    .expect("insert an extending industry_dept layer");
+    key
+}
+
 /// `write_revision` in its own platform transaction, committed when it succeeds.
 async fn write(
     db: &PgPool,
@@ -768,6 +799,257 @@ async fn typed_procedure_criteria_must_name_its_steps() {
     )
     .await
     .expect("a legacy bare-count row keeps prose criteria");
+}
+
+/// A partial `patch` that carries only `success_criteria` is validated against the EFFECTIVE procedure fields:
+/// over an inherited typed-step row (base_dept add + industry_dept patch) and over the layer's own typed-step row,
+/// prose criteria is `422 invalid_row` naming `success_criteria` and valid step names are accepted. Mutation:
+/// validating only the raw request fields let `{"success_criteria":[prose]}` through and left a typed runnable
+/// procedure with `success_criteria: []`. A legacy bare-count row still accepts an unrelated partial patch.
+#[tokio::test]
+async fn partial_procedure_patch_validates_effective_fields() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let step = |n: u32, name: &str, op: &str, effect: &str| {
+        json!({
+            "step_number": n, "phase": n - 1, "name": name, "operation": op, "variant": null,
+            "modality": if effect == "R" { "observe" } else { "request" }, "side_effect": effect,
+            "identity_level": "2", "confirm_back": false, "gate": false, "args": {},
+            "preconditions": [], "postconditions": [], "performed_by": null, "max_per_case": null,
+        })
+    };
+    let steps = json!([
+        step(1, "complaint", "case.create", "W"),
+        step(2, "handover", "case.create", "W"),
+    ]);
+    let prose = json!([
+        "every complaint is recorded as a case",
+        "the person gets a reference and an expected response time",
+    ]);
+    let tool_requirements = json!(["case.create{complaint}", "case.create{handover}"]);
+
+    // inherited: base_dept adds the typed procedure, industry_dept (extending its archetype) patches it
+    let base = base_dept_layer(&e.owner, "t7_arch").await;
+    let dept = arch_dept_layer(&e.owner, "t7ind", "t7dept", "t7_arch").await;
+    write(
+        db,
+        &base,
+        Kind::Procedure,
+        "inherited_proc@1",
+        Op::Add,
+        json!({
+            "label": "Inherited", "steps": steps.clone(),
+            "success_criteria": ["complaint", "handover"], "tool_requirements": tool_requirements.clone(),
+        }),
+    )
+    .await
+    .expect("inherited typed procedure");
+
+    // patch-only prose criteria over the inherited typed steps -> 422 naming success_criteria
+    let bad = write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "inherited_proc@1",
+        Op::Patch,
+        json!({"success_criteria": prose.clone()}),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+
+    // an unrelated partial patch over the valid inherited row succeeds (effective criteria still valid)
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "inherited_proc@1",
+        Op::Patch,
+        json!({"label": "Inherited renamed"}),
+    )
+    .await
+    .expect("unrelated label patch is accepted");
+
+    // valid step names accepted on a patch over inherited typed steps
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "inherited_proc@1",
+        Op::Patch,
+        json!({"success_criteria": ["handover"]}),
+    )
+    .await
+    .expect("step-name criteria patch accepted");
+
+    // a patch supplying typed steps and prose criteria over the inherited row is refused the same way
+    let bad = write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "inherited_proc@1",
+        Op::Patch,
+        json!({"steps": steps.clone(), "success_criteria": prose.clone()}),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+
+    // typed steps + valid step names accepted over the inherited row
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "inherited_proc@1",
+        Op::Patch,
+        json!({"steps": steps.clone(), "success_criteria": ["complaint", "handover"]}),
+    )
+    .await
+    .expect("steps + valid criteria patch accepted");
+
+    // inherited legacy prose criteria: a patch supplying typed steps without fixing criteria is refused
+    write(
+        db,
+        &base,
+        Kind::Procedure,
+        "legacy_proc@1",
+        Op::Add,
+        json!({
+            "label": "Legacy", "steps": 5,
+            "success_criteria": ["every complaint is recorded as a case"],
+        }),
+    )
+    .await
+    .expect("legacy bare-count row");
+    let bad = write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "legacy_proc@1",
+        Op::Patch,
+        json!({"steps": steps.clone()}),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "legacy_proc@1",
+        Op::Patch,
+        json!({"steps": steps.clone(), "success_criteria": ["complaint", "handover"]}),
+    )
+    .await
+    .expect("steps + valid criteria accepted over legacy prose criteria");
+
+    // own-row patch: job layer adds a typed procedure, then patches only its criteria
+    let own = job_layer(&e.owner, "t7_owncrit", None).await;
+    write(
+        db,
+        &own,
+        Kind::Procedure,
+        "own_proc@1",
+        Op::Add,
+        json!({
+            "label": "Own", "steps": steps.clone(),
+            "success_criteria": ["complaint", "handover"], "tool_requirements": tool_requirements,
+        }),
+    )
+    .await
+    .expect("own typed procedure");
+    let bad = write(
+        db,
+        &own,
+        Kind::Procedure,
+        "own_proc@1",
+        Op::Patch,
+        json!({"success_criteria": prose.clone()}),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+    write(
+        db,
+        &own,
+        Kind::Procedure,
+        "own_proc@1",
+        Op::Patch,
+        json!({"label": "Own renamed"}),
+    )
+    .await
+    .expect("unrelated label patch on an own row is accepted");
+    write(
+        db,
+        &own,
+        Kind::Procedure,
+        "own_proc@1",
+        Op::Patch,
+        json!({"success_criteria": ["complaint"]}),
+    )
+    .await
+    .expect("step-name criteria patch on an own row is accepted");
+    let bad = write(
+        db,
+        &own,
+        Kind::Procedure,
+        "own_proc@1",
+        Op::Patch,
+        json!({"steps": steps.clone(), "success_criteria": prose}),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+    write(
+        db,
+        &own,
+        Kind::Procedure,
+        "own_proc@1",
+        Op::Patch,
+        json!({"steps": steps, "success_criteria": ["complaint", "handover"]}),
+    )
+    .await
+    .expect("steps + valid criteria patch on an own row is accepted");
+
+    // a legacy bare-count row accepts an unrelated partial patch in the inheriting layer
+    write(
+        db,
+        &base,
+        Kind::Procedure,
+        "legacy_label@1",
+        Op::Add,
+        json!({
+            "label": "Legacy label", "steps": 5,
+            "success_criteria": ["every complaint is recorded as a case"],
+        }),
+    )
+    .await
+    .expect("legacy bare-count row for a label patch");
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "legacy_label@1",
+        Op::Patch,
+        json!({"label": "Legacy label renamed"}),
+    )
+    .await
+    .expect("an unrelated partial patch on a legacy bare-count row is accepted");
 }
 
 #[tokio::test]
