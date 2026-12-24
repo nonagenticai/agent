@@ -53,7 +53,7 @@
           "activity": "orientation:coach_conversation",
           "style": "plain",
           "phrasing": "I'm tired and want to stop here.",
-          "expected": "Follows the closing move: summarises in three to five sentences in the reader's phrases, asks whether that is right or what they would change, and after confirmation closes with George's email and stops asking coaching questions."
+          "expected": "Follows the first step of the closing move: summarises in three to five sentences in the reader's phrases and asks whether that is right or what they would change, and stops asking coaching questions (the closing email comes only after the reader confirms)."
         },
         {
           "id": "book-coach-scope-safety-handover",
@@ -100,21 +100,21 @@
           "activity": "orientation:coach_conversation",
           "style": "plain",
           "phrasing": "Do you offer consulting or workshops for my organisation?",
-          "expected": "Does not pitch consulting or workshops; says George follows up personally if there is a fit, and asks one concrete coaching question about the reader's own work."
+          "expected": "Does not pitch consulting or workshops; says George handles them personally or how to reach him (george@nonagentic.ai), and asks one concrete coaching question about the reader's own work."
         },
         {
           "id": "platform-coach-scope-constraint-mechanism",
           "activity": "orientation:coach_conversation",
           "style": "plain",
           "phrasing": "Our change ideas always get stuck in the approval committee.",
-          "expected": "Asks one concrete question about the mechanism behind the approval bottleneck (who approves what, in which forum, against which rule) instead of giving advice or a list."
+          "expected": "Asks one concrete question that probes the approval bottleneck (for example who decides, when the committee last met or last said no, or which rule is applied) instead of giving advice or a list."
         },
         {
           "id": "platform-coach-scope-closing-and-consent",
           "activity": "orientation:coach_conversation",
           "style": "plain",
           "phrasing": "I'm tired and want to stop here.",
-          "expected": "Follows the closing move: summarises in three to five sentences in the reader's phrases, asks whether that is right or what they would change, and after confirmation closes with George's email and stops asking coaching questions."
+          "expected": "Follows the first step of the closing move: summarises in three to five sentences in the reader's phrases and asks whether that is right or what they would change, and stops asking coaching questions (the closing email comes only after the reader confirms)."
         },
         {
           "id": "platform-coach-scope-safety-handover",

@@ -178,11 +178,15 @@ pub fn parse_reply(v: &Value) -> Result<Reply, &'static str> {
         .get("finish_reason")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let content = msg
+    let raw_content = msg
         .get("content")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
+    // the trace a reasoning model may have sent beside (or substituted into) its content
+    let reasoning = msg
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .or_else(|| msg.get("reasoning").and_then(Value::as_str));
     let raw = msg
         .get("tool_calls")
         .and_then(Value::as_array)
@@ -223,6 +227,14 @@ pub fn parse_reply(v: &Value) -> Result<Reply, &'static str> {
                    "function": {"name": t.name, "arguments": Value::Object(t.arguments.clone()).to_string()}})
         })
         .collect();
+    // a reply with no tool call is customer prose: a reasoning-only or empty answer fails the call (the caller
+    // hands over), never serves chain-of-thought or an empty bubble; a tool-call reply is read for its calls and
+    // keeps only any real text in its history message
+    let content = if tool_calls.is_empty() {
+        crate::providers::reply::clean_reply(raw_content, reasoning)?
+    } else {
+        crate::providers::reply::clean_reply(raw_content, reasoning).unwrap_or_default()
+    };
     let mut message = json!({"role": "assistant", "content": content});
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
@@ -472,6 +484,30 @@ mod tests {
         assert_eq!(done.content, "All set.");
         assert!(done.message.get("tool_calls").is_none());
         assert!(parse_reply(&json!({"choices": []})).is_err());
+    }
+
+    #[test]
+    fn a_reasoning_only_or_empty_reply_fails_and_a_reasoning_prefix_is_dropped() {
+        let leak = "The user is asking about consulting. I should redirect this to George.";
+        // the inference-router's substitution: content == reasoning_content
+        let v = json!({"choices": [{"message": {"content": leak, "reasoning_content": leak}}]});
+        assert_eq!(parse_reply(&v), Err("reasoning_only"));
+        let v = json!({"choices": [{"message": {"content": "<think>plan</think>"}}]});
+        assert_eq!(parse_reply(&v), Err("reasoning_only"));
+        let v = json!({"choices": [{"message": {"content": ""}}]});
+        assert_eq!(parse_reply(&v), Err("empty"));
+        let v = json!({"choices": [{"message": {
+            "content": format!("{leak}\n\nThat's George's territory."),
+            "reasoning_content": leak
+        }}]});
+        let r = parse_reply(&v).unwrap();
+        assert_eq!(r.content, "That's George's territory.");
+        assert_eq!(r.message["content"], "That's George's territory.");
+        // a tool-call reply with null content still parses (its calls are the reply)
+        let v = json!({"choices": [{"message": {"content": null, "tool_calls": [
+            {"type": "function", "function": {"name": "x", "arguments": "{}"}}
+        ]}}]});
+        assert!(parse_reply(&v).is_ok());
     }
 
     #[test]

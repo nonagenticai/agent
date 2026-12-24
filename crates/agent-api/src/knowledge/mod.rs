@@ -5,6 +5,7 @@ pub mod analytics;
 pub mod citations;
 pub mod coverage;
 pub mod generations;
+pub mod ground;
 pub mod kinds;
 pub mod model_changes;
 pub mod packs;
