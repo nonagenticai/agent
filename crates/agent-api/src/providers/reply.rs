@@ -21,7 +21,9 @@ pub fn strip_think(text: &str) -> &str {
 }
 
 /// Leading paragraphs that read as the model planning its answer (`The user is asking…`, `Let me respond…`)
-/// rather than answering. A paragraph opening with one of these is planning text, never a customer reply.
+/// rather than answering. An opener alone is never enough to call a paragraph planning text: a staff-facing
+/// reply can legitimately report what the user said or wants (`The user said they were charged twice.`), so a
+/// paragraph counts as a planning prelude only when it also carries one of [`PLANNING_MARKERS`].
 const PRELUDE_OPENERS: &[&str] = &[
     "the user is asking",
     "the user is trying",
@@ -37,9 +39,30 @@ const PRELUDE_OPENERS: &[&str] = &[
     "we need to respond",
 ];
 
+/// What a reasoning paragraph says about planning the reply itself (its instructions, its role, how it will
+/// respond). A paragraph that opens like `The user wants to…` without one of these is ordinary reply text.
+const PLANNING_MARKERS: &[&str] = &[
+    "my instructions",
+    "my role",
+    "i should",
+    "i need to",
+    "i must",
+    "i'm going to",
+    "should not",
+    "staying in character",
+    "in character",
+    "respond in",
+    "respond with",
+    "respond to the user",
+    "redirect this",
+    "best move",
+    "in the language they",
+];
+
 fn opens_as_planning(paragraph: &str) -> bool {
     let lower = paragraph.trim_start().to_ascii_lowercase();
     PRELUDE_OPENERS.iter().any(|o| lower.starts_with(o))
+        && PLANNING_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Drops leading planning paragraphs while a later paragraph (the answer) follows; a reply with no later
@@ -61,10 +84,11 @@ fn strip_planning_prelude(text: &str) -> &str {
 ///
 /// - leading `<think>…</think>` blocks are dropped;
 /// - a content that is exactly the reasoning trace is no reply: `Err("reasoning_only")`;
-/// - a content that starts with the reasoning trace has it removed (only at a word boundary, so a reply that
-///   merely shares the trace's opening characters is never cut);
-/// - leading planning paragraphs (`The user is asking…`) before the answer are dropped; a reply that is only
-///   planning text is `Err("reasoning_only")`;
+/// - a content that starts with the reasoning trace has it removed at a word boundary when the trace is a
+///   whole paragraph, ends a statement, or is longer than a short answer starter (so a reply that merely shares
+///   the trace's opening characters is never cut);
+/// - leading planning paragraphs (`The user is asking… I should…`) before the answer are dropped; a reply that
+///   is only planning text is `Err("reasoning_only")`;
 /// - `Err("empty")` when nothing is left.
 pub fn clean_reply(content: &str, reasoning: Option<&str>) -> Result<String, &'static str> {
     let had_think = content.trim_start().starts_with("<think>");
@@ -78,15 +102,23 @@ pub fn clean_reply(content: &str, reasoning: Option<&str>) -> Result<String, &'s
         if rest == r || rest.is_empty() {
             return Err("reasoning_only");
         }
-        let trace_ends_statement = r
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | ')' | ']' | '"' | '\''));
-        if trace_ends_statement
-            && let Some(after) = rest.strip_prefix(r)
+        // A trace ending in a code fence, markdown emphasis, bullet or emoji (or plain prose with no final
+        // punctuation) is still a trace: strip any trace prefix that ends at a word or line boundary when the
+        // trace is a whole paragraph, ends a statement, or is long enough not to be a short answer starter.
+        if let Some(after) = rest.strip_prefix(r)
             && (after.is_empty() || after.starts_with(char::is_whitespace))
         {
-            text = after;
+            let trace_ends_statement = r.chars().last().is_some_and(|c| {
+                matches!(
+                    c,
+                    '.' | '!' | '?' | ':' | ';' | ')' | ']' | '"' | '\'' | '`' | '*' | '_' | '…'
+                )
+            });
+            let paragraph_break = after.trim_start_matches([' ', '\t']).starts_with('\n');
+            let long_trace = r.split_whitespace().count() >= 8 || r.chars().count() >= 40;
+            if trace_ends_statement || paragraph_break || long_trace {
+                text = after;
+            }
         }
     }
     let text = strip_planning_prelude(text).trim();
@@ -181,6 +213,75 @@ there: what's the problem in your team's work that made you look for help in the
         ] {
             assert_eq!(clean_reply(reply, None).unwrap(), reply);
         }
+    }
+
+    #[test]
+    fn a_trace_without_final_punctuation_still_strips_at_its_boundary() {
+        // reasoning_content ending in a code fence, markdown emphasis or emoji is still the trace
+        let fence = "Okay, let me work this out:\n- find the policy\n```\nreturns = 30 days\n```";
+        let content = format!("{fence}\n\nThat's George's territory, not mine.");
+        assert_eq!(
+            clean_reply(&content, Some(fence)).unwrap(),
+            "That's George's territory, not mine."
+        );
+        let emphasis = "Weighing the tone, maybe *warm*";
+        assert_eq!(
+            clean_reply(&format!("{emphasis} Real answer here."), Some(emphasis)).unwrap(),
+            "Real answer here."
+        );
+        let emoji = "Let me map the steps out carefully 🙂";
+        assert_eq!(
+            clean_reply(&format!("{emoji}\n\nCall us on Monday."), Some(emoji)).unwrap(),
+            "Call us on Monday."
+        );
+        // a short trace that is a whole paragraph is stripped at the line break too
+        assert_eq!(
+            clean_reply("Let me think\n\nHello there.", Some("Let me think")).unwrap(),
+            "Hello there."
+        );
+        // the identical substitution (content == reasoning_content) fails even without punctuation
+        let trace = "The user wants a refund and I need to check the order";
+        assert_eq!(clean_reply(trace, Some(trace)), Err("reasoning_only"));
+        // a short shared opening is not cut: "I am happy to help." keeps its first words
+        assert_eq!(
+            clean_reply("I am happy to help you today.", Some("I am happy to help")).unwrap(),
+            "I am happy to help you today."
+        );
+    }
+
+    #[test]
+    fn staff_facing_user_meta_replies_are_not_refused_as_planning() {
+        // "The user said…" / "The user wants to…" alone is a report of the user's words, not a reasoning trace
+        for reply in [
+            "The user said they were charged twice this month.",
+            "The user wants to change their delivery address; you can update it on the account page.",
+            "The user is trying to reset a password; the Forgot password link opens the reset page.",
+            "The user's message reached our team and a colleague will reply today.",
+            "We need to respond to your request within 48 hours.",
+            "Let me respond to your concerns about the delay.",
+        ] {
+            assert_eq!(clean_reply(reply, None).unwrap(), reply, "{reply}");
+        }
+        // a multi-paragraph staff reply that opens with what the user said is kept whole
+        let relay = "The user said the parcel never arrived.\n\nI've opened a replacement order; it ships tomorrow.";
+        assert_eq!(clean_reply(relay, None).unwrap(), relay);
+        // planning paragraphs are still dropped and a planning-only reply is refused
+        assert_eq!(
+            clean_reply(
+                "The user wants to cancel. I should respond with the cancellation policy.",
+                None
+            ),
+            Err("reasoning_only")
+        );
+        assert_eq!(
+            clean_reply(
+                "The user is asking about refunds. I need to respond with the returns policy.\n\n\
+                 You can return an item within 30 days.",
+                None
+            )
+            .unwrap(),
+            "You can return an item within 30 days."
+        );
     }
 
     #[test]

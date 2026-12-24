@@ -1686,3 +1686,244 @@ async fn backfill_skips_a_locked_tenant_and_heals_next_run() {
     assert_eq!((done.jobs, done.failed_tenants), (1, 0), "{done:?}");
     assert_eq!(kind_count(&w, &w.job).await, created);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Validation answers use the runtime locale filter (`kinds::filter_hits_for_locale`)
+
+/// One `QueryResult` of the fake for the validation locale tests: a tenant hit of the language its `source_id`
+/// names (`upload:<id>` for a direct upload, a source id otherwise; `None` = unknown language `und`).
+fn locale_hit(
+    chunk: u128,
+    source_id: Option<String>,
+    text: &str,
+    title: &str,
+    dense: f64,
+) -> Value {
+    json!({
+        "chunk_id": Uuid::from_u128(chunk), "document_id": Uuid::from_u128(2000 + chunk),
+        "store_path": ["kh-fixture"], "layer": "tenant", "pack": null, "ord": 0, "text": text,
+        "page_start": null, "page_end": null, "source": "kh", "title": title,
+        "scores": {"dense": dense}, "source_id": source_id, "source_run": null, "metadata": {}
+    })
+}
+
+struct LocaleWorld {
+    e: TestEnv,
+    fake: StrataFake,
+    tenant: Uuid,
+    job: JobRef,
+    release: String,
+}
+
+/// A published job whose required knowledge kind is bound to the fixture leaf (now with a strata store), with a
+/// multilingual store: an `en` and a `fr` source (from [`design_contract::bind_required_knowledge`]), an `nl`
+/// upload, and an `und` tenant hit.
+async fn locale_world() -> LocaleWorld {
+    use agent_api::validation::judge::KnowledgeAnswerer;
+
+    let fake = strata_fake::start().await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        common::services::with_keys(v);
+        fake.env(&[tenant], v);
+    })
+    .await;
+    let f = design_contract::new_job_for(&e, tenant).await;
+    let job = f.job_ref();
+    // the contract template folds no knowledge kinds of its own: bind one to the fixture tenant leaf
+    sqlx::query(
+        "INSERT INTO job_knowledge_kind (tenant_id, job_id, stage, kind, required, description, origin, \
+                                         store_path, packs, packs_source, updated_by) \
+         VALUES ($1, $2, 'support', 'faq.locale', false, 'locale test kind', 'tenant', \
+                 'kh-fixture/kh-required', '{}', 'binding', 'test')",
+    )
+    .bind(tenant)
+    .bind(job.id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let release = design_contract::publish(&e, &f).await;
+
+    let leaf_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM knowledge_store WHERE tenant_id = $1 AND key = 'kh-required'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let sid = lock(&fake.rag).add_store(tenant, None, "leaf", "kh-required");
+    sqlx::query("UPDATE knowledge_store SET strata_store_id = $3 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(leaf_id)
+        .bind(sid)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+
+    let sources: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, language FROM source WHERE job_id = $1 AND name LIKE 'kh-fixture-%'",
+    )
+    .bind(job.id)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    let source = |lang: &str| {
+        sources
+            .iter()
+            .find(|(_, l)| l == lang)
+            .unwrap_or_else(|| panic!("a fixture source in {lang}: {sources:?}"))
+            .0
+    };
+    let upload = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO knowledge_upload (tenant_id, id, store_id, language, created_by) \
+         VALUES ($1, $2, $3, 'nl', 'test')",
+    )
+    .bind(tenant)
+    .bind(upload)
+    .bind(leaf_id)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+
+    lock(&fake.rag).hits = vec![
+        locale_hit(
+            1,
+            Some(source("en").to_string()),
+            "Returns are accepted within 30 days.",
+            "en policy",
+            0.9,
+        ),
+        locale_hit(
+            2,
+            Some(source("fr").to_string()),
+            "Les retours sont acceptés sous 30 jours.",
+            "fr policy",
+            0.85,
+        ),
+        locale_hit(
+            3,
+            Some(format!("upload:{upload}")),
+            "Retouren worden binnen 30 dagen geaccepteerd.",
+            "nl upload",
+            0.8,
+        ),
+        locale_hit(4, None, "Opening hours are 9 to 5.", "und", 0.7),
+    ];
+
+    let mut tx = agent_api::conversations::store::begin_job(&e.state.db, tenant, job.id)
+        .await
+        .unwrap();
+    let kinds = KnowledgeAnswerer::kinds_of(&mut tx, &e.state, &job, &release)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!kinds.is_empty(), "the release carries a knowledge kind");
+    LocaleWorld {
+        e,
+        fake,
+        tenant,
+        job,
+        release,
+    }
+}
+
+async fn set_languages(w: &LocaleWorld, langs: &[&str]) {
+    let langs: Vec<String> = langs.iter().map(|s| s.to_string()).collect();
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(w.job.id)
+        .bind(langs)
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+}
+
+async fn validation_answer(w: &LocaleWorld, lang: &str) -> agent_api::validation::judge::Answer {
+    use agent_api::validation::judge::{KnowledgeAnswerer, Question};
+    let mut tx = agent_api::conversations::store::begin_job(&w.e.state.db, w.tenant, w.job.id)
+        .await
+        .unwrap();
+    let kinds = KnowledgeAnswerer::kinds_of(&mut tx, &w.e.state, &w.job, &w.release)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let answerer = KnowledgeAnswerer {
+        st: w.e.state.clone(),
+        tenant: w.tenant,
+        job: w.job.clone(),
+        release_id: w.release.clone(),
+        kinds,
+        language: Some(lang.to_string()),
+    };
+    let q = Question {
+        id: Uuid::new_v4(),
+        question: "What is the return policy?".into(),
+        expected: "30 days".into(),
+        reference: "policy.returns".into(),
+        activity: String::new(),
+        behavior: false,
+    };
+    agent_api::validation::judge::Answerer::answer(&answerer, &q)
+        .await
+        .expect("the validation answer searches the release's knowledge kinds")
+}
+
+/// Restores the multilingual validation locale test removed in #248: a job serving `en` and `fr` answers from
+/// its `en` and unknown-language tenant hits only (the `fr` source and the `nl` upload are dropped), via the
+/// validation answerer's call to `kinds::filter_hits_for_locale`.
+#[tokio::test]
+async fn validation_answer_filters_multilingual_hits_to_the_job_language() {
+    let w = locale_world().await;
+    set_languages(&w, &["en", "fr"]).await;
+    let answer = validation_answer(&w, "en").await;
+    assert_eq!(
+        w.fake
+            .rag_requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path == "/api/query")
+            .count(),
+        1,
+        "the validation answer searched the release's knowledge kind once"
+    );
+    assert!(
+        answer
+            .response
+            .contains("Returns are accepted within 30 days."),
+        "{answer:?}"
+    );
+    assert!(
+        answer.response.contains("Opening hours are 9 to 5."),
+        "an unknown-language tenant hit stays: {answer:?}"
+    );
+    assert!(
+        !answer.response.contains("Les retours"),
+        "a fr tenant hit is dropped for an en job: {answer:?}"
+    );
+    assert!(
+        !answer.response.contains("Retouren"),
+        "an nl upload is dropped for an en job: {answer:?}"
+    );
+    assert_eq!(answer.cited, ["en policy", "und"], "{answer:?}");
+}
+
+/// `kinds::filter_hits_for_locale` is a no-op for a single-language job (`jobs.languages.len() <= 1`): the
+/// validation answerer returns every hit the release searched.
+#[tokio::test]
+async fn validation_answer_keeps_every_hit_on_a_single_language_job() {
+    let w = locale_world().await;
+    set_languages(&w, &["en"]).await;
+    let answer = validation_answer(&w, "en").await;
+    for text in [
+        "Returns are accepted within 30 days.",
+        "Les retours sont acceptés sous 30 jours.",
+        "Retouren worden binnen 30 dagen geaccepteerd.",
+        "Opening hours are 9 to 5.",
+    ] {
+        assert!(answer.response.contains(text), "{text}: {answer:?}");
+    }
+    assert_eq!(
+        answer.cited,
+        ["en policy", "fr policy", "nl upload", "und"],
+        "{answer:?}"
+    );
+}
