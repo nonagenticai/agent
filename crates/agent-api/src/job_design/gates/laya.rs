@@ -257,8 +257,7 @@ impl LayaClient {
         Self::for_resolved_with_timeout(r, policy, tenant, gate_budget()).await
     }
 
-    /// [`for_resolved`] with an explicit per-call timeout (the instruction-model failover needs more than the
-    /// classifier's default gate budget).
+    /// [`for_resolved`] with an explicit per-call timeout.
     pub async fn for_resolved_with_timeout(
         r: &ResolvedLlm,
         _policy: &Policy,

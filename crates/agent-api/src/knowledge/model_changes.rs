@@ -411,19 +411,20 @@ struct Binding {
     kind: String,
     base_url: String,
     model: String,
+    dims: Option<i64>,
     key: Option<SecretText>,
 }
 
 /// The slot service row's binding fields when it can be pushed to strata: a configured slot service with a
 /// destination and model whose slot sync is not blocked (public host, and chat only in the `openai_chat` format).
-async fn binding_fields(r: &services::EndpointRow) -> Option<(Slot, &str, &str)> {
+async fn binding_fields(r: &services::EndpointRow) -> Option<(Slot, &str, &str, Option<i64>)> {
     let slot = Slot::for_service(&r.service)?;
     let base_url = r.destination_url.as_deref()?;
     let model = r.model.as_deref()?;
     if services::row_slot_sync_block_reason(r).await.is_some() {
         return None;
     }
-    Some((slot, base_url, model))
+    Some((slot, base_url, model, slot.dims_for(&r.settings)))
 }
 
 /// The tenant's configured slot services with an endpoint, tokens opened with their stored AAD scope.
@@ -431,7 +432,7 @@ async fn bindings(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResul
     let rows = services::rows(&mut *c, tenant).await?;
     let mut out = Vec::new();
     for r in rows {
-        let Some((slot, base_url, model)) = binding_fields(&r).await else {
+        let Some((slot, base_url, model, dims)) = binding_fields(&r).await else {
             continue;
         };
         let kind = crate::providers::slots::kind_for_slot(slot, r.provider.as_deref()).to_string();
@@ -441,6 +442,7 @@ async fn bindings(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResul
             kind,
             base_url: base_url.to_string(),
             model: model.to_string(),
+            dims,
             key,
         });
     }
@@ -470,7 +472,7 @@ fn binding_body(
         e.insert("model".into(), json!(b.model));
         e.insert("regions".into(), json!([residency]));
         e.insert("zdr".into(), json!(true));
-        if let Some(d) = b.slot.dims() {
+        if let Some(d) = b.dims.or_else(|| b.slot.dims()) {
             e.insert("dims".into(), json!(d));
         }
         if let Some(k) = &b.key {

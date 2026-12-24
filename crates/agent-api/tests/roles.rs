@@ -1560,7 +1560,7 @@ async fn every_tenant_write_names_one_role() {
         let got = (s, b["error"]["code"].as_str(), missing_role(&b));
         let ok = if r.path.starts_with("/api/services") {
             // the tenant-services routes answer the contract envelope {code, message}
-            want == Some("tenant_admin") && s == StatusCode::FORBIDDEN && b["code"] == "forbidden"
+            want == Some("tenant_admin") && s == StatusCode::FORBIDDEN && b["type"] == "forbidden"
         } else {
             match want {
                 Some(k) => got == (StatusCode::FORBIDDEN, Some("forbidden"), Some(k)),
@@ -1631,7 +1631,7 @@ async fn observer_reads_but_every_write_is_403_missing_role() {
         let (s, b) = probe(&e, r, &obs, None).await;
         if r.path.starts_with("/api/services") {
             assert_eq!(
-                (s, b["code"].as_str()),
+                (s, b["type"].as_str()),
                 (StatusCode::FORBIDDEN, Some("forbidden")),
                 "{} {}: {b}",
                 r.method,
@@ -1767,7 +1767,7 @@ async fn each_role_can_call_only_its_methods() {
             let (s, b) = probe(&e, r, &tok, None).await;
             let refused = s == StatusCode::FORBIDDEN
                 && (missing_role(&b).is_some()
-                    || (r.path.starts_with("/api/services") && b["code"] == "forbidden"));
+                    || (r.path.starts_with("/api/services") && b["type"] == "forbidden"));
             // D127: a tenant_admin also holds the configuration roles
             let holds = RoleSet::of(&[role])
                 .effective(None)
@@ -1797,7 +1797,7 @@ async fn sa_in_tenant_holds_all_roles() {
         let (s, b) = probe(&e, &r, &sa, Some(t)).await;
         let refused = s == StatusCode::FORBIDDEN
             && (missing_role(&b).is_some()
-                || (r.path.starts_with("/api/services") && b["code"] == "forbidden"));
+                || (r.path.starts_with("/api/services") && b["type"] == "forbidden"));
         assert!(!refused, "{} {}: {s} {b}", r.method, r.path);
     }
 }

@@ -543,12 +543,7 @@ async fn synthesize(
     } else {
         question.to_owned()
     };
-    let mut body =
-        answer_body_for_locale(&model.model, design, channel, &question, passages, locale);
-    if model.internal() {
-        // thinking off: its reasoning tokens would spend the budget (crate::turn::qualify::for_internal)
-        body = crate::turn::qualify::for_internal(body);
-    }
+    let body = answer_body_for_locale(&model.model, design, channel, &question, passages, locale);
     match tokio::time::timeout(SYNTHESIS_BUDGET, chat::chat(&model, &body)).await {
         Ok((Ok(reply), usage)) => (Synthesis::Answered(reply.content), Some(usage)),
         Ok((Err(what), usage)) => {

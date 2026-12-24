@@ -29,8 +29,8 @@ use uuid::Uuid;
 use super::qualify::{self, Draft, Outcome};
 use super::redact;
 use super::{
-    Finish, HOUR_SECS, INFERENCE_NOT_PROVISIONED_TEXT, QUALIFY_UNBOUND_CODE, QUALIFY_UNBOUND_TEXT,
-    REFUSAL_TEXT, TTL_SECS, TURN_FAILED,
+    Finish, HOUR_SECS, QUALIFY_UNBOUND_CODE, QUALIFY_UNBOUND_TEXT, REFUSAL_TEXT, TTL_SECS,
+    TURN_FAILED,
 };
 use crate::audit::{self, Actor, Event};
 use crate::auth::TenantStatus;
@@ -234,7 +234,7 @@ async fn turn(
     // 4. design → RequestGate (P1) → qualify → usage → case → publish
     let job = ctx.job();
     let of = design_of(ctx.env);
-    let (design, resolved, unprovisioned) = {
+    let (design, resolved) = {
         let mut tx = store::begin_job(&st.db, ctx.tenant, ctx.job_id).await?;
         // prod: the Live design the customer gate already loaded (D109, `AppState.designs`); test: the draft as is
         let d = match ctx.env {
@@ -248,16 +248,9 @@ async fn turn(
                 std::sync::Arc::new(RuntimeDesign::load(&mut tx, &st.design, &job, &of).await?)
             }
         };
-        // a tenant with no inference-router licence yet (fail closed, never the platform key) is not an error of the
-        // turn: it is answered below
-        let (r, unprovisioned) =
-            match llm::resolve(&mut tx, st, ctx.tenant, &job, Use::Qualify, &of).await {
-                Ok(r) => (r, false),
-                Err(e) if e.code() == llm::INFERENCE_NOT_PROVISIONED_CODE => (None, true),
-                Err(e) => return Err(e),
-            };
+        let r = llm::resolve(&mut tx, st, ctx.tenant, &job, Use::Qualify, &of).await?;
         tx.commit().await?;
-        (d, r, unprovisioned)
+        (d, r)
     };
     // A2: a parked `input_required` question: this message is its answer, stored as state and never shown to the
     // request gate or the qualifier
@@ -299,19 +292,7 @@ async fn turn(
         None => None,
     };
     let Some(model) = model else {
-        // no router licence: a test chat says so (the tenant's setup is still running); prod keeps the neutral text
-        if unprovisioned && ctx.env == Env::Test {
-            return reply_coded(
-                st,
-                bus,
-                ctx,
-                INFERENCE_NOT_PROVISIONED_TEXT,
-                false,
-                Some(llm::INFERENCE_NOT_PROVISIONED_CODE),
-            )
-            .await;
-        }
-        tracing::warn!(code = "qualify_unbound", job = %ctx.job_key, unprovisioned, "turn_not_qualified");
+        tracing::warn!(code = "qualify_unbound", job = %ctx.job_key, "turn_not_qualified");
         // a staff test chat is told what is missing (the tester can connect a model); a customer channel keeps the
         // neutral failure text
         if ctx.env == Env::Test {

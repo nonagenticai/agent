@@ -618,13 +618,6 @@ export interface SecretState {
 	fingerprint: string | null;
 }
 
-/**
- * D70 (owner, 2026-10-19): every GPU service is an external provider. `internal` = nonagentic's own tenant on
- * `mlx_api` (the service key is held by the platform; nothing is stored per tenant). `tenant_key` = any other
- * provider: the tenant enters URL + token, the token is write-only. There is no licence-minted fallback token.
- */
-export type TokenMode = 'internal' | 'tenant_key';
-
 export type SlotKey = 'embed' | 'rerank' | 'chat' | 'ocr' | 'vision' | 'transcribe';
 
 // ---- D70 provider catalogue ------------------------------------------------------------------------------------

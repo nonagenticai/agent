@@ -17,6 +17,7 @@
 //!   backstop, so no `licence_ensure` op or sender exists) and the A1 manifest-cache refresh (no A1 client exists).
 //! - Runs only in `agent-api` (spawned from its `main`, never from `agent-edge` or the agents, 06 §4.1): hourly after
 //!   a startup jitter of at most 10 minutes, at most 2 tenants per second.
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -58,18 +59,21 @@ pub struct ReconcileReport {
 /// `tenant_service_endpoint` registrations. Previous drift entries are reused to keep `detected_at` and the
 /// synthetic version stable across passes.
 async fn drift_of(
-    c: &mut PgConnection,
+    _c: &mut PgConnection,
     tenant: Uuid,
     service: Service,
     view: &Value,
     previous: &[Value],
+    rows: &[services::EndpointRow],
+    blocks: &HashMap<String, Option<&'static str>>,
 ) -> ApiResult<Vec<Value>> {
-    let rows = services::rows(&mut *c, tenant).await?;
+    let _ = tenant;
     let now = chrono::Utc::now();
     let mut out = Vec::new();
     for slot in Slot::of(service) {
         let row = rows.iter().find(|r| r.service == slot.service_key());
-        let expected = slots::expected_cap(slot, row).await;
+        let blocked = row.and_then(|r| blocks.get(&r.service).copied().flatten());
+        let expected = slots::expected_cap_with(slot, row, blocked);
         let ours = slots::remote_fpr(Some(&expected));
         let remote = slots::remote_fpr(view.get(slot.as_str()));
         if ours == remote {
@@ -104,6 +108,8 @@ async fn reconcile_target(
     tenant: Uuid,
     service: Service,
     view: &Value,
+    rows: &[services::EndpointRow],
+    blocks: &HashMap<String, Option<&'static str>>,
 ) -> ApiResult<Option<bool>> {
     for slot in Slot::of(service) {
         slots::record_observed(&mut *c, tenant, slot, view.get(slot.as_str())).await?;
@@ -122,7 +128,7 @@ async fn reconcile_target(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let drift = drift_of(&mut *c, tenant, service, view, &previous_list).await?;
+    let drift = drift_of(&mut *c, tenant, service, view, &previous_list, rows, blocks).await?;
     if drift.is_empty() {
         let cleared = sqlx::query(
             "UPDATE provision_state SET drift = NULL, updated_at = now() \
@@ -164,9 +170,23 @@ async fn reconcile_tenant(
     let mut found = 0;
     let mut cleared = 0;
     if !views.is_empty() {
+        // Read the registrations and resolve slot hosts (DNS) BEFORE the write transaction begins.
+        let rows = {
+            let mut rtx = begin_scoped(&st.db, tenant).await?;
+            let r = services::rows(&mut rtx, tenant).await?;
+            rtx.commit().await?;
+            r
+        };
+        let mut blocks: HashMap<String, Option<&'static str>> = HashMap::new();
+        for row in &rows {
+            if Slot::for_service(&row.service).is_some() {
+                let reason = services::row_slot_sync_block_reason(row).await;
+                blocks.insert(row.service.clone(), reason);
+            }
+        }
         let mut tx = begin_scoped(&st.db, tenant).await?;
         for (service, view) in &views {
-            match reconcile_target(&mut tx, tenant, *service, view).await? {
+            match reconcile_target(&mut tx, tenant, *service, view, &rows, &blocks).await? {
                 Some(true) => found += 1,
                 Some(false) => cleared += 1,
                 None => {}

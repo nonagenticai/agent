@@ -285,10 +285,9 @@ impl LlmClassifier {
             laya,
             question,
             activities: v.activities,
-            provider_id: r.provider_id.map_or_else(
-                || crate::turn::qualify::INTERNAL_PROVIDER.to_owned(),
-                |p| p.to_string(),
-            ),
+            provider_id: r
+                .provider_id
+                .map_or_else(|| r.service.clone(), |p| p.to_string()),
             funding: r.funding.to_owned(),
             actor: v.actor,
         })))

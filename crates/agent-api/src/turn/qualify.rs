@@ -39,58 +39,6 @@ pub const LLM_TIMEOUT: Duration = Duration::from_secs(600);
 /// Reasoning tokens count against this budget, so it is generous.
 const MAX_TOKENS: u64 = 2048;
 
-/// The platform's own model (Qwen3 on the pgx vLLM) answers the extraction with thinking off: the JSON is ~50
-/// tokens, but its default thinking spent up to ~1,500 reasoning tokens per turn (~29 s on a follow-up turn, live
-/// acceptance 2026-10-22), all counted against [`MAX_TOKENS`].
-///
-/// 1024, not 512: on the current pgx model `enable_thinking: false` does not fully suppress the reasoning
-/// channel (measured 2026-11-23: ~130 reasoning tokens on every call) and reasoning counts against this cap.
-/// A cap is a ceiling, not a spend — the model still stops at EOS — so the headroom costs nothing and a
-/// truncated extraction stops being possible.
-const INTERNAL_MAX_TOKENS: u64 = 1024;
-
-/// The `provider_id` of the platform's own model (a binding with no provider record).
-pub const INTERNAL_PROVIDER: &str = "internal";
-
-/// `b` for the platform's own model: Qwen3 thinking off (`chat_template_kwargs`, a vLLM extension a tenant's
-/// OpenAI-compatible provider might reject, so only here) and the smaller answer budget.
-pub fn for_internal(mut b: Value) -> Value {
-    b["chat_template_kwargs"] = json!({"enable_thinking": false});
-    b["max_tokens"] = json!(INTERNAL_MAX_TOKENS);
-    b
-}
-
-/// The qualifier's `response_format` for the platform's own model: a `json_schema` (vLLM xgrammar) whose
-/// `context_space` is one of the job's space keys or null. Under plain `json_object` the guided decoder produced
-/// `{"": null, "slots": {}}` for prod (an empty key, so no space and the generic menu, 12/12 reproduced).
-pub fn internal_response_format(spaces: &SpaceCatalog) -> Value {
-    let mut keys: Vec<Value> = spaces.spaces().iter().map(|s| json!(s.key)).collect();
-    keys.push(Value::Null);
-    json!({
-        "type": "json_schema",
-        "json_schema": {
-            "name": "qualify",
-            "strict": true,
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "context_space": {"enum": keys},
-                    "slots": {"type": "object", "additionalProperties": {"type": "string"}},
-                },
-                "required": ["context_space", "slots"],
-                "additionalProperties": false,
-            },
-        },
-    })
-}
-
-/// [`for_internal`] for a qualifier body: also constrains the answer to `spaces` ([`internal_response_format`]).
-pub fn for_internal_qualify(b: Value, spaces: &SpaceCatalog) -> Value {
-    let mut b = for_internal(b);
-    b["response_format"] = internal_response_format(spaces);
-    b
-}
-
 /// The qualifier's task (`[task qualify]`), after the job's assembled layer sections (D108, KH T5).
 const PREAMBLE: &str = "You are the intake step of a customer-care desk. From the customer's latest message and \
 the draft request so far, pick the one context space (from `context_spaces`, by its `key`) the customer needs and \
@@ -658,20 +606,8 @@ pub async fn extract(
         funding: m.funding.clone(),
         ..LlmUsage::default()
     };
-    let max_tokens = if m.provider_id == INTERNAL_PROVIDER {
-        INTERNAL_MAX_TOKENS
-    } else {
-        MAX_TOKENS
-    };
     // built once: a 401 on a tenant bundle token resends the same body under a fresh token
-    let payload = {
-        let b = body(&m.model, text, draft, spaces, settings, prompt);
-        if m.provider_id == INTERNAL_PROVIDER {
-            for_internal_qualify(b, spaces)
-        } else {
-            b
-        }
-    };
+    let payload = body(&m.model, text, draft, spaces, settings, prompt);
     let mut sent = send(m, &payload, &m.token).await;
     // The router refused the tenant's cached bundle token (rotated, revoked, expired early): drop it, mint once,
     // resend once. A second 401, a failed mint, or any other key (platform, BYO) takes the error path below.
@@ -1278,52 +1214,6 @@ mod tests {
     }
 
     #[test]
-    fn the_internal_model_answers_with_thinking_off_and_a_small_budget() {
-        let b = body(
-            "m",
-            "hi",
-            None,
-            &spaces(),
-            &BTreeMap::new(),
-            &SystemMessage::default(),
-        );
-        assert!(
-            b.get("chat_template_kwargs").is_none(),
-            "a tenant provider gets no vLLM extension"
-        );
-        assert_eq!(b["max_tokens"], MAX_TOKENS);
-        let b = for_internal(b);
-        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
-        assert_eq!(b["max_tokens"], INTERNAL_MAX_TOKENS);
-        assert_eq!(b["messages"].as_array().map(Vec::len), Some(2));
-    }
-
-    #[test]
-    fn the_internal_qualifier_body_is_constrained_to_the_spaces_and_a_byo_body_is_not() {
-        let byo = body(
-            "m",
-            "hi",
-            None,
-            &spaces(),
-            &BTreeMap::new(),
-            &SystemMessage::default(),
-        );
-        assert_eq!(byo["response_format"], json!({"type": "json_object"}));
-        let b = for_internal_qualify(byo, &spaces());
-        let rf = &b["response_format"];
-        assert_eq!(rf["type"], "json_schema");
-        assert_eq!(rf["json_schema"]["name"], "qualify");
-        assert_eq!(rf["json_schema"]["strict"], true);
-        let schema = &rf["json_schema"]["schema"];
-        let mut want: Vec<Value> = spaces().spaces().iter().map(|s| json!(s.key)).collect();
-        want.push(Value::Null);
-        assert_eq!(schema["properties"]["context_space"]["enum"], json!(want));
-        assert_eq!(want.len(), spaces().spaces().len() + 1);
-        assert_eq!(schema["required"], json!(["context_space", "slots"]));
-        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
-    }
-
-    #[test]
     fn an_empty_key_answer_is_unclear_and_logged_but_valid_answers_are_not() {
         let buf = Captured::default();
         let w = buf.clone();
@@ -1337,7 +1227,7 @@ mod tests {
                    "usage": {"prompt_tokens": 7, "completion_tokens": 9}})
         };
         let mut usage = LlmUsage {
-            provider_id: INTERNAL_PROVIDER.into(),
+            provider_id: Uuid::new_v4().to_string(),
             model: "qwen".into(),
             ..LlmUsage::default()
         };
@@ -1346,20 +1236,20 @@ mod tests {
             let bad = read_answer(
                 &resp("{\"\": null, \"slots\": {}}"),
                 &mut usage,
-                INTERNAL_MAX_TOKENS,
+                MAX_TOKENS,
                 "m1",
             );
             let after_bad = lines(&buf);
             let ok = read_answer(
                 &resp("{\"context_space\": \"retail:faq:shipping\", \"slots\": {}}"),
                 &mut usage,
-                INTERNAL_MAX_TOKENS,
+                MAX_TOKENS,
                 "m2",
             );
             let none = read_answer(
                 &resp("{\"context_space\": null, \"slots\": {}}"),
                 &mut usage,
-                INTERNAL_MAX_TOKENS,
+                MAX_TOKENS,
                 "m3",
             );
             (bad, after_bad, ok, none, lines(&buf))
@@ -1520,7 +1410,7 @@ mod tests {
                    "usage": {"prompt_tokens": 7, "completion_tokens": 512}})
         };
         let mut usage = LlmUsage {
-            provider_id: INTERNAL_PROVIDER.into(),
+            provider_id: Uuid::new_v4().to_string(),
             model: "qwen".into(),
             ..LlmUsage::default()
         };
@@ -1530,14 +1420,14 @@ mod tests {
                 let a = read_answer(
                     &resp("length", "{\"context_space\": \"retail:faq:shipp"),
                     &mut usage,
-                    INTERNAL_MAX_TOKENS,
+                    MAX_TOKENS,
                     "msg-1",
                 );
                 let after_cut = lines(&buf);
                 let b = read_answer(
                     &resp("stop", "{\"context_space\": \"retail:faq:shipping\"}"),
                     &mut usage,
-                    INTERNAL_MAX_TOKENS,
+                    MAX_TOKENS,
                     "msg-2",
                 );
                 (a, b, after_cut)

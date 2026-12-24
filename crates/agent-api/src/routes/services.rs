@@ -9,7 +9,7 @@
 //! | `POST /api/services/{service}/test` | `tenant_admin` | `ServiceTestIn` -> `ServiceProbeOut` |
 //!
 //! Tokens are write-only: omitted/null/blank preserves, `clear_token: true` deletes, a value replaces. No
-//! response carries a token. Errors use the contract shape `{code, message, fields?}`.
+//! response carries a token. Errors use the contract RFC 9457 problem shape (`application/problem+json`).
 use std::marker::PhantomData;
 
 use axum::Router;
@@ -162,6 +162,21 @@ async fn get_one(
     Ok(Json(services::view_json(&service, row.as_ref())))
 }
 
+/// Read the current row in a short scoped transaction (used before the write transaction to resolve
+/// any slot-sync hostname outside it).
+async fn read_row(
+    t: &TenantCtx,
+    st: &AppState,
+    service: &str,
+) -> ServiceResult<Option<services::EndpointRow>> {
+    let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
+    let row = services::row(&mut tx, t.tenant, service)
+        .await
+        .map_err(ServiceError::from)?;
+    tx.commit().await.map_err(ServiceError::from)?;
+    Ok(row)
+}
+
 async fn put_one(
     Requires(t, _): Requires<role::TenantAdmin>,
     State(st): State<AppState>,
@@ -170,6 +185,26 @@ async fn put_one(
 ) -> ServiceResult<Json<Value>> {
     known_service(&service)?;
     let body = body_value(body)?;
+    // Resolve the slot-sync destination policy (DNS) before the write transaction begins and no row
+    // lock is held; the computed block reasons are passed into `save_endpoint`.
+    let pre_existing = read_row(&t, &st, &service).await?;
+    let pre_write = services::validate_write(&service, pre_existing.as_ref(), &body)?;
+    let (row_block, existing_block) =
+        if crate::providers::kinds::Slot::for_service(&service).is_some() {
+            let row_block = services::slot_sync_block_reason(
+                &service,
+                Some(&pre_write.api_format),
+                pre_write.destination_url.as_deref(),
+            )
+            .await;
+            let existing_block = match pre_existing.as_ref() {
+                Some(r) => services::row_slot_sync_block_reason(r).await,
+                None => None,
+            };
+            (row_block, existing_block)
+        } else {
+            (None, None)
+        };
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
     let existing = services::row_for_update(&mut tx, t.tenant, &service)
         .await
@@ -182,6 +217,8 @@ async fn put_one(
         existing.as_ref(),
         &write,
         &t.caller.sub,
+        existing_block,
+        row_block,
     )
     .await
     .map_err(ServiceError::from)?;
@@ -195,6 +232,15 @@ async fn delete_one(
     Path(service): Path<String>,
 ) -> ServiceResult<Json<Value>> {
     known_service(&service)?;
+    let pre_existing = read_row(&t, &st, &service).await?;
+    let existing_block = if crate::providers::kinds::Slot::for_service(&service).is_some() {
+        match pre_existing.as_ref() {
+            Some(r) => services::row_slot_sync_block_reason(r).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
     services::delete_endpoint(
         &mut tx,
@@ -202,6 +248,7 @@ async fn delete_one(
         t.tenant,
         &service,
         &t.caller.sub,
+        existing_block,
     )
     .await
     .map_err(ServiceError::from)?;

@@ -88,8 +88,9 @@ async fn chat_profile(
 }
 
 /// What the DRAFT needs before a test chat can answer: `{qualify_bound, template_errors, items}`. `qualify_bound` =
-/// the draft's `qualify` use resolves to a model ([`llm::resolve`]: a BYO binding, or the inference-router under the
-/// tenant's own licence). Items: `llm_inference_not_provisioned` when it does not, `template_errors` when the draft template does not compile (the runtime then runs the built-ins).
+/// the draft's `qualify` use resolves to a model ([`llm::resolve`]: a BYO `llm_small` binding). Items:
+/// `qualify_unbound` when it does not, `template_errors` when the draft template does not compile (the runtime then
+/// runs the built-ins).
 async fn test_readiness(
     conn: &mut PgConnection,
     st: &AppState,
@@ -126,9 +127,9 @@ pub fn test_readiness_json(
     let mut items = Vec::new();
     if !qualify_bound {
         items.push(json!({
-            "code": llm::INFERENCE_NOT_PROVISIONED_CODE,
-            "title": "Language model access is still being set up",
-            "fix_label": "View setup status", "href": "/admin",
+            "code": crate::turn::QUALIFY_UNBOUND_CODE,
+            "title": "This job has no language model connected yet",
+            "fix_label": "Connect a model", "href": "/admin/services",
         }));
     }
     if !template_errors.is_empty() {
@@ -152,10 +153,10 @@ mod tests {
         let bad = test_readiness_json(false, vec!["x:y".into()], "care");
         assert_eq!(bad["qualify_bound"], false);
         assert_eq!(bad["template_errors"], json!(["x:y"]));
-        assert_eq!(bad["items"][0]["code"], "llm_inference_not_provisioned");
+        assert_eq!(bad["items"][0]["code"], "qualify_unbound");
         assert_eq!(
             bad["items"][0]["title"],
-            "Language model access is still being set up"
+            "This job has no language model connected yet"
         );
         assert_eq!(bad["items"][1]["code"], "template_errors");
         assert_eq!(bad["items"][1]["href"], "/admin/jobs/care");

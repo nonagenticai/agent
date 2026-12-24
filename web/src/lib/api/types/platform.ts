@@ -13,7 +13,6 @@ import type {
 	TenantUser,
 	TemplatePin,
 } from './core';
-import type { TokenMode } from './tenant';
 
 // ---- tenants (P1, P2) -------------------------------------------------------------------------------------------
 
@@ -842,13 +841,12 @@ export interface FootprintEvent {
 }
 
 /** `GET /api/tenants/{id}/footprint` (super_admin) — P2: what one tenant holds in every downstream system (rag/ingest
- *  slots, knowledge stores, LLM providers), its portfolio summary (P1 shape) and its lifecycle history (06 §4.2, 04 §9). */
+ *  slots, knowledge stores), its portfolio summary (P1 shape) and its lifecycle history (06 §4.2, 04 §9). */
 export interface TenantFootprint {
 	tenant_id: TenantId;
 	portfolio: TenantPortfolio;
 	slots: FootprintSlot[];
 	stores: { leaves: number; bound: number; unbound: string[]; documents: number };
-	llm_providers: { name: string; token_mode: TokenMode; test_ok: boolean | null }[];
 	/** The licence bundle `licence_ensure` pushes (04 §5e): its key and the per-app licences it yields. */
 	bundle: { key: string; apps: string[] } | null;
 	history: FootprintEvent[];

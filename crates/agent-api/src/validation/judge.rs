@@ -5,9 +5,8 @@
 //!    kind when the question names no activity or its stage has none) → `response` + `cited`.
 //! 2. **Citation check first**: no citation → `rejected / missing_citation`; citations but none of the reference's
 //!    document → `rejected / wrong_citation`. The judge is not asked then.
-//! 3. **Judge** ([`Judge`]; the tenant's `decision_model` service: [`LayaJudge`] for `systemone_jev`, one choice
-//!    question "same answer?", or [`OpenAiJudge`] for a chat format; when `decision_model` is Laya, validation uses
-//!    the tenant's `llm_small` chat service ([`OpenAiJudge`]) instead, falling back to Laya if it cannot serve):
+//! 3. **Judge** ([`Judge`]; the tenant's `decision_model` service only: [`LayaJudge`] for `systemone_jev`, one
+//!    choice question "same answer?", or [`OpenAiJudge`] for a chat format; never a substitute service):
 //!    `yes` → `pass`, `no` → `rejected / incorrect`; `partly`, a confidence below [`MIN_CONFIDENCE`], an unbound
 //!    judge or any judge error → `pending` (needs a person), never `pass`.
 //!
@@ -25,7 +24,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::design::{self, DesignOf, JobRef};
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use crate::knowledge::stores::LeafSetAnswer;
 use crate::knowledge::{ground, kinds};
 use crate::netguard;
@@ -949,17 +948,13 @@ impl Judge for OpenAiJudge {
 }
 
 /// The services that can judge validation questions, resolved in the caller's transaction:
-/// - `gates`: the tenant's `decision_model` (its resolution error, e.g. `unconfigured`, is the route's response);
-/// - `chat`: the tenant's `llm_small` chat service when `decision_model` is Laya (`systemone_jev`): an
-///   instruction model grades a behaviour rubric more reliably than the Laya classifier. An `llm_small` that is
-///   unconfigured, has no token or cannot be read is simply absent here; `decision_model` stays the fallback.
+/// - `gates`: the tenant's `decision_model` only (its resolution error, e.g. `unconfigured`, is the route's
+///   response). There is no `llm_small` preference or fallback.
 pub struct JudgeChoice {
-    pub chat: Option<ResolvedLlm>,
     pub gates: Option<ResolvedLlm>,
 }
 
-/// Resolve [`JudgeChoice`]: `decision_model` first (a chat format is the judge; a Laya model prefers the tenant's
-/// `llm_small` chat service and keeps Laya as the fallback).
+/// Resolve [`JudgeChoice`]: the tenant's `decision_model` service only (`Use::Gates`).
 pub async fn resolve_judge_models(
     c: &mut PgConnection,
     st: &AppState,
@@ -971,38 +966,16 @@ pub async fn resolve_judge_models(
     let gates = llm::resolve(&mut *c, st, tenant, job, Use::Gates, of)
         .await?
         .map(|r| r.acting_for(actor));
-    if gates
-        .as_ref()
-        .is_some_and(|r| crate::services::formats::is_chat_format(&r.api_format))
-    {
-        return Ok(JudgeChoice { chat: None, gates });
-    }
-    let chat = match llm::resolve(&mut *c, st, tenant, job, Use::Qualify, of).await {
-        Ok(Some(r)) if crate::services::formats::is_chat_format(&r.api_format) => {
-            Some(r.acting_for(actor))
-        }
-        Ok(_) => None,
-        Err(ApiError::Unavailable(..) | ApiError::Unprocessable(..) | ApiError::Conflict(..)) => {
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    Ok(JudgeChoice { chat, gates })
+    Ok(JudgeChoice { gates })
 }
 
-/// The judge for a resolved [`JudgeChoice`]: the chat model when one was chosen and its client can be built,
-/// else the `decision_model` judge (Laya or a chat format), else [`NoJudge`].
+/// The judge for a resolved [`JudgeChoice`]: the `decision_model` judge (Laya or a chat format), else
+/// [`NoJudge`]. Never a substitute service.
 pub async fn judge_from_choice(
     st: &AppState,
     choice: &JudgeChoice,
     tenant: Uuid,
 ) -> Arc<dyn Judge> {
-    if let Some(r) = choice.chat.as_ref() {
-        if let Some(j) = OpenAiJudge::for_resolved(r, &st.cfg.connector_policy, tenant).await {
-            return Arc::new(j);
-        }
-        tracing::warn!(tenant = %tenant, "validation_chat_judge_unusable; using decision_model");
-    }
     match choice.gates.as_ref() {
         Some(r) => judge_from_resolved(st, r, tenant).await,
         None => Arc::new(NoJudge),
@@ -1527,6 +1500,7 @@ mod tests {
             funding: "tenant_byo",
             key: Some(llm::LlmKey::new("judge-token")),
             voice: None,
+            language: None,
             effective_tenant: None,
             actor: None,
             tenant_licence: None,

@@ -23,12 +23,6 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::tenants::app_licence::App;
 
-/// The id of the virtual internal provider (D70) the platform-owned tenant sees: no row has it.
-pub const INTERNAL_PROVIDER_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0070);
-/// Its display name and region.
-pub const INTERNAL_PROVIDER_NAME: &str = "pgx vLLM (internal)";
-pub const INTERNAL_REGION: &str = "EU (platform)";
-
 /// A provider's API dialect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -215,6 +209,8 @@ pub struct ResolvedLlm {
     pub key: Option<LlmKey>,
     /// A `tts` binding's voice (B3 T4d); `None` = the gateway's default.
     pub voice: Option<String>,
+    /// A `tts` binding's language (`tts.settings.language`); `None` = the gateway's default.
+    pub language: Option<String>,
     /// The tenant a call is billed to, sent as `X-Effective-Tenant-Id` (the inference-router attributes the cost
     /// to it; vLLM ignores it). `Some` for the internal OpenAI-compatible model and for a service endpoint registered
     /// with the `inference_router` format (the router also attributes the project from the same identity headers);
@@ -447,6 +443,14 @@ async fn resolve_with(
     } else {
         None
     };
+    let language = if use_ == Use::Tts {
+        ep.settings
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        None
+    };
     // The estate inference-router is registered like any other BYO service, but it attributes the spend's project
     // from the caller-identity headers (`X-App-Id`, `X-Project-Id`, `X-Actor-Id`, `X-Effective-Tenant-Id`). Without
     // them its cost events carry no project (measured 2026-12-22: the agent's inference-router endpoints billed to
@@ -460,6 +464,7 @@ async fn resolve_with(
         funding: "tenant_byo",
         key: ep.token.map(LlmKey),
         voice,
+        language,
         effective_tenant: router.then_some(tenant),
         actor: if router { service_actor } else { None },
         tenant_licence: None,
@@ -531,18 +536,6 @@ pub async fn resolve_in(
     )
     .await
 }
-
-/// 503 `llm_inference_not_provisioned`: retained for callers that still classify the legacy code.
-pub fn inference_not_provisioned() -> ApiError {
-    ApiError::Unavailable(
-        INFERENCE_NOT_PROVISIONED_CODE,
-        "Language model access is still being set up for this tenant.".to_string(),
-        None,
-    )
-}
-
-/// The code of [`inference_not_provisioned`].
-pub const INFERENCE_NOT_PROVISIONED_CODE: &str = "llm_inference_not_provisioned";
 
 /// Counter of [`resolve`] refusals, by `code`.
 pub const RESOLVE_REFUSED_TOTAL: &str = "agent_llm_resolve_refused_total";

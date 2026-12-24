@@ -74,7 +74,7 @@ async fn probe(
 
 fn refused(s: StatusCode, b: &Value) -> bool {
     s == StatusCode::FORBIDDEN
-        && (b["error"]["missing_role"].is_string() || b["code"] == "forbidden")
+        && (b["error"]["missing_role"].is_string() || b["type"] == "forbidden")
 }
 
 async fn view_as(

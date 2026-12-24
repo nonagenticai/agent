@@ -61,14 +61,9 @@ now. Please send it again.";
 
 /// The reply code and text of a TEST-env turn whose `qualify` use cannot be served by the router itself (the model
 /// built no client: e.g. a BYO binding that is not callable): the `message` event carries `code`, the stored line the
-/// text. Prod keeps [`TURN_FAILED`]. A tenant with no inference-router licence is [`INFERENCE_NOT_PROVISIONED_TEXT`].
+/// text. Prod keeps [`TURN_FAILED`].
 pub const QUALIFY_UNBOUND_CODE: &str = "qualify_unbound";
 pub const QUALIFY_UNBOUND_TEXT: &str = "This job has no language model connected yet. An administrator can connect one under Integrations \u{2192} Language models.";
-
-/// The TEST-env text (code `llm_inference_not_provisioned`) of a turn whose tenant has no inference-router licence
-/// yet; prod answers [`TURN_FAILED`] and logs `turn_not_qualified`.
-pub const INFERENCE_NOT_PROVISIONED_TEXT: &str =
-    "This tenant\u{2019}s language model access is still being set up.";
 
 /// The scoped key `chat:{conv}{suffix}`.
 pub fn chat_key(bus: &Bus, conversation_id: &str, suffix: &str) -> String {

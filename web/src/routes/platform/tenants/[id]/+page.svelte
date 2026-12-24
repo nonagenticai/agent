@@ -772,17 +772,6 @@
 													? `${fp.portfolio.usage_30d.turns.toLocaleString('en')} turns · ${fp.portfolio.usage_30d.tokens.toLocaleString('en')} tokens`
 													: 'no usage',
 											],
-											[
-												'LLM providers',
-												fp.llm_providers.length
-													? fp.llm_providers
-															.map(
-																(p) =>
-																	`${p.name} (${p.token_mode === 'internal' ? 'mlx_api, internal' : 'own token'})`,
-															)
-															.join(', ')
-													: 'none',
-											],
 										] as [string, string][])
 									: []),
 							]}
