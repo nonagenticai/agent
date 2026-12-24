@@ -227,10 +227,24 @@ mod test_hosts {
         {
             return Some(ips.clone());
         }
-        if h.ends_with(".example") || h.ends_with(".test") || h.ends_with(".invalid") {
+        if is_reserved_example_name(&h) {
             return Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
         }
         None
+    }
+
+    /// The RFC 2606 reserved documentation/test names: the `*.example`/`*.test`/`*.invalid`
+    /// suffixes and the `example.com` / `example.net` / `example.org` domains (and subdomains).
+    fn is_reserved_example_name(h: &str) -> bool {
+        h == "example.com"
+            || h.ends_with(".example.com")
+            || h == "example.net"
+            || h.ends_with(".example.net")
+            || h == "example.org"
+            || h.ends_with(".example.org")
+            || h.ends_with(".example")
+            || h.ends_with(".test")
+            || h.ends_with(".invalid")
     }
 }
 
