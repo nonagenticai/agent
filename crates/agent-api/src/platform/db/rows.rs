@@ -77,7 +77,7 @@ fn errors_json(errors: &[FieldError]) -> Value {
     serde_json::to_value(errors).unwrap_or(Value::Null)
 }
 
-fn find_layer<'a>(all: &'a [Layer], pred: impl Fn(&Layer) -> bool) -> Option<&'a Layer> {
+fn find_layer(all: &[Layer], pred: impl Fn(&Layer) -> bool) -> Option<&Layer> {
     all.iter().find(|l| pred(l))
 }
 
