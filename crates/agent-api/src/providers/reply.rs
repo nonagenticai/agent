@@ -99,8 +99,8 @@ fn strip_planning_prelude(text: &str) -> &str {
 /// - leading `<think>…</think>` blocks are dropped;
 /// - a content that is exactly the reasoning trace is no reply: `Err("reasoning_only")`;
 /// - a content that starts with the reasoning trace has it removed at a word boundary when the trace is a
-///   whole paragraph, ends a statement, or is longer than a short answer starter (so a reply that merely shares
-///   the trace's opening characters is never cut);
+///   whole paragraph, ends a statement, or is a long unpunctuated trace followed by an answer that starts a
+///   fresh sentence (so a reply that merely continues the trace's opening words is never cut);
 /// - leading planning paragraphs (`The user is asking… I should…`) before the answer are dropped; a reply that
 ///   is only planning text is `Err("reasoning_only")` (the refusal reads the first paragraph only, so a planning
 ///   marker in a later paragraph never refuses a genuine reply);
@@ -130,7 +130,16 @@ pub fn clean_reply(content: &str, reasoning: Option<&str>) -> Result<String, &'s
                 )
             });
             let paragraph_break = after.trim_start_matches([' ', '\t']).starts_with('\n');
-            let long_trace = r.split_whitespace().count() >= 8 || r.chars().count() >= 40;
+            // A long unpunctuated trace is only cut where the answer starts a fresh sentence
+            // (capitalised, digit, symbol or emoji). A lowercase continuation is the same reply
+            // sharing the opening words, not a trace followed by an answer.
+            let answer_starts_fresh = after
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_lowercase());
+            let long_trace = (r.split_whitespace().count() >= 8 || r.chars().count() >= 40)
+                && answer_starts_fresh;
             if trace_ends_statement || paragraph_break || long_trace {
                 text = after;
             }
@@ -262,6 +271,80 @@ there: what's the problem in your team's work that made you look for help in the
         assert_eq!(
             clean_reply("I am happy to help you today.", Some("I am happy to help")).unwrap(),
             "I am happy to help you today."
+        );
+    }
+
+    #[test]
+    fn a_long_unpunctuated_trace_is_stripped_only_before_a_fresh_sentence() {
+        // Sole strip condition: exactly 8 words (35 chars), plain final letter, single-space answer.
+        let by_words = "Let me check the order and get back";
+        assert_eq!(by_words.split_whitespace().count(), 8);
+        assert!(by_words.chars().count() < 40);
+        assert_eq!(
+            clean_reply(
+                &format!("{by_words} The answer is forty days."),
+                Some(by_words)
+            )
+            .unwrap(),
+            "The answer is forty days."
+        );
+        // Sole strip condition: exactly 40 chars (7 words), plain final letter, single-space answer.
+        let by_chars = "Shipping label and return form are ready";
+        assert_eq!(by_chars.chars().count(), 40);
+        assert!(by_chars.split_whitespace().count() < 8);
+        assert_eq!(
+            clean_reply(&format!("{by_chars} Real answer here."), Some(by_chars)).unwrap(),
+            "Real answer here."
+        );
+    }
+
+    #[test]
+    fn a_long_shared_opening_in_a_genuine_reply_is_not_cut() {
+        // 13-word trace ending on a plain letter, but the content continues that sentence in
+        // lowercase: the whole thing is one reply sharing the opening, not trace + fresh answer.
+        let trace = "I will check the order status and let you know the delivery date";
+        let reply = format!("{trace} is tomorrow.");
+        assert_eq!(clean_reply(&reply, Some(trace)).unwrap(), reply);
+    }
+
+    #[test]
+    fn a_backtick_terminated_trace_alone_is_stripped_on_the_same_line() {
+        // 5 words / 34 chars, no line break, no other terminator: only the backtick strips it.
+        let trace = "The field is named `delivery_date`";
+        assert_eq!(trace.chars().last(), Some('`'));
+        assert_eq!(
+            clean_reply(
+                &format!("{trace} You'll see it on the confirmation page."),
+                Some(trace)
+            )
+            .unwrap(),
+            "You'll see it on the confirmation page."
+        );
+    }
+
+    #[test]
+    fn an_underscore_terminated_trace_alone_is_stripped_on_the_same_line() {
+        // 5 words / 28 chars, no line break, no other terminator: only the underscore strips it.
+        let trace = "Mark the status as _pending_";
+        assert_eq!(trace.chars().last(), Some('_'));
+        assert_eq!(
+            clean_reply(&format!("{trace} Then confirm the change."), Some(trace)).unwrap(),
+            "Then confirm the change."
+        );
+    }
+
+    #[test]
+    fn an_ellipsis_terminated_trace_alone_is_stripped_on_the_same_line() {
+        // 5 words / 33 chars, no line break, no other terminator: only `…` strips it.
+        let trace = "Thinking about the return window…";
+        assert_eq!(trace.chars().last(), Some('…'));
+        assert_eq!(
+            clean_reply(
+                &format!("{trace} You can return it within 30 days."),
+                Some(trace)
+            )
+            .unwrap(),
+            "You can return it within 30 days."
         );
     }
 
