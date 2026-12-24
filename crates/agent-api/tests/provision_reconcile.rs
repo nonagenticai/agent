@@ -288,7 +288,9 @@ async fn resolved_private_destination_reconcile_expects_default() {
     let (e, fake) = world(&[t]).await;
     allow_test_host_resolution(
         "private-resolution.example",
-        &["10.0.0.5".parse().expect("private address")],
+        &["10.0.0.5"
+            .parse::<std::net::IpAddr>()
+            .expect("private address")],
     );
     lock(&fake.rag).tenant_providers.insert(
         t,

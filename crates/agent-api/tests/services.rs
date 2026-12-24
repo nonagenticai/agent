@@ -3389,7 +3389,9 @@ async fn slot_sync_skips_hostname_resolving_non_public_without_outbox_row() {
     let (e, tenant, admin, _observer) = world().await;
     agent_api::services::policy::allow_test_host_resolution(
         "resolved-private.example",
-        &["10.0.0.5".parse().expect("private address")],
+        &["10.0.0.5"
+            .parse::<std::net::IpAddr>()
+            .expect("private address")],
     );
     let body = json!({
         "destination_url": "https://resolved-private.example/v1",

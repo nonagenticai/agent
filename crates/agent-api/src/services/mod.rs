@@ -1115,7 +1115,7 @@ fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
 /// an empty or any non-public answer skips the row as `non_public_destination` (a failed lookup as
 /// `unresolved_destination`).
 pub async fn slot_sync_skip_reason(url: Option<&str>) -> Option<&'static str> {
-    slot_sync_skip_reason_with(url, |host, port| resolve_slot_host(host, port)).await
+    slot_sync_skip_reason_with(url, resolve_slot_host).await
 }
 
 /// The real slot-sync hostname resolver: the debug test mapping first, then the system resolver.
@@ -1175,10 +1175,7 @@ pub async fn slot_sync_block_reason(
     api_format: Option<&str>,
     destination_url: Option<&str>,
 ) -> Option<&'static str> {
-    slot_sync_block_reason_with(service, api_format, destination_url, |host, port| {
-        resolve_slot_host(host, port)
-    })
-    .await
+    slot_sync_block_reason_with(service, api_format, destination_url, resolve_slot_host).await
 }
 
 async fn slot_sync_block_reason_with<F, Fut>(
