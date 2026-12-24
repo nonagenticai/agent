@@ -60,7 +60,7 @@
 //! `INTERACTION_LLM_MODEL` (default `local-llm`), `INTERACTION_LLM_TIMEOUT_S` (default 120, at least 1). A malformed
 //! URL, timeout or tenant uuid fails the boot by name. The list gates the passthrough ONLY: the runtime's chat
 //! turns no longer have a tenant gate (an unbound `qualify` of any tenant uses the inference-router under that
-//! tenant's own licence; `INTERNAL_LLM_KEY` is the platform tenant's alone).
+//! tenant's own licence).
 //!
 //! The voice connector's interim platform speech gateway (crate::voice, [`VoiceConfig`]) is optional and
 //! all-or-nothing too: on only when `VOICE_ASR_URL`, `VOICE_TTS_URL` and `VOICE_TOKEN` are all set (else the missing
@@ -86,15 +86,9 @@
 //! 503 `provider_secret_key_unconfigured`, malformed fails the boot by name). strata: `STRATA_RAG_URL` /
 //! `STRATA_INGEST_URL` with their per-tenant static tokens `STRATA_RAG_TOKENS` / `STRATA_INGEST_TOKENS`
 //! (`<tenant-uuid>:<token>,…`, no any-tenant token); a URL without its tokens fails the boot, a malformed entry fails it
-//! naming the variable and the entry's position only. Internal providers (D70): `INTERNAL_LLM_URL` (default
-//! `http://localhost:8001/v1`), `INTERNAL_LLM_MODEL` (default `local-llm`), `INTERNAL_LLM_KEY` (optional),
-//! `INTERNAL_MLX_TEXT_URL` / `INTERNAL_MLX_MEDIA_URL` / `INTERNAL_PGX_VLLM_URL` (optional, display only),
-//! `INTERNAL_LAYA_URL` (default
-//! `https://api.nonagentic.ai/laya`), `INTERNAL_LAYA_MODEL` (default `jev-latest`), `INTERNAL_LAYA_KEY` (optional; the
-//! platform tenant's gates, B5 T9). `SERVICE_ACTOR_ID` (optional, a non-nil uuid, else the boot fails by name): agent's
-//! service-account `sub`, the `X-Actor-Id` of inference-router and strata_rag calls no person acts in.
-//! `AGENT_PLATFORM_TENANT_ID` (optional
-//! uuid, not nil): the D70 platform-owned tenant.
+//! naming the variable and the entry's position only. `SERVICE_ACTOR_ID` (optional, a non-nil uuid, else the boot
+//! fails by name): agent's service-account `sub`, the `X-Actor-Id` of inference-router and strata_rag calls no person
+//! acts in. `AGENT_PLATFORM_TENANT_ID` (optional uuid, not nil): the D70 platform-owned tenant.
 //! Licence verdicts (B7 T2, crate::licensing::verdict): `LICENSE_INTROSPECT_URL` (optional; the FULL licences
 //! endpoint, `<licences>/license/introspect`). Unset: no verdict is written and the refresher idles (logged at boot);
 //! not an http(s) URL fails the boot by name.

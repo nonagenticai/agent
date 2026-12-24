@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_api::design::{DesignOf, JobRef};
+use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::{
     self, Outcome, RawAnswer, apply_rule, asked_for_tool, decide, evaluate,
 };
@@ -752,6 +753,45 @@ async fn old_internal_laya_env_does_not_configure_a_tenant() {
     .await
     .unwrap_err();
     assert_eq!(err.code(), "unconfigured");
+}
+
+/// @verify=TSAF.3.1: a tenant with no decision_model row gets 503 unconfigured from the gates
+/// evaluator instead of a silent allow.
+#[tokio::test]
+async fn unconfigured_gates_provider_is_a_503_unconfigured() {
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    insert_tenant(&e.owner, tenant, &format!("Unconfigured gates {tenant}")).await;
+    let job = JobRef {
+        id: Uuid::new_v4(),
+        key: "no-decision-model".into(),
+    };
+    let qs = [noul("Q1", "P1", "open", "block", None)];
+    let err = engine::evaluate(
+        &e.state,
+        EvalInput {
+            tenant,
+            job: &job,
+            of: &DesignOf::Draft,
+            questions: &qs,
+            point: GatePoint::P1,
+            tool: None,
+            state: json!({"text": "hello"}),
+            usage: UsageBy {
+                actor: "callers:runtime",
+                activity: None,
+                conversation_id: None,
+                case_id: None,
+            },
+            log: None,
+        },
+    )
+    .await
+    .expect_err("a missing decision_model row must fail the gate evaluation, not allow it");
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unconfigured")
+    );
 }
 
 #[tokio::test]

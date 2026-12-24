@@ -977,7 +977,7 @@ async fn kind_query(
 /// One `ModelBinding`: the tenant's `embedding` / `reranker` registration when configured, otherwise the platform
 /// model strata reports (`source: "default"`). `platform` = the model is the platform's, not a provider of the
 /// tenant's.
-fn binding(
+async fn binding(
     slot: &str,
     internal: bool,
     rows: &[crate::services::EndpointRow],
@@ -995,12 +995,18 @@ fn binding(
     } else {
         "reranker"
     };
-    let row = rows.iter().find(|r| r.service == key);
-    match row.filter(|r| {
-        r.destination_url.is_some()
-            && r.model.is_some()
-            && crate::services::row_slot_sync_block_reason(r).is_none()
-    }) {
+    let row = match rows.iter().find(|r| r.service == key) {
+        Some(r) => {
+            let ok = r.destination_url.is_some()
+                && r.model.is_some()
+                && crate::services::row_slot_sync_block_reason(r)
+                    .await
+                    .is_none();
+            ok.then_some(r)
+        }
+        None => None,
+    };
+    match row {
         Some(r) => {
             let kind = crate::providers::kinds::Slot::for_service(key)
                 .map(|s| crate::providers::slots::kind_for_slot(s, r.provider.as_deref()))
@@ -1037,14 +1043,14 @@ async fn models(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json
         Some(p) => rag::providers_get(&st.http, p).await.unwrap_or(Value::Null),
         None => Value::Null,
     };
-    let mut embedding = binding("embed", internal, &rows, &remote);
+    let mut embedding = binding("embed", internal, &rows, &remote).await;
     let dims = if embedding["model"].is_null() {
         Value::Null
     } else {
         json!(remote["embed"]["dims"].as_i64())
     };
     embedding["dimensions"] = dims;
-    let mut reranker = binding("rerank", internal, &rows, &remote);
+    let mut reranker = binding("rerank", internal, &rows, &remote).await;
     reranker["candidates"] = json!(RERANK_CANDIDATES);
     Ok(Json(json!({
         "embedding": embedding,

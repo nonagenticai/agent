@@ -216,22 +216,33 @@ async fn empty_slot(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Opti
     .await?;
     let observed: HashMap<String, Option<String>> = observed_rows.into_iter().collect();
     tx.commit().await?;
-    Ok(slots.into_iter().find(|slot_name| {
-        let Some(slot) = crate::providers::kinds::Slot::parse(slot_name) else {
-            return true;
+    for slot_name in slots {
+        let Some(slot) = crate::providers::kinds::Slot::parse(&slot_name) else {
+            return Ok(Some(slot_name));
         };
         let key = slot.service_key();
-        let complete = rows.iter().any(|r| {
-            r.service == key
+        let mut complete = false;
+        for r in &rows {
+            if r.service == key
                 && r.destination_url.is_some()
                 && r.model.is_some()
-                && crate::services::row_slot_sync_block_reason(r).is_none()
+                && crate::services::row_slot_sync_block_reason(r)
+                    .await
+                    .is_none()
                 && crate::services::spec(key).is_none_or(|s| {
                     !s.required_fields.iter().any(|f| f == "token") || r.token_sealed.is_some()
                 })
-        });
-        !complete && observed.get(slot_name).and_then(|s| s.as_deref()) == Some("unconfigured")
-    }))
+            {
+                complete = true;
+                break;
+            }
+        }
+        if !complete && observed.get(&slot_name).and_then(|s| s.as_deref()) == Some("unconfigured")
+        {
+            return Ok(Some(slot_name));
+        }
+    }
+    Ok(None)
 }
 
 /// `retryIngestJob`.

@@ -5,10 +5,12 @@
 //! - [`select`]: the questions of the point, minus the disabled ones (F-17), the P2 questions that do not cover the
 //!   tool and the choice / score questions without a visible option (fixture `evaluateGates`; `skipped` says why).
 //! - The provider is resolved in its own short transaction (`providers::llm::resolve`, `Use::Gates`, the design
-//!   `of` the run reads); no transaction is open during the Laya call. Unbound → every asked question `skipped`
-//!   (allow), and so is a process without the provider keyring (T12: a runtime daemon started without
-//!   `PROVIDER_SECRET_KEYS` cannot open a key, so it runs no gate). A binding that cannot serve (409 `provider_deleted` / kind mismatch / `secret_unreadable`, 503 without
-//!   the keyring) is a Laya failure: the fail policy decides (`failed_closed` hands over). For R1 only, when Laya
+//!   `of` the run reads); no transaction is open during the Laya call. A process without the provider keyring
+//!   (T12: a runtime daemon started without `PROVIDER_SECRET_KEYS` cannot open a key, so it runs no gate) is
+//!   unbound → every asked question `skipped` (allow); a tenant with no `decision_model` row is the typed 503
+//!   `unconfigured` and propagates out of `evaluate` (never a silent allow). A binding that cannot serve (409
+//!   `provider_deleted` / kind mismatch / `secret_unreadable`, 503 without the keyring) is a Laya failure: the fail
+//!   policy decides (`failed_closed` hands over). For R1 only, when Laya
 //!   fails or has no usable answer and the tenant's `llm_small` is a chat format, that instruction model is asked
 //!   the same questions as a failover (the chat decision format in [`LayaClient`]) before the fail policy applies.
 //!   An R1 non-allow verdict is also contested by that instruction model: if it answers allow, the allow stands;
@@ -218,9 +220,9 @@ async fn provider(
         // T12: a process without the provider keyring (a runtime daemon started without PROVIDER_SECRET_KEYS) cannot
         // reach a keyed binding: no Laya here means no gate (unbound, fail open), never a fail-closed handover
         Err(ApiError::Unavailable(UNCONFIGURED, ..)) => Ok(None),
-        // BYO: a tenant with no decision_model row has no gates provider bound (unbound, every question skipped,
-        // allow) — the rowless state is not a gateway outage and must not fail closed on safety questions.
-        Err(ApiError::Unavailable("unconfigured", ..)) => Ok(None),
+        // BYO: a tenant with no decision_model row is the typed 503 `unconfigured`; it propagates out of
+        // `evaluate` instead of silently allowing every gate.
+        Err(e @ ApiError::Unavailable("unconfigured", ..)) => return Err(e),
         Err(ApiError::Conflict(code, _)) => Err(cannot_serve(code)),
         Err(ApiError::Unavailable(code, ..)) if code != "unavailable" => Err(cannot_serve(code)),
         Err(e) => return Err(e),
@@ -339,8 +341,9 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     } else {
         provider(st, input.tenant, input.job, input.of).await?
     };
-    // T12: an unbound point (no `gates` provider, or none reachable from this process) runs no gate and logs
-    // nothing; a bound provider that fails is a verdict (the fail policy decides).
+    // T12: an unbound point (a process with no provider keyring, or no questions asked) runs no gate and logs
+    // nothing; a tenant with no `decision_model` row is the typed 503 `unconfigured` (propagated above); a bound
+    // provider that fails is a verdict (the fail policy decides).
     let primary_bound = !matches!(&bound, Ok(None));
     let state = input.state.clone();
     let mut calls: Vec<CallUse> = Vec::new();
