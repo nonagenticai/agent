@@ -147,6 +147,47 @@ fn assert_designed_refund(d: &RuntimeDesign, of: &str) {
     );
 }
 
+/// A template procedure whose `success_criteria` are step names (`order_status@2`: `["order"]`) turns them into
+/// runtime checks (`steps.<name>.outcome eq "ok"`), and the design's checks — the value the orchestrator stores in
+/// `Plan.success_criteria` — are non-empty. Mutation: before step-name criteria parsed, the procedure ran with
+/// `success_criteria: []` while its non-empty `tool_requirements` suppressed the builtin fallback.
+#[tokio::test]
+async fn a_template_procedure_with_step_name_criteria_plans_its_success_check() {
+    use agent_api::runtime::conditions::CondOp;
+    let x = setup().await;
+    let d = load(&x, DesignOf::Draft).await;
+    let p = d
+        .procedures
+        .iter()
+        .find(|p| p.name == "order_status" && p.context_space.as_deref() == Some(S))
+        .expect("the template's order_status for S");
+    assert_eq!(p.label, "Order status");
+    assert_eq!(
+        p.success_criteria
+            .iter()
+            .map(|c| (c.id.as_str(), c.fact.as_str(), c.op, c.value.clone()))
+            .collect::<Vec<_>>(),
+        [(
+            "order",
+            "steps.order.outcome",
+            CondOp::Eq,
+            Some(json!("ok"))
+        )]
+    );
+    let checks = DesignProcedures.checks(&d, &request(S));
+    assert_eq!(checks.success_criteria, p.success_criteria);
+    assert_eq!(checks.success_criteria.len(), 1);
+    assert_eq!(checks.tool_requirements, ["order.read", "delivery.read"]);
+    let (procedure, phases) = DesignProcedures
+        .plan(&d, &request(S))
+        .expect("S has a plan");
+    assert_eq!(
+        procedure.map(|p| p.label()).as_deref(),
+        Some("order_status@2")
+    );
+    assert!(!phases.is_empty());
+}
+
 /// A PUBLISHED version in S plans its own steps and checks in Draft and, once released, in Live; a CANARY version
 /// in S (first by name) and a second PUBLISHED name (later by name) are not chosen. Mutation: `StaticProcedures`
 /// plans the builtin `order_status` for S, so without `DesignProcedures` the plan is never refund_fix.

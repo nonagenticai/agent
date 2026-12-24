@@ -5,6 +5,9 @@
 //! from the job's pinned template (B6a `compile_pinned(..).effective.job_content`), the same for prod and test. A
 //! context space's `area` names the department stream (`bus:customer:{area}`); its key's last segment is the space
 //! inside the area (`retail:order-support:returns` → `order-support.returns`).
+use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -218,8 +221,9 @@ pub fn base_steps(
 
 /// A base procedure row's `success_criteria`: a list of step names, each read as "that step's outcome is `ok`"
 /// (`steps.<name>.outcome eq "ok"`). An entry that is no step key (`^[a-z][a-z0-9_]{0,31}$`) is skipped — the older
-/// seed rows hold prose here, and their steps are not runnable anyway. [`TemplateProcedure::from_item`] warns about a
-/// skipped entry of a procedure that does run.
+/// legacy rows (bare step counts or prose steps) still hold prose here. The platform write path refuses such an entry
+/// on a procedure with typed runnable steps ([`crate::job_design::types::procedure_criteria_decode`]);
+/// [`TemplateProcedure::from_item`] warns once per procedure key about a skipped entry of a procedure that does run.
 pub fn base_criteria(fields: &Map<String, Value>) -> Vec<super::conditions::Condition> {
     let Some(xs) = fields.get("success_criteria").and_then(Value::as_array) else {
         return Vec::new();
@@ -234,6 +238,32 @@ pub fn base_criteria(fields: &Map<String, Value>) -> Vec<super::conditions::Cond
             value: Some(Value::String("ok".to_owned())),
         })
         .collect()
+}
+
+/// Procedure keys whose skipped success criteria already logged `procedure_criterion_skipped` in this process.
+/// `RuntimeDesign::load` parses the whole template twice per load and the design cache refreshes every 30 s, so
+/// logging on every parse flooded interaction + orchestrator (~5,200 WARN lines/hour). One WARN per key per process
+/// keeps a real data error visible without the flood.
+fn criterion_warnings() -> &'static Mutex<BTreeSet<String>> {
+    static WARNED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    WARNED.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// True the first time `key` is seen in this process, false afterwards.
+fn first_criterion_warning(key: &str) -> bool {
+    criterion_warnings()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key.to_owned())
+}
+
+/// Test hook: forget every warned procedure key (the dedupe is process-wide).
+#[cfg(test)]
+fn reset_criterion_warnings() {
+    criterion_warnings()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
 }
 
 /// A base procedure row's `tool_requirements` (`object.verb{variant}` strings; other entries are ignored).
@@ -263,8 +293,13 @@ impl TemplateProcedure {
             .get("success_criteria")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        if !step_defs.is_empty() && criteria.len() < listed {
-            tracing::warn!(procedure = key, "procedure_criterion_skipped");
+        if !step_defs.is_empty() && criteria.len() < listed && first_criterion_warning(key) {
+            tracing::warn!(
+                procedure = key,
+                listed,
+                kept = criteria.len(),
+                "procedure_criterion_skipped"
+            );
         }
         TemplateProcedure {
             name: name.to_owned(),
@@ -481,6 +516,70 @@ mod tests {
         let p = TemplateProcedure::from_item("order_status@1", &prose);
         assert_eq!(p.steps, 1);
         assert!(p.step_defs.is_empty());
+    }
+
+    /// The exact legacy prose arrays the three runnable `base_dept/customer_service` rows carry.
+    const PROSE_CRITERIA: [&[&str]; 3] = [
+        &[
+            "every complaint is recorded as a case",
+            "the person gets a reference and an expected response time",
+            "the complaint is described neutrally, without judging who is at fault",
+            "personal details are used only to handle the complaint",
+        ],
+        &[
+            "the colleague receives a summary, not a transcript to read",
+            "the person knows what happens next and when",
+            "no action is taken on the request after the handover",
+        ],
+        &[
+            "no personal data shared before level 2",
+            "one party record bound to the conversation",
+            "failed checks end in a handover offer, never a hint about the record",
+        ],
+    ];
+
+    #[test]
+    fn legacy_prose_criteria_are_dropped() {
+        for prose in PROSE_CRITERIA {
+            let f = obj(json!({"success_criteria": prose}));
+            assert!(base_criteria(&f).is_empty(), "{prose:?}");
+        }
+    }
+
+    #[test]
+    fn step_name_criteria_become_outcome_checks() {
+        let f = obj(json!({"success_criteria": ["complaint", "handover"]}));
+        let got = base_criteria(&f);
+        assert_eq!(got.len(), 2);
+        for (c, name) in got.iter().zip(["complaint", "handover"]) {
+            assert_eq!(c.id, name);
+            assert_eq!(c.fact, format!("steps.{name}.outcome"));
+            assert_eq!(c.op, super::super::conditions::CondOp::Eq);
+            assert_eq!(c.value, Some(json!("ok")));
+        }
+    }
+
+    #[test]
+    fn criterion_warning_is_emitted_once_per_procedure_key() {
+        reset_criterion_warnings();
+        let f = obj(json!({
+            "label": "Complaint intake",
+            "steps": [full_step(1, "complaint", "case.create", "W", false)],
+            "success_criteria": ["every complaint is recorded as a case"],
+        }));
+        let p = TemplateProcedure::from_item("complaint_intake@1", &f);
+        assert_eq!(p.step_defs.len(), 1);
+        assert!(p.success_criteria.is_empty(), "prose criteria are skipped");
+        // from_item consumed the one warning for this key; a second parse stays silent
+        assert!(!first_criterion_warning("complaint_intake@1"));
+        assert!(!first_criterion_warning("complaint_intake@1"));
+        // another key still warns once
+        assert!(first_criterion_warning("handover_to_person@1"));
+        assert!(!first_criterion_warning("handover_to_person@1"));
+        // the test reset makes the key warn again
+        reset_criterion_warnings();
+        assert!(first_criterion_warning("complaint_intake@1"));
+        reset_criterion_warnings();
     }
 
     #[test]

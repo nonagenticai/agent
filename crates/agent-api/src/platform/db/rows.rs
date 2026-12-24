@@ -187,6 +187,19 @@ pub async fn write_revision(
             errors_json(std::slice::from_ref(&e)),
         ));
     }
+    // a runnable procedure's criteria must name its steps; a criterion the runtime drops leaves it unchecked
+    if kind == Kind::Procedure
+        && op != Op::Tombstone
+        && let Err(detail) = crate::job_design::types::procedure_criteria_decode(&fields)
+    {
+        let message = format!("The {kind} row {key} is not valid: {detail}");
+        let e = FieldError::new("invalid_value", Some("success_criteria"), detail);
+        return Err(unprocessable(
+            "invalid_row",
+            message,
+            errors_json(std::slice::from_ref(&e)),
+        ));
+    }
     // D107 (KH T3): a pack reference names a kind its layer, an ancestor or an extended archetype declares
     if kind == Kind::KnowledgePack && op != Op::Tombstone {
         crate::knowledge::packs::template::check_declared(&mut *conn, &layer, key).await?;

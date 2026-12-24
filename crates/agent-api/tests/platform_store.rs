@@ -651,6 +651,124 @@ async fn kind_not_allowed_in_layer_422() {
     );
 }
 
+/// A typed runnable `procedure` row's `success_criteria` must name its steps: prose entries the runtime's
+/// `base_criteria` would drop are refused `422 invalid_row` naming the `success_criteria` field, while step-name
+/// criteria and legacy bare-count prose rows are accepted. Mutation: before this check the prose criteria were
+/// stored and the runtime ran the procedure with `success_criteria: []`.
+#[tokio::test]
+async fn typed_procedure_criteria_must_name_its_steps() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let layer = job_layer(&e.owner, "t7_criteria", None).await;
+    let step = |n: u32, name: &str, op: &str, effect: &str| {
+        json!({
+            "step_number": n, "phase": n - 1, "name": name, "operation": op, "variant": null,
+            "modality": if effect == "R" { "observe" } else { "request" }, "side_effect": effect,
+            "identity_level": "2", "confirm_back": false, "gate": false, "args": {},
+            "preconditions": [], "postconditions": [], "performed_by": null, "max_per_case": null,
+        })
+    };
+    let steps = json!([
+        step(1, "complaint", "case.create", "W"),
+        step(2, "handover", "case.create", "W"),
+    ]);
+    let prose = json!([
+        "every complaint is recorded as a case",
+        "the person gets a reference and an expected response time",
+        "the complaint is described neutrally, without judging who is at fault",
+        "personal details are used only to handle the complaint",
+    ]);
+
+    let bad = write(
+        db,
+        &layer,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Add,
+        json!({
+            "label": "Complaint intake",
+            "context_space": "customer_service:complaints:complaint_intake",
+            "steps": steps.clone(),
+            "success_criteria": prose.clone(),
+            "tool_requirements": ["case.create{complaint}", "case.create{handover}"],
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&bad, Err(e) if e.code() == "invalid_row"),
+        "{bad:?}"
+    );
+    assert_eq!(extra(bad)["errors"][0]["field"], "success_criteria");
+    assert!(
+        extra(bad)["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("every complaint"),
+        "{bad:?}"
+    );
+
+    // a patch carrying the same typed steps and prose criteria is refused the same way
+    let bad_patch = write(
+        db,
+        &layer,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Patch,
+        json!({"steps": steps.clone(), "success_criteria": prose}),
+    )
+    .await;
+    assert!(
+        matches!(&bad_patch, Err(e) if e.code() == "invalid_row"),
+        "{bad_patch:?}"
+    );
+    assert_eq!(extra(bad_patch)["errors"][0]["field"], "success_criteria");
+
+    // valid step names succeed on add and patch
+    let ok = write(
+        db,
+        &layer,
+        Kind::Procedure,
+        "complaint_intake@2",
+        Op::Add,
+        json!({
+            "label": "Complaint intake",
+            "context_space": "customer_service:complaints:complaint_intake",
+            "steps": steps,
+            "success_criteria": ["complaint", "handover"],
+            "tool_requirements": ["case.create{complaint}", "case.create{handover}"],
+        }),
+    )
+    .await
+    .expect("step-name criteria are accepted");
+    assert_eq!(ok.key, "complaint_intake@2");
+    write(
+        db,
+        &layer,
+        Kind::Procedure,
+        "complaint_intake@2",
+        Op::Patch,
+        json!({"success_criteria": ["complaint"]}),
+    )
+    .await
+    .expect("a valid criteria patch is accepted");
+
+    // a legacy bare-count row keeps its prose criteria untouched
+    write(
+        db,
+        &layer,
+        Kind::Procedure,
+        "legacy_complaint@1",
+        Op::Add,
+        json!({
+            "label": "Legacy complaint",
+            "steps": 5,
+            "success_criteria": ["every complaint is recorded as a case"],
+        }),
+    )
+    .await
+    .expect("a legacy bare-count row keeps prose criteria");
+}
+
 #[tokio::test]
 async fn one_audit_row_per_write() {
     let e = common::env_bare().await;
