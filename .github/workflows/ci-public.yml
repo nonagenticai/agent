@@ -379,6 +379,12 @@ jobs:
       - name: svelte-check
         run: npm run ci:verify
 
+      # Poppy-kit validator redaction regression test (Node's built-in runner, type-stripping on
+      # Node 26). Lives under crates/, so run it from the repo root rather than the default web/.
+      - name: poppy-kit redact test
+        working-directory: .
+        run: node --test crates/agent-api/tests/poppy-kit/validate/redact.test.ts
+
       # Production dependencies only — dev-chain advisories are Dependabot's job.
       - name: audit (production dependencies)
         run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org/
