@@ -3385,6 +3385,36 @@ async fn slot_sync_skips_platform_internal_destination_without_outbox_row() {
 }
 
 #[tokio::test]
+async fn slot_sync_skips_hostname_resolving_non_public_without_outbox_row() {
+    let (e, tenant, admin, _observer) = world().await;
+    agent_api::services::policy::allow_test_host_resolution(
+        "resolved-private.example",
+        &["10.0.0.5"
+            .parse::<std::net::IpAddr>()
+            .expect("private address")],
+    );
+    let body = json!({
+        "destination_url": "https://resolved-private.example/v1",
+        "model": "e-1",
+        "token": "embed-secret"
+    });
+    let (s, b) = call(&e, "PUT", "/api/services/embedding", &admin, body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 0,
+        "a hostname resolving to a private address must not queue a strata slot push"
+    );
+}
+
+#[tokio::test]
 async fn slot_sync_skip_to_platform_internal_cancels_stale_public_push_and_queues_removal() {
     let (e, tenant, admin, _observer) = world().await;
     let (s, b) = call(
@@ -3602,7 +3632,7 @@ async fn slot_sync_skips_ipv6_ula_literal_destinations_and_reconcile_expects_def
         .unwrap();
     drop(conn);
     for (slot, row) in [(Slot::Embed, &embed), (Slot::Chat, &chat)] {
-        let expected = slots::expected_cap(slot, Some(row));
+        let expected = slots::expected_cap(slot, Some(row)).await;
         assert_eq!(expected, json!({"source": "default"}), "{slot:?}");
         assert_eq!(
             slots::remote_fpr(Some(&expected)),
@@ -3678,11 +3708,11 @@ async fn non_openai_chat_format_slot_is_not_synced_as_openai() {
             .unwrap();
         drop(conn);
         assert_eq!(
-            slots::expected_cap(Slot::Chat, Some(&row)),
+            slots::expected_cap(Slot::Chat, Some(&row)).await,
             json!({"source": "default"}),
             "{format} expected_cap"
         );
-        let view = slots::slot_json(Slot::Chat, Some(&row), None, None);
+        let view = slots::slot_json(Slot::Chat, Some(&row), None, None).await;
         assert_eq!(view["configured"], false, "{format}: {view}");
         assert_eq!(view["source"], "default", "{format}: {view}");
 

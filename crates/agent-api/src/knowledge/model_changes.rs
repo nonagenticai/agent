@@ -416,11 +416,11 @@ struct Binding {
 
 /// The slot service row's binding fields when it can be pushed to strata: a configured slot service with a
 /// destination and model whose slot sync is not blocked (public host, and chat only in the `openai_chat` format).
-fn binding_fields(r: &services::EndpointRow) -> Option<(Slot, &str, &str)> {
+async fn binding_fields(r: &services::EndpointRow) -> Option<(Slot, &str, &str)> {
     let slot = Slot::for_service(&r.service)?;
     let base_url = r.destination_url.as_deref()?;
     let model = r.model.as_deref()?;
-    if services::row_slot_sync_block_reason(r).is_some() {
+    if services::row_slot_sync_block_reason(r).await.is_some() {
         return None;
     }
     Some((slot, base_url, model))
@@ -431,7 +431,7 @@ async fn bindings(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResul
     let rows = services::rows(&mut *c, tenant).await?;
     let mut out = Vec::new();
     for r in rows {
-        let Some((slot, base_url, model)) = binding_fields(&r) else {
+        let Some((slot, base_url, model)) = binding_fields(&r).await else {
             continue;
         };
         let kind = crate::providers::slots::kind_for_slot(slot, r.provider.as_deref()).to_string();
@@ -1426,15 +1426,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bindings_skip_platform_internal_destinations() {
+    #[tokio::test]
+    async fn bindings_skip_platform_internal_destinations() {
         for (service, url) in [
             ("embedding", "https://api.nonagentic.ai/inference-router"),
             ("reranker", "https://cache.local/v1"),
             ("llm_medium", "https://10.0.0.5/v1"),
         ] {
+            let r = endpoint(service, Some(url), Some("m"));
             assert!(
-                binding_fields(&endpoint(service, Some(url), Some("m"))).is_none(),
+                binding_fields(&r).await.is_none(),
                 "{service} at {url} must not be bound in strata"
             );
         }
@@ -1443,29 +1444,17 @@ mod tests {
             Some("https://provider.example/v1"),
             Some("e-1"),
         );
-        let (slot, base_url, model) = binding_fields(&public).unwrap();
+        let (slot, base_url, model) = binding_fields(&public).await.unwrap();
         assert_eq!(slot, Slot::Embed);
         assert_eq!((base_url, model), ("https://provider.example/v1", "e-1"));
-        assert!(
-            binding_fields(&endpoint(
-                "docling",
-                Some("https://provider.example/v1"),
-                Some("m")
-            ))
-            .is_none()
-        );
-        assert!(
-            binding_fields(&endpoint(
-                "embedding",
-                Some("https://provider.example/v1"),
-                None
-            ))
-            .is_none()
-        );
+        let docling = endpoint("docling", Some("https://provider.example/v1"), Some("m"));
+        assert!(binding_fields(&docling).await.is_none());
+        let no_model = endpoint("embedding", Some("https://provider.example/v1"), None);
+        assert!(binding_fields(&no_model).await.is_none());
     }
 
-    #[test]
-    fn bindings_skip_unsupported_chat_formats() {
+    #[tokio::test]
+    async fn bindings_skip_unsupported_chat_formats() {
         for format in [
             "anthropic_messages",
             "google_generate_content",
@@ -1474,12 +1463,12 @@ mod tests {
             let mut r = endpoint("llm_medium", Some("https://provider.example/v1"), Some("m"));
             r.api_format = Some(format.into());
             assert!(
-                binding_fields(&r).is_none(),
+                binding_fields(&r).await.is_none(),
                 "llm_medium ({format}) must not be bound as strata chat"
             );
         }
         let ok = endpoint("llm_medium", Some("https://provider.example/v1"), Some("m"));
-        let (slot, base_url, model) = binding_fields(&ok).unwrap();
+        let (slot, base_url, model) = binding_fields(&ok).await.unwrap();
         assert_eq!(slot, Slot::Chat);
         assert_eq!((base_url, model), ("https://provider.example/v1", "m"));
     }

@@ -69,7 +69,7 @@ async fn drift_of(
     let mut out = Vec::new();
     for slot in Slot::of(service) {
         let row = rows.iter().find(|r| r.service == slot.service_key());
-        let expected = slots::expected_cap(slot, row);
+        let expected = slots::expected_cap(slot, row).await;
         let ours = slots::remote_fpr(Some(&expected));
         let remote = slots::remote_fpr(view.get(slot.as_str()));
         if ours == remote {
