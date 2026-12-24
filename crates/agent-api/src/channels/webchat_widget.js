@@ -1979,6 +1979,27 @@
     return t("errGeneric");
   }
 
+  /* The HTTP status the JSON route answered for a public error code. An SSE `error` frame carries only the code,
+     so map it back to keep transient(), the pending message id and messageFor() identical to the JSON path. */
+  function errorFrameStatus(code) {
+    if (code === "unavailable" || code === "not_available") return 503;
+    if (code === "rate_limited") return 429;
+    if (code === "timeout") return 504;
+    if (
+      code === "session_invalid" ||
+      code === "widget_unknown" ||
+      code === "assertion_invalid" ||
+      code === "assertion_replayed"
+    )
+      return 401;
+    if (code === "session_blocked" || code === "origin_not_allowed" || code === "invalid_token") return 403;
+    if (code === "not_found") return 404;
+    if (code === "attachment_quota" || code === "too_large") return 413;
+    if (code === "invalid_attachments" || code === "too_many_attachments") return 422;
+    /* an unmapped core refusal was a 502 `upstream_error` on the JSON path; keep it retryable */
+    return 502;
+  }
+
   /* Parse one SSE block ("event: x\ndata: y"); returns {event, data} or null for comments / empty blocks. */
   function parseBlock(block) {
     var ev = "message";
@@ -2730,7 +2751,7 @@
           scrollDown();
         });
         if (outcome.error) {
-          failure = { code: outcome.error, status: 200 };
+          failure = { code: outcome.error, status: errorFrameStatus(outcome.error) };
         } else {
           handled = true;
           if (outcome.conversationId && outcome.token) {
@@ -2891,7 +2912,7 @@
             scrollDown();
           });
           if (outcome.error) {
-            failure = { code: outcome.error, status: 200 };
+            failure = { code: outcome.error, status: errorFrameStatus(outcome.error) };
           } else {
             handled = true;
             if (outcome.conversationId && outcome.token) {
@@ -2918,6 +2939,8 @@
           state.surfaces = {};
           render();
         }
+        /* the error frame's retry_after_s hint is applied on failure too, as in send() */
+        if (retryHintMs !== null) applyRetryHintMs(retryHintMs);
         return;
       }
       if (answerText)
