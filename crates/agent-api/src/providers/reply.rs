@@ -59,19 +59,33 @@ const PLANNING_MARKERS: &[&str] = &[
     "in the language they",
 ];
 
+fn starts_with_opener(lower: &str) -> bool {
+    PRELUDE_OPENERS.iter().any(|o| lower.starts_with(o))
+}
+
 fn opens_as_planning(paragraph: &str) -> bool {
     let lower = paragraph.trim_start().to_ascii_lowercase();
-    PRELUDE_OPENERS.iter().any(|o| lower.starts_with(o))
-        && PLANNING_MARKERS.iter().any(|m| lower.contains(m))
+    starts_with_opener(&lower) && PLANNING_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Drops leading planning paragraphs while a later paragraph (the answer) follows; a reply with no later
-/// paragraph is left alone for [`clean_reply`] to refuse as planning-only.
+/// paragraph is left alone for [`clean_reply`] to refuse as planning-only. A leading paragraph that only opens
+/// like planning (`The user is asking…`) is dropped too when the very next paragraph is planning text: the trace
+/// continues across the break (`The user is asking X.\n\nI should respond Y.`). A marker in the next paragraph
+/// of an otherwise ordinary reply never makes that reply planning text.
 fn strip_planning_prelude(text: &str) -> &str {
     let mut rest = text.trim_start();
     while let Some(split) = rest.find("\n\n") {
         let more = rest[split + 2..].trim_start();
-        if more.is_empty() || !opens_as_planning(&rest[..split]) {
+        if more.is_empty() {
+            break;
+        }
+        let paragraph = &rest[..split];
+        let next = more.split("\n\n").next().unwrap_or(more);
+        let lower = paragraph.trim_start().to_ascii_lowercase();
+        let planning =
+            opens_as_planning(paragraph) || (starts_with_opener(&lower) && opens_as_planning(next));
+        if !planning {
             break;
         }
         rest = more;
@@ -88,7 +102,8 @@ fn strip_planning_prelude(text: &str) -> &str {
 ///   whole paragraph, ends a statement, or is longer than a short answer starter (so a reply that merely shares
 ///   the trace's opening characters is never cut);
 /// - leading planning paragraphs (`The user is asking… I should…`) before the answer are dropped; a reply that
-///   is only planning text is `Err("reasoning_only")`;
+///   is only planning text is `Err("reasoning_only")` (the refusal reads the first paragraph only, so a planning
+///   marker in a later paragraph never refuses a genuine reply);
 /// - `Err("empty")` when nothing is left.
 pub fn clean_reply(content: &str, reasoning: Option<&str>) -> Result<String, &'static str> {
     let had_think = content.trim_start().starts_with("<think>");
@@ -129,7 +144,8 @@ pub fn clean_reply(content: &str, reasoning: Option<&str>) -> Result<String, &'s
             "empty"
         });
     }
-    if opens_as_planning(text) {
+    let first = text.split("\n\n").next().unwrap_or(text).trim();
+    if opens_as_planning(first) {
         return Err("reasoning_only");
     }
     Ok(text.to_owned())
@@ -265,6 +281,15 @@ there: what's the problem in your team's work that made you look for help in the
         // a multi-paragraph staff reply that opens with what the user said is kept whole
         let relay = "The user said the parcel never arrived.\n\nI've opened a replacement order; it ships tomorrow.";
         assert_eq!(clean_reply(relay, None).unwrap(), relay);
+        // a marker in a later paragraph of a staff reply never turns the first paragraph into planning text
+        for reply in [
+            "The user said the parcel never arrived.\n\nI need to check with the courier before I confirm.",
+            "The user said they were overcharged.\n\nI should refund the duplicate charge once verified.",
+            "The user wants to cancel.\n\nI should call them back tomorrow.",
+            "You can return an item within 30 days.\n\nThe user is asking about refunds. I should respond with the policy.",
+        ] {
+            assert_eq!(clean_reply(reply, None).unwrap(), reply, "{reply}");
+        }
         // planning paragraphs are still dropped and a planning-only reply is refused
         assert_eq!(
             clean_reply(
@@ -276,6 +301,17 @@ there: what's the problem in your team's work that made you look for help in the
         assert_eq!(
             clean_reply(
                 "The user is asking about refunds. I need to respond with the returns policy.\n\n\
+                 You can return an item within 30 days.",
+                None
+            )
+            .unwrap(),
+            "You can return an item within 30 days."
+        );
+        // a trace split across two paragraphs still strips both before the answer
+        assert_eq!(
+            clean_reply(
+                "The user is asking about refunds.\n\n\
+                 I should respond with the returns policy.\n\n\
                  You can return an item within 30 days.",
                 None
             )
