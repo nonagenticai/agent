@@ -6,10 +6,10 @@
 //! keep their legacy `<tenant>:llm_key:<id>` or `<tenant>:slot_key:<id>` scope).
 //!
 //! `catalogue.json` and `destination-policy.json` are embedded as the byte-pinned contract. The
-//! services API validates against the catalogue, probes through [`policy`], and answers the contract's
-//! `{code, message, fields?}` error shape. Model services have no platform fallback: a missing row is
-//! the typed `unconfigured` (503 on invocation). Strata services fall back to the deployment's
-//! standard dependency when the tenant has no override row.
+//! services API validates against the catalogue, probes through [`policy`], and answers RFC 9457
+//! `application/problem+json` (`type` = code, `detail` = message, `errors` = field errors). Model
+//! services have no platform fallback: a missing row is the typed `unconfigured` (503 on invocation).
+//! Strata services fall back to the deployment's standard dependency when the tenant has no override row.
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
