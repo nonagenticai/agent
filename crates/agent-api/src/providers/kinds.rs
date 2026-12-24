@@ -1,7 +1,7 @@
 //! The provider-slot manifest (plan B3 T4, interim for W5 A1): the six rag/ingest slots, which service holds each,
 //! what the UI shows for it, which provider kinds a tenant may pick, and how a UI kind maps to the strata `dialect`.
-//! Mirrored from `web/src/lib/fixtures/tenant.ts` `SLOT_DEFS` / `SLOT_ORDER`, `web/src/lib/api/types/tenant.ts`
-//! `GPU_PROVIDER_KINDS` and `web/src/lib/api/areas/readiness.ts` `SLOT_USE` (the required slots).
+//! Mirrored from the tenant-services catalogue and `web/src/lib/api/areas/readiness.ts` `SLOT_USE` (the required
+//! slots).
 //!
 //! Dialects are what strata implements (strata_rag `7c2f1ad` `providers::Capability::implemented_dialect`: embed and
 //! chat `openai`, rerank `cohere`; strata_ingest `ce9590e` `config::DIALECTS`: ocr `mistral`, vision and transcribe
@@ -143,7 +143,7 @@ impl Slot {
         }
     }
 
-    /// The deployment default model for this slot (fixture `kindModels(..)[0]`), shown when strata does not say.
+    /// The deployment default model for this slot, shown when strata does not say.
     pub fn deployment_model(self) -> &'static str {
         match self {
             Slot::Embed => "BAAI/bge-m3",

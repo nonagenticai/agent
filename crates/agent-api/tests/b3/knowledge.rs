@@ -1560,10 +1560,7 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
         "{em}"
     );
     assert_eq!(em["base_url"], "https://api.example.com/v1");
-    assert_eq!(
-        (em["version"].as_i64(), em["internal"].as_bool()),
-        (Some(1), Some(false))
-    );
+    assert_eq!(em["version"].as_i64(), Some(1));
     assert_eq!(em["dimensions"], 1536);
     let rr = &b["reranker"];
     assert_eq!(
@@ -1603,14 +1600,12 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
             rr["configured"].as_bool(),
             rr["model"].as_str(),
             rr["platform"].as_bool(),
-            rr["internal"].as_bool(),
             rr["version"].as_i64()
         ),
         (
             Some(true),
             Some("BAAI/bge-reranker-v2-m3"),
             Some(true),
-            Some(false),
             Some(0)
         ),
         "{rr}"
@@ -1622,8 +1617,7 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
         ),
         (Some("text-embedding-3-small"), Some(false))
     );
-    // D70 no longer switches the model card to an internal mlx_api model: platform_owned keeps the same
-    // tenant-slot / platform-default reading (no internal provider fallback).
+    // platform_owned keeps the same tenant-slot / platform-default reading (no platform provider fallback).
     sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
         .bind(w.tenant)
         .execute(&w.e.owner)
@@ -1635,13 +1629,8 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
         (
             b["embedding"]["model"].as_str(),
             b["embedding"]["kind"].as_str(),
-            b["embedding"]["internal"].as_bool(),
         ),
-        (
-            Some("text-embedding-3-small"),
-            Some("openai_compatible"),
-            Some(false)
-        ),
+        (Some("text-embedding-3-small"), Some("openai_compatible")),
         "{}",
         b["embedding"]
     );
@@ -1649,9 +1638,8 @@ async fn models_card_reads_working_embed_rerank_with_dims() {
         (
             b["reranker"]["model"].as_str(),
             b["reranker"]["platform"].as_bool(),
-            b["reranker"]["internal"].as_bool(),
         ),
-        (Some("BAAI/bge-reranker-v2-m3"), Some(true), Some(false)),
+        (Some("BAAI/bge-reranker-v2-m3"), Some(true)),
         "{}",
         b["reranker"]
     );

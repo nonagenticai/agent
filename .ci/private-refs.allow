@@ -26,9 +26,7 @@ crates/agent-api/src/interaction/webhook.rs:100\.                    # fixtures 
 # ── identifiers named `internal` ────────────────────────────────────────────────────────────
 crates/agent-api/src/interaction/mod.rs:\.internal                   # struct field `internal`, not a hostname
 crates/agent-api/src/providers/llm.rs:ctx\.internal                  # struct field access, not a hostname
-web/src/lib/api/types/tenant.ts:\.internal                           # TS property `GpuProviderKind.internal`
 web/src/lib/connectors/ops.ts:\.internal                             # client-side private-host rule, not a reference
-web/src/routes/admin/knowledge/stores/ModelCard.svelte:\.internal    # TS property `embedding.internal`
 
 # ── test fixtures asserting a private target is refused ─────────────────────────────────────
 crates/agent-api/src/channels/webchat.rs:100\.(70\.1\.2|64\.0\.1|127\.255\.254)  # client_ip/trusted_proxy tests: the CGNAT trusted-proxy branch must name CGNAT peers

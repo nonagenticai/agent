@@ -14,7 +14,7 @@ import type {
 
 export type RetrievalApi = {
 	/** `GET /api/knowledge/models` — the embedding and rerank models strata_rag searches with: this tenant's slot
-	 *  bindings (D70; mlx_api for the internal tenant), never platform-fixed. */
+	 *  bindings (Services), or the platform default when unbound. */
 	retrievalModels(): Promise<RetrievalModels>;
 	/** `GET /api/knowledge/eval/questions` → strata_rag `GET /api/eval/questions`: all (at most 200), oldest first,
 	 *  one page (`next: null`). */

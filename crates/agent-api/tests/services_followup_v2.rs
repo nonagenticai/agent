@@ -397,6 +397,41 @@ async fn draft_probe_uses_standard_dependency_token() {
         Some(token.as_str()),
         "the probe carries the standard-dependency token"
     );
+
+    // A stored tenant override with no draft destination/token keeps `source: tenant` and probes the
+    // stored tenant URL with its own token.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/strata_rag",
+        &admin,
+        json!({"destination_url": fake.rag_url, "token": "tenant-probe-token"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    let before = fake.rag_requests().len();
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/strata_rag/test",
+        &admin,
+        json!({"api_format": "native"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["state"], "reachable", "{b}");
+    let reqs = fake.rag_requests();
+    let health = reqs[before..]
+        .iter()
+        .find(|r| r.path == "/health")
+        .unwrap_or_else(|| panic!("the stored tenant URL was probed: {reqs:?}"));
+    assert_eq!(
+        health.token.as_deref(),
+        Some("tenant-probe-token"),
+        "the probe carries the stored tenant token"
+    );
 }
 
 /// @verify=TSA2.4.2
