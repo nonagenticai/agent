@@ -308,7 +308,7 @@ pub async fn plane_in<'a>(
                 None,
             ));
         };
-        let (client, _url, _reason) =
+        let (client, checked_url, _reason) =
             match crate::services::policy::pinned_client(&dest, crate::upstream::DEFAULT_TIMEOUT)
                 .await
             {
@@ -325,7 +325,9 @@ pub async fn plane_in<'a>(
                 }
             };
         (
-            dest,
+            // The canonical URL the policy admitted (and pinned DNS for), never the raw stored string;
+            // trim the root trailing slash Url::to_string adds so base_url() matches the stored form.
+            checked_url.as_str().trim_end_matches('/').to_string(),
             PlaneToken::Override(std::sync::Arc::from(t)),
             None,
             Some(client),

@@ -796,6 +796,19 @@ pub enum AgentRoleKey {
     Assistant,
 }
 
+impl AgentRoleKey {
+    /// Parse the snake_case wire key (`qualifier`, `post_gate`, …), None for an unknown one.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "qualifier" => Self::Qualifier,
+            "procedure" => Self::Procedure,
+            "post_gate" => Self::PostGate,
+            "assistant" => Self::Assistant,
+            _ => return None,
+        })
+    }
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -996,6 +1009,22 @@ mod tests {
         assert_eq!(r.description, Some(Some("x".into())));
         assert_eq!(r.hidden, Some(true));
         assert!(serde_json::from_value::<GateOptionRefinement>(json!({"lable": "x"})).is_err());
+    }
+
+    #[test]
+    fn agent_role_key_parse_matches_the_wire_names() {
+        for key in [
+            AgentRoleKey::Qualifier,
+            AgentRoleKey::Procedure,
+            AgentRoleKey::PostGate,
+            AgentRoleKey::Assistant,
+        ] {
+            let wire = serde_json::to_value(key).unwrap();
+            let wire = wire.as_str().unwrap();
+            assert_eq!(AgentRoleKey::parse(wire), Some(key), "{wire}");
+        }
+        assert_eq!(AgentRoleKey::parse("post-gate"), None);
+        assert_eq!(AgentRoleKey::parse(""), None);
     }
 
     #[test]

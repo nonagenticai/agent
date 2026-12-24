@@ -145,11 +145,38 @@ export function redactBody(body: string): string {
             // Not JSON after all.
         }
     }
-    if (/^[A-Za-z0-9_.~%+-]+=[^\s]*(&[A-Za-z0-9_.~%+-]+=[^\s]*)*$/.test(trimmed)) {
+    if (isFormBody(trimmed)) {
         return redactText(redactForm(trimmed));
     }
     if (/<[a-zA-Z!]/.test(body)) return redactText(redactHtml(body));
     return redactText(body);
+}
+
+// A form body starts with a parameter name (`[A-Za-z0-9_.~%+-]+`) and `=`, then has no whitespace; any
+// further `&name=` pairs and values are covered by that rule. Checked with a single linear pass — the
+// previous regex repeated an overlapping `[^\s]*` group, which backtracked exponentially on long
+// `&`/`=` input (js/redos).
+function isFormBody(text: string): boolean {
+    const eq = text.indexOf("=");
+    if (eq <= 0) return false;
+    for (let i = 0; i < eq; i += 1) {
+        const c = text.charCodeAt(i);
+        const nameChar =
+            (c >= 48 && c <= 57) || // 0-9
+            (c >= 65 && c <= 90) || // A-Z
+            (c >= 97 && c <= 122) || // a-z
+            c === 46 || // .
+            c === 95 || // _
+            c === 126 || // ~
+            c === 37 || // %
+            c === 43 || // +
+            c === 45; // -
+        if (!nameChar) return false;
+    }
+    for (let i = eq + 1; i < text.length; i += 1) {
+        if (/\s/.test(text[i])) return false;
+    }
+    return true;
 }
 
 function redactForm(form: string): string {
