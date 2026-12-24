@@ -346,7 +346,7 @@ pub async fn new_job(e: &TestEnv) -> ContractJob {
 /// a probe closed on its safety questions.
 pub async fn disable_gates(e: &TestEnv, f: &ContractJob, tok: &str) {
     let (s, b) = send(
-        e,
+        &e.app,
         get(&format!("/api/jobs/{}/gates", f.job.job_key), Some(tok)),
     )
     .await;
