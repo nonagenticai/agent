@@ -68,7 +68,7 @@
 //! uuids), tried first; every other tenant's voice turn uses its job's own `asr` + `tts` providers (B3 T4d,
 //! crate::voice::ProviderSpeech), else 503 `unconfigured`. `VOICE_PROVIDER_KIND` `w2v` (default) or `openai_compatible`; `VOICE_ASR_MODEL` (default
 //! `whisper-1`) and `VOICE_TTS_MODEL` (default `tts-1`, both openai_compatible only); `VOICE_TTS_VOICE` (default
-//! `af_heart` for w2v, `alloy` for openai_compatible); `VOICE_TIMEOUT_S` (default 60, at least 1). A malformed kind,
+//! `af_heart` for w2v, `alloy` for openai_compatible); `VOICE_TIMEOUT_S` (default 330, at least 1). A malformed kind,
 //! URL, timeout or tenant uuid fails the boot by name.
 //!
 //! Async interactions with signed webhook callbacks (crate::interaction::webhook, [`InteractionWebhookConfig`]) are on
@@ -659,7 +659,7 @@ pub struct VoiceConfig {
     pub tts_model: String,
     /// `VOICE_TTS_VOICE` (default `af_heart` for w2v, `alloy` for openai_compatible): the voice when a turn names none.
     pub tts_voice: String,
-    /// `VOICE_TIMEOUT_S` (default 60): the bound on one whole upstream call.
+    /// `VOICE_TIMEOUT_S` (default 330): the bound on one whole upstream call.
     pub timeout_s: u64,
     /// `VOICE_PLATFORM_TENANTS`: the only tenants this gateway serves.
     pub platform_tenants: Vec<uuid::Uuid>,
@@ -1567,7 +1567,7 @@ fn uuid_list(trimmed: &impl Fn(&str) -> Option<String>, k: &str) -> Result<Vec<u
 fn voice_from(
     trimmed: &impl Fn(&str) -> Option<String>,
 ) -> Result<(Option<VoiceConfig>, Vec<&'static str>)> {
-    let timeout_s: u64 = number(trimmed, "VOICE_TIMEOUT_S", 60)?;
+    let timeout_s: u64 = number(trimmed, "VOICE_TIMEOUT_S", 330)?;
     if timeout_s < 1 {
         anyhow::bail!("VOICE_TIMEOUT_S must be at least 1");
     }
@@ -2726,7 +2726,7 @@ mod tests {
         assert_eq!(v.asr_url, "http://asr.test");
         assert_eq!(v.tts_url, "https://tts.test");
         assert_eq!(v.tts_voice, "af_heart");
-        assert_eq!(v.timeout_s, 60);
+        assert_eq!(v.timeout_s, 330);
         assert_eq!(v.kind, SpeechProviderKind::W2v);
         assert!(v.platform_tenants.is_empty());
         assert!(c.voice_missing.is_empty());
