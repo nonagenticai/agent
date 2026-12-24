@@ -304,3 +304,36 @@ async fn home_attention_emits_documented_kinds_from_live_state() {
         assert!(kinds.contains(k), "missing {k} in {kinds:?}: {b}");
     }
 }
+
+/// @verify=TSAF.2.2: BYO has no platform-owned exemption: a platform-owned tenant sees its
+/// incomplete-service blocking items.
+#[tokio::test]
+async fn platform_owned_tenant_sees_incomplete_service_items() {
+    let e = common::env().await;
+    let t = tenant(&e).await;
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    // an incomplete llm_small row: endpoint and model stored, required token missing
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, updated_by) \
+         VALUES ($1, 'llm_small', $2, 'acme', 'openai_chat', 'https://llm.example/v1', 'm', 'test')",
+    )
+    .bind(t)
+    .bind(Uuid::new_v4())
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    let b = home(&e).await;
+    let item = b["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "llm_service")
+        .unwrap_or_else(|| panic!("no llm_service item for a platform-owned tenant: {b}"));
+    assert_eq!(item["id"], "llm_service:qualify_key");
+    assert_eq!(item["severity"], "blocking");
+}

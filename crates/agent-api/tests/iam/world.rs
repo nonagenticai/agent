@@ -712,7 +712,37 @@ impl World {
             template,
         };
         w.prepare(&w.f).await;
+        w.disable_gates(&w.f).await;
         w
+    }
+
+    /// Disable every effective gate question of `f`'s job (owner-pool fixture rows): the IAM world runs with
+    /// no `decision_model` service, and the gate evaluator now answers the typed 503 `unconfigured` (never a
+    /// silent allow), which would fail the request/reply gates closed; the IAM tests do not exercise gates.
+    async fn disable_gates(&self, f: &ContractJob) {
+        let (s, b) = self.call(f, "GET", "gates", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let keys: Vec<String> = b["questions"]
+            .as_array()
+            .expect("JobGates.questions")
+            .iter()
+            .filter_map(|q| q["key"].as_str().map(str::to_owned))
+            .collect();
+        assert!(!keys.is_empty(), "the test template has gate questions");
+        for key in keys {
+            sqlx::query(
+                "INSERT INTO job_gate_question_setting (tenant_id, job_id, gate, enabled, updated_by) \
+                 VALUES ($1, $2, $3, false, 'test') \
+                 ON CONFLICT (tenant_id, job_id, gate) DO UPDATE \
+                    SET enabled = false, updated_at = clock_timestamp()",
+            )
+            .bind(f.tenant)
+            .bind(f.job.job_id)
+            .bind(key.as_str())
+            .execute(&self.e.owner)
+            .await
+            .unwrap();
+        }
     }
 
     // -- requests ----------------------------------------------------------------------------------------------------------------
@@ -786,6 +816,7 @@ impl World {
             .unwrap();
         let f = design_contract::contract_job(self.f.tenant, id, &key);
         self.prepare(&f).await;
+        self.disable_gates(&f).await;
         self.wire(&f, "test").await;
         f
     }

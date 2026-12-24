@@ -63,6 +63,9 @@ async fn setup(name: &str) -> Fx {
     )
     .await;
     let tok = design_contract::release_manager(&e, &f).await;
+    // the probe fixtures do not exercise gates: a tenant with no decision_model row is now the typed 503
+    // `unconfigured` at a gate point (P3), so turn the template's library questions off rather than fail closed.
+    crate::b4::support::disable_gates(&e, &f, &tok).await;
     let body =
         json!({"selection": design_contract::cuttable_selection(), "expected_updated_at": null});
     let (s, b) = send(

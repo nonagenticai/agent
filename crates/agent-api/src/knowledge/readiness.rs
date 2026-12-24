@@ -302,7 +302,12 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
             observed.get(name).and_then(|s| s.as_deref()) == Some("unconfigured");
         let row = services.iter().find(|r| r.service == slot.service_key());
         let complete = row.is_some_and(|r| r.destination_url.is_some() && r.model.is_some());
-        let skipped = row.is_some_and(|r| crate::services::row_slot_sync_block_reason(r).is_some());
+        let skipped = match row {
+            Some(r) => crate::services::row_slot_sync_block_reason(r)
+                .await
+                .is_some(),
+            None => false,
+        };
         let deployed = if sets.is_empty() {
             if complete && !skipped {
                 true

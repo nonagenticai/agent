@@ -9,6 +9,7 @@ use crate::common;
 use crate::common::design_contract::{self, ContractJob};
 use crate::common::{TestEnv, get, insert_user, person, send};
 use agent_api::design;
+use agent_api::job_design::readiness::{GATES_NO_PROVIDER, GatesReadiness};
 use agent_api::knowledge::readiness::{KnowledgeReadiness, ProvidersReadiness};
 use agent_api::readiness::{
     self, AreaKey, AreaStatus, Assessed, Assessment, Blocks, ReadOf, ReadinessContributor,
@@ -818,6 +819,74 @@ async fn knowledge_coverage_gap_is_warning_never_blocking() {
         "{:?}",
         keys(&a.go_live)
     );
+}
+
+/// @verify=TSAF.2.1: BYO has no platform-owned exemption: a platform-owned tenant with no
+/// `decision_model` row is unbound for the gates area.
+#[tokio::test]
+async fn platform_owned_without_decision_model_is_unbound_for_gates() {
+    let e = common::env_with(common::services::with_keys).await;
+    let f = crate::b5::support::new_job(&e).await;
+    sqlx::query(
+        "DELETE FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = 'decision_model'",
+    )
+    .bind(f.tenant)
+    .execute(&e.owner)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tenants SET platform_owned = true WHERE id = $1")
+        .bind(f.tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let a = gates_assessment(&e, &f).await;
+    assert!(a.area.total > 0, "{:?}", a.area);
+    let gap = a
+        .go_live
+        .iter()
+        .find(|g| g.key == "gates_provider")
+        .unwrap_or_else(|| panic!("no gates_provider gap in {:?}", keys(&a.go_live)));
+    assert_eq!(gap.cause.as_deref(), Some(GATES_NO_PROVIDER));
+    assert!(a.blocking.is_empty());
+
+    // A real decision_model row (destination + model) binds the gate provider for the same tenant.
+    w_configure_decision_model(&e, f.tenant).await;
+    let a = gates_assessment(&e, &f).await;
+    assert!(
+        !a.go_live.iter().any(|g| g.key == "gates_provider"),
+        "the gates binding is satisfied: {:?}",
+        keys(&a.go_live)
+    );
+}
+
+async fn gates_assessment(e: &TestEnv, f: &ContractJob) -> Assessment {
+    let st = &e.state;
+    let jr = f.job_ref();
+    let mut tx = f.job.begin(&st.db).await.unwrap();
+    let checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, ReadOf::Draft)
+        .await
+        .unwrap();
+    let cx = checked.cx(&st.design, st.compiler.as_ref());
+    let a = GatesReadiness.assess(&mut tx, &cx).await.unwrap();
+    tx.commit().await.unwrap();
+    a
+}
+
+async fn w_configure_decision_model(e: &TestEnv, tenant: Uuid) {
+    sqlx::query(
+        "INSERT INTO tenant_service_endpoint \
+            (tenant_id, service, id, provider, api_format, destination_url, model, updated_by) \
+         VALUES ($1, 'decision_model', $2, 'laya', 'systemone_jev', \
+                 'https://laya.example', 'jev-latest', 't12') \
+         ON CONFLICT (tenant_id, service) DO UPDATE \
+            SET destination_url = EXCLUDED.destination_url, model = EXCLUDED.model, \
+                updated_at = clock_timestamp(), updated_by = EXCLUDED.updated_by",
+    )
+    .bind(tenant)
+    .bind(Uuid::new_v4())
+    .execute(&e.owner)
+    .await
+    .unwrap();
 }
 
 // ---- registration ---------------------------------------------------------------------------------------------------
