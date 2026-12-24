@@ -81,9 +81,18 @@ pub const STUB_TIMEOUT: Duration = Duration::from_secs(3);
 /// Step 9 timeout of everything else (a live system, strata, a built-in). It wraps the knowledge answer's model call
 /// ([`builtin::SYNTHESIS_BUDGET`], 150 s), so it stays above that (owner 2026-11-03: slow local-llm).
 pub const LIVE_TIMEOUT: Duration = Duration::from_secs(300);
-/// The longest one `op.call` handler runs: the call under [`LIVE_TIMEOUT`], then (a write) its verify read under
-/// [`LIVE_TIMEOUT`] again. The runner's `reclaim_idle` is this plus slack, so a peer never takes a live call over.
-pub const HANDLER_BUDGET: Duration = Duration::from_secs(2 * LIVE_TIMEOUT.as_secs());
+/// Step 9 timeout of operations that are known to run for minutes. `drawing.vectorise`
+/// calls conveyor's `media.generate_svg` (1200 s action budget, client timeout 1260 s,
+/// 900 s Unlimited-SVG host ceiling): 1320 s sits 60 s above that client timeout so the
+/// op's own timeout answer wins. Other operations keep [`LIVE_TIMEOUT`].
+pub const LONG_OP_TIMEOUT: Duration = Duration::from_secs(1320);
+/// The operations that get [`LONG_OP_TIMEOUT`] instead of [`LIVE_TIMEOUT`].
+pub const LONG_OPS: &[&str] = &["drawing.vectorise"];
+/// The longest one `op.call` handler runs: the call under its op timeout (up to `LONG_OP_TIMEOUT`),
+/// then (a write) its verify read under [`LIVE_TIMEOUT`] again. The runner's `reclaim_idle` is
+/// this plus slack, so a peer never takes a live call over.
+pub const HANDLER_BUDGET: Duration =
+    Duration::from_secs(LONG_OP_TIMEOUT.as_secs() + LIVE_TIMEOUT.as_secs());
 /// The runner's consumer options (what `new` uses): `reclaim_idle` above [`HANDLER_BUDGET`].
 pub fn consume_options() -> ConsumeOptions {
     ConsumeOptions::for_handler_budget(HANDLER_BUDGET)
@@ -226,6 +235,8 @@ pub struct Runner {
     job: OnceLock<JobRef>,
     stub_timeout: Duration,
     live_timeout: Duration,
+    /// Step 9 timeout for operations in [`LONG_OPS`].
+    long_op_timeout: Duration,
     /// Step 8: cached reads of the routed instances' B7 status ([`route_health`]).
     health: route_health::RouteHealth,
 }
@@ -256,6 +267,7 @@ impl Runner {
             job: OnceLock::new(),
             stub_timeout: STUB_TIMEOUT,
             live_timeout: LIVE_TIMEOUT,
+            long_op_timeout: LONG_OP_TIMEOUT,
             health: route_health::RouteHealth::default(),
         })
     }
@@ -300,10 +312,17 @@ impl Runner {
         self
     }
 
-    /// The step 9 timeouts (stub, everything else).
+    /// The step 9 timeouts (stub, everything else, long ops).
     pub fn with_timeouts(mut self, stub: Duration, live: Duration) -> Self {
         self.stub_timeout = stub;
         self.live_timeout = live;
+        self.long_op_timeout = live;
+        self
+    }
+
+    /// Override only the long-op step 9 timeout.
+    pub fn with_long_op_timeout(mut self, long: Duration) -> Self {
+        self.long_op_timeout = long;
         self
     }
 
@@ -949,6 +968,8 @@ impl Runner {
     ) -> OpOutcome {
         let limit = if stub {
             self.stub_timeout
+        } else if LONG_OPS.contains(&req.operation.as_str()) {
+            self.long_op_timeout
         } else {
             self.live_timeout
         };
@@ -2137,10 +2158,10 @@ mod reclaim_tests {
     fn reclaim_idle_outlasts_the_call_and_its_verify_read() {
         let o = consume_options();
         assert!(
-            o.reclaim_idle >= LIVE_TIMEOUT * 2 + super::super::bus::RECLAIM_SLACK,
-            "{:?} vs 2 x {LIVE_TIMEOUT:?}: a peer would take a live call over",
+            o.reclaim_idle >= HANDLER_BUDGET + super::super::bus::RECLAIM_SLACK,
+            "{:?} vs {HANDLER_BUDGET:?}: a peer would take a live call over",
             o.reclaim_idle
         );
-        assert!(o.reclaim_idle > LIVE_TIMEOUT.max(STUB_TIMEOUT));
+        assert!(o.reclaim_idle > LONG_OP_TIMEOUT.max(STUB_TIMEOUT));
     }
 }
