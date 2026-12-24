@@ -276,9 +276,10 @@ there: what's the problem in your team's work that made you look for help in the
 
     #[test]
     fn a_long_unpunctuated_trace_is_stripped_only_before_a_fresh_sentence() {
-        // Sole strip condition: >=8 words, plain final letter, single-space answer.
-        let by_words = "I will look at the order and get back";
-        assert!(by_words.split_whitespace().count() >= 8 && by_words.chars().count() < 40);
+        // Sole strip condition: exactly 8 words (35 chars), plain final letter, single-space answer.
+        let by_words = "Let me check the order and get back";
+        assert_eq!(by_words.split_whitespace().count(), 8);
+        assert!(by_words.chars().count() < 40);
         assert_eq!(
             clean_reply(
                 &format!("{by_words} The answer is forty days."),
@@ -287,9 +288,10 @@ there: what's the problem in your team's work that made you look for help in the
             .unwrap(),
             "The answer is forty days."
         );
-        // Sole strip condition: >=40 chars, <8 words, plain final letter, single-space answer.
-        let by_chars = "The customer's delivery_address is currently being checked";
-        assert!(by_chars.split_whitespace().count() < 8 && by_chars.chars().count() >= 40);
+        // Sole strip condition: exactly 40 chars (7 words), plain final letter, single-space answer.
+        let by_chars = "Shipping label and return form are ready";
+        assert_eq!(by_chars.chars().count(), 40);
+        assert!(by_chars.split_whitespace().count() < 8);
         assert_eq!(
             clean_reply(&format!("{by_chars} Real answer here."), Some(by_chars)).unwrap(),
             "Real answer here."
@@ -298,7 +300,7 @@ there: what's the problem in your team's work that made you look for help in the
 
     #[test]
     fn a_long_shared_opening_in_a_genuine_reply_is_not_cut() {
-        // 12-word trace ending on a plain letter, but the content continues that sentence in
+        // 13-word trace ending on a plain letter, but the content continues that sentence in
         // lowercase: the whole thing is one reply sharing the opening, not trace + fresh answer.
         let trace = "I will check the order status and let you know the delivery date";
         let reply = format!("{trace} is tomorrow.");
