@@ -45,8 +45,8 @@ pub struct LlmPassthrough {
     /// The only tenants served; everyone else is [`BackendError::NotConfigured`].
     pub tenants: HashSet<uuid::Uuid>,
     /// Send the request's tenant as `X-Effective-Tenant-Id` (crate::providers::llm::ResolvedLlm::effective_tenant),
-    /// with the rest of the router identity (crate::providers::llm::router_identity_headers): the platform-hosted
-    /// model only, never a tenant's own provider.
+    /// with the rest of the router identity (crate::providers::llm::router_identity_headers): the inference-router
+    /// service endpoint only, never another provider.
     pub effective_tenant: bool,
     /// The `X-Actor-Id` of those calls (agent's service account, `SERVICE_ACTOR_ID`); sent only with
     /// [`Self::effective_tenant`].

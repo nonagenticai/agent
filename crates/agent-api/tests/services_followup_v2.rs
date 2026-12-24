@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_api::design::{DesignOf, JobRef};
@@ -315,7 +316,7 @@ async fn slot_host_is_resolved_before_the_transaction() {
             let owner = owner.clone();
             let target = target.clone();
             let seen = seen.clone();
-            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+            Box::pin(async move {
                 if h != target {
                     return;
                 }
@@ -328,8 +329,7 @@ async fn slot_host_is_resolved_before_the_transaction() {
                 .await
                 .unwrap();
                 seen.lock().unwrap().push(open);
-            });
-            fut
+            }) as Pin<Box<dyn Future<Output = ()> + Send>>
         });
     }
     let (s, b) = call(
@@ -451,14 +451,14 @@ fn gate_question() -> EffGateQuestion {
 #[tokio::test]
 async fn gates_never_fall_back_to_llm_small() {
     // decision_model answers an outage (503); llm_small is a recording fake that must never be called.
-    let decision_seen = Arc::new(Mutex::new(0usize));
+    let decision_seen = Arc::new(AtomicUsize::new(0));
     let ds = decision_seen.clone();
     let decision_app = Router::new().route(
         "/v1/systemone",
         post(move || {
             let ds = ds.clone();
             async move {
-                *ds.lock().unwrap() += 1;
+                ds.fetch_add(1, Ordering::SeqCst);
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     axum::Json(json!({"detail": "down"})),
@@ -470,14 +470,14 @@ async fn gates_never_fall_back_to_llm_small() {
     let decision_base = format!("http://{}", dl.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(dl, decision_app).await.unwrap() });
 
-    let llm_seen = Arc::new(Mutex::new(0usize));
+    let llm_seen = Arc::new(AtomicUsize::new(0));
     let ls = llm_seen.clone();
     let llm_app = Router::new().route(
         "/v1/chat/completions",
         post(move || {
             let ls = ls.clone();
             async move {
-                *ls.lock().unwrap() += 1;
+                ls.fetch_add(1, Ordering::SeqCst);
                 axum::Json(json!({"choices": [{"message": {"content": "{}"}}]}))
             }
         }),
@@ -518,11 +518,11 @@ async fn gates_never_fall_back_to_llm_small() {
     assert_eq!(run.result.decision, GateDecision::Handover, "{run:?}");
     assert_eq!(run.result.error, Some("status"), "{run:?}");
     assert!(
-        *decision_seen.lock().unwrap() > 0,
+        decision_seen.load(Ordering::SeqCst) > 0,
         "the decision_model was called"
     );
     assert_eq!(
-        *llm_seen.lock().unwrap(),
+        llm_seen.load(Ordering::SeqCst),
         0,
         "an outage stays an outage; llm_small is never called"
     );
@@ -550,14 +550,14 @@ async fn judge_uses_decision_model_only() {
     let laya_base = format!("http://{}", ll.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(ll, laya_app).await.unwrap() });
 
-    let chat_seen = Arc::new(Mutex::new(0usize));
+    let chat_seen = Arc::new(AtomicUsize::new(0));
     let cs = chat_seen.clone();
     let chat_app = Router::new().route(
         "/v1/chat/completions",
         post(move || {
             let cs = cs.clone();
             async move {
-                *cs.lock().unwrap() += 1;
+                cs.fetch_add(1, Ordering::SeqCst);
                 axum::Json(json!({
                     "choices": [{"message": {"content": "{\"says\":\"same\",\"confidence\":0.9}"}}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1}
@@ -615,7 +615,7 @@ async fn judge_uses_decision_model_only() {
         Some(service.to_string())
     );
     assert_eq!(
-        *chat_seen.lock().unwrap(),
+        chat_seen.load(Ordering::SeqCst),
         0,
         "llm_small is never preferred or called"
     );

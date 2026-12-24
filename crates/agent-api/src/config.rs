@@ -357,8 +357,7 @@ impl std::fmt::Debug for BundleMinterConfig {
     }
 }
 
-/// Compatibility holder for the service actor id (`SERVICE_ACTOR_ID`). The old platform-internal model
-/// provider defaults (`INTERNAL_LLM_*` / `INTERNAL_LAYA_*`) are removed: every model service is BYO via
+/// Compatibility holder for the service actor id (`SERVICE_ACTOR_ID`). Every model service is BYO via
 /// `tenant_service_endpoint`.
 #[derive(Clone, Default)]
 pub struct InternalProvidersConfig {
@@ -1410,7 +1409,7 @@ fn mcp_from(trimmed: &impl Fn(&str) -> Option<String>) -> Result<Option<McpConfi
     }))
 }
 
-/// The service actor id only; the old INTERNAL_LLM_* / INTERNAL_LAYA_* provider configuration is removed.
+/// The service actor id only.
 fn internal_providers_from(
     trimmed: &impl Fn(&str) -> Option<String>,
 ) -> Result<InternalProvidersConfig> {

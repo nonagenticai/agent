@@ -132,7 +132,7 @@ pub trait SpeechResolver: Send + Sync {
     ) -> BoxFuture<'a, ApiResult<Option<Arc<dyn SpeechServices>>>>;
 }
 
-/// The interim resolver: one platform gateway, lent to the allow-listed tenants only.
+/// A test-only resolver seam: one gateway lent to an explicit tenant list.
 pub struct PlatformSpeech {
     services: Option<Arc<dyn SpeechServices>>,
     tenants: HashSet<uuid::Uuid>,
@@ -151,7 +151,7 @@ impl PlatformSpeech {
 }
 
 impl PlatformSpeech {
-    /// The platform gateway when `tenant` is allow-listed and the gateway is configured.
+    /// The gateway when `tenant` is in the explicit list and the gateway is configured.
     pub fn serves(&self, tenant: Uuid) -> Option<Arc<dyn SpeechServices>> {
         if self.tenants.contains(&tenant) {
             self.services.clone()
