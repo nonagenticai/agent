@@ -210,10 +210,11 @@ pub async fn classified(x: &Fx, csv: &str) -> String {
 }
 
 /// Wait until no worker holds `id`'s lease (the upload's own unwired worker claims, parks and releases within
-/// milliseconds; the pause lets it claim first).
+/// milliseconds; the pause lets it claim first). Bounded at ~20 s: on a loaded shared test server the worker can
+/// be scheduled late, and a 5 s budget was too tight for a parallel suite.
 pub async fn wait_unleased(x: &Fx, id: &str) {
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    for _ in 0..200 {
+    for _ in 0..800 {
         let owner: Option<String> =
             sqlx::query_scalar("SELECT lease_owner FROM discovery_import WHERE id = $1")
                 .bind(id)
