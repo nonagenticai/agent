@@ -8,12 +8,10 @@
 //!   place (B2 ledger key) its outcome depends on.
 //! - **Run** ([`run`]): every scenario is probed twice through B4's [`probe_turn`] on env test: `Live` (what Production
 //!   runs) and `Draft` (the working rows, at the revision read at the start). The replies are judged against
-//!   `expected` by the tenant's `decision_model` service when it is a chat format (the OpenAI-compatible
-//!   [`crate::validation::judge::OpenAiJudge`]); when `decision_model` is the Laya classifier (`systemone_jev`),
-//!   the tenant's `llm_small` chat service is used instead (its instruction-following handles a behaviour rubric
-//!   better than Laya), with `decision_model` ([`crate::validation::judge::LayaJudge`]) as the fallback, with the
-//!   behaviour rubric ([`Question::behavior`]): a pass is a `same` answer (`yes`, the reply does what the expected
-//!   reply describes); `partly`, `different` or a judge that gave no answer is a fail. A behaviour `yes` passes
+//!   `expected` by the tenant's `decision_model` service only ([`crate::validation::judge::OpenAiJudge`] for a
+//!   chat format, [`crate::validation::judge::LayaJudge`] for `systemone_jev`), with the behaviour rubric
+//!   ([`Question::behavior`]): a pass is a `same` answer (`yes`, the reply does what the expected reply describes);
+//!   `partly`, `different` or a judge that gave no answer is a fail. A behaviour `yes` passes
 //!   regardless of the judge's confidence: confidence is used to turn a cut question's unsure answer into a person's
 //!   `pending` row, but a draft scenario is a behaviour the judge has already answered yes to.
 //!   `diff` is `regression` (live passes, draft fails), `fixed` (the other way) or `same`; a changed result carries as

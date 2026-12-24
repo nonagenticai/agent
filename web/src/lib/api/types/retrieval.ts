@@ -210,23 +210,21 @@ export interface EvalRunOptions {
 // ---- model card ------------------------------------------------------------------------------------------------
 
 /**
- * What one search stage runs on for this tenant: the provider + model bound to its slot (D70). Nothing is fixed by
- * the platform: the internal tenant binds mlx_api, every other tenant its own external provider. Read here, changed
- * on Providers (T6), where a change is saved to the draft of every job and goes live per job on publish (D69).
+ * What one search stage runs on for this tenant: the provider + model bound to its slot. Every tenant uses its own
+ * registration on Services; a slot with no registration reads the platform model strata serves. Read here, changed
+ * on Services, where a change is saved to the draft of every job and goes live per job on publish (D69).
  */
 export interface ModelBinding {
 	slot: 'embed' | 'rerank';
 	/** false = no provider of the tenant's and no platform model: searches that need it fail. */
 	configured: boolean;
-	/** Provider kind (`mlx_api`, `openai_compatible`, `voyage`, …); null when empty. */
+	/** Provider kind (`openai_compatible`, `voyage`, `cohere`, …); null when empty. */
 	kind: string | null;
 	model: string | null;
 	base_url: string | null;
 	region: string | null;
 	/** The slot version the binding was read from. */
 	version: number;
-	/** true = mlx_api (nonagentic's own tenant). */
-	internal: boolean;
 	/** true = the platform's model strata serves this tenant (no provider of its own registered). */
 	platform: boolean;
 }

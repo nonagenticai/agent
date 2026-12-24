@@ -97,9 +97,14 @@ export interface ServiceErrorField {
 	detail: string;
 }
 
-/** Contract error body (`ServiceError`). */
+/** Contract error body (`ServiceError`): RFC 9457 problem details (`application/problem+json`). */
 export interface ServiceError {
-	code: string;
-	message: string;
-	fields?: ServiceErrorField[];
+	/** The contract code (`type` in the problem body). */
+	type: string;
+	title: string;
+	status: number;
+	detail: string;
+	errors?: ServiceErrorField[];
+	instance?: string | null;
+	request_id?: string | null;
 }

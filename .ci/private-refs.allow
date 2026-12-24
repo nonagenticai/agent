@@ -26,9 +26,7 @@ crates/agent-api/src/interaction/webhook.rs:100\.                    # fixtures 
 # ── identifiers named `internal` ────────────────────────────────────────────────────────────
 crates/agent-api/src/interaction/mod.rs:\.internal                   # struct field `internal`, not a hostname
 crates/agent-api/src/providers/llm.rs:ctx\.internal                  # struct field access, not a hostname
-web/src/lib/api/types/tenant.ts:\.internal                           # TS property `GpuProviderKind.internal`
 web/src/lib/connectors/ops.ts:\.internal                             # client-side private-host rule, not a reference
-web/src/routes/admin/knowledge/stores/ModelCard.svelte:\.internal    # TS property `embedding.internal`
 
 # ── test fixtures asserting a private target is refused ─────────────────────────────────────
 crates/agent-api/src/channels/webchat.rs:100\.(70\.1\.2|64\.0\.1|127\.255\.254)  # client_ip/trusted_proxy tests: the CGNAT trusted-proxy branch must name CGNAT peers
@@ -44,6 +42,7 @@ web/tests/unit/connectors-ops.test.ts:100\.|\.internal
 crates/agent-api/tests/poppy-kit/validate/http.ts:100\.   # vendored Poppy validator's RFC 6890 blocked-range table; the kit is upstream and never edited
 # ── tenant-services contract (v1) ───────────────────────────────────────────────────────────
 crates/agent-api/src/services/policy.rs:\.internal   # the BYO destination policy rule allowing *.internal and its contract vector test
+crates/agent-api/tests/services_followup_v2.rs:\.internal   # BYO destination policy test: bare host internal is refused and a *.internal suffix is still allowed
 web/tests/unit/services-page.test.ts:\.internal      # UI fixture: a BYO service destination (*.internal) accepted by the contract policy
 docs/contracts/tenant-services/v1/contract.md:\.internal   # the tenant-services contract prose naming *.internal as an allowed destination class
 docs/contracts/tenant-services/v1/destination-policy.json:\.internal|100\.   # byte-pinned destination-policy contract: *.internal and Tailscale 100.64.0.0/10 are allowed, not estate references

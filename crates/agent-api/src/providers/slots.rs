@@ -50,6 +50,8 @@ pub struct SlotDesign {
     pub kind: String,
     pub base_url: Option<String>,
     pub model: String,
+    /// Embed slot vector size (`embedding.settings.dimensions`, default 1024); `None` for other slots.
+    pub dims: Option<i64>,
     /// The `tenant_service_endpoint` row whose sealed token the slot uses (`key_ref` in a push).
     pub secret_id: Option<Uuid>,
     /// strata holds a key agent never saw (an adopted drift): pushes send no `api_key` and strata keeps its own.
@@ -67,6 +69,7 @@ impl SlotDesign {
             kind: String::new(),
             base_url: None,
             model: String::new(),
+            dims: None,
             secret_id: None,
             key_kept: false,
             fingerprint: None,
@@ -97,14 +100,18 @@ impl SlotDesign {
                 "secret_id": null,
             });
         }
-        json!({
+        let mut v = json!({
             "configured": true,
             "kind": self.kind,
             "base_url": self.base_url,
             "model": self.model,
             "secret": {"set": self.key_set(), "fingerprint": self.fingerprint},
             "secret_id": self.secret_id.map(|u| u.to_string()),
-        })
+        });
+        if let Some(dims) = self.dims {
+            v["dims"] = json!(dims);
+        }
+        v
     }
 
     /// The inverse of [`SlotDesign::to_value`]; `null`, an absent value or `configured: false` is `None` (nothing at
@@ -141,10 +148,16 @@ impl SlotDesign {
             .pointer("/secret/fingerprint")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let dims = match v.get("dims") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(n.as_i64().ok_or_else(|| bad("dims"))?),
+            Some(_) => return Err(bad("dims")),
+        };
         Ok(Some(SlotDesign {
             kind,
             base_url,
             model,
+            dims,
             key_kept: set && secret_id.is_none(),
             secret_id,
             fingerprint,
@@ -398,27 +411,38 @@ pub fn observed_of(cap: Option<&Value>) -> Value {
 /// OpenAI chat dialect cannot speak) is never pushed to strata, so its expected value is the deployment default and
 /// the reconciler reports no drift against it.
 pub async fn expected_cap(slot: Slot, row: Option<&EndpointRow>) -> Value {
+    let blocked = match row {
+        Some(r) => crate::services::row_slot_sync_block_reason(r).await,
+        None => None,
+    };
+    expected_cap_with(slot, row, blocked)
+}
+
+/// [`expected_cap`] with the slot-sync block reason already resolved (outside any transaction).
+pub fn expected_cap_with(
+    slot: Slot,
+    row: Option<&EndpointRow>,
+    blocked: Option<&'static str>,
+) -> Value {
     let row_ok = match row {
-        Some(r) => {
-            r.destination_url.is_some()
-                && r.model.is_some()
-                && crate::services::row_slot_sync_block_reason(r)
-                    .await
-                    .is_none()
-        }
+        Some(r) => r.destination_url.is_some() && r.model.is_some() && blocked.is_none(),
         None => false,
     };
     match row {
         Some(r) if row_ok => {
             let kind = kind_for_slot(slot, r.provider.as_deref());
             let dialect = slot.dialect(kind).unwrap_or(kind);
-            json!({
+            let mut cap = json!({
                 "source": "tenant",
                 "base_url": r.destination_url,
                 "dialect": dialect,
                 "model": r.model,
                 "has_api_key": r.token_sealed.is_some(),
-            })
+            });
+            if let Some(dims) = slot.dims_for(&r.settings) {
+                cap["dims"] = json!(dims);
+            }
+            cap
         }
         _ => json!({"source": "default"}),
     }
@@ -619,6 +643,9 @@ pub struct PushSlot {
     pub version: i32,
     /// The release that published it.
     pub release: Option<String>,
+    /// Embed vector size from `embedding.settings.dimensions` (default 1024); absent for other slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dims: Option<i64>,
 }
 
 /// The payload of a `connections_put` row.
@@ -730,6 +757,7 @@ async fn enqueue_push_inner(
         },
         version,
         release: release.map(str::to_string),
+        dims: design.and_then(|d| d.dims),
     };
     enqueue_entry(
         c,
@@ -930,6 +958,7 @@ mod tests {
             kind: "voyage".into(),
             base_url: Some("https://api.voyageai.com/v1".into()),
             model: "voyage-3.5".into(),
+            dims: Some(512),
             secret_id: Some(id),
             key_kept: false,
             fingerprint: Some("0a1b2c3d".into()),

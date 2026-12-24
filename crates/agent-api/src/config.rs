@@ -51,25 +51,8 @@
 //! sandbox credential, read at run time. Unset or empty = none (a T2 run answers 409 `sandbox_not_configured`);
 //! malformed fails the boot naming the variable.
 //!
-//! The interaction API's interim backend (crate::interaction, [`InteractionLlmConfig`]) is optional and
-//! all-or-nothing like Telegram: on only when `INTERACTION_LLM_URL` and `INTERACTION_LLM_TOKEN` are both set (else
-//! every interaction is 409 `provider_not_configured` and the missing names are logged at boot), and then it serves
-//! ONLY the tenants in `INTERACTION_LLM_TENANTS` (comma-separated uuids; empty or unset: nobody), tried first; every
-//! other tenant is served by its job's own `qualify` provider (B3 T4d, crate::interaction::ProviderBackend), else 409
-//! `provider_not_configured`.
-//! `INTERACTION_LLM_MODEL` (default `local-llm`), `INTERACTION_LLM_TIMEOUT_S` (default 120, at least 1). A malformed
-//! URL, timeout or tenant uuid fails the boot by name. The list gates the passthrough ONLY: the runtime's chat
-//! turns no longer have a tenant gate (an unbound `qualify` of any tenant uses the inference-router under that
-//! tenant's own licence).
-//!
-//! The voice connector's interim platform speech gateway (crate::voice, [`VoiceConfig`]) is optional and
-//! all-or-nothing too: on only when `VOICE_ASR_URL`, `VOICE_TTS_URL` and `VOICE_TOKEN` are all set (else the missing
-//! names are logged at boot), and then it serves ONLY the tenants in `VOICE_PLATFORM_TENANTS` (comma-separated
-//! uuids), tried first; every other tenant's voice turn uses its job's own `asr` + `tts` providers (B3 T4d,
-//! crate::voice::ProviderSpeech), else 503 `unconfigured`. `VOICE_PROVIDER_KIND` `w2v` (default) or `openai_compatible`; `VOICE_ASR_MODEL` (default
-//! `whisper-1`) and `VOICE_TTS_MODEL` (default `tts-1`, both openai_compatible only); `VOICE_TTS_VOICE` (default
-//! `af_heart` for w2v, `alloy` for openai_compatible); `VOICE_TIMEOUT_S` (default 330, at least 1). A malformed kind,
-//! URL, timeout or tenant uuid fails the boot by name.
+//! The interaction API and the voice connector are BYO only: every tenant serves its own `qualify`, `asr` and `tts`
+//! services through `tenant_service_endpoint`; there is no platform passthrough environment configuration.
 //!
 //! Async interactions with signed webhook callbacks (crate::interaction::webhook, [`InteractionWebhookConfig`]) are on
 //! only when `INTERACTION_WEBHOOK_KEY` (the platform signing master key, at least 32 characters) is set; unset, a
@@ -162,15 +145,6 @@ pub struct Config {
     pub connector_policy: Policy,
     /// `CONNECTOR_SANDBOXES`: the vendor sandboxes T2 runs against, by template key (empty = none).
     pub connector_sandboxes: Sandboxes,
-    /// `None` (interactions answer 409 `provider_not_configured`) unless `INTERACTION_LLM_URL` and `INTERACTION_LLM_TOKEN` are both set.
-    pub interaction_llm: Option<InteractionLlmConfig>,
-    /// The interaction LLM variables that are missing (names only), for the boot log.
-    pub interaction_llm_missing: Vec<&'static str>,
-    /// `None` (no tenant has a speech provider: 409) unless `VOICE_ASR_URL`, `VOICE_TTS_URL` and `VOICE_TOKEN` are all
-    /// set.
-    pub voice: Option<VoiceConfig>,
-    /// The voice variables that are missing (names only), for the boot log.
-    pub voice_missing: Vec<&'static str>,
     /// `None` (a `callback_url` is 409 `webhooks_not_configured`) unless `INTERACTION_WEBHOOK_KEY` is set.
     pub interaction_webhook: Option<InteractionWebhookConfig>,
     /// The agent-edge seam (crate::conversations::internal, crate::conversations::edge_link).
@@ -383,8 +357,7 @@ impl std::fmt::Debug for BundleMinterConfig {
     }
 }
 
-/// Compatibility holder for the service actor id (`SERVICE_ACTOR_ID`). The old platform-internal model
-/// provider defaults (`INTERNAL_LLM_*` / `INTERNAL_LAYA_*`) are removed: every model service is BYO via
+/// Compatibility holder for the service actor id (`SERVICE_ACTOR_ID`). Every model service is BYO via
 /// `tenant_service_endpoint`.
 #[derive(Clone, Default)]
 pub struct InternalProvidersConfig {
@@ -639,72 +612,6 @@ pub enum SpeechProviderKind {
     W2v,
     /// OpenAI-compatible: `POST {asr}/audio/transcriptions` (multipart), `POST {tts}/audio/speech` (JSON).
     OpenaiCompatible,
-}
-
-/// The interim platform speech gateway (crate::voice): speech-to-text and text-to-speech, one token for both, for the
-/// allow-listed tenants only.
-#[derive(Clone)]
-pub struct VoiceConfig {
-    /// `VOICE_PROVIDER_KIND`: `w2v` (default) or `openai_compatible`.
-    pub kind: SpeechProviderKind,
-    /// `VOICE_ASR_URL`, without a trailing slash.
-    pub asr_url: String,
-    /// `VOICE_TTS_URL`, without a trailing slash.
-    pub tts_url: String,
-    /// `VOICE_TOKEN`: sent as `Authorization: Bearer` to both.
-    pub token: String,
-    /// `VOICE_ASR_MODEL` (default `whisper-1`; openai_compatible only).
-    pub asr_model: String,
-    /// `VOICE_TTS_MODEL` (default `tts-1`; openai_compatible only).
-    pub tts_model: String,
-    /// `VOICE_TTS_VOICE` (default `af_heart` for w2v, `alloy` for openai_compatible): the voice when a turn names none.
-    pub tts_voice: String,
-    /// `VOICE_TIMEOUT_S` (default 330): the bound on one whole upstream call.
-    pub timeout_s: u64,
-    /// `VOICE_PLATFORM_TENANTS`: the only tenants this gateway serves.
-    pub platform_tenants: Vec<uuid::Uuid>,
-}
-impl std::fmt::Debug for VoiceConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VoiceConfig")
-            .field("asr_url", &self.asr_url)
-            .field("tts_url", &self.tts_url)
-            .field("token", &"[redacted]")
-            .field("kind", &self.kind)
-            .field("asr_model", &self.asr_model)
-            .field("tts_model", &self.tts_model)
-            .field("tts_voice", &self.tts_voice)
-            .field("timeout_s", &self.timeout_s)
-            .field("platform_tenants", &self.platform_tenants)
-            .finish()
-    }
-}
-
-/// The interim interaction backend (crate::interaction::llm): an OpenAI-compatible `POST {url}/chat/completions`
-/// (in-cluster `inference-router`) until B4's runtime implements crate::interaction::InteractionBackend.
-#[derive(Clone)]
-pub struct InteractionLlmConfig {
-    /// `INTERACTION_LLM_URL`, without a trailing slash.
-    pub url: String,
-    /// `INTERACTION_LLM_TOKEN`: sent as `Authorization: Bearer`.
-    pub token: String,
-    /// `INTERACTION_LLM_MODEL` (default `local-llm`).
-    pub model: String,
-    /// `INTERACTION_LLM_TIMEOUT_S` (default 120): the bound on one whole call, streamed body included.
-    pub timeout_s: u64,
-    /// `INTERACTION_LLM_TENANTS`: the only tenants this backend serves.
-    pub tenants: Vec<uuid::Uuid>,
-}
-impl std::fmt::Debug for InteractionLlmConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InteractionLlmConfig")
-            .field("url", &self.url)
-            .field("token", &"[redacted]")
-            .field("model", &self.model)
-            .field("timeout_s", &self.timeout_s)
-            .field("tenants", &self.tenants)
-            .finish()
-    }
 }
 
 /// Client-credentials settings of one Keycloak service account.
@@ -997,8 +904,6 @@ impl Config {
                 format!("{keycloak_issuer}/protocol/openid-connect/certs"),
             ),
         };
-        let (interaction_llm, interaction_llm_missing) = interaction_llm_from(&trimmed)?;
-        let (voice, voice_missing) = voice_from(&trimmed)?;
         let interaction_webhook = match trimmed("INTERACTION_WEBHOOK_KEY") {
             Some(key) if key.chars().count() >= MIN_WEBHOOK_KEY_CHARS => {
                 Some(InteractionWebhookConfig { key })
@@ -1144,10 +1049,6 @@ impl Config {
             tenant_data_keys,
             connector_policy,
             connector_sandboxes,
-            interaction_llm,
-            interaction_llm_missing,
-            voice,
-            voice_missing,
             interaction_webhook,
             provider_secret_keys,
             strata,
@@ -1508,109 +1409,13 @@ fn mcp_from(trimmed: &impl Fn(&str) -> Option<String>) -> Result<Option<McpConfi
     }))
 }
 
-/// The service actor id only; the old INTERNAL_LLM_* / INTERNAL_LAYA_* provider configuration is removed.
+/// The service actor id only.
 fn internal_providers_from(
     trimmed: &impl Fn(&str) -> Option<String>,
 ) -> Result<InternalProvidersConfig> {
     Ok(InternalProvidersConfig {
         service_actor_id: service_actor_from(trimmed)?,
     })
-}
-
-/// The interim interaction backend: on only when the URL and the token are set; either missing → off, logged by name
-/// at boot, never a crash. A set but malformed URL, timeout or tenant list still fails the boot.
-pub(crate) fn interaction_llm_from(
-    trimmed: &impl Fn(&str) -> Option<String>,
-) -> Result<(Option<InteractionLlmConfig>, Vec<&'static str>)> {
-    let timeout_s: u64 = number(trimmed, "INTERACTION_LLM_TIMEOUT_S", 120)?;
-    if timeout_s < 1 {
-        anyhow::bail!("INTERACTION_LLM_TIMEOUT_S must be at least 1");
-    }
-    let tenants = uuid_list(trimmed, "INTERACTION_LLM_TENANTS")?;
-    let missing: Vec<&'static str> = ["INTERACTION_LLM_URL", "INTERACTION_LLM_TOKEN"]
-        .into_iter()
-        .filter(|k| trimmed(k).is_none())
-        .collect();
-    let cfg = match (
-        trimmed("INTERACTION_LLM_URL"),
-        trimmed("INTERACTION_LLM_TOKEN"),
-    ) {
-        (Some(url), Some(token)) => {
-            let url = url.trim_end_matches('/').to_string();
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                anyhow::bail!("INTERACTION_LLM_URL must be an http(s) URL");
-            }
-            Some(InteractionLlmConfig {
-                url,
-                token,
-                model: trimmed("INTERACTION_LLM_MODEL").unwrap_or_else(|| "local-llm".into()),
-                timeout_s,
-                tenants,
-            })
-        }
-        _ => None,
-    };
-    Ok((cfg, missing))
-}
-
-/// A comma-separated uuid list (blanks dropped; unset or empty is none); any other entry fails the boot by name.
-fn uuid_list(trimmed: &impl Fn(&str) -> Option<String>, k: &str) -> Result<Vec<uuid::Uuid>> {
-    split_list(&trimmed(k).unwrap_or_default())
-        .iter()
-        .map(|t| uuid::Uuid::parse_str(t))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| anyhow::anyhow!("{k} must be comma-separated uuids"))
-}
-
-/// The platform speech gateway: on only when both URLs and the token are set; any missing → off, logged by name at
-/// boot, never a crash. A set but malformed kind, URL, timeout or tenant list still fails the boot.
-fn voice_from(
-    trimmed: &impl Fn(&str) -> Option<String>,
-) -> Result<(Option<VoiceConfig>, Vec<&'static str>)> {
-    let timeout_s: u64 = number(trimmed, "VOICE_TIMEOUT_S", 330)?;
-    if timeout_s < 1 {
-        anyhow::bail!("VOICE_TIMEOUT_S must be at least 1");
-    }
-    let kind = match trimmed("VOICE_PROVIDER_KIND").as_deref() {
-        None | Some("w2v") => SpeechProviderKind::W2v,
-        Some("openai_compatible") => SpeechProviderKind::OpenaiCompatible,
-        Some(_) => anyhow::bail!("VOICE_PROVIDER_KIND must be w2v or openai_compatible"),
-    };
-    let platform_tenants = uuid_list(trimmed, "VOICE_PLATFORM_TENANTS")?;
-    let missing: Vec<&'static str> = ["VOICE_ASR_URL", "VOICE_TTS_URL", "VOICE_TOKEN"]
-        .into_iter()
-        .filter(|k| trimmed(k).is_none())
-        .collect();
-    let url = |k: &str, v: String| -> Result<String> {
-        let v = v.trim_end_matches('/').to_string();
-        if !(v.starts_with("https://") || v.starts_with("http://")) {
-            anyhow::bail!("{k} must be an http(s) URL");
-        }
-        Ok(v)
-    };
-    let default_voice = match kind {
-        SpeechProviderKind::W2v => "af_heart",
-        SpeechProviderKind::OpenaiCompatible => "alloy",
-    };
-    let cfg = match (
-        trimmed("VOICE_ASR_URL"),
-        trimmed("VOICE_TTS_URL"),
-        trimmed("VOICE_TOKEN"),
-    ) {
-        (Some(asr), Some(tts), Some(token)) => Some(VoiceConfig {
-            kind,
-            asr_url: url("VOICE_ASR_URL", asr)?,
-            tts_url: url("VOICE_TTS_URL", tts)?,
-            token,
-            asr_model: trimmed("VOICE_ASR_MODEL").unwrap_or_else(|| "whisper-1".into()),
-            tts_model: trimmed("VOICE_TTS_MODEL").unwrap_or_else(|| "tts-1".into()),
-            tts_voice: trimmed("VOICE_TTS_VOICE").unwrap_or_else(|| default_voice.into()),
-            timeout_s,
-            platform_tenants,
-        }),
-        _ => None,
-    };
-    Ok((cfg, missing))
 }
 
 /// The environment the signup launch page lists by name (P3 dark-launch switch, K21).
@@ -2584,75 +2389,6 @@ mod tests {
     }
 
     #[test]
-    fn interaction_llm_is_off_until_url_and_token_and_redacts_the_token() {
-        let c = Config::from_lookup(base).unwrap();
-        assert!(c.interaction_llm.is_none());
-        assert_eq!(
-            c.interaction_llm_missing,
-            ["INTERACTION_LLM_URL", "INTERACTION_LLM_TOKEN"]
-        );
-        fn with(extra: &[(&str, &str)]) -> Result<Config> {
-            Config::from_lookup(|k| {
-                extra
-                    .iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| v.to_string())
-                    .or_else(|| base(k))
-            })
-        }
-        let half = with(&[("INTERACTION_LLM_URL", "http://router.test/v1")]).unwrap();
-        assert!(half.interaction_llm.is_none());
-        assert_eq!(half.interaction_llm_missing, ["INTERACTION_LLM_TOKEN"]);
-        let c = with(&[
-            ("INTERACTION_LLM_URL", " http://router.test/v1/ "),
-            ("INTERACTION_LLM_TOKEN", "llm-secret"),
-        ])
-        .unwrap();
-        let l = c.interaction_llm.as_ref().unwrap();
-        assert_eq!(l.url, "http://router.test/v1");
-        assert_eq!(l.model, "local-llm");
-        assert_eq!(l.timeout_s, 120);
-        assert!(l.tenants.is_empty(), "unset: nobody is served");
-        assert!(c.interaction_llm_missing.is_empty());
-        assert!(
-            !format!("{c:?}").contains("llm-secret"),
-            "Debug redacts the token"
-        );
-        let c = with(&[
-            ("INTERACTION_LLM_URL", "http://router.test"),
-            ("INTERACTION_LLM_TOKEN", "t"),
-            ("INTERACTION_LLM_MODEL", "qwen"),
-            ("INTERACTION_LLM_TIMEOUT_S", "30"),
-        ])
-        .unwrap();
-        let l = c.interaction_llm.unwrap();
-        assert_eq!((l.model.as_str(), l.timeout_s), ("qwen", 30));
-        let t1 = uuid::Uuid::new_v4();
-        let t2 = uuid::Uuid::new_v4();
-        let tenants = format!(" {t1}, {t2} ,");
-        let c = with(&[
-            ("INTERACTION_LLM_URL", "http://router.test"),
-            ("INTERACTION_LLM_TOKEN", "t"),
-            ("INTERACTION_LLM_TENANTS", tenants.as_str()),
-        ])
-        .unwrap();
-        assert_eq!(c.interaction_llm.unwrap().tenants, [t1, t2]);
-        let bads: [&[(&str, &str)]; 4] = [
-            &[("INTERACTION_LLM_TENANTS", "not-a-uuid")],
-            &[("INTERACTION_LLM_TIMEOUT_S", "0")],
-            &[("INTERACTION_LLM_TIMEOUT_S", "soon")],
-            &[
-                ("INTERACTION_LLM_URL", "router.test"),
-                ("INTERACTION_LLM_TOKEN", "t"),
-            ],
-        ];
-        for bad in bads {
-            let err = with(bad).unwrap_err().to_string();
-            assert!(err.contains("INTERACTION_LLM_"), "{err}");
-        }
-    }
-
-    #[test]
     fn interaction_webhook_key_is_optional_bounded_and_redacted() {
         let c = Config::from_lookup(base).unwrap();
         assert!(c.interaction_webhook.is_none());
@@ -2694,83 +2430,6 @@ mod tests {
         let c = with("EDGE_DELIVER_URL", "http://edge.svc:8099/").unwrap();
         assert_eq!(c.edge.deliver_url.as_deref(), Some("http://edge.svc:8099"));
         assert!(with("EDGE_DELIVER_URL", "nope").is_err());
-    }
-
-    #[test]
-    fn voice_is_off_until_both_urls_and_the_token_and_redacts_the_token() {
-        let c = Config::from_lookup(base).unwrap();
-        assert!(c.voice.is_none());
-        assert_eq!(
-            c.voice_missing,
-            ["VOICE_ASR_URL", "VOICE_TTS_URL", "VOICE_TOKEN"]
-        );
-        fn with(extra: &[(&str, &str)]) -> Result<Config> {
-            Config::from_lookup(|k| {
-                extra
-                    .iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| v.to_string())
-                    .or_else(|| base(k))
-            })
-        }
-        let half = with(&[("VOICE_ASR_URL", "http://asr.test"), ("VOICE_TOKEN", "t")]).unwrap();
-        assert!(half.voice.is_none());
-        assert_eq!(half.voice_missing, ["VOICE_TTS_URL"]);
-        let c = with(&[
-            ("VOICE_ASR_URL", " http://asr.test/ "),
-            ("VOICE_TTS_URL", "https://tts.test"),
-            ("VOICE_TOKEN", "voice-secret"),
-        ])
-        .unwrap();
-        let v = c.voice.as_ref().unwrap();
-        assert_eq!(v.asr_url, "http://asr.test");
-        assert_eq!(v.tts_url, "https://tts.test");
-        assert_eq!(v.tts_voice, "af_heart");
-        assert_eq!(v.timeout_s, 330);
-        assert_eq!(v.kind, SpeechProviderKind::W2v);
-        assert!(v.platform_tenants.is_empty());
-        assert!(c.voice_missing.is_empty());
-        let t1 = uuid::Uuid::new_v4();
-        let t2 = uuid::Uuid::new_v4();
-        let tenants = format!(" {t1}, {t2} ,");
-        let c = with(&[
-            ("VOICE_ASR_URL", "http://gw.test/v1"),
-            ("VOICE_TTS_URL", "http://gw.test/v1"),
-            ("VOICE_TOKEN", "voice-secret"),
-            ("VOICE_PROVIDER_KIND", "openai_compatible"),
-            ("VOICE_PLATFORM_TENANTS", tenants.as_str()),
-        ])
-        .unwrap();
-        let v = c.voice.as_ref().unwrap();
-        assert_eq!(v.kind, SpeechProviderKind::OpenaiCompatible);
-        assert_eq!(
-            (
-                v.asr_model.as_str(),
-                v.tts_model.as_str(),
-                v.tts_voice.as_str()
-            ),
-            ("whisper-1", "tts-1", "alloy")
-        );
-        assert_eq!(v.platform_tenants, [t1, t2]);
-        assert!(
-            !format!("{c:?}").contains("voice-secret"),
-            "Debug redacts the token"
-        );
-        let bads: [&[(&str, &str)]; 5] = [
-            &[("VOICE_PROVIDER_KIND", "azure")],
-            &[("VOICE_PLATFORM_TENANTS", "not-a-uuid")],
-            &[("VOICE_TIMEOUT_S", "0")],
-            &[("VOICE_TIMEOUT_S", "soon")],
-            &[
-                ("VOICE_ASR_URL", "asr.test"),
-                ("VOICE_TTS_URL", "http://tts.test"),
-                ("VOICE_TOKEN", "t"),
-            ],
-        ];
-        for bad in bads {
-            let err = with(bad).unwrap_err().to_string();
-            assert!(err.contains("VOICE_"), "{err}");
-        }
     }
 
     #[test]

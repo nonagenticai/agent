@@ -60,8 +60,8 @@ pub async fn collect(
     ))
 }
 
-/// No backend configured (`INTERACTION_LLM_URL` / `INTERACTION_LLM_TOKEN` unset): every request is 409
-/// `provider_not_configured` (a missing tenant provider, not an outage).
+/// No backend configured: every request is 409 `provider_not_configured` (a missing tenant provider, not an
+/// outage).
 pub struct Unconfigured;
 
 impl InteractionBackend for Unconfigured {

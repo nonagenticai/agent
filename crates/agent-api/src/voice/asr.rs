@@ -6,7 +6,7 @@
 //!   `language` (only when given) and `response_format=json`.
 //!
 //! The file part is named `audio.<ext>` with the recording's content type; the answer is JSON whose `text` is the
-//! transcript. `Authorization: Bearer {VOICE_TOKEN}`. The body is built here (a fixed, tiny form) rather than with
+//! transcript. `Authorization: Bearer {token}`. The body is built here (a fixed, tiny form) rather than with
 //! reqwest's `multipart` feature. Counted as upstream `asr` / `transcribe` (crate::observability::upstream_http). Only
 //! statuses are logged.
 use super::{Clip, Stage, VoiceClient, VoiceError, transport};
@@ -131,21 +131,24 @@ mod tests {
     use axum::routing::post;
 
     use super::*;
-    use crate::config::VoiceConfig;
 
     fn client(kind: SpeechProviderKind, asr: &str) -> VoiceClient {
-        VoiceClient::from_config(&VoiceConfig {
+        VoiceClient {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap(),
             kind,
             asr_url: asr.into(),
             tts_url: "http://unused".into(),
+            asr_path: None,
+            tts_path: None,
             token: "voice-tok".into(),
             asr_model: "whisper-large".into(),
             tts_model: "tts-1".into(),
             tts_voice: "af_heart".into(),
-            timeout_s: 10,
-            platform_tenants: Vec::new(),
-        })
-        .unwrap()
+            tts_language: None,
+        }
     }
 
     fn w2v(asr: &str) -> VoiceClient {

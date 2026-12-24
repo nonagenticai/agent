@@ -4,12 +4,11 @@
 //! - [`SpeechServices`]: what transcribes and speaks; [`VoiceClient`] calls a speech gateway over HTTP in one of two
 //!   wire contracts (crate::config::SpeechProviderKind: `w2v` or `openai_compatible`; [`asr`], [`tts`]).
 //! - [`SpeechResolver`]: which speech services serve one job (async, per [`Scope`]). [`ProviderSpeech`] (B3 T4d,
-//!   D101/D102) first tries [`PlatformSpeech`], which lends the env-configured gateway to the tenants in
-//!   `VOICE_PLATFORM_TENANTS` only (owner test tenants); every other tenant brings its own gateways as B3 provider
-//!   records bound to the uses `asr` and `tts` (crate::providers::llm, `w2v` or OpenAI-compatible), read from the
-//!   job's LIVE design (D62/D69: a binding is a draft until the job publishes it). Both bound → one [`VoiceClient`]
-//!   per use for the turn, each pinned to its provider's host (crate::netguard::pinned_client); either missing → 503
-//!   `unconfigured`. Tests set a fake.
+//!   D101/D102) uses the job's own gateways, registered as tenant-services records bound to the uses `asr` and
+//!   `tts` (crate::providers::llm, `w2v` or OpenAI-compatible), read from the job's LIVE design (D62/D69: a binding
+//!   is a draft until the job publishes it). Both bound → one [`VoiceClient`] per use for the turn, each pinned to
+//!   its provider's host (crate::netguard::pinned_client); either missing → 503 `unconfigured`. Tests set a fake;
+//!   [`PlatformSpeech`] is an explicit test seam only.
 //! - [`routes`]: `POST /api/jobs/{job}/voice/turns` (multipart).
 //!
 //! The recording, the transcript and the answer are customer data: never in a log line, an audit detail or a metric
@@ -21,7 +20,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
-use crate::config::{Config, SpeechProviderKind, VoiceConfig};
+use crate::config::{Config, SpeechProviderKind};
 use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::interaction::Scope;
@@ -133,7 +132,7 @@ pub trait SpeechResolver: Send + Sync {
     ) -> BoxFuture<'a, ApiResult<Option<Arc<dyn SpeechServices>>>>;
 }
 
-/// The interim resolver: one platform gateway, lent to the allow-listed tenants only.
+/// A test-only resolver seam: one gateway lent to an explicit tenant list.
 pub struct PlatformSpeech {
     services: Option<Arc<dyn SpeechServices>>,
     tenants: HashSet<uuid::Uuid>,
@@ -152,7 +151,7 @@ impl PlatformSpeech {
 }
 
 impl PlatformSpeech {
-    /// The platform gateway when `tenant` is allow-listed and the gateway is configured.
+    /// The gateway when `tenant` is in the explicit list and the gateway is configured.
     pub fn serves(&self, tenant: Uuid) -> Option<Arc<dyn SpeechServices>> {
         if self.tenants.contains(&tenant) {
             self.services.clone()
@@ -173,7 +172,7 @@ impl SpeechResolver for PlatformSpeech {
     }
 }
 
-/// The bound on one whole call to a tenant's speech gateway when `VOICE_TIMEOUT_S` is not configured.
+/// The bound on one whole call to a tenant's speech gateway.
 /// 330 s sits 60 s above the Envoy /tts/ route timeout (270 s), itself 60 s above
 /// the gateway's 210 s TTS_REQUEST_TIMEOUT_SECS.
 pub const PROVIDER_TIMEOUT_S: u64 = 330;
@@ -326,8 +325,8 @@ fn link_at(c: &[char], i: usize) -> Option<(String, usize)> {
     Some((c[i + 1..close].iter().collect(), end + 1))
 }
 
-/// The B3 T4d resolver (D101/D102): the platform gateway for `VOICE_PLATFORM_TENANTS` (tried first), else the job's
-/// own live `asr` + `tts` providers ([`provider_clients`]).
+/// The B3 T4d resolver (D101/D102): the job's own live `asr` + `tts` providers ([`provider_clients`]); a
+/// [`PlatformSpeech`] test seam may serve its tenants first.
 pub struct ProviderSpeech {
     platform: PlatformSpeech,
 }
@@ -411,7 +410,7 @@ pub async fn provider_clients(
 
 /// A client for one resolved speech provider (`None`: not usable as one — see [`provider_clients`]).
 async fn provider_client(
-    st: &AppState,
+    _st: &AppState,
     _tenant: Uuid,
     r: &ResolvedLlm,
     stage: Stage,
@@ -419,12 +418,7 @@ async fn provider_client(
     let Some(key) = r.key.as_ref() else {
         return Ok(None);
     };
-    let timeout_s = st
-        .cfg
-        .voice
-        .as_ref()
-        .map_or(PROVIDER_TIMEOUT_S, |v| v.timeout_s);
-    let timeout = Duration::from_secs(timeout_s);
+    let timeout = Duration::from_secs(PROVIDER_TIMEOUT_S);
     let base = r.base_url.trim_end_matches('/').to_string();
     let (http, _url) = match crate::services::pinned_client(&base, timeout).await {
         Ok((http, url)) => (http, url),
@@ -464,6 +458,7 @@ async fn provider_client(
             .voice
             .clone()
             .unwrap_or_else(|| kinds::default_voice(kind).to_string()),
+        tts_language: r.language.clone(),
     }))
 }
 
@@ -484,6 +479,8 @@ pub struct VoiceClient {
     /// openai_compatible only.
     pub tts_model: String,
     pub tts_voice: String,
+    /// `tts.settings.language`: sent on the synthesis request when configured.
+    pub tts_language: Option<String>,
 }
 
 impl std::fmt::Debug for VoiceClient {
@@ -495,28 +492,6 @@ impl std::fmt::Debug for VoiceClient {
             .field("token", &"[redacted]")
             .field("tts_voice", &self.tts_voice)
             .finish()
-    }
-}
-
-impl VoiceClient {
-    /// From the config: a client bounded by `VOICE_TIMEOUT_S` (connect: 5 s).
-    pub fn from_config(c: &VoiceConfig) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(c.timeout_s))
-            .build()?;
-        Ok(Self {
-            http,
-            kind: c.kind,
-            asr_url: c.asr_url.clone(),
-            tts_url: c.tts_url.clone(),
-            asr_path: None,
-            tts_path: None,
-            token: c.token.clone(),
-            asr_model: c.asr_model.clone(),
-            tts_model: c.tts_model.clone(),
-            tts_voice: c.tts_voice.clone(),
-        })
     }
 }
 
@@ -536,15 +511,9 @@ impl SpeechServices for VoiceClient {
     }
 }
 
-/// The resolver the config names: [`ProviderSpeech`] over [`PlatformSpeech`] — a [`VoiceClient`] when the voice
-/// variables are all set (serving `VOICE_PLATFORM_TENANTS` only, tried first), else nothing (the missing names are
-/// logged, never a value) — and, for every other tenant, the job's own `asr` / `tts` providers.
-pub fn from_config(cfg: &Config) -> anyhow::Result<Arc<dyn SpeechResolver>> {
-    // BYO only: every speech service is a tenant service registration; VOICE_PLATFORM_TENANTS is
-    // not a fallback. PlatformSpeech stays available as an explicit test seam.
-    if cfg.voice.is_some() {
-        tracing::info!("voice_platform_gateway_ignored_byo_only");
-    }
+/// The resolver: every speech service is a tenant service registration (BYO only); [`PlatformSpeech`] stays
+/// available as an explicit test seam.
+pub fn from_config(_cfg: &Config) -> anyhow::Result<Arc<dyn SpeechResolver>> {
     Ok(Arc::new(ProviderSpeech::new(PlatformSpeech::new(
         None,
         Vec::new(),

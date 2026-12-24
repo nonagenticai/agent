@@ -370,25 +370,6 @@ pub async fn footprint_extras(
         "stores".into(),
         crate::knowledge::stores::footprint(conn).await?,
     );
-    type ServiceProviderRow = (String, Option<String>, Option<String>);
-    let service_rows: Vec<ServiceProviderRow> = sqlx::query_as(
-        "SELECT service, provider, token_sealed FROM tenant_service_endpoint ORDER BY service",
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-    let providers: Vec<Value> = service_rows
-        .into_iter()
-        .map(|(service, provider, token_sealed)| {
-            json!({
-                "name": provider.unwrap_or_else(|| service.clone()),
-                "token_mode": "tenant_key",
-                "test_ok": Value::Null,
-                "service": service,
-                "token_present": token_sealed.is_some(),
-            })
-        })
-        .collect();
-    f.insert("llm_providers".into(), Value::Array(providers));
     let bundle = match bundle_key {
         Some(key) => json!({
             "key": key,

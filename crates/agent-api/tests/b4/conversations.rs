@@ -1275,11 +1275,14 @@ async fn chat_profile_tells_the_tester_what_a_test_needs() {
     let items = b["test_readiness"]["items"].as_array().unwrap();
     let item = items
         .iter()
-        .find(|i| i["code"] == "llm_inference_not_provisioned")
-        .unwrap_or_else(|| panic!("llm_inference_not_provisioned item: {b}"));
-    assert_eq!(item["title"], "Language model access is still being set up");
-    assert_eq!(item["fix_label"], "View setup status");
-    assert_eq!(item["href"], "/admin");
+        .find(|i| i["code"] == "qualify_unbound")
+        .unwrap_or_else(|| panic!("qualify_unbound item: {b}"));
+    assert_eq!(
+        item["title"],
+        "This job has no language model connected yet"
+    );
+    assert_eq!(item["fix_label"], "Connect a model");
+    assert_eq!(item["href"], "/admin/services");
     assert!(b["test_readiness"]["template_errors"].is_array(), "{b}");
     // a provisioned tenant is served by the router under its own licence: bound, no item
     let ok = setup_tenant("tbp-profile-provisioned", true).await;
@@ -1290,7 +1293,7 @@ async fn chat_profile_tells_the_tester_what_a_test_needs() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|i| i["code"] != "llm_inference_not_provisioned"),
+            .all(|i| i["code"] != "qualify_unbound"),
         "{b}"
     );
 }

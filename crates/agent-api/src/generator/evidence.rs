@@ -517,10 +517,9 @@ async fn classify_inner(
             .await
             .ok();
         let q = question(&acts);
-        let provider = r.provider_id.map_or_else(
-            || crate::turn::qualify::INTERNAL_PROVIDER.to_owned(),
-            |p| p.to_string(),
-        );
+        let provider = r
+            .provider_id
+            .map_or_else(|| r.service.clone(), |p| p.to_string());
         for batch in pending.chunks(BATCH) {
             let asked: Vec<Asked> = match (&laya, &q) {
                 (Some(laya), Some(q)) if !acts.is_empty() => {

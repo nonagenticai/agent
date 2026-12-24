@@ -54,7 +54,7 @@ use crate::design::{DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::knowledge::{generations, stores};
 use crate::netguard;
-use crate::providers::kinds::Slot;
+use crate::providers::kinds::{self, Slot};
 use crate::providers::secret::{self, SecretText};
 use crate::providers::slots::{
     self, OP, PushPayload, PushSlot, PushedKey, WITHHELD, WITHHELD_ROOTS,
@@ -348,7 +348,7 @@ fn entry_input(slot: Slot, e: &PushSlot, key: Option<&SecretText>, residency: &s
     m.insert("model".into(), json!(e.model.clone().unwrap_or_default()));
     m.insert("regions".into(), json!([residency]));
     m.insert("zdr".into(), json!(true));
-    if let Some(d) = slot.dims() {
+    if let Some(d) = e.dims.or_else(|| slot.dims()) {
         m.insert("dims".into(), json!(d));
     }
     if let Some(k) = key {
@@ -740,10 +740,15 @@ async fn locked(
 /// The embed model the tenant row runs once `e` is pushed: its model, or the deployment default's when the push
 /// removes the registration (F-08 reset).
 fn pushed_embed_id(e: &PushSlot) -> Option<String> {
+    let dims = e.dims.unwrap_or(kinds::EMBED_DIMS);
     if e.configured {
-        e.model.as_deref().map(Slot::embed_model_id)
+        e.model
+            .as_deref()
+            .map(|m| Slot::embed_model_id_with(m, dims))
     } else {
-        Slot::Embed.deployment_default().map(Slot::embed_model_id)
+        Slot::Embed
+            .deployment_default()
+            .map(|m| Slot::embed_model_id_with(m, dims))
     }
 }
 
@@ -1018,6 +1023,7 @@ mod tests {
             key_ref: key_ref.then(uuid::Uuid::new_v4),
             version: 2,
             release: Some("cfg-2026-10-21.1".into()),
+            dims: None,
         }
     }
 

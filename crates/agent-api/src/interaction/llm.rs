@@ -1,10 +1,9 @@
-//! The staff draft playground's backend: an OpenAI-compatible `POST {url}/chat/completions` with `stream: true` (the
-//! in-cluster `inference-router`). D109 (KH T6): it never answers a customer party — those are B4 runtime turns
-//! (crate::interaction::respond); it is constructed only in crate::interaction (`from_config`, `client_for`).
+//! The staff draft playground's backend: an OpenAI-compatible `POST /chat/completions` with `stream: true` at the
+//! tenant's `qualify` service endpoint. D109 (KH T6): it never answers a customer party — those are B4 runtime turns
+//! (crate::interaction::respond); it is constructed only in crate::interaction (`client_for`).
 //!
-//! - Tenants: a platform-hosted model is not for production. It serves ONLY the allow-listed test tenants
-//!   (`INTERACTION_LLM_TENANTS`); any other tenant gets [`BackendError::NotConfigured`] (409 `provider_not_configured`)
-//!   before any upstream call, until B3 tenant providers resolve per tenant.
+//! - Tenants: each passthrough serves the single tenant whose `qualify` provider it was resolved for; any other
+//!   tenant gets [`BackendError::NotConfigured`] (409 `provider_not_configured`) before any upstream call.
 //! - Messages: one `system` message (the request's instructions, else "You are the assistant for job {job_key}."),
 //!   then the input in order, each message's parts joined by newlines (data parts as compact JSON).
 //! - The answer is read as server-sent events: each `data:` line's `choices[0].delta.content` is a
@@ -26,7 +25,6 @@ use serde_json::{Value, json};
 
 use super::backend::InteractionBackend;
 use super::model::{BackendError, BackendEvent, InteractionRequest, Usage};
-use crate::config::InteractionLlmConfig;
 
 /// The system message when the request carries no instructions; `{job_key}` is replaced.
 pub const DEFAULT_INSTRUCTIONS: &str = "You are the assistant for job {job_key}.";
@@ -47,8 +45,8 @@ pub struct LlmPassthrough {
     /// The only tenants served; everyone else is [`BackendError::NotConfigured`].
     pub tenants: HashSet<uuid::Uuid>,
     /// Send the request's tenant as `X-Effective-Tenant-Id` (crate::providers::llm::ResolvedLlm::effective_tenant),
-    /// with the rest of the router identity (crate::providers::llm::router_identity_headers): the platform-hosted
-    /// model only, never a tenant's own provider.
+    /// with the rest of the router identity (crate::providers::llm::router_identity_headers): the inference-router
+    /// service endpoint only, never another provider.
     pub effective_tenant: bool,
     /// The `X-Actor-Id` of those calls (agent's service account, `SERVICE_ACTOR_ID`); sent only with
     /// [`Self::effective_tenant`].
@@ -70,30 +68,6 @@ impl std::fmt::Debug for LlmPassthrough {
 }
 
 impl LlmPassthrough {
-    /// From the config: a client bounded by `INTERACTION_LLM_TIMEOUT_S` (connect: 5 s). The configured URL is the
-    /// platform-hosted model, so each call names its tenant and the router identity, `actor` (`SERVICE_ACTOR_ID`) as
-    /// its `X-Actor-Id`.
-    pub fn from_config(
-        c: &InteractionLlmConfig,
-        actor: Option<uuid::Uuid>,
-    ) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(c.timeout_s))
-            .build()?;
-        Ok(Self {
-            http,
-            url: c.url.clone(),
-            api_format: "openai_chat".into(),
-            token: c.token.clone(),
-            model: c.model.clone(),
-            default_instructions: DEFAULT_INSTRUCTIONS.into(),
-            tenants: c.tenants.iter().copied().collect(),
-            effective_tenant: true,
-            actor,
-        })
-    }
-
     /// The request URL of one call from the shared format adapter.
     pub fn request_url(&self) -> String {
         crate::services::formats::chat_url(&self.url, &self.api_format, &self.model)
@@ -132,7 +106,7 @@ impl InteractionBackend for LlmPassthrough {
         if !self.tenants.contains(&req.tenant) {
             return stream::once(async {
                 Err(BackendError::NotConfigured(
-                    "the tenant is not on INTERACTION_LLM_TENANTS".into(),
+                    "this backend serves another tenant".into(),
                 ))
             })
             .boxed();
@@ -509,17 +483,21 @@ mod tests {
     use crate::interaction::model::{Message, Part, Role, Scope};
 
     fn llm(url: &str) -> LlmPassthrough {
-        LlmPassthrough::from_config(
-            &InteractionLlmConfig {
-                url: url.into(),
-                token: "tok-1".into(),
-                model: "local-llm".into(),
-                timeout_s: 10,
-                tenants: vec![uuid::Uuid::nil()],
-            },
-            Some(SERVICE_ACTOR),
-        )
-        .unwrap()
+        LlmPassthrough {
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap(),
+            url: url.into(),
+            api_format: "openai_chat".into(),
+            token: "tok-1".into(),
+            model: "local-llm".into(),
+            default_instructions: DEFAULT_INSTRUCTIONS.into(),
+            tenants: HashSet::from([uuid::Uuid::nil()]),
+            effective_tenant: true,
+            actor: Some(SERVICE_ACTOR),
+        }
     }
 
     /// agent's service account (`SERVICE_ACTOR_ID`) in these tests.
