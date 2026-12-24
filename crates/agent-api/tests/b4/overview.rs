@@ -599,9 +599,14 @@ async fn pulse_counts_prod_operation_calls_from_every_release() {
     let fx = setup().await;
     let (r1, r2) = ("cfg-2026-10-01.1", "cfg-2026-10-15.1");
     // two routed systems (`shop`, `legacy`): the overview's health rows for them come from current-release calls only
-    common::platform::publish_template(&fx.e, "pulse_overview_shop", "1", &[])
-        .await
-        .unwrap();
+    common::platform::publish_template(
+        &fx.e,
+        "pulse_overview_shop",
+        "1",
+        &[common::platform::Op::star("order", "read")],
+    )
+    .await
+    .unwrap();
     for instance in ["shop", "legacy"] {
         sqlx::query(
             "INSERT INTO connector_instance (tenant_id, id, label, template_scope, template_key, \
