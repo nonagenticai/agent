@@ -130,9 +130,10 @@ async fn services_api_is_write_only_for_tokens_and_guards_destinations() {
     let (s, list) = common::send(&e.app, common::get("/api/services", Some(&admin))).await;
     assert_eq!(s, StatusCode::OK, "{list}");
     let items = list["services"].as_array().unwrap();
-    assert_eq!(items.len(), 17);
+    assert_eq!(items.len(), 18);
     assert_eq!(items[0]["service"], "llm_small");
-    assert_eq!(items[16]["service"], "strata_ingest");
+    assert_eq!(items[15]["service"], "media_discovery");
+    assert_eq!(items[17]["service"], "strata_ingest");
     assert_eq!(items[0]["token_present"], true);
     let first_sealed: Option<String> = sqlx::query_scalar(
         "SELECT token_sealed FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = 'llm_small'",
