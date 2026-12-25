@@ -1658,7 +1658,7 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let mut fired = false;
     let mut all_safe = true;
 
-    let mut judge_shape =
+    let judge_shape =
         |s: &Shape, c_obj: bool, matched_ok: bool, fired: &mut bool, all_safe: &mut bool| {
             let matched_bad = shape_matched(&bad, s, lang);
             let concept = shape_concept(&s.word, lang);
