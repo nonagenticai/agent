@@ -15,7 +15,8 @@ use std::marker::PhantomData;
 use axum::Router;
 use axum::extract::{FromRequest, FromRequestParts, OptionalFromRequest, Path, Request, State};
 use axum::http::request::Parts;
-use axum::response::Json;
+use axum::http::{HeaderValue, Uri, header};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,8 +63,27 @@ async fn not_found() -> ServiceError {
     ServiceError::not_found()
 }
 
-async fn method_not_allowed() -> ServiceError {
-    ServiceError::method_not_allowed()
+/// The contract `Allow` header of a `/api/services*` path: `/api/services` → GET; a service path →
+/// GET, PUT, DELETE; its `/test` subpath → POST.
+fn allow_for(path: &str) -> Option<&'static str> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["api", "services"] => Some("GET"),
+        ["api", "services", _] => Some("GET, PUT, DELETE"),
+        ["api", "services", _, "test"] => Some("POST"),
+        _ => None,
+    }
+}
+
+async fn method_not_allowed(uri: Uri) -> Response {
+    let mut resp = ServiceError::method_not_allowed().into_response();
+    // axum's automatic Allow also lists HEAD; emit the contract's exact method list and the route
+    // future leaves an explicit Allow untouched.
+    if let Some(allow) = allow_for(uri.path()) {
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static(allow));
+    }
+    resp
 }
 
 fn known_service(service: &str) -> ServiceResult<()> {
