@@ -296,19 +296,41 @@ pub fn router_identity_headers(tenant: Uuid, actor: Option<Uuid>) -> Vec<(&'stat
     h
 }
 
+/// Whether `destination` is an estate inference-router entry point: the public gateway's `/inference-router`
+/// route on the estate domain, or a host named `inference-router` (the internal ingress name and the cluster
+/// Service). A third-party BYO endpoint registered with the `inference_router` format keeps its own URL.
+fn is_estate_router_destination(destination: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(destination) else {
+        return false;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "api.nonagentic.ai" {
+        return url.path() == "/inference-router" || url.path().starts_with("/inference-router/");
+    }
+    host.split('.').next() == Some("inference-router")
+}
+
 /// The base URL a resolved `inference_router`-format service should call: the operator's configured in-cluster
-/// endpoint when one is set (`INTERNAL_INFERENCE_ROUTER_URL`), else `None` (the stored destination is used
-/// unchanged). The `inference_router` format is the estate router's API; the operator env names the endpoint the
-/// agent calls instead of the stored gateway URL.
+/// endpoint when one is set (`INTERNAL_INFERENCE_ROUTER_URL`) and the stored destination is an estate router entry
+/// point, else `None` (the stored destination is used unchanged).
 ///
 /// The public gateway deliberately strips the caller identity family (`X-Effective-Tenant-Id`, `X-App-Id`,
 /// `X-Actor-Id`), so a router call through it bills the caller's own tenant while the agent's `X-Project-Id`
 /// names the END tenant's tenant-level project — which billing refuses as another registered tenant's
 /// tenant-level project (`is_tenant_id`), leaving `project_id` NULL. The in-cluster Service preserves the
 /// delegation.
-pub fn internal_router_base(api_format: &str, internal_url: Option<&str>) -> Option<String> {
+pub fn internal_router_base(
+    destination: &str,
+    api_format: &str,
+    internal_url: Option<&str>,
+) -> Option<String> {
     let internal = internal_url?;
-    (api_format == "inference_router").then(|| internal.to_string())
+    (api_format == "inference_router" && is_estate_router_destination(destination))
+        .then(|| internal.to_string())
 }
 
 /// The client for the operator's in-cluster inference-router endpoint (a config URL, not tenant input, so — like
@@ -516,10 +538,12 @@ async fn resolve_with(
     // them its cost events carry no project (measured 2026-12-22: the agent's inference-router endpoints billed to
     // svc-agent-api with project_id NULL). Every other BYO endpoint keeps the ordinary third-party lane with none.
     let router = ep.api_format == "inference_router";
-    // An `inference_router`-format service is called at the operator's in-cluster endpoint when configured
+    // An estate inference-router destination is called at the operator's in-cluster endpoint when configured
     // (`INTERNAL_INFERENCE_ROUTER_URL`): the public gateway strips the identity family the router bills the
-    // delegated tenant on. Every other format keeps its stored destination and the destination policy.
+    // delegated tenant on. A third-party BYO destination and every other format keep their stored URL and
+    // the destination policy.
     let (base_url, internal_endpoint) = match internal_router_base(
+        &ep.destination_url,
         &ep.api_format,
         internal.internal_inference_router_url.as_deref(),
     ) {
@@ -753,19 +777,49 @@ mod tests {
     }
 
     #[test]
-    fn the_internal_router_base_replaces_only_the_inference_router_format() {
+    fn the_internal_router_base_replaces_only_estate_router_destinations() {
         let internal = "http://router.router:8150/api";
-        assert_eq!(
-            internal_router_base("inference_router", Some(internal)).as_deref(),
-            Some(internal)
-        );
-        // Another format or no configured internal URL keeps the stored destination.
-        for (format, internal_url) in [
-            ("openai_chat", Some(internal)),
-            ("systemone_jev", Some(internal)),
-            ("inference_router", None),
+        for dest in [
+            "https://api.nonagentic.ai/inference-router",
+            "https://api.nonagentic.ai/inference-router/",
+            "https://inference-router.example/api",
+            "http://inference-router.inference-router:8150/api",
         ] {
-            assert_eq!(internal_router_base(format, internal_url), None, "{format}");
+            assert_eq!(
+                internal_router_base(dest, "inference_router", Some(internal)).as_deref(),
+                Some(internal),
+                "{dest}"
+            );
+        }
+        // A third-party BYO endpoint, another estate-domain path, another format, or no configured internal
+        // URL keeps the stored destination.
+        for (dest, format, internal_url) in [
+            (
+                "https://llm.example.com/inference-router",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai/laya",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai/inference-router",
+                "openai_chat",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai/inference-router",
+                "inference_router",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                internal_router_base(dest, format, internal_url),
+                None,
+                "{dest} {format}"
+            );
         }
     }
 

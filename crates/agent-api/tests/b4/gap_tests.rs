@@ -121,12 +121,13 @@ async fn tenant_qualify_service_resolves_and_unregistered_uses_are_unconfigured(
     assert_eq!(err.code(), "unconfigured");
 }
 
-/// An `inference_router`-format endpoint is called at the configured INTERNAL_INFERENCE_ROUTER_URL (bypassing
+/// An estate `inference_router` endpoint is called at the configured INTERNAL_INFERENCE_ROUTER_URL (bypassing
 /// the public gateway whose ext-authz Lua filter strips X-Effective-Tenant-Id / X-App-Id / X-Actor-Id), while a
-/// non-router provider keeps its stored destination and the destination policy.
+/// third-party BYO `inference_router` destination and a non-router provider keep their stored destination and the
+/// destination policy.
 #[tokio::test]
-async fn an_inference_router_endpoint_resolves_to_the_configured_internal_base() {
-    const INTERNAL_ROUTER: &str = "http://router.router:8150/api";
+async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_does_not() {
+    const INTERNAL_ROUTER: &str = "http://router.router.svc.cluster.local:8150/api";
     let e = common::env_with(|vars| {
         common::services::with_keys(vars);
         vars.insert(
@@ -176,6 +177,24 @@ async fn an_inference_router_endpoint_resolves_to_the_configured_internal_base()
         header("X-Project-Id"),
         Some(llm::tenant_level_project_id(f.tenant).to_string())
     );
+
+    common::services::put(
+        &e,
+        f.tenant,
+        "llm_small",
+        Some("acme"),
+        "inference_router",
+        "https://llm.example.com/inference-router",
+        "local-llm",
+        GOOD,
+    )
+    .await;
+    let r = resolve_live(&e, ctx, &f, Use::Qualify)
+        .await
+        .expect("resolves")
+        .expect("a row serves qualify");
+    assert_eq!(r.base_url, "https://llm.example.com/inference-router");
+    assert!(!r.internal_endpoint);
 
     common::services::put(
         &e,
