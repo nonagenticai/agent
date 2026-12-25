@@ -1855,7 +1855,7 @@ fn push_facts_leaf(leaf: &str, reply_norm: &str, out: &mut String, left: &mut us
         return;
     }
     let chars: Vec<char> = leaf.chars().collect();
-    if chars.len() + 1 <= *left {
+    if chars.len() < *left {
         out.push_str(leaf);
         out.push('\n');
         *left -= chars.len() + 1;
