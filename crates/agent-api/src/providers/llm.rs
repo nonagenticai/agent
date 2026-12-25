@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::config::InternalProvidersConfig;
 use crate::crypto::keyring::Keyring;
 use crate::design::{DesignOf, JobRef, Registry};
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::tenants::app_licence::App;
 
@@ -227,9 +227,19 @@ pub struct ResolvedLlm {
     pub api_format: String,
     /// The canonical service key that served the use (`llm_small`, `llm_medium`, `decision_model`, `asr`, `tts`).
     pub service: String,
+    /// True when [`Self::base_url`] is the operator's in-cluster inference-router endpoint
+    /// (`INTERNAL_INFERENCE_ROUTER_URL`) rather than the stored tenant destination: calls then use the plain
+    /// in-cluster client ([`internal_client`]) instead of the tenant destination policy.
+    pub internal_endpoint: bool,
 }
 
 impl ResolvedLlm {
+    /// The HTTP client for calls to this provider: the operator-config in-cluster client for the internal
+    /// inference-router endpoint, else the destination policy's pinned client.
+    pub async fn client(&self, timeout: Duration) -> Result<reqwest::Client, ApiError> {
+        llm_client(self.internal_endpoint, &self.base_url, timeout).await
+    }
+
     /// The platform call made for the person `sub` (when it is a non-nil uuid): its `X-Actor-Id` is that person,
     /// not agent's service account ([`caller_actor`]). A tenant provider's call gets no actor either way.
     pub fn acting_for(mut self, sub: Option<&str>) -> Self {
@@ -284,6 +294,80 @@ pub fn router_identity_headers(tenant: Uuid, actor: Option<Uuid>) -> Vec<(&'stat
         h.push((ACTOR_ID_HEADER, a.to_string()));
     }
     h
+}
+
+/// Whether `destination` is an estate inference-router entry point: the public gateway's `/inference-router`
+/// route, the `.internal` ingress host, or the in-cluster Service. A third-party BYO endpoint registered with the
+/// `inference_router` format keeps its own URL.
+fn is_estate_router_destination(destination: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(destination) else {
+        return false;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    match host.as_str() {
+        "api.nonagentic.ai" => {
+            url.path() == "/inference-router" || url.path().starts_with("/inference-router/")
+        }
+        "inference-router.internal" | "inference-router.inference-router.svc.cluster.local" => true,
+        _ => false,
+    }
+}
+
+/// The base URL a resolved `inference_router`-format service should call: the operator's configured in-cluster
+/// endpoint when one is set (`INTERNAL_INFERENCE_ROUTER_URL`) and the stored destination is an estate router entry
+/// point, else `None` (the stored destination is used unchanged).
+///
+/// The public gateway deliberately strips the caller identity family (`X-Effective-Tenant-Id`, `X-App-Id`,
+/// `X-Actor-Id`), so a router call through it bills the caller's own tenant (`svc-agent-api`) while the agent's
+/// `X-Project-Id` names the END tenant's tenant-level project — which billing refuses as another registered
+/// tenant's tenant-level project (`is_tenant_id`), leaving `project_id` NULL. The in-cluster Service preserves
+/// the delegation.
+pub fn internal_router_base(
+    destination: &str,
+    api_format: &str,
+    internal_url: Option<&str>,
+) -> Option<String> {
+    let internal = internal_url?;
+    (api_format == "inference_router" && is_estate_router_destination(destination))
+        .then(|| internal.to_string())
+}
+
+/// The client for the operator's in-cluster inference-router endpoint (a config URL, not tenant input, so — like
+/// [`platform_client`] — it does not pass the tenant destination policy's https-only rule; the URL itself is
+/// validated at boot as an in-cluster `*.svc.cluster.local` base). No proxy, no redirects, connect 5 s, total
+/// `timeout`.
+pub fn internal_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?)
+}
+
+/// The HTTP client of a resolved model: [`internal_client`] for the operator in-cluster router endpoint, else the
+/// tenant destination policy's pinned client for `base_url`.
+pub async fn llm_client(
+    internal_endpoint: bool,
+    base_url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, ApiError> {
+    if internal_endpoint {
+        return internal_client(timeout).map_err(|_| {
+            ApiError::Unavailable(
+                "unavailable",
+                "the service client could not be built".into(),
+                None,
+            )
+        });
+    }
+    crate::services::pinned_client(base_url, timeout)
+        .await
+        .map(|(client, _url)| client)
 }
 
 /// The client of the platform's own model (config URL, not tenant input, so not through netguard): connect 5 s,
@@ -431,8 +515,9 @@ async fn resolve_with(
     tenant: Uuid,
     use_: Use,
     keyring: Option<&Keyring>,
-    service_actor: Option<Uuid>,
+    internal: &InternalProvidersConfig,
 ) -> ApiResult<Option<ResolvedLlm>> {
+    let service_actor = internal.service_actor_id;
     let service = service_for_use(use_);
     let ep = crate::services::resolve_endpoint(&mut *c, keyring, tenant, service).await?;
     let voice = if use_ == Use::Tts {
@@ -456,9 +541,20 @@ async fn resolve_with(
     // them its cost events carry no project (measured 2026-12-22: the agent's inference-router endpoints billed to
     // svc-agent-api with project_id NULL). Every other BYO endpoint keeps the ordinary third-party lane with none.
     let router = ep.api_format == "inference_router";
+    // An estate router destination is called at the operator's in-cluster endpoint when configured
+    // (`INTERNAL_INFERENCE_ROUTER_URL`): the public gateway strips the identity family the router bills the
+    // delegated tenant on. A third-party BYO destination keeps its own URL and the destination policy.
+    let (base_url, internal_endpoint) = match internal_router_base(
+        &ep.destination_url,
+        &ep.api_format,
+        internal.internal_inference_router_url.as_deref(),
+    ) {
+        Some(internal_url) => (internal_url, true),
+        None => (ep.destination_url, false),
+    };
     Ok(Some(ResolvedLlm {
         provider_id: Some(ep.id),
-        base_url: ep.destination_url,
+        base_url,
         model: ep.model,
         kind: kind_for_format(&ep.api_format),
         funding: "tenant_byo",
@@ -470,6 +566,7 @@ async fn resolve_with(
         tenant_licence: None,
         api_format: ep.api_format,
         service: service.to_string(),
+        internal_endpoint,
     }))
 }
 
@@ -513,7 +610,7 @@ pub async fn resolve(
         tenant,
         use_,
         st.provider_keyring.as_deref(),
-        st.cfg.internal_providers.service_actor_id,
+        &st.cfg.internal_providers,
     )
     .await
 }
@@ -527,14 +624,7 @@ pub async fn resolve_in(
     use_: Use,
     _of: &DesignOf,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    resolve_with(
-        &mut *c,
-        tenant,
-        use_,
-        ctx.keyring,
-        ctx.internal.service_actor_id,
-    )
-    .await
+    resolve_with(&mut *c, tenant, use_, ctx.keyring, ctx.internal).await
 }
 
 /// Counter of [`resolve`] refusals, by `code`.
@@ -686,5 +776,83 @@ mod tests {
             ]
         );
         assert_eq!(g[1], [None, None, None, None]);
+    }
+
+    #[test]
+    fn the_internal_router_base_replaces_only_estate_router_destinations() {
+        let internal = "http://inference-router.inference-router.svc.cluster.local:8150/api";
+        for dest in [
+            "https://api.nonagentic.ai/inference-router",
+            "https://api.nonagentic.ai/inference-router/",
+            "https://inference-router.internal",
+            "http://inference-router.inference-router.svc.cluster.local:8150/api",
+        ] {
+            assert_eq!(
+                internal_router_base(dest, "inference_router", Some(internal)).as_deref(),
+                Some(internal),
+                "{dest}"
+            );
+        }
+        // A third-party BYO endpoint, another api.nonagentic.ai path, another format, or no configured
+        // internal URL keeps the stored destination.
+        for (dest, format, internal_url) in [
+            (
+                "https://llm.example.com/v1",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai/laya",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai/inference-router",
+                "openai_chat",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai/inference-router",
+                "inference_router",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                internal_router_base(dest, format, internal_url),
+                None,
+                "{dest} {format}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_internal_client_calls_an_http_in_cluster_endpoint_with_the_router_identity() {
+        let (url, seen) = identity_upstream().await;
+        // The tenant destination policy refuses this plain-http loopback URL; the internal router client is a
+        // config URL (like platform_client) and must still reach it and carry the identity headers.
+        assert!(
+            crate::services::policy::pinned_client(&url, Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+        let client = llm_client(true, &url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let tenant = Uuid::parse_str("0195f48b-d000-7000-8000-000000000100").unwrap();
+        let mut call = client.post(&url);
+        for (k, v) in router_identity_headers(tenant, Some(SERVICE_ACTOR)) {
+            call = call.header(k, v);
+        }
+        call.send().await.unwrap();
+        let g = seen.lock().unwrap();
+        assert_eq!(
+            g[0],
+            [
+                Some(tenant.to_string()),
+                Some("agent".to_string()),
+                Some(tenant_level_project_id(tenant).to_string()),
+                Some(SERVICE_ACTOR.to_string()),
+            ]
+        );
     }
 }

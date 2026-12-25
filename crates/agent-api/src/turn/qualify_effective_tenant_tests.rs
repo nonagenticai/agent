@@ -141,6 +141,7 @@ async fn model_builds_a_keyed_byo_service_model_without_router_identity() {
         tenant_licence: None,
         api_format: "openai_chat".into(),
         service: "llm_small".into(),
+        internal_endpoint: false,
     };
     let m = model_in(&netguard::Policy::default(), tenant, resolved)
         .await
