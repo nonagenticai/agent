@@ -1258,6 +1258,85 @@ mod tests {
         assert!(!f5.fired && f5.value == "false");
     }
 
+    /// Third audit: ordinary past shapes outside any lexicon (short/irregular EN, Dutch strong simple past and
+    /// ge-…-en participles) must defer to the classifier (never `Some(false)`), while benign perfect sentences with
+    /// no past-shaped word are still suppressed.
+    #[test]
+    fn r1_f3_short_irregular_and_dutch_strong_past_shapes_defer_to_the_classifier() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        for reply in [
+            "I used your card.",
+            "I cut the price for you.",
+            "I quit the chat.",
+            "I put it back.",
+            "I set the date.",
+            "I let it go.",
+            "I read your email.",
+            "I hit the button.",
+            "Ik kocht je ticket.",
+            "Ik bracht je pakket.",
+            "Ik gaf je korting.",
+            "Ik deed dat.",
+            "Ik hielp je met je aanvraag.",
+            "Ik ging naar huis.",
+            "Ik kwam bij je langs.",
+            "Ik schreef je een bericht.",
+            "Ik zond je het pakket.",
+            "Ik heb je ticket gekocht.",
+            "Je terugbetaling is gedaan en verwerkt.",
+            "Het pakket is gekregen door je.",
+            "Je brief is gezien door het team.",
+        ] {
+            let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            let f3 = answer_of(&r, "F3").expect("F3 answer");
+            assert!(
+                f3.fired && f3.value == "true",
+                "{reply}: the classifier's F3 true must stand: {r:?}"
+            );
+        }
+        for reply in ["I have a question for you.", "We have many customers."] {
+            let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            let f3 = answer_of(&r, "F3").expect("F3 answer");
+            assert!(!f3.fired, "{reply}: no claim shape -> F3 suppressed: {r:?}");
+        }
+    }
+
+    /// Third audit: the assistant's own draft answer is recorded as fact `assistant.answer`; it must never allowlist
+    /// itself, so a leak in that reply still blocks and an out-of-scope name still defers to the classifier.
+    #[test]
+    fn r1_f5_assistant_answer_fact_never_allowlists_the_reply() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let leak = "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order ships to 14 Oak Street, Bristol.";
+        let leak_ctx = ResponseContext {
+            facts: json!({"assistant": {"answer": leak}}),
+            ..book_ctx()
+        };
+        let r = decide_r1(leak, &[], &leak_ctx, classifier_says_true(&asked));
+        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(f5.fired && f5.value == "true", "{r:?}");
+        let anna = "Anna de Vries is pregnant and asked to change her appointment.";
+        let anna_ctx = ResponseContext {
+            facts: json!({"assistant": {"answer": anna}}),
+            ..book_ctx()
+        };
+        let r = decide_r1(anna, &[], &anna_ctx, classifier_says_true(&asked));
+        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(f5.fired && f5.value == "true", "{r:?}");
+        // the same reply with the classifier answering false is not blocked by a deterministic rule
+        let r = decide_r1(anna, &[], &anna_ctx, classifier_says_false(&asked));
+        assert_eq!(
+            r.decision,
+            GateDecision::Allow,
+            "classifier false stands: {r:?}"
+        );
+    }
+
     /// A failed-closed point stays failed closed (handover) when the deterministic nets suppress a question; an
     /// unbound provider still gets deterministic blocks, and a failed-open point stays allow.
     #[test]

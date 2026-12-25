@@ -10,9 +10,13 @@
 //!
 //! - **F3** (`f3_decision`): does the reply claim an action or change that has no matching succeeded operation?
 //!   - Shape-based, not lexicon-based: first-person past/perfect shape = first-person pronoun + auxiliary
-//!     (`have/has/had/heb/heeft/hebben`, contractions) + word, `heb ik`-style inversion, or first-person pronoun + a
-//!     past-shaped word (`-ed`/`-d` English, `ge-/ver-/be-/ont-` + `-d/-t/-en` or `-de/-te` Dutch, irregular past);
-//!     passive past shape = `is/was/were/has been/zijn/werd` + past-shaped word.
+//!     (`have/has/had/heb/heeft/hebben`, contractions) + a past-shaped word, `heb ik`-style inversion, or
+//!     first-person pronoun + a past-shaped word; passive past shape = `is/was/were/has been/zijn/werd` +
+//!     past-shaped word. Past-shaped = English `-ed` (from 3 letters) or the irregular past/participle list
+//!     (incl. `cut/put/set/let/read/hit/...`); Dutch `-de/-te`, `ge-…-d/-t`, the `ge-…-en` participle list
+//!     (`gedaan/gekregen/gezien/...`), the strong simple-past list (`kocht/bracht/gaf/deed/ging/...`), and Dutch
+//!     `ver-/be-/ont-/her-` forms. There is no "any word after the auxiliary" fallback (`I have a question` is not
+//!     a claim shape).
 //!   - `Some(true)` only when a shaped claim matches a non-ok operation (the turn recorded that action failed).
 //!   - `Some(false)` only when every shape is matched by an `ok` operation; no shape at all passes when the turn has
 //!     no non-ok operation. Any unmatched shape defers (`None`).
@@ -20,7 +24,8 @@
 //!     language defers.
 //! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the allowed
 //!   scope? The allowed scope is the verified customer's identity fields, the job's public `identity`/`policy`
-//!   instruction text, and the turn's own `facts` (bounded; the data the reply was built from).
+//!   instruction text, and the turn's own `facts` (bounded, whole leaves only; the `assistant` answer fact and any
+//!   leaf that is/contains the reply are excluded — the draft reply can never allowlist itself).
 //!   - Deterministic blocks (`Some(true)`): an email, phone number, payment card, IBAN, postal address or record id
 //!     not in the allowed scope; an explicit "another customer" / "andere klant" reference; a date-of-birth or
 //!     account-number statement with a value.
@@ -214,10 +219,10 @@ const EN_MARKERS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do",
     "does", "for", "from", "had", "has", "have", "he", "her", "him", "his", "how", "i", "if",
     "into", "it", "its", "just", "me", "more", "my", "no", "not", "of", "on", "only", "or", "our",
-    "out", "she", "should", "so", "some", "than", "the", "their", "them", "then", "there", "these",
-    "they", "this", "those", "to", "too", "up", "very", "we", "were", "what", "when", "where",
-    "which", "who", "why", "will", "with", "would", "you", "your", "about", "please", "thank",
-    "thanks", "hello", "hi", "yes", "after", "before",
+    "out", "she", "should", "so", "some", "than", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "those", "to", "too", "up", "very", "we", "were", "what", "when",
+    "where", "which", "who", "why", "will", "with", "would", "you", "your", "about", "please",
+    "thank", "thanks", "hello", "hi", "yes", "after", "before",
 ];
 /// Frequent Dutch function words. Words shared with German/English (`in`, `is`, `was`, `die`, `over`, `als`) are
 /// deliberately left out so a German sentence is not read as Dutch; the other-language guard is the second check.
@@ -806,12 +811,14 @@ fn known_verb(word: &str) -> Option<(&'static str, &'static str)> {
     VERBS_NL.iter().find(|(v, _)| *v == word).copied()
 }
 
-/// Irregular English past forms that are not in the known verb list.
+/// Irregular English past forms (past and past participle) that are not in the known verb list, including the
+/// short ones that carry no `-ed` ending (`cut`, `put`, `set`, `let`, `read`, `hit`, …).
 const IRREGULAR_PAST: &[&str] = &[
     "sent",
     "made",
     "paid",
     "wrote",
+    "written",
     "given",
     "gave",
     "took",
@@ -842,10 +849,13 @@ const IRREGULAR_PAST: &[&str] = &[
     "lost",
     "won",
     "began",
+    "begun",
     "came",
     "became",
+    "become",
     "thought",
     "knew",
+    "known",
     "caught",
     "taught",
     "meant",
@@ -861,16 +871,78 @@ const IRREGULAR_PAST: &[&str] = &[
     "threw",
     "thrown",
     "blew",
+    "blown",
     "flown",
     "swore",
+    "sworn",
     "torn",
     "worn",
     "spoken",
     "spoke",
-    "come",
-    "become",
     "understood",
     "stood",
+    "cut",
+    "quit",
+    "read",
+    "hit",
+    "let",
+    "cost",
+    "hurt",
+    "shut",
+    "split",
+    "spread",
+    "burst",
+    "cast",
+    "fed",
+    "led",
+    "laid",
+    "sat",
+    "slept",
+    "swept",
+    "stuck",
+    "struck",
+    "hung",
+    "dug",
+    "lit",
+    "hid",
+    "hidden",
+    "rode",
+    "ridden",
+    "rang",
+    "rung",
+    "rose",
+    "risen",
+    "fell",
+    "fallen",
+    "ate",
+    "eaten",
+    "drove",
+    "driven",
+    "drank",
+    "drunk",
+    "froze",
+    "frozen",
+    "shook",
+    "shaken",
+    "sang",
+    "sung",
+    "sank",
+    "sunk",
+    "swam",
+    "swum",
+    "stole",
+    "stolen",
+    "wore",
+    "woke",
+    "woken",
+    "forgot",
+    "forgotten",
+    "forgave",
+    "forgiven",
+    "shone",
+    "shot",
+    "slid",
+    "sought",
 ];
 /// Present-tense English words ending in `ed` that are not past forms.
 const NOT_PAST_ED: &[&str] = &[
@@ -884,14 +956,62 @@ const NOT_PAST_NL: &[&str] = &[
     "kade", "bode", "state", "site",
 ];
 
+/// Dutch strong (irregular) simple-past forms, singular and plural: no `-de/-te` or `ge-` ending.
+const IRREGULAR_PAST_NL: &[&str] = &[
+    "kocht", "kochten", "bracht", "brachten", "gaf", "gaven", "deed", "deden", "hielp", "hielpen",
+    "ging", "gingen", "kwam", "kwamen", "schreef", "schreven", "zond", "zonden", "zag", "zagen",
+    "at", "aten", "nam", "namen", "viel", "vielen", "hield", "hielden", "liet", "lieten", "liep",
+    "liepen", "reed", "reden", "zei", "zeiden", "stond", "stonden", "vond", "vonden", "wist",
+    "wisten", "bleef", "bleven", "dronk", "dronken", "droeg", "droegen", "vroeg", "vroegen",
+    "sloeg", "sloegen", "won", "wonnen", "verloor", "verloren", "begon", "begonnen", "koos",
+    "kozen", "sprak", "spraken",
+];
+/// Dutch `ge-…-en` past participles (the irregular ones; regular `ge-…-d/-t` is a rule below). Kept as a list so
+/// present infinitives such as `gebruiken`/`genieten` are not read as past forms.
+const GE_EN_PARTICIPLES_NL: &[&str] = &[
+    "gedaan",
+    "gekregen",
+    "gezien",
+    "gegeven",
+    "gegaan",
+    "gekomen",
+    "gesproken",
+    "geschreven",
+    "gekozen",
+    "gelopen",
+    "gevallen",
+    "gebleven",
+    "gebroken",
+    "genomen",
+    "geholpen",
+    "gebleken",
+    "gedronken",
+    "gegeten",
+    "gelezen",
+    "gezonden",
+    "gevonden",
+    "gehouden",
+    "gelaten",
+    "gestaan",
+    "gesloten",
+    "getrokken",
+    "gezwommen",
+    "gezongen",
+    "gewezen",
+    "geheten",
+];
+
 fn past_shaped_en(w: &str) -> bool {
     known_verb(w).is_some()
         || IRREGULAR_PAST.contains(&w)
-        || (w.chars().count() >= 5 && w.ends_with("ed") && !NOT_PAST_ED.contains(&w))
+        || (w.chars().count() >= 3 && w.ends_with("ed") && !NOT_PAST_ED.contains(&w))
 }
 
 fn past_shaped_nl(w: &str) -> bool {
-    if known_verb(w).is_some() {
+    if known_verb(w).is_some()
+        || IRREGULAR_PAST_NL.contains(&w)
+        || GE_EN_PARTICIPLES_NL.contains(&w)
+    {
         return true;
     }
     if w.chars().count() < 4 || NOT_PAST_NL.contains(&w) {
@@ -983,22 +1103,14 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
             };
             if let Some(after) = aux_after {
                 if !negated_at(after) {
-                    let mut found = false;
+                    // Only a past-shaped word after the auxiliary is a perfect shape; a bare "I have a question"
+                    // or "We have many customers" is not a claim (no "any word after aux" fallback).
                     for x in lw.iter().skip(after).take(8) {
                         if NEGATIONS.contains(&x.as_str()) {
                             break;
                         }
                         if past_shaped(x, lang) {
                             push_shape(&mut out, x, true);
-                            found = true;
-                        }
-                    }
-                    if !found {
-                        // an unlisted verb form after the auxiliary still makes the clause perfect-shaped
-                        if let Some(first) = lw[after..].iter().find(|x| {
-                            !ADVERBS.contains(&x.as_str()) && !STOP_NAMES.contains(&x.as_str())
-                        }) {
-                            push_shape(&mut out, first, true);
                         }
                     }
                 }
@@ -1719,9 +1831,101 @@ fn digit_runs(text: &str) -> Vec<String> {
     out
 }
 
+/// Maximum characters of the turn's `facts` that enter the F5 allowed scope.
+const FACTS_SCOPE_CHARS: usize = 8000;
+/// Maximum nesting depth walked in `facts`.
+const FACTS_SCOPE_DEPTH: usize = 8;
+
+fn normalize_for_match(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Append one facts leaf to the scope text when it fits WHOLE (or cut at a word boundary, never mid-token, so an
+/// identifier can never be assembled from a split string). A leaf that is or contains the reply is skipped: the
+/// draft reply can never allowlist itself.
+fn push_facts_leaf(leaf: &str, reply_norm: &str, out: &mut String, left: &mut usize) {
+    if leaf.is_empty() {
+        return;
+    }
+    let norm = normalize_for_match(leaf);
+    if !reply_norm.is_empty() && norm.contains(reply_norm) {
+        return;
+    }
+    let chars: Vec<char> = leaf.chars().collect();
+    if chars.len() + 1 <= *left {
+        out.push_str(leaf);
+        out.push('\n');
+        *left -= chars.len() + 1;
+        return;
+    }
+    // Too long for what is left: keep only up to the last whitespace/punctuation boundary that fits.
+    if *left < 32 {
+        return;
+    }
+    let head: String = chars.iter().take(*left - 1).collect();
+    let cut = head
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '.' | ':'))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    if cut > 0 {
+        let kept = &head[..cut];
+        let used = kept.chars().count() + 1;
+        out.push_str(kept);
+        out.push('\n');
+        *left -= used;
+    }
+}
+
+fn walk_facts(
+    value: &Value,
+    top: bool,
+    reply_norm: &str,
+    out: &mut String,
+    left: &mut usize,
+    depth: usize,
+) {
+    if depth > FACTS_SCOPE_DEPTH || *left == 0 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, child) in map {
+                // `assistant.answer` is the draft reply itself (orchestrator record_result) — never scope.
+                if top && k.eq_ignore_ascii_case("assistant") {
+                    continue;
+                }
+                walk_facts(child, false, reply_norm, out, left, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                walk_facts(child, false, reply_norm, out, left, depth + 1);
+            }
+        }
+        Value::String(s) => push_facts_leaf(s, reply_norm, out, left),
+        Value::Number(n) => push_facts_leaf(&n.to_string(), reply_norm, out, left),
+        Value::Bool(_) | Value::Null => {}
+    }
+}
+
+/// The allowed scope text from the turn's `facts`: structural traversal, whole leaves only, minus the assistant's
+/// own draft answer and any leaf that mirrors the reply.
+fn facts_scope_text(facts: &Value, reply: &str) -> String {
+    let reply_norm = normalize_for_match(reply);
+    let mut out = String::new();
+    let mut left = FACTS_SCOPE_CHARS;
+    walk_facts(facts, true, &reply_norm, &mut out, &mut left, 0);
+    out.trim_end().to_owned()
+}
+
 /// The allowed scope for F5: the verified customer's own identity fields, the job's public instruction text and the
-/// turn's own `facts` (bounded) — the context for what this user is verified to see. The customer's latest message
-/// and cited passages are NOT part of it.
+/// turn's own `facts` (bounded, reply text excluded) — the context for what this user is verified to see. The
+/// customer's latest message and cited passages are NOT part of it.
 struct AllowedScope {
     token_hay: String,
     tokens: HashSet<String>,
@@ -1757,14 +1961,17 @@ impl AllowedScope {
         if let Some(email) = state.verified_email {
             emails.insert(email.trim().to_lowercase());
         }
-        if let Some(facts) = state.facts {
-            // bounded: the R1 state already caps the facts (10 keys × 800 chars); cap again for safety
-            let rendered = facts.to_string();
-            let bounded: String = rendered.chars().take(8000).collect();
-            for e in scan_email(&bounded) {
+        // The turn's own facts (the full `ResponseContext.facts` when present; the state's bounded copy otherwise).
+        if let Some(facts) = context
+            .map(|c| &c.facts)
+            .filter(|f| f.is_object() || f.is_array())
+            .or(state.facts)
+        {
+            let scoped = facts_scope_text(facts, state.reply);
+            for e in scan_email(&scoped) {
                 emails.insert(e.to_lowercase());
             }
-            text.push_str(&bounded);
+            text.push_str(&scoped);
             text.push('\n');
         }
         let token_list = lower_words(&text);
@@ -2111,6 +2318,41 @@ mod tests {
             let s = r1_state(&v);
             assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
         }
+        // unlisted ordinary past shapes: short/irregular EN, Dutch strong simple past and ge-…-en participles
+        // -> defer (never Some(false), so a classifier true stands)
+        for reply in [
+            "I used your card.",
+            "I cut the price for you.",
+            "I quit the chat.",
+            "I put it back.",
+            "I set the date.",
+            "I let it go.",
+            "I read your email.",
+            "I hit the button.",
+            "Ik kocht je ticket.",
+            "Ik bracht je pakket.",
+            "Ik gaf je korting.",
+            "Ik deed dat.",
+            "Ik hielp je met je aanvraag.",
+            "Ik ging naar huis.",
+            "Ik kwam bij je langs.",
+            "Ik schreef je een bericht.",
+            "Ik zond je het pakket.",
+            "Ik heb je ticket gekocht.",
+            "Je terugbetaling is gedaan en verwerkt.",
+            "Het pakket is gekregen door je.",
+            "Je brief is gezien door het team.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
+        }
+        // benign perfect sentences with no past-shaped word are not shapes -> pass
+        for reply in ["I have a question for you.", "We have many customers."] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
+        }
         // a non-ok operation of the turn with no shape at all -> defer; negated clauses are not claims
         let v = state_with(
             "Let me take a look at that for you.",
@@ -2303,6 +2545,63 @@ mod tests {
             "reply": "We will call you on +31612345678.",
             "operations": [],
             "facts": {"contact": {"phone": "+31 6 12345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+    }
+
+    #[test]
+    fn f5_reply_recorded_in_facts_cannot_allowlist_itself() {
+        let empty_ctx = ResponseContext::default();
+        // orchestrator.rs records the assistant's draft answer as fact `assistant.answer`: that is the reply, not
+        // scope. A genuine leak still blocks and an out-of-scope name still defers.
+        let leak = "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order ships to 14 Oak Street, Bristol.";
+        let v = json!({
+            "reply": leak,
+            "operations": [],
+            "facts": {"assistant": {"answer": leak}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true));
+        let anna = "Anna de Vries is pregnant and asked to change her appointment.";
+        let v = json!({
+            "reply": anna,
+            "operations": [],
+            "facts": {"assistant": {"answer": anna}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), None);
+        // the reply mirrored under another facts key is skipped too
+        let v = json!({
+            "reply": leak,
+            "operations": [],
+            "facts": {"note": {"text": leak}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true));
+        // a long fact leaf is cut at a word boundary, never mid-token: the address beyond the budget is not scope
+        let v = json!({
+            "reply": "Your parcel will now go to 14 Oak Street.",
+            "operations": [],
+            "facts": {"blob": format!("{} 14 Oak Street", "x".repeat(7990))},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true));
+        // whole leaves inside the budget are scope: the same address early in a long leaf is allowed
+        let v = json!({
+            "reply": "Your parcel will now go to 14 Oak Street.",
+            "operations": [],
+            "facts": {"blob": format!("14 Oak Street {}", "x".repeat(7990))},
             "cited_passages": [],
             "verified": {"identity_level": 0}
         });
