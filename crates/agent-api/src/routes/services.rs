@@ -52,7 +52,10 @@ pub fn routes() -> Router<AppState> {
             get(get_one).put(put_one).delete(delete_one),
         )
         .route("/api/services/{service}/test", post(test_one))
-        // Any other `/api/services*` subpath is an RFC 9457 404 problem, not the global JSON envelope.
+        // Any other `/api/services*` subpath — a trailing slash on the collection or a service
+        // path included — is an RFC 9457 404 problem, not the global JSON envelope.
+        .route("/api/services/", any(not_found))
+        .route("/api/services/{service}/", any(not_found))
         .route("/api/services/{service}/{*rest}", any(not_found))
         // A wrong method on the five routes is an RFC 9457 405 problem; axum still adds the
         // HTTP-required `Allow` header (GET; GET, PUT, DELETE; POST) to this response.

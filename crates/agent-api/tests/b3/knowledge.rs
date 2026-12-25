@@ -1238,10 +1238,11 @@ async fn query_target_serialises_exactly_one_field() {
         (leaf, g.add_pack("base", 1))
     };
     let mut tx = begin_scoped(&w.e.state.db, w.tenant).await.unwrap();
-    let p = strata::gate(&w.e.state, &mut tx, w.tenant, Service::Rag)
+    let b = strata::bind_gate(&w.e.state, &mut tx, w.tenant, Service::Rag)
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let p = b.into_plane(&w.e.state).await.unwrap();
     let req = QueryReq {
         query: "hours".into(),
         ..QueryReq::default()
@@ -1352,10 +1353,11 @@ async fn unreadable_pack_degrades_and_retries_once_without_it() {
     };
     let before = pack_unavailable(&gone_pin);
     let mut tx = begin_scoped(&w.e.state.db, w.tenant).await.unwrap();
-    let p = strata::gate(&w.e.state, &mut tx, w.tenant, Service::Rag)
+    let b = strata::bind_gate(&w.e.state, &mut tx, w.tenant, Service::Rag)
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let p = b.into_plane(&w.e.state).await.unwrap();
     let packs = vec![
         PackLeaves {
             pin: marked_pin.clone(),
@@ -1406,10 +1408,11 @@ async fn unreadable_pack_degrades_and_retries_once_without_it() {
 /// The query plane of `w`'s tenant (the data-plane gate).
 async fn rag_plane(w: &W) -> strata::Plane<'_> {
     let mut tx = begin_scoped(&w.e.state.db, w.tenant).await.unwrap();
-    let p = strata::gate(&w.e.state, &mut tx, w.tenant, Service::Rag)
+    let b = strata::bind_gate(&w.e.state, &mut tx, w.tenant, Service::Rag)
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let p = b.into_plane(&w.e.state).await.unwrap();
     p
 }
 

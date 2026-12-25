@@ -372,8 +372,9 @@ pub(crate) async fn prefetch_pack_listing(
     kinds::row(&mut tx, jr.id, stage, kind)
         .await?
         .ok_or_else(|| kinds::kind_not_found(stage, kind))?;
-    let p = strata::gate(st, &mut tx, j.t.tenant, Service::Rag).await?;
+    let b = strata::bind_gate(st, &mut tx, j.t.tenant, Service::Rag).await?;
     tx.commit().await?;
+    let p = b.into_plane(st).await?;
     rag::platform_packs(&st.http, &p).await
 }
 

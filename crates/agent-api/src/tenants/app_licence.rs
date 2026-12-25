@@ -655,14 +655,47 @@ async fn smoke_request(
     bearer: &str,
     tenant: Uuid,
 ) -> Result<u16, ProvisionError> {
+    // The strata smoke call goes through the destination policy's pinned client (HTTPS only, DNS
+    // resolved once and pinned, no redirects, no proxy); no environment fallback bypasses it.
+    let (client, url) = match app {
+        App::StrataRag | App::StrataIngest => {
+            match crate::services::policy::pinned_client(
+                url.as_str(),
+                crate::upstream::DEFAULT_TIMEOUT,
+            )
+            .await
+            {
+                Ok((c, u, _)) => (c, u),
+                Err(crate::services::policy::Admission::Refused(code)) => {
+                    return Err(ProvisionError::fail(
+                        "app_smoke_refused",
+                        format!("{}: destination not allowed ({code})", app.key()),
+                    ));
+                }
+                Err(crate::services::policy::Admission::Unresolved) => {
+                    return Err(ProvisionError::retry(
+                        "app_smoke_unreachable",
+                        format!("{}: smoke destination did not resolve", app.key()),
+                    ));
+                }
+                Err(crate::services::policy::Admission::Unreachable) => {
+                    return Err(ProvisionError::retry(
+                        "app_smoke_unreachable",
+                        format!("{}: smoke client could not be built", app.key()),
+                    ));
+                }
+            }
+        }
+        _ => (st.http.clone(), url.clone()),
+    };
     let mut req = match app {
-        App::InferenceRouter => st.http.post(url.clone()).json(&serde_json::json!({
+        App::InferenceRouter => client.post(url).json(&serde_json::json!({
             "model": "default",
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 1,
         })),
         App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor | App::Agent => {
-            st.http.get(url.clone())
+            client.get(url)
         }
     };
     req = req

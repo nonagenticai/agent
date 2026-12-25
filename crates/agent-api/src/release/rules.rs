@@ -482,12 +482,16 @@ pub async fn passages(st: &AppState, j: &JobCtx, job: &JobRef) -> ApiResult<Vec<
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, job).await?;
     let targets = policy_stores(&mut tx, st, job).await?;
-    let plane = if targets.is_empty() {
+    let binding = if targets.is_empty() {
         None
     } else {
-        Some(strata::gate(st, &mut tx, j.t.tenant, Service::Rag).await?)
+        Some(strata::bind_gate(st, &mut tx, j.t.tenant, Service::Rag).await?)
     };
     tx.commit().await?;
+    let plane = match binding {
+        Some(b) => Some(b.into_plane(st).await?),
+        None => None,
+    };
     match plane {
         Some(p) => passages_from(st, &p, &targets).await,
         None => Ok(Vec::new()),

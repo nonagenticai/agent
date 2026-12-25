@@ -132,11 +132,9 @@ pub async fn bind_leaf_store(
     // and its pending state would make `gate` answer 409 `provision_pending` until it drains.
     let p = {
         let mut tx = tenancy::begin_scoped(&st.db, tenant).await?;
-        let p = strata::plane_in(st, &mut tx, tenant, Service::Rag)
-            .await?
-            .with_actor(sub);
+        let b = strata::bind_in(st, &mut tx, tenant, Service::Rag).await?;
         tx.commit().await?;
-        p
+        b.into_plane(st).await?.with_actor(sub)
     };
     let new = rag::NewStore {
         parent_id: None,

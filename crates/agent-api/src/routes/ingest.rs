@@ -113,9 +113,9 @@ async fn view_of(st: &AppState, t: &TenantCtx, job: &Value) -> ApiResult<Value> 
 /// strata_ingest's data plane for the tenant (the provisioning gate, in a transaction of its own).
 async fn plane<'a>(st: &'a AppState, t: &TenantCtx) -> ApiResult<Plane<'a>> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(st, &mut tx, t.tenant, Service::Ingest).await?;
+    let b = strata::bind_gate(st, &mut tx, t.tenant, Service::Ingest).await?;
     tx.commit().await?;
-    Ok(p)
+    b.into_plane(st).await
 }
 
 /// One `ingest_job` audit row in its own transaction (ingest jobs are tenant-level: no job key).

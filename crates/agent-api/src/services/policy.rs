@@ -305,9 +305,9 @@ mod test_hosts {
         MAP.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn probe_slot() -> &'static Mutex<Option<Probe>> {
-        static PROBE: OnceLock<Mutex<Option<Probe>>> = OnceLock::new();
-        PROBE.get_or_init(|| Mutex::new(None))
+    fn probe_slot() -> &'static Mutex<Vec<Probe>> {
+        static PROBE: OnceLock<Mutex<Vec<Probe>>> = OnceLock::new();
+        PROBE.get_or_init(|| Mutex::new(Vec::new()))
     }
 
     fn norm(host: &str) -> String {
@@ -338,17 +338,20 @@ mod test_hosts {
                 Box::pin(probe(host))
             },
         );
-        *probe_slot()
+        probe_slot()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(boxed);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(boxed);
     }
 
     pub async fn run_probe(host: &str) {
-        let probe = probe_slot()
+        // Snapshot the probes under the lock and await them with the lock released: probes run
+        // concurrently in one process (one per test) and each filters on its own host.
+        let probes = probe_slot()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(p) = probe {
+        for p in probes {
             p(host.to_string()).await;
         }
     }
@@ -481,7 +484,7 @@ pub fn check_destination_url(raw: &str) -> Result<Url, Refusal> {
 /// preserved), a non-empty host, and an IP literal's address must pass. Hostnames are checked against
 /// their resolved addresses in [`resolve_and_check`].
 pub fn check_url_static(raw: &str) -> Result<Url, Refusal> {
-    let url = Url::parse(raw.trim()).map_err(|_| Refusal("invalid_url"))?;
+    let mut url = Url::parse(raw.trim()).map_err(|_| Refusal("invalid_url"))?;
     if url.scheme() != "https" {
         return Err(Refusal("insecure_scheme"));
     }
@@ -494,6 +497,11 @@ pub fn check_url_static(raw: &str) -> Result<Url, Refusal> {
     let h = normalized_host(&url);
     if h.is_empty() {
         return Err(Refusal("invalid_url"));
+    }
+    // Canonicalize a trailing-dot hostname (`model.internal.` -> `model.internal`) so the URL's host
+    // and the DNS pin key (`reqwest::ClientBuilder::resolve`) agree.
+    if h != netguard::bare_host(&url) {
+        url.set_host(Some(&h)).map_err(|_| Refusal("invalid_url"))?;
     }
     match h.parse::<IpAddr>() {
         Ok(ip) => {
@@ -660,6 +668,7 @@ mod tests {
             .collect()
     }
 
+    /// @verify=TSA3.2.1: every destination-policy vector matches the contract's evaluation.
     #[test]
     fn every_destination_policy_vector_matches() {
         let raw = crate::services::DESTINATION_POLICY_JSON;
@@ -700,8 +709,8 @@ mod tests {
         assert!(checked >= 30, "checked {checked} vectors");
     }
 
-    /// @verify=TSA3.2.1: the policy's refuse rule table matches destination-policy.json and every emitted
-    /// reason code is declared in its reason_codes.
+    /// The policy's refuse rule table matches destination-policy.json and every emitted reason code is
+    /// declared in its reason_codes.
     #[test]
     fn refuse_rules_and_reason_codes_match_the_contract() {
         let v: Value =
@@ -798,6 +807,38 @@ mod tests {
         assert!(check_url_static("https://10.0.0.5/v1").is_ok());
         assert!(check_url_static("https://api.nonagentic.ai/v1").is_ok());
         assert!(check_url_static("https://api.example.com/v1?api-version=2024-02-01").is_ok());
+    }
+
+    #[test]
+    fn nat64_and_ipv4_mapped_literals_are_evaluated_as_ipv4() {
+        // NAT64 64:ff9b::/96 embedding a refused IPv4 (192.0.2.1, documentation) is refused not_public.
+        assert_eq!(
+            check_url_static("https://[64:ff9b::c000:201]/v1"),
+            Err(Refusal("not_public"))
+        );
+        // ...an embedded private IPv4 passes as the private range...
+        assert_eq!(
+            check_url_static("https://[64:ff9b::a00:1]/v1"),
+            Ok(Url::parse("https://[64:ff9b::a00:1]/v1").unwrap())
+        );
+        // ...and an embedded public IPv4 passes as public unicast.
+        assert!(check_url_static("https://[64:ff9b::808:808]/v1").is_ok());
+        // IPv4-mapped IPv6 is evaluated as IPv4 too.
+        assert_eq!(
+            check_url_static("https://[::ffff:192.0.2.10]/v1"),
+            Err(Refusal("not_public"))
+        );
+        assert_eq!(
+            check_url_static("https://[::ffff:127.0.0.1]/v1"),
+            Err(Refusal("loopback"))
+        );
+    }
+
+    #[test]
+    fn trailing_dot_host_is_canonicalised_in_the_admitted_url() {
+        let url = check_url_static("https://model.internal./v1").unwrap();
+        assert_eq!(url.host_str(), Some("model.internal"));
+        assert_eq!(normalized_host(&url), "model.internal");
     }
 
     #[test]

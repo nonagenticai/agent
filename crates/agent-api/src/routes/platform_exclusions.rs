@@ -1,6 +1,6 @@
 //! Tenant-wide platform-knowledge exclusions (PK T7; plan PK-10, owner D1: a tenant opts out of base / industry /
 //! department knowledge). The routes proxy strata_rag `/api/platform/exclusions` with the tenant's own pair (rag
-//! plane, `strata::gate`); strata enforces an exclusion at once (live on save, not a draft). No transaction is held
+//! plane, `strata::bind_gate` then `into_plane` after the transaction); strata enforces an exclusion at once (live on save, not a draft). No transaction is held
 //! across a strata call.
 //!
 //! - `GET /api/knowledge/platform-exclusions` (member) → `[{key_prefix, reason, created_at}]`; platform knowledge off
@@ -101,11 +101,9 @@ fn row(x: &Exclusion) -> Value {
 /// The rag plane after the gate, in a short scoped transaction (committed before any strata call).
 async fn rag_plane<'a>(st: &'a AppState, t: &TenantCtx) -> ApiResult<Plane<'a>> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(st, &mut tx, t.tenant, Service::Rag)
-        .await?
-        .with_actor(&t.caller.sub);
+    let b = strata::bind_gate(st, &mut tx, t.tenant, Service::Rag).await?;
     tx.commit().await?;
-    Ok(p)
+    Ok(b.into_plane(st).await?.with_actor(&t.caller.sub))
 }
 
 /// Every cached pack of the tenant gets `excluded_by` = the shortest of `prefixes` covering its key segment-wise,

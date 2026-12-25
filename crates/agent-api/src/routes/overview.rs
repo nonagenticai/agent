@@ -471,8 +471,11 @@ pub async fn dead_letters(root: &crate::runtime::bus::Bus, j: &JobCtx) -> Option
     Some(n)
 }
 
-/// strata_rag's `/health` (the URL is never echoed: `detail` carries only the failure reason).
+/// strata_rag's `/health` through the destination-policy pinned client (HTTPS only, DNS resolved
+/// once and pinned, no redirects, no proxy). The URL is never echoed: `detail` carries only the
+/// failure reason.
 async fn probe_strata(st: &AppState) -> Value {
+    use crate::services::policy::Admission;
     const NAME: &str = "strata_rag";
     let Some(base) = st.cfg.strata.rag_url.as_deref() else {
         return health_row(
@@ -481,8 +484,18 @@ async fn probe_strata(st: &AppState) -> Value {
             Some("STRATA_RAG_URL is not set".into()),
         );
     };
-    let url = format!("{}/health", base.trim_end_matches('/'));
-    match st.http.get(url).timeout(STEP).send().await {
+    let target = format!("{}/health", base.trim_end_matches('/'));
+    let (client, url, _reason) = match crate::services::policy::pinned_client(&target, STEP).await {
+        Ok(x) => x,
+        Err(Admission::Refused(code)) => return health_row(NAME, "down", Some(code.into())),
+        Err(Admission::Unresolved) => {
+            return health_row(NAME, "down", Some("unresolved_host".into()));
+        }
+        Err(Admission::Unreachable) => {
+            return health_row(NAME, "down", Some("unreachable".into()));
+        }
+    };
+    match client.get(url).timeout(STEP).send().await {
         Ok(r) if r.status().is_success() => health_row(NAME, "ok", None),
         Ok(r) => health_row(NAME, "down", Some(format!("HTTP {}", r.status().as_u16()))),
         Err(e) => {

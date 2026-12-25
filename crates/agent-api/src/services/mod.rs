@@ -1605,13 +1605,17 @@ pub async fn probe_standard_dependency(st: &AppState, tenant: Uuid, service: &st
         Ok(t) => t,
         Err(_) => return ProbeOutcome::unreachable(),
     };
-    let plane = match crate::strata::plane_in(st, &mut tx, tenant, svc).await {
+    let binding = match crate::strata::bind_in(st, &mut tx, tenant, svc).await {
+        Ok(b) => b,
+        Err(_) => return ProbeOutcome::unreachable(),
+    };
+    drop(tx);
+    let plane = match binding.into_plane(st).await {
         Ok(p) => p,
         Err(_) => return ProbeOutcome::unreachable(),
     };
     let base = plane.base_url().to_string();
     let token = plane.bearer().map(str::to_string);
-    drop(tx);
     probe("native", &base, token.as_deref()).await
 }
 
