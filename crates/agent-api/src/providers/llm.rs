@@ -878,7 +878,7 @@ mod tests {
             .await
             .unwrap();
         let tenant = Uuid::parse_str("0195f48b-d000-7000-8000-000000000100").unwrap();
-        let mut call = client.post(&url);
+        let mut call = client.get(&url);
         for (k, v) in router_identity_headers(tenant, Some(SERVICE_ACTOR)) {
             call = call.header(k, v);
         }
