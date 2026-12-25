@@ -66,7 +66,8 @@ struct Point<'a> {
     point: GatePoint,
     tool: Option<ToolAsk<'a>>,
     state: Value,
-    /// R1 only: the public persona text and the customer's own words the deterministic nets read.
+    /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the
+    /// deterministic nets read (no customer message text).
     context: Option<&'a ResponseContext>,
     conversation_id: &'a str,
     case_id: Option<&'a str>,

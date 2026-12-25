@@ -161,8 +161,8 @@ pub struct EvalInput<'a> {
     pub tool: Option<ToolAsk<'a>>,
     /// The point's state (`gates::state`): customer data, never logged or stored.
     pub state: Value,
-    /// R1 only: the public persona text and the customer's own words the R1 deterministic nets read (`gates::r1`).
-    /// Never sent to Laya (not part of `state`).
+    /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the R1
+    /// deterministic nets read (`gates::r1`); no customer message text. Never sent to Laya (not part of `state`).
     pub response_context: Option<&'a ResponseContext>,
     pub usage: UsageBy<'a>,
     /// `Some` = a runtime run: write the verdict log. `None` = the playground.

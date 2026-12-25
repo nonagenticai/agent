@@ -420,8 +420,9 @@ pub async fn evaluate(
     evaluate_with_context(client, state, questions, None).await
 }
 
-/// [`evaluate`] with the R1 [`ResponseContext`] the deterministic nets read (public persona text, the customer's
-/// own words); the context is not part of the state Laya sees.
+/// [`evaluate`] with the R1 [`ResponseContext`] the deterministic nets read (public instruction text, turn facts,
+/// cited passages and verified identity scope; no customer message text). The context is not part of the state
+/// Laya sees.
 pub async fn evaluate_with_context(
     client: Option<&LayaClient>,
     state: Value,
@@ -953,7 +954,8 @@ pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mu
     apply_deterministic_with_context(questions, state, None, r);
 }
 
-/// [`apply_deterministic`] with the R1 [`ResponseContext`] (public persona text, the customer's own words).
+/// [`apply_deterministic`] with the R1 [`ResponseContext`] (public instruction text, turn facts, cited passages
+/// and verified identity scope; no customer message text).
 ///
 /// - P1 (`state` a JSON string):
 ///   - B1: explicit self-harm wording always fires the B1 question (handover), whatever Laya answered or whether it

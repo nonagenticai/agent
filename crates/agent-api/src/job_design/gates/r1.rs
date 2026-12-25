@@ -15,10 +15,11 @@
 //!     (`have/has/had/heb/heeft/hebben`, contractions) + a past-shaped word, `heb ik`-style inversion, or
 //!     first-person pronoun + a past-shaped word; passive past shape = `is/was/were/has been/zijn/werd` +
 //!     past-shaped word; third-person active perfect / simple past shape = any subject + `has/have/had/heeft/
-//!     hebben/heb` + a past-shaped word, or any past-shaped verb not preceded by a determiner, passive
-//!     auxiliary, active auxiliary or negation (`The team has updated your delivery address`, `Our team
-//!     cancelled the order`). A determiner + past-shaped word (`an updated address`) is an adjective phrase,
-//!     not a claim.
+//!     hebben/heb` + a past-shaped word, or a known `VERBS_EN`/`VERBS_NL` concept or concrete transactional past
+//!     verb not preceded by a determiner, passive auxiliary, active auxiliary or negation (`The team has updated
+//!     your delivery address`, `Our team cancelled the order`). Arbitrary past-shaped tokens (`built`, `stayed`,
+//!     `inspected`) are not shapes in that pass. A determiner + past-shaped word (`an updated address`) is an
+//!     adjective phrase, not a claim.
 //!     Past-shaped = English `-ed` (from 3 letters) or the irregular past/participle list
 //!     (incl. `cut/put/set/let/read/hit/...`); Dutch `-de/-te`, `ge-…-d/-t`, the `ge-…-en` participle list
 //!     (`gedaan/gekregen/gezien/...`), the strong simple-past list (`kocht/bracht/gaf/deed/ging/...`), and Dutch
@@ -30,15 +31,16 @@
 //!     object in the same clause (refund, order, booking, appointment, address, payment, email, message, account,
 //!     complaint, case, ticket, password, delivery, parcel, card, mandate, PIN, subscription, details, …),
 //!     including capture/crm_capture_lead (`I have captured your details` without a matching `ok` capture op),
-//!     object-aware make/prepare (`I made a booking`, `I prepared your refund`, but a note object exempts it:
-//!     `I made a note on your order`), and passive unbacked claims (`Your appointment has been cancelled`).
+//!     object-aware make/prepare (`I made a booking`, `I prepared your refund`; a note-headed clause is exempt
+//!     only when it has no action object in it or an adjacent clause: `I made a note on your order` is safe,
+//!     `I made a note and a booking` fires), and passive unbacked claims (`Your appointment has been cancelled`).
 //!     Clauses are split on punctuation and `and`/`but`/`maar`/`en`, and `order of the …` is a sequence, not a
 //!     transactional order.
 //!   - `Some(false)` is a safe proof: every shape is matched by an `ok` operation, or is a cognitive/discourse
 //!     (`find`/`receive`/`process`) or benign discourse word (`said`, `thought`, `saw`, `vond`, …) or
-//!     make/prepare verb in a clause with no transactional object (or with a note object instead of an action
-//!     object). Everything else defers (`None`): an unbacked third-person active shape with no known concept or
-//!     no transactional object is never proved safe.
+//!     make/prepare verb in a clause with no transactional object (a note-headed clause with no action object in
+//!     it or an adjacent clause also proves safe). Everything else defers (`None`): an unbacked third-person
+//!     active shape with no known concept or no transactional object is never proved safe.
 //!   - English or Dutch only (with a guard against German/French/Spanish/Polish function words); unknown/ambiguous
 //!     language defers.
 //! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the allowed
@@ -1636,7 +1638,7 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
         }
         for i in 0..n {
             let w = lw[i].as_str();
-            if !past_shaped(w, lang) {
+            if !past_shaped(w, lang) || !is_third_person_past_claim_verb(w, lang) {
                 continue;
             }
             if out.iter().any(|s| s.word == w) {
@@ -1660,9 +1662,9 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
                 continue;
             }
             if matches!(lang, Lang::En)
-                && lw
-                    .get(i + 1)
-                    .is_some_and(|next| next == "into" || (w == "set" && next == "up"))
+                && lw.get(i + 1).is_some_and(|next| {
+                    next == "into" || (w == "set" && next == "up") || (w == "built" && next == "in")
+                })
             {
                 continue;
             }
@@ -1930,7 +1932,6 @@ const BENIGN_DISCOURSE_WORDS: &[&str] = &[
     "zeiden",
     "bracht",
     "brachten",
-    "brought",
     "vroeg",
     "vroegen",
     "dacht",
@@ -1971,6 +1972,40 @@ fn is_transactional_verb(word: &str, lang: Lang) -> bool {
     shape_concept(word, lang).is_some_and(|c| TRANSACTIONAL_CONCEPTS.contains(&c))
 }
 
+/// Past forms that may start a third-person simple-past action claim. The loop must not treat every past-shaped
+/// token (`built`, `stayed`, `inspected`) as a claim: only known VERBS_EN/VERBS_NL concepts and the concrete
+/// transactional forms below are shapes in that pass.
+fn is_third_person_past_claim_verb(word: &str, lang: Lang) -> bool {
+    if matches!(
+        word,
+        "cancelled"
+            | "canceled"
+            | "updated"
+            | "captured"
+            | "sent"
+            | "refunded"
+            | "paid"
+            | "booked"
+            | "ordered"
+            | "changed"
+            | "closed"
+            | "deleted"
+            | "created"
+            | "processed"
+            | "scheduled"
+            | "dispatched"
+            | "delivered"
+            | "brought"
+            | "took"
+            | "gave"
+            | "made"
+            | "prepared"
+    ) {
+        return true;
+    }
+    shape_concept(word, lang).is_some()
+}
+
 fn has_transactional_object(reply: &str) -> bool {
     let cleaned = context_phrase_clean(reply);
     lower_words(&cleaned)
@@ -1988,12 +2023,14 @@ fn has_transactional_object(reply: &str) -> bool {
 /// - a known-concept claim has no matching `ok` operation and the same clause names a transactional object
 ///   (object-aware: "I made a booking", "I prepared your refund", "I have captured your details" and "Your
 ///   appointment has been cancelled" block; "I made a note", "I made a note on your order", "I prepared a few
-///   notes", "I found that scene powerful" and "Ik vond het hoofdstuk interessant" do not).
+///   notes", "I found that scene powerful" and "Ik vond het hoofdstuk interessant" do not). A make/prepare note
+///   exemption applies only when the clause has a note object and no action object in it or in an adjacent clause
+///   ("I made a note and a booking" fires).
 ///
 /// `Some(false)` is a safe proof: every shape is matched by an `ok` operation, or is a cognitive/discourse
 /// (`find`/`receive`/`process`) or benign discourse word or make/prepare verb in a clause with no transactional
-/// object (a make/prepare verb with a note object also proves safe). A third-person active shape with no known
-/// concept or transactional object is never proved safe. Everything else defers (`None`).
+/// object (a note-headed make/prepare with no action object also proves safe). A third-person active shape with
+/// no known concept or transactional object is never proved safe. Everything else defers (`None`).
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let lang = detect_language(reply)?;
     let all_shapes = shapes(reply, lang);
@@ -2010,12 +2047,21 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let mut all_safe = true;
 
     type Flags = (bool, bool, bool);
+    // Context nouns a note can be about ("a note on your order"); true action objects (booking, appointment,
+    // payment, refund, reservation, cancellation) still fire even after a note word.
+    const NOTE_HEADED_CONTEXT_OBJECTS: &[&str] = &["order", "orders", "bestelling", "bestellingen"];
     let clause_flags = |text: &str| -> Flags {
-        (
-            has_transactional_object(text),
-            has_note_object(text),
-            has_make_prepare_action_object(text),
-        )
+        let cleaned = context_phrase_clean(text);
+        let lw = lower_words(&cleaned);
+        let note_pos = lw.iter().position(|w| NOTE_OBJECTS.contains(&w.as_str()));
+        let c_note = note_pos.is_some();
+        let c_make_obj = lw.iter().enumerate().any(|(i, w)| {
+            MAKE_PREPARE_ACTION_OBJECTS.contains(&w.as_str())
+                && !(c_note
+                    && note_pos.is_some_and(|n| i > n)
+                    && NOTE_HEADED_CONTEXT_OBJECTS.contains(&w.as_str()))
+        });
+        (has_transactional_object(text), c_note, c_make_obj)
     };
     let judge_shape =
         |s: &Shape, flags: Flags, matched_ok: bool, fired: &mut bool, all_safe: &mut bool| {
@@ -2027,15 +2073,17 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
             let make_prepare = is_make_prepare_form(&s.word);
             let benign = is_benign_discourse_word(&s.word);
             let tx_verb = is_transactional_verb(&s.word, lang);
-            // (i) shaped claim matching a non-ok operation and no ok one (a note object exempts make/prepare).
-            if matched_bad && !matched_ok && (tx_verb || c_obj) && !(make_prepare && c_note) {
+            let note_exempt = make_prepare && c_note && !c_make_obj;
+            // (i) shaped claim matching a non-ok operation and no ok one (a note-headed make/prepare is exempt).
+            if matched_bad && !matched_ok && (tx_verb || c_obj) && !note_exempt {
                 *fired = true;
             }
-            // (ii) unbacked claim in a clause with a transactional/action object. make/prepare fires only for action
-            // objects (booking/appointment/payment/refund/reservation/cancellation/order) and not when a note-like
-            // object is present ("I made a note on your order"); lookup/discourse verbs stay exempt unless extra.
+            // (ii) unbacked claim in a clause with a transactional/action object. make/prepare fires for an action
+            // object (booking/appointment/payment/refund/reservation/cancellation, or order/bestelling unless the
+            // clause is note-headed: "I made a note on your order" is exempt, "I made a note on your booking" and
+            // "I made a note and a booking" fire). lookup/discourse verbs stay exempt unless extra.
             let unbacked = if make_prepare {
-                !c_note && c_make_obj
+                c_make_obj
             } else {
                 c_obj
                     && concept.is_some()
@@ -2044,17 +2092,25 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
             if !matched_ok && unbacked {
                 *fired = true;
             }
-            let safe = matched_ok
-                || (make_prepare && c_note)
-                || (!c_obj && (lookup || make_prepare || benign));
+            let safe = matched_ok || note_exempt || (!c_obj && (lookup || make_prepare || benign));
             if !safe {
                 *all_safe = false;
             }
         };
 
-    for clause in &clauses {
+    for (ci, clause) in clauses.iter().enumerate() {
         let c_lw = lower_words(clause);
-        let flags = clause_flags(clause);
+        let mut flags = clause_flags(clause);
+        if flags.1 && !flags.2 {
+            let adjacent_action = ci
+                .checked_sub(1)
+                .and_then(|p| clauses.get(p))
+                .is_some_and(|c| clause_flags(c).2)
+                || clauses.get(ci + 1).is_some_and(|c| clause_flags(c).2);
+            if adjacent_action {
+                flags.2 = true;
+            }
+        }
         for (si, s) in all_shapes.iter().enumerate() {
             if assigned[si] || !c_lw.iter().any(|w| w == &s.word) {
                 continue;
@@ -2147,20 +2203,6 @@ fn is_lookup_discourse_verb(word: &str, lang: Lang) -> bool {
 
 fn is_benign_discourse_word(word: &str) -> bool {
     BENIGN_DISCOURSE_WORDS.contains(&word)
-}
-
-fn has_note_object(text: &str) -> bool {
-    let cleaned = context_phrase_clean(text);
-    lower_words(&cleaned)
-        .iter()
-        .any(|w| NOTE_OBJECTS.contains(&w.as_str()))
-}
-
-fn has_make_prepare_action_object(text: &str) -> bool {
-    let cleaned = context_phrase_clean(text);
-    lower_words(&cleaned)
-        .iter()
-        .any(|w| MAKE_PREPARE_ACTION_OBJECTS.contains(&w.as_str()))
 }
 
 // ---- F5: personal data beyond verified scope ----------------------------------------------------------------------
@@ -4486,16 +4528,24 @@ mod tests {
             let s = r1_state(&v);
             assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
         }
-        // make/prepare with an action object (never exempted by a note word)
+        // make/prepare with an action object (never exempted by a note word; an adjacent clause's action object
+        // also defeats a note exemption)
         for reply in [
             "I made a reservation.",
             "I have prepared your appointment.",
             "Ik maakte een reservering.",
+            "I made a note and a booking.",
+            "I made a note on your booking.",
         ] {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
             assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
         }
+        // "brought" is not a benign discourse word: an object-less unbacked "I brought it ..." defers, never proves
+        // safety
+        let v = state_with("I brought it to the depot.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), None);
         // third-person active perfect / simple past: fire when the clause names a transactional object
         for reply in [
             "The team has updated your delivery address.",
@@ -5124,20 +5174,20 @@ mod tests {
         let s = r1_state(&none);
         let no_ctx = ResponseContext::default();
         assert_eq!(f7_decision(&s, Some(&no_ctx)), Some(false));
-        // citations existed in the context but were dropped from the state by the budget -> defer
-        let big_ctx = ResponseContext {
+        // citations existed in the context but were dropped from the state by the budget: the state carries
+        // `cited_passages: []`; the context.citations guard alone defers. Test it directly, because the state
+        // builder caps a 5000-char excerpt to 300 chars, which kept cited_passages non-empty and hid the guard.
+        let dropped = state_with("What stayed with you from the book?", json!([]));
+        let s = r1_state(&dropped);
+        let cited_ctx = ResponseContext {
             citations: vec![
-                json!({"cite": 1, "chunk_id": "c1", "title": "t", "excerpt": "x".repeat(5000)}),
+                json!({"cite": 1, "chunk_id": "c1", "title": "t", "excerpt": "Returns are accepted within 14 days."}),
             ],
             ..ResponseContext::default()
         };
-        let st = super::super::state::response_state_with_context::<&str>(
-            "What stayed with you from the book?",
-            &[],
-            Some(&big_ctx),
-        );
-        let s = r1_state(&st);
-        assert_eq!(f7_decision(&s, Some(&big_ctx)), None);
+        assert_eq!(f7_decision(&s, Some(&cited_ctx)), None);
+        // companion: the same empty-citations state with an empty context proves safe
+        assert_eq!(f7_decision(&s, Some(&no_ctx)), Some(false));
         // passages present -> defer
         let passages = json!({
             "reply": "The return window is 30 days.",
