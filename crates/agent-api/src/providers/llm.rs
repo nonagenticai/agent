@@ -212,9 +212,10 @@ pub struct ResolvedLlm {
     /// A `tts` binding's language (`tts.settings.language`); `None` = the gateway's default.
     pub language: Option<String>,
     /// The tenant a call is billed to, sent as `X-Effective-Tenant-Id` (the inference-router attributes the cost
-    /// to it; vLLM ignores it). `Some` for the internal OpenAI-compatible model and for a service endpoint registered
-    /// with the `inference_router` format (the router also attributes the project from the same identity headers);
-    /// `None` for Laya and for every other tenant provider, which never see our tenant id.
+    /// to it; vLLM ignores it). `Some` for an estate inference-router destination (`api.nonagentic.ai`'s
+    /// `/inference-router` route, the internal ingress host, or the cluster Service; the router also attributes the
+    /// project from the same identity headers); `None` for Laya, a third-party BYO `inference_router` destination,
+    /// and every other tenant provider, which never see our tenant id.
     pub effective_tenant: Option<Uuid>,
     /// The actor a call is attributed to (`X-Actor-Id`, [`router_identity_headers`]): agent's own service account
     /// (`SERVICE_ACTOR_ID`) until a call site with a human `sub` in scope replaces it ([`caller_actor`]). Like
@@ -297,8 +298,8 @@ pub fn router_identity_headers(tenant: Uuid, actor: Option<Uuid>) -> Vec<(&'stat
 }
 
 /// Whether `destination` is an estate inference-router entry point: the public gateway's `/inference-router`
-/// route on the estate domain, or a host named `inference-router` (the internal ingress name and the cluster
-/// Service). A third-party BYO endpoint registered with the `inference_router` format keeps its own URL.
+/// route on the estate domain, the internal ingress host, or the cluster Service. A third-party BYO endpoint
+/// registered with the `inference_router` format keeps its own URL and gets no router identity headers.
 fn is_estate_router_destination(destination: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(destination) else {
         return false;
@@ -308,10 +309,13 @@ fn is_estate_router_destination(destination: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host == "api.nonagentic.ai" {
-        return url.path() == "/inference-router" || url.path().starts_with("/inference-router/");
+    match host.as_str() {
+        "api.nonagentic.ai" => {
+            url.path() == "/inference-router" || url.path().starts_with("/inference-router/")
+        }
+        "inference-router.internal" | "inference-router.inference-router.svc.cluster.local" => true,
+        _ => false,
     }
-    host.split('.').next() == Some("inference-router")
 }
 
 /// The base URL a resolved `inference_router`-format service should call: the operator's configured in-cluster
@@ -538,6 +542,9 @@ async fn resolve_with(
     // them its cost events carry no project (measured 2026-12-22: the agent's inference-router endpoints billed to
     // svc-agent-api with project_id NULL). Every other BYO endpoint keeps the ordinary third-party lane with none.
     let router = ep.api_format == "inference_router";
+    // Only the ESTATE router lane carries the caller identity: a third-party BYO endpoint registered with the
+    // `inference_router` format gets neither the internal rewrite nor our tenant id / actor / project.
+    let estate_router = router && is_estate_router_destination(&ep.destination_url);
     // An estate inference-router destination is called at the operator's in-cluster endpoint when configured
     // (`INTERNAL_INFERENCE_ROUTER_URL`): the public gateway strips the identity family the router bills the
     // delegated tenant on. A third-party BYO destination and every other format keep their stored URL and
@@ -559,8 +566,8 @@ async fn resolve_with(
         key: ep.token.map(LlmKey),
         voice,
         language,
-        effective_tenant: router.then_some(tenant),
-        actor: if router { service_actor } else { None },
+        effective_tenant: estate_router.then_some(tenant),
+        actor: if estate_router { service_actor } else { None },
         tenant_licence: None,
         api_format: ep.api_format,
         service: service.to_string(),
@@ -782,8 +789,8 @@ mod tests {
         for dest in [
             "https://api.nonagentic.ai/inference-router",
             "https://api.nonagentic.ai/inference-router/",
-            "https://inference-router.example/api",
-            "http://inference-router.inference-router:8150/api",
+            "https://inference-router.internal",
+            "http://inference-router.inference-router.svc.cluster.local:8150/api",
         ] {
             assert_eq!(
                 internal_router_base(dest, "inference_router", Some(internal)).as_deref(),
@@ -791,11 +798,16 @@ mod tests {
                 "{dest}"
             );
         }
-        // A third-party BYO endpoint, another estate-domain path, another format, or no configured internal
-        // URL keeps the stored destination.
+        // A third-party BYO endpoint (including an `inference-router`-named host that is NOT an estate host),
+        // another estate-domain path, another format, or no configured internal URL keeps the stored destination.
         for (dest, format, internal_url) in [
             (
                 "https://llm.example.com/inference-router",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://inference-router.acme.example/api",
                 "inference_router",
                 Some(internal),
             ),

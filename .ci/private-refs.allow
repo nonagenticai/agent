@@ -49,4 +49,5 @@ docs/contracts/tenant-services/v1/destination-policy.json:\.internal|100\.   # b
 crates/agent-api/src/services/mod.rs:\.internal|\.cluster\.local   # slot-sync skip rule: strata cannot accept internal/cluster hosts, and the unit fixture asserts the skip
 # ── internal inference-router endpoint (billing attribution, 2026-12-25) ───────────────────
 crates/agent-api/src/config.rs:\.svc\.cluster\.local   # INTERNAL_INFERENCE_ROUTER_URL rule requiring an in-cluster Service host, plus neutral fixtures
+crates/agent-api/src/providers/llm.rs:inference-router\.internal|inference-router\.inference-router\.svc\.cluster\.local   # estate-router allow rule: exact internal hosts only, never a prefix heuristic, plus fixtures
 crates/agent-api/tests/b4/gap_tests.rs:\.svc\.cluster\.local   # neutral fixture for the internal inference-router endpoint resolution

@@ -128,12 +128,14 @@ async fn tenant_qualify_service_resolves_and_unregistered_uses_are_unconfigured(
 #[tokio::test]
 async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_does_not() {
     const INTERNAL_ROUTER: &str = "http://router.router.svc.cluster.local:8150/api";
+    const SERVICE_ACTOR: &str = "0195f48b-d000-7000-8000-0000000000aa";
     let e = common::env_with(|vars| {
         common::services::with_keys(vars);
         vars.insert(
             "INTERNAL_INFERENCE_ROUTER_URL".to_string(),
             INTERNAL_ROUTER.to_string(),
         );
+        vars.insert("SERVICE_ACTOR_ID".to_string(), SERVICE_ACTOR.to_string());
     })
     .await;
     let f = new_job(&e).await;
@@ -163,7 +165,7 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
     assert_eq!(r.base_url, INTERNAL_ROUTER);
     assert!(r.internal_endpoint);
     assert_eq!(r.effective_tenant, Some(f.tenant));
-    assert_eq!(r.actor, e.state.cfg.internal_providers.service_actor_id);
+    assert_eq!(r.actor, Some(Uuid::parse_str(SERVICE_ACTOR).unwrap()));
     // The identity headers the router bills on still come from the resolved tenant.
     let headers = llm::router_identity_headers(f.tenant, r.actor);
     let header = |k: &str| {
@@ -178,13 +180,15 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
         Some(llm::tenant_level_project_id(f.tenant).to_string())
     );
 
+    // A third-party BYO `inference_router` destination (even an `inference-router`-named host) keeps its own
+    // URL and gets NO router identity headers (effective_tenant/actor None), like any other BYO provider.
     common::services::put(
         &e,
         f.tenant,
         "llm_small",
         Some("acme"),
         "inference_router",
-        "https://llm.example.com/inference-router",
+        "https://inference-router.acme.example/api",
         "local-llm",
         GOOD,
     )
@@ -193,8 +197,10 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
         .await
         .expect("resolves")
         .expect("a row serves qualify");
-    assert_eq!(r.base_url, "https://llm.example.com/inference-router");
+    assert_eq!(r.base_url, "https://inference-router.acme.example/api");
     assert!(!r.internal_endpoint);
+    assert_eq!(r.effective_tenant, None);
+    assert_eq!(r.actor, None);
 
     common::services::put(
         &e,
@@ -214,6 +220,7 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
     assert_eq!(r.base_url, "https://llm.example.com/v1");
     assert!(!r.internal_endpoint);
     assert_eq!(r.effective_tenant, None);
+    assert_eq!(r.actor, None);
 }
 
 // ==== 2. (#44) cross-tenant: F2 replay and party_email ===============================================================
