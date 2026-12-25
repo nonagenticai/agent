@@ -314,7 +314,7 @@ mod tests {
             }),
             ..ResponseContext::default()
         };
-        let v = response_state_with_context(reply, &[], Some(&ctx));
+        let v = response_state_with_context::<&str>(reply, &[], Some(&ctx));
         assert!(v["facts"].get("assistant").is_none(), "{v}");
         assert!(
             v["facts"].get("tool0_0").is_none(),
