@@ -297,25 +297,34 @@ pub fn router_identity_headers(tenant: Uuid, actor: Option<Uuid>) -> Vec<(&'stat
     h
 }
 
+/// The host of an absolute URL, lower-cased with at most ONE trailing root dot removed. A double trailing dot is
+/// kept and therefore never equals an estate host.
+fn url_host(url: &reqwest::Url) -> String {
+    let mut host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host.ends_with('.') && !host.ends_with("..") {
+        host.pop();
+    }
+    host
+}
+
 /// Whether `destination` is an estate inference-router entry point: the public gateway's `/inference-router`
-/// route on the estate domain, the internal ingress host, or the cluster Service. A third-party BYO endpoint
+/// route on the estate domain, the internal ingress host, or the SAME host as the operator-configured
+/// `INTERNAL_INFERENCE_ROUTER_URL` (validated at boot as an in-cluster Service host). A third-party BYO endpoint
 /// registered with the `inference_router` format keeps its own URL and gets no router identity headers.
-fn is_estate_router_destination(destination: &str) -> bool {
+fn is_estate_router_destination(destination: &str, internal_url: Option<&str>) -> bool {
     let Ok(url) = reqwest::Url::parse(destination) else {
         return false;
     };
-    let host = url
-        .host_str()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    match host.as_str() {
-        "api.nonagentic.ai" => {
-            url.path() == "/inference-router" || url.path().starts_with("/inference-router/")
-        }
-        "inference-router.internal" | "inference-router.inference-router.svc.cluster.local" => true,
-        _ => false,
+    let host = url_host(&url);
+    if host == "api.nonagentic.ai" {
+        return url.path() == "/inference-router" || url.path().starts_with("/inference-router/");
     }
+    if host == "inference-router.internal" {
+        return true;
+    }
+    internal_url
+        .and_then(|u| reqwest::Url::parse(u).ok())
+        .is_some_and(|internal| url_host(&internal) == host)
 }
 
 /// The base URL a resolved `inference_router`-format service should call: the operator's configured in-cluster
@@ -333,7 +342,7 @@ pub fn internal_router_base(
     internal_url: Option<&str>,
 ) -> Option<String> {
     let internal = internal_url?;
-    (api_format == "inference_router" && is_estate_router_destination(destination))
+    (api_format == "inference_router" && is_estate_router_destination(destination, Some(internal)))
         .then(|| internal.to_string())
 }
 
@@ -544,7 +553,11 @@ async fn resolve_with(
     let router = ep.api_format == "inference_router";
     // Only the ESTATE router lane carries the caller identity: a third-party BYO endpoint registered with the
     // `inference_router` format gets neither the internal rewrite nor our tenant id / actor / project.
-    let estate_router = router && is_estate_router_destination(&ep.destination_url);
+    let estate_router = router
+        && is_estate_router_destination(
+            &ep.destination_url,
+            internal.internal_inference_router_url.as_deref(),
+        );
     // An estate inference-router destination is called at the operator's in-cluster endpoint when configured
     // (`INTERNAL_INFERENCE_ROUTER_URL`): the public gateway strips the identity family the router bills the
     // delegated tenant on. A third-party BYO destination and every other format keep their stored URL and
@@ -790,7 +803,7 @@ mod tests {
             "https://api.nonagentic.ai/inference-router",
             "https://api.nonagentic.ai/inference-router/",
             "https://inference-router.internal",
-            "http://inference-router.inference-router.svc.cluster.local:8150/api",
+            "http://router.router:8150/api",
         ] {
             assert_eq!(
                 internal_router_base(dest, "inference_router", Some(internal)).as_deref(),
@@ -799,7 +812,8 @@ mod tests {
             );
         }
         // A third-party BYO endpoint (including an `inference-router`-named host that is NOT an estate host),
-        // another estate-domain path, another format, or no configured internal URL keeps the stored destination.
+        // spoofed/parent-domain names, a double trailing dot, another estate-domain path, another format, or no
+        // configured internal URL keeps the stored destination.
         for (dest, format, internal_url) in [
             (
                 "https://llm.example.com/inference-router",
@@ -808,6 +822,21 @@ mod tests {
             ),
             (
                 "https://inference-router.acme.example/api",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://evil.api.nonagentic.ai/inference-router",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai.evil.example/inference-router",
+                "inference_router",
+                Some(internal),
+            ),
+            (
+                "https://api.nonagentic.ai../inference-router",
                 "inference_router",
                 Some(internal),
             ),

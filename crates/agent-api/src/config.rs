@@ -1457,11 +1457,11 @@ fn internal_inference_router_url_from(
     if url.query().is_some() || url.fragment().is_some() {
         anyhow::bail!("{K} must not carry a query or a fragment");
     }
-    let host = url
-        .host_str()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let mut host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    // Strip at most ONE trailing root dot; a double trailing dot stays and fails the suffix check.
+    if host.ends_with('.') && !host.ends_with("..") {
+        host.pop();
+    }
     if !host.ends_with(".svc.cluster.local") {
         anyhow::bail!(
             "{K} must name an in-cluster Service (*.svc.cluster.local) so identity headers never leave the mesh"
@@ -1946,7 +1946,10 @@ mod tests {
             "http://169.254.169.254/api",
             "http://127.0.0.1:8150/api",
             "http://user:pass@router.router.svc.cluster.local:8150/api",
+            "http://router.router.svc.cluster.local.evil.example:8150/api",
+            "http://router.router.svc.cluster.local..:8150/api",
             "http://router.router.svc.cluster.local:8150/api?x=1",
+            "http://router.router.svc.cluster.local:8150/api#frag",
             "router.router.svc.cluster.local:8150",
             "ftp://router.router.svc.cluster.local:8150",
         ] {

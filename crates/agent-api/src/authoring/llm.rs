@@ -88,7 +88,8 @@ impl PendingLlm {
         })
     }
 
-    /// Service destination policy check, pinned client and the ready client.
+    /// Build the ready client: the operator in-cluster client for the internal inference-router endpoint, else the
+    /// tenant-service destination policy's pinned client.
     pub async fn finish(self, st: &AppState, _tenant: Uuid) -> ApiResult<AuthoringLlm> {
         let base = self.base_url.trim().trim_end_matches('/').to_owned();
         let http = crate::providers::llm::llm_client(

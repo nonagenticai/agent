@@ -261,7 +261,8 @@ impl LayaClient {
         self
     }
 
-    /// The client for a resolved `gates` provider: always through the tenant-service destination policy.
+    /// The client for a resolved `gates` provider: the operator in-cluster client for the internal
+    /// inference-router endpoint, else the tenant-service destination policy's pinned client.
     pub async fn for_resolved(
         r: &ResolvedLlm,
         policy: &Policy,
@@ -277,8 +278,11 @@ impl LayaClient {
         _tenant: Uuid,
         timeout: Duration,
     ) -> Result<Self, LayaError> {
-        let http = r.client(timeout).await.map_err(|e| {
-            LayaError::Unreachable(format!("destination_not_allowed: {}", e.code()))
+        let http = r.client(timeout).await.map_err(|e| match e {
+            crate::error::ApiError::Unavailable("unavailable", _, _) => {
+                LayaError::Unreachable("unreachable".into())
+            }
+            other => LayaError::Unreachable(format!("destination_not_allowed: {}", other.code())),
         })?;
         let api_format = if r.api_format.is_empty() {
             "systemone_jev"
