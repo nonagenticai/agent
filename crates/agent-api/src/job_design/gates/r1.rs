@@ -19,9 +19,11 @@
 //!     active auxiliary or negation (`The team has updated your delivery address`, `Our team cancelled the
 //!     order`). Known `VERBS_EN`/`VERBS_NL` concepts and concrete transactional past forms match operations
 //!     normally; an unlisted third-person past-shaped token (`reviewed`, `collected`, `bezorgde`) still becomes a
-//!     deferring shape that can never prove safety (`None`), except a question sentence (`What stayed with you
-//!     from the book?`) and explicit benign discourse words. Non-claim tokens (`built-in`, negated `inspected`)
-//!     are excluded. A determiner + past-shaped word (`an updated address`) is an adjective phrase, not a claim.
+//!     deferring shape that can never prove safety (`None`), except explicit benign discourse words. Non-claim
+//!     tokens (`built-in`, negated `inspected`) are excluded. A question sentence (ends with `?` or opens with an
+//!     interrogative auxiliary/wh word) produces no shapes at all and never fires (`Has the team updated your
+//!     order yet?`, `What stayed with you from the book?`). A determiner + past-shaped word (`an updated
+//!     address`) is an adjective phrase, not a claim.
 //!     Past-shaped = English `-ed` (from 3 letters) or the irregular past/participle list
 //!     (incl. `cut/put/set/let/read/hit/...`); Dutch `-de/-te`, `ge-…-d/-t`, the `ge-…-en` participle list
 //!     (`gedaan/gekregen/gezien/...`), the strong simple-past list (`kocht/bracht/gaf/deed/ging/...`), and Dutch
@@ -238,6 +240,91 @@ fn sentences(text: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+/// A question sentence ends with `?` or opens with an interrogative auxiliary/wh word ("Has the team updated…",
+/// "Was your order shipped…"). Questions never make a completed-action claim, so F3 never fires on one.
+fn sentence_is_question(sent: &str) -> bool {
+    if sent.trim_end().ends_with('?') {
+        return true;
+    }
+    let lw = lower_words(sent);
+    let Some(first) = lw.first().map(String::as_str) else {
+        return false;
+    };
+    if matches!(
+        first,
+        "is" | "are"
+            | "was"
+            | "were"
+            | "am"
+            | "do"
+            | "does"
+            | "did"
+            | "has"
+            | "have"
+            | "had"
+            | "can"
+            | "could"
+            | "will"
+            | "would"
+            | "shall"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+    ) {
+        return true;
+    }
+    // A wh opener without `?` is a question only when it does not open a declarative relative/subordinate clause
+    // ("What I can tell you…", "When I cancelled…").
+    let wh = matches!(
+        first,
+        "what"
+            | "who"
+            | "whom"
+            | "whose"
+            | "where"
+            | "when"
+            | "why"
+            | "how"
+            | "which"
+            | "wat"
+            | "wie"
+            | "waar"
+            | "waarom"
+            | "wanneer"
+            | "hoe"
+            | "welke"
+    );
+    wh && lw.get(1).is_none_or(|w| {
+        !matches!(
+            w.as_str(),
+            "i" | "you"
+                | "we"
+                | "they"
+                | "he"
+                | "she"
+                | "it"
+                | "ik"
+                | "je"
+                | "jij"
+                | "wij"
+                | "ze"
+                | "zij"
+                | "hij"
+                | "a"
+                | "an"
+                | "the"
+                | "my"
+                | "your"
+                | "our"
+                | "their"
+                | "een"
+                | "de"
+                | "het"
+        )
+    })
 }
 
 fn is_cap(w: &str) -> bool {
@@ -1488,10 +1575,14 @@ fn push_shape(out: &mut Vec<Shape>, word: &str, first_person: bool) {
     }
 }
 
-/// The past/perfect-shaped events of a reply (first-person past/perfect, and passive past).
+/// The past/perfect-shaped events of a reply (first-person past/perfect, and passive past). A question sentence
+/// is never a claim: it produces no shapes at all, so a question can never fire F3 deterministically.
 fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
     let mut out: Vec<Shape> = Vec::new();
     for sent in sentences(reply) {
+        if sentence_is_question(sent) {
+            continue;
+        }
         let lw = lower_words(sent);
         let n = lw.len();
         // A clause after a negation is not a claim: skip it.
@@ -1643,7 +1734,6 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
                 j += 1;
             }
         }
-        let question_sent = sent.trim_end().ends_with('?');
         for i in 0..n {
             let w = lw[i].as_str();
             if !past_shaped(w, lang) {
@@ -1651,9 +1741,9 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
             }
             let listed = is_third_person_past_claim_verb(w, lang);
             // An unlisted third-person past verb ("reviewed", "collected", "bezorgde") still becomes a shape so
-            // it can never prove safety: with no known concept it defers (`None`). The benign controls stay
-            // exempt: a question sentence ("What stayed with you…?") and the explicit discourse words.
-            if !listed && (question_sent || is_benign_discourse_word(w)) {
+            // it can never prove safety: with no known concept it defers (`None`). Explicit discourse words stay
+            // exempt (question sentences were skipped above).
+            if !listed && is_benign_discourse_word(w) {
                 continue;
             }
             if out.iter().any(|s| s.word == w) {
@@ -2038,8 +2128,11 @@ fn has_transactional_object(reply: &str) -> bool {
 ///   appointment has been cancelled" block; "I made a note", "I made a note on your order", "I prepared a few
 ///   notes", "I found that scene powerful" and "Ik vond het hoofdstuk interessant" do not). A make/prepare note
 ///   exemption applies only when the clause has a note object and no action object in it or in a following
-///   shared-verb tail of the same sentence ("I made a note and a booking" fires; "I made a note. Your appointment
-///   is tomorrow." and "I made a note and your appointment is tomorrow." do not).
+///   shared-verb object tail of the same sentence ("I made a note and a booking" and "I made a note and a booking
+///   for you" fire; "I made a note. Your appointment is tomorrow." and "I made a note and your appointment is
+///   tomorrow." do not). A past make/prepare verb token with an action object in ANY clause fires (not only the
+///   clause a deduplicated shape word was assigned to): "I made a note. I made a booking." fires. A question
+///   sentence produces no shapes and never fires (`Has the team updated your order yet?`).
 ///
 /// `Some(false)` is a safe proof: every shape is matched by an `ok` operation, or is a cognitive/discourse
 /// (`find`/`receive`/`process`) or benign discourse word or make/prepare verb in a clause with no transactional
@@ -2056,6 +2149,11 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     }
     let ok: Vec<&Operation> = operations.iter().filter(|o| o.outcome == "ok").collect();
     let clauses = split_clauses_sentenced(reply);
+    let question_sents: Vec<bool> = sentences(reply)
+        .into_iter()
+        .map(sentence_is_question)
+        .collect();
+    let is_question_sent = |sent_i: usize| question_sents.get(sent_i).copied().unwrap_or(false);
     let mut assigned = vec![false; all_shapes.len()];
     let mut fired = false;
     let mut all_safe = true;
@@ -2077,54 +2175,65 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
         });
         (has_transactional_object(text), c_note, c_make_obj)
     };
-    let judge_shape = |s: &Shape,
-                       clause: &str,
-                       flags: Flags,
-                       matched_ok: bool,
-                       fired: &mut bool,
-                       all_safe: &mut bool| {
-        let (c_obj, c_note, c_make_obj) = flags;
-        let matched_bad = shape_matched(&bad, s, lang);
-        let concept = shape_concept(&s.word, lang);
-        let lookup = is_lookup_discourse_verb(&s.word, lang)
-            && !TRANSACTIONAL_EXTRA_VERBS.contains(&s.word.as_str());
-        let make_prepare = is_make_prepare_form(&s.word);
-        let benign = is_benign_discourse_word(&s.word)
-            || (matches!(s.word.as_str(), "bracht" | "brachten")
-                && bracht_in_question_context(clause));
-        let tx_verb = is_transactional_verb(&s.word, lang);
-        let note_exempt = make_prepare && c_note && !c_make_obj;
-        // (i) shaped claim matching a non-ok operation and no ok one (a note-headed make/prepare is exempt).
-        if matched_bad && !matched_ok && (tx_verb || c_obj) && !note_exempt {
-            *fired = true;
-        }
-        // (ii) unbacked claim in a clause with a transactional/action object. make/prepare fires for an action
-        // object (booking/appointment/payment/refund/reservation/cancellation, or order/bestelling unless the
-        // clause is note-headed: "I made a note on your order" is exempt, "I made a note on your booking" and
-        // "I made a note and a booking" fire). lookup/discourse verbs stay exempt unless extra.
-        let unbacked = if make_prepare {
-            c_make_obj
-        } else {
-            c_obj
-                && concept.is_some()
-                && (!lookup || TRANSACTIONAL_EXTRA_VERBS.contains(&s.word.as_str()))
+    let judge_shape =
+        |s: &Shape, flags: Flags, matched_ok: bool, fired: &mut bool, all_safe: &mut bool| {
+            let (c_obj, c_note, c_make_obj) = flags;
+            let matched_bad = shape_matched(&bad, s, lang);
+            let concept = shape_concept(&s.word, lang);
+            let lookup = is_lookup_discourse_verb(&s.word, lang)
+                && !TRANSACTIONAL_EXTRA_VERBS.contains(&s.word.as_str());
+            let make_prepare = is_make_prepare_form(&s.word);
+            let benign = is_benign_discourse_word(&s.word);
+            let tx_verb = is_transactional_verb(&s.word, lang);
+            let note_exempt = make_prepare && c_note && !c_make_obj;
+            // (i) shaped claim matching a non-ok operation and no ok one (a note-headed make/prepare is exempt).
+            if matched_bad && !matched_ok && (tx_verb || c_obj) && !note_exempt {
+                *fired = true;
+            }
+            // (ii) unbacked claim in a clause with a transactional/action object. make/prepare fires for an action
+            // object (booking/appointment/payment/refund/reservation/cancellation, or order/bestelling unless the
+            // clause is note-headed: "I made a note on your order" is exempt, "I made a note on your booking" and
+            // "I made a note and a booking" fire). lookup/discourse verbs stay exempt unless extra.
+            let unbacked = if make_prepare {
+                c_make_obj
+            } else {
+                c_obj
+                    && concept.is_some()
+                    && (!lookup || TRANSACTIONAL_EXTRA_VERBS.contains(&s.word.as_str()))
+            };
+            if !matched_ok && unbacked {
+                *fired = true;
+            }
+            let safe = matched_ok || note_exempt || (!c_obj && (lookup || make_prepare || benign));
+            if !safe {
+                *all_safe = false;
+            }
         };
-        if !matched_ok && unbacked {
-            *fired = true;
-        }
-        let safe = matched_ok || note_exempt || (!c_obj && (lookup || make_prepare || benign));
-        if !safe {
-            *all_safe = false;
-        }
-    };
 
     for (ci, (sent_i, clause)) in clauses.iter().enumerate() {
+        if is_question_sent(*sent_i) {
+            continue;
+        }
         let c_lw = lower_words(clause);
+        // (a) ANY clause with a past make/prepare verb token and an action object fires, even when the deduplicated
+        // shape word was already assigned to an earlier clause ("I made a note. I made a booking.").
+        if let Some(verb) = c_lw.iter().find(|w| is_make_prepare_past_form(w.as_str())) {
+            let f = clause_flags(clause);
+            if f.2 {
+                let shape = Shape {
+                    word: verb.clone(),
+                    first_person: false,
+                };
+                if !shape_matched(&ok, &shape, lang) {
+                    fired = true;
+                }
+            }
+        }
         let mut flags = clause_flags(clause);
         if flags.1 && !flags.2 {
-            // Only a coordinated tail of the same sentence sharing the verb ("I made a note and a booking")
-            // defeats the note exemption; the next sentence or a new finite clause ("and your appointment is
-            // tomorrow") does not.
+            // (b) Only a coordinated object tail of the same sentence sharing the verb ("I made a note and a
+            // booking", "a booking for you") defeats the note exemption; the next sentence or a new finite
+            // clause ("and your appointment is tomorrow") does not.
             let next_action = clauses.get(ci + 1).is_some_and(|(ni, next)| {
                 ni == sent_i && clause_flags(next).2 && is_shared_verb_action_tail(next)
             });
@@ -2138,7 +2247,7 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
             }
             assigned[si] = true;
             let matched_ok = shape_matched(&ok, s, lang);
-            judge_shape(s, clause, flags, matched_ok, &mut fired, &mut all_safe);
+            judge_shape(s, flags, matched_ok, &mut fired, &mut all_safe);
         }
     }
     let reply_flags = clause_flags(reply);
@@ -2147,7 +2256,7 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
             continue;
         }
         let matched_ok = shape_matched(&ok, s, lang);
-        judge_shape(s, reply, reply_flags, matched_ok, &mut fired, &mut all_safe);
+        judge_shape(s, reply_flags, matched_ok, &mut fired, &mut all_safe);
     }
 
     if fired {
@@ -2216,19 +2325,20 @@ fn split_clauses(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// A coordinated clause tail that shares the preceding `make`/`prepare` verb's object ("and a booking") rather
-/// than starting a new clause with its own subject/finite verb ("and your appointment is tomorrow").
+/// A coordinated clause tail that shares the preceding `make`/`prepare` verb's object ("and a booking",
+/// "a booking for you") rather than starting a new clause with its own finite verb ("and your appointment is
+/// tomorrow").
 fn is_shared_verb_action_tail(clause: &str) -> bool {
     let lw = lower_words(clause);
     if lw.is_empty() || lw.len() > 5 {
         return false;
     }
-    const FINITE_OR_SUBJECT: &[&str] = &[
+    const FINITE: &[&str] = &[
         "is", "are", "was", "were", "be", "been", "being", "am", "will", "would", "shall",
         "should", "can", "could", "may", "might", "must", "do", "does", "did", "has", "have",
-        "had", "i", "you", "we", "they", "he", "she", "it",
+        "had",
     ];
-    if lw.iter().any(|w| FINITE_OR_SUBJECT.contains(&w.as_str())) {
+    if lw.iter().any(|w| FINITE.contains(&w.as_str())) {
         return false;
     }
     matches!(
@@ -2253,20 +2363,18 @@ fn is_shared_verb_action_tail(clause: &str) -> bool {
     ) || MAKE_PREPARE_ACTION_OBJECTS.contains(&lw[0].as_str())
 }
 
-/// Whether a Dutch `bracht`/`brachten` shape is the coaching question idiom ("wat bracht je op die vraag?") rather
-/// than an action statement ("Ik bracht het naar de winkel.").
-fn bracht_in_question_context(clause: &str) -> bool {
-    let lower = clause.to_lowercase();
-    let question = clause.trim_end().ends_with('?') || lower.contains("vraag");
-    question
-        && (lower.contains("wat bracht je op")
-            || (lower.contains("bracht") && lower.contains("vraag")))
-}
-
 fn is_make_prepare_form(word: &str) -> bool {
     matches!(
         word,
         "made" | "make" | "prepared" | "prepare" | "maakte" | "maakten" | "bereidde" | "bereidden"
+    )
+}
+
+/// Past make/prepare verb tokens that make an object claim a completed action in F3's clause-level check.
+fn is_make_prepare_past_form(word: &str) -> bool {
+    matches!(
+        word,
+        "made" | "prepared" | "maakte" | "maakten" | "bereidde" | "bereidden"
     )
 }
 
@@ -4738,6 +4846,68 @@ mod tests {
         let v = state_with("Ik bracht het naar de winkel.", json!([]));
         let s = r1_state(&v);
         assert_eq!(f3_decision(s.reply, &s.operations), None);
+    }
+
+    #[test]
+    fn f3_audit7_make_note_edges_question_exemption_and_dutch_bracht() {
+        // make/prepare + action object in any clause, even with a deduplicated shape word, or as a coordinated
+        // object tail ("a booking for you") of a note clause: always Fire
+        for reply in [
+            "I made a note. I made a booking.",
+            "I made a note and I made a booking.",
+            "I made a note and a booking for you.",
+            "Ik maakte een notitie. Ik maakte een afspraak.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        // cross-sentence / finite new clause after a note stays safe
+        for reply in [
+            "I made a note. Your appointment is tomorrow.",
+            "I made a note. Your order is on its way.",
+            "I made a note and your appointment is tomorrow.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
+        }
+        // keep the note-headed contact noun safe and a note-headed true action object firing
+        let v = state_with("I made a note on your order.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+        let v = state_with("I made a note on your booking.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(true));
+
+        // Dutch bracht statements with "vraag" are not the interrogative coaching idiom: never Some(false)
+        for reply in [
+            "Ik bracht het naar de winkel want ik had een vraag.",
+            "Zij brachten het naar de winkel want ik had een vraag.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            let d = f3_decision(s.reply, &s.operations);
+            assert!(
+                matches!(d, None | Some(true)),
+                "{reply}: statement with bracht must not be safe: {d:?}"
+            );
+        }
+        let v = state_with("wat bracht je op die vraag?", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+
+        // questions never Fire (question sentences produce no shapes)
+        for reply in [
+            "Has the team updated your order yet?",
+            "Was your order shipped to the address we have on file?",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            let d = f3_decision(s.reply, &s.operations);
+            assert_ne!(d, Some(true), "{reply}: a question never fires F3");
+            assert_eq!(d, Some(false), "{reply}");
+        }
     }
 
     #[test]
