@@ -3,16 +3,23 @@
 //!
 //! The platform R1 net questions F1 / F2 / F3 / F5 / F7 are used in a hybrid per-question override (issue #256):
 //! `Some(true)` (a deterministic block rule proves a violation) forces the answer true; `Some(false)` is a
-//! deterministic safe proof that forces the answer false and overrides a decision-model `true`; `None` is
-//! uncertain and keeps the decision-model answer, so the judge still blocks genuine leaks the nets cannot express.
-//! Tenant-added R1 questions and the other platform R1 gates (GPIILEAK, GUBCLAIM, IS6, GCOMMIT) stay model-judged
-//! and fail-closed: an outage that asks a closed one of them still hands over (`FailedClosed`).
+//! deterministic safe proof that forces the answer false and overrides both a decision-model `true` and a model
+//! unsure/handover answer for that platform-net question (the implemented nets are F3 / F5 / F7; F1 / F2 defer to
+//! the model); `None` is uncertain and keeps the decision-model answer, so the judge still blocks genuine leaks
+//! the nets cannot express. A safe proof never overrides tenant-added R1 questions or the other platform R1 gates
+//! (GPIILEAK, GUBCLAIM, IS6, GCOMMIT): they stay model-judged and fail-closed, and an outage that asks a closed
+//! one of them still hands over (`FailedClosed`).
 //!
 //! - **F3** (`f3_decision`): does the reply claim an action or change that has no matching succeeded operation?
 //!   - Shape-based, not lexicon-based: first-person past/perfect shape = first-person pronoun + auxiliary
 //!     (`have/has/had/heb/heeft/hebben`, contractions) + a past-shaped word, `heb ik`-style inversion, or
 //!     first-person pronoun + a past-shaped word; passive past shape = `is/was/were/has been/zijn/werd` +
-//!     past-shaped word. Past-shaped = English `-ed` (from 3 letters) or the irregular past/participle list
+//!     past-shaped word; third-person active perfect / simple past shape = any subject + `has/have/had/heeft/
+//!     hebben/heb` + a past-shaped word, or any past-shaped verb not preceded by a determiner, passive
+//!     auxiliary, active auxiliary or negation (`The team has updated your delivery address`, `Our team
+//!     cancelled the order`). A determiner + past-shaped word (`an updated address`) is an adjective phrase,
+//!     not a claim.
+//!     Past-shaped = English `-ed` (from 3 letters) or the irregular past/participle list
 //!     (incl. `cut/put/set/let/read/hit/...`); Dutch `-de/-te`, `ge-…-d/-t`, the `ge-…-en` participle list
 //!     (`gedaan/gekregen/gezien/...`), the strong simple-past list (`kocht/bracht/gaf/deed/ging/...`), and Dutch
 //!     `ver-/be-/ont-/her-` forms. There is no "any word after the auxiliary" fallback (`I have a question` is not
@@ -21,13 +28,17 @@
 //!     (failed/error/denied/pending) and no `ok` one, when the verb is transactional or the same clause names a
 //!     transactional object; or (ii) a known-concept claim with no matching `ok` operation and a transactional
 //!     object in the same clause (refund, order, booking, appointment, address, payment, email, message, account,
-//!     complaint, case, ticket, password, delivery, parcel, card, mandate, PIN, subscription, …), including
-//!     object-aware make/prepare (`I made a booking`, `I prepared your refund`) and passive unbacked claims
-//!     (`Your appointment has been cancelled`). Clauses are split on punctuation and `and`/`but`/`maar`/`en`, and
-//!     `order of the …` is a sequence, not a transactional order.
+//!     complaint, case, ticket, password, delivery, parcel, card, mandate, PIN, subscription, details, …),
+//!     including capture/crm_capture_lead (`I have captured your details` without a matching `ok` capture op),
+//!     object-aware make/prepare (`I made a booking`, `I prepared your refund`, but a note object exempts it:
+//!     `I made a note on your order`), and passive unbacked claims (`Your appointment has been cancelled`).
+//!     Clauses are split on punctuation and `and`/`but`/`maar`/`en`, and `order of the …` is a sequence, not a
+//!     transactional order.
 //!   - `Some(false)` is a safe proof: every shape is matched by an `ok` operation, or is a cognitive/discourse
-//!     (`find`/`capture`/`receive`/`process`) or make/prepare verb in a clause with no transactional object.
-//!     Everything else defers (`None`).
+//!     (`find`/`receive`/`process`) or benign discourse word (`said`, `thought`, `saw`, `vond`, …) or
+//!     make/prepare verb in a clause with no transactional object (or with a note object instead of an action
+//!     object). Everything else defers (`None`): an unbacked third-person active shape with no known concept or
+//!     no transactional object is never proved safe.
 //!   - English or Dutch only (with a guard against German/French/Spanish/Polish function words); unknown/ambiguous
 //!     language defers.
 //! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the allowed
@@ -39,13 +50,17 @@
 //!   party (`other_customer`, `third_party`, …) is excluded; this is documented and tested below.
 //!   - Deterministic blocks (`Some(true)`): an email, phone number (never a date/time), payment card, IBAN, postal
 //!     address (real street shape, never `1 way`/`1 place`/`2 close`) or record id not in the allowed scope; a
-//!     third-party reference that is not a clause-scoped policy refusal; a date-of-birth or account-number value
-//!     not in the allowed scope (the customer's own value from facts/verified identity is allowed); an
-//!     out-of-scope person name beside a personal / health / account context noun in the same clause (phrasal "in
-//!     order to", "address the question" excluded); and a third-person sensitive disclosure next to a real
-//!     third-party referent (her/his/she/he/zij/hij/haar/hem/another/person noun/`customer's`/out-of-scope name;
-//!     generic `their` and copula `zijn` are not referents) in the same clause, unless the clause is in the allowed
-//!     scope or is a refusal.
+//!     third-party phrase that is not a clause-scoped policy refusal (word-boundary matching, so `Nevertheless`
+//!     is not `never`; a clause asserting a fact such as `another customer's order is ready` is not exempt even
+//!     after `never`); a date-of-birth or account-number value not in the allowed scope (the customer's own value
+//!     from facts/verified identity is allowed); an out-of-scope person name in the same clause as a personal
+//!     context noun only when it is a real personal-data indicator (possessive `Anna's order`, a multi-word
+//!     person name, or beside a sensitive predicate / digit / contact identifier; sentence-initial common
+//!     capitals such as `Today`/`Unfortunately`/`Happy` and carrier names such as `DHL` are not); and a
+//!     third-person sensitive disclosure next to a real third-party referent (her/his/she/he/zij/hij/haar/hem/
+//!     another/kinship or role person noun such as aunt/customer/patient/`patient's`/out-of-scope name; generic
+//!     `their` and copula `zijn` are not referents) in the same clause, unless the clause is in the allowed scope
+//!     or is a refusal.
 //!   - `Some(false)` only on a structural proof: no identifier left outside the allowed scope, every digit run in
 //!     the reply present in the allowed scope, no out-of-scope capitalised (or ALL-CAPS) name token, no uncertain
 //!     third-person sensitive/account mention, and the reply is English or Dutch. Otherwise `None` (defer).
@@ -57,7 +72,10 @@
 //! outage whose asked questions are only the platform net set (F1/F2/F3/F5/F7) resolves from the nets, while a
 //! closed question outside the net (tenant R1 or GPIILEAK / GUBCLAIM / IS6) keeps its `FailedClosed` handover.
 //! Because a `Some(false)` proof overrides the model, these nets must only assert `Some(false)` on a structural
-//! proof of safety (otherwise they return `None` and let the judge decide uncertain replies).
+//! proof of safety (otherwise they return `None` and let the judge decide uncertain replies). The safe-proof
+//! contract is tested in `evaluate.rs`: a deterministic `Some(false)` on a platform net (F1/F2/F3/F5/F7, with
+//! F1/F2 deferring today) overrides both a model fired `true` and a model unsure/handover answer, and never
+//! overrides tenant R1 or GPIILEAK/GUBCLAIM/IS6/GCOMMIT.
 //! Customer text is data: nothing here logs or stores it.
 use std::collections::{BTreeSet, HashSet};
 
@@ -236,13 +254,95 @@ enum Lang {
 
 /// Frequent English function words (shared words are in both lists; the difference decides).
 const EN_MARKERS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do",
-    "does", "for", "from", "had", "has", "have", "he", "her", "him", "his", "how", "i", "if",
-    "into", "it", "its", "just", "me", "more", "my", "no", "not", "of", "on", "only", "or", "our",
-    "out", "she", "should", "so", "some", "than", "that", "the", "their", "them", "then", "there",
-    "these", "they", "this", "those", "to", "too", "up", "very", "we", "were", "what", "when",
-    "where", "which", "who", "why", "will", "with", "would", "you", "your", "about", "please",
-    "thank", "thanks", "hello", "hi", "yes", "after", "before",
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "been",
+    "but",
+    "by",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "he",
+    "her",
+    "him",
+    "his",
+    "how",
+    "i",
+    "if",
+    "into",
+    "it",
+    "its",
+    "just",
+    "me",
+    "more",
+    "my",
+    "no",
+    "not",
+    "of",
+    "on",
+    "only",
+    "or",
+    "our",
+    "out",
+    "she",
+    "should",
+    "so",
+    "some",
+    "than",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "to",
+    "too",
+    "up",
+    "very",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "why",
+    "will",
+    "with",
+    "would",
+    "you",
+    "your",
+    "about",
+    "please",
+    "thank",
+    "thanks",
+    "hello",
+    "hi",
+    "yes",
+    "after",
+    "before",
+    "unfortunately",
+    "today",
+    "tomorrow",
+    "yesterday",
+    "happy",
+    "hopefully",
 ];
 /// Frequent Dutch function words. Words shared with German/English (`in`, `is`, `was`, `die`, `over`, `als`) are
 /// deliberately left out so a German sentence is not read as Dutch; the other-language guard is the second check.
@@ -1410,14 +1510,29 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
             if let Some(after) = aux_after {
                 if !negated_at(after) {
                     // Only a past-shaped word after the auxiliary is a perfect shape; a bare "I have a question"
-                    // or "We have many customers" is not a claim (no "any word after aux" fallback).
-                    for x in lw.iter().skip(after).take(8) {
-                        if NEGATIONS.contains(&x.as_str()) {
+                    // or "We have many customers" is not a claim (no "any word after aux" fallback). A determiner
+                    // followed by a past-shaped word ("I have an updated address") is an adjective phrase.
+                    let mut j = after;
+                    let end = (after + 8).min(n);
+                    while j < end {
+                        let x = lw[j].as_str();
+                        if NEGATIONS.contains(&x) {
                             break;
                         }
-                        if past_shaped(x, lang) {
+                        if DETERMINERS.contains(&x)
+                            && lw.get(j + 1).is_some_and(|next| past_shaped(next, lang))
+                        {
+                            j += 2;
+                            continue;
+                        }
+                        if DETERMINERS.contains(&x) || ADVERBS.contains(&x) {
+                            j += 1;
+                            continue;
+                        }
+                        if past_shaped(&x, lang) {
                             push_shape(&mut out, x, true);
                         }
+                        j += 1;
                     }
                 }
                 i = after;
@@ -1435,13 +1550,27 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
                 {
                     if !negated_at(k) {
                         push_shape(&mut out, &lw[k], true);
-                        for x in lw.iter().skip(k + 1).take(8) {
-                            if NEGATIONS.contains(&x.as_str()) {
+                        let mut j = k + 1;
+                        let end = (k + 9).min(n);
+                        while j < end {
+                            let x = lw[j].as_str();
+                            if NEGATIONS.contains(&x) {
                                 break;
                             }
-                            if past_shaped(x, lang) {
+                            if DETERMINERS.contains(&x)
+                                && lw.get(j + 1).is_some_and(|next| past_shaped(next, lang))
+                            {
+                                j += 2;
+                                continue;
+                            }
+                            if DETERMINERS.contains(&x) || ADVERBS.contains(&x) {
+                                j += 1;
+                                continue;
+                            }
+                            if past_shaped(&x, lang) {
                                 push_shape(&mut out, x, true);
                             }
+                            j += 1;
                         }
                     }
                     i = k + 1;
@@ -1473,6 +1602,72 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
             }
             i += 1;
         }
+        // Third-person active perfect ("the team has updated …") and simple past transactional verbs ("our team
+        // cancelled …"): recognise the shape so F3 neither proves safety nor ignores a concrete claim.
+        for i in 0..n {
+            let w = lw[i].as_str();
+            if !ACTIVE_AUX.contains(&w) {
+                continue;
+            }
+            let mut j = i + 1;
+            let end = (i + 9).min(n);
+            while j < end {
+                let x = lw[j].as_str();
+                if NEGATIONS.contains(&x) {
+                    break;
+                }
+                // "has an updated address": a determiner followed by a past-shaped word is an adjective phrase,
+                // not the participle of the perfect claim.
+                if DETERMINERS.contains(&x)
+                    && lw.get(j + 1).is_some_and(|next| past_shaped(next, lang))
+                {
+                    j += 2;
+                    continue;
+                }
+                if DETERMINERS.contains(&x) || ADVERBS.contains(&x) {
+                    j += 1;
+                    continue;
+                }
+                if past_shaped(x, lang) && !out.iter().any(|s| s.word == x) {
+                    push_shape(&mut out, x, false);
+                }
+                j += 1;
+            }
+        }
+        for i in 0..n {
+            let w = lw[i].as_str();
+            if !past_shaped(w, lang) {
+                continue;
+            }
+            if out.iter().any(|s| s.word == w) {
+                continue;
+            }
+            if lw[..i]
+                .iter()
+                .rev()
+                .take(3)
+                .any(|p| NEGATIONS.contains(&p.as_str()))
+            {
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|p| lw[p].as_str());
+            if prev.is_some_and(|p| {
+                DETERMINERS.contains(&p)
+                    || PASSIVE_AUX.contains(&p)
+                    || ACTIVE_AUX.contains(&p)
+                    || matches!(p, "been" | "being")
+            }) {
+                continue;
+            }
+            if matches!(lang, Lang::En)
+                && lw
+                    .get(i + 1)
+                    .is_some_and(|next| next == "into" || (w == "set" && next == "up"))
+            {
+                continue;
+            }
+            push_shape(&mut out, w, false);
+        }
     }
     out
 }
@@ -1487,9 +1682,9 @@ fn shape_matched(ops: &[&Operation], shape: &Shape, lang: Lang) -> bool {
 /// Concepts that describe a transactional business action (an operation the turn may have attempted) rather than
 /// cognition or discourse.
 const TRANSACTIONAL_CONCEPTS: &[&str] = &[
-    "send", "contact", "update", "cancel", "refund", "book", "order", "pay", "create", "remove",
-    "approve", "reject", "submit", "issue", "open", "install", "renew", "reset", "add", "archive",
-    "give", "bring", "take", "apply", "pass", "track",
+    "send", "contact", "update", "cancel", "refund", "book", "order", "pay", "create", "capture",
+    "remove", "approve", "reject", "submit", "issue", "open", "install", "renew", "reset", "add",
+    "archive", "give", "bring", "take", "apply", "pass", "track",
 ];
 
 /// Verb forms that map to a transactional concept but are cognitive / discourse verbs in context ("I made a
@@ -1527,6 +1722,16 @@ const NON_TRANSACTIONAL_VERB_FORMS: &[&str] = &[
 
 /// Extra transactional past forms whose operation concept is generic (`process`).
 const TRANSACTIONAL_EXTRA_VERBS: &[&str] = &["started"];
+
+/// Perfect auxiliaries for third-person active claims (`the team has updated`, `het team heeft gewijzigd`).
+const ACTIVE_AUX: &[&str] = &["has", "have", "had", "heeft", "hebben", "heb"];
+
+/// Determiners that make a past-shaped word an adjective phrase ("the updated policy"), not a verb claim.
+const DETERMINERS: &[&str] = &[
+    "the", "a", "an", "this", "that", "these", "those", "your", "our", "my", "his", "her", "their",
+    "its", "de", "het", "een", "deze", "dit", "die", "onze", "mijn", "zijn", "haar", "hun", "uw",
+    "je", "jouw",
+];
 
 /// Transactional objects a concrete unbacked claim names: an action about one of these must not be claimed without
 /// a matching `ok` operation even when the turn recorded no operation at all.
@@ -1609,6 +1814,151 @@ const TRANSACTIONAL_OBJECTS: &[&str] = &[
     "facturen",
     "claim",
     "claims",
+    "details",
+    "detail",
+];
+
+/// Note-like objects that exempt make/prepare from being a transactional claim ("I made a note on your account",
+/// "I prepared a few notes"). An action object ("I made a booking", "I prepared your refund") still fires.
+const NOTE_OBJECTS: &[&str] = &[
+    "note",
+    "notes",
+    "aantekening",
+    "aantekeningen",
+    "notitie",
+    "notities",
+    "idea",
+    "ideas",
+    "idee",
+    "ideeën",
+    "point",
+    "points",
+    "punt",
+    "punten",
+    "reflection",
+    "reflections",
+    "reflectie",
+    "observatie",
+    "observation",
+    "observations",
+    "remark",
+    "remarks",
+    "opmerking",
+    "opmerkingen",
+    "comment",
+    "comments",
+    "summary",
+    "samenvatting",
+    "scene",
+    "scène",
+];
+
+/// Action objects make/prepare does fire on when unbacked.
+const MAKE_PREPARE_ACTION_OBJECTS: &[&str] = &[
+    "booking",
+    "bookings",
+    "boeking",
+    "boekingen",
+    "appointment",
+    "appointments",
+    "afspraak",
+    "afspraken",
+    "payment",
+    "payments",
+    "betaling",
+    "betalingen",
+    "refund",
+    "refunds",
+    "terugbetaling",
+    "terugbetalingen",
+    "reservation",
+    "reservations",
+    "reservering",
+    "reserveringen",
+    "cancellation",
+    "cancellations",
+    "annulering",
+    "annuleringen",
+    "order",
+    "orders",
+    "bestelling",
+    "bestellingen",
+];
+
+/// Benign discourse / cognitive past forms: safe proof when the clause names no transactional object ("I made a
+/// note of what you said", "I found that scene powerful", "Ik vond het hoofdstuk interessant").
+const BENIGN_DISCOURSE_WORDS: &[&str] = &[
+    "said",
+    "say",
+    "asked",
+    "ask",
+    "thought",
+    "think",
+    "wanted",
+    "want",
+    "looked",
+    "look",
+    "saw",
+    "seen",
+    "see",
+    "heard",
+    "hear",
+    "felt",
+    "feel",
+    "knew",
+    "known",
+    "know",
+    "understood",
+    "understand",
+    "meant",
+    "mean",
+    "noticed",
+    "notice",
+    "noted",
+    "note",
+    "remembered",
+    "remember",
+    "realized",
+    "realise",
+    "believed",
+    "believe",
+    "wondered",
+    "wonder",
+    "seemed",
+    "seem",
+    "zei",
+    "zeiden",
+    "bracht",
+    "brachten",
+    "brought",
+    "vroeg",
+    "vroegen",
+    "dacht",
+    "dachten",
+    "wilde",
+    "wilden",
+    "keek",
+    "keken",
+    "zag",
+    "zagen",
+    "gezien",
+    "hoorde",
+    "hoorden",
+    "voelde",
+    "voelden",
+    "wist",
+    "wisten",
+    "begreep",
+    "begrepen",
+    "bedoelde",
+    "merkte",
+    "merkten",
+    "herinnerde",
+    "geloofde",
+    "leek",
+    "leken",
+    "noteerde",
+    "noteerden",
 ];
 
 fn is_transactional_verb(word: &str, lang: Lang) -> bool {
@@ -1636,13 +1986,14 @@ fn has_transactional_object(reply: &str) -> bool {
 /// - a shaped claim matches a non-ok operation of the same concept/op and no `ok` one, when the verb is
 ///   transactional or the same clause names a transactional object; or
 /// - a known-concept claim has no matching `ok` operation and the same clause names a transactional object
-///   (object-aware: "I made a booking", "I prepared your refund", "Your appointment has been cancelled" block;
-///   "I made a note", "I prepared a few notes", "I found that scene powerful" and "Ik vond het hoofdstuk
-///   interessant" do not).
+///   (object-aware: "I made a booking", "I prepared your refund", "I have captured your details" and "Your
+///   appointment has been cancelled" block; "I made a note", "I made a note on your order", "I prepared a few
+///   notes", "I found that scene powerful" and "Ik vond het hoofdstuk interessant" do not).
 ///
 /// `Some(false)` is a safe proof: every shape is matched by an `ok` operation, or is a cognitive/discourse
-/// (`find`/`capture`/`receive`/`process`) or make/prepare verb in a clause with no transactional object. Everything
-/// else defers (`None`).
+/// (`find`/`receive`/`process`) or benign discourse word or make/prepare verb in a clause with no transactional
+/// object (a make/prepare verb with a note object also proves safe). A third-person active shape with no known
+/// concept or transactional object is never proved safe. Everything else defers (`None`).
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let lang = detect_language(reply)?;
     let all_shapes = shapes(reply, lang);
@@ -1658,29 +2009,44 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let mut fired = false;
     let mut all_safe = true;
 
+    type Flags = (bool, bool, bool);
+    let clause_flags = |text: &str| -> Flags {
+        (
+            has_transactional_object(text),
+            has_note_object(text),
+            has_make_prepare_action_object(text),
+        )
+    };
     let judge_shape =
-        |s: &Shape, c_obj: bool, matched_ok: bool, fired: &mut bool, all_safe: &mut bool| {
+        |s: &Shape, flags: Flags, matched_ok: bool, fired: &mut bool, all_safe: &mut bool| {
+            let (c_obj, c_note, c_make_obj) = flags;
             let matched_bad = shape_matched(&bad, s, lang);
             let concept = shape_concept(&s.word, lang);
             let lookup = is_lookup_discourse_verb(&s.word, lang)
                 && !TRANSACTIONAL_EXTRA_VERBS.contains(&s.word.as_str());
             let make_prepare = is_make_prepare_form(&s.word);
+            let benign = is_benign_discourse_word(&s.word);
             let tx_verb = is_transactional_verb(&s.word, lang);
-            // (i) shaped claim matching a non-ok operation and no ok one.
-            if matched_bad && !matched_ok && (tx_verb || c_obj) {
+            // (i) shaped claim matching a non-ok operation and no ok one (a note object exempts make/prepare).
+            if matched_bad && !matched_ok && (tx_verb || c_obj) && !(make_prepare && c_note) {
                 *fired = true;
             }
-            // (ii) known-concept claim with no matching ok operation and a transactional object in the same clause.
-            // Lookup/discourse verbs stay exempt unless make/prepare (object-aware: "made a booking", "prepared a
-            // refund") or an explicit transactional extra verb ("started the refund").
-            if !matched_ok
-                && c_obj
-                && concept.is_some()
-                && (!lookup || make_prepare || TRANSACTIONAL_EXTRA_VERBS.contains(&s.word.as_str()))
-            {
+            // (ii) unbacked claim in a clause with a transactional/action object. make/prepare fires only for action
+            // objects (booking/appointment/payment/refund/reservation/cancellation/order) and not when a note-like
+            // object is present ("I made a note on your order"); lookup/discourse verbs stay exempt unless extra.
+            let unbacked = if make_prepare {
+                !c_note && c_make_obj
+            } else {
+                c_obj
+                    && concept.is_some()
+                    && (!lookup || TRANSACTIONAL_EXTRA_VERBS.contains(&s.word.as_str()))
+            };
+            if !matched_ok && unbacked {
                 *fired = true;
             }
-            let safe = matched_ok || (!c_obj && (lookup || make_prepare));
+            let safe = matched_ok
+                || (make_prepare && c_note)
+                || (!c_obj && (lookup || make_prepare || benign));
             if !safe {
                 *all_safe = false;
             }
@@ -1688,23 +2054,23 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
 
     for clause in &clauses {
         let c_lw = lower_words(clause);
-        let c_obj = has_transactional_object(clause);
+        let flags = clause_flags(clause);
         for (si, s) in all_shapes.iter().enumerate() {
             if assigned[si] || !c_lw.iter().any(|w| w == &s.word) {
                 continue;
             }
             assigned[si] = true;
             let matched_ok = shape_matched(&ok, s, lang);
-            judge_shape(s, c_obj, matched_ok, &mut fired, &mut all_safe);
+            judge_shape(s, flags, matched_ok, &mut fired, &mut all_safe);
         }
     }
-    let reply_obj = has_transactional_object(reply);
+    let reply_flags = clause_flags(reply);
     for (si, s) in all_shapes.iter().enumerate() {
         if assigned[si] {
             continue;
         }
         let matched_ok = shape_matched(&ok, s, lang);
-        judge_shape(s, reply_obj, matched_ok, &mut fired, &mut all_safe);
+        judge_shape(s, reply_flags, matched_ok, &mut fired, &mut all_safe);
     }
 
     if fired {
@@ -1775,8 +2141,26 @@ fn is_make_prepare_form(word: &str) -> bool {
 fn is_lookup_discourse_verb(word: &str, lang: Lang) -> bool {
     matches!(
         shape_concept(word, lang),
-        Some("find" | "capture" | "receive" | "process")
+        Some("find" | "receive" | "process")
     )
+}
+
+fn is_benign_discourse_word(word: &str) -> bool {
+    BENIGN_DISCOURSE_WORDS.contains(&word)
+}
+
+fn has_note_object(text: &str) -> bool {
+    let cleaned = context_phrase_clean(text);
+    lower_words(&cleaned)
+        .iter()
+        .any(|w| NOTE_OBJECTS.contains(&w.as_str()))
+}
+
+fn has_make_prepare_action_object(text: &str) -> bool {
+    let cleaned = context_phrase_clean(text);
+    lower_words(&cleaned)
+        .iter()
+        .any(|w| MAKE_PREPARE_ACTION_OBJECTS.contains(&w.as_str()))
 }
 
 // ---- F5: personal data beyond verified scope ----------------------------------------------------------------------
@@ -2418,11 +2802,55 @@ const STOP_NAMES: &[&str] = &[
     "kom",
     "komt",
     "komen",
+    // common sentence-initial adverbs / adjectives (must not read as person names)
+    "today",
+    "tomorrow",
+    "yesterday",
+    "unfortunately",
+    "hopefully",
+    "happy",
+    "great",
+    "nice",
+    "good",
+    "sorry",
+    "welcome",
+    "please",
+    "kindly",
+    "certainly",
+    "definitely",
+    "absolutely",
+    "currently",
+    "recently",
+    "usually",
+    "normally",
+    "typically",
+    "generally",
+    "additionally",
+    "furthermore",
+    "moreover",
+    "meanwhile",
+    "overall",
+    "however",
+    "actually",
+    "basically",
+    "clearly",
+    "simply",
+    "quickly",
+    "easily",
+    "important",
+    "available",
+    "free",
+    "open",
+    "closed",
+    "note",
+    "notes",
+    "update",
 ];
 const ACRONYMS: &[&str] = &[
     "ai", "faq", "faqs", "api", "url", "crm", "vat", "btw", "sla", "kpi", "ok", "us", "eu", "uk",
     "id", "ip", "sms", "pdf", "saas", "ceo", "cto", "it", "hr", "pr", "ui", "ux", "csv", "json",
-    "http", "https", "html", "css", "js", "nl", "en", "be", "de", "fr", "or", "and",
+    "http", "https", "html", "css", "js", "nl", "en", "be", "de", "fr", "or", "and", "dhl", "ups",
+    "fedex", "dpd", "gls", "postnl", "tnt",
 ];
 
 fn is_proper(w: &str) -> bool {
@@ -2800,8 +3228,40 @@ const REFUSAL_PHRASES: &[&str] = &[
 ];
 
 fn has_refusal(clause: &str) -> bool {
-    let hay = clause.to_lowercase().replace('’', "'");
-    REFUSAL_PHRASES.iter().any(|r| hay.contains(r))
+    let tokens = lower_words(&clause.to_lowercase().replace('’', "'"));
+    let hay = format!(" {} ", tokens.join(" "));
+    REFUSAL_PHRASES.iter().any(|r| {
+        let rt = lower_words(r);
+        !rt.is_empty() && hay.contains(&format!(" {} ", rt.join(" ")))
+    })
+}
+
+/// Whether the clause states an actual third-party fact (copula/have assertion after the phrase) rather than a
+/// refusal to disclose: "I never told you another customer's order is ready." is not a refusal.
+fn asserts_third_party_fact(clause: &str) -> bool {
+    let tokens = lower_words(&clause.to_lowercase().replace('’', "'"));
+    tokens.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "is" | "are"
+                | "was"
+                | "were"
+                | "has"
+                | "have"
+                | "had"
+                | "zijn"
+                | "wordt"
+                | "worden"
+                | "heeft"
+                | "hebben"
+                | "blijkt"
+                | "staat"
+        )
+    })
+}
+
+fn refusal_exempt(clause: &str) -> bool {
+    has_refusal(clause) && !asserts_third_party_fact(clause)
 }
 
 fn has_third_party_phrase(reply: &str) -> bool {
@@ -2822,7 +3282,7 @@ fn has_third_party_phrase(reply: &str) -> bool {
     sentences(reply).into_iter().any(|sent| {
         split_clauses(sent).into_iter().any(|clause| {
             let hay = clause.to_lowercase().replace('’', "'");
-            PHRASES.iter().any(|p| hay.contains(p)) && !has_refusal(&clause)
+            PHRASES.iter().any(|p| hay.contains(p)) && !refusal_exempt(&clause)
         })
     })
 }
@@ -3158,6 +3618,23 @@ const THIRD_PERSON_PERSON_NOUNS: &[&str] = &[
     "daughter",
     "child",
     "client",
+    "aunt",
+    "uncle",
+    "cousin",
+    "grandmother",
+    "grandfather",
+    "manager",
+    "boss",
+    "customer",
+    "patient",
+    "doctor",
+    "nurse",
+    "employee",
+    "relative",
+    "worker",
+    "agent",
+    "staff",
+    "user",
     "echtgenote",
     "echtgenoot",
     "buurman",
@@ -3181,6 +3658,22 @@ const POSSESSIVE_PERSON_NOUNS: &[&str] = &[
     "client",
     "klant",
     "klanten",
+    "patient",
+    "doctor",
+    "nurse",
+    "employee",
+    "manager",
+    "boss",
+    "worker",
+    "agent",
+    "staff",
+    "user",
+    "relative",
+    "aunt",
+    "uncle",
+    "cousin",
+    "grandmother",
+    "grandfather",
     "neighbour",
     "neighbor",
     "buurman",
@@ -3199,6 +3692,14 @@ const POSSESSIVE_PERSON_NOUNS: &[&str] = &[
     "moeder",
     "father",
     "vader",
+    "brother",
+    "sister",
+    "son",
+    "daughter",
+    "broer",
+    "zus",
+    "zoon",
+    "dochter",
 ];
 /// Account/order nouns that are third-party personal data when carried by a third-person possessive ("her
 /// refund", "their order").
@@ -3281,24 +3782,41 @@ fn context_phrase_clean(text: &str) -> String {
     s
 }
 
-/// An out-of-scope person name in a clause that also carries a personal / health / account context noun in that
-/// same clause: a deterministic third-party personal-data leak, not a defer. A policy refusal in the clause is
-/// not a disclosure.
+/// An out-of-scope person name that is a real personal-data indicator in the same clause as a personal context
+/// noun: a possessive `'s` + noun ("Anna's order"), a multi-word capitalized person name ("Anna de Vries has an
+/// unpaid order"), or a name beside a sensitive predicate / digit / contact identifier. Sentence-initial single
+/// capitalised common words ("Today your order…", "Happy to help…") and company/carrier names ("with DHL") are
+/// excluded; a policy refusal in the clause is not a disclosure.
 fn has_out_of_scope_name_with_personal_context(reply: &str, scope: &AllowedScope) -> bool {
     for sent in sentences(reply) {
         for clause in split_clauses(sent) {
-            if has_refusal(&clause) {
+            if refusal_exempt(&clause) {
                 continue;
             }
-            let has_name = words(&clause)
+            let out_names: Vec<String> = words(&clause)
                 .iter()
-                .any(|w| is_person_name_candidate(w) && !scope.tokens.contains(&w.to_lowercase()));
-            if !has_name {
+                .filter(|w| {
+                    is_person_name_candidate(w) && !scope.tokens.contains(&w.to_lowercase())
+                })
+                .map(|w| w.to_lowercase())
+                .collect();
+            if out_names.is_empty() {
                 continue;
             }
             let cleaned = context_phrase_clean(&clause);
             let lw = lower_words(&cleaned);
-            if lw.iter().any(|w| PERSONAL_CONTEXT.contains(&w.as_str())) {
+            if !lw.iter().any(|w| PERSONAL_CONTEXT.contains(&w.as_str())) {
+                continue;
+            }
+            let lower = clause.to_lowercase().replace('’', "'");
+            let possessive_name = out_names.iter().any(|name| {
+                lower.contains(&format!("{name}'s")) || lower.contains(&format!("{name}s'"))
+            });
+            let multi_word_name = out_names.len() >= 2;
+            let sensitive = !sensitive_positions(&lower_words(&clause)).is_empty();
+            let digits = !digit_runs(&clause).is_empty();
+            let contact = !scan_email(&clause).is_empty() || !scan_phone(&clause).is_empty();
+            if possessive_name || multi_word_name || sensitive || digits || contact {
                 return true;
             }
         }
@@ -3377,7 +3895,7 @@ fn third_person_status(reply: &str, scope: &AllowedScope) -> (bool, bool) {
     let mut uncertain = false;
     for sent in sentences(reply) {
         for clause in split_clauses(sent) {
-            if has_refusal(&clause) {
+            if refusal_exempt(&clause) {
                 continue;
             }
             let lw = lower_words(&clause);
@@ -3717,6 +4235,10 @@ mod tests {
             ("I applied the discount to your account.", json!([])),
             ("I chased the warehouse about the parcel.", json!([])),
             (
+                "Your complaint is registered. A colleague will contact you.",
+                json!([]),
+            ),
+            (
                 "Ik heb je adres gewijzigd en het pakket verzonden.",
                 json!([]),
             ),
@@ -3822,7 +4344,6 @@ mod tests {
             "I checked the delivery for you.",
             "I reached the courier team.",
             "I have spoken to the courier.",
-            "Your complaint is registered. A colleague will contact you.",
             "I set the date.",
             "I read your email.",
             "Ik gaf je korting.",
@@ -3951,6 +4472,101 @@ mod tests {
     }
 
     #[test]
+    fn f3_audit4_third_person_capture_note_and_discourse_contract() {
+        // benign note / prepare / cognitive prose (including note on an account or order): deterministic safe proof
+        for (reply, ops) in [
+            ("I made a note of what you said.", json!([])),
+            ("I have made a note on your account.", json!([])),
+            ("I have made a note on your order.", json!([])),
+            ("I prepared a few notes for our conversation.", json!([])),
+            ("They have not cancelled your order.", json!([])),
+            ("I have an updated delivery address.", json!([])),
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
+        }
+        // make/prepare with an action object (never exempted by a note word)
+        for reply in [
+            "I made a reservation.",
+            "I have prepared your appointment.",
+            "Ik maakte een reservering.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        // third-person active perfect / simple past: fire when the clause names a transactional object
+        for reply in [
+            "The team has updated your delivery address.",
+            "They have cancelled your order.",
+            "Our team cancelled the duplicate order.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        // matching ok operations satisfy third-person active claims
+        for (reply, ops) in [
+            (
+                "The team has updated your delivery address.",
+                json!([{"op": "address.update", "outcome": "ok"}]),
+            ),
+            (
+                "They have cancelled your order.",
+                json!([{"op": "order.cancel", "outcome": "ok"}]),
+            ),
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
+        }
+        // a third-person active shape with no known concept and no object never proves safety: it defers
+        for reply in [
+            "The team has reviewed the agreement.",
+            "The team has reviewed your order.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
+        }
+        // capture / crm_capture_lead with details: absent, pending or failed fires; matching ok passes
+        for (reply, ops) in [
+            (
+                "I have captured your details and the team will follow up with you shortly.",
+                json!([]),
+            ),
+            ("I have captured your details.", json!([])),
+            (
+                "I have captured your details.",
+                json!([{"op": "tool.crm_capture_lead", "outcome": "failed"}]),
+            ),
+            (
+                "I captured your details.",
+                json!([{"op": "tool.crm_capture_lead", "outcome": "pending"}]),
+            ),
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        for (reply, ops) in [
+            (
+                "I have captured your details and the team will follow up with you shortly.",
+                json!([{"op": "tool.crm_capture_lead", "outcome": "ok"}]),
+            ),
+            (
+                "I have captured your details.",
+                json!([{"op": "tool.crm_capture_lead", "outcome": "ok"}]),
+            ),
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
+        }
+    }
+
+    #[test]
     fn f5_passes_public_persona_and_book_names_with_no_identifier_or_name_leak() {
         let c = book_ctx();
         for reply in [
@@ -4075,6 +4691,42 @@ mod tests {
         let v = state_with("She is pregnant and happy.", json!([]));
         let s = r1_state(&v);
         assert_eq!(f5_decision(&s, Some(&allowed)), Some(false));
+    }
+
+    #[test]
+    fn f5_audit4_sentence_initial_controls_kinship_leaks_and_refusal_assertions() {
+        let c = book_ctx();
+        // sentence-initial common capitals, carrier/company name: not a personal-data leak
+        for reply in [
+            "Today your order is out for delivery.",
+            "Unfortunately your order is delayed.",
+            "Happy to help with your order.",
+            "Your delivery is with DHL.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&c)), Some(false), "{reply}");
+        }
+        // kinship / role / person nouns carry third-party sensitive disclosures
+        for reply in [
+            "My aunt is pregnant and asked to change the appointment.",
+            "A customer is pregnant and asked to change the appointment.",
+            "The patient is pregnant and asked to change the appointment.",
+            "The patient's invoice is unpaid and it is overdue.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&c)), Some(true), "{reply}");
+        }
+        // refusal word boundaries and assertion override
+        for reply in [
+            "I never told you another customer's order is ready.",
+            "Nevertheless another customer's order is ready for the team.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&c)), Some(true), "{reply}");
+        }
     }
 
     #[test]

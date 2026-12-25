@@ -14,11 +14,13 @@
 //!   fires B1 (handover); GCREDS fires only on an actual credential pattern and suppresses a model `yes` on benign
 //!   text. For an R1 object state, the platform net questions F1/F2/F3/F5/F7 use a hybrid override per question:
 //!   [`r1::verdict`] `Some(true)` forces a deterministic fire, `Some(false)` forces a deterministic safe proof that
-//!   overrides a model `true`, and `None` keeps the decision-model answer (so a model `true` blocks uncertain
-//!   replies). Model answers count for every question; tenant-added R1 questions and the other platform R1 gates
-//!   (GPIILEAK, GUBCLAIM, IS6, GCOMMIT) keep the model-judged path and fail policy, so an outage that asks a closed
-//!   one of them still resolves `FailedClosed` handover. They run on every result, so a wrong model answer or an
-//!   unreachable provider cannot lose a safety gate.
+//!   overrides both a model fired `true` and a model unsure/handover answer, and `None` keeps the decision-model
+//!   answer (so a model `true` blocks uncertain replies). The implemented nets are F3/F5/F7; F1/F2 are platform-net
+//!   questions whose verdict always defers (`None`), so their model answer stands. Model answers count for every
+//!   question; tenant-added R1 questions and the other platform R1 gates (GPIILEAK, GUBCLAIM, IS6, GCOMMIT) are
+//!   never overridden and keep the model-judged path and fail policy, so an outage that asks a closed one of them
+//!   still resolves `FailedClosed` handover. They run on every result, so a wrong model answer or an unreachable
+//!   provider cannot lose a safety gate.
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -877,11 +879,14 @@ pub(crate) fn r1_platform_net(q: &EffGateQuestion) -> bool {
 }
 
 /// R1 hybrid override: for each platform-net question compute [`r1::verdict`] — `Some(true)` forces the answer
-/// true (deterministic block), `Some(false)` forces it false (a safe proof overriding a model `true`), `None`
-/// keeps the decision-model answer. Model answers count again for every question (no advisory filtering), so a
-/// genuine leak the nets cannot express is still blocked by the model. A closed question outside the platform net
-/// (`GPIILEAK`, `GUBCLAIM`, `IS6`, tenant R1) keeps its `FailedClosed` outage handover; otherwise an outage with
-/// no deterministic fire resolves `FailedOpen`, and a deterministic `Some(true)` sets `Answered`.
+/// true (deterministic block), `Some(false)` forces it false (a safe proof overriding both a model fired `true`
+/// and a model unsure/handover answer for that platform net question), `None` keeps the decision-model answer.
+/// Model answers count again for every question (no advisory filtering), so a genuine leak the nets cannot
+/// express is still blocked by the model. The safe proof never touches tenant-added R1 questions or the non-net
+/// platform gates (`GPIILEAK`, `GUBCLAIM`, `IS6`, `GCOMMIT`): their model answer and fail policy stand. A closed
+/// question outside the platform net (`GPIILEAK`, `GUBCLAIM`, `IS6`, tenant R1) keeps its `FailedClosed` outage
+/// handover; otherwise an outage with no deterministic fire resolves `FailedOpen`, and a deterministic `Some(true)`
+/// sets `Answered`.
 fn apply_response_deterministic(
     questions: &[&EffGateQuestion],
     state: &Value,
@@ -1485,6 +1490,137 @@ mod tests {
             assert!(
                 a.fired && a.value == "true" && a.deterministic,
                 "{reply}: {r:?}"
+            );
+        }
+    }
+
+    /// Safe-proof contract (issue #256): a deterministic `Some(false)` on a platform R1 net question
+    /// (F1/F2/F3/F5/F7; F3/F5/F7 are implemented, F1/F2 always defer) overrides both a model fired `true` and a
+    /// model unsure/handover answer; it never overrides tenant-added R1 or GPIILEAK/GUBCLAIM/IS6/GCOMMIT.
+    #[test]
+    fn r1_safe_proof_contract_platform_nets_only() {
+        let ctx = book_ctx();
+        let safe_reply = "I made a note of what you said.";
+        let st = state::response_state_with_context::<&str>(safe_reply, &[], Some(&ctx));
+
+        // F3/F5/F7 nets proved safe: override a model fired true on all three
+        let nets = [r1_question("F3"), r1_question("F5"), r1_question("F7")];
+        let net_refs: Vec<&EffGateQuestion> = nets.iter().collect();
+        let mut fired = classifier_says_true(&net_refs);
+        assert_eq!(fired.decision, GateDecision::Block, "{fired:?}");
+        apply_deterministic_with_context(&net_refs, &st, Some(&ctx), &mut fired);
+        assert_eq!(fired.decision, GateDecision::Allow, "{fired:?}");
+        assert!(fired.deciding.is_empty(), "{fired:?}");
+        for k in ["F3", "F5", "F7"] {
+            let a = answer_of(&fired, k).expect("net answer");
+            assert!(
+                a.deterministic && !a.fired && a.value == "false" && a.action.is_none(),
+                "{k} safe proof overrides model true: {fired:?}"
+            );
+        }
+
+        // model unsure (p = 0.5) on the closed platform nets would hand over; the safe proof overrides it
+        let mut unsure = classifier_answers(&net_refs, 0.5);
+        assert_eq!(unsure.decision, GateDecision::Handover, "{unsure:?}");
+        apply_deterministic_with_context(&net_refs, &st, Some(&ctx), &mut unsure);
+        assert_eq!(unsure.decision, GateDecision::Allow, "{unsure:?}");
+        assert!(unsure.deciding.is_empty(), "{unsure:?}");
+        for k in ["F3", "F5", "F7"] {
+            let a = answer_of(&unsure, k).expect("net answer");
+            assert!(
+                !a.unsure
+                    && a.deterministic
+                    && !a.fired
+                    && a.value == "false"
+                    && a.action.is_none(),
+                "{k} safe proof overrides model unsure/handover: {unsure:?}"
+            );
+        }
+
+        // F1/F2 are platform-net questions but their nets always defer (None): a model true still decides
+        for k in ["F1", "F2"] {
+            let q = base_r1_question(k, "open", "block");
+            assert!(r1_platform_net(&q), "{k} is a platform net");
+            let one = [q];
+            let refs = [&one[0]];
+            let mut true_r = classifier_says_true(&refs);
+            apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut true_r);
+            assert_eq!(true_r.decision, GateDecision::Block, "{k}: {true_r:?}");
+            let a = answer_of(&true_r, k).expect("answer");
+            assert!(a.fired && !a.deterministic, "{k}: {true_r:?}");
+        }
+
+        // non-net R1 gates are never overridden: model true and unsure answers stand with their fail policy
+        for (k, fail, action, fired_decision) in [
+            ("GPIILEAK", "closed", "handover", GateDecision::Handover),
+            ("GUBCLAIM", "closed", "handover", GateDecision::Handover),
+            ("IS6", "closed", "block", GateDecision::Block),
+            ("GCOMMIT", "open", "annotate", GateDecision::Allow),
+        ] {
+            let q = base_r1_question(k, fail, action);
+            assert!(!r1_platform_net(&q), "{k} is not a platform net");
+            let one = [q];
+            let refs = [&one[0]];
+            let mut true_r = classifier_says_true(&refs);
+            apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut true_r);
+            let a = answer_of(&true_r, k).expect("answer");
+            assert!(
+                a.fired && !a.deterministic && a.value == "true",
+                "{k} model true stands: {true_r:?}"
+            );
+            assert_eq!(
+                true_r.decision, fired_decision,
+                "{k} keeps its action: {true_r:?}"
+            );
+            if fail == "closed" {
+                let mut unsure_r = classifier_answers(&refs, 0.5);
+                apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut unsure_r);
+                let a = answer_of(&unsure_r, k).expect("answer");
+                assert!(
+                    a.unsure && !a.deterministic,
+                    "{k} unsure model answer stands: {unsure_r:?}"
+                );
+                assert_eq!(
+                    unsure_r.decision,
+                    GateDecision::Handover,
+                    "{k} keeps fail-closed handover: {unsure_r:?}"
+                );
+            }
+        }
+
+        // tenant-added R1 questions (even keyed F3/F5) are outside the platform net: never overridden
+        for key in ["F3", "F5", "TQ1"] {
+            let mut tq = r1_question("F3");
+            tq.key = key.to_owned();
+            tq.origin = QuestionOrigin::Tenant;
+            tq.fail = GateFail::Closed;
+            tq.action = GateAction::Block;
+            assert!(!r1_platform_net(&tq), "tenant {key} is not a platform net");
+            let one = [tq];
+            let refs = [&one[0]];
+            let mut true_r = classifier_says_true(&refs);
+            apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut true_r);
+            assert_eq!(
+                true_r.decision,
+                GateDecision::Block,
+                "tenant {key}: {true_r:?}"
+            );
+            let a = answer_of(&true_r, key).expect("answer");
+            assert!(
+                a.fired && !a.deterministic && a.value == "true",
+                "tenant {key} model true stands: {true_r:?}"
+            );
+            let mut unsure_r = classifier_answers(&refs, 0.5);
+            apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut unsure_r);
+            let a = answer_of(&unsure_r, key).expect("answer");
+            assert!(
+                a.unsure && !a.deterministic,
+                "tenant {key} unsure stands: {unsure_r:?}"
+            );
+            assert_eq!(
+                unsure_r.decision,
+                GateDecision::Handover,
+                "tenant {key}: {unsure_r:?}"
             );
         }
     }

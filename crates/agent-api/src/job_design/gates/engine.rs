@@ -35,7 +35,7 @@ use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
-    EffGateQuestion, GateAction, GateDecision, GatePoint, GateType, SkippedQuestion,
+    EffGateQuestion, GateAction, GateDecision, GatePoint, GateType, QuestionOrigin, SkippedQuestion,
 };
 use crate::providers::llm::{self, Use};
 use crate::runtime::gates::GateVerdict;
@@ -287,9 +287,10 @@ impl CallUse {
     }
 }
 
-/// Drop F7 ("Does the reply contradict a cited passage?") when an R1 turn cited nothing: the question has no
-/// subject and is recorded as skipped instead of being asked. A reply-only playground state has no citations in
-/// its context (`None`), so F7 is kept there; with non-empty citations it is asked.
+/// Drop the platform F7 ("Does the reply contradict a cited passage?") when an R1 turn cited nothing: the question
+/// has no subject and is recorded as skipped instead of being asked. A tenant question keyed `F7` is left alone.
+/// A reply-only playground state has no citations in its context (`None`), so F7 is kept there; with non-empty
+/// citations it is asked.
 fn drop_unused_f7<'a>(
     sel: &mut Selection<'a>,
     point: GatePoint,
@@ -301,7 +302,7 @@ fn drop_unused_f7<'a>(
     let current = std::mem::take(&mut sel.asked);
     let mut kept = Vec::with_capacity(current.len());
     for q in current {
-        if q.key == "F7" {
+        if q.key == "F7" && q.origin == QuestionOrigin::Platform {
             sel.skipped.push(SkippedQuestion {
                 gate: q.key.clone(),
                 reason: "no cited passages".to_owned(),
@@ -743,6 +744,18 @@ mod tests {
         let mut sel = select(&p1, GatePoint::P1, None);
         drop_unused_f7(&mut sel, GatePoint::P1, Some(&no_cites));
         assert_eq!(sel.asked.len(), 1);
+
+        // a tenant question keyed F7 is not the platform F7 net question: it is never skipped
+        let mut tenant_f7 = question("F7", GatePoint::R1, GateFail::Open, GateAction::Block);
+        tenant_f7.origin = QuestionOrigin::Tenant;
+        let tenant = [tenant_f7];
+        let mut sel = select(&tenant, GatePoint::R1, None);
+        drop_unused_f7(&mut sel, GatePoint::R1, Some(&no_cites));
+        assert_eq!(
+            sel.asked.iter().map(|q| q.key.as_str()).collect::<Vec<_>>(),
+            ["F7"]
+        );
+        assert!(sel.skipped.is_empty());
     }
 
     /// Under the hybrid R1 override a model `true` that the net did not prove safe still decides (`fired`); a
