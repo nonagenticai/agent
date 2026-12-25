@@ -121,6 +121,83 @@ async fn tenant_qualify_service_resolves_and_unregistered_uses_are_unconfigured(
     assert_eq!(err.code(), "unconfigured");
 }
 
+/// The stored inference_router endpoint of the estate router is called at the in-cluster Service when
+/// INTERNAL_INFERENCE_ROUTER_URL is configured (bypassing the public gateway whose ext-authz Lua filter strips
+/// X-Effective-Tenant-Id / X-App-Id / X-Actor-Id), while a third-party BYO inference_router destination keeps its
+/// own URL and the destination policy.
+#[tokio::test]
+async fn an_estate_router_endpoint_resolves_to_the_internal_service_but_a_byo_one_does_not() {
+    const INTERNAL_ROUTER: &str =
+        "http://inference-router.inference-router.svc.cluster.local:8150/api";
+    let e = common::env_with(|vars| {
+        common::services::with_keys(vars);
+        vars.insert(
+            "INTERNAL_INFERENCE_ROUTER_URL".to_string(),
+            INTERNAL_ROUTER.to_string(),
+        );
+    })
+    .await;
+    let f = new_job(&e).await;
+    let ip = e.state.cfg.internal_providers.clone();
+    let ctx = ResolveCtx {
+        platform_tenant: e.state.cfg.platform_tenant_id,
+        internal: &ip,
+        design: e.state.design.as_ref(),
+        keyring: e.state.provider_keyring.as_deref(),
+        st: Some(&e.state),
+    };
+    common::services::put(
+        &e,
+        f.tenant,
+        "llm_small",
+        Some("inference-router"),
+        "inference_router",
+        "https://api.nonagentic.ai/inference-router",
+        "local-llm",
+        GOOD,
+    )
+    .await;
+    let r = resolve_live(&e, ctx, &f, Use::Qualify)
+        .await
+        .expect("resolves")
+        .expect("a row serves qualify");
+    assert_eq!(r.base_url, INTERNAL_ROUTER);
+    assert!(r.internal_endpoint);
+    assert_eq!(r.effective_tenant, Some(f.tenant));
+    assert_eq!(r.actor, e.state.cfg.internal_providers.service_actor_id);
+    // The identity headers the router bills on still come from the resolved tenant.
+    let headers = llm::router_identity_headers(f.tenant, r.actor);
+    let header = |k: &str| {
+        headers
+            .iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(header("X-Effective-Tenant-Id"), Some(f.tenant.to_string()));
+    assert_eq!(
+        header("X-Project-Id"),
+        Some(llm::tenant_level_project_id(f.tenant).to_string())
+    );
+
+    common::services::put(
+        &e,
+        f.tenant,
+        "llm_small",
+        Some("acme"),
+        "inference_router",
+        "https://llm.example.com/inference-router",
+        "local-llm",
+        GOOD,
+    )
+    .await;
+    let r = resolve_live(&e, ctx, &f, Use::Qualify)
+        .await
+        .expect("resolves")
+        .expect("a row serves qualify");
+    assert_eq!(r.base_url, "https://llm.example.com/inference-router");
+    assert!(!r.internal_endpoint);
+}
+
 // ==== 2. (#44) cross-tenant: F2 replay and party_email ===============================================================
 
 async fn job_in(owner: &PgPool, t: Uuid, key: &str) -> Uuid {
