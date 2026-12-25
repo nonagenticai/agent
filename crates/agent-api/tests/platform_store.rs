@@ -1489,6 +1489,12 @@ async fn procedure_region_and_archetype_validation_follows_fold_order() {
     )
     .await;
     let cs_nl = region_layer(&e.owner, &cs, "nl").await;
+    // a stored selection naming region nl: only selections naming a region fold its sub-layers
+    let mut nl_selection = dept_selection("retail", "customer_service");
+    nl_selection["region"] = json!("nl");
+    tenant_job(&e.owner, "region_nl_job", Some(nl_selection), json!([])).await;
+    // a region sub-layer no stored selection names is refused validation_selection_underivable
+    let cs_be = region_layer(&e.owner, &cs, "be").await;
 
     write(
         db,
@@ -1576,6 +1582,22 @@ async fn procedure_region_and_archetype_validation_follows_fold_order() {
     )
     .await
     .expect("archetype region sub-layer patch with a valid step name");
+
+    // a region sub-layer no stored selection names folds under no selection: fail closed
+    let refused = write(
+        db,
+        &cs_be,
+        Kind::Procedure,
+        "handover@1",
+        Op::Patch,
+        json!({"success_criteria": ["notify"]}),
+    )
+    .await;
+    assert_eq!(
+        refusal(refused),
+        (422, "validation_selection_underivable"),
+        "a region sub-layer no stored selection names is refused"
+    );
 }
 
 #[tokio::test]
@@ -1698,7 +1720,7 @@ async fn procedure_channel_language_and_multi_department_validation() {
     tenant_job(
         &e.owner,
         "care_multi_job",
-        Some(multi),
+        Some(multi.clone()),
         json!([{"layer": job_multi, "version": 1}]),
     )
     .await;
@@ -1730,6 +1752,46 @@ async fn procedure_channel_language_and_multi_department_validation() {
     )
     .await
     .expect("multi-department add with valid criterion");
+
+    // mutation-proof isolation: a job layer with no template_selection folded ONLY by the multi-department
+    // stored selection (no single-department selection names this job) — if the multi-department selection were
+    // ignored the write would be 422 validation_selection_underivable instead of validated/refused on criteria
+    let multi_only = job_layer_sel(&e.owner, "care_multi_only", None).await;
+    tenant_job(
+        &e.owner,
+        "care_multi_only_job",
+        Some(multi),
+        json!([{"layer": multi_only, "version": 1}]),
+    )
+    .await;
+    let refused = write(
+        db,
+        &multi_only,
+        Kind::Procedure,
+        "job_only@1",
+        Op::Add,
+        procedure(
+            "Job only",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["prose through the multi-department selection"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &multi_only,
+        Kind::Procedure,
+        "job_only@1",
+        Op::Add,
+        procedure(
+            "Job only",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await
+    .expect("the multi-department selection alone folds the job layer");
     let _ = cs;
 }
 
@@ -1867,6 +1929,66 @@ async fn procedure_job_layer_selection_fallback_and_fail_closed() {
     .await;
     assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
 
+    // an unparseable stored selection is skipped per candidate, never poisoning unrelated writes
+    let broken = job_layer_sel(&e.owner, "broken", None).await;
+    tenant_job(
+        &e.owner,
+        "broken_job",
+        Some(json!({"industry": "retail", "departments": "not-a-list"})),
+        json!([{"layer": broken, "version": 1}]),
+    )
+    .await;
+    let refused = write(
+        db,
+        &broken,
+        Kind::Procedure,
+        "job_proc@1",
+        Op::Add,
+        procedure(
+            "Job proc",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+    // an unparseable template_selection is skipped the same way
+    let broken_tpl = job_layer_sel(
+        &e.owner,
+        "broken_tpl",
+        Some(json!({"industry": "retail", "departments": "not-a-list"})),
+    )
+    .await;
+    let refused = write(
+        db,
+        &broken_tpl,
+        Kind::Procedure,
+        "job_proc@1",
+        Op::Add,
+        procedure(
+            "Job proc",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+    // unrelated procedure writes on a folded layer still succeed (a bad selection does not poison them)
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "order_status@1",
+        Op::Add,
+        procedure(
+            "Order status",
+            json!([proc_step(1, "order", "order.read")]),
+            json!([]),
+        ),
+    )
+    .await
+    .expect("an unparseable stored selection does not poison an unrelated write");
+
     // fail closed: unreadable fold inputs (a malformed profile definition row) are validation_incomplete
     sqlx::query("INSERT INTO layer (key, scope, family) VALUES ('base', 'base', 'base')")
         .execute(&e.owner)
@@ -1901,12 +2023,14 @@ async fn procedure_job_layer_selection_fallback_and_fail_closed() {
 async fn procedure_tombstone_is_not_criteria_validated() {
     let e = common::env_bare().await;
     let db = &e.state.db;
-    let cs = dept_layer(&e.owner, "retail", "customer_service").await;
+    // a layer NO selection folds (orphan archetype, no job selection, no default department): if validation ran
+    // on the tombstone it would refuse 422 validation_selection_underivable; the tombstone must be accepted
+    let orphan = base_dept_layer(&e.owner, "orphan_tomb").await;
 
     // a legacy runnable row with prose criteria (owner SQL fixture)
     insert_current_row(
         &e.owner,
-        &cs,
+        &orphan,
         Kind::Procedure,
         "legacy@1",
         Op::Add,
@@ -1921,14 +2045,45 @@ async fn procedure_tombstone_is_not_criteria_validated() {
     // the tombstone clears the row without criteria validation
     let tomb = write(
         db,
-        &cs,
+        &orphan,
         Kind::Procedure,
         "legacy@1",
         Op::Tombstone,
         json!({}),
     )
     .await
-    .expect("tombstone accepted");
+    .expect("tombstone accepted on a layer no selection folds");
     assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
     assert!(tomb.is_current);
+}
+
+#[tokio::test]
+async fn procedure_add_without_steps_or_criteria_is_still_validated() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    // an add defines the row: a label-only add on a layer no selection folds fails closed
+    let orphan = base_dept_layer(&e.owner, "orphan_add").await;
+    let refused = write(
+        db,
+        &orphan,
+        Kind::Procedure,
+        "label_only@1",
+        Op::Add,
+        json!({"label": "Label only"}),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+
+    // on a folded layer the same label-only add is accepted (no steps -> non-runnable; no criteria to check)
+    let dept = dept_layer(&e.owner, "retail", "customer_service").await;
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "label_only@1",
+        Op::Add,
+        json!({"label": "Label only"}),
+    )
+    .await
+    .expect("label-only add on a folded layer is accepted");
 }

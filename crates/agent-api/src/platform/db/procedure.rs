@@ -6,9 +6,9 @@
 //! unknown names are refused. Legacy non-runnable rows (a bare step count, or prose steps) are grandfathered.
 //!
 //! A partial `patch` merges over the inherited effective row, so raw request fields are never enough: for every
-//! write touching `steps` or `success_criteria` this module folds the written layer with the compiler's own
-//! [`agent_model::compile::fold_overlay_item`] (there: `fold_order` + `apply_overlay`) for **every selection that
-//! can fold the written layer** (Decision 3):
+//! `add` and every `patch` touching `steps` or `success_criteria` (tombstones and unrelated patches are skipped)
+//! this module folds the written layer with the compiler's own [`agent_model::compile::fold_overlay_item`] (there:
+//! `fold_order` + `apply_overlay`) for **every selection that can fold the written layer** (Decision 3):
 //!
 //! - every tenant job's stored `job_target.selection` (the `SECURITY DEFINER` read `agent_job_selections_all()`,
 //!   migration 0305; paired with the job layer key from the job's pins), falling back to the job layer's
@@ -16,14 +16,17 @@
 //! - every job head layer's `template_selection` and every `industry_dept` layer's `template_selection`;
 //! - every department's own default selection (`industry = <i>`, `departments = [industry_dept/<i>/<d>]`), so an
 //!   orphan department layer or a `base_dept/<a>` archetype still folds for its department;
-//! - for a region sub-layer, the same selection shapes with `region = <r>` (D111: only a selection naming that
-//!   region folds the sub-layer).
+//! - for a region sub-layer, only candidates whose stored selection already names that region (D111: a region
+//!   sub-layer folds only for selections naming its region); a region sub-layer no stored selection names is
+//!   refused `validation_selection_underivable`.
 //!
 //! Multi-department selections fold their departments in declared order, channel layers fold only when the
 //! selection's `dimensions.channel` names the layer's value, and `language=<tag>` job layers fold for every
-//! selection — all as [`agent_model::compile::fold_order`] defines them. Fail closed (Decision 5): a layer no
-//! derived selection folds is 422 `validation_selection_underivable`; unreadable fold inputs (unreadable stored
-//! selection or definition rows, an unresolved target fold) are 422 `validation_incomplete`. Never a 500.
+//! selection — all as [`agent_model::compile::fold_order`] defines them. A stored selection that does not
+//! deserialize as a selection is skipped per candidate (it can never compile to a runtime effective procedure,
+//! and must not poison unrelated procedure writes). Fail closed (Decision 5): a layer no derived selection folds
+//! is 422 `validation_selection_underivable`; unreadable fold inputs (profile/axis-rule definition rows, an
+//! unresolved target fold) are 422 `validation_incomplete`; database read errors propagate as before.
 use std::collections::BTreeSet;
 
 use agent_model::compile::{self, CompileInput, Selection};
@@ -38,9 +41,10 @@ use crate::error::{ApiError, ApiResult};
 use crate::platform::routes::compile::job_of_pins;
 use crate::platform::templates;
 
-/// Whether a row write touches the fields procedure criteria validation checks: `steps` or `success_criteria`.
+/// Whether a `patch` touches the fields procedure criteria validation checks: `steps` or `success_criteria`.
 /// A patch that changes only e.g. `label` / `description` / `summary` does not touch them (legacy rows stay
-/// editable). Tombstones are never validated (`write_revision` skips them).
+/// editable). `write_revision` always validates an `add` (it defines the row — a label-only add on a layer no
+/// selection folds is refused `validation_selection_underivable`) and never validates a tombstone.
 pub(crate) fn touches_criteria(fields: &Value) -> bool {
     fields.get("steps").is_some() || fields.get("success_criteria").is_some()
 }
@@ -100,19 +104,15 @@ struct Candidate {
     job: Option<String>,
 }
 
-fn parse_selection(value: &Value, what: &str) -> ApiResult<Selection> {
-    crate::design::read::selection_of_value(value).map_err(|e| {
-        ApiError::Unprocessable(
-            "validation_incomplete",
-            format!(
-                "The procedure row cannot be validated: the stored selection of {what} is unreadable ({e})."
-            ),
-        )
-    })
+/// Decode one stored selection value; `None` when it does not deserialize as a [`Selection`]. Such a selection
+/// can never compile to a runtime effective procedure, so its candidate is skipped — one bad stored selection
+/// must not turn every procedure write platform-wide into a 422.
+fn parse_selection(value: &Value) -> Option<Selection> {
+    crate::design::read::selection_of_value(value).ok()
 }
 
 /// Every selection shape that can fold a platform layer (Decision 3). Fetched inside the caller's
-/// `agent_platform` transaction.
+/// `agent_platform` transaction. A stored selection that does not decode is skipped per candidate.
 async fn candidates(conn: &mut PgConnection, all_layers: &[Layer]) -> ApiResult<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
     let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
@@ -136,7 +136,7 @@ async fn candidates(conn: &mut PgConnection, all_layers: &[Layer]) -> ApiResult<
     )
     .fetch_all(&mut *conn)
     .await?;
-    for (_, _, job_key, selection, pins) in jobs {
+    for (_, _, _job_key, selection, pins) in jobs {
         let job = job_of_pins(&pins);
         let selected = match selection {
             Some(v) if !v.is_null() => Some(v),
@@ -150,9 +150,10 @@ async fn candidates(conn: &mut PgConnection, all_layers: &[Layer]) -> ApiResult<
                     .filter(|v| !v.is_null())
             }),
         };
-        if let Some(v) = selected {
-            let what = format!("job {job_key}");
-            push(parse_selection(&v, &what)?, job);
+        if let Some(v) = selected
+            && let Some(sel) = parse_selection(&v)
+        {
+            push(sel, job);
         }
     }
 
@@ -163,14 +164,14 @@ async fn candidates(conn: &mut PgConnection, all_layers: &[Layer]) -> ApiResult<
         };
         match l.scope.as_str() {
             "job" if l.dimension_key.is_none() => {
-                let sel = parse_selection(ts, &format!("layer {}", l.key))?;
-                if let Some(job) = l.job.clone() {
+                if let (Some(job), Some(sel)) = (l.job.clone(), parse_selection(ts)) {
                     push(sel, Some(job));
                 }
             }
             "industry_dept" if l.region.is_none() => {
-                let sel = parse_selection(ts, &format!("layer {}", l.key))?;
-                push(sel, None);
+                if let Some(sel) = parse_selection(ts) {
+                    push(sel, None);
+                }
             }
             _ => {}
         }
@@ -193,9 +194,10 @@ async fn candidates(conn: &mut PgConnection, all_layers: &[Layer]) -> ApiResult<
 /// Validate a `procedure` row write against the effective procedure of every selection that folds the written
 /// layer. `prospective` is the row as it will be current after this revision (fields after the summary recompute,
 /// `rev` = the new revision). Errors, all 422: `invalid_row` with `errors[]` for an invalid effective
-/// `success_criteria`; `validation_selection_underivable` when no derived selection folds the layer;
-/// `validation_incomplete` when the fold inputs (definition rows, stored selections, the target fold) are
-/// unreadable.
+/// `success_criteria`; `validation_selection_underivable` when no derived selection folds the layer (including a
+/// region sub-layer no stored selection names); `validation_incomplete` when the fold inputs (profile/axis-rule
+/// definition rows, the target fold) are unreadable. A stored selection that does not deserialize is skipped
+/// per candidate.
 pub(crate) async fn validate_procedure_write(
     conn: &mut PgConnection,
     layer: &Layer,
@@ -233,11 +235,14 @@ pub(crate) async fn validate_procedure_write(
     let mut folded_any = false;
     let mut problems: BTreeSet<String> = BTreeSet::new();
     for candidate in candidates(&mut *conn, &all_layers).await? {
-        let mut selection = candidate.selection.clone();
-        // D111: a region sub-layer folds only for a selection naming its region; validate it under that shape
-        if let Some(region) = &layer.region {
-            selection.region = Some(region.clone());
+        // D111: a region sub-layer folds only for a selection naming its region; candidates whose stored
+        // selection names another region (or none) do not fold it (no synthesized region)
+        if let Some(region) = &layer.region
+            && candidate.selection.region.as_deref() != Some(region.as_str())
+        {
+            continue;
         }
+        let selection = &candidate.selection;
         if !selection.is_base_only_preview(candidate.job.as_deref())
             && !selection.hierarchy_issues().is_empty()
         {
@@ -246,7 +251,7 @@ pub(crate) async fn validate_procedure_write(
         }
         let layers_for = match compile::folded_layer_ids(
             &input,
-            &selection,
+            selection,
             candidate.job.as_deref(),
         ) {
             Ok(ids) => ids,
@@ -279,7 +284,7 @@ pub(crate) async fn validate_procedure_write(
         }
         let folded = match compile::fold_overlay_item(
             &input,
-            &selection,
+            selection,
             candidate.job.as_deref(),
             &target_id,
             Kind::Procedure,

@@ -784,6 +784,28 @@ async fn job_selections_all_reads_across_tenants_and_grants_agent_platform_only(
     .await
     .unwrap();
     assert!(!public, "PUBLIC must not hold EXECUTE");
+    // the definer pins its search_path (pg_catalog, public, pg_temp)
+    let acl: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT p.proname::text, p.prosecdef, COALESCE(p.proconfig, '{}') FROM pg_proc p \
+          WHERE p.proname = 'agent_job_selections_all'",
+    )
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(acl.len(), 1, "{acl:?}");
+    assert!(acl[0].1, "SECURITY DEFINER");
+    let path = acl[0]
+        .2
+        .iter()
+        .find_map(|c| c.strip_prefix("search_path="))
+        .unwrap_or_else(|| panic!("search_path is pinned: {:?}", acl[0].2));
+    let schemas: Vec<&str> = path.split(',').map(str::trim).collect();
+    assert_eq!(
+        schemas,
+        ["pg_catalog", "public", "pg_temp"],
+        "pinned search_path = pg_catalog, public, pg_temp: {:?}",
+        acl[0].2
+    );
     // agent_platform reads every tenant's job selection and pins
     let mut tx = begin_platform(&e.state.db).await.unwrap();
     let rows: Vec<(Uuid, Uuid, String, Option<Value>, Value)> = sqlx::query_as(
