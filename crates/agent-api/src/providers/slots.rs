@@ -409,16 +409,8 @@ pub fn observed_of(cap: Option<&Value>) -> Value {
 /// The value `cap` strata reports for the canonical registration of `slot` (what the reconciler compares against).
 /// A registration whose slot sync is blocked (platform-internal/non-public destination, or a chat format strata's
 /// OpenAI chat dialect cannot speak) is never pushed to strata, so its expected value is the deployment default and
-/// the reconciler reports no drift against it.
-pub async fn expected_cap(slot: Slot, row: Option<&EndpointRow>) -> Value {
-    let blocked = match row {
-        Some(r) => crate::services::row_slot_sync_block_reason(r).await,
-        None => None,
-    };
-    expected_cap_with(slot, row, blocked)
-}
-
-/// [`expected_cap`] with the slot-sync block reason already resolved (outside any transaction).
+/// the reconciler reports no drift against it. `blocked` is the slot-sync block reason precomputed OUTSIDE any DB
+/// connection/transaction (`crate::services::load_slot_blocks` / `slot_blocks_for_rows`).
 pub fn expected_cap_with(
     slot: Slot,
     row: Option<&EndpointRow>,
@@ -476,22 +468,18 @@ fn drift_json(slot: Slot, state: Option<&SlotState>) -> Value {
 }
 
 /// The web `ProviderSlot` of a customer tenant's slot, from its `tenant_service_endpoint` row. `withheld` (embed
-/// only): the published embed model strata does not run yet, and the roots that hold it back.
-pub async fn slot_json(
+/// only): the published embed model strata does not run yet, and the roots that hold it back. `blocked` is the
+/// slot-sync block reason precomputed outside any DB connection/transaction.
+pub fn slot_json_with(
     slot: Slot,
     row: Option<&EndpointRow>,
     state: Option<&SlotState>,
     withheld: Option<&Value>,
+    blocked: Option<&'static str>,
 ) -> Value {
     // A row whose slot sync is blocked is never pushed to strata (the deployment default governs).
     let configured = match row {
-        Some(r) => {
-            r.model.is_some()
-                && r.destination_url.is_some()
-                && crate::services::row_slot_sync_block_reason(r)
-                    .await
-                    .is_none()
-        }
+        Some(r) => r.model.is_some() && r.destination_url.is_some() && blocked.is_none(),
         None => false,
     };
     let own = row.filter(|_| configured);
@@ -521,8 +509,14 @@ pub async fn slot_json(
     })
 }
 
-/// Every slot of a customer tenant, in slot order, from its `tenant_service_endpoint` rows.
-pub async fn views(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<Value>> {
+/// Every slot of a customer tenant, in slot order, from its `tenant_service_endpoint` rows. `blocks` are the
+/// precomputed slot-sync block reasons (computed outside any DB connection/transaction; see
+/// `crate::services::load_slot_blocks`).
+pub async fn views(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    blocks: &crate::services::SlotBlocks,
+) -> ApiResult<Vec<Value>> {
     let rows = crate::services::rows(&mut *c, tenant).await?;
     let states = states(&mut *c, tenant).await?;
     let held = withheld(&mut *c, tenant).await?;
@@ -530,21 +524,25 @@ pub async fn views(c: &mut PgConnection, tenant: Uuid) -> ApiResult<Vec<Value>> 
     for slot in Slot::ALL {
         let row = rows.iter().find(|r| r.service == slot.service_key());
         let state = states.iter().find(|r| r.slot == slot.as_str());
-        out.push(
-            slot_json(
-                slot,
-                row,
-                state,
-                held.as_ref().filter(|_| slot == Slot::Embed),
-            )
-            .await,
-        );
+        let blocked = row.and_then(|r| blocks.get(&r.service).copied().flatten());
+        out.push(slot_json_with(
+            slot,
+            row,
+            state,
+            held.as_ref().filter(|_| slot == Slot::Embed),
+            blocked,
+        ));
     }
     Ok(out)
 }
 
-/// One slot's view.
-pub async fn view(c: &mut PgConnection, tenant: Uuid, slot: Slot) -> ApiResult<Value> {
+/// One slot's view, with the precomputed slot-sync block reasons.
+pub async fn view(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    slot: Slot,
+    blocks: &crate::services::SlotBlocks,
+) -> ApiResult<Value> {
     let row = crate::services::row(&mut *c, tenant, slot.service_key()).await?;
     let state = state(&mut *c, tenant, slot).await?;
     let held = if slot == Slot::Embed {
@@ -552,7 +550,16 @@ pub async fn view(c: &mut PgConnection, tenant: Uuid, slot: Slot) -> ApiResult<V
     } else {
         None
     };
-    Ok(slot_json(slot, row.as_ref(), state.as_ref(), held.as_ref()).await)
+    let blocked = row
+        .as_ref()
+        .and_then(|r| blocks.get(&r.service).copied().flatten());
+    Ok(slot_json_with(
+        slot,
+        row.as_ref(),
+        state.as_ref(),
+        held.as_ref(),
+        blocked,
+    ))
 }
 
 /// strata's `GET /api/tenant/providers` of `service` for `tenant`, or `None` (not configured here, no token pair,

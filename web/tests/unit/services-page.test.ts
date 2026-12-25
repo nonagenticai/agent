@@ -162,7 +162,22 @@ describe('groups and capability helpers', () => {
 		expect([...SERVICE_GROUPS[0]!.keys]).toEqual(['llm_small', 'llm_medium', 'llm_large']);
 		expect([...SERVICE_GROUPS[1]!.keys]).toEqual(['decision_model']);
 		expect([...SERVICE_GROUPS[3]!.keys]).toEqual(['strata_rag', 'strata_ingest']);
+		expect([...SERVICE_GROUPS[2]!.keys]).toContain('media_discovery');
 		expect(SERVICE_GROUPS.flatMap((g) => [...g.keys])).toEqual([...SERVICE_KEYS]);
+	});
+	it('includes media_discovery in the canonical catalogue and the Models group (TSA3.5.1)', () => {
+		expect(SERVICE_KEYS).toContain('media_discovery');
+		const spec = SERVICE_SPEC_BY_KEY.media_discovery;
+		expect(spec).toBeTruthy();
+		expect(spec.label).toBe('Media discovery');
+		expect(spec.group).toBe('models');
+		expect(spec.contract_group).toBe('media');
+		expect([...spec.formats]).toEqual(['native']);
+		expect([...spec.required_fields]).toEqual(['destination_url', 'token']);
+		expect(spec.absent_behavior).toBe('unconfigured');
+		expect(spec.slot_sync).toBeNull();
+		expect(viewFor([], spec).source).toBe('unconfigured');
+		expect([...SERVICE_GROUPS.find((g) => g.id === 'models')!.keys]).toContain('media_discovery');
 	});
 	it('only LLM/decision/video_gen carry a provider; format/model apply per catalogue fields', () => {
 		expect(supportsProvider(SERVICE_SPEC_BY_KEY.llm_small)).toBe(true);
@@ -335,7 +350,7 @@ describe('draft -> DTO builders', () => {
 	});
 	it('strata overrides: required_any_of destination_url or token; blank fields omitted', () => {
 		const spec = SERVICE_SPEC_BY_KEY.strata_rag;
-		const blank = draftFromView(baseViews()[15]!, spec);
+		const blank = draftFromView(baseViews()[16]!, spec);
 		expect(blank.api_format).toBe('native');
 		expect(buildWriteBody(spec, blank).error).toBe(
 			'Enter a destination URL or token to override the standard dependency.',
@@ -372,7 +387,7 @@ describe('draft -> DTO builders', () => {
 			token: 'draft-secret',
 		});
 		const strata = SERVICE_SPEC_BY_KEY.strata_rag;
-		expect(buildProbeBody(strata, draftFromView(baseViews()[15]!, strata))).toBeUndefined();
+		expect(buildProbeBody(strata, draftFromView(baseViews()[16]!, strata))).toBeUndefined();
 		expect(buildProbeBody(strata, { ...blankStrata(), token: 'draft' })).toEqual({ token: 'draft' });
 		const embedding = SERVICE_SPEC_BY_KEY.embedding;
 		expect(
@@ -435,7 +450,8 @@ const probeFor = (
 ): ServiceProbeOut => ({
 	service: 'llm_small',
 	source: 'draft',
-	destination_url: 'https://draft.example/v1',
+	// PROBE-1: a draft probe never echoes the draft destination; null when no row is stored.
+	destination_url: null,
 	state,
 	http_status: state === 'reachable' ? 200 : state === 'unauthorized' ? 401 : null,
 	status_class: state === 'reachable' ? '2xx' : null,
@@ -643,6 +659,8 @@ describe('/admin/services page', () => {
 		expect(probe.textContent).toContain('HTTP 200 (2xx)');
 		expect(probe.textContent).toContain('42 ms');
 		expect(probe.textContent).not.toContain('draft-secret');
+		// PROBE-1: the draft destination is never echoed by the probe result.
+		expect(probe.textContent).not.toContain('https://draft.example/v1');
 	});
 
 	it('renders every contract probe state with its chip text and definition title', async () => {

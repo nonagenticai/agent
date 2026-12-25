@@ -150,6 +150,7 @@ pub async fn attention(
     st: &AppState,
     t: &TenantRow,
     invite_lifespan_s: i64,
+    slot_blocks: &crate::services::SlotBlocks,
 ) -> ApiResult<Vec<Value>> {
     let mut out = Vec::new();
     if t.licence_id.is_none() && t.status == "active" {
@@ -422,7 +423,7 @@ pub async fn attention(
     }
     let tenant_jobs = jobs::list(&mut *conn).await?;
     for j in &tenant_jobs {
-        let extras = jobs::board_extras(&mut *conn, st, j, false).await?;
+        let extras = jobs::board_extras(&mut *conn, st, j, false, slot_blocks).await?;
         let waiting = &extras["approved_waiting"];
         if let Some(id) = waiting["id"].as_str() {
             out.push(item(
@@ -601,10 +602,15 @@ pub async fn activity(conn: &mut PgConnection, t: &TenantRow, days: i32) -> ApiR
 /// `JobPulse[]` of the scoped tenant: each job's release lane (`current`, `waiting`), the template tags newer than its
 /// pins, its readiness and the last 7 days of cases, all from [`jobs::board_extras`] / [`jobs::release_lane`].
 /// `on_bus` is the bus fact the caller probed before opening its transaction.
-pub async fn pulses(conn: &mut PgConnection, st: &AppState, on_bus: bool) -> ApiResult<Vec<Value>> {
+pub async fn pulses(
+    conn: &mut PgConnection,
+    st: &AppState,
+    on_bus: bool,
+    slot_blocks: &crate::services::SlotBlocks,
+) -> ApiResult<Vec<Value>> {
     let mut out = Vec::new();
     for j in jobs::list(&mut *conn).await? {
-        let extras = jobs::board_extras(&mut *conn, st, &j, on_bus).await?;
+        let extras = jobs::board_extras(&mut *conn, st, &j, on_bus, slot_blocks).await?;
         let (current, waiting) = jobs::release_lane(&mut *conn, j.id).await?;
         out.push(json!({
             "job": jobs::summary(&mut *conn, &j, on_bus).await?,

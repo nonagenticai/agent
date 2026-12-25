@@ -137,9 +137,11 @@ async fn overview(JobMember(j): JobMember, State(st): State<AppState>) -> ApiRes
         id: j.job_id,
         key: j.job_key.clone(),
     };
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &job).await?;
-    let db = read_db(&mut tx, &st, &job).await?;
+    let db = read_db(&mut tx, &st, &job, &slot_blocks).await?;
     tx.commit().await?;
 
     // ---- upstream probes (no transaction held) ----
@@ -279,7 +281,12 @@ async fn overview(JobMember(j): JobMember, State(st): State<AppState>) -> ApiRes
 }
 
 /// The database part of the overview, in the job-scoped transaction.
-async fn read_db(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiResult<Db> {
+async fn read_db(
+    c: &mut PgConnection,
+    st: &AppState,
+    job: &JobRef,
+    slot_blocks: &crate::services::SlotBlocks,
+) -> ApiResult<Db> {
     let (label, north_star, pins): (String, String, Value) =
         sqlx::query_as("SELECT label, north_star, pins FROM jobs WHERE id = $1")
             .bind(job.id)
@@ -293,7 +300,7 @@ async fn read_db(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiResult
     })?;
 
     // ---- release ----
-    let facts = job_attention::db_facts(&mut *c, st, job).await?;
+    let facts = job_attention::db_facts(&mut *c, st, job, Some(slot_blocks)).await?;
     let status = &facts.status;
     let list = summary::releases(&mut *c, job).await?;
     let mut names = Names::default();

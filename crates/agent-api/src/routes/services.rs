@@ -16,7 +16,7 @@ use axum::Router;
 use axum::extract::{FromRequest, FromRequestParts, OptionalFromRequest, Path, Request, State};
 use axum::http::request::Parts;
 use axum::response::Json;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,6 +51,19 @@ pub fn routes() -> Router<AppState> {
             get(get_one).put(put_one).delete(delete_one),
         )
         .route("/api/services/{service}/test", post(test_one))
+        // Any other `/api/services*` subpath is an RFC 9457 404 problem, not the global JSON envelope.
+        .route("/api/services/{service}/{*rest}", any(not_found))
+        // A wrong method on the five routes is an RFC 9457 405 problem; axum still adds the
+        // HTTP-required `Allow` header (GET; GET, PUT, DELETE; POST) to this response.
+        .method_not_allowed_fallback(method_not_allowed)
+}
+
+async fn not_found() -> ServiceError {
+    ServiceError::not_found()
+}
+
+async fn method_not_allowed() -> ServiceError {
+    ServiceError::method_not_allowed()
 }
 
 fn known_service(service: &str) -> ServiceResult<()> {
@@ -242,16 +255,9 @@ async fn delete_one(
         None
     };
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
-    services::delete_endpoint(
-        &mut tx,
-        st.provider_keyring.as_deref(),
-        t.tenant,
-        &service,
-        &t.caller.sub,
-        existing_block,
-    )
-    .await
-    .map_err(ServiceError::from)?;
+    services::delete_endpoint(&mut tx, t.tenant, &service, &t.caller.sub, existing_block)
+        .await
+        .map_err(ServiceError::from)?;
     tx.commit().await.map_err(ServiceError::from)?;
     Ok(Json(services::view_json(&service, None)))
 }

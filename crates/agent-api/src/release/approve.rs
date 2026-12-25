@@ -257,6 +257,7 @@ pub async fn approve(
     st: &AppState,
     j: &JobCtx,
     input: &ApproveInput,
+    slot_blocks: &crate::services::SlotBlocks,
 ) -> ApiResult<Cut> {
     let jr = JobRef {
         id: j.job_id,
@@ -415,7 +416,7 @@ pub async fn approve(
             == Some(hash.as_str())
     {
         let applied = if input.apply {
-            super::apply::apply(&mut *c, st, j, &n.release_id)
+            super::apply::apply(&mut *c, st, j, &n.release_id, slot_blocks)
                 .await?
                 .applied
         } else {
@@ -446,6 +447,7 @@ pub async fn approve(
             rules: Some(rules.as_slice()),
             reg,
             compiler,
+            slot_blocks: Some(slot_blocks),
         };
         st.readiness.gate(&mut *c, &cx, None).await?;
     }
@@ -536,7 +538,9 @@ pub async fn approve(
     .await?;
     // 13
     let applied = if input.apply {
-        super::apply::apply(&mut *c, st, j, &id).await?.applied
+        super::apply::apply(&mut *c, st, j, &id, slot_blocks)
+            .await?
+            .applied
     } else {
         false
     };

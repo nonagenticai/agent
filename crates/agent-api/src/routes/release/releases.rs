@@ -188,16 +188,20 @@ async fn release_status(
     State(st): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     let jr = job_ref(&j);
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &jr).await?;
-    let v = summary::status(
+    let v = summary::status_with_draft_with_blocks(
         &mut tx,
         &st.design,
         st.compiler.as_ref(),
         &st.readiness,
         &jr,
+        Some(&slot_blocks),
     )
-    .await?;
+    .await?
+    .0;
     tx.commit().await?;
     Ok(Json(v))
 }

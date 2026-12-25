@@ -342,14 +342,16 @@ async fn portfolio_jobs(conn: &mut PgConnection, bus_up: bool) -> ApiResult<Vec<
 
 /// X7 `platform::footprint_extras`: rag/ingest slots, knowledge stores and service registrations, the licence bundle
 /// (B7). Reads the tenant's own tables through `conn` (scoped to that tenant); `bundle_key` is the configured
-/// licence bundle (`LICENSE_BUNDLE_KEY`), `None` when no bundle minter is configured.
+/// licence bundle (`LICENSE_BUNDLE_KEY`), `None` when no bundle minter is configured. `blocks` are the slot-sync
+/// block reasons precomputed outside the transaction (`crate::services::load_slot_blocks`).
 pub async fn footprint_extras(
     conn: &mut PgConnection,
     tenant: Uuid,
     bundle_key: Option<&str>,
     f: &mut Map<String, Value>,
+    blocks: &crate::services::SlotBlocks,
 ) -> ApiResult<()> {
-    let slots: Vec<Value> = crate::providers::slots::views(&mut *conn, tenant)
+    let slots: Vec<Value> = crate::providers::slots::views(&mut *conn, tenant, blocks)
         .await?
         .into_iter()
         .map(|s| {
@@ -396,6 +398,7 @@ pub async fn footprint(
     bundle_key: Option<&str>,
 ) -> ApiResult<Value> {
     let portfolio = portfolio(db, r, bus_up).await?;
+    let slot_blocks = crate::services::load_slot_blocks(db, r.t.id).await?;
     let mut tx = begin_scoped(db, r.t.id).await?;
     type Event = (
         chrono::DateTime<chrono::Utc>,
@@ -414,7 +417,7 @@ pub async fn footprint(
     .fetch_all(&mut *tx)
     .await?;
     let mut f = Map::new();
-    footprint_extras(&mut tx, r.t.id, bundle_key, &mut f).await?;
+    footprint_extras(&mut tx, r.t.id, bundle_key, &mut f, &slot_blocks).await?;
     tx.commit().await?;
     let history: Vec<Value> = rows
         .into_iter()

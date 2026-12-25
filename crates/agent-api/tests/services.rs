@@ -1567,8 +1567,11 @@ async fn drop_0302_copies_the_slot_baseline_remaps_outbox_refs_and_restores_mode
         .unwrap();
     assert_eq!(result["withheld"][0]["key_ref"], json!(ep.id));
 
+    let blocks = agent_api::services::load_slot_blocks(&e.state.db, tenant)
+        .await
+        .unwrap();
     let (desired, desired_refs) =
-        agent_api::knowledge::generations::tenant_models(&mut conn, tenant)
+        agent_api::knowledge::generations::tenant_models_with(&mut conn, tenant, &blocks)
             .await
             .unwrap();
     assert_eq!(desired.embed.as_deref(), Some("current-desired-model"));
@@ -1827,7 +1830,10 @@ async fn strata_override_requires_tenant_token_and_policy_checks_destination() {
     let err = strata::plane(&e.state, tenant, Service::Rag)
         .await
         .unwrap_err();
-    assert_eq!(err.code(), "loopback");
+    // A runtime policy refusal is typed destination_not_allowed with the reason in the detail
+    // (never the raw reason code as the top-level code).
+    assert_eq!(err.code(), "destination_not_allowed");
+    assert!(err.to_string().contains("loopback"), "{err}");
 }
 
 #[tokio::test]
@@ -3633,7 +3639,8 @@ async fn slot_sync_skips_ipv6_ula_literal_destinations_and_reconcile_expects_def
         .unwrap();
     drop(conn);
     for (slot, row) in [(Slot::Embed, &embed), (Slot::Chat, &chat)] {
-        let expected = slots::expected_cap(slot, Some(row)).await;
+        let blocked = services::row_slot_sync_block_reason(row).await;
+        let expected = slots::expected_cap_with(slot, Some(row), blocked);
         assert_eq!(expected, json!({"source": "default"}), "{slot:?}");
         assert_eq!(
             slots::remote_fpr(Some(&expected)),
@@ -3708,12 +3715,13 @@ async fn non_openai_chat_format_slot_is_not_synced_as_openai() {
             .unwrap()
             .unwrap();
         drop(conn);
+        let blocked = services::row_slot_sync_block_reason(&row).await;
         assert_eq!(
-            slots::expected_cap(Slot::Chat, Some(&row)).await,
+            slots::expected_cap_with(Slot::Chat, Some(&row), blocked),
             json!({"source": "default"}),
             "{format} expected_cap"
         );
-        let view = slots::slot_json(Slot::Chat, Some(&row), None, None).await;
+        let view = slots::slot_json_with(Slot::Chat, Some(&row), None, None, blocked);
         assert_eq!(view["configured"], false, "{format}: {view}");
         assert_eq!(view["source"], "default", "{format}: {view}");
 
@@ -3868,10 +3876,14 @@ async fn tenant_models_treats_blocked_slot_rows_as_default() {
     )
     .await;
 
-    let mut conn = e.owner.acquire().await.unwrap();
-    let (models, refs) = agent_api::knowledge::generations::tenant_models(&mut conn, tenant)
+    let blocks = agent_api::services::load_slot_blocks(&e.state.db, tenant)
         .await
         .unwrap();
+    let mut conn = e.owner.acquire().await.unwrap();
+    let (models, refs) =
+        agent_api::knowledge::generations::tenant_models_with(&mut conn, tenant, &blocks)
+            .await
+            .unwrap();
     drop(conn);
     assert_eq!(models.get(Slot::Chat), None);
     assert_eq!(models.get(Slot::Embed), None);

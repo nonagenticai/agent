@@ -318,8 +318,9 @@ async fn resolved_private_destination_reconcile_expects_default() {
         .await
         .unwrap()
         .expect("the embedding row");
+    let blocked = agent_api::services::row_slot_sync_block_reason(&row).await;
     assert_eq!(
-        slots::expected_cap(Slot::Embed, Some(&row)).await,
+        slots::expected_cap_with(Slot::Embed, Some(&row), blocked),
         json!({"source": "default"}),
         "a resolved-private destination expects the deployment default"
     );

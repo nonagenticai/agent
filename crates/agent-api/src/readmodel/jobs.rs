@@ -191,6 +191,7 @@ pub async fn board_extras(
     st: &AppState,
     j: &JobRow,
     on_bus: bool,
+    slot_blocks: &crate::services::SlotBlocks,
 ) -> ApiResult<Value> {
     let job = JobRef {
         id: j.id,
@@ -198,7 +199,14 @@ pub async fn board_extras(
     };
     let blocking = st
         .readiness
-        .draft_blocking(&mut *conn, &st.design, st.compiler.as_ref(), &job)
+        .draft_blocking_with_blocks(
+            &mut *conn,
+            &st.design,
+            st.compiler.as_ref(),
+            &job,
+            None,
+            Some(slot_blocks),
+        )
         .await?;
     let missing: Vec<String> = blocking.iter().map(|i| i.subject.clone()).collect();
     let (current, waiting) = release_lane(&mut *conn, j.id).await?;
@@ -385,8 +393,9 @@ pub async fn board_row(
     st: &AppState,
     j: &JobRow,
     on_bus: bool,
+    slot_blocks: &crate::services::SlotBlocks,
 ) -> ApiResult<Value> {
-    let mut row = board_extras(&mut *conn, st, j, on_bus).await?;
+    let mut row = board_extras(&mut *conn, st, j, on_bus, slot_blocks).await?;
     row["job"] = summary(&mut *conn, j, on_bus).await?;
     row["newer"] = Value::Array(newer(&mut *conn, j).await?);
     let requested: Option<DateTime<Utc>> = sqlx::query_scalar(

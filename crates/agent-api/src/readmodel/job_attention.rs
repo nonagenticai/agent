@@ -65,14 +65,21 @@ const UNCHECKED: &str = "o.job_id = $1 AND o.state = 'unknown_outcome' AND o.cas
      AND NOT EXISTS (SELECT 1 FROM operation_call_check k \
                       WHERE k.tenant_id = o.tenant_id AND k.job_id = o.job_id AND k.call_id = o.call_id)";
 
-/// Read the [`DbFacts`] of `job` in the caller's job-scoped transaction.
-pub async fn db_facts(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiResult<DbFacts> {
-    let (status, draft) = summary::status_with_draft(
+/// Read the [`DbFacts`] of `job` in the caller's job-scoped transaction. `slot_blocks` are the slot-sync block
+/// reasons precomputed outside the transaction (`crate::services::load_slot_blocks`).
+pub async fn db_facts(
+    c: &mut PgConnection,
+    st: &AppState,
+    job: &JobRef,
+    slot_blocks: Option<&crate::services::SlotBlocks>,
+) -> ApiResult<DbFacts> {
+    let (status, draft) = summary::status_with_draft_with_blocks(
         &mut *c,
         &st.design,
         st.compiler.as_ref(),
         &st.readiness,
         job,
+        slot_blocks,
     )
     .await?;
     let has_release = summary::current_ref(&mut *c, job).await?.is_some();
@@ -619,11 +626,13 @@ pub async fn collect(
     bus_up: bool,
     ensure: bool,
 ) -> ApiResult<Collected> {
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     if ensure {
         design::ensure_job(&mut tx, &st.design, job).await?;
     }
-    let db = db_facts(&mut tx, st, job).await?;
+    let db = db_facts(&mut tx, st, job, Some(&slot_blocks)).await?;
     tx.commit().await?;
     let bus = bus_facts(st, j, bus_up).await;
     let mut down: Vec<String> = Vec::new();

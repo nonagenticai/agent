@@ -17,8 +17,63 @@ pub fn is_chat_format(api_format: &str) -> bool {
 }
 
 /// Append `path` to `base` after trimming a trailing `/` on the base (the contract base URL
-/// rule), without repeating a version/API prefix the tenant already included.
-pub fn join_url(base: &str, path: &str) -> String {
+/// rule), without repeating a version/API prefix the tenant already included. URL-aware: a query on
+/// the base is preserved after the appended path (and a query on `path` is appended after it with
+/// `&`), the same semantics as care-bus-agents `join_url`. A `#fragment` is never introduced; an
+/// unparseable base or a fragment falls back to the textual join so the destination policy refuses
+/// it instead of panicking.
+pub fn join_url(base: &str, path_and_query: &str) -> String {
+    join_url_checked(base, path_and_query).unwrap_or_else(|| legacy_join_url(base, path_and_query))
+}
+
+/// [`join_url`], `None` when `base` is not a URL or either side carries a fragment.
+pub fn join_url_checked(base: &str, path_and_query: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(base.trim()).ok()?;
+    if url.fragment().is_some() || path_and_query.contains('#') {
+        return None;
+    }
+    let (raw_path, incoming_query) = path_and_query
+        .split_once('?')
+        .map_or((path_and_query, None), |(p, q)| (p, Some(q)));
+    let base_query = url.query().filter(|q| !q.is_empty()).map(str::to_owned);
+    let base_path = url.path().trim_end_matches('/').to_owned();
+    let normalized = if raw_path.starts_with('/') {
+        raw_path.to_owned()
+    } else {
+        format!("/{raw_path}")
+    };
+    let first = normalized
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let path = if !first.is_empty() && base_path.ends_with(&format!("/{first}")) {
+        let prefix = format!("/{first}");
+        format!(
+            "{base_path}{}",
+            normalized.strip_prefix(&prefix).unwrap_or("")
+        )
+    } else {
+        format!("{base_path}{normalized}")
+    };
+    let query = match (
+        base_query,
+        incoming_query.filter(|q| !q.is_empty()).map(str::to_owned),
+    ) {
+        (Some(base), Some(incoming)) => Some(format!("{base}&{incoming}")),
+        (Some(base), None) => Some(base),
+        (None, Some(incoming)) => Some(incoming),
+        (None, None) => None,
+    };
+    url.set_path(&path);
+    url.set_query(query.as_deref());
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+/// The historical textual join, used only when [`join_url_checked`] cannot parse the base or a
+/// fragment is present (the destination policy then refuses the URL).
+fn legacy_join_url(base: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
     let normalized = if path.starts_with('/') {
         path.to_owned()

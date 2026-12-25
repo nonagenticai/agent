@@ -11,7 +11,7 @@ deployment's `standard_dependency`. Strata overrides are optional base/token pai
 
 Canonical keys, in catalogue order: `llm_small`, `llm_medium`, `llm_large`, `decision_model`,
 `embedding`, `reranker`, `vlm`, `ocr`, `asr`, `tts`, `image_gen`, `video_gen`, `unlimited_svg`,
-`jeveration`, `docling`, `strata_rag`, `strata_ingest`.
+`jeveration`, `docling`, `media_discovery`, `strata_rag`, `strata_ingest`.
 
 LLM tiers are independent registrations: each has its own `provider`, `api_format`,
 `destination_url`, `model` and `token`. `decision_model` is provider-neutral; `systemone_jev` is a
@@ -39,7 +39,10 @@ Unknown fields are refused. Per-service `required_fields`, `optional_fields`, `s
 `closed_field_values` and `formats` in `catalogue.json` are the validation authority. `settings`
 is closed (`additional_properties: false`). `model` defaults to `jev-latest` for
 `decision_model` + `systemone_jev` when omitted/blank. For strata a PUT must carry at least one
-of `destination_url` or `token`; DELETE removes the override and restores `standard_dependency`.
+non-blank `destination_url` or a `token`; a token-only PUT (or one whose `destination_url` is
+blank/null) clears a stored `destination_url` so the deployment URL is used; blank/null
+`destination_url` alone does not satisfy `required_any_of`; DELETE removes the override and
+restores `standard_dependency`.
 
 Read object (`GET /api/services/{service}`, each `GET /api/services` array item, write/delete reply):
 ```json
@@ -68,8 +71,10 @@ Test body (`POST /api/services/{service}/test`, conveyor `service_endpoint.test`
   "settings": {}
 }
 ```
-Every test field is an optional draft override; omitted fields use the stored registration. A
-draft token is never persisted or echoed. Probe result:
+Every test field is an optional draft override; omitted fields use the stored registration. Draft
+values are never persisted or echoed: a draft token is never returned, and a probe reports the
+stored destination (or null when there is no stored row) instead of a draft destination. Probe
+result:
 ```json
 {
   "service": "llm_medium",
@@ -82,17 +87,19 @@ draft token is never persisted or echoed. Probe result:
   "detail": null
 }
 ```
-Probe `source` adds `draft` when a draft was used. Probe states: `reachable` (2xx),
+Probe `source` adds `draft` when any draft field was supplied. Probe states: `reachable` (2xx),
 `unauthorized` (401/403), `unexpected_status` (other status, including unfollowed 3xx),
 `unreachable` (DNS/connect/TLS/timeout), `destination_not_allowed` (policy refusal), `unconfigured`.
 
-Errors are RFC 9457 problem details with content type `application/problem+json`:
+Errors on `/api/services*` — including unmatched paths (404) and wrong methods (405) — are RFC 9457
+problem details with content type `application/problem+json`:
 `{"type":"<code>","title":"<HTTP status reason>","status":422,"detail":"<message>","errors":[{"field":"...","code":"...","detail":"..."}]}`.
 `type` carries the contract code below, `detail` the human message, and `errors[].code` the field
 code; `errors`, `instance` and `request_id` are optional (`instance`/`request_id` may be null).
 Codes: `unknown_service`, `missing_required_field`, `token_required`, `invalid_field`,
 `invalid_format`, `unknown_setting`, `invalid_setting`, `clear_token_conflict`,
-`destination_not_allowed`, `unconfigured` (503 on invocation), `forbidden`.
+`destination_not_allowed`, `unconfigured` (503 on invocation), `forbidden`. A 405 carries the
+HTTP-required `Allow` header naming the path's methods.
 
 ## Token semantics
 `token` is write-only: no read, probe, log or event carries it; reads expose `token_present`.
@@ -103,13 +110,14 @@ must supply a non-blank token; later blank/omitted saves preserve it. Slot sync 
 
 ## Probe mapping
 Probe is `GET` with no redirect following and the format's token header when a token exists.
-Base URL path rule: append the format path to `destination_url` after trimming a trailing `/`. If the base already ends with the path's first segment (for example `/v1` for `/v1/chat/completions`, `/v1beta` for Google, or `/api` for inference_router), do not repeat that segment.
+Base URL path rule: append the format path to `destination_url` after trimming a trailing `/`. If the base already ends with the path's first segment (for example `/v1` for `/v1/chat/completions`, `/v1beta` for Google, or `/api` for inference_router), do not repeat that segment. A query string on `destination_url` (`?api-version=...`) is allowed and preserved after the appended path; a fragment (`#...`) is refused `invalid_url`. When a probe has no stored or draft `api_format` (and no `default_model_format`), the service's first declared format is used.
 
 | Service/format | Probe path |
 |---|---|
 | `openai_chat`, `openai_embeddings`, `anthropic_messages` | `/v1/models` |
 | `google_generate_content` | `/v1beta/models` |
 | `systemone_jev`, `inference_router`, native/local, `jeveration`, `docling`, strata | `/health` |
+| `media_discovery` (`native`) | `/health` |
 | `unlimited_svg` (`/api/svg`) | `/health/ready` |
 
 `cohere_rerank`, `/v1/ocr`, `/v1/audio/transcriptions`, `/api/tts/synthesize`,
@@ -135,12 +143,20 @@ Agent and care-bus-agents expose `GET /api/services`, `GET /api/services/{servic
 write role. In every app this is tenant-scoped.
 
 ## Destination policy
-`destination-policy.json` is authority; HTTP is refused (HTTPS only). Allowed: public unicast,
-RFC1918, Tailscale `100.64.0.0/10`, IPv6 ULA, `*.internal`, `api.nonagentic.ai`. Refused: loopback,
-link-local/metadata `169.254.0.0/16` and `fe80::/10`, `fd00:ec2::254`, unspecified, multicast,
-credentials in URL, and redirects. DNS is resolved, every address checked and the connection pinned
-to a checked address at connect, so a rebinding re-resolution is refused before the socket. This
-guard is separate from the webhook and source guards; do not reuse or weaken either.
+`destination-policy.json` is authority; HTTP is refused (HTTPS only). This applies to every
+destination, including the deployment `standard_dependency` URL: no environment fallback may be
+plain HTTP. Allowed: public unicast, RFC1918, Tailscale `100.64.0.0/10`, IPv6 ULA, `*.internal`
+(only the suffix; bare host `internal` is refused `host_not_allowed`), `api.nonagentic.ai`.
+Refused: loopback, link-local/metadata `169.254.0.0/16` and `fe80::/10`, `fd00:ec2::254`,
+unspecified, multicast, non-public/reserved/documentation/benchmarking/broadcast ranges
+(`not_public`; the `refuse_rules` list in the JSON is authority; NAT64 `64:ff9b::/96` is evaluated
+as its embedded IPv4 address and IPv4-mapped IPv6 as IPv4), credentials in URL, malformed URLs and
+fragments (`invalid_url`), and redirects (`redirect_not_allowed`). A query string on
+`destination_url` is allowed and preserved when the format path is appended. A host name that does
+not resolve is `unresolved_host`, and `insecure_scheme` is used only for a non-HTTPS scheme. DNS is
+resolved, every address checked and the connection pinned to a checked address at connect, so a
+rebinding re-resolution is refused before the socket. This guard is separate from the webhook and
+source guards; do not reuse or weaken either.
 
 ## SHA-256 pin
 Copy both JSON files byte-for-byte into `docs/contracts/tenant-services/v1/` in conveyor, agent and
@@ -150,5 +166,5 @@ and pins in all three repos together.
 
 | File | SHA-256 |
 |---|---|
-| `catalogue.json` | `55917435d05f837bea30ecc2d882777dba11350bf2733b7aaddc6b71e1575d61` |
-| `destination-policy.json` | `bf1d9082552955492bfe56c9337a523827de2ac1bf3d7702491f6e7170f729b4` |
+| `catalogue.json` | `2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909` |
+| `destination-policy.json` | `dbc6f095fb67fb3c70e08a050d7e4c97c9e8642db2d876ebc7ccc4ffcaa14f0f` |

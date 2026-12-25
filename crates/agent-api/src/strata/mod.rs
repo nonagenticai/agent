@@ -13,8 +13,10 @@
 //! - `provision::require_provisioned`: 409 `provision_pending` while the target's latest outbox row is pending, 503
 //!   `provision_failed` when it failed or died.
 //!
-//! Calls are [`crate::upstream::Call`]s (timed by `observability::upstream_http`, errors mapped there). strata URLs
-//! are config, never tenant input, so nothing here goes through `crate::netguard`.
+//! Calls are [`crate::upstream::Call`]s (timed by `observability::upstream_http`, errors mapped there). Both the
+//! deployment standard-dependency URL (`STRATA_*_URL`) and a tenant override URL go through the tenant-services
+//! destination policy's pinned client (`crate::services::policy::pinned_client`: HTTPS only, DNS resolved once and
+//! pinned, no redirects, no proxy); no environment fallback bypasses the policy.
 pub mod ingest;
 pub mod rag;
 
@@ -314,11 +316,10 @@ pub async fn plane_in<'a>(
             {
                 Ok((client, url, reason)) => (client, url, reason),
                 Err(crate::services::policy::Admission::Refused(code)) => {
-                    return Err(ApiError::Unavailable(
-                        code,
-                        "the destination is not allowed by the destination policy".into(),
-                        None,
-                    ));
+                    return Err(crate::services::destination_refusal_error(code));
+                }
+                Err(crate::services::policy::Admission::Unresolved) => {
+                    return Err(crate::services::unresolved_destination_error());
                 }
                 Err(crate::services::policy::Admission::Unreachable) => {
                     return Err(upstream::unavailable(service.name()));
@@ -333,9 +334,27 @@ pub async fn plane_in<'a>(
             Some(client),
         )
     } else {
-        let base = cfg_base
-            .map(str::to_string)
-            .ok_or_else(|| upstream::unavailable(service.name()))?;
+        // DEST-1: the deployment standard-dependency URL goes through the same destination-policy
+        // pinned client (HTTPS enforced, DNS resolved once and pinned, no redirects, no proxy); no
+        // environment fallback may bypass the policy.
+        let base_raw = cfg_base.ok_or_else(|| upstream::unavailable(service.name()))?;
+        let (client, checked_url, _reason) = match crate::services::policy::pinned_client(
+            base_raw,
+            crate::upstream::DEFAULT_TIMEOUT,
+        )
+        .await
+        {
+            Ok((client, url, reason)) => (client, url, reason),
+            Err(crate::services::policy::Admission::Refused(code)) => {
+                return Err(crate::services::destination_refusal_error(code));
+            }
+            Err(crate::services::policy::Admission::Unresolved) => {
+                return Err(crate::services::unresolved_destination_error());
+            }
+            Err(crate::services::policy::Admission::Unreachable) => {
+                return Err(upstream::unavailable(service.name()));
+            }
+        };
         let (token, licence_id) = if let Some(t) = override_token {
             (PlaneToken::Override(std::sync::Arc::from(t)), None)
         } else if let Some(t) = static_tok {
@@ -349,7 +368,12 @@ pub async fn plane_in<'a>(
                 None => return Err(pending()),
             }
         };
-        (base, token, licence_id, None)
+        (
+            checked_url.as_str().trim_end_matches('/').to_string(),
+            token,
+            licence_id,
+            Some(client),
+        )
     };
     let renewable = matches!(token, PlaneToken::Tenant(_));
     let mut p = built(cfg, &base, service, tenant, token);

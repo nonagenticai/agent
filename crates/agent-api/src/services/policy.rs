@@ -31,7 +31,9 @@ impl Refusal {
 pub enum Admission {
     /// The policy refused the URL or one of its resolved addresses.
     Refused(&'static str),
-    /// DNS, the socket or the HTTP client could not be built (after admission).
+    /// The host name did not resolve (`unresolved_host`).
+    Unresolved,
+    /// The socket or the HTTP client could not be built (after admission).
     Unreachable,
 }
 
@@ -39,7 +41,7 @@ impl Admission {
     pub fn refused_reason(self) -> Option<&'static str> {
         match self {
             Admission::Refused(r) => Some(r),
-            Admission::Unreachable => None,
+            Admission::Unresolved | Admission::Unreachable => None,
         }
     }
 }
@@ -54,14 +56,103 @@ fn host_is_internal(host: &str) -> bool {
     h.ends_with(".internal")
 }
 
-/// `ipv4_mapped_ipv6: evaluate_as_ipv4`: normalize an IPv4-mapped IPv6 address to IPv4 first.
+/// The URL's host without IPv6 brackets, lower-cased and with trailing dots trimmed (`netguard::bare_host`
+/// plus the `trim trailing dots` host rule).
+fn normalized_host(url: &Url) -> String {
+    netguard::bare_host(url)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// `ipv4_mapped_ipv6: evaluate_as_ipv4` and `NAT64 64:ff9b::/96 evaluated as its embedded IPv4 address`:
+/// normalize an IPv4-mapped or NAT64 IPv6 address to IPv4 first.
 fn normalize(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let s = v6.segments();
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+                return IpAddr::V4(Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                ));
+            }
+            IpAddr::V6(v6)
+        }
         v4 => v4,
+    }
+}
+
+/// `refuse_rules` of destination-policy.json, in contract order (cidr, reason_code). The vector and
+/// reason-code tests assert this table equals the contract's `refuse_rules`.
+const REFUSE_RULES: &[(&str, &str)] = &[
+    ("127.0.0.0/8", "loopback"),
+    ("::1/128", "loopback"),
+    ("169.254.0.0/16", "link_local"),
+    ("fe80::/10", "link_local"),
+    ("fd00:ec2::254/128", "ipv6_metadata"),
+    ("0.0.0.0/8", "unspecified"),
+    ("::/128", "unspecified"),
+    ("224.0.0.0/4", "multicast"),
+    ("ff00::/8", "multicast"),
+    ("192.0.0.0/24", "not_public"),
+    ("192.0.2.0/24", "not_public"),
+    ("192.88.99.0/24", "not_public"),
+    ("198.18.0.0/15", "not_public"),
+    ("198.51.100.0/24", "not_public"),
+    ("203.0.113.0/24", "not_public"),
+    ("240.0.0.0/4", "not_public"),
+    ("::/96", "not_public"),
+    ("100::/64", "not_public"),
+    ("2001::/32", "not_public"),
+    ("2001:db8::/32", "not_public"),
+    ("2002::/16", "not_public"),
+    ("fec0::/10", "not_public"),
+];
+
+/// Every reason code this policy can emit outside the debug-only test loopback hatch, and the contract
+/// table every one of them must be declared in.
+#[cfg(test)]
+const EMITTED_REASON_CODES: &[&str] = &[
+    "allowed_api_nonagentic",
+    "allowed_internal_suffix",
+    "allowed_ipv6_ula",
+    "allowed_private_rfc1918",
+    "allowed_public_unicast",
+    "allowed_tailscale",
+    "credentials_in_url",
+    "dns_rebinding",
+    "host_not_allowed",
+    "insecure_scheme",
+    "invalid_url",
+    "ipv6_metadata",
+    "link_local",
+    "loopback",
+    "multicast",
+    "not_public",
+    "redirect_not_allowed",
+    "unresolved_host",
+    "unspecified",
+];
+
+fn cidr_matches(ip: IpAddr, cidr: &str) -> bool {
+    let Some((net, prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    let Ok(net) = net.parse::<IpAddr>() else {
+        return false;
+    };
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => in_v4(a, b.octets(), prefix),
+        (IpAddr::V6(a), IpAddr::V6(b)) => in_v6(a, b, prefix),
+        _ => false,
     }
 }
 
@@ -83,50 +174,22 @@ fn in_v6(ip: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
     (u128::from(ip) & mask) == (u128::from(net) & mask)
 }
 
-/// Refuse rules first (`refuse_rules` in destination-policy.json), IPv4-mapped IPv6 evaluated as IPv4.
+/// `refuse_precedence`: refuse rules first (`refuse_rules` in destination-policy.json), IPv4-mapped IPv6
+/// evaluated as IPv4 and NAT64 evaluated as its embedded IPv4 address.
 fn refused_ip(ip: IpAddr) -> Option<&'static str> {
-    match normalize(ip) {
-        IpAddr::V4(v4) => {
-            if v4.is_loopback() {
-                return Some("loopback");
-            }
-            if in_v4(v4, [169, 254, 0, 0], 16) {
-                return Some("link_local");
-            }
-            if in_v4(v4, [0, 0, 0, 0], 8) {
-                return Some("unspecified");
-            }
-            if in_v4(v4, [224, 0, 0, 0], 4) {
-                return Some("multicast");
-            }
-            None
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return Some("loopback");
-            }
-            if v6 == "fd00:ec2::254".parse::<Ipv6Addr>().expect("valid literal") {
-                return Some("ipv6_metadata");
-            }
-            if in_v6(v6, "fe80::".parse().expect("valid literal"), 10) {
-                return Some("link_local");
-            }
-            if v6.is_unspecified() {
-                return Some("unspecified");
-            }
-            if in_v6(v6, "ff00::".parse().expect("valid literal"), 8) {
-                return Some("multicast");
-            }
-            None
-        }
-    }
+    let ip = normalize(ip);
+    REFUSE_RULES
+        .iter()
+        .find(|(cidr, _)| cidr_matches(ip, cidr))
+        .map(|(_, reason)| *reason)
 }
 
 fn allowed_ip_reason(ip: IpAddr) -> Result<&'static str, &'static str> {
+    let ip = normalize(ip);
     if let Some(r) = refused_ip(ip) {
         return Err(r);
     }
-    match normalize(ip) {
+    match ip {
         IpAddr::V4(v4) => {
             if in_v4(v4, [10, 0, 0, 0], 8)
                 || in_v4(v4, [172, 16, 0, 0], 12)
@@ -156,7 +219,7 @@ fn allowed_ip_reason(ip: IpAddr) -> Result<&'static str, &'static str> {
 
 fn check_host_addrs(host: &str, addrs: &[IpAddr]) -> Result<&'static str, Refusal> {
     if addrs.is_empty() {
-        return Err(Refusal("unreachable"));
+        return Err(Refusal("unresolved_host"));
     }
     let mut first_reason = None;
     for ip in addrs {
@@ -414,32 +477,36 @@ pub fn check_destination_url(raw: &str) -> Result<Url, Refusal> {
     check_url_static(raw)
 }
 
-/// The static URL rules: HTTPS only, no credentials in the URL, and an IP literal's address must pass.
-/// Hostnames are checked against their resolved addresses in [`resolve_and_check`].
+/// The static URL rules: HTTPS only, no credentials in the URL, no fragment (a query is allowed and
+/// preserved), a non-empty host, and an IP literal's address must pass. Hostnames are checked against
+/// their resolved addresses in [`resolve_and_check`].
 pub fn check_url_static(raw: &str) -> Result<Url, Refusal> {
-    let url = Url::parse(raw.trim()).map_err(|_| Refusal("insecure_scheme"))?;
+    let url = Url::parse(raw.trim()).map_err(|_| Refusal("invalid_url"))?;
     if url.scheme() != "https" {
         return Err(Refusal("insecure_scheme"));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(Refusal("credentials_in_url"));
     }
-    let host = netguard::bare_host(&url);
-    if host.is_empty() {
-        return Err(Refusal("insecure_scheme"));
+    if url.fragment().is_some() {
+        return Err(Refusal("invalid_url"));
     }
-    match host.parse::<IpAddr>() {
+    let h = normalized_host(&url);
+    if h.is_empty() {
+        return Err(Refusal("invalid_url"));
+    }
+    match h.parse::<IpAddr>() {
         Ok(ip) => {
             allowed_ip_reason(ip).map_err(Refusal)?;
         }
         Err(_) => {
-            let h = host.trim_end_matches('.').to_ascii_lowercase();
             if h == "localhost" || h.ends_with(".localhost") {
                 return Err(Refusal("loopback"));
             }
-            // Only the `.internal` suffix is an allowed internal host name (`allow_host_suffixes`).
+            // Only the `.internal` suffix is an allowed internal host name (`allow_host_suffixes`);
+            // the bare host `internal` is refused (`refuse_hosts`).
             if h == "internal" {
-                return Err(Refusal("not_public"));
+                return Err(Refusal("host_not_allowed"));
             }
         }
     }
@@ -456,7 +523,7 @@ pub fn evaluate(
     response_status: Option<u16>,
 ) -> Result<&'static str, Refusal> {
     let url = check_url_static(raw)?;
-    let host = netguard::bare_host(&url);
+    let host = normalized_host(&url);
     let addr = host.parse::<IpAddr>().ok();
     let addrs: Vec<IpAddr> = match addr {
         Some(ip) => vec![ip],
@@ -487,14 +554,23 @@ pub fn check_response_status(status: u16) -> Result<(), Refusal> {
     }
 }
 
+/// Resolve `host:port`; a lookup failure or an empty answer is `unresolved_host` (`Admission::Unresolved`).
+/// In debug builds the test host-resolution mapping (and RFC 2606 example names) answers first so
+/// offline fixtures are deterministic.
 async fn lookup(host: &str, port: u16, timeout: Duration) -> Result<Vec<IpAddr>, Admission> {
+    #[cfg(debug_assertions)]
+    match test_host_resolution(host) {
+        Some(Some(ips)) if !ips.is_empty() => return Ok(ips),
+        Some(_) => return Err(Admission::Unresolved),
+        None => {}
+    }
     let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
         .await
-        .map_err(|_| Admission::Unreachable)?
-        .map_err(|_| Admission::Unreachable)?;
+        .map_err(|_| Admission::Unresolved)?
+        .map_err(|_| Admission::Unresolved)?;
     let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
     if ips.is_empty() {
-        Err(Admission::Unreachable)
+        Err(Admission::Unresolved)
     } else {
         Ok(ips)
     }
@@ -509,14 +585,14 @@ pub async fn resolve_and_check(
     let url = check_destination_url(raw).map_err(|r| Admission::Refused(r.code()))?;
     #[cfg(debug_assertions)]
     if test_loopback::allowed(&url) {
-        let host = netguard::bare_host(&url);
+        let host = normalized_host(&url);
         let port = url.port_or_known_default().unwrap_or(80);
         let ip = host
             .parse::<IpAddr>()
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         return Ok((url, SocketAddr::new(ip, port), "allowed_test_loopback"));
     }
-    let host = netguard::bare_host(&url);
+    let host = normalized_host(&url);
     let port = url.port_or_known_default().unwrap_or(443);
     let (ip, reason) = match host.parse::<IpAddr>() {
         Ok(ip) => {
@@ -547,7 +623,7 @@ pub async fn pinned_client(
     timeout: Duration,
 ) -> Result<(reqwest::Client, Url, &'static str), Admission> {
     let (url, pinned, reason) = resolve_and_check(raw, timeout).await?;
-    let host = netguard::bare_host(&url);
+    let host = normalized_host(&url);
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -575,10 +651,20 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn reason_codes(v: &Value) -> Vec<&str> {
+        v["reason_codes"]
+            .as_object()
+            .expect("reason_codes object")
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
     #[test]
     fn every_destination_policy_vector_matches() {
         let raw = crate::services::DESTINATION_POLICY_JSON;
         let v: Value = serde_json::from_str(raw).expect("destination-policy.json parses");
+        let declared = reason_codes(&v);
         let vectors = v["vectors"].as_array().expect("vectors array");
         assert!(!vectors.is_empty());
         let mut checked = 0usize;
@@ -595,6 +681,10 @@ mod tests {
                 .map(|n| n as u16);
             let expected = vector["expected"].as_str().expect("expected");
             let reason = vector["reason_code"].as_str().expect("reason_code");
+            assert!(
+                declared.contains(&reason),
+                "vector {id}: reason code {reason} is not in reason_codes"
+            );
             let got = evaluate(url, &initial, connect.as_deref(), status).map_err(Refusal::code);
             match expected {
                 "allow" => {
@@ -607,7 +697,42 @@ mod tests {
             }
             checked += 1;
         }
-        assert!(checked >= 20, "checked {checked} vectors");
+        assert!(checked >= 30, "checked {checked} vectors");
+    }
+
+    /// @verify=TSA3.2.1: the policy's refuse rule table matches destination-policy.json and every emitted
+    /// reason code is declared in its reason_codes.
+    #[test]
+    fn refuse_rules_and_reason_codes_match_the_contract() {
+        let v: Value =
+            serde_json::from_str(crate::services::DESTINATION_POLICY_JSON).expect("policy parses");
+        let rules: Vec<(&str, &str)> = v["policy"]["refuse_rules"]
+            .as_array()
+            .expect("refuse_rules")
+            .iter()
+            .map(|r| {
+                (
+                    r["cidr"].as_str().expect("cidr"),
+                    r["reason_code"].as_str().expect("reason_code"),
+                )
+            })
+            .collect();
+        assert_eq!(REFUSE_RULES, rules.as_slice());
+        let declared = reason_codes(&v);
+        for code in EMITTED_REASON_CODES {
+            assert!(
+                declared.contains(code),
+                "emitted reason code {code} is not in reason_codes"
+            );
+        }
+        // The refuse hosts table also names bare `internal` -> host_not_allowed.
+        let hosts = v["policy"]["refuse_hosts"]
+            .as_array()
+            .expect("refuse_hosts");
+        assert!(hosts.iter().any(|h| {
+            h["host"].as_str() == Some("internal")
+                && h["reason_code"].as_str() == Some("host_not_allowed")
+        }));
     }
 
     #[test]
@@ -618,14 +743,14 @@ mod tests {
         let hex = hex::encode(h.finalize());
         assert_eq!(
             hex,
-            "bf1d9082552955492bfe56c9337a523827de2ac1bf3d7702491f6e7170f729b4"
+            "dbc6f095fb67fb3c70e08a050d7e4c97c9e8642db2d876ebc7ccc4ffcaa14f0f"
         );
         let mut h = Sha256::new();
         h.update(crate::services::CATALOGUE_JSON.as_bytes());
         let hex = hex::encode(h.finalize());
         assert_eq!(
             hex,
-            "55917435d05f837bea30ecc2d882777dba11350bf2733b7aaddc6b71e1575d61"
+            "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
         );
     }
 
@@ -655,9 +780,24 @@ mod tests {
             check_url_static("https://[fd00:ec2::254]/v1"),
             Err(Refusal("ipv6_metadata"))
         );
+        assert_eq!(
+            check_url_static("https://internal/v1"),
+            Err(Refusal("host_not_allowed"))
+        );
+        assert_eq!(
+            check_url_static("https://internal./v1"),
+            Err(Refusal("host_not_allowed"))
+        );
+        assert_eq!(check_url_static("not a url"), Err(Refusal("invalid_url")));
+        assert_eq!(
+            check_url_static("https://api.example.com/v1#frag"),
+            Err(Refusal("invalid_url"))
+        );
         assert!(check_url_static("https://model.internal/v1").is_ok());
+        assert!(check_url_static("https://model.internal./v1").is_ok());
         assert!(check_url_static("https://10.0.0.5/v1").is_ok());
         assert!(check_url_static("https://api.nonagentic.ai/v1").is_ok());
+        assert!(check_url_static("https://api.example.com/v1?api-version=2024-02-01").is_ok());
     }
 
     #[test]

@@ -64,9 +64,18 @@ tokio::task_local! {
     static REQUEST_ID: String;
 }
 
+tokio::task_local! {
+    static REQUEST_PATH: String;
+}
+
 /// The current request's id (`None` outside a request, e.g. in the signup tick).
 pub fn request_id() -> Option<String> {
     REQUEST_ID.try_with(Clone::clone).ok()
+}
+
+/// The current request's path (`None` outside a request); the RFC 9457 problem `instance`.
+pub fn request_path() -> Option<String> {
+    REQUEST_PATH.try_with(Clone::clone).ok()
 }
 
 /// Run `f` with `id` as its request id, as [`http_layer`] does for a request (background work, tests).
@@ -227,6 +236,7 @@ pub async fn http_layer(req: Request, next: Next) -> Response {
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::now_v7().to_string());
     let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -242,7 +252,10 @@ pub async fn http_layer(req: Request, next: Next) -> Response {
         latency_ms = tracing::field::Empty,
     );
     let mut resp = REQUEST_ID
-        .scope(id.clone(), next.run(req).instrument(span.clone()))
+        .scope(
+            id.clone(),
+            REQUEST_PATH.scope(path, next.run(req).instrument(span.clone())),
+        )
         .await;
     let status = resp.status().as_u16();
     let elapsed = start.elapsed();

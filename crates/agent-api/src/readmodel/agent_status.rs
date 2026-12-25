@@ -283,6 +283,8 @@ pub async fn agent_status(st: &AppState, j: &JobCtx, job: &JobRef) -> ApiResult<
     // the draft compile `collect` already made rides along: one compile per request
     let draft = attention.draft;
 
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, job).await?;
     let tenant_row = tenant::read(&mut tx, j.t.tenant).await?;
@@ -312,7 +314,14 @@ pub async fn agent_status(st: &AppState, j: &JobCtx, job: &JobRef) -> ApiResult<
     // the draft is compiled only when the answer needs it: nothing is live yet, or the draft moved past the release
     let blockers = if current.is_none() || changes > 0 {
         st.readiness
-            .draft_blocking_with(&mut tx, &st.design, st.compiler.as_ref(), job, Some(draft))
+            .draft_blocking_with_blocks(
+                &mut tx,
+                &st.design,
+                st.compiler.as_ref(),
+                job,
+                Some(draft),
+                Some(&slot_blocks),
+            )
             .await?
             .len() as i64
     } else {

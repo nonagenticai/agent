@@ -114,6 +114,8 @@ async fn target(accept: &str) -> (String, Shared) {
         .with_state(s.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
+    // The deployment strata URL goes through the destination policy (DEST-1): admit the local fake.
+    common::services::allow_loopback_url(&url);
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     (url, s)
 }

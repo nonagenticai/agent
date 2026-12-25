@@ -221,6 +221,8 @@ async fn run_claimed(st: &AppState, id: Uuid, tenant: Uuid, owner: &str) -> Resu
         tx.commit().await?;
     }
 
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     // Compiling + finalizing in ONE transaction: the release and the cut's `succeeded` commit together, and the
     // row lock makes a reclaiming claim UPDATE wait until this commits (or rolls back).
     let mut tx = j.begin(&st.db).await?;
@@ -237,7 +239,7 @@ async fn run_claimed(st: &AppState, id: Uuid, tenant: Uuid, owner: &str) -> Resu
             return Ok(());
         }
     }
-    let cut = approve::approve(&mut tx, st, &j, &input).await?;
+    let cut = approve::approve(&mut tx, st, &j, &input, &slot_blocks).await?;
     let release = summary::row(&mut tx, &jr, &cut.release_id).await?;
     let result = json!({
         "release": release,

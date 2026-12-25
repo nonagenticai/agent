@@ -270,6 +270,9 @@ impl LayaClient {
                 crate::services::policy::Admission::Refused(code) => {
                     LayaError::Unreachable(format!("destination_not_allowed: {code}"))
                 }
+                crate::services::policy::Admission::Unresolved => {
+                    LayaError::Unreachable("unresolved_host".into())
+                }
                 crate::services::policy::Admission::Unreachable => {
                     LayaError::Unreachable("unreachable".into())
                 }
