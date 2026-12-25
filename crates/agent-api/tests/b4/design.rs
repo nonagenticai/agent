@@ -435,8 +435,11 @@ async fn apply_publishes_prod_nudge_after_commit() {
     let mut msgs = subscribe(&root).await;
 
     // an apply whose transaction rolls back announces nothing
+    let slot_blocks = agent_api::services::load_slot_blocks(&fx.e.state.db, fx.f.job.t.tenant)
+        .await
+        .unwrap();
     let mut tx = fx.f.job.begin(&fx.e.state.db).await.unwrap();
-    let done = agent_api::release::apply::apply(&mut tx, &fx.e.state, &fx.f.job, &r1)
+    let done = agent_api::release::apply::apply(&mut tx, &fx.e.state, &fx.f.job, &r1, &slot_blocks)
         .await
         .unwrap();
     assert!(done.applied);

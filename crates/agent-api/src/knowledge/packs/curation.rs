@@ -4,7 +4,7 @@
 //! transaction that references a pack from a template layer and tags the family.
 //!
 //! The platform plane is the `AGENT_PLATFORM_TENANT_ID` pair (the strata platform owner, handoff item 6). It needs no
-//! agent `tenants` row: `strata::gate` reads only the token map and the tenant-scoped provisioning state, which is
+//! agent `tenants` row: `strata::bind_gate` reads only the token map and the tenant-scoped provisioning state, which is
 //! empty for an id that was never provisioned (PK Q2, task-T8-report.md). Boot never creates a row for this id.
 use agent_model::kinds::{Kind, Op};
 use reqwest::Url;
@@ -48,8 +48,8 @@ pub fn platform_tenant_unset() -> ApiError {
 }
 
 /// The platform owner's plane of `service`, acting as `sub` (`X-Actor-Id` on strata_rag): 503
-/// `platform_tenant_unset` without `AGENT_PLATFORM_TENANT_ID`, else `strata::gate` in a short scoped transaction
-/// committed before any strata call.
+/// `platform_tenant_unset` without `AGENT_PLATFORM_TENANT_ID`, else `strata::bind_gate` in a short scoped transaction
+/// committed before the destination-policy client is built and before any strata call.
 pub async fn platform_plane<'a>(
     st: &'a AppState,
     service: Service,
@@ -60,11 +60,9 @@ pub async fn platform_plane<'a>(
         .platform_tenant_id
         .ok_or_else(platform_tenant_unset)?;
     let mut tx = begin_scoped(&st.db, owner).await?;
-    let p = strata::gate(st, &mut tx, owner, service)
-        .await?
-        .with_actor(sub);
+    let b = strata::bind_gate(st, &mut tx, owner, service).await?;
     tx.commit().await?;
-    Ok(p)
+    Ok(b.into_plane(st).await?.with_actor(sub))
 }
 
 /// Record one platform audit row in its own transaction.

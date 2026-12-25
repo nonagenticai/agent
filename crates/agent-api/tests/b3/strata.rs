@@ -26,20 +26,22 @@ async fn setup(pinned: &[Uuid], unpinned: &[Uuid]) -> (TestEnv, StrataFake) {
     (e, fake)
 }
 
-/// `strata::gate` for `tenant` in its own scoped transaction (committed state only; nothing is held after).
+/// `strata::bind_gate` for `tenant` in its own scoped transaction, then `into_plane` (committed state only; nothing is held after).
 async fn gate(e: &TestEnv, tenant: Uuid, svc: Service) -> agent_api::error::ApiResult<()> {
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
-    strata::gate(&e.state, &mut tx, tenant, svc)
-        .await
-        .map(|_| ())
+    let b = strata::bind_gate(&e.state, &mut tx, tenant, svc).await?;
+    tx.commit().await.unwrap();
+    b.into_plane(&e.state).await.map(|_| ())
 }
 
 /// A plane that passed the gate.
 async fn plane(e: &TestEnv, tenant: Uuid, svc: Service) -> strata::Plane<'_> {
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
-    strata::gate(&e.state, &mut tx, tenant, svc)
+    let b = strata::bind_gate(&e.state, &mut tx, tenant, svc)
         .await
-        .expect("gate")
+        .expect("gate");
+    tx.commit().await.unwrap();
+    b.into_plane(&e.state).await.expect("gate")
 }
 
 fn ambiguous_count(op: &str) -> f64 {

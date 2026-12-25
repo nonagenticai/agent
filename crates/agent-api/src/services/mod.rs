@@ -186,6 +186,8 @@ pub struct ServiceError {
     pub code: &'static str,
     pub message: String,
     pub fields: Vec<FieldError>,
+    /// `Retry-After` seconds preserved from an [`ApiError::Unavailable`].
+    pub retry_after: Option<u64>,
 }
 
 pub type ServiceResult<T> = Result<T, ServiceError>;
@@ -197,7 +199,22 @@ impl ServiceError {
             code,
             message: message.into(),
             fields: Vec::new(),
+            retry_after: None,
         }
+    }
+
+    /// A wrong method under `/api/services*`: RFC 9457 problem with the `Allow` header the router adds.
+    pub fn method_not_allowed() -> Self {
+        Self::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Method Not Allowed",
+        )
+    }
+
+    /// An unmatched path under `/api/services*`.
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "Route not found.")
     }
 
     pub fn unprocessable(
@@ -250,11 +267,14 @@ impl ServiceError {
 impl From<ApiError> for ServiceError {
     fn from(e: ApiError) -> Self {
         let (status, code) = e.status_and_code();
+        let retry_after = e.retry_after_s();
         let message = match &e {
             ApiError::Internal(_) => "Something went wrong on our side.".to_string(),
             other => other.to_string(),
         };
-        Self::new(status, code, message)
+        let mut out = Self::new(status, code, message);
+        out.retry_after = retry_after;
+        out
     }
 }
 
@@ -269,8 +289,9 @@ impl IntoResponse for ServiceError {
         if self.status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(code = self.code, "service endpoint internal error");
         }
-        // RFC 9457 problem details: `type` carries the contract code, `detail` the human message and
-        // `errors` the field-level codes (contract `ServiceError`).
+        // RFC 9457 problem details: `type` carries the contract code, `detail` the human message,
+        // `errors` the field-level codes, `instance` the request path and `request_id` the request id
+        // (contract `ServiceError`).
         let mut obj = Map::new();
         obj.insert("type".into(), json!(self.code));
         obj.insert(
@@ -279,6 +300,14 @@ impl IntoResponse for ServiceError {
         );
         obj.insert("status".into(), json!(self.status.as_u16()));
         obj.insert("detail".into(), json!(self.message));
+        obj.insert(
+            "instance".into(),
+            json!(crate::observability::request_path()),
+        );
+        obj.insert(
+            "request_id".into(),
+            json!(crate::observability::request_id()),
+        );
         if !self.fields.is_empty() {
             let errors: Vec<Value> = self
                 .fields
@@ -292,6 +321,12 @@ impl IntoResponse for ServiceError {
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("application/problem+json"),
         );
+        if let Some(s) = self.retry_after {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(s),
+            );
+        }
         resp
     }
 }
@@ -1077,7 +1112,6 @@ pub async fn save_endpoint(
 /// Delete a service registration. Returns whether a row existed.
 pub async fn delete_endpoint(
     c: &mut PgConnection,
-    keyring: Option<&Keyring>,
     tenant: Uuid,
     service: &str,
     by: &str,
@@ -1106,7 +1140,6 @@ pub async fn delete_endpoint(
             crate::knowledge::model_changes::on_slot_saved(c, tenant, slot, from, None, by).await?;
         }
     }
-    let _ = keyring;
     Ok(r.rows_affected() > 0)
 }
 
@@ -1226,6 +1259,54 @@ pub async fn row_slot_sync_block_reason(row: &EndpointRow) -> Option<&'static st
         row.destination_url.as_deref(),
     )
     .await
+}
+
+/// Slot-sync block reasons per canonical service key, computed with NO database connection or
+/// transaction held. Callers read the tenant's rows in a short scoped query, release it, call this,
+/// and pass the map down to the pure evaluation helpers.
+pub type SlotBlocks = std::collections::HashMap<String, Option<&'static str>>;
+
+/// Compute the slot-sync block reason of every slot service row of `rows` (DNS resolution runs with
+/// no database connection or transaction held).
+pub async fn slot_blocks_for_rows(rows: &[EndpointRow]) -> SlotBlocks {
+    let mut blocks = SlotBlocks::new();
+    for row in rows {
+        if slot_for_service(&row.service).is_some() {
+            blocks.insert(row.service.clone(), row_slot_sync_block_reason(row).await);
+        }
+    }
+    blocks
+}
+
+/// Load a tenant's service rows in a short scoped transaction, release it, then compute the slot-sync
+/// block reasons outside any DB connection/transaction. Callers needing the rows too should use
+/// [`slot_blocks_for_rows`] after releasing their own read transaction.
+pub async fn load_slot_blocks(db: &sqlx::PgPool, tenant: Uuid) -> ApiResult<SlotBlocks> {
+    let rows = {
+        let mut tx = crate::tenancy::begin_scoped(db, tenant).await?;
+        let r = rows(&mut tx, tenant).await?;
+        tx.commit().await?;
+        r
+    };
+    Ok(slot_blocks_for_rows(&rows).await)
+}
+
+/// A runtime destination refusal: typed 422 `destination_not_allowed` with the policy reason code in
+/// the detail (never the raw reason code as the top-level type).
+pub fn destination_refusal_error(code: &'static str) -> ApiError {
+    ApiError::Unprocessable(
+        "destination_not_allowed",
+        format!("the destination is not allowed by the destination policy: {code}"),
+    )
+}
+
+/// A runtime host that did not resolve: 503 `unavailable` with `unresolved_host` in the detail.
+pub fn unresolved_destination_error() -> ApiError {
+    ApiError::Unavailable(
+        "unavailable",
+        "the destination host did not resolve (unresolved_host)".into(),
+        None,
+    )
 }
 
 /// Mirror a saved slot service into a `connections_put` outbox row for strata. The sealed token stays on
@@ -1417,15 +1498,10 @@ fn status_class(status: u16) -> &'static str {
     }
 }
 
-/// Probe a concrete destination URL for `service`. Applies the destination policy, pins the client,
-/// sends a GET with no redirects and the format's token header, and maps the answer to the contract's
-/// probe states. Never returns or logs the token.
-pub async fn probe(
-    _service: &str,
-    api_format: &str,
-    destination_url: &str,
-    token: Option<&str>,
-) -> ProbeOutcome {
+/// Probe a concrete destination URL for `api_format`. Applies the destination policy, pins the
+/// client, sends a GET with no redirects and the format's token header, and maps the answer to the
+/// contract's probe states. Never returns or logs the token.
+pub async fn probe(api_format: &str, destination_url: &str, token: Option<&str>) -> ProbeOutcome {
     let Some(url_string) = formats::probe_url(destination_url, api_format) else {
         // No probe path for the format is not a destination refusal: the format is not one this
         // contract can probe, so the probe makes no request and says which format it could not probe.
@@ -1441,6 +1517,15 @@ pub async fn probe(
     let (client, url, _reason) = match policy::pinned_client(&url_string, PROBE_TIMEOUT).await {
         Ok((c, u, r)) => (c, u, r),
         Err(policy::Admission::Refused(reason)) => return ProbeOutcome::refused(reason),
+        Err(policy::Admission::Unresolved) => {
+            return ProbeOutcome {
+                state: "unreachable",
+                http_status: None,
+                status_class: None,
+                latency_ms: None,
+                detail: Some("unresolved_host".into()),
+            };
+        }
         Err(policy::Admission::Unreachable) => return ProbeOutcome::unreachable(),
     };
     let req = formats::apply_auth(client.get(url), api_format, token);
@@ -1472,18 +1557,17 @@ pub async fn probe(
 }
 
 /// A quick readiness check that the pinned client can be built for a destination (used by runtime
-/// adapters): returns the pinned client, the parsed URL and the policy's allow reason.
+/// adapters): returns the pinned client and the parsed URL. A policy refusal is the typed 422
+/// `destination_not_allowed` with the reason code in the detail; an unresolvable host or an
+/// unreachable destination is 503 `unavailable`.
 pub async fn pinned_client(
     destination_url: &str,
     timeout: Duration,
 ) -> Result<(reqwest::Client, Url), ApiError> {
     match policy::pinned_client(destination_url, timeout).await {
         Ok((c, u, _)) => Ok((c, u)),
-        Err(policy::Admission::Refused(code)) => Err(ApiError::Unavailable(
-            code,
-            "the service destination is not allowed by the destination policy".into(),
-            None,
-        )),
+        Err(policy::Admission::Refused(code)) => Err(destination_refusal_error(code)),
+        Err(policy::Admission::Unresolved) => Err(unresolved_destination_error()),
         Err(policy::Admission::Unreachable) => Err(ApiError::Unavailable(
             "unavailable",
             "the service destination could not be reached".into(),
@@ -1511,30 +1595,31 @@ pub async fn probe_standard_dependency(st: &AppState, tenant: Uuid, service: &st
         "strata_ingest" => Service::Ingest,
         _ => return ProbeOutcome::unconfigured(),
     };
+    let Some(base) = strata_deployment_url(st, service) else {
+        return ProbeOutcome::unconfigured();
+    };
+    if let Err(r) = policy::check_destination_url(&base) {
+        return ProbeOutcome::refused(r.code());
+    }
     let mut tx = match crate::tenancy::begin_scoped(&st.db, tenant).await {
         Ok(t) => t,
         Err(_) => return ProbeOutcome::unreachable(),
     };
-    let plane = match crate::strata::plane_in(st, &mut tx, tenant, svc).await {
+    let binding = match crate::strata::bind_in(st, &mut tx, tenant, svc).await {
+        Ok(b) => b,
+        Err(_) => return ProbeOutcome::unreachable(),
+    };
+    drop(tx);
+    let plane = match binding.into_plane(st).await {
         Ok(p) => p,
-        Err(e) if e.code() == "unavailable" => return ProbeOutcome::unconfigured(),
         Err(_) => return ProbeOutcome::unreachable(),
     };
     let base = plane.base_url().to_string();
     let token = plane.bearer().map(str::to_string);
-    drop(tx);
-    probe(service, "native", &base, token.as_deref()).await
+    probe("native", &base, token.as_deref()).await
 }
 
 // ---- slot sync DTOs ------------------------------------------------------------------------------------------------
-
-/// Convert a service write into the strata slot kind/dialect pair used by the connections sender.
-pub fn slot_sync_for(service: &str) -> Option<(String, String)> {
-    spec(service)?
-        .slot_sync
-        .as_ref()
-        .map(|s| (s.owner.clone(), s.slot.clone()))
-}
 
 /// A small helper used by tests and validation: the canonical key hash for a registry document.
 pub fn contract_sha256(bytes: &[u8]) -> String {
@@ -1545,27 +1630,22 @@ pub fn contract_sha256(bytes: &[u8]) -> String {
 
 /// Merge a test draft over a stored registration. Omitted draft fields keep the stored value; a
 /// non-blank draft token wins without ever being persisted. Returns the effective probe fields.
-pub struct TestDraft<'a> {
-    pub service: &'a str,
-    pub spec: &'a ServiceSpec,
+pub struct TestDraft {
+    pub strata_standard_dependency: bool,
     pub destination_url: Option<String>,
-    pub provider: Option<String>,
     pub api_format: String,
-    pub model: Option<String>,
     pub token: Option<String>,
-    pub settings: Value,
     pub source: &'static str,
-    pub draft_used: bool,
 }
 
 /// Parse and merge a test body over `stored`. Validation errors are `ServiceError`s; probe policy
-/// refusals are returned by [`probe`], not here.
+/// refusals are returned by [`probe`], not here. Applies the same field length limits as a write.
 pub fn merge_test_draft(
     service: &str,
     stored: Option<&EndpointRow>,
     stored_token: Option<String>,
     body: &Value,
-) -> ServiceResult<TestDraft<'static>> {
+) -> ServiceResult<TestDraft> {
     let Some(spec) = spec(service) else {
         return Err(ServiceError::unprocessable(
             "unknown_service",
@@ -1625,15 +1705,13 @@ pub fn merge_test_draft(
             ));
         }
     }
+    // Any supplied draft field marks the probe source `draft`.
     let draft_used = draft_dest.is_some()
         || draft_provider.is_some()
         || draft_format.is_some()
         || draft_model.is_some()
         || draft_token.is_some()
         || map.get("settings").is_some_and(|v| !v.is_null());
-    // `source` is `draft` only when the probe target or credential is overridden. A draft naming
-    // only format/model/settings still probes the stored/standard-dependency URL with its token.
-    let source_draft = draft_dest.is_some() || draft_token.is_some();
 
     let destination_url = draft_dest.or_else(|| stored.and_then(|r| r.destination_url.clone()));
     let provider = draft_provider.or_else(|| stored.and_then(|r| r.provider.clone()));
@@ -1649,6 +1727,9 @@ pub fn merge_test_draft(
             }
         }
     };
+    if api_format.chars().count() > MAX_FORMAT {
+        return Err(invalid_field("api_format", "api_format is too long"));
+    }
     if !api_format.is_empty() && !spec.formats.iter().any(|x| x == &api_format) {
         return Err(ServiceError::unprocessable(
             "invalid_format",
@@ -1660,14 +1741,18 @@ pub fn merge_test_draft(
             )),
         ));
     }
-    if let Some(p) = &provider
-        && let Some(allowed) = spec.closed_field_values.get("provider")
-        && !allowed.iter().any(|a| a == p)
-    {
-        return Err(invalid_field(
-            "provider",
-            format!("allowed: {}", allowed.join(", ")),
-        ));
+    if let Some(p) = &provider {
+        if p.chars().count() > MAX_PROVIDER {
+            return Err(invalid_field("provider", "provider is too long"));
+        }
+        if let Some(allowed) = spec.closed_field_values.get("provider")
+            && !allowed.iter().any(|a| a == p)
+        {
+            return Err(invalid_field(
+                "provider",
+                format!("allowed: {}", allowed.join(", ")),
+            ));
+        }
     }
     let model = match draft_model.or_else(|| stored.and_then(|r| r.model.clone())) {
         Some(m) => Some(m),
@@ -1678,7 +1763,20 @@ pub fn merge_test_draft(
         ),
         None => None,
     };
-    let settings = match map.get("settings") {
+    if let Some(m) = &model
+        && m.chars().count() > MAX_MODEL
+    {
+        return Err(invalid_field("model", "model is too long"));
+    }
+    if let Some(u) = &destination_url
+        && u.chars().count() > MAX_URL
+    {
+        return Err(invalid_field(
+            "destination_url",
+            "destination_url is too long",
+        ));
+    }
+    let _settings = match map.get("settings") {
         None | Some(Value::Null) => stored
             .map(|r| r.settings.clone())
             .unwrap_or_else(|| json!({})),
@@ -1688,14 +1786,7 @@ pub fn merge_test_draft(
         }
     };
     let token = draft_token.or(stored_token);
-    if let Some(u) = &destination_url
-        && let Err(refusal) = policy::check_destination_url(u)
-    {
-        // Let the probe report `destination_not_allowed` (the request's probe state) rather than a
-        // validation error: the draft is not saved.
-        let _ = refusal;
-    }
-    let source = if source_draft {
+    let source = if draft_used {
         "draft"
     } else if stored.is_some() {
         "tenant"
@@ -1705,133 +1796,16 @@ pub fn merge_test_draft(
         "unconfigured"
     };
     Ok(TestDraft {
-        service: unsafe_service_ref(service),
-        spec: unsafe_spec_ref(spec),
+        strata_standard_dependency: spec.strata_standard_dependency,
         destination_url,
-        provider,
         api_format,
-        model,
         token,
-        settings,
         source,
-        draft_used,
     })
 }
 
-// The catalogue and the canonical keys live for the whole process; these helpers keep the owned
-// service key from leaking into the public signature while preserving the static contract metadata.
-fn unsafe_service_ref(s: &str) -> &'static str {
-    service_keys()
-        .find(|k| *k == s)
-        .expect("validated canonical service key")
-}
-
-fn unsafe_spec_ref(s: &'static ServiceSpec) -> &'static ServiceSpec {
-    s
-}
-
-/// Probe a stored registration without a draft override.
-pub async fn probe_stored(
-    st: &AppState,
-    tenant: Uuid,
-    service: &str,
-    row: Option<&EndpointRow>,
-) -> ServiceResult<Value> {
-    let Some(spec) = spec(service) else {
-        return Err(ServiceError::unprocessable(
-            "unknown_service",
-            format!("{service} is not a canonical service."),
-            Some((
-                "service",
-                "unknown_service",
-                format!("{service} is not canonical"),
-            )),
-        ));
-    };
-    if row.is_none() && spec.strata_standard_dependency {
-        let outcome = probe_standard_dependency(st, tenant, service).await;
-        let source = if outcome.state == "unconfigured" {
-            "unconfigured"
-        } else {
-            "standard_dependency"
-        };
-        return Ok(probe_view(
-            source,
-            service,
-            None,
-            outcome.state,
-            outcome.http_status,
-            outcome.status_class,
-            outcome.latency_ms,
-            outcome.detail.as_deref(),
-        ));
-    }
-    let Some(row) = row else {
-        let outcome = ProbeOutcome::unconfigured();
-        return Ok(probe_view(
-            "unconfigured",
-            service,
-            None,
-            outcome.state,
-            outcome.http_status,
-            outcome.status_class,
-            outcome.latency_ms,
-            outcome.detail.as_deref(),
-        ));
-    };
-    let token = open_token(st.provider_keyring.as_deref(), tenant, row)?;
-    let api_format = row
-        .api_format
-        .clone()
-        .or_else(|| spec.formats.first().cloned())
-        .unwrap_or_default();
-    let dest = match row.destination_url.as_deref() {
-        Some(d) => Some(d.to_string()),
-        None if spec.strata_standard_dependency => strata_deployment_url(st, service),
-        None => None,
-    };
-    let Some(dest) = dest else {
-        let outcome = ProbeOutcome::unconfigured();
-        return Ok(probe_view(
-            "tenant",
-            service,
-            None,
-            outcome.state,
-            outcome.http_status,
-            outcome.status_class,
-            outcome.latency_ms,
-            outcome.detail.as_deref(),
-        ));
-    };
-    // A tenant-chosen destination URL without a tenant token is unusable (the runtime refuses it
-    // too): no request is sent with a deployment/minted token.
-    if spec.strata_standard_dependency && row.destination_url.is_some() && token.is_none() {
-        let outcome = ProbeOutcome::unconfigured();
-        return Ok(probe_view(
-            "tenant",
-            service,
-            Some(dest.as_str()),
-            outcome.state,
-            outcome.http_status,
-            outcome.status_class,
-            outcome.latency_ms,
-            outcome.detail.as_deref(),
-        ));
-    }
-    let outcome = probe(service, &api_format, &dest, token.as_deref()).await;
-    Ok(probe_view(
-        "tenant",
-        service,
-        Some(dest.as_str()),
-        outcome.state,
-        outcome.http_status,
-        outcome.status_class,
-        outcome.latency_ms,
-        outcome.detail.as_deref(),
-    ))
-}
-
-/// Probe with optional draft overrides (the `POST /api/services/{service}/test` body).
+/// Probe with optional draft overrides (the `POST /api/services/{service}/test` body). A draft probe
+/// never echoes the draft destination: it reports the stored destination or null.
 pub async fn probe_with_draft(
     st: &AppState,
     tenant: Uuid,
@@ -1850,10 +1824,17 @@ pub async fn probe_with_draft(
         _ => None,
     };
     let draft = merge_test_draft(service, stored, stored_token, body)?;
-    if draft.source == "standard_dependency" {
+    // No stored row and no tenant destination/token: the probe targets the deployment standard
+    // dependency with its standard token (a draft api_format/model/settings still probes it, with
+    // `source: draft`; a draft destination or token switches to the tenant-chosen pair).
+    if draft.strata_standard_dependency
+        && stored.is_none()
+        && draft.destination_url.is_none()
+        && draft.token.is_none()
+    {
         let outcome = probe_standard_dependency(st, tenant, service).await;
-        let source = if outcome.state == "unconfigured" {
-            "unconfigured"
+        let source = if draft.source == "draft" {
+            "draft"
         } else {
             "standard_dependency"
         };
@@ -1868,12 +1849,19 @@ pub async fn probe_with_draft(
             outcome.detail.as_deref(),
         ));
     }
-    let deployment = if draft.spec.strata_standard_dependency {
+    let deployment = if draft.strata_standard_dependency {
         strata_deployment_url(st, service)
     } else {
         None
     };
     let dest_owned = draft.destination_url.clone().or(deployment);
+    // PROBE-1: a draft probe reports the stored destination (or null when there is no stored row)
+    // and never echoes the draft destination.
+    let reported: Option<String> = if draft.source == "draft" {
+        stored.and_then(|r| r.destination_url.clone())
+    } else {
+        dest_owned.clone()
+    };
     let Some(dest) = dest_owned.as_deref() else {
         let outcome = ProbeOutcome::unconfigured();
         return Ok(probe_view(
@@ -1893,7 +1881,7 @@ pub async fn probe_with_draft(
         return Ok(probe_view(
             draft.source,
             service,
-            Some(dest),
+            reported.as_deref(),
             "destination_not_allowed",
             None,
             None,
@@ -1901,15 +1889,13 @@ pub async fn probe_with_draft(
             Some(refusal.code()),
         ));
     }
-    if draft.spec.strata_standard_dependency
-        && draft.destination_url.is_some()
-        && draft.token.is_none()
+    if draft.strata_standard_dependency && draft.destination_url.is_some() && draft.token.is_none()
     {
         let outcome = ProbeOutcome::unconfigured();
         return Ok(probe_view(
             draft.source,
             service,
-            Some(dest),
+            reported.as_deref(),
             outcome.state,
             outcome.http_status,
             outcome.status_class,
@@ -1922,7 +1908,7 @@ pub async fn probe_with_draft(
         return Ok(probe_view(
             draft.source,
             service,
-            Some(dest),
+            reported.as_deref(),
             outcome.state,
             outcome.http_status,
             outcome.status_class,
@@ -1930,11 +1916,11 @@ pub async fn probe_with_draft(
             outcome.detail.as_deref(),
         ));
     }
-    let outcome = probe(service, &draft.api_format, dest, draft.token.as_deref()).await;
+    let outcome = probe(&draft.api_format, dest, draft.token.as_deref()).await;
     Ok(probe_view(
         draft.source,
         service,
-        Some(dest),
+        reported.as_deref(),
         outcome.state,
         outcome.http_status,
         outcome.status_class,
@@ -1952,7 +1938,7 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_has_the_seventeen_services_in_order() {
+    fn catalogue_has_the_eighteen_services_in_order() {
         let keys: Vec<&str> = service_keys().collect();
         assert_eq!(
             keys,
@@ -1972,6 +1958,7 @@ mod tests {
                 "unlimited_svg",
                 "jeveration",
                 "docling",
+                "media_discovery",
                 "strata_rag",
                 "strata_ingest"
             ]
@@ -2259,7 +2246,6 @@ mod tests {
     #[tokio::test]
     async fn probe_without_probe_path_is_not_a_destination_refusal() {
         let outcome = probe(
-            "llm_small",
             "format_with_no_probe_path",
             "https://93.184.216.34/v1",
             None,

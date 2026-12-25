@@ -439,20 +439,39 @@ async fn deletable(c: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<StoreRow> 
 /// the store row `FOR UPDATE` across the strata call. A source bound to the store meanwhile (`sources::validate`
 /// takes it `FOR SHARE`) or a store added below it (its FK takes `FOR KEY SHARE`) waits for the delete and then finds
 /// the store gone; one committed first is seen by the check, which refuses before strata is called. So a strata store
-/// is never deleted while a local row still binds it. Only this row is held, never the tenant.
+/// is never deleted while a local row still binds it. Only this row is held, never the tenant. The destination-policy
+/// client for a bound store is built before the transaction opens (one DNS lookup, outside any DB connection).
 async fn remove(
     Requires(t, _): Requires<role::KnowledgeManager>,
     State(st): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<StatusCode> {
+    // A short read-only transaction resolves the strata binding for a bound store; the pinned
+    // client (DNS) is then built with no transaction open.
+    let pre = {
+        let mut tx = t.begin(&st.db).await?;
+        let s = deletable(&mut tx, id).await?;
+        if s.strata().is_some() {
+            Some(strata::bind_in(&st, &mut tx, t.tenant, Service::Rag).await?)
+        } else {
+            None
+        }
+    };
+    let plane = match pre {
+        Some(binding) => Some(binding.into_plane(&st).await?.with_actor(&t.caller.sub)),
+        None => None,
+    };
     let mut tx = t.begin(&st.db).await?;
     tenancy::lock_tenant_row(&mut tx, t.tenant).await?;
     let s = deletable(&mut tx, id).await?;
     if let Some(sid) = s.strata() {
         // the store exists in strata, so strata is set up for this tenant: config only, not the provisioning gate
-        let p = strata::plane_in(&st, &mut tx, t.tenant, Service::Rag)
-            .await?
-            .with_actor(&t.caller.sub);
+        let Some(p) = plane else {
+            return Err(ApiError::Conflict(
+                "store_changed",
+                "The knowledge store changed while it was being deleted; try again.".into(),
+            ));
+        };
         match rag::delete_store(&st.http, &p, sid, false).await {
             Ok(()) => {}
             Err(e) if e.code() == "has_children" => return Err(store_not_empty(&s.key)),
@@ -604,10 +623,9 @@ async fn document_detail(
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<Json<rag::DocumentDetail>> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
-        .await?
-        .with_actor(&t.caller.sub);
+    let b = strata::bind_gate(&st, &mut tx, t.tenant, Service::Rag).await?;
     tx.commit().await?;
+    let p = b.into_plane(&st).await?.with_actor(&t.caller.sub);
     match rag::document_detail(&st.http, &p, id).await {
         Ok(detail) => Ok(Json(detail)),
         Err(e) if e.status_and_code() == (StatusCode::NOT_FOUND, "not_found") => {
@@ -641,10 +659,9 @@ async fn documents(
             .await?
             .into_iter()
             .collect();
-    let p = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
-        .await?
-        .with_actor(&t.caller.sub);
+    let b = strata::bind_gate(&st, &mut tx, t.tenant, Service::Rag).await?;
     tx.commit().await?;
+    let p = b.into_plane(&st).await?.with_actor(&t.caller.sub);
     let dq = DocumentsQuery {
         limit: Some(PAGE),
         cursor: q.before.filter(|b| !b.is_empty()),
@@ -667,10 +684,9 @@ async fn delete_document(
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
-        .await?
-        .with_actor(&t.caller.sub);
+    let b = strata::bind_gate(&st, &mut tx, t.tenant, Service::Rag).await?;
     tx.commit().await?;
+    let p = b.into_plane(&st).await?.with_actor(&t.caller.sub);
     match rag::delete_document(&st.http, &p, id).await {
         Ok(()) => {}
         Err(e) if e.status_and_code() == (StatusCode::NOT_FOUND, "not_found") => {
@@ -826,9 +842,7 @@ async fn query(
     ApiJson(input): ApiJson<QueryInput>,
 ) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
-        .await?
-        .with_actor(&t.caller.sub);
+    let b = strata::bind_gate(&st, &mut tx, t.tenant, Service::Rag).await?;
     if !input.query.chars().any(char::is_alphanumeric) {
         return Err(ApiError::Unprocessable(
             "empty_query",
@@ -837,6 +851,7 @@ async fn query(
     }
     let all = stores::all(&mut tx).await?;
     tx.commit().await?;
+    let p = b.into_plane(&st).await?.with_actor(&t.caller.sub);
     match (&input.job, &input.stage, &input.kind) {
         (_, None, None) => {}
         (Some(job), Some(stage), Some(kind)) => {
@@ -1021,10 +1036,14 @@ async fn binding(slot: &str, rows: &[crate::services::EndpointRow], remote: &Val
 async fn models(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
     let rows = crate::services::rows(&mut tx, t.tenant).await?;
-    let plane = strata::gate(&st, &mut tx, t.tenant, Service::Rag)
+    let bound = strata::bind_gate(&st, &mut tx, t.tenant, Service::Rag)
         .await
         .ok();
     tx.commit().await?;
+    let plane = match bound {
+        Some(b) => b.into_plane(&st).await.ok(),
+        None => None,
+    };
     // strata's view of the tenant's providers (`dims`); best effort, never a 5xx for the card
     let remote = match &plane {
         Some(p) => rag::providers_get(&st.http, p).await.unwrap_or(Value::Null),
@@ -1199,7 +1218,7 @@ async fn upload(
     form: Result<Multipart, MultipartRejection>,
 ) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(&st, &mut tx, t.tenant, Service::Ingest).await?;
+    let b = strata::bind_gate(&st, &mut tx, t.tenant, Service::Ingest).await?;
     let s = stores::by_id(&mut tx, id, false)
         .await?
         .ok_or_else(stores::store_not_found)?;
@@ -1227,6 +1246,7 @@ async fn upload(
             .fetch_optional(&mut *tx)
             .await?;
     tx.commit().await?;
+    let p = b.into_plane(&st).await?;
     let form = form.map_err(|_| {
         ApiError::BadRequest(
             "invalid_body",

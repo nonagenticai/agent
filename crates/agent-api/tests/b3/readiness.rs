@@ -79,12 +79,15 @@ impl W {
     async fn assess(&self, area: AreaKey, of: ReadOf, slots: &[&str]) -> Assessment {
         let st = &self.e.state;
         let jr = self.f.job_ref();
+        let slot_blocks = agent_api::services::load_slot_blocks(&st.db, self.f.tenant)
+            .await
+            .unwrap();
         let mut tx = self.f.job.begin(&st.db).await.unwrap();
         let mut checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, of)
             .await
             .unwrap();
         checked.requires = requires(slots);
-        let cx = checked.cx(&st.design, st.compiler.as_ref());
+        let cx = checked.cx_with_slot_blocks(&st.design, st.compiler.as_ref(), Some(&slot_blocks));
         let a = match area {
             AreaKey::Providers => ProvidersReadiness.assess(&mut tx, &cx).await,
             _ => KnowledgeReadiness.assess(&mut tx, &cx).await,
@@ -98,12 +101,15 @@ impl W {
     async fn engine(&self, of: ReadOf, slots: &[&str]) -> Assessed {
         let st = &self.e.state;
         let jr = self.f.job_ref();
+        let slot_blocks = agent_api::services::load_slot_blocks(&st.db, self.f.tenant)
+            .await
+            .unwrap();
         let mut tx = self.f.job.begin(&st.db).await.unwrap();
         let mut checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, of)
             .await
             .unwrap();
         checked.requires = requires(slots);
-        let cx = checked.cx(&st.design, st.compiler.as_ref());
+        let cx = checked.cx_with_slot_blocks(&st.design, st.compiler.as_ref(), Some(&slot_blocks));
         let a = st.readiness.assess(&mut tx, &cx).await.unwrap();
         tx.commit().await.unwrap();
         a
@@ -113,12 +119,15 @@ impl W {
     async fn gate(&self, of: ReadOf, slots: &[&str]) -> Result<(), (StatusCode, &'static str)> {
         let st = &self.e.state;
         let jr = self.f.job_ref();
+        let slot_blocks = agent_api::services::load_slot_blocks(&st.db, self.f.tenant)
+            .await
+            .unwrap();
         let mut tx = self.f.job.begin(&st.db).await.unwrap();
         let mut checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, of)
             .await
             .unwrap();
         checked.requires = requires(slots);
-        let cx = checked.cx(&st.design, st.compiler.as_ref());
+        let cx = checked.cx_with_slot_blocks(&st.design, st.compiler.as_ref(), Some(&slot_blocks));
         let out = st.readiness.gate(&mut tx, &cx, None).await;
         tx.rollback().await.unwrap();
         out.map_err(|e| e.status_and_code())

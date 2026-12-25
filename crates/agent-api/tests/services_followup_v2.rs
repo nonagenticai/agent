@@ -129,15 +129,15 @@ async fn contract_files_match_the_new_catalogue_pin() {
     h.update(&bytes);
     assert_eq!(
         hex::encode(h.finalize()),
-        "55917435d05f837bea30ecc2d882777dba11350bf2733b7aaddc6b71e1575d61"
+        "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
     );
     assert_eq!(
         services::contract_sha256(bytes.as_slice()),
-        "55917435d05f837bea30ecc2d882777dba11350bf2733b7aaddc6b71e1575d61"
+        "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
     );
     let contract = std::fs::read_to_string(dir.join("contract.md")).expect("contract.md");
     assert!(
-        contract.contains("55917435d05f837bea30ecc2d882777dba11350bf2733b7aaddc6b71e1575d61"),
+        contract.contains("2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"),
         "contract.md pins the new catalogue"
     );
     let policy_bytes =
@@ -146,7 +146,11 @@ async fn contract_files_match_the_new_catalogue_pin() {
     h.update(&policy_bytes);
     assert_eq!(
         hex::encode(h.finalize()),
-        "bf1d9082552955492bfe56c9337a523827de2ac1bf3d7702491f6e7170f729b4"
+        "dbc6f095fb67fb3c70e08a050d7e4c97c9e8642db2d876ebc7ccc4ffcaa14f0f"
+    );
+    assert!(
+        contract.contains("dbc6f095fb67fb3c70e08a050d7e4c97c9e8642db2d876ebc7ccc4ffcaa14f0f"),
+        "contract.md pins the new destination policy"
     );
 }
 
@@ -375,6 +379,8 @@ async fn draft_probe_uses_standard_dependency_token() {
     let admin = common::person(ADMIN, &[]);
     common::services::allow_loopback_url(&fake.rag_url);
 
+    // No stored row and no draft destination/token: the probe targets the deployment standard
+    // dependency with its standard token. A draft api_format marks the source `draft` (PROBE-2).
     let (s, b) = call(
         &e,
         "POST",
@@ -384,7 +390,7 @@ async fn draft_probe_uses_standard_dependency_token() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["source"], "standard_dependency", "{b}");
+    assert_eq!(b["source"], "draft", "{b}");
     assert_eq!(b["state"], "reachable", "{b}");
     let token = common::strata_fake::rag_token(tenant);
     let reqs = fake.rag_requests();
@@ -398,8 +404,9 @@ async fn draft_probe_uses_standard_dependency_token() {
         "the probe carries the standard-dependency token"
     );
 
-    // A stored tenant override with no draft destination/token keeps `source: tenant` and probes the
-    // stored tenant URL with its own token.
+    // A stored tenant override probed with no draft field keeps `source: tenant` and probes the
+    // stored tenant URL with its own token; a draft field marks `source: draft` but still targets the
+    // stored row.
     let (s, b) = call(
         &e,
         "PUT",
@@ -416,11 +423,22 @@ async fn draft_probe_uses_standard_dependency_token() {
         "POST",
         "/api/services/strata_rag/test",
         &admin,
-        json!({"api_format": "native"}),
+        json!({}),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["state"], "reachable", "{b}");
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/strata_rag/test",
+        &admin,
+        json!({"api_format": "native"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "draft", "{b}");
     assert_eq!(b["state"], "reachable", "{b}");
     let reqs = fake.rag_requests();
     let health = reqs[before..]

@@ -48,10 +48,12 @@ async fn overview(Member(t): Member, State(st): State<AppState>) -> ApiResult<Js
 async fn home_page(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let lifespan = i64::try_from(st.identity.cfg.invite_email_lifespan_seconds).unwrap_or(i64::MAX);
     let on_bus = agent_status::bus_up(&st).await;
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, t.tenant).await?;
     let mut tx = t.begin(&st.db).await?;
     let r = row(&mut tx, &t).await?;
-    let attention = home::attention(&mut tx, &st, &r, lifespan).await?;
-    let pulses = home::pulses(&mut tx, &st, on_bus).await?;
+    let attention = home::attention(&mut tx, &st, &r, lifespan, &slot_blocks).await?;
+    let pulses = home::pulses(&mut tx, &st, on_bus, &slot_blocks).await?;
     let activity = home::activity(&mut tx, &r, 7).await?;
     tx.commit().await?;
     Ok(Json(json!({

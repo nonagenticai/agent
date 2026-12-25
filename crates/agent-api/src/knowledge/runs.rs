@@ -521,9 +521,9 @@ pub async fn start(st: &AppState, ctx: &JobCtx, id: Uuid, req: StartReq) -> ApiR
     };
     let p = {
         let mut tx = ctx.begin(&st.db).await?;
-        let p = strata::gate(st, &mut tx, tenant, Service::Ingest).await?;
+        let b = strata::bind_gate(st, &mut tx, tenant, Service::Ingest).await?;
         tx.commit().await?;
-        p
+        b.into_plane(st).await?
     };
     let Some(store) = src.strata() else {
         return Err(ApiError::Conflict(

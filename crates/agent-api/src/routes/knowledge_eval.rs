@@ -124,11 +124,9 @@ fn not_an_object() -> ApiError {
 /// The rag plane for `t` (the data-plane gate; nothing stays locked) acting as the caller.
 async fn rag_plane<'a>(st: &'a AppState, t: &TenantCtx) -> ApiResult<Plane<'a>> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(st, &mut tx, t.tenant, Service::Rag)
-        .await?
-        .with_actor(&t.caller.sub);
+    let b = strata::bind_gate(st, &mut tx, t.tenant, Service::Rag).await?;
     tx.commit().await?;
-    Ok(p)
+    Ok(b.into_plane(st).await?.with_actor(&t.caller.sub))
 }
 
 /// One `store_generation` row as [`agent_ids`] reads it: `(root store, strata root, members)`.
@@ -140,15 +138,14 @@ type PlaneTree<'a> = (Plane<'a>, Vec<StoreRow>, HashMap<Uuid, Uuid>);
 /// transaction.
 async fn rag_plane_and_tree<'a>(st: &'a AppState, t: &TenantCtx) -> ApiResult<PlaneTree<'a>> {
     let mut tx = t.begin(&st.db).await?;
-    let p = strata::gate(st, &mut tx, t.tenant, Service::Rag)
-        .await?
-        .with_actor(&t.caller.sub);
+    let b = strata::bind_gate(st, &mut tx, t.tenant, Service::Rag).await?;
     let all = stores::all(&mut tx).await?;
     let gens: Vec<GenIds> =
         sqlx::query_as("SELECT store_id, strata_store_id, members FROM store_generation")
             .fetch_all(&mut *tx)
             .await?;
     tx.commit().await?;
+    let p = b.into_plane(st).await?.with_actor(&t.caller.sub);
     let ids = agent_ids(&all, &gens);
     Ok((p, all, ids))
 }

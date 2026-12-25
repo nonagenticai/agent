@@ -360,9 +360,9 @@ async fn owner_plane(st: &AppState) -> Option<Plane<'_>> {
     let owner = st.cfg.platform_tenant_id?;
     let res: ApiResult<Plane<'_>> = async {
         let mut tx = begin_scoped(&st.db, owner).await?;
-        let p = strata::gate(st, &mut tx, owner, Service::Rag).await?;
+        let b = strata::bind_gate(st, &mut tx, owner, Service::Rag).await?;
         tx.commit().await?;
-        Ok(p)
+        b.into_plane(st).await
     }
     .await;
     match res {
@@ -389,9 +389,10 @@ pub async fn refresh_pins(st: &AppState, tenant: Uuid, pins: &[String]) -> ApiRe
     }
     let all: Vec<String> = wanted.iter().map(PackPin::pin).collect();
     let mut tx = begin_scoped(&st.db, tenant).await?;
-    let p = strata::gate(st, &mut tx, tenant, Service::Rag).await?;
+    let b = strata::bind_gate(st, &mut tx, tenant, Service::Rag).await?;
     let cached = leaf_pins(&mut tx, &all).await?;
     tx.commit().await?;
+    let p = b.into_plane(st).await?;
     let listing = rag::platform_packs(&st.http, &p).await?;
     let exclusions = rag::exclusions(&st.http, &p).await?;
     let owner = match owner_plane(st).await {

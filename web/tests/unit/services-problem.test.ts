@@ -44,4 +44,41 @@ describe('services RFC 9457 problem details', () => {
 		expect(e.details.errors).toEqual(body.errors);
 		expect(errorText(e)).toContain('token: token_required');
 	});
+
+	// @verify=TSA3.3.1 (web side): instance and request_id are optional RFC 9457 members parsed into details.
+	it('carries optional instance and request_id into the parsed problem details', async () => {
+		const withIds = {
+			...body,
+			type: 'not_found',
+			status: 404,
+			detail: 'Route not found.',
+			instance: '/api/services/llm_medium/unknown',
+			request_id: 'req-7f3a',
+		};
+		const fetchImpl = (async () =>
+			new Response(JSON.stringify(withIds), {
+				status: 404,
+				headers: { 'content-type': 'application/problem+json' },
+			})) as unknown as typeof fetch;
+		const api = httpServices(
+			makeRequest({
+				activeTenant: () => '00000000-0000-7000-8000-000000000001',
+				surface: () => 'admin',
+				token: async () => 'test-token',
+				fetchImpl,
+			}),
+		);
+		let error: unknown;
+		try {
+			await api.serviceGet('llm_medium');
+		} catch (e) {
+			error = e;
+		}
+		expect(error).toBeInstanceOf(ApiError);
+		const e = error as ApiError;
+		expect(e.status).toBe(404);
+		expect(e.code).toBe('not_found');
+		expect(e.details.instance).toBe('/api/services/llm_medium/unknown');
+		expect(e.details.request_id).toBe('req-7f3a');
+	});
 });

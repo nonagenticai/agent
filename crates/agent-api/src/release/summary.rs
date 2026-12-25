@@ -597,6 +597,18 @@ pub async fn status_with_draft(
     contributors: &Readiness,
     job: &JobRef,
 ) -> ApiResult<(Value, Option<Compiled>)> {
+    status_with_draft_with_blocks(c, reg, compiler, contributors, job, None).await
+}
+
+/// [`status_with_draft`] with the slot-sync block reasons precomputed outside the transaction.
+pub async fn status_with_draft_with_blocks(
+    c: &mut PgConnection,
+    reg: &Registry,
+    compiler: &dyn TemplateCompiler,
+    contributors: &Readiness,
+    job: &JobRef,
+    slot_blocks: Option<&crate::services::SlotBlocks>,
+) -> ApiResult<(Value, Option<Compiled>)> {
     let list = releases(&mut *c, job).await?;
     let current = list.iter().find(|r| r.state == "current");
     let waiting = list.iter().find(|r| r.state == "approved");
@@ -622,7 +634,7 @@ pub async fn status_with_draft(
     let missing = match waiting {
         Some(w) => {
             let checked = readiness::checked_release(&mut *c, job, &w.release_id).await?;
-            let cx = checked.cx(reg, compiler);
+            let cx = checked.cx_with_slot_blocks(reg, compiler, slot_blocks);
             contributors.blocking(&mut *c, &cx).await?
         }
         None => Vec::new(),

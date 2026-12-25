@@ -41,9 +41,11 @@ async fn apply_release(
     ApiPath((_job, id)): ApiPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let jr = job_ref(&j);
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &jr).await?;
-    let done = apply::apply(&mut tx, &st, &j, &id).await?;
+    let done = apply::apply(&mut tx, &st, &j, &id, &slot_blocks).await?;
     let v = apply::result(&mut tx, &jr, &done).await?;
     tx.commit().await?;
     Ok(Json(v))
@@ -55,9 +57,11 @@ async fn rollback_preview(
     ApiPath((_job, id)): ApiPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let jr = job_ref(&j);
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &jr).await?;
-    let v = apply::rollback_preview(&mut tx, &st, &jr, &id).await?;
+    let v = apply::rollback_preview(&mut tx, &st, &jr, &id, &slot_blocks).await?;
     tx.commit().await?;
     Ok(Json(v))
 }
