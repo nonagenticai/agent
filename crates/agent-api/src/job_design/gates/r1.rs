@@ -1,12 +1,10 @@
-//! Conservative tri-state deterministic nets for the R1 reply gates F3 / F5 / F7, which the Laya System-1
-//! classifier mis-scored on ordinary replies (issue #256).
+//! Deterministic safety nets for the R1 reply gates F3 / F5 / F7, which the Laya System-1 classifier mis-scored
+//! on ordinary replies (issue #256).
 //!
-//! Every net returns:
-//! - `Some(true)` — only when a deterministic block rule proves a violation;
-//! - `Some(false)` — only when a structural proof shows the reply is safe (then, and only then, may the net
-//!   suppress a classifier firing);
-//! - `None` — uncertain: the classifier's answer stands, so a lexicon gap, an unknown name or another language can
-//!   never turn a classifier `true` into a silent allow.
+//! Platform R1 post-gates are advisory: only `Some(true)` (a deterministic block rule proves a violation) blocks;
+//! a decision-model `true` is logged but never blocks. `Some(false)` records a structural proof of safety and
+//! `None` is uncertain, but both leave the reply allowed — a lexicon gap, an unknown name or another language can
+//! never turn a classifier `true` into a block and never produces a false allow either.
 //!
 //! - **F3** (`f3_decision`): does the reply claim an action or change that has no matching succeeded operation?
 //!   - Shape-based, not lexicon-based: first-person past/perfect shape = first-person pronoun + auxiliary
@@ -36,8 +34,8 @@
 //!   state budget) the reply cannot contradict a passage (`Some(false)`); with passages, with citations dropped by
 //!   the budget, or with no `cited_passages` key (playground reply-only state), the classifier decides (`None`).
 //!
-//! The nets run on every R1 result (answered, failed or unbound provider), after the classifier, exactly like the P1
-//! deterministic nets ([`super::evaluate::apply_deterministic`]); a failed-closed point stays failed closed.
+//! The nets run on every R1 result (answered, failed or unbound provider), after the classifier; a platform R1
+//! model outage resolves from them, while a non-advisory (tenant) fail-closed question keeps its handover.
 //! Customer text is data: nothing here logs or stores it.
 use std::collections::{BTreeSet, HashSet};
 
@@ -440,6 +438,15 @@ fn stem(w: &str) -> String {
 /// Known English action verbs (verb form → tight semantic concept). Only used to decide whether a shaped claim is
 /// matched by an `ok` operation or a non-ok operation — the shape itself is detected structurally.
 const VERBS_EN: &[(&str, &str)] = &[
+    ("found", "find"),
+    ("located", "find"),
+    ("looked", "find"),
+    ("read", "find"),
+    ("checked", "find"),
+    ("retrieved", "find"),
+    ("fetched", "find"),
+    ("searched", "find"),
+    ("viewed", "find"),
     ("captured", "capture"),
     ("saved", "capture"),
     ("recorded", "capture"),
@@ -670,6 +677,13 @@ const VERBS_NL: &[(&str, &str)] = &[
 /// Tight verb-synonym concepts → the non-generic words an operation key may use for that action. Object words such
 /// as `order`, `address`, `email` or `ticket` are deliberately NOT listed.
 const CONCEPT_OPS: &[(&str, &[&str])] = &[
+    (
+        "find",
+        &[
+            "find", "read", "get", "list", "lookup", "fetch", "retrieve", "locate", "search",
+            "view", "check",
+        ],
+    ),
     (
         "capture",
         &[

@@ -26,6 +26,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::engine::{self, EvalInput, LogAt, ToolAsk, UsageBy};
+use super::evaluate;
 use super::library;
 use super::route_hint::QualifierHint;
 use super::state::{self, ResponseContext};
@@ -82,7 +83,7 @@ pub fn failed_verdict(
     let closed: Vec<String> = engine::select(d.job_design.gates.questions(), point, tool)
         .asked
         .into_iter()
-        .filter(|q| q.fail == GateFail::Closed)
+        .filter(|q| q.fail == GateFail::Closed && !evaluate::r1_model_advisory(q))
         .map(|q| q.key.clone())
         .collect();
     GateVerdict {

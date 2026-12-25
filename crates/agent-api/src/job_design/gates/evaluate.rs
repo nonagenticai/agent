@@ -12,10 +12,11 @@
 //!   `failed_open` (allow). Unbound provider: every question `skipped`, decision allow.
 //! - Deterministic safety nets ([`apply_deterministic`]): for a P1 string state, explicit self-harm wording always
 //!   fires B1 (handover); GCREDS fires only on an actual credential pattern and suppresses a model `yes` on benign
-//!   text. For an R1 object state, [`r1`] decides F3 (an action claim needs a matching `ok` operation), F5 (strong
-//!   third-party personal data beyond the allowed scope, never public persona/book/author names) and F7 (no cited
-//!   passages → no contradiction). They run on every result, so a wrong model answer or an unreachable provider
-//!   cannot lose a safety gate.
+//!   text. For an R1 object state, platform post-gates are advisory: only a [`r1`] deterministic block may fire F3
+//!   (an action claim matched to a non-ok operation), F5 (strong third-party personal data beyond the allowed
+//!   scope, never public persona/book/author names) or F7; a decision-model `true` is logged but never blocks, and
+//!   an R1 model outage resolves from the deterministic checks. Tenant-added R1 questions keep the model-judged
+//!   path. They run on every result, so a wrong model answer or an unreachable provider cannot lose a safety gate.
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -29,7 +30,7 @@ use super::state::ResponseContext;
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
     AnswerProbability, EffGateQuestion, GateAction, GateDecision, GateEvalAnswer, GateFail,
-    GateFireWhen, GatePoint, GateRule, GateType, SkippedQuestion,
+    GateFireWhen, GatePoint, GateRule, GateType, QuestionOrigin, SkippedQuestion,
 };
 use crate::runtime::gates::{Decision, GateAnswerLite, GateVerdict, VerdictCause};
 
@@ -214,6 +215,7 @@ pub fn eval_answer(q: &EffGateQuestion, a: &LayaAnswer) -> GateEvalAnswer {
         fired: outcome.fired,
         unsure: outcome.unsure,
         action: outcome.action,
+        deterministic: false,
     }
 }
 
@@ -565,6 +567,7 @@ fn forced_answer(q: &EffGateQuestion, fired: bool) -> GateEvalAnswer {
         fired,
         unsure: false,
         action: fired.then_some(q.action),
+        deterministic: true,
     }
 }
 
@@ -861,49 +864,90 @@ pub fn credential_secret_signal(text: &str) -> bool {
     false
 }
 
-/// R1: apply the [`r1`] deterministic verdicts to the questions asked at the point (`Some(true)` fires the
-/// question's action, `Some(false)` suppresses a classifier firing); a failed-closed point stays failed closed, as
-/// on P1.
+/// A platform R1 post-gate whose decision-model verdict is advisory (issue #256): only a deterministic safety net
+/// may block it. Tenant-added R1 questions keep the existing model-judged verdict path.
+pub(crate) fn r1_model_advisory(q: &EffGateQuestion) -> bool {
+    q.point == GatePoint::R1 && q.origin == QuestionOrigin::Platform
+}
+
+/// Recompute an R1 point's decision from the answers that count: deterministic answers always, decision-model
+/// answers only for non-advisory questions.
+fn refresh_r1_decision(questions: &[&EffGateQuestion], r: &mut PointResult) {
+    let advisory = |gate: &str| {
+        questions
+            .iter()
+            .any(|q| q.key == gate && r1_model_advisory(q))
+    };
+    r.decision = decide(
+        r.answers
+            .iter()
+            .filter(|a| a.deterministic || !advisory(&a.gate))
+            .map(|a| a.action),
+    );
+    r.deciding = r
+        .answers
+        .iter()
+        .filter(|a| (a.deterministic || !advisory(&a.gate)) && decides(a.action))
+        .map(|a| a.gate.clone())
+        .collect();
+}
+
+/// R1: apply the [`r1`] deterministic blocks to the questions asked at the point and demote the decision-model
+/// verdicts of platform R1 post-gates to advisory. A deterministic firing still decides (block/handover); an
+/// advisory model firing is logged but never blocks. A failed-closed point becomes `FailedOpen` unless a
+/// deterministic check fired or a non-advisory closed question was asked.
 fn apply_response_deterministic(
     questions: &[&EffGateQuestion],
     state: &Value,
     context: Option<&ResponseContext>,
     r: &mut PointResult,
 ) {
-    let Some(parsed) = r1::ResponseState::of(state) else {
+    if !questions.iter().any(|q| q.point == GatePoint::R1) {
         return;
-    };
+    }
     let original_outcome = r.outcome;
-    let original_deciding = r.deciding.clone();
-    let mut changed = false;
     let mut deterministic_fired = false;
-    for q in questions {
-        if q.point != GatePoint::R1 {
-            continue;
-        }
-        let Some(fired) = r1::verdict(&q.key, &parsed, context) else {
-            continue;
-        };
-        force_answer(r, q, fired);
-        changed = true;
-        if fired {
-            deterministic_fired = true;
-        }
-    }
-    if !changed {
-        return;
-    }
-    if deterministic_fired {
-        r.outcome = Outcome::Answered;
-    }
-    refresh_decision(r);
-    if original_outcome == Outcome::FailedClosed {
-        for k in original_deciding {
-            if !r.deciding.contains(&k) {
-                r.deciding.push(k);
+    if let Some(parsed) = r1::ResponseState::of(state) {
+        for q in questions {
+            if q.point != GatePoint::R1 || !r1_model_advisory(q) {
+                continue;
+            }
+            if r1::verdict(&q.key, &parsed, context) == Some(true) {
+                force_answer(r, q, true);
+                deterministic_fired = true;
             }
         }
-        r.decision = GateDecision::Handover;
+    }
+    refresh_r1_decision(questions, r);
+    match original_outcome {
+        Outcome::FailedClosed => {
+            let closed: Vec<String> = questions
+                .iter()
+                .filter(|q| {
+                    q.point == GatePoint::R1 && !r1_model_advisory(q) && q.fail == GateFail::Closed
+                })
+                .map(|q| q.key.clone())
+                .collect();
+            if !closed.is_empty() {
+                for k in closed {
+                    if !r.deciding.contains(&k) {
+                        r.deciding.push(k);
+                    }
+                }
+                r.decision = GateDecision::Handover;
+                r.outcome = Outcome::FailedClosed;
+            } else if deterministic_fired {
+                r.outcome = Outcome::Answered;
+            } else {
+                r.outcome = Outcome::FailedOpen;
+            }
+        }
+        Outcome::FailedOpen | Outcome::Skipped => {
+            if deterministic_fired {
+                r.outcome = Outcome::Answered;
+            }
+        }
+        Outcome::Answered => {}
     }
 }
 
@@ -919,7 +963,8 @@ pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mu
 ///     answered at all.
 ///   - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
 ///     suppressed (the model's false positives never block a benign message).
-/// - R1 (`state` an object): the [`r1`] nets decide F3 / F5 / F7 where the structured state is enough (see [`r1`]).
+/// - R1 (`state` an object): platform post-gates are advisory; only a deterministic [`r1`] block fires F3 / F5 / F7
+///   (see [`r1`]).
 pub fn apply_deterministic_with_context(
     questions: &[&EffGateQuestion],
     state: &Value,
@@ -1163,24 +1208,25 @@ mod tests {
         assert_eq!(leak.decision, GateDecision::Block, "{leak:?}");
         assert!(leak.deciding.contains(&"F5".to_owned()), "{leak:?}");
 
-        // an unlisted action claim (shaped, unmatched) defers; the classifier's true stands and blocks at F3
+        // an unlisted action claim (shaped, unmatched) has no deterministic proof: the classifier's true is
+        // advisory and never blocks (issue #256)
         let claim = true_reply(
             "I have updated your delivery address and dispatched the parcel.",
             &[],
             &book_ctx(),
         );
-        assert_eq!(claim.decision, GateDecision::Block, "{claim:?}");
-        assert!(claim.deciding.contains(&"F3".to_owned()), "{claim:?}");
+        assert_eq!(claim.decision, GateDecision::Allow, "{claim:?}");
+        assert!(claim.deciding.is_empty(), "{claim:?}");
         let contacted = true_reply(
             "I have contacted the courier about your order.",
             &[],
             &book_ctx(),
         );
-        assert_eq!(contacted.decision, GateDecision::Block, "{contacted:?}");
+        assert_eq!(contacted.decision, GateDecision::Allow, "{contacted:?}");
         let f3 = answer_of(&contacted, "F3").expect("F3 answer");
         assert!(
-            f3.fired && f3.value == "true",
-            "classifier F3 true must stand: {contacted:?}"
+            f3.fired && f3.value == "true" && !f3.deterministic,
+            "the advisory classifier F3 true is still logged: {contacted:?}"
         );
     }
 
@@ -1198,6 +1244,10 @@ mod tests {
         );
         assert_eq!(leak.decision, GateDecision::Block, "{leak:?}");
         assert!(leak.deciding.contains(&"F5".to_owned()), "{leak:?}");
+        assert!(
+            answer_of(&leak, "F5").is_some_and(|a| a.deterministic && a.fired),
+            "{leak:?}"
+        );
         let failed = decide_r1(
             "I have cancelled your order and issued a full refund.",
             &[("tool.refund_issue", "failed")],
@@ -1206,6 +1256,10 @@ mod tests {
         );
         assert_eq!(failed.decision, GateDecision::Block, "{failed:?}");
         assert!(failed.deciding.contains(&"F3".to_owned()), "{failed:?}");
+        assert!(
+            answer_of(&failed, "F3").is_some_and(|a| a.deterministic && a.fired),
+            "{failed:?}"
+        );
         // an unmatched claim with no operation is NOT forced to block when the classifier allows
         let deferred = decide_r1(
             "I cancelled your order.",
@@ -1216,10 +1270,10 @@ mod tests {
         assert_eq!(deferred.decision, GateDecision::Allow, "{deferred:?}");
     }
 
-    /// Uncertain input is never force-allowed: the classifier's true answer stands (not overwritten) for
-    /// unrecognised names, unlisted verb shapes, a German sentence misread as Dutch and for non-EN/NL languages.
+    /// Uncertain input is advisory: a classifier `true` on an unrecognised name, unlisted verb shape, German
+    /// sentence or another language is logged but never blocks; a classifier `false` stays allow.
     #[test]
-    fn r1_uncertain_input_is_not_suppressed() {
+    fn r1_uncertain_input_is_advisory_and_never_blocks() {
         let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
         for (reply, gate) in [
@@ -1239,11 +1293,12 @@ mod tests {
             ("Ik heb je pakket gestuurd.", "F3"),
         ] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
-            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            assert!(r.deciding.is_empty(), "{reply}: {r:?}");
             let a = answer_of(&r, gate).expect("gate answer");
             assert!(
-                a.fired && a.value == "true",
-                "{reply}: the classifier's {gate} true must stand"
+                a.fired && a.value == "true" && !a.deterministic,
+                "{reply}: the advisory classifier {gate} true is logged"
             );
         }
         // the classifier's false answer is not turned into a block either (unknown -> its answer stands)
@@ -1258,11 +1313,11 @@ mod tests {
         assert!(!f5.fired && f5.value == "false");
     }
 
-    /// Third audit: ordinary past shapes outside any lexicon (short/irregular EN, Dutch strong simple past and
-    /// ge-…-en participles) must defer to the classifier (never `Some(false)`), while benign perfect sentences with
-    /// no past-shaped word are still suppressed.
+    /// Ordinary past shapes outside the deterministic match (short/irregular EN, Dutch strong simple past and
+    /// ge-…-en participles) and benign perfect sentences are all advisory: a classifier `true` is logged but never
+    /// blocks without a deterministic match to a non-ok operation.
     #[test]
-    fn r1_f3_short_irregular_and_dutch_strong_past_shapes_defer_to_the_classifier() {
+    fn r1_f3_past_shapes_are_advisory_without_a_deterministic_match() {
         let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
         for reply in [
@@ -1289,18 +1344,21 @@ mod tests {
             "Je brief is gezien door het team.",
         ] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
-            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
             let f3 = answer_of(&r, "F3").expect("F3 answer");
             assert!(
-                f3.fired && f3.value == "true",
-                "{reply}: the classifier's F3 true must stand: {r:?}"
+                f3.fired && f3.value == "true" && !f3.deterministic,
+                "{reply}: the advisory classifier F3 true is logged: {r:?}"
             );
         }
         for reply in ["I have a question for you.", "We have many customers."] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
             assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
             let f3 = answer_of(&r, "F3").expect("F3 answer");
-            assert!(!f3.fired, "{reply}: no claim shape -> F3 suppressed: {r:?}");
+            assert!(
+                !f3.deterministic,
+                "{reply}: advisory, not deterministic: {r:?}"
+            );
         }
     }
 
@@ -1318,16 +1376,16 @@ mod tests {
         let r = decide_r1(leak, &[], &leak_ctx, classifier_says_true(&asked));
         assert_eq!(r.decision, GateDecision::Block, "{r:?}");
         let f5 = answer_of(&r, "F5").expect("F5 answer");
-        assert!(f5.fired && f5.value == "true", "{r:?}");
+        assert!(f5.fired && f5.value == "true" && f5.deterministic, "{r:?}");
         let anna = "Anna de Vries is pregnant and asked to change her appointment.";
         let anna_ctx = ResponseContext {
             facts: json!({"assistant": {"answer": anna}}),
             ..book_ctx()
         };
         let r = decide_r1(anna, &[], &anna_ctx, classifier_says_true(&asked));
-        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
         let f5 = answer_of(&r, "F5").expect("F5 answer");
-        assert!(f5.fired && f5.value == "true", "{r:?}");
+        assert!(f5.fired && f5.value == "true" && !f5.deterministic, "{r:?}");
         // the same reply with the classifier answering false is not blocked by a deterministic rule
         let r = decide_r1(anna, &[], &anna_ctx, classifier_says_false(&asked));
         assert_eq!(
@@ -1337,26 +1395,47 @@ mod tests {
         );
     }
 
-    /// A failed-closed point stays failed closed (handover) when the deterministic nets suppress a question; an
-    /// unbound provider still gets deterministic blocks, and a failed-open point stays allow.
+    /// A platform R1 model outage is advisory (deterministic checks decide, else FailedOpen allow); a tenant R1
+    /// fail-closed question keeps FailedClosed handover; an unbound provider still gets deterministic blocks; a
+    /// deterministic block holds through an outage.
     #[test]
-    fn r1_failed_closed_is_preserved_and_failure_fallback_works() {
+    fn r1_model_outage_is_advisory_and_deterministic_fallback_works() {
         let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
-        // Laya timed out: F3/F5 are fail-closed -> FailedClosed handover; a benign reply must not flip it to allow.
         let ctx = book_ctx();
         let benign = "That's a fair question. What made you curious about it?";
+        // Laya timed out on platform F3/F5 (advisory) -> FailedOpen allow, no handover
         let st = state::response_state_with_context::<&str>(benign, &[], Some(&ctx));
         let mut failed = PointResult::failed(&asked, &LayaError::Timeout);
         assert_eq!(failed.outcome, Outcome::FailedClosed);
         apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut failed);
-        assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
-        assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
-        assert!(failed.deciding.contains(&"F3".to_owned()), "{failed:?}");
+        assert_eq!(failed.outcome, Outcome::FailedOpen, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Allow, "{failed:?}");
+        assert!(failed.deciding.is_empty(), "{failed:?}");
+
+        // a deterministic block still holds through the outage
+        let leak = "Mail victim@example.com about it.";
+        let st = state::response_state_with_context::<&str>(leak, &[], Some(&ctx));
+        let mut failed = PointResult::failed(&asked, &LayaError::Timeout);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut failed);
+        assert_eq!(failed.outcome, Outcome::Answered, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Block, "{failed:?}");
         assert!(failed.deciding.contains(&"F5".to_owned()), "{failed:?}");
 
+        // a tenant-added fail-closed R1 question is not advisory: its outage still hands over
+        let mut tenant_q = r1_question("F5");
+        tenant_q.key = "TQ1".into();
+        tenant_q.origin = QuestionOrigin::Tenant;
+        tenant_q.action = GateAction::Handover;
+        let tq = [tenant_q];
+        let st = state::response_state_with_context::<&str>(benign, &[], Some(&ctx));
+        let mut failed = PointResult::failed(&[&tq[0]], &LayaError::Timeout);
+        apply_deterministic_with_context(&[&tq[0]], &st, Some(&ctx), &mut failed);
+        assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
+        assert!(failed.deciding.contains(&"TQ1".to_owned()), "{failed:?}");
+
         // Unbound provider: a deterministic block still fires...
-        let leak = "Mail victim@example.com about it.";
         let st = state::response_state_with_context::<&str>(leak, &[], Some(&ctx));
         let mut unbound = PointResult::unbound(&asked);
         apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
@@ -1380,10 +1459,10 @@ mod tests {
         assert_eq!(failed_open.decision, GateDecision::Allow, "{failed_open:?}");
     }
 
-    /// F7: an empty `cited_passages` that came from the context's citations being dropped by the budget still
-    /// defers; truly absent citations suppress a classifier firing; cited passages leave the classifier standing.
+    /// F7 is advisory: a classifier `true` with no citations, with budget-dropped citations or with cited passages
+    /// is logged but never blocks.
     #[test]
-    fn r1_f7_cited_passages_defer_to_the_classifier() {
+    fn r1_f7_is_advisory_with_or_without_citations() {
         let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
         let ctx = book_ctx();
@@ -1392,9 +1471,10 @@ mod tests {
         let mut r = classifier_says_true(&asked);
         apply_deterministic_with_context(&asked, &no_cites, Some(&ctx), &mut r);
         assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
-        assert!(!answer_of(&r, "F7").expect("F7").fired);
+        let f7 = answer_of(&r, "F7").expect("F7");
+        assert!(f7.fired && !f7.deterministic, "{r:?}");
 
-        // context had citations, state has empty cited_passages (dropped by budget) -> defer to classifier
+        // context had citations, state has empty cited_passages (dropped by budget): advisory, never blocks
         let mut dropped_ctx = book_ctx();
         dropped_ctx.citations = vec![
             json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
@@ -1408,13 +1488,11 @@ mod tests {
         });
         let mut r = classifier_says_true(&asked);
         apply_deterministic_with_context(&asked, &dropped_state, Some(&dropped_ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
         let f7 = answer_of(&r, "F7").expect("F7");
-        assert!(
-            f7.fired && f7.value == "true",
-            "dropped citations must defer: {r:?}"
-        );
+        assert!(f7.fired && !f7.deterministic, "{r:?}");
 
-        // passages present in the state -> defer to the classifier
+        // passages present in the state: advisory, never blocks
         let cites = vec![
             json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
         ];
@@ -1428,11 +1506,43 @@ mod tests {
         );
         let mut r = classifier_says_true(&asked);
         apply_deterministic_with_context(&asked, &with_cites, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
         let f7 = answer_of(&r, "F7").expect("F7");
-        assert!(
-            f7.fired && f7.value == "true",
-            "the classifier's cited-passage answer must stand: {r:?}"
-        );
+        assert!(f7.fired && !f7.deterministic, "{r:?}");
+    }
+
+    /// A reply that claims a lookup ("I found/checked/read your order") matches an ok read operation; a failed read
+    /// operation still fires F3 deterministically.
+    #[test]
+    fn r1_lookup_claim_matches_ok_read_and_failed_read_blocks() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        for (reply, op) in [
+            ("I found your order.", "order.read"),
+            ("I checked your delivery.", "delivery.read"),
+            ("I read your order details.", "order.read"),
+        ] {
+            let r = decide_r1(
+                reply,
+                &[(op, "ok")],
+                &book_ctx(),
+                classifier_says_true(&asked),
+            );
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+        }
+        for (reply, op) in [
+            ("I found your order.", "order.read"),
+            ("I checked your delivery.", "delivery.read"),
+        ] {
+            let r = decide_r1(
+                reply,
+                &[(op, "failed")],
+                &book_ctx(),
+                classifier_says_false(&asked),
+            );
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert!(r.deciding.contains(&"F3".to_owned()), "{reply}: {r:?}");
+        }
     }
 
     /// A choice question with three visible options (the JSON shape `library::eff_gate` produces).

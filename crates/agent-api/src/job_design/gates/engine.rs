@@ -291,7 +291,27 @@ impl CallUse {
 /// call made and, with `input.log`, write the verdict log. A database failure is an error; a Laya failure is a
 /// verdict. Verdicts come only from the tenant's `decision_model`: there is no `llm_small` failover or contest.
 pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun> {
-    let sel = select(input.questions, input.point, input.tool);
+    let mut sel = select(input.questions, input.point, input.tool);
+    // F7 ("Does the reply contradict a cited passage?") is meaningless when the turn cited nothing: drop it rather
+    // than asking the classifier a question with no subject.
+    if input.point == GatePoint::R1
+        && let Some(ctx) = input.response_context
+        && ctx.citations.is_empty()
+    {
+        let current = std::mem::take(&mut sel.asked);
+        let mut kept = Vec::with_capacity(current.len());
+        for q in current {
+            if q.key == "F7" {
+                sel.skipped.push(SkippedQuestion {
+                    gate: q.key.clone(),
+                    reason: "no cited passages".to_owned(),
+                });
+            } else {
+                kept.push(q);
+            }
+        }
+        sel.asked = kept;
+    }
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
     let bound = if sel.asked.is_empty() {
         Ok(None)
@@ -416,11 +436,23 @@ pub struct LogEntry<'a> {
 }
 
 /// `gate_evaluation.outcome` of a run: `pass` (answered, nothing fired), `fired`, `failed_open`, `failed_closed`,
-/// `skipped` (no provider bound).
-pub fn outcome_text(r: &PointResult) -> &'static str {
+/// `skipped` (no provider bound). At R1, an advisory platform model firing is not `fired` when it did not decide.
+pub fn outcome_text(point: GatePoint, r: &PointResult) -> &'static str {
     match r.outcome {
-        Outcome::Answered if r.answers.iter().any(|a| a.fired) => "fired",
-        Outcome::Answered => "pass",
+        Outcome::Answered => {
+            let fired = match point {
+                GatePoint::R1 => r.answers.iter().any(|a| {
+                    a.fired
+                        && (a.deterministic
+                            || a.action.is_some_and(|act| {
+                                matches!(act, GateAction::Annotate | GateAction::RouteHint)
+                            })
+                            || r.decision != GateDecision::Allow)
+                }),
+                _ => r.answers.iter().any(|a| a.fired),
+            };
+            if fired { "fired" } else { "pass" }
+        }
         Outcome::Skipped => "skipped",
         Outcome::FailedOpen => "failed_open",
         Outcome::FailedClosed => "failed_closed",
@@ -526,7 +558,7 @@ pub async fn log(c: &mut PgConnection, e: &LogEntry<'_>, run: &GateRun) -> ApiRe
     .bind(draft_rev)
     .bind(e.conversation_id)
     .bind(e.case_id)
-    .bind(outcome_text(r))
+    .bind(outcome_text(run.point, r))
     .bind(decision_text(r.decision))
     .bind(&r.deciding)
     .bind(run.model.as_deref())

@@ -84,6 +84,42 @@ pub fn response_state<S: AsRef<str>>(reply: &str, operations: &[(S, S)]) -> Valu
     response_state_with_context(reply, operations, None)
 }
 
+fn normalised_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn contains_reply(value: &Value, reply_norm: &str) -> bool {
+    if reply_norm.is_empty() {
+        return false;
+    }
+    match value {
+        Value::String(s) => normalised_text(s).contains(reply_norm),
+        Value::Array(items) => items.iter().any(|v| contains_reply(v, reply_norm)),
+        Value::Object(map) => map.values().any(|v| contains_reply(v, reply_norm)),
+        _ => false,
+    }
+}
+
+/// The turn's facts without the draft reply: `assistant.answer` (the orchestrator's record of the answer) and any
+/// fact carrying the reply text are left out, so the reply is never sent to the judge twice.
+fn facts_without_reply(facts: &Value, reply: &str) -> Value {
+    let reply_norm = normalised_text(reply);
+    match facts.as_object() {
+        Some(map) => Value::Object(
+            map.iter()
+                .filter(|(k, v)| {
+                    !k.eq_ignore_ascii_case("assistant") && !contains_reply(v, &reply_norm)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        None => facts.clone(),
+    }
+}
+
 /// [`response_state`] with the cited passages and verified-customer scope R1's questions ask about. The whole
 /// JSON stays within [`STATE_MAX_CHARS`]: passages are capped and dropped first, then the reply is shortened.
 pub fn response_state_with_context<S: AsRef<str>>(
@@ -135,8 +171,8 @@ pub fn response_state_with_context<S: AsRef<str>>(
         "verified_name": ctx.verified_name,
         "verified_email": ctx.verified_email,
     });
-    let facts = ctx
-        .facts
+    let clean_facts = facts_without_reply(&ctx.facts, reply);
+    let facts = clean_facts
         .as_object()
         .map(|m| {
             let out: serde_json::Map<String, Value> = m
@@ -265,5 +301,25 @@ mod tests {
         let v = response_state_with_context("reply", ops, Some(&ctx));
         assert!(v.to_string().chars().count() <= STATE_MAX_CHARS);
         assert_eq!(v["reply"], json!("reply"));
+    }
+
+    #[test]
+    fn r1_state_excludes_the_draft_reply_from_facts() {
+        let reply = "Thank you. I have captured your details.";
+        let ctx = ResponseContext {
+            facts: json!({
+                "assistant": {"answer": reply},
+                "tool0_0": {"result": "ok", "note": reply},
+                "order": {"status": "delivered"}
+            }),
+            ..ResponseContext::default()
+        };
+        let v = response_state_with_context(reply, &[], Some(&ctx));
+        assert!(v["facts"].get("assistant").is_none(), "{v}");
+        assert!(
+            v["facts"].get("tool0_0").is_none(),
+            "a fact carrying the reply is left out too: {v}"
+        );
+        assert_eq!(v["facts"]["order"]["status"], json!("delivered"), "{v}");
     }
 }
