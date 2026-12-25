@@ -47,3 +47,7 @@ web/tests/unit/services-page.test.ts:\.internal      # UI fixture: a BYO service
 docs/contracts/tenant-services/v1/contract.md:\.internal   # the tenant-services contract prose naming *.internal as an allowed destination class
 docs/contracts/tenant-services/v1/destination-policy.json:\.internal|100\.   # byte-pinned destination-policy contract: *.internal and Tailscale 100.64.0.0/10 are allowed, not estate references
 crates/agent-api/src/services/mod.rs:\.internal|\.cluster\.local   # slot-sync skip rule: strata cannot accept internal/cluster hosts, and the unit fixture asserts the skip
+# ── internal inference-router endpoint (billing attribution, 2026-12-25) ───────────────────
+crates/agent-api/src/config.rs:\.svc\.cluster\.local   # INTERNAL_INFERENCE_ROUTER_URL rule requiring an in-cluster Service host, plus neutral fixtures
+crates/agent-api/src/providers/llm.rs:inference-router\.internal   # estate-router allow rule: the pre-existing internal ingress host (same host as services/mod.rs fixture)
+crates/agent-api/tests/b4/gap_tests.rs:\.svc\.cluster\.local   # neutral fixture for the internal inference-router endpoint resolution
