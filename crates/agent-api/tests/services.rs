@@ -1567,9 +1567,14 @@ async fn drop_0302_copies_the_slot_baseline_remaps_outbox_refs_and_restores_mode
         .unwrap();
     assert_eq!(result["withheld"][0]["key_ref"], json!(ep.id));
 
-    let blocks = agent_api::services::load_slot_blocks(&e.state.db, tenant)
-        .await
-        .unwrap();
+    // Compute the slot-sync block reasons outside any DB connection/transaction.
+    let rows = {
+        let mut rc = owner.acquire().await.unwrap();
+        let r = agent_api::services::rows(&mut rc, tenant).await.unwrap();
+        drop(rc);
+        r
+    };
+    let blocks = agent_api::services::slot_blocks_for_rows(&rows).await;
     let (desired, desired_refs) =
         agent_api::knowledge::generations::tenant_models_with(&mut conn, tenant, &blocks)
             .await
