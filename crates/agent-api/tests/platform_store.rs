@@ -1119,7 +1119,7 @@ async fn effective_procedure(
     key: &str,
 ) -> Option<Map<String, Value>> {
     let mut tx = reader(db).await;
-    let head = agent_api::platform::templates::head_model(&mut *tx)
+    let head = agent_api::platform::templates::head_model(&mut tx)
         .await
         .expect("head model");
     let layer_key = format!("industry_dept/{industry}/{dept}");
