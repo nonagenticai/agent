@@ -940,6 +940,97 @@ fn selection_errors(sel: &Selection, departments: &[DepartmentRef]) -> Vec<Compi
     errors
 }
 
+/// The layer ids [`fold_order`] applies for `selection` (+ `job`), after resolving the selection's profile and
+/// firing its axis rules. `Err([profile_not_found])` when the selection names a profile no definition has (the
+/// selection cannot compile); `Ok` is empty when the selection folds no layer. Used by write-time validation to
+/// decide whether a candidate selection folds the written layer before folding an item for it.
+pub fn folded_layer_ids(
+    input: &CompileInput<'_>,
+    selection: &Selection,
+    job: Option<&str>,
+) -> Result<Vec<String>, Vec<CompileError>> {
+    let profile = resolve_profile(input.profiles, selection)?;
+    let fired = fired_rules(input.rules, profile);
+    Ok(fold_order(input.layers, selection, nonempty(job), &fired)
+        .iter()
+        .filter_map(FoldStep::layer)
+        .map(|l| l.id.clone())
+        .collect())
+}
+
+/// What [`fold_overlay_item`] found for one overlay item: whether the target layer is folded for the selection, and
+/// the effective `fields` of `key` after the fold (`None` when no folded layer leaves it defined — tombstoned or
+/// never added).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldedItem {
+    pub layer_folded: bool,
+    pub fields: Option<Map<String, Value>>,
+}
+
+/// Fold one overlay item `(kind, key)` over `selection` (+ `job`) exactly as [`compile`] folds it, for write-time
+/// validation (`agent-api` `platform::db::procedure`): [`fold_order`] chooses the layers (`layer_folded` is true
+/// when `target_layer_id` is among them), the D115 sibling rule decides the fold's `skip`/`decided` sets, and
+/// [`Fold::apply_overlay`] applies each current row in order (`add` sets, `patch` extends, `tombstone` removes, a
+/// `patch` with no entry under it defines the entry only past its first revision). Rows of other kinds are ignored
+/// (the sibling rule groups by `(kind, key)`, and the archetype synthetic rows hold no overlay kind). `Err` carries
+/// the errors that stop the fold for this item — an unknown profile, a `row_problem`, `duplicate_add`,
+/// `add_tombstoned`, `patch_missing` or an unresolved `department_conflict` of `(kind, key)`; errors of other keys
+/// do not affect the item and are not returned. Selection-validity checking is not this function's ([`fold_order`]
+/// simply yields fewer steps for an incomplete selection).
+pub fn fold_overlay_item(
+    input: &CompileInput<'_>,
+    selection: &Selection,
+    job: Option<&str>,
+    target_layer_id: &str,
+    kind: Kind,
+    key: &str,
+) -> Result<FoldedItem, Vec<CompileError>> {
+    let job = nonempty(job);
+    let profile = resolve_profile(input.profiles, selection)?;
+    let fired = fired_rules(input.rules, profile);
+    let steps = fold_order(input.layers, selection, job, &fired);
+    let chosen: Vec<&LayerMeta> = steps.iter().filter_map(FoldStep::layer).collect();
+    let layer_folded = chosen.iter().any(|l| l.id.as_str() == target_layer_id);
+    let kind_rows: Vec<Row> = input
+        .rows
+        .iter()
+        .filter(|r| r.kind == kind)
+        .cloned()
+        .collect();
+    let refs: Vec<&Row> = kind_rows.iter().collect();
+    let siblings = sibling_resolution(&steps, &refs);
+    if let Some(c) = siblings
+        .conflicts
+        .iter()
+        .find(|c| c.kind == kind && c.key == key && !c.resolved)
+    {
+        return Err(vec![conflict_error(c)]);
+    }
+    let mut fold = Fold {
+        skip: siblings.skip,
+        decided: siblings.decided,
+        ..Fold::default()
+    };
+    for layer in &chosen {
+        for row in layer_rows(&kind_rows, layer, |k| k == kind) {
+            fold.apply_overlay(layer, row);
+        }
+    }
+    let conflict_key = format!("{}:{key}", kind.as_str());
+    fold.errors
+        .retain(|e| e.key == key || e.key == conflict_key);
+    if !fold.errors.is_empty() {
+        return Err(fold.errors);
+    }
+    let fields = overlay_slot(kind)
+        .and_then(|slot| fold.overlay[slot].get(key))
+        .map(|e| e.fields.clone());
+    Ok(FoldedItem {
+        layer_folded,
+        fields,
+    })
+}
+
 // --- fold ---------------------------------------------------------------------------------------------------------
 
 const ENTITY: usize = 0;
@@ -1165,7 +1256,11 @@ impl Bucket {
 }
 
 /// A layer's rows of the wanted kinds as one set: adds and patches first, then tombstones, each in row order.
-fn layer_rows<'r>(rows: &'r [Row], layer: &LayerMeta, wanted: fn(Kind) -> bool) -> Vec<&'r Row> {
+fn layer_rows<'r>(
+    rows: &'r [Row],
+    layer: &LayerMeta,
+    wanted: impl Fn(Kind) -> bool,
+) -> Vec<&'r Row> {
     let mut ordered: Vec<&Row> = Vec::new();
     let mut tombstones: Vec<&Row> = Vec::new();
     for row in rows
@@ -3549,5 +3644,561 @@ mod base_dept_tests {
                 .any(|e| e.code == code::KIND_NOT_ALLOWED_IN_LAYER),
             "{errors:#?}"
         );
+    }
+}
+
+/// Write-time validation uses [`fold_overlay_item`] to read the effective fields of one overlay item under a
+/// selection; these tests pin its `fold_order` parity and `apply_overlay` semantics (D111 region, D115 siblings,
+/// D116 archetype, channel/language dimensions, tombstone and `rev > 1` patch rules).
+#[cfg(test)]
+mod fold_overlay_tests {
+    use super::*;
+    use serde_json::json;
+
+    const BD: &str = "base_dept/customer_service";
+    const BD_NL: &str = "base_dept/customer_service/region/nl";
+    const CS: &str = "industry_dept/retail/customer_service";
+    const CS_NL: &str = "industry_dept/retail/customer_service/region/nl";
+    const BILLING: &str = "industry_dept/retail/billing";
+
+    fn layer(id: &str, label: &str, extends: Option<&str>) -> LayerMeta {
+        LayerMeta {
+            id: id.to_owned(),
+            key: LayerKey::parse_label(label).unwrap_or_else(|e| panic!("{label}: {e}")),
+            extends: extends.map(str::to_owned),
+            tag: None,
+            tagged_at: None,
+        }
+    }
+
+    fn row(id: &str, layer_id: &str, key: &str, op: Op, fields: Value, rev: i32) -> Row {
+        Row {
+            id: id.to_owned(),
+            layer_id: layer_id.to_owned(),
+            kind: Kind::Procedure,
+            key: key.to_owned(),
+            op,
+            fields,
+            rev,
+        }
+    }
+
+    fn selection(departments: &[&str], region: Option<&str>) -> Selection {
+        Selection {
+            industry: "retail".to_owned(),
+            departments: departments.iter().map(|d| (*d).to_owned()).collect(),
+            region: region.map(str::to_owned),
+            ..Selection::default()
+        }
+    }
+
+    fn procedure(label: &str, steps: u64, criteria: Value) -> Value {
+        json!({"label": label, "steps": steps, "success_criteria": criteria})
+    }
+
+    #[test]
+    fn add_patch_tombstone_and_rev_rule_match_apply_overlay() {
+        let ls = vec![
+            layer("L-bd", BD, None),
+            layer("L-cs", CS, Some("customer_service")),
+            layer("L-job", "job/care", None),
+        ];
+        let rows = vec![
+            row(
+                "p-bd",
+                "L-bd",
+                "p@1",
+                Op::Add,
+                procedure("P", 2, json!(["a"])),
+                1,
+            ),
+            row(
+                "p-cs",
+                "L-cs",
+                "p@1",
+                Op::Patch,
+                json!({"success_criteria": ["b"]}),
+                1,
+            ),
+            // a rev-1 patch with nothing under it names no target
+            row("q-job", "L-job", "q@1", Op::Patch, json!({"label": "Q"}), 1),
+            // an own-layer patch past its first revision defines the entry
+            row("r-cs", "L-cs", "r@1", Op::Patch, json!({"label": "R"}), 2),
+            // a lower-layer tombstone removes the entry
+            row(
+                "s-bd",
+                "L-bd",
+                "s@1",
+                Op::Add,
+                procedure("S", 1, json!([])),
+                1,
+            ),
+            row("s-cs", "L-cs", "s@1", Op::Tombstone, json!({}), 1),
+            // after a tombstone a higher rev>1 patch re-creates the entry with only its own fields
+            row(
+                "t-bd",
+                "L-bd",
+                "t@1",
+                Op::Add,
+                procedure("T", 3, json!(["a"])),
+                1,
+            ),
+            row("t-cs", "L-cs", "t@1", Op::Tombstone, json!({}), 1),
+            row(
+                "t-job",
+                "L-job",
+                "t@1",
+                Op::Patch,
+                json!({"success_criteria": ["z"]}),
+                2,
+            ),
+        ];
+        let departments = DepartmentRef::from_layers(&ls);
+        let input = CompileInput {
+            layers: &ls,
+            rows: &rows,
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        let sel = selection(&[CS], None);
+
+        let folded = fold_overlay_item(&input, &sel, Some("care"), "L-cs", Kind::Procedure, "p@1")
+            .expect("p@1 folds");
+        assert!(folded.layer_folded);
+        let fields = folded.fields.expect("p@1 is present");
+        assert_eq!(fields["steps"], json!(2));
+        assert_eq!(
+            fields["success_criteria"],
+            json!(["b"]),
+            "the patch extends the add"
+        );
+
+        // the write to the lower layer (base_dept) validates the same effective row
+        let from_bd = fold_overlay_item(&input, &sel, Some("care"), "L-bd", Kind::Procedure, "p@1")
+            .expect("p@1 folds from base_dept too");
+        assert!(from_bd.layer_folded);
+        assert_eq!(
+            from_bd.fields.expect("present")["success_criteria"],
+            json!(["b"])
+        );
+
+        // a layer no selection folds reports layer_folded false
+        let unfolded = fold_overlay_item(&input, &sel, None, "L-job", Kind::Procedure, "p@1")
+            .expect("p@1 folds without a job layer");
+        assert!(
+            !unfolded.layer_folded,
+            "a job layer is not folded without a job key"
+        );
+
+        let errors = fold_overlay_item(&input, &sel, Some("care"), "L-job", Kind::Procedure, "q@1")
+            .expect_err("a first-revision patch names no target");
+        assert!(
+            errors.iter().any(|e| e.code == code::PATCH_TARGET_MISSING),
+            "{errors:#?}"
+        );
+
+        let own = fold_overlay_item(&input, &sel, Some("care"), "L-cs", Kind::Procedure, "r@1")
+            .expect("an own-layer rev>1 patch defines the entry");
+        assert_eq!(own.fields.expect("present")["label"], json!("R"));
+
+        let gone = fold_overlay_item(&input, &sel, Some("care"), "L-cs", Kind::Procedure, "s@1")
+            .expect("s@1 folds");
+        assert!(gone.layer_folded);
+        assert!(gone.fields.is_none(), "the tombstone removed s@1");
+
+        let recreated =
+            fold_overlay_item(&input, &sel, Some("care"), "L-job", Kind::Procedure, "t@1")
+                .expect("t@1 folds");
+        assert!(recreated.layer_folded);
+        let fields = recreated.fields.expect("the higher patch re-created t@1");
+        assert_eq!(fields["success_criteria"], json!(["z"]));
+        assert!(
+            fields.get("steps").is_none() && fields.get("label").is_none(),
+            "a lower tombstone never leaks its fields into the higher patch: {fields:?}"
+        );
+    }
+
+    #[test]
+    fn region_sub_layers_fold_after_parent_and_archetype() {
+        let ls = vec![
+            layer("L-bd", BD, None),
+            layer("L-bd-nl", BD_NL, None),
+            layer("L-cs", CS, Some("customer_service")),
+            layer("L-cs-nl", CS_NL, None),
+            layer("L-job", "job/care", None),
+        ];
+        let rows = vec![
+            row(
+                "r-bd",
+                "L-bd",
+                "p@1",
+                Op::Add,
+                json!({"label": "P", "steps": 3, "success_criteria": [], "description": "bd"}),
+                1,
+            ),
+            row(
+                "r-bd-nl",
+                "L-bd-nl",
+                "p@1",
+                Op::Patch,
+                json!({"description": "bd_nl"}),
+                1,
+            ),
+            row(
+                "r-cs",
+                "L-cs",
+                "p@1",
+                Op::Patch,
+                json!({"description": "cs"}),
+                1,
+            ),
+            row(
+                "r-cs-nl",
+                "L-cs-nl",
+                "p@1",
+                Op::Patch,
+                json!({"description": "cs_nl", "success_criteria": ["order"]}),
+                1,
+            ),
+        ];
+        let departments = DepartmentRef::from_layers(&ls);
+        let input = CompileInput {
+            layers: &ls,
+            rows: &rows,
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        // with region nl the sub-layers fold after their parent and the archetype
+        let nl = selection(&[CS], Some("nl"));
+        let folded =
+            fold_overlay_item(&input, &nl, Some("care"), "L-cs-nl", Kind::Procedure, "p@1")
+                .expect("p@1 folds with region nl");
+        assert!(folded.layer_folded);
+        let fields = folded.fields.expect("present");
+        assert_eq!(
+            fields["description"],
+            json!("cs_nl"),
+            "department region is last"
+        );
+        assert_eq!(fields["success_criteria"], json!(["order"]));
+
+        for target in ["L-bd", "L-bd-nl", "L-cs", "L-cs-nl"] {
+            let f = fold_overlay_item(&input, &nl, Some("care"), target, Kind::Procedure, "p@1")
+                .expect("folds");
+            assert!(f.layer_folded, "{target} folds with region nl");
+        }
+        // without a region no sub-layer folds and the effective row stops at the department layer
+        let none = selection(&[CS], None);
+        for target in ["L-bd-nl", "L-cs-nl"] {
+            let f = fold_overlay_item(&input, &none, Some("care"), target, Kind::Procedure, "p@1")
+                .expect("folds");
+            assert!(!f.layer_folded, "{target} does not fold without a region");
+        }
+        let plain = fold_overlay_item(&input, &none, Some("care"), "L-cs", Kind::Procedure, "p@1")
+            .expect("folds");
+        let fields = plain.fields.expect("present");
+        assert_eq!(fields["description"], json!("cs"));
+        assert_eq!(fields["success_criteria"], json!([]));
+    }
+
+    #[test]
+    fn channel_dimension_is_gated_and_language_always_folds() {
+        let ls = vec![
+            layer("L-cs", CS, Some("customer_service")),
+            layer("L-job", "job/care", None),
+            layer("L-email", "job/care/channel=email", None),
+            layer("L-lang", "job/care/language=nl", None),
+        ];
+        assert_eq!(
+            ls[2].key.dimension,
+            Some(("channel".to_owned(), "email".to_owned()))
+        );
+        assert_eq!(
+            ls[3].key.dimension,
+            Some(("language".to_owned(), "nl".to_owned()))
+        );
+        let rows = vec![
+            row(
+                "r-cs",
+                "L-cs",
+                "p@1",
+                Op::Add,
+                procedure("P", 1, json!(["a"])),
+                1,
+            ),
+            row(
+                "r-email",
+                "L-email",
+                "p@1",
+                Op::Patch,
+                json!({"success_criteria": ["email"]}),
+                1,
+            ),
+            row(
+                "r-lang",
+                "L-lang",
+                "p@1",
+                Op::Patch,
+                json!({"success_criteria": ["lang"]}),
+                1,
+            ),
+        ];
+        let departments = DepartmentRef::from_layers(&ls);
+        let input = CompileInput {
+            layers: &ls,
+            rows: &rows,
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        let mut with_email = selection(&[CS], None);
+        with_email.dimensions.channel = vec!["email".to_owned()];
+        let folded = fold_overlay_item(
+            &input,
+            &with_email,
+            Some("care"),
+            "L-email",
+            Kind::Procedure,
+            "p@1",
+        )
+        .expect("folds");
+        assert!(folded.layer_folded);
+        assert_eq!(
+            folded.fields.expect("present")["success_criteria"],
+            json!(["lang"]),
+            "channel layer then language layer, both after the department"
+        );
+
+        let mut chat = selection(&[CS], None);
+        chat.dimensions.channel = vec!["web_chat".to_owned()];
+        let skipped = fold_overlay_item(
+            &input,
+            &chat,
+            Some("care"),
+            "L-email",
+            Kind::Procedure,
+            "p@1",
+        )
+        .expect("folds");
+        assert!(
+            !skipped.layer_folded,
+            "channel=email does not fold a web_chat selection"
+        );
+        let lang = fold_overlay_item(
+            &input,
+            &chat,
+            Some("care"),
+            "L-lang",
+            Kind::Procedure,
+            "p@1",
+        )
+        .expect("folds");
+        assert!(
+            lang.layer_folded,
+            "language layers fold for every selection"
+        );
+        assert_eq!(
+            lang.fields.expect("present")["success_criteria"],
+            json!(["lang"])
+        );
+    }
+
+    #[test]
+    fn multi_department_order_and_sibling_conflict() {
+        let ls = vec![
+            layer("L-cs", CS, Some("customer_service")),
+            layer("L-billing", BILLING, Some("billing")),
+            layer("L-job", "job/care", None),
+        ];
+        let departments = DepartmentRef::from_layers(&ls);
+        let declared = selection(&[CS, BILLING], None);
+        let reversed = selection(&[BILLING, CS], None);
+
+        // one department sets the key: both declared orders fold the same effective fields
+        let rows = vec![row(
+            "p-cs",
+            "L-cs",
+            "p@1",
+            Op::Add,
+            procedure("P", 1, json!(["a"])),
+            1,
+        )];
+        let input = CompileInput {
+            layers: &ls,
+            rows: &rows,
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        for (sel, label) in [(&declared, "declared"), (&reversed, "reversed")] {
+            let folded =
+                fold_overlay_item(&input, sel, Some("care"), "L-cs", Kind::Procedure, "p@1")
+                    .unwrap_or_else(|e| panic!("{label}: {e:#?}"));
+            assert!(folded.layer_folded);
+            assert_eq!(
+                folded.fields.expect("present")["success_criteria"],
+                json!(["a"]),
+                "{label}"
+            );
+        }
+
+        // two departments setting the same key equally are one value (the later sibling is skipped)
+        let rows = vec![
+            row(
+                "p-cs",
+                "L-cs",
+                "p@1",
+                Op::Add,
+                procedure("P", 1, json!(["a"])),
+                1,
+            ),
+            row(
+                "p-billing",
+                "L-billing",
+                "p@1",
+                Op::Add,
+                procedure("P", 1, json!(["a"])),
+                1,
+            ),
+        ];
+        let input = CompileInput {
+            layers: &ls,
+            rows: &rows,
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        let folded = fold_overlay_item(
+            &input,
+            &declared,
+            Some("care"),
+            "L-cs",
+            Kind::Procedure,
+            "p@1",
+        )
+        .expect("equal siblings are consistent");
+        assert_eq!(
+            folded.fields.expect("present")["success_criteria"],
+            json!(["a"])
+        );
+
+        // two departments adding the same key differently is a sibling conflict unless a job row decides
+        let rows = vec![
+            row(
+                "p-cs",
+                "L-cs",
+                "p@1",
+                Op::Add,
+                procedure("P", 1, json!(["a"])),
+                1,
+            ),
+            row(
+                "p-billing",
+                "L-billing",
+                "p@1",
+                Op::Add,
+                procedure("P", 1, json!(["b"])),
+                1,
+            ),
+        ];
+        let input = CompileInput {
+            layers: &ls,
+            rows: &rows,
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        let errors = fold_overlay_item(
+            &input,
+            &declared,
+            Some("care"),
+            "L-cs",
+            Kind::Procedure,
+            "p@1",
+        )
+        .expect_err("sibling conflict");
+        assert!(
+            errors.iter().any(|e| e.code == code::DEPARTMENT_CONFLICT),
+            "{errors:#?}"
+        );
+        let mut rows = rows;
+        rows.push(row(
+            "p-job",
+            "L-job",
+            "p@1",
+            Op::Add,
+            procedure("P", 1, json!(["job"])),
+            1,
+        ));
+        let input = CompileInput {
+            layers: &ls,
+            rows: &rows,
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        for (sel, label) in [(&declared, "declared"), (&reversed, "reversed")] {
+            let folded =
+                fold_overlay_item(&input, sel, Some("care"), "L-cs", Kind::Procedure, "p@1")
+                    .unwrap_or_else(|e| panic!("{label}: {e:#?}"));
+            assert_eq!(
+                folded.fields.expect("present")["success_criteria"],
+                json!(["job"]),
+                "the job row decides the sibling conflict ({label})"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_profile_is_an_error() {
+        let ls = vec![layer("L-cs", CS, Some("customer_service"))];
+        let departments = DepartmentRef::from_layers(&ls);
+        let input = CompileInput {
+            layers: &ls,
+            rows: &[],
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        let mut sel = selection(&[CS], None);
+        sel.profile = Some("missing_profile".to_owned());
+        let errors = fold_overlay_item(&input, &sel, None, "L-cs", Kind::Procedure, "p@1")
+            .expect_err("unknown profile");
+        assert!(
+            errors.iter().any(|e| e.code == code::PROFILE_NOT_FOUND),
+            "{errors:#?}"
+        );
+        let errors = folded_layer_ids(&input, &sel, None).expect_err("unknown profile");
+        assert!(
+            errors.iter().any(|e| e.code == code::PROFILE_NOT_FOUND),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn folded_layer_ids_follow_fold_order() {
+        let ls = vec![
+            layer("L-bd", BD, None),
+            layer("L-bd-nl", BD_NL, None),
+            layer("L-cs", CS, Some("customer_service")),
+            layer("L-cs-nl", CS_NL, None),
+            layer("L-job", "job/care", None),
+        ];
+        let departments = DepartmentRef::from_layers(&ls);
+        let input = CompileInput {
+            layers: &ls,
+            rows: &[],
+            rules: &[],
+            profiles: &[],
+            departments: &departments,
+        };
+        let ids = folded_layer_ids(&input, &selection(&[CS], Some("nl")), Some("care"))
+            .expect("a region selection folds the sub-layers in order");
+        assert_eq!(ids, ["L-bd", "L-bd-nl", "L-cs", "L-cs-nl", "L-job"]);
+        let ids = folded_layer_ids(&input, &selection(&[CS], None), Some("care"))
+            .expect("no region folds no sub-layer");
+        assert_eq!(ids, ["L-bd", "L-cs", "L-job"]);
     }
 }

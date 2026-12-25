@@ -6,6 +6,7 @@
 //!   `insert_layer`.
 //! - [`layers`]: layers, families, per-layer summaries.
 //! - [`profiles`]: published `profile` rows for selection options and pinned rows for a release's `profile_values`.
+//! - [`procedure`]: write-time validation of a `procedure` row's effective `success_criteria` (issue #251 Part B).
 //! - [`rows`]: revision writes (`write_revision`), head rows, revisions, override targets, untagged drafts.
 //! - [`tags`]: family tags (`tag_family`), members, the stack, `latest_tags`, `tag_content_hash`.
 //! - [`vocab`]: the insert-only vocabularies (axes, axis rules, dimensions).
@@ -13,6 +14,7 @@
 //! Writes of one family are serialised by [`lock_family`], taken by every writer before it reads.
 pub mod authored;
 pub mod layers;
+pub mod procedure;
 pub mod profiles;
 pub mod rows;
 pub mod tags;
