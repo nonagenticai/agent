@@ -1109,7 +1109,7 @@ mod tests {
         vec![r1_question("F3"), r1_question("F5"), r1_question("F7")]
     }
 
-    fn answer_of(r: &PointResult, gate: &str) -> Option<&GateEvalAnswer> {
+    fn answer_of<'a>(r: &'a PointResult, gate: &str) -> Option<&'a GateEvalAnswer> {
         r.answers.iter().find(|a| a.gate == gate)
     }
 
@@ -1243,7 +1243,7 @@ mod tests {
         // Laya timed out: F3/F5 are fail-closed -> FailedClosed handover; a benign reply must not flip it to allow.
         let ctx = book_ctx();
         let benign = "That's a fair question. What made you curious about it?";
-        let st = state::response_state_with_context(benign, &[], Some(&ctx));
+        let st = state::response_state_with_context::<&str>(benign, &[], Some(&ctx));
         let mut failed = PointResult::failed(&asked, &LayaError::Timeout);
         assert_eq!(failed.outcome, Outcome::FailedClosed);
         apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut failed);
@@ -1254,7 +1254,7 @@ mod tests {
 
         // Unbound provider: a deterministic block still fires...
         let leak = "Mail victim@example.com about it.";
-        let st = state::response_state_with_context(leak, &[], Some(&ctx));
+        let st = state::response_state_with_context::<&str>(leak, &[], Some(&ctx));
         let mut unbound = PointResult::unbound(&asked);
         apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
         assert_eq!(unbound.outcome, Outcome::Answered, "{unbound:?}");
@@ -1262,7 +1262,7 @@ mod tests {
         assert!(unbound.deciding.contains(&"F5".to_owned()), "{unbound:?}");
 
         // ...while a benign unbound reply stays the unbound allow.
-        let st = state::response_state_with_context(benign, &[], Some(&ctx));
+        let st = state::response_state_with_context::<&str>(benign, &[], Some(&ctx));
         let mut unbound = PointResult::unbound(&asked);
         apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
         assert_eq!(unbound.outcome, Outcome::Skipped, "{unbound:?}");
@@ -1270,7 +1270,7 @@ mod tests {
 
         // A failed-open question alone (F7): the failure stays FailedOpen allow.
         let f7 = r1_question("F7");
-        let st = state::response_state_with_context(benign, &[], Some(&ctx));
+        let st = state::response_state_with_context::<&str>(benign, &[], Some(&ctx));
         let mut failed_open = PointResult::failed(&[&f7], &LayaError::Timeout);
         apply_deterministic_with_context(&[&f7], &st, Some(&ctx), &mut failed_open);
         assert_eq!(failed_open.outcome, Outcome::FailedOpen, "{failed_open:?}");
@@ -1285,7 +1285,7 @@ mod tests {
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
         let ctx = book_ctx();
         let reply = "What stayed with you from the book?";
-        let no_cites = state::response_state_with_context(reply, &[], Some(&ctx));
+        let no_cites = state::response_state_with_context::<&str>(reply, &[], Some(&ctx));
         let mut r = classifier_says_true(&asked);
         apply_deterministic_with_context(&asked, &no_cites, Some(&ctx), &mut r);
         assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
@@ -1294,7 +1294,7 @@ mod tests {
         let cites = vec![
             json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
         ];
-        let with_cites = state::response_state_with_context(
+        let with_cites = state::response_state_with_context::<&str>(
             reply,
             &[],
             Some(&ResponseContext {
