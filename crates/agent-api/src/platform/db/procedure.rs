@@ -5,18 +5,12 @@
 //! the effective step names and be unique; `[]` (and an absent field) is valid, "no designed final check". Prose or
 //! unknown names are refused. Legacy non-runnable rows (a bare step count, or prose steps) are grandfathered.
 //!
-//! A partial `patch` merges over the inherited effective row, so raw request fields are never enough: for every
-//! non-tombstone write this module also compares the effective folded procedure **before** the write (`head.rows`
-//! as-is: the written layer's previous current row) with the procedure **after** it (the prospective row in place).
-//! A write that converts a runnable effective procedure (`base_steps` non-empty before) into a non-runnable one
-//! (`base_steps` empty after) is refused 422 `invalid_row` with `errors[].field = "steps"`: a partial patch over a
-//! legacy bare-count lower layer silently drops the layer's typed steps and would otherwise be grandfathered as a
-//! legacy non-runnable row. The full fields (including the typed `steps` array) must be sent instead.
-//!
-//! For every `add` and every `patch` touching `steps` or `success_criteria` (tombstones and unrelated patches are
-//! skipped for criteria validation, though still checked for the runnability transition) this module folds the
-//! written layer with the compiler's own [`agent_model::compile::fold_overlay_item`] (there: `fold_order` +
-//! `apply_overlay`) for **every selection that can fold the written layer** (Decision 3):
+//! A partial `patch` merges over the inherited effective row, so raw request fields are never enough: **every**
+//! non-tombstone write (every `add` and every `patch`, including label-only patches) is validated against the
+//! effective folded procedure, never skipped. A tombstone is never validated (it removes the procedure). For each
+//! write this module folds the written layer with the compiler's own
+//! [`agent_model::compile::fold_overlay_item`] (there: `fold_order` + `apply_overlay`) for **every selection that
+//! can fold the written layer** (Decision 3):
 //!
 //! - every tenant job's stored `job_target.selection` (the `SECURITY DEFINER` read `agent_job_selections_all()`,
 //!   migration 0305; paired with the job layer key from the job's pins), falling back to the job layer's
@@ -35,10 +29,19 @@
 //! and must not poison unrelated procedure writes). Fail closed (Decision 5): a layer no derived selection folds
 //! is 422 `validation_selection_underivable`; unreadable fold inputs (profile/axis-rule definition rows, an
 //! unresolved target fold) are 422 `validation_incomplete`; database read errors propagate as before.
+//!
+//! Runnable -> non-runnable transition: the effective folded procedure **before** the write (`head.rows` as-is: the
+//! written layer's previous current row) is compared with the procedure **after** it (the prospective row in
+//! place). A write that converts a runnable effective procedure (`base_steps` non-empty before) into a non-runnable
+//! one (`base_steps` empty after) is refused 422 `invalid_row` with `errors[].field = "steps"`: a partial patch over
+//! a legacy bare-count lower layer silently drops the layer's typed steps and would otherwise be grandfathered as a
+//! legacy non-runnable row. The full fields (including the typed `steps` array) must be sent instead. This is
+//! refused **by design**: a non-tombstone write can never intentionally turn a runnable procedure non-runnable;
+//! removing a procedure is what a tombstone is for.
 use std::collections::BTreeSet;
 
 use agent_model::compile::{self, CompileInput, Selection};
-use agent_model::kinds::{FieldError, Kind, Op};
+use agent_model::kinds::{FieldError, Kind};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -48,14 +51,6 @@ use super::unprocessable;
 use crate::error::{ApiError, ApiResult};
 use crate::platform::routes::compile::job_of_pins;
 use crate::platform::templates;
-
-/// Whether a `patch` touches the fields procedure criteria validation checks: `steps` or `success_criteria`.
-/// A patch that changes only e.g. `label` / `description` / `summary` does not touch them (legacy rows stay
-/// editable). `write_revision` always validates an `add` (it defines the row — a label-only add on a layer no
-/// selection folds is refused `validation_selection_underivable`) and never validates a tombstone.
-pub(crate) fn touches_criteria(fields: &Value) -> bool {
-    fields.get("steps").is_some() || fields.get("success_criteria").is_some()
-}
 
 /// The problems of a procedure's effective `success_criteria` against its effective steps: none when the procedure
 /// does not decode to `ProcedureStep` bodies (`runtime::spaces::base_steps` — legacy non-runnable rows are
@@ -207,27 +202,22 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
 
 /// Validate a `procedure` row write against the effective procedure of every selection that folds the written
 /// layer. `prospective` is the row as it will be current after this revision (fields after the summary recompute,
-/// `rev` = the new revision). Errors, all 422: `invalid_row` with `errors[]` for an invalid effective
-/// `success_criteria`, or for a write that converts a previously runnable effective procedure into a non-runnable
-/// one (`errors[].field = "steps"`); `validation_selection_underivable` when no derived selection folds the layer
-/// (including a region sub-layer no stored selection names — only for writes touching `steps`/`success_criteria`
-/// or an `add`); `validation_incomplete` when the fold inputs (profile/axis-rule definition rows, the target fold)
-/// are unreadable. A stored selection that does not deserialize is skipped per candidate.
+/// `rev` = the new revision). Every non-tombstone write is validated (never gated on the request fields touching
+/// `steps` / `success_criteria` — a label-only patch still defines the layer's row and changes the effective fold).
+/// Errors, all 422: `invalid_row` with `errors[]` for an invalid effective `success_criteria`, or for a write that
+/// converts a previously runnable effective procedure into a non-runnable one (`errors[].field = "steps"`);
+/// `validation_selection_underivable` when no derived selection folds the layer (including a region sub-layer no
+/// stored selection names); `validation_incomplete` when the fold inputs are unreadable (a malformed
+/// profile/axis-rule definition row anywhere in the head, or a derived selection's fold failing). A stored
+/// selection that does not deserialize is skipped per candidate.
 pub(crate) async fn validate_procedure_write(
     conn: &mut PgConnection,
     layer: &Layer,
     prospective: &compile::Row,
 ) -> ApiResult<()> {
     let key = prospective.key.as_str();
-    // Criteria validation is strict for `add`s and `patch`es touching `steps`/`success_criteria`; every
-    // non-tombstone write still gets the runnable -> non-runnable transition check below.
-    let check_criteria = prospective.op == Op::Add || touches_criteria(&prospective.fields);
     let head = templates::head_model(&mut *conn).await?;
     if let Some(first) = head.errors.first() {
-        if !check_criteria {
-            // an unrelated patch (label/description/summary) does not fail on a malformed definition row elsewhere
-            return Ok(());
-        }
         return Err(ApiError::Unprocessable(
             "validation_incomplete",
             format!(
@@ -290,9 +280,6 @@ pub(crate) async fn validate_procedure_write(
                 continue;
             }
             Err(errors) => {
-                if !check_criteria {
-                    continue; // an unrelated patch is not failed by a fold error elsewhere
-                }
                 let detail = errors
                     .iter()
                     .map(|e| format!("{}: {}", e.code, e.message))
@@ -320,9 +307,6 @@ pub(crate) async fn validate_procedure_write(
         ) {
             Ok(f) => f,
             Err(errors) => {
-                if !check_criteria {
-                    continue;
-                }
                 let detail = errors
                     .iter()
                     .map(|e| format!("{}: {}", e.code, e.message))
@@ -339,7 +323,9 @@ pub(crate) async fn validate_procedure_write(
         };
         folded_any = true;
         let after_runnable = folded_runnable(key, folded.fields.as_ref());
-        if check_criteria && let Some(fields) = &folded.fields {
+        // `criteria_problems` returns empty for a non-runnable effective procedure (legacy grandfathering), so
+        // calling it for every write keeps legacy non-runnable rows editable while validating every runnable fold.
+        if let Some(fields) = &folded.fields {
             for problem in criteria_problems(key, fields) {
                 criteria.insert(problem);
             }
@@ -370,7 +356,7 @@ pub(crate) async fn validate_procedure_write(
             }
         }
     }
-    if check_criteria && !folded_any {
+    if !folded_any {
         return Err(ApiError::Unprocessable(
             "validation_selection_underivable",
             format!(
@@ -505,13 +491,5 @@ mod tests {
             Some(json!(["prose"])),
         );
         assert!(criteria_problems("x@1", &mixed).is_empty());
-    }
-
-    #[test]
-    fn touches_criteria_only_for_steps_or_success_criteria() {
-        assert!(touches_criteria(&json!({"steps": 1})));
-        assert!(touches_criteria(&json!({"success_criteria": []})));
-        assert!(!touches_criteria(&json!({"label": "x"})));
-        assert!(!touches_criteria(&json!({})));
     }
 }
