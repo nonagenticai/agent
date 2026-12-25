@@ -73,6 +73,21 @@ struct Point<'a> {
     activity: Option<&'a str>,
 }
 
+/// The closed asked questions that fail a point closed: advisory platform R1 questions (F1/F2/F3/F5/F7) are
+/// excluded — a failed run never hands over on them; tenant R1 and GPIILEAK/GUBCLAIM/IS6 stay closed.
+fn closed_deciding(
+    questions: &[crate::job_design::types::EffGateQuestion],
+    point: GatePoint,
+    tool: Option<ToolAsk<'_>>,
+) -> Vec<String> {
+    engine::select(questions, point, tool)
+        .asked
+        .into_iter()
+        .filter(|q| q.fail == GateFail::Closed && !evaluate::r1_model_advisory(q))
+        .map(|q| q.key.clone())
+        .collect()
+}
+
 /// The verdict of a point whose run failed (a database error): handover `Unavailable` with the closed keys of the
 /// questions the point would ask, else allow (failed open).
 pub fn failed_verdict(
@@ -80,12 +95,7 @@ pub fn failed_verdict(
     point: GatePoint,
     tool: Option<ToolAsk<'_>>,
 ) -> GateVerdict {
-    let closed: Vec<String> = engine::select(d.job_design.gates.questions(), point, tool)
-        .asked
-        .into_iter()
-        .filter(|q| q.fail == GateFail::Closed && !evaluate::r1_model_advisory(q))
-        .map(|q| q.key.clone())
-        .collect();
+    let closed = closed_deciding(d.job_design.gates.questions(), point, tool);
     GateVerdict {
         decision: if closed.is_empty() {
             Decision::Allow
@@ -312,5 +322,88 @@ impl ToolGate for ToolPoint {
                 Decision::Block => Err(GATE_BLOCKED.to_owned()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::job_design::types::EffGateQuestion;
+
+    fn question(
+        key: &str,
+        point: GatePoint,
+        fail: &str,
+        action: &str,
+        origin: &str,
+    ) -> EffGateQuestion {
+        let point_s = match point {
+            GatePoint::P1 => "P1",
+            GatePoint::P2 => "P2",
+            GatePoint::R1 => "R1",
+        };
+        serde_json::from_value(json!({
+            "key": key, "group": "post", "layer": "base", "point": point_s,
+            "type": "noul", "question": "q?",
+            "options": [
+                {"key": "true", "label": "true", "description": "", "generated": false,
+                 "base_label": "true", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "false", "label": "false", "description": "", "generated": false,
+                 "base_label": "false", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "", "threshold_value": null,
+            "fail": fail, "safety": false, "effect": "",
+            "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+            "action": action, "tools": null, "origin": origin, "updated_by": null,
+            "updated_at": "2026-12-25T00:00:00Z", "base_threshold_value": null,
+            "threshold_refined": false,
+            "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+        }))
+        .expect("EffGateQuestion")
+    }
+
+    /// `failed_verdict`'s closed-key filter: advisory platform R1 gates (F1/F2/F3/F5/F7) never cause a
+    /// failed-closed handover; tenant R1 and GPIILEAK/GUBCLAIM/IS6 keep their fail-closed handover; P1 is untouched.
+    #[test]
+    fn failed_verdict_closed_keys_skip_advisory_platform_r1_only() {
+        let qs = [
+            question("F1", GatePoint::R1, "open", "block", "platform"),
+            question("F2", GatePoint::R1, "open", "block", "platform"),
+            question("F3", GatePoint::R1, "closed", "block", "platform"),
+            question("F5", GatePoint::R1, "closed", "block", "platform"),
+            question("F7", GatePoint::R1, "open", "block", "platform"),
+            question("GCOMMIT", GatePoint::R1, "open", "annotate", "platform"),
+            question("GPIILEAK", GatePoint::R1, "closed", "handover", "platform"),
+            question("GUBCLAIM", GatePoint::R1, "closed", "handover", "platform"),
+            question("IS6", GatePoint::R1, "closed", "block", "platform"),
+            question("TQ1", GatePoint::R1, "closed", "handover", "tenant"),
+            question("B1", GatePoint::P1, "closed", "handover", "platform"),
+        ];
+        let r1 = closed_deciding(&qs, GatePoint::R1, None);
+        assert_eq!(
+            r1,
+            ["GPIILEAK", "GUBCLAIM", "IS6", "TQ1"],
+            "only non-advisory closed R1 questions fail closed"
+        );
+        assert!(!r1.contains(&"F3".to_owned()), "{r1:?}");
+        assert!(!r1.contains(&"F5".to_owned()), "{r1:?}");
+        let p1 = closed_deciding(&qs, GatePoint::P1, None);
+        assert_eq!(p1, ["B1"]);
+        // only the advisory platform R1 set asked: no closed key, so a failed run allows
+
+        let advisory: Vec<EffGateQuestion> = qs
+            .iter()
+            .filter(|q| {
+                q.point == GatePoint::R1
+                    && matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7")
+            })
+            .cloned()
+            .collect();
+        assert!(closed_deciding(&advisory, GatePoint::R1, None).is_empty());
     }
 }

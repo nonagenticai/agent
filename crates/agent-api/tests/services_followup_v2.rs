@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::Outcome;
-use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
+use agent_api::job_design::types::{
+    EffGateQuestion, GateAction, GateDecision, GateFail, GatePoint,
+};
 use agent_api::services::{self, policy};
 use agent_api::tenancy::begin_scoped;
 use agent_api::validation::judge::{self, Judge, Question, Says};
@@ -498,6 +500,122 @@ fn gate_question() -> EffGateQuestion {
                   "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
     }))
     .expect("EffGateQuestion")
+}
+
+/// The live base R1 gate set (`w1-platform-gates-before.json`): keys, fail policy and actions as deployed.
+fn base_r1_questions() -> Vec<EffGateQuestion> {
+    let mut out = Vec::new();
+    for (key, fail, action) in [
+        ("F1", GateFail::Open, GateAction::Block),
+        ("F2", GateFail::Open, GateAction::Block),
+        ("F3", GateFail::Closed, GateAction::Block),
+        ("F5", GateFail::Closed, GateAction::Block),
+        ("F7", GateFail::Open, GateAction::Block),
+        ("GCOMMIT", GateFail::Open, GateAction::Annotate),
+        ("GPIILEAK", GateFail::Closed, GateAction::Handover),
+        ("GUBCLAIM", GateFail::Closed, GateAction::Handover),
+        ("IS6", GateFail::Closed, GateAction::Block),
+    ] {
+        let mut q = gate_question();
+        q.key = key.to_owned();
+        q.fail = fail;
+        q.action = action;
+        out.push(q);
+    }
+    out
+}
+
+/// The approved #256 design makes only platform R1 F1/F2/F3/F5/F7 advisory. The real base set also carries
+/// GPIILEAK, GUBCLAIM and IS6 (closed), so an R1 decision-model outage over that set is `FailedClosed` handover,
+/// while the advisory subset fails open unless a deterministic net fires.
+#[tokio::test]
+async fn r1_outage_advisory_subset_fails_open_but_gpiileak_gubclaim_fail_closed() {
+    let decision_app = Router::new().route(
+        "/v1/systemone",
+        post(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"detail": "down"})),
+            )
+        }),
+    );
+    let dl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decision_base = format!("http://{}", dl.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(dl, decision_app).await.unwrap() });
+
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    common::services::decision_model(&e, tenant, &decision_base, "jev-test", "laya-key").await;
+    let job = f.job_ref();
+    let base = base_r1_questions();
+    let state = json!({
+        "reply": "That's a fair question. What made you curious about it?",
+        "operations": [],
+        "facts": {},
+        "cited_passages": [],
+        "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
+    });
+    async fn run_r1(
+        e: &common::TestEnv,
+        tenant: Uuid,
+        job: &JobRef,
+        questions: &[EffGateQuestion],
+        state: Value,
+    ) -> engine::GateRun {
+        engine::evaluate(
+            &e.state,
+            EvalInput {
+                tenant,
+                job,
+                of: &DesignOf::Draft,
+                questions,
+                point: GatePoint::R1,
+                tool: None,
+                state,
+                response_context: None,
+                usage: UsageBy {
+                    actor: "callers:runtime",
+                    activity: None,
+                    conversation_id: None,
+                    case_id: None,
+                },
+                log: None,
+            },
+        )
+        .await
+        .expect("gate evaluation")
+    }
+
+    // The real base set: GPIILEAK, GUBCLAIM and IS6 are non-advisory closed questions -> FailedClosed handover.
+    let full = run_r1(&e, tenant, &job, &base, state.clone()).await;
+    assert_eq!(full.result.outcome, Outcome::FailedClosed, "{full:?}");
+    assert_eq!(full.result.decision, GateDecision::Handover, "{full:?}");
+    for k in ["GPIILEAK", "GUBCLAIM", "IS6"] {
+        assert!(
+            full.result.deciding.contains(&k.to_owned()),
+            "{k} decides the handover: {:?}",
+            full.result
+        );
+    }
+    for k in ["F1", "F2", "F3", "F5", "F7"] {
+        assert!(
+            !full.result.deciding.contains(&k.to_owned()),
+            "{k} is advisory: {:?}",
+            full.result
+        );
+    }
+
+    // Only the advisory platform R1 set: the outage resolves FailedOpen allow.
+    let advisory: Vec<EffGateQuestion> = base
+        .iter()
+        .filter(|q| matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7"))
+        .cloned()
+        .collect();
+    let sub = run_r1(&e, tenant, &job, &advisory, state).await;
+    assert_eq!(sub.result.outcome, Outcome::FailedOpen, "{sub:?}");
+    assert_eq!(sub.result.decision, GateDecision::Allow, "{sub:?}");
+    assert!(sub.result.deciding.is_empty(), "{sub:?}");
 }
 
 /// @verify=TSA2.5.1

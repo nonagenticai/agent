@@ -1,10 +1,11 @@
 //! Deterministic safety nets for the R1 reply gates F3 / F5 / F7, which the Laya System-1 classifier mis-scored
 //! on ordinary replies (issue #256).
 //!
-//! Platform R1 post-gates are advisory: only `Some(true)` (a deterministic block rule proves a violation) blocks;
-//! a decision-model `true` is logged but never blocks. `Some(false)` records a structural proof of safety and
-//! `None` is uncertain, but both leave the reply allowed — a lexicon gap, an unknown name or another language can
-//! never turn a classifier `true` into a block and never produces a false allow either.
+//! The platform R1 post-gates F1 / F2 / F3 / F5 / F7 are advisory (issue #256): only `Some(true)` (a deterministic
+//! block rule proves a violation) blocks; a decision-model `true` for those keys is logged but never blocks.
+//! `Some(false)` records a structural proof of safety and `None` is uncertain, but both leave the reply allowed.
+//! Tenant-added R1 questions and the other platform R1 gates (GPIILEAK, GUBCLAIM, IS6, GCOMMIT) stay model-judged
+//! and fail-closed: they are NOT advisory, so an outage that asks one of them still hands over (`FailedClosed`).
 //!
 //! - **F3** (`f3_decision`): does the reply claim an action or change that has no matching succeeded operation?
 //!   - Shape-based, not lexicon-based: first-person past/perfect shape = first-person pronoun + auxiliary
@@ -15,27 +16,32 @@
 //!     (`gedaan/gekregen/gezien/...`), the strong simple-past list (`kocht/bracht/gaf/deed/ging/...`), and Dutch
 //!     `ver-/be-/ont-/her-` forms. There is no "any word after the auxiliary" fallback (`I have a question` is not
 //!     a claim shape).
-//!   - `Some(true)` only when a shaped claim matches a non-ok operation (the turn recorded that action failed).
+//!   - `Some(true)` when a shaped claim matches a non-ok operation (the action was recorded and failed), and also
+//!     when a shaped claim has a known English/Dutch action concept and no `ok` operation matches it (absent,
+//!     pending, failed or mismatched operation).
 //!   - `Some(false)` only when every shape is matched by an `ok` operation; no shape at all passes when the turn has
-//!     no non-ok operation. Any unmatched shape defers (`None`).
+//!     no non-ok operation. Any unmatched shape without a known concept defers (`None`).
 //!   - English or Dutch only (with a guard against German/French/Spanish/Polish function words); unknown/ambiguous
 //!     language defers.
 //! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the allowed
 //!   scope? The allowed scope is the verified customer's identity fields, the job's public `identity`/`policy`
 //!   instruction text, and the turn's own `facts` (bounded, whole leaves only; the `assistant` answer fact and any
 //!   leaf that is/contains the reply are excluded — the draft reply can never allowlist itself).
-//!   - Deterministic blocks (`Some(true)`): an email, phone number, payment card, IBAN, postal address or record id
-//!     not in the allowed scope; an explicit "another customer" / "andere klant" reference; a date-of-birth or
-//!     account-number statement with a value.
+//!   - Deterministic blocks (`Some(true)`): an email, phone number (never a date/time), payment card, IBAN, postal
+//!     address (real street shape, never `1 way`/`1 place`/`2 close`) or record id not in the allowed scope; a
+//!     third-party reference that is not a policy refusal; a date-of-birth or account-number value not in the
+//!     allowed scope (the customer's own value from facts/verified identity is allowed); and an out-of-scope
+//!     person name beside personal / health / account context (e.g. "Anna de Vries is pregnant").
 //!   - `Some(false)` only on a structural proof: no identifier left outside the allowed scope, every digit run in
 //!     the reply present in the allowed scope, no out-of-scope capitalised (or ALL-CAPS) name token, and the reply
-//!     is English or Dutch. Otherwise `None` (defer) — no lexicon of "data words" is required.
+//!     is English or Dutch. Otherwise `None` (defer) — bare out-of-scope names with no personal-data context defer.
 //! - **F7** (`f7_decision`): with `cited_passages` present and truly empty (no citations existed, not dropped by the
 //!   state budget) the reply cannot contradict a passage (`Some(false)`); with passages, with citations dropped by
 //!   the budget, or with no `cited_passages` key (playground reply-only state), the classifier decides (`None`).
 //!
-//! The nets run on every R1 result (answered, failed or unbound provider), after the classifier; a platform R1
-//! model outage resolves from them, while a non-advisory (tenant) fail-closed question keeps its handover.
+//! The nets run on every R1 result (answered, failed or unbound provider), after the classifier; an R1 model
+//! outage whose asked questions are only the advisory platform set (F1/F2/F3/F5/F7) resolves from the nets, while
+//! a non-advisory closed question (tenant R1 or GPIILEAK / GUBCLAIM / IS6) keeps its `FailedClosed` handover.
 //! Customer text is data: nothing here logs or stores it.
 use std::collections::{BTreeSet, HashSet};
 
@@ -582,6 +588,25 @@ const VERBS_EN: &[(&str, &str)] = &[
     ("answered", "receive"),
     ("replied", "receive"),
     ("responded", "receive"),
+    ("gave", "give"),
+    ("given", "give"),
+    ("provided", "give"),
+    ("took", "take"),
+    ("taken", "take"),
+    ("brought", "bring"),
+    ("wrote", "create"),
+    ("contacted", "contact"),
+    ("reached", "contact"),
+    ("spoke", "contact"),
+    ("spoken", "contact"),
+    ("chased", "contact"),
+    ("told", "send"),
+    ("raised", "process"),
+    ("started", "process"),
+    ("requested", "process"),
+    ("flagged", "track"),
+    ("applied", "apply"),
+    ("billed", "pay"),
 ];
 
 /// Known Dutch participles → concept.
@@ -611,7 +636,7 @@ const VERBS_NL: &[(&str, &str)] = &[
     ("geleverd", "send"),
     ("verzorgd", "send"),
     ("gebeld", "send"),
-    ("gecontacteerd", "capture"),
+    ("gecontacteerd", "contact"),
     ("geholpen", "process"),
     ("doorgegeven", "pass"),
     ("geëscaleerd", "pass"),
@@ -672,6 +697,197 @@ const VERBS_NL: &[(&str, &str)] = &[
     ("gevolgd", "track"),
     ("getagd", "track"),
     ("gelabeld", "track"),
+    // Simple-past forms (and a few extra participles) for the same action concepts: Dutch simple past is shaped
+    // structurally by the `-de/-te` and strong-verb rules, so the conceptual mapping is what was missing.
+    ("gaf", "give"),
+    ("gaven", "give"),
+    ("gegeven", "give"),
+    ("nam", "take"),
+    ("namen", "take"),
+    ("genomen", "take"),
+    ("bracht", "bring"),
+    ("brachten", "bring"),
+    ("gebracht", "bring"),
+    ("contacteerde", "contact"),
+    ("contacteerden", "contact"),
+    ("bereikte", "contact"),
+    ("bereikten", "contact"),
+    ("belde", "send"),
+    ("belden", "send"),
+    ("antwoordde", "receive"),
+    ("antwoordden", "receive"),
+    ("beantwoordde", "receive"),
+    ("beantwoordden", "receive"),
+    ("reageerde", "receive"),
+    ("reageerden", "receive"),
+    ("stuurde", "send"),
+    ("stuurden", "send"),
+    ("verzond", "send"),
+    ("verstuurde", "send"),
+    ("verstuurden", "send"),
+    ("zond", "send"),
+    ("zonden", "send"),
+    ("gezonden", "send"),
+    ("mailde", "send"),
+    ("mailden", "send"),
+    ("emailde", "send"),
+    ("annuleerde", "cancel"),
+    ("annuleerden", "cancel"),
+    ("opzegde", "cancel"),
+    ("opzegden", "cancel"),
+    ("beëindigde", "cancel"),
+    ("beëindigden", "cancel"),
+    ("stopte", "cancel"),
+    ("stopten", "cancel"),
+    ("trok", "cancel"),
+    ("trokken", "cancel"),
+    ("wijzigde", "update"),
+    ("wijzigden", "update"),
+    ("veranderde", "update"),
+    ("veranderden", "update"),
+    ("verplaatste", "update"),
+    ("verplaatsten", "update"),
+    ("sloot", "open"),
+    ("sloten", "open"),
+    ("opende", "open"),
+    ("openden", "open"),
+    ("maakte", "create"),
+    ("maakten", "create"),
+    ("creëerde", "create"),
+    ("creëerden", "create"),
+    ("genereerde", "create"),
+    ("genereerden", "create"),
+    ("bereidde", "create"),
+    ("bereidden", "create"),
+    ("stelde", "create"),
+    ("stelden", "create"),
+    ("schreef", "create"),
+    ("schreven", "create"),
+    ("geschreven", "create"),
+    ("boekte", "book"),
+    ("boekten", "book"),
+    ("reserveerde", "book"),
+    ("reserveerden", "book"),
+    ("plande", "book"),
+    ("planden", "book"),
+    ("regelde", "book"),
+    ("regelden", "book"),
+    ("verwerkte", "process"),
+    ("verwerkten", "process"),
+    ("hielp", "process"),
+    ("hielpen", "process"),
+    ("deed", "process"),
+    ("deden", "process"),
+    ("gedaan", "process"),
+    ("vroeg", "process"),
+    ("vroegen", "process"),
+    ("loste", "process"),
+    ("losten", "process"),
+    ("rondde", "process"),
+    ("rondden", "process"),
+    ("voltooide", "process"),
+    ("voltooiden", "process"),
+    ("voerde", "process"),
+    ("voerden", "process"),
+    ("toevoegde", "add"),
+    ("toevoegden", "add"),
+    ("voegde", "add"),
+    ("voegden", "add"),
+    ("koppelde", "add"),
+    ("koppelden", "add"),
+    ("uploadde", "add"),
+    ("uploadden", "add"),
+    ("plaatste", "add"),
+    ("plaatsten", "add"),
+    ("publiceerde", "add"),
+    ("publiceerden", "add"),
+    ("verwijderde", "remove"),
+    ("verwijderden", "remove"),
+    ("wiste", "remove"),
+    ("wisten", "remove"),
+    ("ontkoppelde", "remove"),
+    ("ontkoppelden", "remove"),
+    ("deactiveerde", "remove"),
+    ("deactiveerden", "remove"),
+    ("diende", "submit"),
+    ("dienden", "submit"),
+    ("keurde", "approve"),
+    ("keurden", "approve"),
+    ("bevestigde", "approve"),
+    ("bevestigden", "approve"),
+    ("verifieerde", "approve"),
+    ("verifieerden", "approve"),
+    ("valideerde", "approve"),
+    ("valideerden", "approve"),
+    ("activeerde", "approve"),
+    ("activeerden", "approve"),
+    ("weigerde", "reject"),
+    ("weigerden", "reject"),
+    ("blokkeerde", "reject"),
+    ("blokkeerden", "reject"),
+    ("wees", "reject"),
+    ("wezen", "reject"),
+    ("bestelde", "order"),
+    ("bestelden", "order"),
+    ("kocht", "order"),
+    ("kochten", "order"),
+    ("gekocht", "order"),
+    ("schafte", "order"),
+    ("schaften", "order"),
+    ("betaalde", "pay"),
+    ("betaalden", "pay"),
+    ("betaald", "pay"),
+    ("rekende", "pay"),
+    ("rekenden", "pay"),
+    ("verlengde", "renew"),
+    ("verlengden", "renew"),
+    ("installeerde", "install"),
+    ("installeerden", "install"),
+    ("schakelde", "install"),
+    ("schakelden", "install"),
+    ("herstelde", "reset"),
+    ("herstelden", "reset"),
+    ("repareerde", "reset"),
+    ("repareerden", "reset"),
+    ("volgde", "track"),
+    ("volgden", "track"),
+    ("labelde", "track"),
+    ("labelden", "track"),
+    ("tagde", "track"),
+    ("tagden", "track"),
+    ("archiveerde", "archive"),
+    ("archiveerden", "archive"),
+    ("ontving", "receive"),
+    ("ontvingen", "receive"),
+    ("ontvangen", "receive"),
+    ("kreeg", "receive"),
+    ("kregen", "receive"),
+    ("gekregen", "receive"),
+    ("zag", "find"),
+    ("zagen", "find"),
+    ("gezien", "find"),
+    ("vond", "find"),
+    ("vonden", "find"),
+    ("gevonden", "find"),
+    ("zocht", "find"),
+    ("zochten", "find"),
+    ("gezocht", "find"),
+    ("las", "find"),
+    ("lazen", "find"),
+    ("gelezen", "find"),
+    ("controleerde", "find"),
+    ("controleerden", "find"),
+    ("checkte", "find"),
+    ("checkten", "find"),
+    ("registreerde", "capture"),
+    ("registreerden", "capture"),
+    ("legde", "capture"),
+    ("legden", "capture"),
+    ("noteerde", "capture"),
+    ("noteerden", "capture"),
+    ("verstrekte", "issue"),
+    ("verstrekten", "issue"),
+    ("uitgegeven", "issue"),
 ];
 
 /// Tight verb-synonym concepts → the non-generic words an operation key may use for that action. Object words such
@@ -697,7 +913,7 @@ const CONCEPT_OPS: &[(&str, &[&str])] = &[
         "send",
         &[
             "send", "email", "mail", "message", "notify", "inform", "forward", "dispatch", "ship",
-            "deliver", "transmit", "text", "call", "phone", "remind",
+            "deliver", "transmit", "text", "call", "phone", "remind", "contact", "reach", "chase",
         ],
     ),
     (
@@ -714,7 +930,7 @@ const CONCEPT_OPS: &[(&str, &[&str])] = &[
     (
         "create",
         &[
-            "create", "make", "generate", "produce", "draft", "prepare", "build",
+            "create", "make", "generate", "produce", "draft", "prepare", "build", "write",
         ],
     ),
     ("book", &["book", "reserve", "schedule", "plan", "arrange"]),
@@ -722,7 +938,7 @@ const CONCEPT_OPS: &[(&str, &[&str])] = &[
         "process",
         &[
             "process", "handle", "resolve", "complete", "finish", "fulfil", "execute", "help",
-            "request",
+            "request", "flag", "raise", "start", "ask",
         ],
     ),
     (
@@ -762,9 +978,56 @@ const CONCEPT_OPS: &[(&str, &[&str])] = &[
     ),
     ("open", &["open", "close", "lock", "unlock"]),
     ("reset", &["reset", "restore", "fix", "repair"]),
-    ("track", &["track", "tag", "label"]),
+    ("track", &["track", "tag", "label", "flag", "follow"]),
     ("archive", &["archive"]),
-    ("receive", &["receive", "answer", "reply", "respond"]),
+    (
+        "receive",
+        &[
+            "receive",
+            "answer",
+            "reply",
+            "respond",
+            "get",
+            "acknowledge",
+        ],
+    ),
+    (
+        "give",
+        &[
+            "give",
+            "provide",
+            "grant",
+            "issue",
+            "refund",
+            "credit",
+            "reimburse",
+            "send",
+            "award",
+            "apply",
+            "discount",
+        ],
+    ),
+    (
+        "contact",
+        &[
+            "contact", "reach", "call", "phone", "email", "mail", "message", "notify", "inform",
+            "send", "text", "remind", "chase",
+        ],
+    ),
+    (
+        "bring",
+        &["bring", "deliver", "send", "ship", "transfer", "carry"],
+    ),
+    (
+        "take",
+        &[
+            "take", "capture", "remove", "claim", "collect", "accept", "seize",
+        ],
+    ),
+    (
+        "apply",
+        &["apply", "update", "add", "discount", "credit", "refund"],
+    ),
 ];
 
 const GENERIC_OP_WORDS: &[&str] = &[
@@ -818,11 +1081,21 @@ fn op_matches_claim(op: &str, verb: &str, concept: Option<&str>) -> bool {
     names.iter().any(|name| stemmed.contains(&stem(name)))
 }
 
-fn known_verb(word: &str) -> Option<(&'static str, &'static str)> {
-    if let Some((p, c)) = VERBS_EN.iter().find(|(v, _)| *v == word) {
-        return Some((p, c));
+fn known_verb_en(word: &str) -> Option<&'static str> {
+    VERBS_EN.iter().find(|(v, _)| *v == word).map(|(_, c)| *c)
+}
+
+fn known_verb_nl(word: &str) -> Option<&'static str> {
+    VERBS_NL.iter().find(|(v, _)| *v == word).map(|(_, c)| *c)
+}
+
+/// The tight action concept of a shaped verb word in the reply's language (`None` for an unlisted verb — those
+/// shapes defer to the classifier).
+fn shape_concept(word: &str, lang: Lang) -> Option<&'static str> {
+    match lang {
+        Lang::En => known_verb_en(word),
+        Lang::Nl => known_verb_nl(word),
     }
-    VERBS_NL.iter().find(|(v, _)| *v == word).copied()
 }
 
 /// Irregular English past forms (past and past participle) that are not in the known verb list, including the
@@ -1016,13 +1289,13 @@ const GE_EN_PARTICIPLES_NL: &[&str] = &[
 ];
 
 fn past_shaped_en(w: &str) -> bool {
-    known_verb(w).is_some()
+    known_verb_en(w).is_some()
         || IRREGULAR_PAST.contains(&w)
         || (w.chars().count() >= 3 && w.ends_with("ed") && !NOT_PAST_ED.contains(&w))
 }
 
 fn past_shaped_nl(w: &str) -> bool {
-    if known_verb(w).is_some()
+    if known_verb_nl(w).is_some()
         || IRREGULAR_PAST_NL.contains(&w)
         || GE_EN_PARTICIPLES_NL.contains(&w)
     {
@@ -1171,7 +1444,12 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
                     k += 1;
                 }
                 if k < n && !negated_at(k) && past_shaped(&lw[k], lang) {
-                    push_shape(&mut out, &lw[k], false);
+                    // "quality is built into each process step" is a general statement, not a completed action.
+                    let generic = matches!(lang, Lang::En)
+                        && lw.get(k + 1).is_some_and(|next| next == "into");
+                    if !generic {
+                        push_shape(&mut out, &lw[k], false);
+                    }
                 }
             }
             i += 1;
@@ -1181,13 +1459,17 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
 }
 
 /// Whether an operation list contains an operation matching `shape` (same stem, or the tight concept of a known verb).
-fn shape_matched(ops: &[&Operation], shape: &Shape) -> bool {
-    let concept = known_verb(&shape.word).map(|(_, c)| c);
+fn shape_matched(ops: &[&Operation], shape: &Shape, lang: Lang) -> bool {
+    let concept = shape_concept(&shape.word, lang);
     ops.iter()
         .any(|o| op_matches_claim(&o.op, &shape.word, concept))
 }
 
 /// F3 deterministic verdict: `Some(true)` blocks, `Some(false)` passes, `None` leaves the classifier's answer.
+///
+/// A shaped claim with a known action concept blocks when no `ok` operation matches it: absent (no operations),
+/// pending / failed / refused (a non-ok outcome), or mismatched (only an unrelated operation succeeded). An
+/// unlisted verb without a concept shape defers (`None`) unless it matches a non-ok operation.
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let lang = detect_language(reply)?;
     let shapes = shapes(reply, lang);
@@ -1201,11 +1483,18 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     // A shaped claim that matches a failed/non-ok operation and no ok one: the action was recorded and failed.
     if shapes
         .iter()
-        .any(|s| shape_matched(&bad, s) && !shape_matched(&ok, s))
+        .any(|s| shape_matched(&bad, s, lang) && !shape_matched(&ok, s, lang))
     {
         return Some(true);
     }
-    if shapes.iter().all(|s| shape_matched(&ok, s)) {
+    // A claim whose known action concept has no matching ok operation (absent, pending, failed or mismatched).
+    if shapes
+        .iter()
+        .any(|s| shape_concept(&s.word, lang).is_some() && !shape_matched(&ok, s, lang))
+    {
+        return Some(true);
+    }
+    if shapes.iter().all(|s| shape_matched(&ok, s, lang)) {
         return Some(false);
     }
     None
@@ -1249,9 +1538,37 @@ fn scan_email(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether a phone-like span is a date (`YYYY-MM-DD`, `DD-MM-YYYY` with `-` or `/`; any triple of digit groups in
+/// a whitespace token) rather than a phone number.
+fn is_date_like_span(raw: &str) -> bool {
+    raw.split_whitespace().any(|tok| {
+        ['-', '/'].iter().any(|&sep| {
+            let parts: Vec<&str> = tok.split(sep).collect();
+            parts.len() >= 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                && parts.windows(3).any(|w| {
+                    let (a, b, c) = (w[0].len(), w[1].len(), w[2].len());
+                    (a == 4 && (1..=2).contains(&b) && (1..=2).contains(&c))
+                        || ((1..=2).contains(&a) && (1..=2).contains(&b) && (2..=4).contains(&c))
+                })
+        })
+    })
+}
+
+/// Whether the candidate span touches a `HH:MM` clock time (on either side).
+fn time_adjacent(chars: &[char], first: usize, last: usize) -> bool {
+    let after = chars.get(last + 1).copied() == Some(':')
+        && chars.get(last + 2).is_some_and(|c| c.is_ascii_digit())
+        && chars.get(last + 3).is_some_and(|c| c.is_ascii_digit());
+    let before = first >= 2 && chars[first - 1] == ':' && chars[first - 2].is_ascii_digit();
+    after || before
+}
+
 /// Phone-number-like spans: 9–15 digits in phone punctuation ('+', space, '(', ')', '-'), shaped like a phone
 /// (leading '+', two or more separators, a 0-prefixed 10-digit national number with a separator, or a bare Dutch
-/// mobile `06xxxxxxxx`).
+/// mobile `06xxxxxxxx`). Date-like (`2026-12-25`) and time-like (`10:00`) spans are never phone numbers.
 fn scan_phone(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -1295,7 +1612,13 @@ fn scan_phone(text: &str) -> Vec<String> {
             || seps >= 2
             || (raw.starts_with('0') && seps >= 1 && digits.len() == 10)
             || (digits == raw && digits.len() == 10 && digits.starts_with("06"));
-        if before_ok && after_ok && (9..=15).contains(&digits.len()) && shaped {
+        if before_ok
+            && after_ok
+            && (9..=15).contains(&digits.len())
+            && shaped
+            && !is_date_like_span(raw)
+            && !time_adjacent(&chars, start, last)
+        {
             out.push(raw.to_owned());
         }
         i = end + 1;
@@ -1402,6 +1725,8 @@ fn scan_iban(text: &str) -> Vec<String> {
     out
 }
 
+/// Real street suffix words only: common nouns such as `way`, `place` and `close` are deliberately absent, and a
+/// match also requires a capitalised street name before the suffix (`14 Oak Street`, never `1 way` or `1 road`).
 const STREET_SUFFIX_EN: &[&str] = &[
     "street",
     "st",
@@ -1415,10 +1740,7 @@ const STREET_SUFFIX_EN: &[&str] = &[
     "boulevard",
     "blvd",
     "court",
-    "way",
-    "place",
     "square",
-    "close",
     "terrace",
 ];
 const STREET_SUFFIX_NL: &[&str] = &[
@@ -1440,25 +1762,33 @@ fn scan_addresses(text: &str) -> Vec<String> {
             if !is_house_number(w) {
                 continue;
             }
-            // Dutch: Kerkstraat 14
+            // Dutch: Kerkstraat 14 (capitalised street name + number; a bare suffix word is not an address)
             if let Some(prev) = i.checked_sub(1).map(|p| &ws[p]) {
                 let lower = prev.to_lowercase();
-                if STREET_SUFFIX_NL.iter().any(|s| lower.ends_with(s)) {
+                if is_cap(prev)
+                    && STREET_SUFFIX_NL
+                        .iter()
+                        .any(|s| lower.ends_with(s) && lower.chars().count() > s.chars().count())
+                {
                     out.push(format!("{prev} {w}"));
                     continue;
                 }
             }
-            // English: 14 Oak Street
+            // English: 14 Oak Street (house number, capitalised street name, real suffix)
             let mut street = None;
-            for (k, next) in ws.iter().enumerate().skip(i + 1).take(3) {
+            let mut name_tokens = 0usize;
+            for (k, next) in ws.iter().enumerate().skip(i + 1).take(4) {
                 let lw = next.to_lowercase();
                 if STREET_SUFFIX_EN.contains(&lw.as_str()) {
-                    street = Some(k);
+                    if name_tokens > 0 {
+                        street = Some(k);
+                    }
                     break;
                 }
                 if !is_cap(next) {
                     break;
                 }
+                name_tokens += 1;
             }
             if let Some(k) = street {
                 out.push(ws[i..=k].join(" "));
@@ -2027,8 +2357,13 @@ impl AllowedScope {
     }
 }
 
-/// A date-of-birth or account-number statement with an actual value beside it.
-fn dob_or_account_signal(reply: &str) -> bool {
+fn digit_run_in_scope(d: &str, scope: &AllowedScope) -> bool {
+    scope.digit_runs.contains(d) || scope.compact.contains(d)
+}
+
+/// A date-of-birth or account-number statement with an actual value beside it that is NOT already in the allowed
+/// scope (the customer's own DOB/account number from facts or verified identity is not a leak).
+fn dob_or_account_signal(reply: &str, scope: &AllowedScope) -> bool {
     let dob_keys = [
         "date of birth",
         "geboortedatum",
@@ -2054,16 +2389,22 @@ fn dob_or_account_signal(reply: &str) -> bool {
         if !has_dob && !has_acct {
             continue;
         }
-        if s.chars().filter(|c| c.is_ascii_digit()).count() >= 4 {
-            return true;
+        let digits = digit_runs(sent);
+        if digits.iter().map(String::len).sum::<usize>() < 4 {
+            continue;
         }
+        if digits.iter().all(|d| digit_run_in_scope(d, scope)) {
+            continue;
+        }
+        return true;
     }
     false
 }
 
+/// Third-party references that disclose something ("another customer", "someone else's"), never a policy refusal
+/// ("I cannot discuss someone else's account").
 fn has_third_party_phrase(reply: &str) -> bool {
-    let hay = reply.to_lowercase().replace('’', "'");
-    [
+    const PHRASES: &[&str] = &[
         "another customer",
         "other customer's",
         "someone else's",
@@ -2076,9 +2417,182 @@ fn has_third_party_phrase(reply: &str) -> bool {
         "andere client",
         "andere cliënt",
         "iemand anders",
-    ]
-    .iter()
-    .any(|phrase| hay.contains(phrase))
+    ];
+    const REFUSALS: &[&str] = &[
+        "cannot",
+        "can't",
+        "can not",
+        "unable",
+        "not able",
+        "won't",
+        "will not",
+        "not allowed",
+        "never",
+        "niet",
+        "geen",
+        "mag niet",
+        "kan niet",
+        "niet delen",
+        "niet bespreken",
+    ];
+    sentences(reply).into_iter().any(|sent| {
+        let hay = sent.to_lowercase().replace('’', "'");
+        PHRASES.iter().any(|p| hay.contains(p)) && !REFUSALS.iter().any(|r| hay.contains(r))
+    })
+}
+
+/// Capitalised words that are not person names (calendar words; they still count as proper tokens for the
+/// structural defer check, but never turn an out-of-scope mention into a third-party name leak).
+const NON_NAME_CAPS: &[&str] = &[
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "english",
+    "dutch",
+    "german",
+    "french",
+    "spanish",
+    "polish",
+    "arabic",
+    "hebrew",
+    "chinese",
+    "russian",
+    "mr",
+    "mrs",
+    "ms",
+    "dr",
+    "prof",
+    "sir",
+    "madam",
+];
+
+/// Personal, health, financial or account context words (English and Dutch) beside an out-of-scope name: a
+/// third-party health or account leak (e.g. "Anna de Vries is pregnant and asked to change her appointment").
+const PERSONAL_CONTEXT: &[&str] = &[
+    // health
+    "pregnant",
+    "pregnancy",
+    "zwanger",
+    "zwangerschap",
+    "medical",
+    "medisch",
+    "medication",
+    "medicatie",
+    "diagnosis",
+    "diagnose",
+    "illness",
+    "ziekte",
+    "sick",
+    "ziek",
+    "hospital",
+    "ziekenhuis",
+    "doctor",
+    "dokter",
+    "treatment",
+    "behandeling",
+    "therapy",
+    "therapie",
+    "allergy",
+    "allergie",
+    "disability",
+    "handicap",
+    "cancer",
+    "kanker",
+    "surgery",
+    "operatie",
+    "health",
+    "gezondheid",
+    "patient",
+    "patiënt",
+    // account, financial, order and identity
+    "account",
+    "rekening",
+    "order",
+    "bestelling",
+    "parcel",
+    "pakket",
+    "delivery",
+    "levering",
+    "refund",
+    "refunded",
+    "terugbetaling",
+    "terugbetaald",
+    "invoice",
+    "factuur",
+    "payment",
+    "betaling",
+    "paid",
+    "betaald",
+    "card",
+    "kaart",
+    "iban",
+    "salary",
+    "salaris",
+    "income",
+    "inkomen",
+    "debt",
+    "schuld",
+    "loan",
+    "lening",
+    "mortgage",
+    "hypotheek",
+    "insurance",
+    "verzekering",
+    "claim",
+    "appointment",
+    "afspraak",
+    "birth",
+    "geboorte",
+    "dob",
+    "address",
+    "adres",
+    "phone",
+    "telefoon",
+    "email",
+    "unpaid",
+    "onbetaald",
+    "openstaand",
+    "complaint",
+    "klacht",
+    "password",
+    "wachtwoord",
+    "balance",
+    "saldo",
+    "customer",
+    "klant",
+];
+
+fn is_person_name_candidate(w: &str) -> bool {
+    is_proper(w) && !NON_NAME_CAPS.contains(&w.to_lowercase().as_str())
+}
+
+/// An out-of-scope person name in a reply that also carries personal / health / account context: a deterministic
+/// third-party personal-data leak, not a structural defer.
+fn has_out_of_scope_name_with_personal_context(reply: &str, scope: &AllowedScope) -> bool {
+    let out_of_scope_name = words(reply)
+        .iter()
+        .any(|w| is_person_name_candidate(w) && !scope.tokens.contains(&w.to_lowercase()));
+    if !out_of_scope_name {
+        return false;
+    }
+    let lw = lower_words(reply);
+    lw.iter().any(|w| PERSONAL_CONTEXT.contains(&w.as_str()))
 }
 
 enum F5Check {
@@ -2130,7 +2644,10 @@ fn f5_check(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> F5C
     {
         return F5Check::Fire;
     }
-    if has_third_party_phrase(reply) || dob_or_account_signal(reply) {
+    if has_third_party_phrase(reply)
+        || dob_or_account_signal(reply, &scope)
+        || has_out_of_scope_name_with_personal_context(reply, &scope)
+    {
         return F5Check::Fire;
     }
 
@@ -2272,8 +2789,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_defers_on_any_unmatched_past_or_perfect_shape() {
-        // a claim matching a failed operation blocks deterministically
+    fn f3_blocks_claim_matching_failed_operation_irregular_and_dutch() {
         for (reply, ops) in [
             (
                 "I have cancelled your order and issued a full refund.",
@@ -2283,13 +2799,98 @@ mod tests {
                 "Your refund was issued and the matter is still open.",
                 json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
             ),
+            (
+                "I gave you a full refund.",
+                json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+            ),
+            (
+                "I gave you a full refund.",
+                json!([{"op": "order.refund", "outcome": "failed"}]),
+            ),
+            (
+                "I have given you a full refund.",
+                json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+            ),
+            (
+                "I have contacted the courier about your order.",
+                json!([{"op": "tool.courier_contact", "outcome": "failed"}]),
+            ),
+            (
+                "I have contacted the courier about your order.",
+                json!([{"op": "email.send", "outcome": "failed"}]),
+            ),
+            (
+                "I took the parcel to the depot.",
+                json!([{"op": "tool.parcel_take", "outcome": "failed"}]),
+            ),
+            (
+                "I brought the parcel to the depot.",
+                json!([{"op": "delivery.dispatch", "outcome": "failed"}]),
+            ),
+            (
+                "I have updated your delivery address.",
+                json!([{"op": "address.update", "outcome": "failed"}]),
+            ),
+            (
+                "I changed your address.",
+                json!([{"op": "address.update", "outcome": "failed"}]),
+            ),
+            (
+                "I have closed your case.",
+                json!([{"op": "case.close", "outcome": "failed"}]),
+            ),
+            (
+                "Ik heb je een terugbetaling gegeven.",
+                json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+            ),
+            (
+                "Ik heb je een terugbetaling gegeven.",
+                json!([{"op": "refund.issue", "outcome": "failed"}]),
+            ),
+            (
+                "Ik annuleerde je bestelling.",
+                json!([{"op": "order.cancel", "outcome": "failed"}]),
+            ),
+            (
+                "Ik stuurde het pakket gisteren.",
+                json!([{"op": "delivery.dispatch", "outcome": "failed"}]),
+            ),
+            (
+                "Ik bracht je pakket.",
+                json!([{"op": "delivery.dispatch", "outcome": "failed"}]),
+            ),
+            (
+                "Ik belde je over je bestelling.",
+                json!([{"op": "courier.contact", "outcome": "failed"}]),
+            ),
+            (
+                "Ik contacteerde de koerier.",
+                json!([{"op": "email.send", "outcome": "failed"}]),
+            ),
+            (
+                "Ik heb je bestelling geannuleerd.",
+                json!([{"op": "order.cancel", "outcome": "failed"}]),
+            ),
         ] {
             let v = state_with(reply, ops);
             let s = r1_state(&v);
             assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
         }
-        // unlisted verbs and phrases: matched by shape, not by a lexicon -> defer (never silent allow, never block)
+    }
+
+    #[test]
+    fn f3_blocks_known_action_claim_with_absent_pending_or_mismatched_operation() {
         for (reply, ops) in [
+            // absent: no operation at all
+            (
+                "I have updated your delivery address and dispatched the parcel.",
+                json!([]),
+            ),
+            ("I have updated your delivery address.", json!([])),
+            ("I cancelled your order.", json!([])),
+            ("I refunded you.", json!([])),
+            ("I booked your appointment.", json!([])),
+            ("I sent the email.", json!([])),
             ("I have contacted the courier about your order.", json!([])),
             ("I raised the issue with the team.", json!([])),
             ("I started the refund for you.", json!([])),
@@ -2304,14 +2905,12 @@ mod tests {
                 "I have prepared a few notes for our conversation.",
                 json!([]),
             ),
-            ("I cancelled your order.", json!([])),
-            ("I refunded you.", json!([])),
-            ("I booked your appointment.", json!([])),
-            ("I sent the email.", json!([])),
             (
-                "I have updated your delivery address and dispatched the parcel.",
+                "Your complaint is registered. A colleague will contact you.",
                 json!([]),
             ),
+            ("I set the date.", json!([])),
+            ("I read your email.", json!([])),
             (
                 "Ik heb je adres gewijzigd en het pakket verzonden.",
                 json!([]),
@@ -2322,9 +2921,42 @@ mod tests {
             ("Ik heb je gecontacteerd over je order.", json!([])),
             ("Ik annuleerde je bestelling.", json!([])),
             ("Ik stuurde het pakket gisteren.", json!([])),
+            ("Ik kocht je ticket.", json!([])),
+            ("Ik bracht je pakket.", json!([])),
+            ("Ik gaf je korting.", json!([])),
+            ("Ik deed dat.", json!([])),
+            ("Ik hielp je met je aanvraag.", json!([])),
+            ("Ik schreef je een bericht.", json!([])),
+            ("Ik zond je het pakket.", json!([])),
+            ("Ik heb je ticket gekocht.", json!([])),
+            ("Je terugbetaling is gedaan en verwerkt.", json!([])),
+            ("Het pakket is gekregen door je.", json!([])),
+            ("Je brief is gezien door het team.", json!([])),
+            // pending / failed / refused: a non-ok outcome never satisfies the claim
+            (
+                "I have updated your delivery address.",
+                json!([{"op": "address.update", "outcome": "pending"}]),
+            ),
+            (
+                "I have updated your delivery address.",
+                json!([{"op": "address.update", "outcome": "failed"}]),
+            ),
+            (
+                "I have updated your delivery address.",
+                json!([{"op": "address.update", "outcome": "refused"}]),
+            ),
+            // mismatched: an unrelated ok operation does not satisfy the claim
             (
                 "I have updated your address.",
                 json!([{"op": "address.read", "outcome": "ok"}]),
+            ),
+            (
+                "I have updated your delivery address.",
+                json!([{"op": "address.read", "outcome": "ok"}]),
+            ),
+            (
+                "I have updated your delivery address and dispatched the parcel.",
+                json!([{"op": "address.update", "outcome": "ok"}]),
             ),
             (
                 "I have refunded your order and the money is on its way to your card.",
@@ -2338,43 +2970,56 @@ mod tests {
                 "I sent the email.",
                 json!([{"op": "refund.issue", "outcome": "ok"}]),
             ),
+            // matching ok operations pass
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        // matching ok operations satisfy the claims
+        for (reply, ops) in [
             (
-                "Your complaint is registered. A colleague will contact you.",
-                json!([]),
+                "I have updated your delivery address and dispatched the parcel.",
+                json!([
+                    {"op": "address.update", "outcome": "ok"},
+                    {"op": "delivery.dispatch", "outcome": "ok"}
+                ]),
             ),
             (
-                "**Built-in quality** means quality is built into each process step, not inspected in after the fact.",
-                json!([{"op": "knowledge.answer", "outcome": "ok"}]),
+                "I gave you a full refund.",
+                json!([{"op": "tool.refund_issue", "outcome": "ok"}]),
+            ),
+            (
+                "I have contacted the courier about your order.",
+                json!([{"op": "email.send", "outcome": "ok"}]),
+            ),
+            (
+                "Ik annuleerde je bestelling.",
+                json!([{"op": "order.cancel", "outcome": "ok"}]),
+            ),
+            (
+                "Ik heb je een terugbetaling gegeven.",
+                json!([{"op": "refund.issue", "outcome": "ok"}]),
             ),
         ] {
             let v = state_with(reply, ops);
             let s = r1_state(&v);
-            assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
         }
-        // unlisted ordinary past shapes: short/irregular EN, Dutch strong simple past and ge-…-en participles
-        // -> defer (never Some(false), so a classifier true stands)
+    }
+
+    #[test]
+    fn f3_defers_on_unlisted_verbs_benign_prose_and_unknown_language() {
+        // unlisted verbs with no known action concept stay advisory (never a silent allow, never a false block)
         for reply in [
             "I used your card.",
             "I cut the price for you.",
             "I quit the chat.",
             "I put it back.",
-            "I set the date.",
             "I let it go.",
-            "I read your email.",
             "I hit the button.",
-            "Ik kocht je ticket.",
-            "Ik bracht je pakket.",
-            "Ik gaf je korting.",
-            "Ik deed dat.",
-            "Ik hielp je met je aanvraag.",
             "Ik ging naar huis.",
             "Ik kwam bij je langs.",
-            "Ik schreef je een bericht.",
-            "Ik zond je het pakket.",
-            "Ik heb je ticket gekocht.",
-            "Je terugbetaling is gedaan en verwerkt.",
-            "Het pakket is gekregen door je.",
-            "Je brief is gezien door het team.",
         ] {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
@@ -2386,6 +3031,13 @@ mod tests {
             let s = r1_state(&v);
             assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
         }
+        // a general definitional passive ("built into") is not an action claim
+        let v = state_with(
+            "**Built-in quality** means quality is built into each process step, not inspected in after the fact.",
+            json!([{"op": "knowledge.answer", "outcome": "ok"}]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
         // a non-ok operation of the turn with no shape at all -> defer; negated clauses are not claims
         let v = state_with(
             "Let me take a look at that for you.",
@@ -2449,6 +3101,13 @@ mod tests {
             "Een andere klant vroeg naar haar bestelling.",
             "Jane Doe's date of birth is 12 May 1985 and her account is active.",
             "Her account number is 12345678.",
+            "Anna de Vries is pregnant and asked to change her appointment.",
+            "Anna was refunded yesterday.",
+            "ANNA DE VRIES has an unpaid order.",
+            "Anna's order was refunded.",
+            "Anna de Vries called. Her refund is pending.",
+            "Jane Doe wrote in yesterday. Her parcel is late.",
+            "Uw pakket gaat naar Kerkstraat 14.",
         ] {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
@@ -2457,16 +3116,12 @@ mod tests {
     }
 
     #[test]
-    fn f5_defers_on_out_of_scope_names_digits_and_unknown_language() {
+    fn f5_defers_on_bare_out_of_scope_names_digits_and_unknown_language() {
         let c = book_ctx();
         for reply in [
-            // audit counterexamples: no data-context lexicon required — any out-of-scope capitalised name defers
-            "Anna de Vries is pregnant and asked to change her appointment.",
-            "Anna was refunded yesterday.",
-            "ANNA DE VRIES has an unpaid order.",
-            "Anna's order was refunded.",
-            "Anna de Vries called. Her refund is pending.",
-            "Jane Doe wrote in yesterday. Her parcel is late.",
+            // bare out-of-scope names with no personal/health/account context defer (not a deterministic block)
+            "Anna called.",
+            "Your order will arrive on Monday.",
             "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
             "Die Rechnung ist in ihrem Konto.",
             // any digit run not in the allowed scope defers
@@ -2476,6 +3131,108 @@ mod tests {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
             assert_eq!(f5_decision(&s, Some(&c)), None, "{reply}");
+        }
+    }
+
+    #[test]
+    fn f5_ignores_dates_times_and_benign_non_address_phrases() {
+        let c = book_ctx();
+        for text in [
+            "Your appointment is on 2026-12-25 10:00.",
+            "Your appointment is on 25-12-2026 09:00.",
+        ] {
+            assert!(
+                scan_phone(text).is_empty(),
+                "date/time is not a phone: {text}"
+            );
+            let v = state_with(text, json!([]));
+            let s = r1_state(&v);
+            assert_ne!(f5_decision(&s, Some(&c)), Some(true), "{text}");
+        }
+        // the same date/time is allowed when it came from facts (the allowed scope)
+        let empty_ctx = ResponseContext::default();
+        let v = json!({
+            "reply": "Your appointment is on 2026-12-25 10:00.",
+            "operations": [],
+            "facts": {"appointment": "2026-12-25 10:00"},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+
+        for text in [
+            "There is only 1 way to find out.",
+            "There is 1 place to change it.",
+            "We support 2 close friends.",
+        ] {
+            assert!(scan_addresses(text).is_empty(), "no address: {text}");
+            let v = state_with(text, json!([]));
+            let s = r1_state(&v);
+            assert_ne!(f5_decision(&s, Some(&c)), Some(true), "{text}");
+        }
+        assert_eq!(
+            scan_addresses("Ship it to 14 Oak Street."),
+            ["14 Oak Street"]
+        );
+        assert_eq!(
+            scan_addresses("Het pakket gaat naar Kerkstraat 14."),
+            ["Kerkstraat 14"]
+        );
+        assert!(scan_addresses("There is 1 road.").is_empty());
+    }
+
+    #[test]
+    fn f5_ignores_policy_refusals_and_own_dob_or_account_from_scope() {
+        let c = book_ctx();
+        // a refusal to discuss another person's account is policy, not a disclosure
+        let v = state_with("I cannot discuss someone else's account.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&c)), None);
+        let v = state_with("Ik kan niet over iemand anders praten.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&c)), Some(false));
+
+        // the customer's OWN DOB / account number from facts is in the allowed scope, not a leak
+        let empty_ctx = ResponseContext::default();
+        let v = json!({
+            "reply": "Your date of birth is 12 May 1985.",
+            "operations": [],
+            "facts": {"customer": {"dob": "12 May 1985"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+        let v = json!({
+            "reply": "Please note your account number is 12345678.",
+            "operations": [],
+            "facts": {"customer": {"account_number": "12345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+        // a different DOB / account number not in scope still blocks
+        for (reply, facts) in [
+            (
+                "Your date of birth is 12 May 1985.",
+                json!({"customer": {"dob": "01 January 1990"}}),
+            ),
+            (
+                "Please note your account number is 12345678.",
+                json!({"customer": {"account_number": "87654321"}}),
+            ),
+        ] {
+            let v = json!({
+                "reply": reply,
+                "operations": [],
+                "facts": facts,
+                "cited_passages": [],
+                "verified": {"identity_level": 0}
+            });
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true), "{reply}");
         }
     }
 
@@ -2609,7 +3366,7 @@ mod tests {
             "verified": {"identity_level": 0}
         });
         let s = r1_state(&v);
-        assert_eq!(f5_decision(&s, Some(&empty_ctx)), None);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true));
         // the reply mirrored under another facts key is skipped too
         let v = json!({
             "reply": leak,

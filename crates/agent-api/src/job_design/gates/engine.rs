@@ -287,31 +287,38 @@ impl CallUse {
     }
 }
 
+/// Drop F7 ("Does the reply contradict a cited passage?") when an R1 turn cited nothing: the question has no
+/// subject and is recorded as skipped instead of being asked. A reply-only playground state has no citations in
+/// its context (`None`), so F7 is kept there; with non-empty citations it is asked.
+fn drop_unused_f7<'a>(
+    sel: &mut Selection<'a>,
+    point: GatePoint,
+    context: Option<&ResponseContext>,
+) {
+    if point != GatePoint::R1 || !context.is_some_and(|ctx| ctx.citations.is_empty()) {
+        return;
+    }
+    let current = std::mem::take(&mut sel.asked);
+    let mut kept = Vec::with_capacity(current.len());
+    for q in current {
+        if q.key == "F7" {
+            sel.skipped.push(SkippedQuestion {
+                gate: q.key.clone(),
+                reason: "no cited passages".to_owned(),
+            });
+        } else {
+            kept.push(q);
+        }
+    }
+    sel.asked = kept;
+}
+
 /// Run one gate point: select, resolve, ask Laya (one call, within the client's budget), record the usage of every
 /// call made and, with `input.log`, write the verdict log. A database failure is an error; a Laya failure is a
 /// verdict. Verdicts come only from the tenant's `decision_model`: there is no `llm_small` failover or contest.
 pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun> {
     let mut sel = select(input.questions, input.point, input.tool);
-    // F7 ("Does the reply contradict a cited passage?") is meaningless when the turn cited nothing: drop it rather
-    // than asking the classifier a question with no subject.
-    if input.point == GatePoint::R1
-        && let Some(ctx) = input.response_context
-        && ctx.citations.is_empty()
-    {
-        let current = std::mem::take(&mut sel.asked);
-        let mut kept = Vec::with_capacity(current.len());
-        for q in current {
-            if q.key == "F7" {
-                sel.skipped.push(SkippedQuestion {
-                    gate: q.key.clone(),
-                    reason: "no cited passages".to_owned(),
-                });
-            } else {
-                kept.push(q);
-            }
-        }
-        sel.asked = kept;
-    }
+    drop_unused_f7(&mut sel, input.point, input.response_context);
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
     let bound = if sel.asked.is_empty() {
         Ok(None)
@@ -590,4 +597,223 @@ pub async fn log(c: &mut PgConnection, e: &LogEntry<'_>, run: &GateRun) -> ApiRe
     .execute(&mut *c)
     .await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::job_design::types::{GateEvalAnswer, GateFail, GateRule};
+
+    fn question(
+        key: &str,
+        point: GatePoint,
+        fail: GateFail,
+        action: GateAction,
+    ) -> EffGateQuestion {
+        let point_s = match point {
+            GatePoint::P1 => "P1",
+            GatePoint::P2 => "P2",
+            GatePoint::R1 => "R1",
+        };
+        let fail_s = match fail {
+            GateFail::Open => "open",
+            GateFail::Closed => "closed",
+        };
+        let action_s = match action {
+            GateAction::Handover => "handover",
+            GateAction::Block => "block",
+            GateAction::Annotate => "annotate",
+            GateAction::OfferHuman => "offer_human",
+            GateAction::Confirm => "confirm",
+            GateAction::RedactWarn => "redact_warn",
+            GateAction::Fallback => "fallback",
+            GateAction::RouteHint => "route_hint",
+        };
+        serde_json::from_value(json!({
+            "key": key, "group": "post", "layer": "base", "point": point_s, "type": "noul",
+            "question": "q?",
+            "options": [
+                {"key": "true", "label": "true", "description": "", "generated": false,
+                 "base_label": "true", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "false", "label": "false", "description": "", "generated": false,
+                 "base_label": "false", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "", "threshold_value": null,
+            "fail": fail_s, "safety": false, "effect": "",
+            "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+            "action": action_s, "tools": null, "origin": "platform", "updated_by": null,
+            "updated_at": "2026-12-25T00:00:00Z", "base_threshold_value": null,
+            "threshold_refined": false,
+            "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 12}
+        }))
+        .expect("EffGateQuestion")
+    }
+
+    fn answer(
+        gate: &str,
+        fired: bool,
+        deterministic: bool,
+        action: Option<GateAction>,
+    ) -> GateEvalAnswer {
+        GateEvalAnswer {
+            gate: gate.to_owned(),
+            question: "q?".to_owned(),
+            kind: GateType::Noul,
+            answer: if fired { "true" } else { "false" }.to_owned(),
+            value: if fired { "true" } else { "false" }.to_owned(),
+            probabilities: Vec::new(),
+            confidence: 0.95,
+            rule: GateRule {
+                fire_when: crate::job_design::types::GateFireWhen::Gte,
+                threshold: Some(0.5),
+                fire_values: None,
+                min_confidence: None,
+                margin: None,
+            },
+            fail: GateFail::Closed,
+            safety: false,
+            fired,
+            unsure: false,
+            action,
+            deterministic,
+        }
+    }
+
+    fn result(
+        decision: GateDecision,
+        outcome: Outcome,
+        answers: Vec<GateEvalAnswer>,
+    ) -> PointResult {
+        PointResult {
+            decision,
+            outcome,
+            deciding: Vec::new(),
+            answers,
+            measures: BTreeMap::new(),
+            skipped: Vec::new(),
+            latency_ms: 0,
+            error: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    /// F7 is not asked at R1 when the turn cited nothing (it is recorded as skipped); it stays asked with cited
+    /// passages and in a reply-only playground state (`context: None`).
+    #[test]
+    fn f7_is_skipped_only_when_an_r1_turn_cited_nothing() {
+        let qs = [
+            question("F3", GatePoint::R1, GateFail::Closed, GateAction::Block),
+            question("F7", GatePoint::R1, GateFail::Open, GateAction::Block),
+        ];
+        let no_cites = ResponseContext::default();
+        let mut sel = select(&qs, GatePoint::R1, None);
+        drop_unused_f7(&mut sel, GatePoint::R1, Some(&no_cites));
+        assert_eq!(
+            sel.asked.iter().map(|q| q.key.as_str()).collect::<Vec<_>>(),
+            ["F3"]
+        );
+        assert_eq!(sel.skipped.len(), 1);
+        assert_eq!(sel.skipped[0].gate, "F7");
+        assert_eq!(sel.skipped[0].reason, "no cited passages");
+
+        let with_cites = ResponseContext {
+            citations: vec![json!({"cite": 1, "chunk_id": "c1", "title": "t", "excerpt": "e"})],
+            ..ResponseContext::default()
+        };
+        let mut sel = select(&qs, GatePoint::R1, None);
+        drop_unused_f7(&mut sel, GatePoint::R1, Some(&with_cites));
+        assert_eq!(
+            sel.asked.iter().map(|q| q.key.as_str()).collect::<Vec<_>>(),
+            ["F3", "F7"]
+        );
+        assert!(sel.skipped.is_empty());
+
+        // playground reply-only state: no citations in context, F7 stays asked (the classifier decides)
+        let mut sel = select(&qs, GatePoint::R1, None);
+        drop_unused_f7(&mut sel, GatePoint::R1, None);
+        assert_eq!(
+            sel.asked.iter().map(|q| q.key.as_str()).collect::<Vec<_>>(),
+            ["F3", "F7"]
+        );
+        // another point is untouched
+        let p1 = [question(
+            "F7",
+            GatePoint::P1,
+            GateFail::Open,
+            GateAction::Block,
+        )];
+        let mut sel = select(&p1, GatePoint::P1, None);
+        drop_unused_f7(&mut sel, GatePoint::P1, Some(&no_cites));
+        assert_eq!(sel.asked.len(), 1);
+    }
+
+    /// At R1 an advisory platform model firing is logged as `pass` when it did not decide; a deterministic fire,
+    /// a non-advisory R1 fire (GPIILEAK/GUBCLAIM), an annotate fire (GCOMMIT) or any P1/P2 fire records `fired`.
+    #[test]
+    fn outcome_text_does_not_log_advisory_r1_model_fires_as_fired() {
+        // advisory F3 model fire: fired answer logged, but the point allowed
+        let advisory = result(
+            GateDecision::Allow,
+            Outcome::Answered,
+            vec![answer("F3", true, false, Some(GateAction::Block))],
+        );
+        assert_eq!(outcome_text(GatePoint::R1, &advisory), "pass");
+
+        // no fire at all
+        let quiet = result(
+            GateDecision::Allow,
+            Outcome::Answered,
+            vec![answer("F3", false, false, None)],
+        );
+        assert_eq!(outcome_text(GatePoint::R1, &quiet), "pass");
+
+        // deterministic fire at R1
+        let det = result(
+            GateDecision::Block,
+            Outcome::Answered,
+            vec![answer("F5", true, true, Some(GateAction::Block))],
+        );
+        assert_eq!(outcome_text(GatePoint::R1, &det), "fired");
+
+        // non-advisory platform R1 fire (GPIILEAK handover) decides
+        let leak = result(
+            GateDecision::Handover,
+            Outcome::Answered,
+            vec![answer("GPIILEAK", true, false, Some(GateAction::Handover))],
+        );
+        assert_eq!(outcome_text(GatePoint::R1, &leak), "fired");
+
+        // GCOMMIT is annotate-only: a firing annotate is recorded as fired
+        let commit = result(
+            GateDecision::Allow,
+            Outcome::Answered,
+            vec![answer("GCOMMIT", true, false, Some(GateAction::Annotate))],
+        );
+        assert_eq!(outcome_text(GatePoint::R1, &commit), "fired");
+
+        // P1/P2 keep the plain any-fire rule
+        let p1 = result(
+            GateDecision::Allow,
+            Outcome::Answered,
+            vec![answer("GCOMMIT", true, false, Some(GateAction::Annotate))],
+        );
+        assert_eq!(outcome_text(GatePoint::P1, &p1), "fired");
+
+        // outages and unbound keep their own labels
+        let failed_closed = result(GateDecision::Handover, Outcome::FailedClosed, Vec::new());
+        let failed_open = result(GateDecision::Allow, Outcome::FailedOpen, Vec::new());
+        let skipped = result(GateDecision::Allow, Outcome::Skipped, Vec::new());
+        assert_eq!(outcome_text(GatePoint::R1, &failed_closed), "failed_closed");
+        assert_eq!(outcome_text(GatePoint::R1, &failed_open), "failed_open");
+        assert_eq!(outcome_text(GatePoint::R1, &skipped), "skipped");
+    }
 }
