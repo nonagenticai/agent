@@ -1625,6 +1625,7 @@ fn has_transactional_object(reply: &str) -> bool {
 ///   unrelated failed read operation still defers); or
 /// - it makes a first-person transactional claim with no matching `ok` operation and names a transactional object
 ///   (an unbacked concrete action claim: absent operation, or only a mismatched `ok` operation).
+///
 /// Cognitive/discourse verbs (`find`, `make`, `prepare`, `note`, `read`, `think`, `want`, `look`) and other
 /// unmatched shapes defer (`None`).
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
@@ -3153,7 +3154,7 @@ fn third_person_sensitive_signal(reply: &str, scope: &AllowedScope) -> bool {
             .any(|w| SENSITIVE_PERSONAL_WORDS.contains(&w.as_str()))
             || SENSITIVE_PERSONAL_PHRASES
                 .iter()
-                .any(|p| phrase_in(&hay, *p));
+                .any(|p| phrase_in(&hay, p));
         if sensitive {
             let marker = lw
                 .iter()
