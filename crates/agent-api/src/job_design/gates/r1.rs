@@ -314,10 +314,7 @@ fn sentence_is_question(sent: &str) -> bool {
         "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "has",
         "have", "had", "will", "would", "can", "could", "may", "might", "must", "should", "shall",
     ];
-    if VERBISH.contains(&second) || second.ends_with("ing") {
-        return false;
-    }
-    true
+    !(VERBISH.contains(&second) || second.ends_with("ing"))
 }
 
 fn is_cap(w: &str) -> bool {
