@@ -75,6 +75,7 @@ pub struct PendingLlm {
     api_format: String,
     effective_tenant: Option<Uuid>,
     actor: Option<Uuid>,
+    internal_endpoint: bool,
 }
 
 impl PendingLlm {
@@ -87,12 +88,17 @@ impl PendingLlm {
         })
     }
 
-    /// Service destination policy check, pinned client and the ready client.
+    /// Build the ready client: the operator in-cluster client for the internal inference-router endpoint, else the
+    /// tenant-service destination policy's pinned client.
     pub async fn finish(self, st: &AppState, _tenant: Uuid) -> ApiResult<AuthoringLlm> {
         let base = self.base_url.trim().trim_end_matches('/').to_owned();
-        let (http, _url) = crate::services::pinned_client(&base, st.cfg.generator.draft_timeout)
-            .await
-            .map_err(|e| unreachable(e.code()))?;
+        let http = crate::providers::llm::llm_client(
+            self.internal_endpoint,
+            &base,
+            st.cfg.generator.draft_timeout,
+        )
+        .await
+        .map_err(|e| unreachable(e.code()))?;
         Ok(AuthoringLlm {
             http,
             url: base,
@@ -142,6 +148,7 @@ impl AuthoringLlm {
             api_format: r.api_format,
             effective_tenant: r.effective_tenant,
             actor: r.actor,
+            internal_endpoint: r.internal_endpoint,
         })
     }
 

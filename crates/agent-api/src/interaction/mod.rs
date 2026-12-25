@@ -119,16 +119,18 @@ pub struct ProviderBackend {
 struct Inner {
     deps: ProviderDeps,
     timeout: Duration,
+    internal_providers: crate::config::InternalProvidersConfig,
 }
 
 impl ProviderBackend {
     /// `platform`: a test-only passthrough seam; production always passes `None`.
-    pub fn new(_cfg: &Config, deps: ProviderDeps, platform: Option<LlmPassthrough>) -> Self {
+    pub fn new(cfg: &Config, deps: ProviderDeps, platform: Option<LlmPassthrough>) -> Self {
         Self {
             platform,
             inner: Arc::new(Inner {
                 deps,
                 timeout: Duration::from_secs(PROVIDER_TIMEOUT_S),
+                internal_providers: cfg.internal_providers.clone(),
             }),
         }
     }
@@ -174,10 +176,9 @@ impl Inner {
             id: req.job_id,
             key: req.job_key.clone(),
         };
-        let inner_cfg = crate::config::InternalProvidersConfig::default();
         let ctx = ResolveCtx {
             platform_tenant: None,
-            internal: &inner_cfg,
+            internal: &self.internal_providers,
             design: self.deps.design.as_ref(),
             keyring: self.deps.keyring.as_deref(),
             st: None,
@@ -238,7 +239,7 @@ async fn client_for(
         tracing::warn!(code, "interaction_service_refused");
         BackendError::Unavailable("the model endpoint is unreachable".into())
     };
-    let (http, _url) = crate::services::pinned_client(&base, timeout)
+    let http = crate::providers::llm::llm_client(r.internal_endpoint, &base, timeout)
         .await
         .map_err(|e| refused(e.code()))?;
     let effective_tenant = r.effective_tenant.is_some();
@@ -312,6 +313,7 @@ mod tests {
             tenant_licence: None,
             api_format: "openai_chat".into(),
             service: "llm_medium".into(),
+            internal_endpoint: false,
         };
         let p = client_for(&Policy::default(), Duration::from_secs(5), tenant, r)
             .await

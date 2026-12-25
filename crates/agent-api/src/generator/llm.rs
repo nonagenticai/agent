@@ -447,10 +447,13 @@ impl OpenAiDrafter {
             )
         };
         let base = r.base_url.trim().trim_end_matches('/').to_owned();
-        let (http, _url) = match crate::services::pinned_client(&base, cfg.draft_timeout).await {
-            Ok((http, url)) => (http, url),
-            Err(e) => return Err(refused(e.code())),
-        };
+        let http =
+            match crate::providers::llm::llm_client(r.internal_endpoint, &base, cfg.draft_timeout)
+                .await
+            {
+                Ok(http) => http,
+                Err(e) => return Err(refused(e.code())),
+            };
         let provider_id = r
             .provider_id
             .map(|id| id.to_string())
