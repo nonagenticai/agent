@@ -365,11 +365,11 @@ pub struct InternalProvidersConfig {
     /// (crate::providers::llm::caller_actor). Unset: the header is omitted on those calls.
     pub service_actor_id: Option<uuid::Uuid>,
     /// `INTERNAL_INFERENCE_ROUTER_URL`: the operator-configured in-cluster inference-router base used for
-    /// `inference_router`-format services instead of their stored public-gateway destination
+    /// `inference_router`-format services instead of their stored gateway destination
     /// (crate::providers::llm::internal_router_base). The public gateway deliberately strips the caller
     /// identity headers (`X-Effective-Tenant-Id`, `X-App-Id`, `X-Actor-Id`), so calling the router inside
     /// the mesh keeps the delegation the router bills on. Unset: the stored destination is used unchanged.
-    /// Must be an in-cluster `*.svc.cluster.local` http(s) base — never a public or `.internal` host.
+    /// Must be a plain-http cluster-internal base — never the public https gateway domain.
     pub internal_inference_router_url: Option<String>,
 }
 impl std::fmt::Debug for InternalProvidersConfig {
@@ -1430,10 +1430,11 @@ fn internal_providers_from(
     })
 }
 
-/// `INTERNAL_INFERENCE_ROUTER_URL` (optional): the in-cluster inference-router base URL, http(s), no credentials,
-/// query or fragment, and an in-cluster Service hostname (`*.svc.cluster.local`) so the identity headers the
-/// gateway strips on the public path can never be sent to a public or gateway-fronted endpoint. The trailing slash
-/// is removed; anything else fails the boot by name.
+/// `INTERNAL_INFERENCE_ROUTER_URL` (optional): the in-cluster inference-router base URL. Plain `http` only (the
+/// cluster Service is plain HTTP through the mesh; the public gateway it replaces is `https`), no credentials,
+/// query or fragment, and never the public estate domain, so the identity headers the gateway strips on the
+/// public path cannot be sent to a public or gateway-fronted endpoint. The trailing slash is removed; anything
+/// else fails the boot by name.
 fn internal_inference_router_url_from(
     trimmed: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<String>> {
@@ -1442,10 +1443,12 @@ fn internal_inference_router_url_from(
         return Ok(None);
     };
     let Ok(mut url) = reqwest::Url::parse(&raw) else {
-        anyhow::bail!("{K} must be an absolute http(s) URL");
+        anyhow::bail!("{K} must be an absolute http URL");
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        anyhow::bail!("{K} must be an http(s) URL");
+    if url.scheme() != "http" {
+        anyhow::bail!(
+            "{K} must be an http URL (the in-cluster Service is plain HTTP; the public gateway is https)"
+        );
     }
     if !url.username().is_empty() || url.password().is_some() {
         anyhow::bail!("{K} must not carry credentials");
@@ -1458,10 +1461,11 @@ fn internal_inference_router_url_from(
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if !host.ends_with(".svc.cluster.local") {
-        anyhow::bail!(
-            "{K} must name an in-cluster Service (*.svc.cluster.local) so identity headers never leave the mesh"
-        );
+    if host.is_empty() {
+        anyhow::bail!("{K} must name a host");
+    }
+    if host == "nonagentic.ai" || host.ends_with(".nonagentic.ai") {
+        anyhow::bail!("{K} must not name the public estate domain");
     }
     let path = url.path().trim_end_matches('/').to_string();
     url.set_path(&path);
@@ -1892,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_inference_router_url_is_optional_in_cluster_and_normalised() {
+    fn internal_inference_router_url_is_optional_http_and_normalised() {
         let cfg = Config::from_lookup(base).unwrap();
         assert_eq!(cfg.internal_providers.internal_inference_router_url, None);
         let with = |v: &'static str| {
@@ -1903,17 +1907,14 @@ mod tests {
         };
         for (raw, want) in [
             (
-                "http://inference-router.inference-router.svc.cluster.local:8150/api",
-                "http://inference-router.inference-router.svc.cluster.local:8150/api",
+                "http://router.router:8150/api",
+                "http://router.router:8150/api",
             ),
             (
-                " http://inference-router.inference-router.svc.cluster.local:8150/api/ ",
-                "http://inference-router.inference-router.svc.cluster.local:8150/api",
+                " http://router.router:8150/api/ ",
+                "http://router.router:8150/api",
             ),
-            (
-                "http://inference-router.inference-router.svc.cluster.local:8150/",
-                "http://inference-router.inference-router.svc.cluster.local:8150",
-            ),
+            ("http://router.router:8150/", "http://router.router:8150"),
         ] {
             let cfg = Config::from_lookup(with(raw)).unwrap();
             assert_eq!(
@@ -1934,12 +1935,12 @@ mod tests {
         );
         for bad in [
             "https://api.nonagentic.ai/inference-router",
-            "https://inference-router.internal",
-            "http://127.0.0.1:8150/api",
-            "http://user:pass@inference-router.inference-router.svc.cluster.local:8150",
-            "http://inference-router.inference-router.svc.cluster.local:8150/api?x=1",
-            "inference-router.inference-router.svc.cluster.local:8150",
-            "ftp://inference-router.inference-router.svc.cluster.local:8150",
+            "https://router.router:8150/api",
+            "http://api.nonagentic.ai/inference-router",
+            "http://user:pass@router.router:8150/api",
+            "http://router.router:8150/api?x=1",
+            "router.router:8150",
+            "ftp://router.router:8150",
         ] {
             let e = Config::from_lookup(with(bad)).unwrap_err().to_string();
             assert!(e.contains("INTERNAL_INFERENCE_ROUTER_URL"), "{bad}: {e}");

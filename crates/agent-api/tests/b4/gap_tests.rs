@@ -121,14 +121,12 @@ async fn tenant_qualify_service_resolves_and_unregistered_uses_are_unconfigured(
     assert_eq!(err.code(), "unconfigured");
 }
 
-/// The stored inference_router endpoint of the estate router is called at the in-cluster Service when
-/// INTERNAL_INFERENCE_ROUTER_URL is configured (bypassing the public gateway whose ext-authz Lua filter strips
-/// X-Effective-Tenant-Id / X-App-Id / X-Actor-Id), while a third-party BYO inference_router destination keeps its
-/// own URL and the destination policy.
+/// An `inference_router`-format endpoint is called at the configured INTERNAL_INFERENCE_ROUTER_URL (bypassing
+/// the public gateway whose ext-authz Lua filter strips X-Effective-Tenant-Id / X-App-Id / X-Actor-Id), while a
+/// non-router provider keeps its stored destination and the destination policy.
 #[tokio::test]
-async fn an_estate_router_endpoint_resolves_to_the_internal_service_but_a_byo_one_does_not() {
-    const INTERNAL_ROUTER: &str =
-        "http://inference-router.inference-router.svc.cluster.local:8150/api";
+async fn an_inference_router_endpoint_resolves_to_the_configured_internal_base() {
+    const INTERNAL_ROUTER: &str = "http://router.router:8150/api";
     let e = common::env_with(|vars| {
         common::services::with_keys(vars);
         vars.insert(
@@ -184,9 +182,9 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_service_but_a_byo_on
         f.tenant,
         "llm_small",
         Some("acme"),
-        "inference_router",
-        "https://llm.example.com/inference-router",
-        "local-llm",
+        "openai_chat",
+        "https://llm.example.com/v1",
+        "gpt-4.1-mini",
         GOOD,
     )
     .await;
@@ -194,8 +192,9 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_service_but_a_byo_on
         .await
         .expect("resolves")
         .expect("a row serves qualify");
-    assert_eq!(r.base_url, "https://llm.example.com/inference-router");
+    assert_eq!(r.base_url, "https://llm.example.com/v1");
     assert!(!r.internal_endpoint);
+    assert_eq!(r.effective_tenant, None);
 }
 
 // ==== 2. (#44) cross-tenant: F2 replay and party_email ===============================================================
