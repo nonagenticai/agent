@@ -121,6 +121,108 @@ async fn tenant_qualify_service_resolves_and_unregistered_uses_are_unconfigured(
     assert_eq!(err.code(), "unconfigured");
 }
 
+/// An estate `inference_router` endpoint is called at the configured INTERNAL_INFERENCE_ROUTER_URL (bypassing
+/// the public gateway whose ext-authz Lua filter strips X-Effective-Tenant-Id / X-App-Id / X-Actor-Id), while a
+/// third-party BYO `inference_router` destination and a non-router provider keep their stored destination and the
+/// destination policy.
+#[tokio::test]
+async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_does_not() {
+    const INTERNAL_ROUTER: &str = "http://router.router.svc.cluster.local:8150/api";
+    const SERVICE_ACTOR: &str = "0195f48b-d000-7000-8000-0000000000aa";
+    let e = common::env_with(|vars| {
+        common::services::with_keys(vars);
+        vars.insert(
+            "INTERNAL_INFERENCE_ROUTER_URL".to_string(),
+            INTERNAL_ROUTER.to_string(),
+        );
+        vars.insert("SERVICE_ACTOR_ID".to_string(), SERVICE_ACTOR.to_string());
+    })
+    .await;
+    let f = new_job(&e).await;
+    let ip = e.state.cfg.internal_providers.clone();
+    let ctx = ResolveCtx {
+        platform_tenant: e.state.cfg.platform_tenant_id,
+        internal: &ip,
+        design: e.state.design.as_ref(),
+        keyring: e.state.provider_keyring.as_deref(),
+        st: Some(&e.state),
+    };
+    common::services::put(
+        &e,
+        f.tenant,
+        "llm_small",
+        Some("inference-router"),
+        "inference_router",
+        "https://api.nonagentic.ai/inference-router",
+        "local-llm",
+        GOOD,
+    )
+    .await;
+    let r = resolve_live(&e, ctx, &f, Use::Qualify)
+        .await
+        .expect("resolves")
+        .expect("a row serves qualify");
+    assert_eq!(r.base_url, INTERNAL_ROUTER);
+    assert!(r.internal_endpoint);
+    assert_eq!(r.effective_tenant, Some(f.tenant));
+    assert_eq!(r.actor, Some(Uuid::parse_str(SERVICE_ACTOR).unwrap()));
+    // The identity headers the router bills on still come from the resolved tenant.
+    let headers = llm::router_identity_headers(f.tenant, r.actor);
+    let header = |k: &str| {
+        headers
+            .iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(header("X-Effective-Tenant-Id"), Some(f.tenant.to_string()));
+    assert_eq!(
+        header("X-Project-Id"),
+        Some(llm::tenant_level_project_id(f.tenant).to_string())
+    );
+
+    // A third-party BYO `inference_router` destination (even an `inference-router`-named host) keeps its own
+    // URL and gets NO router identity headers (effective_tenant/actor None), like any other BYO provider.
+    common::services::put(
+        &e,
+        f.tenant,
+        "llm_small",
+        Some("acme"),
+        "inference_router",
+        "https://inference-router.acme.example/api",
+        "local-llm",
+        GOOD,
+    )
+    .await;
+    let r = resolve_live(&e, ctx, &f, Use::Qualify)
+        .await
+        .expect("resolves")
+        .expect("a row serves qualify");
+    assert_eq!(r.base_url, "https://inference-router.acme.example/api");
+    assert!(!r.internal_endpoint);
+    assert_eq!(r.effective_tenant, None);
+    assert_eq!(r.actor, None);
+
+    common::services::put(
+        &e,
+        f.tenant,
+        "llm_small",
+        Some("acme"),
+        "openai_chat",
+        "https://llm.example.com/v1",
+        "gpt-4.1-mini",
+        GOOD,
+    )
+    .await;
+    let r = resolve_live(&e, ctx, &f, Use::Qualify)
+        .await
+        .expect("resolves")
+        .expect("a row serves qualify");
+    assert_eq!(r.base_url, "https://llm.example.com/v1");
+    assert!(!r.internal_endpoint);
+    assert_eq!(r.effective_tenant, None);
+    assert_eq!(r.actor, None);
+}
+
 // ==== 2. (#44) cross-tenant: F2 replay and party_email ===============================================================
 
 async fn job_in(owner: &PgPool, t: Uuid, key: &str) -> Uuid {

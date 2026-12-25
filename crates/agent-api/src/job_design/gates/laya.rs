@@ -198,6 +198,10 @@ pub struct LayaClient {
     /// `systemone_jev` or one of the four chat decision formats.
     api_format: String,
     timeout: Duration,
+    /// The router identity of an `inference_router` decision-model call (crate::providers::llm::router_identity_headers):
+    /// `None` for Laya and every other provider, which never see our tenant id.
+    effective_tenant: Option<Uuid>,
+    actor: Option<Uuid>,
 }
 
 impl std::fmt::Debug for LayaClient {
@@ -245,10 +249,20 @@ impl LayaClient {
             key,
             api_format: api_format.to_string(),
             timeout: gate_budget(),
+            effective_tenant: None,
+            actor: None,
         })
     }
 
-    /// The client for a resolved `gates` provider: always through the tenant-service destination policy.
+    /// Attach the router identity carried by an `inference_router` decision-model call.
+    fn with_attribution(mut self, tenant: Option<Uuid>, actor: Option<Uuid>) -> Self {
+        self.effective_tenant = tenant;
+        self.actor = actor;
+        self
+    }
+
+    /// The client for a resolved `gates` provider: the operator in-cluster client for the internal
+    /// inference-router endpoint, else the tenant-service destination policy's pinned client.
     pub async fn for_resolved(
         r: &ResolvedLlm,
         policy: &Policy,
@@ -264,16 +278,12 @@ impl LayaClient {
         _tenant: Uuid,
         timeout: Duration,
     ) -> Result<Self, LayaError> {
-        let (http, _url, _reason) = crate::services::policy::pinned_client(&r.base_url, timeout)
-            .await
-            .map_err(|e| match e {
-                crate::services::policy::Admission::Refused(code) => {
-                    LayaError::Unreachable(format!("destination_not_allowed: {code}"))
-                }
-                crate::services::policy::Admission::Unreachable => {
-                    LayaError::Unreachable("unreachable".into())
-                }
-            })?;
+        let http = r.client(timeout).await.map_err(|e| match e {
+            crate::error::ApiError::Unavailable("unavailable", _, _) => {
+                LayaError::Unreachable("unreachable".into())
+            }
+            other => LayaError::Unreachable(format!("destination_not_allowed: {}", other.code())),
+        })?;
         let api_format = if r.api_format.is_empty() {
             "systemone_jev"
         } else {
@@ -286,7 +296,8 @@ impl LayaClient {
             r.key.as_ref().map(|k| k.expose().to_owned()),
             api_format,
         )?
-        .with_timeout(timeout))
+        .with_timeout(timeout)
+        .with_attribution(r.effective_tenant, r.actor))
     }
 
     /// The per-call timeout (default [`gate_budget`]).
@@ -356,6 +367,11 @@ impl LayaClient {
             .timeout(self.timeout)
             .json(&encoded);
         req = crate::services::formats::apply_auth(req, &self.api_format, self.key.as_deref());
+        if let Some(t) = self.effective_tenant {
+            for (k, v) in crate::providers::llm::router_identity_headers(t, self.actor) {
+                req = req.header(k, v);
+            }
+        }
         let call = async {
             let resp = req.send().await.map_err(transport)?;
             let status = resp.status();

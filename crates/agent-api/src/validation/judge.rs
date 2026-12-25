@@ -662,10 +662,7 @@ impl LayaJudge {
         _policy: &netguard::Policy,
         _tenant: Uuid,
     ) -> Option<Self> {
-        let (http, _url, _reason) =
-            crate::services::policy::pinned_client(&r.base_url, PER_QUESTION)
-                .await
-                .ok()?;
+        let http = r.client(PER_QUESTION).await.ok()?;
         let api_format = if r.api_format.is_empty() {
             "systemone_jev".to_string()
         } else {
@@ -838,10 +835,7 @@ impl OpenAiJudge {
             r.api_format.clone()
         };
         let url = crate::services::formats::chat_url(&r.base_url, &api_format, &r.model)?;
-        let (http, _url, _reason) =
-            crate::services::policy::pinned_client(&r.base_url, OPENAI_JUDGE_TIMEOUT)
-                .await
-                .ok()?;
+        let http = r.client(OPENAI_JUDGE_TIMEOUT).await.ok()?;
         Some(Self {
             http,
             url,
@@ -1506,6 +1500,7 @@ mod tests {
             tenant_licence: None,
             api_format: "openai_chat".into(),
             service: "decision_model".into(),
+            internal_endpoint: false,
         };
         let judge = OpenAiJudge::for_resolved(&r, &netguard::Policy::default(), tenant)
             .await
