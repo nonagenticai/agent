@@ -3116,7 +3116,7 @@ mod tests {
     }
 
     #[test]
-    fn f5_defers_on_bare_out_of_scope_names_digits_and_unknown_language() {
+    fn f5_defers_on_out_of_scope_names_digits_and_unknown_language() {
         let c = book_ctx();
         for reply in [
             // bare out-of-scope names with no personal/health/account context defer (not a deterministic block)
