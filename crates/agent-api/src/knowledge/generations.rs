@@ -260,28 +260,31 @@ pub async fn stranded(c: &mut PgConnection) -> ApiResult<Vec<Generation>> {
 }
 
 /// The tenant's current model set from its `tenant_service_endpoint` registrations (a slot without a service row
-/// runs the deployment default) and the matching `provider_ref` (`{<slot>: {source, slot_version}}`).
-pub async fn tenant_models(c: &mut PgConnection, tenant: Uuid) -> ApiResult<(ModelSet, Value)> {
+/// runs the deployment default) and the matching `provider_ref` (`{<slot>: {source, slot_version}}`). `blocks` are
+/// the slot-sync block reasons precomputed OUTSIDE any DB connection/transaction
+/// (`crate::services::slot_blocks_for_rows` / `load_slot_blocks`); this function never resolves DNS while the
+/// connection is held.
+pub async fn tenant_models_with(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    blocks: &crate::services::SlotBlocks,
+) -> ApiResult<(ModelSet, Value)> {
     let rows = crate::services::rows(&mut *c, tenant).await?;
+    Ok(tenant_models_from_rows(&rows, blocks))
+}
+
+/// [`tenant_models_with`] for callers that already hold the rows and precomputed block reasons.
+pub fn tenant_models_from_rows(
+    rows: &[crate::services::EndpointRow],
+    blocks: &crate::services::SlotBlocks,
+) -> (ModelSet, Value) {
     let mut set = ModelSet::default();
     let mut refs = Map::new();
     for slot in Slot::ALL {
         let candidate = rows.iter().find(|r| {
             r.service == slot.service_key() && r.destination_url.is_some() && r.model.is_some()
         });
-        let row = match candidate {
-            Some(r) => {
-                if crate::services::row_slot_sync_block_reason(r)
-                    .await
-                    .is_none()
-                {
-                    Some(r)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
+        let row = candidate.filter(|r| blocks.get(&r.service).copied().flatten().is_none());
         let entry = match row {
             Some(r) => {
                 set = set.with(slot, r.model.as_deref());
@@ -291,7 +294,7 @@ pub async fn tenant_models(c: &mut PgConnection, tenant: Uuid) -> ApiResult<(Mod
         };
         refs.insert(slot.as_str().to_string(), entry);
     }
-    Ok((set, Value::Object(refs)))
+    (set, Value::Object(refs))
 }
 
 /// One `tenant_service_slot_state` row, as [`effective_models`] reads it.

@@ -302,12 +302,13 @@ async fn undeployed(c: &mut PgConnection, cx: &ReadinessCx<'_>) -> ApiResult<Vec
             observed.get(name).and_then(|s| s.as_deref()) == Some("unconfigured");
         let row = services.iter().find(|r| r.service == slot.service_key());
         let complete = row.is_some_and(|r| r.destination_url.is_some() && r.model.is_some());
-        let skipped = match row {
-            Some(r) => crate::services::row_slot_sync_block_reason(r)
-                .await
-                .is_some(),
-            None => false,
-        };
+        // CONC-1: the block reasons are precomputed outside this transaction
+        // (`services::load_slot_blocks` -> `ReadinessCx.slot_blocks`); no DNS runs here.
+        let skipped = row.is_some_and(|r| {
+            cx.slot_blocks
+                .and_then(|blocks| blocks.get(&r.service).copied().flatten())
+                .is_some()
+        });
         let deployed = if sets.is_empty() {
             if complete && !skipped {
                 true

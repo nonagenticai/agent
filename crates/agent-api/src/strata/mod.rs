@@ -6,15 +6,17 @@
 //! strata_ingest takes the token alone: its token decides the tenant. The token is, in order: the tenant's static
 //! pair from config (`STRATA_RAG_TOKENS` / `STRATA_INGEST_TOKENS`: the operator override), else the tenant's own
 //! licence for the app (`strata-rag` / `strata-ingest`, [`crate::tenants::app_licence::token`]); no any-tenant token
-//! exists. A [`Plane`] is only built by [`gate`] (or [`plane`], which skips the provisioning check), which answers
-//! before any call:
+//! exists. A [`Plane`] is only built by [`PlaneBinding::into_plane`] from the binding [`bind_gate`] (or
+//! [`bind_in`] / [`plane`], which skip the provisioning check); the binding answers before any call:
 //! - 503 `unavailable` when the service is not configured in this deployment (no URL);
 //! - 409 `provision_pending` when the tenant has neither a static pair nor a licence (G1);
 //! - `provision::require_provisioned`: 409 `provision_pending` while the target's latest outbox row is pending, 503
 //!   `provision_failed` when it failed or died.
 //!
-//! Calls are [`crate::upstream::Call`]s (timed by `observability::upstream_http`, errors mapped there). strata URLs
-//! are config, never tenant input, so nothing here goes through `crate::netguard`.
+//! Calls are [`crate::upstream::Call`]s (timed by `observability::upstream_http`, errors mapped there). Both the
+//! deployment standard-dependency URL (`STRATA_*_URL`) and a tenant override URL go through the tenant-services
+//! destination policy's pinned client (`crate::services::policy::pinned_client`: HTTPS only, DNS resolved once and
+//! pinned, no redirects, no proxy); no environment fallback bypasses the policy.
 pub mod ingest;
 pub mod rag;
 
@@ -92,7 +94,7 @@ impl std::fmt::Debug for PlaneToken<'_> {
     }
 }
 
-/// The data plane of one service for one tenant: where to call and as whom. Built by [`gate`] only. `Debug` never
+/// The data plane of one service for one tenant: where to call and as whom. Built by [`PlaneBinding::into_plane`] only. `Debug` never
 /// prints the token.
 #[derive(Clone)]
 pub struct Plane<'a> {
@@ -270,16 +272,71 @@ fn app_of(service: Service) -> App {
     }
 }
 
-/// The plane of `service` for `tenant`, resolved on `conn` (a transaction scoped to `tenant`): the tenant's
-/// `tenant_service_endpoint` override row wins (optional base URL and/or token); otherwise the deployment's
-/// standard dependency (config URL + static pair, else a minted bundle token), else 409 `provision_pending`
-/// (and 503 `unavailable` without any URL). It does not check the provisioning outbox ([`gate`] does).
-pub async fn plane_in<'a>(
+/// The database-resolved binding of one strata service for one tenant, before the destination
+/// policy runs: the raw destination URL (tenant override, else deployment URL) and its token.
+/// Built inside a transaction by [`bind_in`] / [`bind_gate`] (database reads only); the caller
+/// commits or drops the transaction, then calls [`PlaneBinding::into_plane`] to apply the
+/// destination policy (one DNS lookup, pinned client) and build the [`Plane`].
+pub struct PlaneBinding<'a> {
+    service: Service,
+    tenant: Uuid,
+    dest: String,
+    token: PlaneToken<'a>,
+    licence_id: Option<Uuid>,
+}
+
+impl<'a> PlaneBinding<'a> {
+    /// Apply the destination policy to the binding's destination (HTTPS only, DNS resolved once
+    /// and pinned, no redirects, no proxy) and build the [`Plane`]. Call with no transaction held.
+    pub async fn into_plane(self, st: &'a AppState) -> ApiResult<Plane<'a>> {
+        let cfg = &st.cfg.strata;
+        let (client, checked_url, _reason) = match crate::services::policy::pinned_client(
+            &self.dest,
+            crate::upstream::DEFAULT_TIMEOUT,
+        )
+        .await
+        {
+            Ok((client, url, reason)) => (client, url, reason),
+            Err(crate::services::policy::Admission::Refused(code)) => {
+                return Err(crate::services::destination_refusal_error(code));
+            }
+            Err(crate::services::policy::Admission::Unresolved) => {
+                return Err(crate::services::unresolved_destination_error());
+            }
+            Err(crate::services::policy::Admission::Unreachable) => {
+                return Err(upstream::unavailable(self.service.name()));
+            }
+        };
+        // The canonical URL the policy admitted (and pinned DNS for), never the raw stored string;
+        // trim the root trailing slash Url::to_string adds so base_url() matches the stored form.
+        let base = checked_url.as_str().trim_end_matches('/').to_string();
+        let renewable = matches!(self.token, PlaneToken::Tenant(_));
+        let mut p = built(cfg, &base, self.service, self.tenant, self.token);
+        p.licence_id = self.licence_id;
+        p.http = Some(client);
+        if renewable {
+            p.renew = Some(app_licence::Renewal::new(
+                st,
+                self.tenant,
+                app_of(self.service),
+            ));
+        }
+        Ok(p)
+    }
+}
+
+/// The binding of `service` for `tenant`, resolved on `conn` (a transaction scoped to `tenant`):
+/// the tenant's `tenant_service_endpoint` override row wins (optional base URL and/or token);
+/// otherwise the deployment's standard dependency (config URL + static pair, else a minted bundle
+/// token), else 409 `provision_pending` (and 503 `unavailable` without any URL). Database reads
+/// only: no DNS, no client build while the connection is held. It does not check the provisioning
+/// outbox ([`bind_gate`] does). Finish with [`PlaneBinding::into_plane`] after the transaction.
+pub async fn bind_in<'a>(
     st: &'a AppState,
     conn: &mut PgConnection,
     tenant: Uuid,
     service: Service,
-) -> ApiResult<Plane<'a>> {
+) -> ApiResult<PlaneBinding<'a>> {
     let cfg = &st.cfg.strata;
     let (cfg_base, static_tok) = match service {
         Service::Rag => (cfg.rag_url.as_deref(), cfg.rag_tokens.get(tenant)),
@@ -295,10 +352,10 @@ pub async fn plane_in<'a>(
         .as_ref()
         .and_then(|o| o.destination_url.clone());
     let override_token = override_row.and_then(|o| o.token);
-    // A tenant-chosen destination URL is checked by the destination policy (DNS resolved once,
-    // every answer checked, the connection pinned, redirects never followed). A deployment/minted
-    // token is never sent to it: the URL must carry its own tenant token.
-    let (base, token, licence_id, pinned) = if let Some(dest) = override_dest {
+    // A tenant-chosen destination URL carries its own tenant token; a deployment/minted token is
+    // never sent to it. The URL's policy check and pin happen in `into_plane`, outside the
+    // transaction.
+    if let Some(dest) = override_dest {
         let Some(t) = override_token else {
             return Err(ApiError::Unavailable(
                 "unconfigured",
@@ -308,80 +365,60 @@ pub async fn plane_in<'a>(
                 None,
             ));
         };
-        let (client, checked_url, _reason) =
-            match crate::services::policy::pinned_client(&dest, crate::upstream::DEFAULT_TIMEOUT)
-                .await
-            {
-                Ok((client, url, reason)) => (client, url, reason),
-                Err(crate::services::policy::Admission::Refused(code)) => {
-                    return Err(ApiError::Unavailable(
-                        code,
-                        "the destination is not allowed by the destination policy".into(),
-                        None,
-                    ));
-                }
-                Err(crate::services::policy::Admission::Unreachable) => {
-                    return Err(upstream::unavailable(service.name()));
-                }
-            };
-        (
-            // The canonical URL the policy admitted (and pinned DNS for), never the raw stored string;
-            // trim the root trailing slash Url::to_string adds so base_url() matches the stored form.
-            checked_url.as_str().trim_end_matches('/').to_string(),
-            PlaneToken::Override(std::sync::Arc::from(t)),
-            None,
-            Some(client),
-        )
-    } else {
-        let base = cfg_base
-            .map(str::to_string)
-            .ok_or_else(|| upstream::unavailable(service.name()))?;
-        let (token, licence_id) = if let Some(t) = override_token {
-            (PlaneToken::Override(std::sync::Arc::from(t)), None)
-        } else if let Some(t) = static_tok {
-            (PlaneToken::Static(t), None)
-        } else {
-            match app_licence::granted(st, conn, tenant, app_of(service)).await? {
-                Some(g) => (
-                    PlaneToken::Tenant(std::sync::Arc::from(g.token.expose())),
-                    g.licence_id,
-                ),
-                None => return Err(pending()),
-            }
-        };
-        (base, token, licence_id, None)
-    };
-    let renewable = matches!(token, PlaneToken::Tenant(_));
-    let mut p = built(cfg, &base, service, tenant, token);
-    p.licence_id = licence_id;
-    p.http = pinned;
-    if renewable {
-        p.renew = Some(app_licence::Renewal::new(st, tenant, app_of(service)));
+        return Ok(PlaneBinding {
+            service,
+            tenant,
+            dest,
+            token: PlaneToken::Override(std::sync::Arc::from(t)),
+            licence_id: None,
+        });
     }
-    Ok(p)
+    let base_raw = cfg_base.ok_or_else(|| upstream::unavailable(service.name()))?;
+    let (token, licence_id) = if let Some(t) = override_token {
+        (PlaneToken::Override(std::sync::Arc::from(t)), None)
+    } else if let Some(t) = static_tok {
+        (PlaneToken::Static(t), None)
+    } else {
+        match app_licence::granted(st, conn, tenant, app_of(service)).await? {
+            Some(g) => (
+                PlaneToken::Tenant(std::sync::Arc::from(g.token.expose())),
+                g.licence_id,
+            ),
+            None => return Err(pending()),
+        }
+    };
+    Ok(PlaneBinding {
+        service,
+        tenant,
+        dest: base_raw.to_string(),
+        token,
+        licence_id,
+    })
 }
 
-/// [`plane_in`] in its own short transaction scoped to `tenant` (dropped before any strata call), for callers
-/// that hold no transaction. A tenant override row is read so it always wins over the deployment config.
+/// [`bind_in`] in its own short transaction scoped to `tenant`, committed before the destination
+/// policy runs (one DNS lookup, pinned client), for callers that hold no transaction. A tenant
+/// override row is read so it always wins over the deployment config.
 pub async fn plane<'a>(st: &'a AppState, tenant: Uuid, service: Service) -> ApiResult<Plane<'a>> {
     let mut tx = crate::tenancy::begin_scoped(&st.db, tenant).await?;
-    let p = plane_in(st, &mut tx, tenant, service).await;
-    drop(tx);
-    p
+    let binding = bind_in(st, &mut tx, tenant, service).await?;
+    tx.commit().await?;
+    binding.into_plane(st).await
 }
 
-/// The data-plane gate (plan §1, G1), run in the request's tenant-scoped transaction before any strata call:
-/// [`plane_in`], then `provision::require_provisioned(conn, service.target())`. It takes no row lock; never hold the
-/// transaction's locks across the call that follows.
-pub async fn gate<'a>(
+/// The data-plane gate (plan §1, G1), run in the request's tenant-scoped transaction before any
+/// strata call: [`bind_in`], then `provision::require_provisioned(conn, service.target())`.
+/// Database reads only: commit or drop the transaction, then call [`PlaneBinding::into_plane`]
+/// (the destination policy's DNS lookup and client build) before the strata call.
+pub async fn bind_gate<'a>(
     st: &'a AppState,
     conn: &mut PgConnection,
     tenant: Uuid,
     service: Service,
-) -> ApiResult<Plane<'a>> {
-    let p = plane_in(st, &mut *conn, tenant, service).await?;
+) -> ApiResult<PlaneBinding<'a>> {
+    let b = bind_in(st, &mut *conn, tenant, service).await?;
     provision::require_provisioned(conn, service.target()).await?;
-    Ok(p)
+    Ok(b)
 }
 
 /// `s` percent-encoded for a path segment or a query value (RFC 3986 unreserved characters kept).

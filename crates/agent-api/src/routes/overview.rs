@@ -137,9 +137,11 @@ async fn overview(JobMember(j): JobMember, State(st): State<AppState>) -> ApiRes
         id: j.job_id,
         key: j.job_key.clone(),
     };
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &job).await?;
-    let db = read_db(&mut tx, &st, &job).await?;
+    let db = read_db(&mut tx, &st, &job, &slot_blocks).await?;
     tx.commit().await?;
 
     // ---- upstream probes (no transaction held) ----
@@ -279,7 +281,12 @@ async fn overview(JobMember(j): JobMember, State(st): State<AppState>) -> ApiRes
 }
 
 /// The database part of the overview, in the job-scoped transaction.
-async fn read_db(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiResult<Db> {
+async fn read_db(
+    c: &mut PgConnection,
+    st: &AppState,
+    job: &JobRef,
+    slot_blocks: &crate::services::SlotBlocks,
+) -> ApiResult<Db> {
     let (label, north_star, pins): (String, String, Value) =
         sqlx::query_as("SELECT label, north_star, pins FROM jobs WHERE id = $1")
             .bind(job.id)
@@ -293,7 +300,7 @@ async fn read_db(c: &mut PgConnection, st: &AppState, job: &JobRef) -> ApiResult
     })?;
 
     // ---- release ----
-    let facts = job_attention::db_facts(&mut *c, st, job).await?;
+    let facts = job_attention::db_facts(&mut *c, st, job, Some(slot_blocks)).await?;
     let status = &facts.status;
     let list = summary::releases(&mut *c, job).await?;
     let mut names = Names::default();
@@ -464,8 +471,11 @@ pub async fn dead_letters(root: &crate::runtime::bus::Bus, j: &JobCtx) -> Option
     Some(n)
 }
 
-/// strata_rag's `/health` (the URL is never echoed: `detail` carries only the failure reason).
+/// strata_rag's `/health` through the destination-policy pinned client (HTTPS only, DNS resolved
+/// once and pinned, no redirects, no proxy). The URL is never echoed: `detail` carries only the
+/// failure reason.
 async fn probe_strata(st: &AppState) -> Value {
+    use crate::services::policy::Admission;
     const NAME: &str = "strata_rag";
     let Some(base) = st.cfg.strata.rag_url.as_deref() else {
         return health_row(
@@ -474,8 +484,18 @@ async fn probe_strata(st: &AppState) -> Value {
             Some("STRATA_RAG_URL is not set".into()),
         );
     };
-    let url = format!("{}/health", base.trim_end_matches('/'));
-    match st.http.get(url).timeout(STEP).send().await {
+    let target = format!("{}/health", base.trim_end_matches('/'));
+    let (client, url, _reason) = match crate::services::policy::pinned_client(&target, STEP).await {
+        Ok(x) => x,
+        Err(Admission::Refused(code)) => return health_row(NAME, "down", Some(code.into())),
+        Err(Admission::Unresolved) => {
+            return health_row(NAME, "down", Some("unresolved_host".into()));
+        }
+        Err(Admission::Unreachable) => {
+            return health_row(NAME, "down", Some("unreachable".into()));
+        }
+    };
+    match client.get(url).timeout(STEP).send().await {
         Ok(r) if r.status().is_success() => health_row(NAME, "ok", None),
         Ok(r) => health_row(NAME, "down", Some(format!("HTTP {}", r.status().as_u16()))),
         Err(e) => {

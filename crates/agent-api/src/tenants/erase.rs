@@ -379,10 +379,12 @@ async fn run(
     // 2. The tenant's strata stores. The tenant's own licence may be revoked at offboard; the bundle minter is the
     //    documented app-licence route, so a plane is attempted, and a refusal is recorded, never hidden.
     let mut tx = crate::platform_db::begin_platform(&st.db).await?;
-    let plane = strata::plane_in(st, &mut tx, tenant, Service::Rag)
-        .await
-        .map(|p| p.with_actor(&caller.sub));
+    let binding = strata::bind_in(st, &mut tx, tenant, Service::Rag).await;
     tx.commit().await?;
+    let plane = match binding {
+        Ok(b) => b.into_plane(st).await.map(|p| p.with_actor(&caller.sub)),
+        Err(e) => Err(e),
+    };
     match plane {
         Ok(p) => {
             let mut deleted = 0;

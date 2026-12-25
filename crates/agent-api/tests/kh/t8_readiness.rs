@@ -484,6 +484,7 @@ async fn a_second_department_missing_a_required_kind_blocks_naming_it() {
                 rules: None,
                 reg: &st.design,
                 compiler: st.compiler.as_ref(),
+                slot_blocks: None,
             };
             let mut tx = f.job.begin(&st.db).await.unwrap();
             let a = st.readiness.assess(&mut tx, &cx).await.unwrap();

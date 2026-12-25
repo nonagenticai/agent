@@ -289,6 +289,7 @@ pub async fn apply(
     st: &AppState,
     j: &JobCtx,
     id: &str,
+    slot_blocks: &crate::services::SlotBlocks,
 ) -> ApiResult<Applied> {
     let jr = job_ref(j);
     let reg = st.design.as_ref();
@@ -347,7 +348,7 @@ pub async fn apply(
     let to = design::take_snapshot(&mut *c, reg, &jr, &DesignOf::Release(id.to_string())).await?;
     // 4
     let checked = readiness::checked_release(&mut *c, &jr, id).await?;
-    let cx = checked.cx(reg, st.compiler.as_ref());
+    let cx = checked.cx_with_slot_blocks(reg, st.compiler.as_ref(), Some(slot_blocks));
     st.readiness.gate(&mut *c, &cx, Some(id)).await?;
     // 5
     let was_approved = row.state == "approved";
@@ -740,6 +741,7 @@ pub async fn rollback_preview(
     st: &AppState,
     job: &JobRef,
     id: &str,
+    slot_blocks: &crate::services::SlotBlocks,
 ) -> ApiResult<Value> {
     let reg = st.design.as_ref();
     let tenant: Uuid = sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id = $1")
@@ -845,7 +847,7 @@ pub async fn rollback_preview(
             .push(rollback_change(&mut *c, reg, job, &b, (&now_bases, &after_bases), p).await?);
     }
     let checked = readiness::checked_release(&mut *c, job, id).await?;
-    let cx = checked.cx(reg, st.compiler.as_ref());
+    let cx = checked.cx_with_slot_blocks(reg, st.compiler.as_ref(), Some(slot_blocks));
     let missing = st.readiness.blocking(&mut *c, &cx).await?;
     Ok(json!({
         "target": id,

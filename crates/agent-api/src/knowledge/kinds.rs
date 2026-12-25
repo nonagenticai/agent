@@ -1413,8 +1413,9 @@ pub async fn search(
         });
     }
     let mut tx = begin_scoped(&st.db, tenant).await?;
-    let p = strata::gate(st, &mut tx, tenant, Service::Rag).await?;
+    let b = strata::bind_gate(st, &mut tx, tenant, Service::Rag).await?;
     tx.commit().await?;
+    let p = b.into_plane(st).await?;
     let mut req = req.clone();
     req.supersedes = merge_supersedes(req.supersedes.as_deref(), &sup)?;
     let run = stores::query_leaf_set(&st.http, &p, set.tenant, &set.packs, &req).await;
@@ -1457,8 +1458,9 @@ async fn mark_fresh(st: &AppState, tenant: Uuid, pins: &[String]) -> ApiResult<(
 /// written to the cache. No transaction is held across the call.
 pub async fn refresh_packs(st: &AppState, tenant: Uuid) -> ApiResult<Vec<PlatformPack>> {
     let mut tx = begin_scoped(&st.db, tenant).await?;
-    let p = strata::gate(st, &mut tx, tenant, Service::Rag).await?;
+    let b = strata::bind_gate(st, &mut tx, tenant, Service::Rag).await?;
     tx.commit().await?;
+    let p = b.into_plane(st).await?;
     let listing = rag::platform_packs(&st.http, &p).await?;
     let mut tx = begin_scoped(&st.db, tenant).await?;
     record_listing(&mut tx, tenant, &listing).await?;

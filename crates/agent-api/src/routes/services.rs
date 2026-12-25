@@ -15,8 +15,9 @@ use std::marker::PhantomData;
 use axum::Router;
 use axum::extract::{FromRequest, FromRequestParts, OptionalFromRequest, Path, Request, State};
 use axum::http::request::Parts;
-use axum::response::Json;
-use axum::routing::{get, post};
+use axum::http::{HeaderValue, Uri, header};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{any, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,6 +52,41 @@ pub fn routes() -> Router<AppState> {
             get(get_one).put(put_one).delete(delete_one),
         )
         .route("/api/services/{service}/test", post(test_one))
+        // Any other `/api/services*` subpath — a trailing slash on the collection or a service
+        // path included — is an RFC 9457 404 problem, not the global JSON envelope.
+        .route("/api/services/", any(not_found))
+        .route("/api/services/{service}/", any(not_found))
+        .route("/api/services/{service}/{*rest}", any(not_found))
+        // A wrong method on the five routes is an RFC 9457 405 problem; axum still adds the
+        // HTTP-required `Allow` header (GET; GET, PUT, DELETE; POST) to this response.
+        .method_not_allowed_fallback(method_not_allowed)
+}
+
+async fn not_found() -> ServiceError {
+    ServiceError::not_found()
+}
+
+/// The contract `Allow` header of a `/api/services*` path: `/api/services` → GET; a service path →
+/// GET, PUT, DELETE; its `/test` subpath → POST.
+fn allow_for(path: &str) -> Option<&'static str> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["api", "services"] => Some("GET"),
+        ["api", "services", _] => Some("GET, PUT, DELETE"),
+        ["api", "services", _, "test"] => Some("POST"),
+        _ => None,
+    }
+}
+
+async fn method_not_allowed(uri: Uri) -> Response {
+    let mut resp = ServiceError::method_not_allowed().into_response();
+    // axum's automatic Allow also lists HEAD; emit the contract's exact method list and the route
+    // future leaves an explicit Allow untouched.
+    if let Some(allow) = allow_for(uri.path()) {
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static(allow));
+    }
+    resp
 }
 
 fn known_service(service: &str) -> ServiceResult<()> {
@@ -242,16 +278,9 @@ async fn delete_one(
         None
     };
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
-    services::delete_endpoint(
-        &mut tx,
-        st.provider_keyring.as_deref(),
-        t.tenant,
-        &service,
-        &t.caller.sub,
-        existing_block,
-    )
-    .await
-    .map_err(ServiceError::from)?;
+    services::delete_endpoint(&mut tx, t.tenant, &service, &t.caller.sub, existing_block)
+        .await
+        .map_err(ServiceError::from)?;
     tx.commit().await.map_err(ServiceError::from)?;
     Ok(Json(services::view_json(&service, None)))
 }

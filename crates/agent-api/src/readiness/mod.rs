@@ -305,6 +305,11 @@ pub struct ReadinessCx<'a> {
     pub reg: &'a Registry,
     /// The template compiler (`AppState.compiler`), for the draft-compiled bundle.
     pub compiler: &'a dyn TemplateCompiler,
+    /// Slot-sync block reasons per canonical service key, precomputed OUTSIDE any DB connection or
+    /// transaction (`crate::services::load_slot_blocks`); contributors never resolve DNS while the
+    /// connection is held. `None` treats every slot row as not blocked (tests not exercising
+    /// providers readiness).
+    pub slot_blocks: Option<&'a crate::services::SlotBlocks>,
 }
 
 /// One area's findings.
@@ -453,7 +458,20 @@ impl Readiness {
         compiler: &dyn TemplateCompiler,
         checked: &Checked,
     ) -> ApiResult<Evaluation> {
-        let cx = checked.cx(reg, compiler);
+        self.evaluate_with_blocks(c, reg, compiler, checked, None)
+            .await
+    }
+
+    /// [`Self::evaluate`] with slot-sync block reasons precomputed outside the transaction.
+    pub async fn evaluate_with_blocks(
+        &self,
+        c: &mut PgConnection,
+        reg: &Registry,
+        compiler: &dyn TemplateCompiler,
+        checked: &Checked,
+        slot_blocks: Option<&crate::services::SlotBlocks>,
+    ) -> ApiResult<Evaluation> {
+        let cx = checked.cx_with_slot_blocks(reg, compiler, slot_blocks);
         let a = self.assess(c, &cx).await?;
         Ok(board::build(checked, a))
     }
@@ -469,6 +487,21 @@ impl Readiness {
         Ok(self.evaluate(c, reg, compiler, checked).await?.board)
     }
 
+    /// [`Self::board`] with slot-sync block reasons precomputed outside the transaction.
+    pub async fn board_with_blocks(
+        &self,
+        c: &mut PgConnection,
+        reg: &Registry,
+        compiler: &dyn TemplateCompiler,
+        checked: &Checked,
+        slot_blocks: Option<&crate::services::SlotBlocks>,
+    ) -> ApiResult<ReadinessBoard> {
+        Ok(self
+            .evaluate_with_blocks(c, reg, compiler, checked, slot_blocks)
+            .await?
+            .board)
+    }
+
     /// `releaseReadiness` (fixture `releaseReadinessOf`).
     pub async fn release_readiness(
         &self,
@@ -477,7 +510,22 @@ impl Readiness {
         compiler: &dyn TemplateCompiler,
         checked: &Checked,
     ) -> ApiResult<ReleaseReadiness> {
-        let ev = self.evaluate(c, reg, compiler, checked).await?;
+        self.release_readiness_with_blocks(c, reg, compiler, checked, None)
+            .await
+    }
+
+    /// [`Self::release_readiness`] with slot-sync block reasons precomputed outside the transaction.
+    pub async fn release_readiness_with_blocks(
+        &self,
+        c: &mut PgConnection,
+        reg: &Registry,
+        compiler: &dyn TemplateCompiler,
+        checked: &Checked,
+        slot_blocks: Option<&crate::services::SlotBlocks>,
+    ) -> ApiResult<ReleaseReadiness> {
+        let ev = self
+            .evaluate_with_blocks(c, reg, compiler, checked, slot_blocks)
+            .await?;
         Ok(board::release_readiness(&ev.board, &ev.missing))
     }
 
@@ -490,11 +538,29 @@ impl Readiness {
         compiler: &dyn TemplateCompiler,
         job: &JobRef,
     ) -> ApiResult<Vec<ReadinessItem>> {
-        self.draft_blocking_with(c, reg, compiler, job, None).await
+        self.draft_blocking_with_blocks(c, reg, compiler, job, None, None)
+            .await
     }
 
     /// [`Self::draft_blocking`] over a draft compile the caller already made in this request (`Some(None)`: it
-    /// compiled and the draft has no selection or the template refused it; `None`: compile here).
+    /// compiled and the draft has no selection or the template refused it; `None`: compile here), with the
+    /// slot-sync block reasons precomputed outside the transaction.
+    pub async fn draft_blocking_with_blocks(
+        &self,
+        c: &mut PgConnection,
+        reg: &Registry,
+        compiler: &dyn TemplateCompiler,
+        job: &JobRef,
+        precompiled: Option<Option<Compiled>>,
+        slot_blocks: Option<&crate::services::SlotBlocks>,
+    ) -> ApiResult<Vec<ReadinessItem>> {
+        let checked = checked_with(&mut *c, compiler, job, ReadOf::Draft, precompiled).await?;
+        let cx = checked.cx_with_slot_blocks(reg, compiler, slot_blocks);
+        let missing = self.blocking(c, &cx).await?;
+        Ok(missing.iter().map(board::blocking_item).collect())
+    }
+
+    /// [`Self::draft_blocking_with_blocks`] with the already-compiled draft.
     pub async fn draft_blocking_with(
         &self,
         c: &mut PgConnection,
@@ -503,10 +569,8 @@ impl Readiness {
         job: &JobRef,
         precompiled: Option<Option<Compiled>>,
     ) -> ApiResult<Vec<ReadinessItem>> {
-        let checked = checked_with(&mut *c, compiler, job, ReadOf::Draft, precompiled).await?;
-        let cx = checked.cx(reg, compiler);
-        let missing = self.blocking(c, &cx).await?;
-        Ok(missing.iter().map(board::blocking_item).collect())
+        self.draft_blocking_with_blocks(c, reg, compiler, job, precompiled, None)
+            .await
     }
 }
 
@@ -586,6 +650,17 @@ impl Checked {
         reg: &'a Registry,
         compiler: &'a dyn TemplateCompiler,
     ) -> ReadinessCx<'a> {
+        self.cx_with_slot_blocks(reg, compiler, None)
+    }
+
+    /// [`Checked::cx`] with the slot-sync block reasons precomputed outside any DB connection or
+    /// transaction ([`crate::services::load_slot_blocks`]).
+    pub fn cx_with_slot_blocks<'a>(
+        &'a self,
+        reg: &'a Registry,
+        compiler: &'a dyn TemplateCompiler,
+        slot_blocks: Option<&'a crate::services::SlotBlocks>,
+    ) -> ReadinessCx<'a> {
         ReadinessCx {
             job: &self.job,
             of: self.of,
@@ -596,6 +671,7 @@ impl Checked {
             rules: self.rules.as_deref(),
             reg,
             compiler,
+            slot_blocks,
         }
     }
 

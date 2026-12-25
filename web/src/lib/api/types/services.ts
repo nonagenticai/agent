@@ -20,6 +20,7 @@ export const SERVICE_KEYS = [
 	'unlimited_svg',
 	'jeveration',
 	'docling',
+	'media_discovery',
 	'strata_rag',
 	'strata_ingest',
 ] as const;

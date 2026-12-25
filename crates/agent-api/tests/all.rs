@@ -105,6 +105,7 @@ mod rule_slot_kind;
 mod schema;
 mod services;
 mod services_followup_v2;
+mod services_followup_v3;
 mod signups;
 mod site_channel;
 mod support_csat;

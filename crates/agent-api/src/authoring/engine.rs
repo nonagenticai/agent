@@ -1179,10 +1179,15 @@ async fn read_knowledge(
             Some(sid) => {
                 let p = {
                     let mut tx = t.begin(db).await?;
-                    let p = crate::strata::gate(st, &mut tx, t.tenant, crate::strata::Service::Rag)
-                        .await?;
+                    let b = crate::strata::bind_gate(
+                        st,
+                        &mut tx,
+                        t.tenant,
+                        crate::strata::Service::Rag,
+                    )
+                    .await?;
                     tx.commit().await?;
-                    p
+                    b.into_plane(st).await?
                 };
                 let req = crate::strata::rag::QueryReq {
                     query: q.to_string(),

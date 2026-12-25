@@ -371,6 +371,9 @@ async fn reissue_rows(owner: &PgPool, t: Uuid) -> Vec<(String, String, String, S
 }
 
 async fn attention(e: &TestEnv, t: Uuid) -> Vec<Value> {
+    let slot_blocks = agent_api::services::load_slot_blocks(&e.state.db, t)
+        .await
+        .unwrap();
     let mut tx = agent_api::tenancy::begin_scoped(&e.state.db, t)
         .await
         .unwrap();
@@ -378,7 +381,7 @@ async fn attention(e: &TestEnv, t: Uuid) -> Vec<Value> {
         .await
         .unwrap()
         .unwrap();
-    let items = agent_api::readmodel::home::attention(&mut tx, &e.state, &row, 3600)
+    let items = agent_api::readmodel::home::attention(&mut tx, &e.state, &row, 3600, &slot_blocks)
         .await
         .unwrap();
     tx.commit().await.unwrap();

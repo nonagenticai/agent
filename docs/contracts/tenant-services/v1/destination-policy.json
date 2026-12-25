@@ -20,7 +20,14 @@
     "credentials_in_url": "refuse",
     "dns_pinning": "resolve_once_and_pin_connect_to_checked_address",
     "ipv4_mapped_ipv6": "evaluate_as_ipv4",
+    "query_string": "allow_preserve",
     "redirects": "refuse_never_follow",
+    "refuse_hosts": [
+      {
+        "host": "internal",
+        "reason_code": "host_not_allowed"
+      }
+    ],
     "refuse_precedence": "refuse_rules_and_url_checks_before_allow_rules",
     "refuse_rules": [
       {
@@ -58,29 +65,86 @@
       {
         "cidr": "ff00::/8",
         "reason_code": "multicast"
+      },
+      {
+        "cidr": "192.0.0.0/24",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "192.0.2.0/24",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "192.88.99.0/24",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "198.18.0.0/15",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "198.51.100.0/24",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "203.0.113.0/24",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "240.0.0.0/4",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "::/96",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "100::/64",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "2001::/32",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "2001:db8::/32",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "2002::/16",
+        "reason_code": "not_public"
+      },
+      {
+        "cidr": "fec0::/10",
+        "reason_code": "not_public"
       }
     ],
     "scheme": "https_only",
     "separate_from": [
       "webhook_guard",
       "source_guard"
-    ]
+    ],
+    "url_fragment": "refuse"
   },
   "reason_codes": {
     "allowed_api_nonagentic": "host is api.nonagentic.ai",
     "allowed_internal_suffix": "hostname ends in .internal and resolves to an allowed address",
     "allowed_ipv6_ula": "address is in fc00::/7 and is not a refused metadata address",
     "allowed_private_rfc1918": "address is in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16",
-    "allowed_public_unicast": "public unicast address over HTTPS",
+    "allowed_public_unicast": "globally routable public unicast address over HTTPS (not a reserved, documentation, benchmarking, broadcast, IPv6-compatible, Teredo, 6to4 or site-local range)",
     "allowed_tailscale": "address is in 100.64.0.0/10",
     "credentials_in_url": "URL carries userinfo; credentials belong only in the write-only token field",
     "dns_rebinding": "address changed between resolution and connect and the connect address is refused",
+    "host_not_allowed": "host name is not allowed: only api.nonagentic.ai, the .internal suffix, or a host resolving to an allowed address; bare host internal is refused",
     "insecure_scheme": "URL scheme is not https",
+    "invalid_url": "URL is not an absolute https URL (parse error, whitespace, missing host) or carries a fragment; a query string is allowed and preserved",
     "ipv6_metadata": "address is fd00:ec2::254",
     "link_local": "address is link-local (169.254.0.0/16 or fe80::/10), including 169.254.169.254",
     "loopback": "address is 127.0.0.0/8, ::1 or an IPv4-mapped loopback",
     "multicast": "address is IPv4 224.0.0.0/4 or IPv6 ff00::/8",
+    "not_public": "address is not a globally routable unicast address (reserved, documentation, benchmarking, broadcast, IPv6-compatible, Teredo, 6to4 or site-local range)",
     "redirect_not_allowed": "destination answered a 3xx; redirects are not followed",
+    "unresolved_host": "host name did not resolve",
     "unspecified": "address is 0.0.0.0/8 or ::"
   },
   "schema_version": "v1",
@@ -327,6 +391,99 @@
       ],
       "scenario": "Initial resolution is allowed public, connect re-resolution returns metadata address",
       "url": "https://rebind.example.com/v1"
+    },
+    {
+      "expected": "allow",
+      "id": "allow-query-string",
+      "reason_code": "allowed_public_unicast",
+      "resolved_addresses_connect": [
+        "93.184.216.34"
+      ],
+      "resolved_addresses_initial": [
+        "93.184.216.34"
+      ],
+      "scenario": "HTTPS public unicast host with a query string; the query is allowed and preserved",
+      "url": "https://api.example.com/v1?api-version=2024-02-01"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-fragment",
+      "reason_code": "invalid_url",
+      "resolved_addresses_initial": [
+        "93.184.216.34"
+      ],
+      "scenario": "URL carries a fragment; fragments are refused",
+      "url": "https://api.example.com/v1#frag"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-bare-internal",
+      "reason_code": "host_not_allowed",
+      "resolved_addresses_initial": [
+        "10.0.0.5"
+      ],
+      "scenario": "Bare host internal is refused; only the .internal suffix is allowed",
+      "url": "https://internal/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-not-public-v4-documentation",
+      "reason_code": "not_public",
+      "resolved_addresses_initial": [
+        "192.0.2.10"
+      ],
+      "scenario": "IPv4 documentation range 192.0.2.0/24 literal",
+      "url": "https://192.0.2.10/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-not-public-v4-benchmark",
+      "reason_code": "not_public",
+      "resolved_addresses_initial": [
+        "198.18.0.1"
+      ],
+      "scenario": "IPv4 benchmarking range 198.18.0.0/15 literal",
+      "url": "https://198.18.0.1/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-not-public-v4-reserved",
+      "reason_code": "not_public",
+      "resolved_addresses_initial": [
+        "240.0.0.1"
+      ],
+      "scenario": "IPv4 reserved range 240.0.0.0/4 literal",
+      "url": "https://240.0.0.1/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-not-public-v4-broadcast",
+      "reason_code": "not_public",
+      "resolved_addresses_initial": [
+        "255.255.255.255"
+      ],
+      "scenario": "IPv4 broadcast literal",
+      "url": "https://255.255.255.255/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-not-public-v6-documentation",
+      "reason_code": "not_public",
+      "resolved_addresses_initial": [
+        "2001:db8::1"
+      ],
+      "scenario": "IPv6 documentation range 2001:db8::/32 literal",
+      "url": "https://[2001:db8::1]/v1"
+    },
+    {
+      "expected": "refuse",
+      "id": "refuse-not-public-v6-compat",
+      "reason_code": "not_public",
+      "resolved_addresses_initial": [
+        "::127.0.0.1"
+      ],
+      "scenario": "IPv6 IPv4-compatible range ::/96 literal",
+      "url": "https://[::127.0.0.1]/v1"
     }
   ]
 }

@@ -269,9 +269,9 @@ async fn upload(
         // strata_ingest's data-plane gate in its own short transaction (never held across the call)
         let p = {
             let mut tx = t.begin(&st.db).await?;
-            let p = strata::gate(&st, &mut tx, t.tenant, Service::Ingest).await?;
+            let b = strata::bind_gate(&st, &mut tx, t.tenant, Service::Ingest).await?;
             tx.commit().await?;
-            p
+            b.into_plane(&st).await?
         };
         Some((row.id, sid, p))
     } else {

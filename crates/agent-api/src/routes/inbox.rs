@@ -43,11 +43,13 @@ async fn inbox(
 ) -> ApiResult<Json<Value>> {
     let scope = q.job.as_deref().filter(|k| !k.is_empty());
     let lifespan = i64::try_from(st.identity.cfg.invite_email_lifespan_seconds).unwrap_or(i64::MAX);
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, t.tenant).await?;
     let mut tx = t.begin(&st.db).await?;
     let row = tenant::read(&mut tx, t.tenant)
         .await?
         .ok_or_else(|| ApiError::Missing("tenant_not_found", format!("no tenant {}", t.tenant)))?;
-    let mut items: Vec<Value> = home::attention(&mut tx, &st, &row, lifespan).await?;
+    let mut items: Vec<Value> = home::attention(&mut tx, &st, &row, lifespan, &slot_blocks).await?;
     let all: Vec<JobRow> = jobs::list(&mut tx).await?;
     tx.commit().await?;
 

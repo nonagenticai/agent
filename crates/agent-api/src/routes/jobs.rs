@@ -82,12 +82,14 @@ async fn list(
         }
     };
     let on_bus = bus_up(&st).await;
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, t.tenant).await?;
     let mut tx = t.begin(&st.db).await?;
     let rows = jobs::list(&mut tx).await?;
     let mut items = Vec::with_capacity(rows.len());
     for j in &rows {
         items.push(if board {
-            jobs::board_row(&mut tx, &st, j, on_bus).await?
+            jobs::board_row(&mut tx, &st, j, on_bus, &slot_blocks).await?
         } else {
             jobs::summary(&mut tx, j, on_bus).await?
         });
@@ -1249,6 +1251,8 @@ async fn upgrade_request(
     State(st): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     let on_bus = bus_up(&st).await;
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     let row = jobs::by_key(&mut tx, &j.job_key)
         .await?
@@ -1291,7 +1295,7 @@ async fn upgrade_request(
             ),
     )
     .await?;
-    let v = jobs::board_row(&mut tx, &st, &row, on_bus).await?;
+    let v = jobs::board_row(&mut tx, &st, &row, on_bus, &slot_blocks).await?;
     tx.commit().await?;
     Ok(Json(v))
 }

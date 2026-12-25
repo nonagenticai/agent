@@ -518,6 +518,15 @@ pub async fn start() -> StrataFake {
     }));
     let rag_url = serve(rag.clone()).await;
     let ingest_url = serve(ingest.clone()).await;
+    // The deployment standard-dependency URL goes through the destination policy (DEST-1): admit
+    // these local HTTP fakes' loopback ports through the debug-only test hatch.
+    for url in [&rag_url, &ingest_url] {
+        if let Ok(u) = reqwest::Url::parse(url)
+            && let Some(port) = u.port_or_known_default()
+        {
+            agent_api::services::policy::allow_test_loopback_port(port);
+        }
+    }
     StrataFake {
         rag_url,
         ingest_url,

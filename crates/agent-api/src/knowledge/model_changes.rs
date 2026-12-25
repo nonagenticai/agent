@@ -331,7 +331,12 @@ async fn off_target(
 /// (its part `pending` again when it was `ready` / `accepted` / `published`; a part being rebuilt or dismissed is
 /// left alone). The number of job parts written. Runs on every model-change read (crate::knowledge::model_changes
 /// `refresh`) and every sweep.
-pub async fn catch_up(c: &mut PgConnection, tenant: Uuid, by: &str) -> ApiResult<usize> {
+pub async fn catch_up(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    by: &str,
+    blocks: &crate::services::SlotBlocks,
+) -> ApiResult<usize> {
     let latest: Vec<Change> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT ON (slot) {CHANGE_COLS} FROM model_change ORDER BY slot, created_at DESC, id DESC"
     )))
@@ -340,7 +345,7 @@ pub async fn catch_up(c: &mut PgConnection, tenant: Uuid, by: &str) -> ApiResult
     if latest.is_empty() {
         return Ok(0);
     }
-    let (working, _) = generations::tenant_models(&mut *c, tenant).await?;
+    let (working, _) = generations::tenant_models_with(&mut *c, tenant, blocks).await?;
     let roots = root_stores(&mut *c).await?;
     let jobs: Vec<(Uuid, String)> =
         sqlx::query_as("SELECT id, key FROM jobs WHERE status = 'active' ORDER BY id")
@@ -417,22 +422,33 @@ struct Binding {
 
 /// The slot service row's binding fields when it can be pushed to strata: a configured slot service with a
 /// destination and model whose slot sync is not blocked (public host, and chat only in the `openai_chat` format).
-async fn binding_fields(r: &services::EndpointRow) -> Option<(Slot, &str, &str, Option<i64>)> {
+/// `blocked` is the slot-sync block reason precomputed outside any DB connection/transaction.
+fn binding_fields_with<'a>(
+    r: &'a services::EndpointRow,
+    blocked: Option<&'static str>,
+) -> Option<(Slot, &'a str, &'a str, Option<i64>)> {
     let slot = Slot::for_service(&r.service)?;
     let base_url = r.destination_url.as_deref()?;
     let model = r.model.as_deref()?;
-    if services::row_slot_sync_block_reason(r).await.is_some() {
+    if blocked.is_some() {
         return None;
     }
     Some((slot, base_url, model, slot.dims_for(&r.settings)))
 }
 
-/// The tenant's configured slot services with an endpoint, tokens opened with their stored AAD scope.
-async fn bindings(c: &mut PgConnection, st: &AppState, tenant: Uuid) -> ApiResult<Vec<Binding>> {
+/// The tenant's configured slot services with an endpoint, tokens opened with their stored AAD scope. `blocks`
+/// are the slot-sync block reasons precomputed outside the transaction.
+async fn bindings(
+    c: &mut PgConnection,
+    st: &AppState,
+    tenant: Uuid,
+    blocks: &services::SlotBlocks,
+) -> ApiResult<Vec<Binding>> {
     let rows = services::rows(&mut *c, tenant).await?;
     let mut out = Vec::new();
     for r in rows {
-        let Some((slot, base_url, model, dims)) = binding_fields(&r).await else {
+        let blocked = blocks.get(&r.service).copied().flatten();
+        let Some((slot, base_url, model, dims)) = binding_fields_with(&r, blocked) else {
             continue;
         };
         let kind = crate::providers::slots::kind_for_slot(slot, r.provider.as_deref()).to_string();
@@ -562,6 +578,8 @@ async fn run_build(
 pub async fn reembed(st: &AppState, j: &JobCtx, id: Uuid) -> ApiResult<Value> {
     let tenant = j.t.tenant;
     let by = j.t.caller.sub.clone();
+    // Resolve slot-sync block reasons (DNS) BEFORE the transaction begins.
+    let slot_blocks = services::load_slot_blocks(&st.db, tenant).await?;
     // 1. claim the generations to build (committed before any strata call)
     let (ch, builds, bs, residency, entries) = {
         let mut tx = j.begin(&st.db).await?;
@@ -583,7 +601,8 @@ pub async fn reembed(st: &AppState, j: &JobCtx, id: Uuid) -> ApiResult<Value> {
         }
         let slot = ch.slot()?;
         let all = stores::all(&mut tx).await?;
-        let (working, refs) = generations::tenant_models(&mut tx, tenant).await?;
+        let (working, refs) =
+            generations::tenant_models_with(&mut tx, tenant, &slot_blocks).await?;
         let mut entries = entries_of(&cj.stores)?;
         let mut builds = Vec::new();
         for e in entries.iter_mut() {
@@ -647,7 +666,7 @@ pub async fn reembed(st: &AppState, j: &JobCtx, id: Uuid) -> ApiResult<Value> {
         let bs = if builds.is_empty() {
             Vec::new()
         } else {
-            bindings(&mut tx, st, tenant).await?
+            bindings(&mut tx, st, tenant, &slot_blocks).await?
         };
         let residency: String = sqlx::query_scalar("SELECT residency FROM tenants WHERE id = $1")
             .bind(tenant)
@@ -838,9 +857,11 @@ fn chunks_i32(n: Option<i64>) -> Option<i32> {
 /// Bring the tenant's `building` generations up to date with strata, then the changes waiting on them ([`catch_up`]
 /// first). A strata that cannot be read leaves them as they are (a read never fails because strata is down).
 pub async fn refresh(st: &AppState, tenant: Uuid) -> ApiResult<()> {
+    // Resolve slot-sync block reasons (DNS) BEFORE the transaction begins.
+    let slot_blocks = services::load_slot_blocks(&st.db, tenant).await?;
     let (gens, all) = {
         let mut tx = begin_scoped(&st.db, tenant).await?;
-        catch_up(&mut tx, tenant, SWEEPER).await?;
+        catch_up(&mut tx, tenant, SWEEPER, &slot_blocks).await?;
         let g = generations::building(&mut tx).await?;
         let a = stores::all(&mut tx).await?;
         tx.commit().await?;
@@ -1261,6 +1282,8 @@ pub async fn sweep_tenant(st: &AppState, tenant: Uuid, r: &mut SweepReport) -> A
             },
         }
     }
+    // Resolve slot-sync block reasons (DNS) BEFORE the transaction begins.
+    let slot_blocks = services::load_slot_blocks(&st.db, tenant).await?;
     let mut tx = begin_scoped(&st.db, tenant).await?;
     for gid in &fail {
         let done = sqlx::query(
@@ -1284,7 +1307,7 @@ pub async fn sweep_tenant(st: &AppState, tenant: Uuid, r: &mut SweepReport) -> A
     if !fail.is_empty() {
         settle(&mut tx).await?;
     }
-    r.caught_up += catch_up(&mut tx, tenant, SWEEPER).await?;
+    r.caught_up += catch_up(&mut tx, tenant, SWEEPER, &slot_blocks).await?;
     if crate::providers::slots::requeue_withheld(&mut tx, tenant)
         .await?
         .is_some()
@@ -1428,6 +1451,14 @@ mod tests {
         }
     }
 
+    async fn blocked_for(r: &services::EndpointRow) -> Option<&'static str> {
+        services::slot_blocks_for_rows(std::slice::from_ref(r))
+            .await
+            .get(&r.service)
+            .copied()
+            .flatten()
+    }
+
     #[tokio::test]
     async fn bindings_skip_platform_internal_destinations() {
         for (service, url) in [
@@ -1437,7 +1468,7 @@ mod tests {
         ] {
             let r = endpoint(service, Some(url), Some("m"));
             assert!(
-                binding_fields(&r).await.is_none(),
+                binding_fields_with(&r, blocked_for(&r).await).is_none(),
                 "{service} at {url} must not be bound in strata"
             );
         }
@@ -1446,13 +1477,14 @@ mod tests {
             Some("https://provider.example/v1"),
             Some("e-1"),
         );
-        let (slot, base_url, model, _) = binding_fields(&public).await.unwrap();
+        let (slot, base_url, model, _) =
+            binding_fields_with(&public, blocked_for(&public).await).unwrap();
         assert_eq!(slot, Slot::Embed);
         assert_eq!((base_url, model), ("https://provider.example/v1", "e-1"));
         let docling = endpoint("docling", Some("https://provider.example/v1"), Some("m"));
-        assert!(binding_fields(&docling).await.is_none());
+        assert!(binding_fields_with(&docling, blocked_for(&docling).await).is_none());
         let no_model = endpoint("embedding", Some("https://provider.example/v1"), None);
-        assert!(binding_fields(&no_model).await.is_none());
+        assert!(binding_fields_with(&no_model, blocked_for(&no_model).await).is_none());
     }
 
     #[tokio::test]
@@ -1465,12 +1497,12 @@ mod tests {
             let mut r = endpoint("llm_medium", Some("https://provider.example/v1"), Some("m"));
             r.api_format = Some(format.into());
             assert!(
-                binding_fields(&r).await.is_none(),
+                binding_fields_with(&r, blocked_for(&r).await).is_none(),
                 "llm_medium ({format}) must not be bound as strata chat"
             );
         }
         let ok = endpoint("llm_medium", Some("https://provider.example/v1"), Some("m"));
-        let (slot, base_url, model, _) = binding_fields(&ok).await.unwrap();
+        let (slot, base_url, model, _) = binding_fields_with(&ok, blocked_for(&ok).await).unwrap();
         assert_eq!(slot, Slot::Chat);
         assert_eq!((base_url, model), ("https://provider.example/v1", "m"));
     }

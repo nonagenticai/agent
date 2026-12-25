@@ -42,12 +42,20 @@ async fn release_readiness(
 ) -> ApiResult<Json<ReleaseReadiness>> {
     let of = ReadOf::parse(q.of.as_deref())?;
     let jr = job_ref(&j);
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &jr).await?;
     let checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, of).await?;
     let out = st
         .readiness
-        .release_readiness(&mut tx, &st.design, st.compiler.as_ref(), &checked)
+        .release_readiness_with_blocks(
+            &mut tx,
+            &st.design,
+            st.compiler.as_ref(),
+            &checked,
+            Some(&slot_blocks),
+        )
         .await?;
     tx.commit().await?;
     Ok(Json(out))
@@ -60,12 +68,20 @@ async fn readiness_board(
 ) -> ApiResult<Json<ReadinessBoard>> {
     let of = ReadOf::parse(q.of.as_deref())?;
     let jr = job_ref(&j);
+    // CONC-1: resolve slot-sync block reasons (DNS) before the transaction opens.
+    let slot_blocks = crate::services::load_slot_blocks(&st.db, j.t.tenant).await?;
     let mut tx = j.begin(&st.db).await?;
     design::ensure_job(&mut tx, &st.design, &jr).await?;
     let checked = readiness::checked(&mut tx, st.compiler.as_ref(), &jr, of).await?;
     let out = st
         .readiness
-        .board(&mut tx, &st.design, st.compiler.as_ref(), &checked)
+        .board_with_blocks(
+            &mut tx,
+            &st.design,
+            st.compiler.as_ref(),
+            &checked,
+            Some(&slot_blocks),
+        )
         .await?;
     tx.commit().await?;
     Ok(Json(out))
