@@ -147,6 +147,14 @@ fn refusal<T: std::fmt::Debug>(r: Result<T, ApiError>) -> (u16, &'static str) {
     (status.as_u16(), code)
 }
 
+/// (status, code, message) of a plain `Unprocessable` refusal (`validation_incomplete`,
+/// `validation_selection_underivable` — no `errors[]` payload).
+fn refusal_message<T: std::fmt::Debug>(r: Result<T, ApiError>) -> (u16, &'static str, String) {
+    let e = r.expect_err("expected a refusal");
+    let (status, code) = e.status_and_code();
+    (status.as_u16(), code, e.to_string())
+}
+
 /// The extra fields of a `Detailed` refusal.
 fn extra<T: std::fmt::Debug>(r: Result<T, ApiError>) -> Map<String, Value> {
     match r.expect_err("expected a refusal") {
@@ -1706,7 +1714,7 @@ async fn procedure_label_patch_with_unreadable_head_is_refused() {
     )
     .await;
 
-    let ((status, code), _) = detailed(
+    let (status, code, message) = refusal_message(
         write(
             db,
             &cs,
@@ -1718,6 +1726,8 @@ async fn procedure_label_patch_with_unreadable_head_is_refused() {
         .await,
     );
     assert_eq!((status, code), (422, "validation_incomplete"));
+    assert!(message.contains("unreadable definition rows"), "{message}");
+    assert!(message.contains("broken_profile"), "{message}");
 
     let mut tx = reader(db).await;
     let l = layers::layer_by_key(&mut tx, &cs).await.expect("layer");
@@ -1766,7 +1776,7 @@ async fn procedure_label_patch_that_breaks_the_fold_is_refused() {
 
     // the department layer has no current row for job_proc@1; a rev-1 label patch there has no earlier layer to
     // extend and makes the after fold fail (patch_missing): 422 validation_incomplete, never swallowed / 201
-    let ((status, code), _) = detailed(
+    let (status, code, message) = refusal_message(
         write(
             db,
             &cs,
@@ -1778,6 +1788,8 @@ async fn procedure_label_patch_that_breaks_the_fold_is_refused() {
         .await,
     );
     assert_eq!((status, code), (422, "validation_incomplete"));
+    assert!(message.contains("effective fold failed"), "{message}");
+    assert!(message.contains("job_proc@1"), "{message}");
 
     let mut tx = reader(db).await;
     let l = layers::layer_by_key(&mut tx, &cs).await.expect("layer");
@@ -2720,7 +2732,7 @@ async fn procedure_tombstone_that_leaves_a_non_runnable_stub_is_refused() {
     )
     .await
     .expect("upper patch rev1");
-    let ((status, code), _) = detailed(
+    let (status, code, message) = refusal_message(
         write(
             db,
             &bd,
@@ -2732,6 +2744,8 @@ async fn procedure_tombstone_that_leaves_a_non_runnable_stub_is_refused() {
         .await,
     );
     assert_eq!((status, code), (422, "validation_incomplete"));
+    assert!(message.contains("effective fold failed"), "{message}");
+    assert!(message.contains("upper_rev1@1"), "{message}");
 
     // neither lower-layer row was tombstoned
     let mut tx = reader(db).await;
