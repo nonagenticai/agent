@@ -7,7 +7,7 @@ use crate::common;
 use agent_api::platform_db::begin_platform;
 use common::classes::{Class, class_of};
 use common::{insert_tenant, sqlstate};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -722,6 +722,111 @@ async fn template_pins_all_reads_across_tenants() {
             (s("Beta"), s("active"), s("care"), s("base"), 2),
         ]
     );
+}
+
+#[tokio::test]
+async fn job_selections_all_reads_across_tenants_and_grants_agent_platform_only() {
+    // 0305: the narrow SECURITY DEFINER read for procedure write-time validation (issue #251 Part B)
+    let e = common::env().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    insert_tenant(&e.owner, a, "Alpha").await;
+    insert_tenant(&e.owner, b, "Beta").await;
+    let pins = json!([{"layer": "base", "version": 3}]);
+    let sel_a = json!({
+        "industry": "retail",
+        "departments": ["industry_dept/retail/customer_service"],
+        "profile": null
+    });
+    let sel_b = json!({
+        "industry": "it_services",
+        "departments": ["industry_dept/it_services/it_service_desk"],
+        "profile": null
+    });
+    for (tenant, key, selection) in [
+        (a, "care", Some(sel_a.clone())),
+        (b, "desk", Some(sel_b.clone())),
+        (a, "bare", None),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO jobs (tenant_id, key, label, pins, created_by) \
+             VALUES ($1, $2, $3, $4, 'test') RETURNING id",
+        )
+        .bind(tenant)
+        .bind(key)
+        .bind(format!("Job {key}"))
+        .bind(&pins)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+        if let Some(selection) = selection {
+            sqlx::query(
+                "INSERT INTO job_target (tenant_id, job_id, selection, updated_by, updated_at) \
+                 VALUES ($1, $2, $3, 'test', now())",
+            )
+            .bind(tenant)
+            .bind(id)
+            .bind(selection)
+            .execute(&e.owner)
+            .await
+            .unwrap();
+        }
+    }
+    // agent_app may not execute the definer read; PUBLIC has no EXECUTE either
+    let err = sqlx::query("SELECT * FROM agent_job_selections_all()")
+        .execute(&e.state.db)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("42501"), "{err}");
+    let public: bool = sqlx::query_scalar(
+        "SELECT has_function_privilege('public', 'agent_job_selections_all()', 'EXECUTE')",
+    )
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert!(!public, "PUBLIC must not hold EXECUTE");
+    // the definer pins its search_path (pg_catalog, public, pg_temp)
+    let acl: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT p.proname::text, p.prosecdef, COALESCE(p.proconfig, '{}') FROM pg_proc p \
+          WHERE p.proname = 'agent_job_selections_all'",
+    )
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(acl.len(), 1, "{acl:?}");
+    assert!(acl[0].1, "SECURITY DEFINER");
+    let path = acl[0]
+        .2
+        .iter()
+        .find_map(|c| c.strip_prefix("search_path="))
+        .unwrap_or_else(|| panic!("search_path is pinned: {:?}", acl[0].2));
+    let schemas: Vec<&str> = path.split(',').map(str::trim).collect();
+    assert_eq!(
+        schemas,
+        ["pg_catalog", "public", "pg_temp"],
+        "pinned search_path = pg_catalog, public, pg_temp: {:?}",
+        acl[0].2
+    );
+    // agent_platform reads every tenant's job selection and pins
+    let mut tx = begin_platform(&e.state.db).await.unwrap();
+    let rows: Vec<(Uuid, Uuid, String, Option<Value>, Value)> = sqlx::query_as(
+        "SELECT tenant_id, job_id, job_key, selection, pins FROM agent_job_selections_all() \
+          WHERE tenant_id = ANY ($1) ORDER BY tenant_id, job_key, job_id",
+    )
+    .bind(vec![a, b])
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let bare = rows.iter().find(|r| r.2 == "bare").expect("bare job");
+    assert_eq!(bare.0, a);
+    assert!(bare.3.is_none(), "a job with no selection reads NULL");
+    assert_eq!(bare.4, pins);
+    let care = rows.iter().find(|r| r.2 == "care").expect("care job");
+    assert_eq!(care.3.as_ref(), Some(&sel_a));
+    let desk = rows.iter().find(|r| r.2 == "desk").expect("desk job");
+    assert_eq!(desk.0, b);
+    assert_eq!(desk.3.as_ref(), Some(&sel_b));
 }
 
 #[tokio::test]

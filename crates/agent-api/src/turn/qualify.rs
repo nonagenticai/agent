@@ -362,10 +362,11 @@ pub async fn model_in(
     let Some(key) = r.key else {
         return Ok(None);
     };
-    let (http, _url) = match crate::services::pinned_client(&base, LLM_TIMEOUT).await {
-        Ok((http, url)) => (http, url),
-        Err(e) => return Err(refused(e.code())),
-    };
+    let http =
+        match crate::providers::llm::llm_client(r.internal_endpoint, &base, LLM_TIMEOUT).await {
+            Ok(http) => http,
+            Err(e) => return Err(refused(e.code())),
+        };
     let provider_id = r
         .provider_id
         .map(|id| id.to_string())
