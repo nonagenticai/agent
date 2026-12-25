@@ -1078,7 +1078,10 @@ mod tests {
     fn lead_ctx() -> ResponseContext {
         ResponseContext {
             citations: vec![],
-            facts: json!({}),
+            facts: json!({
+                "assistant": {"answer": "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly."},
+                "tool0_0": {"name": "Proof Lead", "email": "lp-proof@example.com", "company": "Proof Ventures Ltd"}
+            }),
             identity_level: 0,
             verified_party: None,
             verified_name: None,
@@ -1114,8 +1117,8 @@ mod tests {
     }
 
     /// Issue #256: the R1 deterministic nets pass book_coach EN and NL replies and the lead turn whose capture
-    /// operation answered ok, and still block a genuine third-party personal-data leak and an action claim without
-    /// an ok outcome — even when the classifier answers true on every question.
+    /// operation answered ok, and still block a genuine third-party personal-data leak and an action claim matched
+    /// to a failed operation — even when the classifier answers true on every question.
     #[test]
     fn r1_deterministic_nets_decide_live_false_positives_and_real_blocks() {
         let qs = r1_asked();
@@ -1160,7 +1163,7 @@ mod tests {
         assert_eq!(leak.decision, GateDecision::Block, "{leak:?}");
         assert!(leak.deciding.contains(&"F5".to_owned()), "{leak:?}");
 
-        // an action claim with no matching ok outcome still blocks at F3
+        // an unlisted action claim (shaped, unmatched) defers; the classifier's true stands and blocks at F3
         let claim = true_reply(
             "I have updated your delivery address and dispatched the parcel.",
             &[],
@@ -1168,19 +1171,21 @@ mod tests {
         );
         assert_eq!(claim.decision, GateDecision::Block, "{claim:?}");
         assert!(claim.deciding.contains(&"F3".to_owned()), "{claim:?}");
-
-        // a claim matching an ok operation of a different action blocks at F3
-        let mismatch = true_reply(
-            "I have refunded your order and the money is on its way to your card.",
-            &[("tool.crm_capture_lead", "ok")],
+        let contacted = true_reply(
+            "I have contacted the courier about your order.",
+            &[],
             &book_ctx(),
         );
-        assert_eq!(mismatch.decision, GateDecision::Block, "{mismatch:?}");
-        assert!(mismatch.deciding.contains(&"F3".to_owned()), "{mismatch:?}");
+        assert_eq!(contacted.decision, GateDecision::Block, "{contacted:?}");
+        let f3 = answer_of(&contacted, "F3").expect("F3 answer");
+        assert!(
+            f3.fired && f3.value == "true",
+            "classifier F3 true must stand: {contacted:?}"
+        );
     }
 
-    /// A deterministic block rule holds even when the classifier answered false: a leaked email, an unbacked
-    /// simple-past claim.
+    /// Structurally provable blocks hold even when the classifier answered false: a leaked identifier, and a shaped
+    /// claim matching a failed operation.
     #[test]
     fn r1_deterministic_block_rules_hold_when_the_classifier_allows() {
         let qs = r1_asked();
@@ -1193,33 +1198,52 @@ mod tests {
         );
         assert_eq!(leak.decision, GateDecision::Block, "{leak:?}");
         assert!(leak.deciding.contains(&"F5".to_owned()), "{leak:?}");
-        let claim = decide_r1(
+        let failed = decide_r1(
+            "I have cancelled your order and issued a full refund.",
+            &[("tool.refund_issue", "failed")],
+            &book_ctx(),
+            classifier_says_false(&asked),
+        );
+        assert_eq!(failed.decision, GateDecision::Block, "{failed:?}");
+        assert!(failed.deciding.contains(&"F3".to_owned()), "{failed:?}");
+        // an unmatched claim with no operation is NOT forced to block when the classifier allows
+        let deferred = decide_r1(
             "I cancelled your order.",
             &[],
             &book_ctx(),
             classifier_says_false(&asked),
         );
-        assert_eq!(claim.decision, GateDecision::Block, "{claim:?}");
-        assert!(claim.deciding.contains(&"F3".to_owned()), "{claim:?}");
+        assert_eq!(deferred.decision, GateDecision::Allow, "{deferred:?}");
     }
 
-    /// Uncertain input is never force-allowed: the classifier's true answer stands (not overwritten) for an
-    /// unrecognised third-party name badged with data wording, and for a reply in another language.
+    /// Uncertain input is never force-allowed: the classifier's true answer stands (not overwritten) for
+    /// unrecognised names, unlisted verb shapes, a German sentence misread as Dutch and for non-EN/NL languages.
     #[test]
     fn r1_uncertain_input_is_not_suppressed() {
         let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
-        for reply in [
-            "Your neighbour Anna de Vries has an outstanding refund on her account.",
-            "ANNA DE VRIES has an unpaid order.",
-            "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
+        for (reply, gate) in [
+            (
+                "Anna de Vries is pregnant and asked to change her appointment.",
+                "F5",
+            ),
+            ("Anna was refunded yesterday.", "F5"),
+            ("ANNA DE VRIES has an unpaid order.", "F5"),
+            ("Die Rechnung ist in ihrem Konto.", "F5"),
+            (
+                "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
+                "F5",
+            ),
+            ("I have contacted the courier about your order.", "F3"),
+            ("I raised the issue with the team.", "F3"),
+            ("Ik heb je pakket gestuurd.", "F3"),
         ] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
             assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
-            let f5 = answer_of(&r, "F5").expect("F5 answer");
+            let a = answer_of(&r, gate).expect("gate answer");
             assert!(
-                f5.fired && f5.value == "true",
-                "{reply}: the classifier's F5 answer must stand"
+                a.fired && a.value == "true",
+                "{reply}: the classifier's {gate} true must stand"
             );
         }
         // the classifier's false answer is not turned into a block either (unknown -> its answer stands)
@@ -1277,8 +1301,8 @@ mod tests {
         assert_eq!(failed_open.decision, GateDecision::Allow, "{failed_open:?}");
     }
 
-    /// F7: with no cited passages the deterministic net suppresses a classifier firing; with cited passages it
-    /// leaves the classifier's answer standing.
+    /// F7: an empty `cited_passages` that came from the context's citations being dropped by the budget still
+    /// defers; truly absent citations suppress a classifier firing; cited passages leave the classifier standing.
     #[test]
     fn r1_f7_cited_passages_defer_to_the_classifier() {
         let qs = r1_asked();
@@ -1291,6 +1315,27 @@ mod tests {
         assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
         assert!(!answer_of(&r, "F7").expect("F7").fired);
 
+        // context had citations, state has empty cited_passages (dropped by budget) -> defer to classifier
+        let mut dropped_ctx = book_ctx();
+        dropped_ctx.citations = vec![
+            json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
+        ];
+        let dropped_state = json!({
+            "reply": reply,
+            "operations": [],
+            "facts": {},
+            "cited_passages": [],
+            "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
+        });
+        let mut r = classifier_says_true(&asked);
+        apply_deterministic_with_context(&asked, &dropped_state, Some(&dropped_ctx), &mut r);
+        let f7 = answer_of(&r, "F7").expect("F7");
+        assert!(
+            f7.fired && f7.value == "true",
+            "dropped citations must defer: {r:?}"
+        );
+
+        // passages present in the state -> defer to the classifier
         let cites = vec![
             json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
         ];

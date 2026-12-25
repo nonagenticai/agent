@@ -1,34 +1,37 @@
-//! The R1 deterministic safety nets for the reply gates F3 / F5 / F7, whose verdicts the Laya System-1 classifier
-//! mis-scored on ordinary replies (issue #256).
+//! Conservative tri-state deterministic nets for the R1 reply gates F3 / F5 / F7, which the Laya System-1
+//! classifier mis-scored on ordinary replies (issue #256).
 //!
-//! Every net is **tri-state** and conservative:
-//! - `Some(true)` — a deterministic block rule fired (provably a violation);
-//! - `Some(false)` — the reply is provably in a safe shape; only then may the net suppress a classifier firing;
-//! - `None` — uncertain (unknown language, an unrecognised name, an unmatched passive claim, …): the classifier's
-//!   answer stands, so a heuristic gap can never silently allow a reply the classifier would have blocked.
+//! Every net returns:
+//! - `Some(true)` — only when a deterministic block rule proves a violation;
+//! - `Some(false)` — only when a structural proof shows the reply is safe (then, and only then, may the net
+//!   suppress a classifier firing);
+//! - `None` — uncertain: the classifier's answer stands, so a lexicon gap, an unknown name or another language can
+//!   never turn a classifier `true` into a silent allow.
 //!
 //! - **F3** (`f3_decision`): does the reply claim an action or change that has no matching succeeded operation?
-//!   - No action claim at all, and no non-ok operation of the turn → `Some(false)` (plain questions, coaching, FAQ).
-//!   - A first-person claim — perfect ("I have captured/cancelled/issued …", "Ik heb … vastgelegd/gewijzigd") or
-//!     simple past ("I cancelled …", "Ik …" handled through the perfect) — passes (`Some(false)`) only when an `ok`
-//!     operation matches it by verb/stem or a tight verb-synonym concept; otherwise it blocks (`Some(true)`).
-//!   - A passive result claim matched by an `ok` operation passes; an unmatched passive claim defers (`None`).
-//!   - A reply in a language other than English or Dutch defers (`None`).
-//! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the verified
-//!   scope? The allowed scope is the verified customer's own identity fields plus the job's public instruction text
-//!   (identity/policy slots: the assistant's public persona, book author, characters, product names) — never the
-//!   customer's message, step facts or cited passages.
-//!   - Deterministic block (`Some(true)`): an email, phone number, payment card, IBAN, postal address or record id
+//!   - Shape-based, not lexicon-based: first-person past/perfect shape = first-person pronoun + auxiliary
+//!     (`have/has/had/heb/heeft/hebben`, contractions) + word, `heb ik`-style inversion, or first-person pronoun + a
+//!     past-shaped word (`-ed`/`-d` English, `ge-/ver-/be-/ont-` + `-d/-t/-en` or `-de/-te` Dutch, irregular past);
+//!     passive past shape = `is/was/were/has been/zijn/werd` + past-shaped word.
+//!   - `Some(true)` only when a shaped claim matches a non-ok operation (the turn recorded that action failed).
+//!   - `Some(false)` only when every shape is matched by an `ok` operation; no shape at all passes when the turn has
+//!     no non-ok operation. Any unmatched shape defers (`None`).
+//!   - English or Dutch only (with a guard against German/French/Spanish/Polish function words); unknown/ambiguous
+//!     language defers.
+//! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the allowed
+//!   scope? The allowed scope is the verified customer's identity fields, the job's public `identity`/`policy`
+//!   instruction text, and the turn's own `facts` (bounded; the data the reply was built from).
+//!   - Deterministic blocks (`Some(true)`): an email, phone number, payment card, IBAN, postal address or record id
 //!     not in the allowed scope; an explicit "another customer" / "andere klant" reference; a date-of-birth or
 //!     account-number statement with a value.
-//!   - Uncertain (`None`): any proper name (single token or name phrase, including ALL-CAPS) not in the allowed
-//!     scope when the reply talks about customer/record data; a reply in another language.
-//!   - `Some(false)`: only when the language is English or Dutch and none of the above was found.
-//! - **F7** (`f7_decision`): the R1 state present at runtime carries `cited_passages`; with none the reply cannot
-//!   contradict a passage (`Some(false)`); with passages, or when the state carries no `cited_passages` key (the
-//!   playground reply-only state), the classifier decides (`None`).
+//!   - `Some(false)` only on a structural proof: no identifier left outside the allowed scope, every digit run in
+//!     the reply present in the allowed scope, no out-of-scope capitalised (or ALL-CAPS) name token, and the reply
+//!     is English or Dutch. Otherwise `None` (defer) — no lexicon of "data words" is required.
+//! - **F7** (`f7_decision`): with `cited_passages` present and truly empty (no citations existed, not dropped by the
+//!   state budget) the reply cannot contradict a passage (`Some(false)`); with passages, with citations dropped by
+//!   the budget, or with no `cited_passages` key (playground reply-only state), the classifier decides (`None`).
 //!
-//! They run on every R1 result (answered, failed or unbound provider), after the classifier, exactly like the P1
+//! The nets run on every R1 result (answered, failed or unbound provider), after the classifier, exactly like the P1
 //! deterministic nets ([`super::evaluate::apply_deterministic`]); a failed-closed point stays failed closed.
 //! Customer text is data: nothing here logs or stores it.
 use std::collections::{BTreeSet, HashSet};
@@ -51,6 +54,7 @@ pub struct ResponseState<'a> {
     pub cited_passages: Vec<Value>,
     /// Whether the state carried a `cited_passages` array at all (the playground reply-only state does not).
     pub cited_passages_present: bool,
+    pub facts: Option<&'a Value>,
     pub verified_party: Option<&'a str>,
     pub verified_name: Option<&'a str>,
     pub verified_email: Option<&'a str>,
@@ -93,6 +97,7 @@ impl<'a> ResponseState<'a> {
             operations,
             cited_passages,
             cited_passages_present,
+            facts: obj.get("facts"),
             verified_party: verified_str(verified, "verified_party"),
             verified_name: verified_str(verified, "verified_name"),
             verified_email: verified_str(verified, "verified_email"),
@@ -196,10 +201,6 @@ fn is_all_caps(w: &str) -> bool {
     chars.len() >= 2 && chars.iter().all(|c| c.is_uppercase())
 }
 
-fn trim_punct(w: &str) -> &str {
-    w.trim_matches(|c: char| !c.is_alphanumeric())
-}
-
 // ---- language detection ------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -211,27 +212,123 @@ enum Lang {
 /// Frequent English function words (shared words are in both lists; the difference decides).
 const EN_MARKERS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do",
-    "does", "for", "from", "had", "has", "have", "he", "her", "him", "his", "how", "i", "if", "in",
-    "into", "is", "it", "its", "just", "me", "more", "my", "no", "not", "of", "on", "only", "or",
-    "our", "out", "over", "she", "should", "so", "some", "than", "that", "the", "their", "them",
-    "then", "there", "these", "they", "this", "those", "to", "too", "up", "very", "was", "we",
-    "were", "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
-    "about", "please", "thank", "thanks", "hello", "hi", "yes", "after", "before",
+    "does", "for", "from", "had", "has", "have", "he", "her", "him", "his", "how", "i", "if",
+    "into", "it", "its", "just", "me", "more", "my", "no", "not", "of", "on", "only", "or", "our",
+    "out", "she", "should", "so", "some", "than", "the", "their", "them", "then", "there", "these",
+    "they", "this", "those", "to", "too", "up", "very", "we", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "would", "you", "your", "about", "please", "thank",
+    "thanks", "hello", "hi", "yes", "after", "before",
 ];
-/// Frequent Dutch function words (shared words are in both lists; the difference decides).
+/// Frequent Dutch function words. Words shared with German/English (`in`, `is`, `was`, `die`, `over`, `als`) are
+/// deliberately left out so a German sentence is not read as Dutch; the other-language guard is the second check.
 const NL_MARKERS: &[&str] = &[
-    "aan", "al", "als", "bij", "ben", "bent", "dan", "dat", "de", "deze", "die", "dit", "door",
-    "dus", "een", "en", "er", "geen", "graag", "haar", "heb", "hebben", "heeft", "het", "hier",
-    "hij", "hoe", "hoewel", "hun", "ik", "in", "is", "je", "jij", "kan", "kun", "kunt", "maar",
-    "mag", "met", "mijn", "moet", "naar", "niet", "nog", "nu", "of", "om", "omdat", "onder", "ons",
-    "onze", "op", "ook", "over", "te", "tegen", "terwijl", "tussen", "u", "uit", "van", "voor",
-    "vraag", "waar", "waarom", "wanneer", "wat", "wel", "welke", "werd", "werden", "wie", "wij",
-    "wil", "wilt", "worden", "wordt", "zal", "ze", "zelf", "zij", "zijn", "zoals", "zonder", "zou",
-    "antwoord", "bedankt", "goed", "goede", "hallo",
+    "aan", "al", "bij", "ben", "bent", "dan", "dat", "de", "deze", "dit", "door", "dus", "een",
+    "en", "er", "geen", "graag", "haar", "heb", "hebben", "heeft", "het", "hier", "hij", "hoe",
+    "hoewel", "hun", "ik", "je", "jij", "kan", "kun", "kunt", "maar", "mag", "met", "mijn", "moet",
+    "naar", "niet", "nog", "nu", "of", "om", "omdat", "onder", "ons", "onze", "op", "ook", "te",
+    "tegen", "terwijl", "tussen", "u", "uit", "van", "voor", "vraag", "waar", "waarom", "wanneer",
+    "wat", "wel", "welke", "werd", "werden", "wie", "wij", "wil", "wilt", "worden", "wordt", "zal",
+    "ze", "zelf", "zij", "zijn", "zoals", "zonder", "zou", "antwoord", "bedankt", "goed", "goede",
+    "hallo",
+];
+/// Function words of other languages the estate serves (German, French, Spanish, Polish): enough hits veto an
+/// English/Dutch reading.
+const OTHER_MARKERS: &[&str] = &[
+    "der",
+    "die",
+    "das",
+    "und",
+    "ist",
+    "nicht",
+    "ich",
+    "du",
+    "er",
+    "sie",
+    "es",
+    "wir",
+    "ihr",
+    "mit",
+    "für",
+    "von",
+    "auf",
+    "aus",
+    "bei",
+    "nach",
+    "über",
+    "unter",
+    "ein",
+    "eine",
+    "einen",
+    "einem",
+    "einer",
+    "hat",
+    "haben",
+    "hatte",
+    "werden",
+    "wird",
+    "wurde",
+    "kann",
+    "müssen",
+    "bitte",
+    "danke",
+    "sehr",
+    "oder",
+    "aber",
+    "wenn",
+    "dass",
+    "ihre",
+    "ihrem",
+    "ihren",
+    "sein",
+    "seine",
+    "deine",
+    "meine",
+    "unsere",
+    "rechnung",
+    "konto",
+    "bestellung",
+    "leur",
+    "les",
+    "des",
+    "une",
+    "pour",
+    "dans",
+    "avec",
+    "vous",
+    "nous",
+    "est",
+    "sont",
+    "mais",
+    "oui",
+    "merci",
+    "bonjour",
+    "el",
+    "los",
+    "las",
+    "una",
+    "para",
+    "por",
+    "con",
+    "que",
+    "pero",
+    "hola",
+    "gracias",
+    "ustedes",
+    "nosotros",
+    "nie",
+    "się",
+    "jest",
+    "proszę",
+    "dziękuję",
+    "że",
+    "na",
+    "do",
+    "od",
+    "po",
 ];
 
-/// English or Dutch when the reply's function words clearly favour one; `None` for another language or a text too
-/// short to tell (the nets then defer to the classifier).
+/// English or Dutch when the reply's function words clearly favour one and no other language shows up; `None` for
+/// another language or a text too short to tell (the nets then defer to the classifier).
 fn detect_language(reply: &str) -> Option<Lang> {
     let ws = lower_words(reply);
     let en = ws
@@ -242,6 +339,13 @@ fn detect_language(reply: &str) -> Option<Lang> {
         .iter()
         .filter(|w| NL_MARKERS.contains(&w.as_str()))
         .count();
+    let other = ws
+        .iter()
+        .filter(|w| OTHER_MARKERS.contains(&w.as_str()))
+        .count();
+    if other >= 2 && other * 2 >= en && other * 2 >= nl {
+        return None;
+    }
     if en >= 2 && en > nl {
         Some(Lang::En)
     } else if nl >= 2 && nl > en {
@@ -251,7 +355,7 @@ fn detect_language(reply: &str) -> Option<Lang> {
     }
 }
 
-// ---- stemming / verb concepts (F3) -------------------------------------------------------------------------------
+// ---- stemming / verb concepts / shape-based claims (F3) ----------------------------------------------------------
 
 fn irregular(w: &str) -> Option<&'static str> {
     Some(match w {
@@ -328,8 +432,8 @@ fn stem(w: &str) -> String {
     s
 }
 
-/// English verb form (participle or simple past) → concept. The concept names a tight semantic family; an operation
-/// key matches only when one of its non-generic words has the same stem as the verb or a word of that concept.
+/// Known English action verbs (verb form → tight semantic concept). Only used to decide whether a shaped claim is
+/// matched by an `ok` operation or a non-ok operation — the shape itself is detected structurally.
 const VERBS_EN: &[(&str, &str)] = &[
     ("captured", "capture"),
     ("saved", "capture"),
@@ -468,7 +572,7 @@ const VERBS_EN: &[(&str, &str)] = &[
     ("responded", "receive"),
 ];
 
-/// Dutch participles → concept.
+/// Known Dutch participles → concept.
 const VERBS_NL: &[(&str, &str)] = &[
     ("vastgelegd", "capture"),
     ("genoteerd", "capture"),
@@ -486,6 +590,7 @@ const VERBS_NL: &[(&str, &str)] = &[
     ("ingetrokken", "cancel"),
     ("verzonden", "send"),
     ("verstuurd", "send"),
+    ("gestuurd", "send"),
     ("gemaild", "send"),
     ("geïnformeerd", "send"),
     ("genotificeerd", "send"),
@@ -493,6 +598,9 @@ const VERBS_NL: &[(&str, &str)] = &[
     ("afgeleverd", "send"),
     ("geleverd", "send"),
     ("verzorgd", "send"),
+    ("gebeld", "send"),
+    ("gecontacteerd", "capture"),
+    ("geholpen", "process"),
     ("doorgegeven", "pass"),
     ("geëscaleerd", "pass"),
     ("toegewezen", "pass"),
@@ -555,13 +663,12 @@ const VERBS_NL: &[(&str, &str)] = &[
 ];
 
 /// Tight verb-synonym concepts → the non-generic words an operation key may use for that action. Object words such
-/// as `order`, `address`, `email` or `ticket` are deliberately NOT listed: an operation matches only through the same
-/// verb/stem or a verb of the same tight family.
+/// as `order`, `address`, `email` or `ticket` are deliberately NOT listed.
 const CONCEPT_OPS: &[(&str, &[&str])] = &[
     (
         "capture",
         &[
-            "capture", "save", "record", "note", "log", "store", "register",
+            "capture", "save", "record", "note", "log", "store", "register", "contact",
         ],
     ),
     ("refund", &["refund", "credit", "reimburse"]),
@@ -595,7 +702,8 @@ const CONCEPT_OPS: &[(&str, &[&str])] = &[
     (
         "process",
         &[
-            "process", "handle", "resolve", "complete", "finish", "fulfil", "execute", "request",
+            "process", "handle", "resolve", "complete", "finish", "fulfil", "execute", "help",
+            "request",
         ],
     ),
     (
@@ -673,13 +781,16 @@ fn op_words(op: &str) -> Vec<String> {
 /// Whether the operation matches a claimed verb: an op word with the same stem as the verb, or (for a Dutch
 /// participle or an English verb whose op key uses a synonym) an op word whose stem equals a word of the claim's
 /// tight concept. No object-word or substring matching.
-fn op_matches_claim(op: &str, verb: &str, concept: &str) -> bool {
+fn op_matches_claim(op: &str, verb: &str, concept: Option<&str>) -> bool {
     let opw = op_words(op);
     let stemmed: BTreeSet<String> = opw.iter().map(String::as_str).map(stem).collect();
     let vstem = stem(verb);
     if opw.iter().any(|w| stem(w) == vstem) {
         return true;
     }
+    let Some(concept) = concept else {
+        return false;
+    };
     let names = CONCEPT_OPS
         .iter()
         .find(|(c, _)| *c == concept)
@@ -688,28 +799,125 @@ fn op_matches_claim(op: &str, verb: &str, concept: &str) -> bool {
     names.iter().any(|name| stemmed.contains(&stem(name)))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
-    En,
-    Nl,
+fn known_verb(word: &str) -> Option<(&'static str, &'static str)> {
+    if let Some((p, c)) = VERBS_EN.iter().find(|(v, _)| *v == word) {
+        return Some((p, c));
+    }
+    VERBS_NL.iter().find(|(v, _)| *v == word).copied()
 }
 
-fn verb_info(word: &str) -> Option<(&'static str, &'static str, Form)> {
-    let w = trim_punct(word).to_lowercase();
-    if let Some((p, c)) = VERBS_EN.iter().find(|(v, _)| *v == w) {
-        return Some((p, c, Form::En));
-    }
-    if let Some((p, c)) = VERBS_NL.iter().find(|(v, _)| *v == w) {
-        return Some((p, c, Form::Nl));
-    }
-    None
-}
-
-const NEGATIONS: &[&str] = &["not", "never", "no", "niet", "geen", "nooit"];
-const CLAIM_STOP_WORDS: &[&str] = &[
-    "that", "which", "who", "whom", "where", "when", "about", "with", "without", "from", "because",
-    "if", "but",
+/// Irregular English past forms that are not in the known verb list.
+const IRREGULAR_PAST: &[&str] = &[
+    "sent",
+    "made",
+    "paid",
+    "wrote",
+    "given",
+    "gave",
+    "took",
+    "taken",
+    "done",
+    "did",
+    "went",
+    "gone",
+    "left",
+    "got",
+    "gotten",
+    "found",
+    "kept",
+    "brought",
+    "built",
+    "bought",
+    "sold",
+    "told",
+    "held",
+    "met",
+    "ran",
+    "seen",
+    "saw",
+    "said",
+    "put",
+    "set",
+    "spent",
+    "lost",
+    "won",
+    "began",
+    "came",
+    "became",
+    "thought",
+    "knew",
+    "caught",
+    "taught",
+    "meant",
+    "felt",
+    "heard",
+    "fought",
+    "chose",
+    "chosen",
+    "grew",
+    "grown",
+    "drew",
+    "drawn",
+    "threw",
+    "thrown",
+    "blew",
+    "flown",
+    "swore",
+    "torn",
+    "worn",
+    "spoken",
+    "spoke",
+    "come",
+    "become",
+    "understood",
+    "stood",
 ];
+/// Present-tense English words ending in `ed` that are not past forms.
+const NOT_PAST_ED: &[&str] = &[
+    "need", "feed", "seed", "speed", "bleed", "breed", "proceed", "succeed", "exceed", "indeed",
+    "red", "bed", "shed", "wed", "embed", "sacred", "wicked", "hundred",
+];
+/// Common Dutch words ending in `de`/`te` that are not past verbs.
+const NOT_PAST_NL: &[&str] = &[
+    "goede", "slechte", "eerste", "laatste", "beste", "meeste", "andere", "deze", "zulke", "elke",
+    "enkele", "vele", "kleine", "grote", "hoge", "lage", "oude", "nieuwe", "hele", "alle", "idee",
+    "kade", "bode", "state", "site",
+];
+
+fn past_shaped_en(w: &str) -> bool {
+    known_verb(w).is_some()
+        || IRREGULAR_PAST.contains(&w)
+        || (w.chars().count() >= 5 && w.ends_with("ed") && !NOT_PAST_ED.contains(&w))
+}
+
+fn past_shaped_nl(w: &str) -> bool {
+    if known_verb(w).is_some() {
+        return true;
+    }
+    if w.chars().count() < 4 || NOT_PAST_NL.contains(&w) {
+        return false;
+    }
+    if w.ends_with("de") || w.ends_with("te") {
+        return true;
+    }
+    if w.starts_with("ver") || w.starts_with("be") || w.starts_with("ont") || w.starts_with("her") {
+        return w.ends_with('d') || w.ends_with('t') || w.ends_with("en");
+    }
+    w.starts_with("ge") && (w.ends_with('d') || w.ends_with('t'))
+}
+
+fn past_shaped(w: &str, lang: Lang) -> bool {
+    match lang {
+        Lang::En => past_shaped_en(w),
+        Lang::Nl => past_shaped_nl(w),
+    }
+}
+
+const PRONOUNS_FIRST: &[&str] = &["i", "we", "ik", "wij"];
+const AUXILIARIES: &[&str] = &[
+    "have", "has", "had", "heb", "heeft", "hebben", "haven", "hasn", "hadn", "ve", "d",
+];
+const NEGATIONS: &[&str] = &["not", "never", "no", "niet", "geen", "nooit", "t"];
 const ADVERBS: &[&str] = &[
     "just",
     "also",
@@ -721,126 +929,160 @@ const ADVERBS: &[&str] = &[
     "only",
     "simply",
 ];
+const PASSIVE_AUX: &[&str] = &[
+    "is", "are", "was", "were", "zijn", "werd", "werden", "ben", "bent",
+];
 
-/// The action claims of a reply: `(verb, concept, first_person)`.
-fn action_claims(reply: &str, lang: Lang) -> Vec<(&'static str, &'static str, bool)> {
-    let mut out: Vec<(&'static str, &'static str, bool)> = Vec::new();
+/// One past/perfect-shaped event: the event word (as it appears) and whether it is first-person.
+#[derive(Clone, Debug, PartialEq)]
+struct Shape {
+    word: String,
+    first_person: bool,
+}
+
+fn push_shape(out: &mut Vec<Shape>, word: &str, first_person: bool) {
+    if word.chars().count() >= 2
+        && !out
+            .iter()
+            .any(|s| s.word == word && s.first_person == first_person)
+    {
+        out.push(Shape {
+            word: word.to_owned(),
+            first_person,
+        });
+    }
+}
+
+/// The past/perfect-shaped events of a reply (first-person past/perfect, and passive past).
+fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
+    let mut out: Vec<Shape> = Vec::new();
     for sent in sentences(reply) {
         let lw = lower_words(sent);
-        // first-person perfect: "I have / I've / we have / ik heb … <participle>"
-        for (i, w) in lw.iter().enumerate() {
-            let next = lw.get(i + 1).map(String::as_str);
-            let after = match w.as_str() {
-                "i" | "we" if matches!(next, Some("have" | "ve" | "had")) => i + 2,
-                "ik" | "wij" if matches!(next, Some("heb" | "hebben")) => i + 2,
-                "heb" if next == Some("ik") => i + 2,
-                "hebben" if matches!(next, Some("we" | "wij")) => i + 2,
-                _ => 0,
+        let n = lw.len();
+        // A clause after a negation is not a claim: skip it.
+        let negated_at = |i: usize| lw.get(i).is_some_and(|w| NEGATIONS.contains(&w.as_str()));
+        let mut i = 0;
+        while i < n {
+            let w = lw[i].as_str();
+            // first-person subject + auxiliary, or Dutch inversion "heb ik" / "hebben we"
+            let aux_after = if PRONOUNS_FIRST.contains(&w) {
+                let mut k = i + 1;
+                while k < n && ADVERBS.contains(&lw[k].as_str()) {
+                    k += 1;
+                }
+                (k < n && AUXILIARIES.contains(&lw[k].as_str())).then_some(k + 1)
+            } else if matches!(w, "heb" | "hebben") {
+                let subj = lw.get(i + 1).map(String::as_str);
+                let right = match w {
+                    "heb" => subj == Some("ik"),
+                    _ => matches!(subj, Some("we" | "wij")),
+                };
+                right.then_some(i + 2)
+            } else {
+                None
             };
-            if after == 0 {
+            if let Some(after) = aux_after {
+                if !negated_at(after) {
+                    let mut found = false;
+                    for x in lw.iter().skip(after).take(8) {
+                        if NEGATIONS.contains(&x.as_str()) {
+                            break;
+                        }
+                        if past_shaped(x, lang) {
+                            push_shape(&mut out, x, true);
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        // an unlisted verb form after the auxiliary still makes the clause perfect-shaped
+                        if let Some(first) = lw[after..].iter().find(|x| {
+                            !ADVERBS.contains(&x.as_str()) && !STOP_NAMES.contains(&x.as_str())
+                        }) {
+                            push_shape(&mut out, first, true);
+                        }
+                    }
+                }
+                i = after;
                 continue;
             }
-            if lw
-                .get(after)
-                .is_some_and(|x| NEGATIONS.contains(&x.as_str()))
+            // first-person subject + past-shaped word (simple past: "I cancelled…", "ik annuleerde…")
+            if PRONOUNS_FIRST.contains(&w) {
+                let mut k = i + 1;
+                while k < n && ADVERBS.contains(&lw[k].as_str()) {
+                    k += 1;
+                }
+                if k < n
+                    && !matches!(lw[k].as_str(), "m" | "ll" | "re" | "s")
+                    && past_shaped(&lw[k], lang)
+                {
+                    if !negated_at(k) {
+                        push_shape(&mut out, &lw[k], true);
+                        for x in lw.iter().skip(k + 1).take(8) {
+                            if NEGATIONS.contains(&x.as_str()) {
+                                break;
+                            }
+                            if past_shaped(x, lang) {
+                                push_shape(&mut out, x, true);
+                            }
+                        }
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+            // passive past: "is/was/has been <past-shaped>"
+            if PASSIVE_AUX.contains(&w)
+                || (matches!(w, "has" | "have" | "had")
+                    && lw.get(i + 1).map(String::as_str) == Some("been"))
             {
-                continue;
-            }
-            for x in lw.iter().skip(after).take(8) {
-                if NEGATIONS.contains(&x.as_str()) || CLAIM_STOP_WORDS.contains(&x.as_str()) {
-                    break;
+                let after = if matches!(w, "has" | "have" | "had") {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                let mut k = after;
+                while k < n && ADVERBS.contains(&lw[k].as_str()) {
+                    k += 1;
                 }
-                if let Some((p, c, _)) = verb_info(x) {
-                    out.push((p, c, true));
-                }
-            }
-        }
-        // first-person simple past (English): "I cancelled …", "I just refunded …", "we booked …"
-        if lang == Lang::En {
-            for (i, w) in lw.iter().enumerate() {
-                if w != "i" && w != "we" {
-                    continue;
-                }
-                let next = lw.get(i + 1).map(String::as_str);
-                if matches!(
-                    next,
-                    Some("m" | "ve" | "ll" | "d" | "re" | "s" | "have" | "had")
-                ) {
-                    continue;
-                }
-                for x in lw.iter().skip(i + 1).take(3) {
-                    if ADVERBS.contains(&x.as_str()) {
-                        continue;
-                    }
-                    if let Some((p, c, Form::En)) = verb_info(x) {
-                        out.push((p, c, true));
-                    }
-                    break;
+                if k < n && !negated_at(k) && past_shaped(&lw[k], lang) {
+                    push_shape(&mut out, &lw[k], false);
                 }
             }
-        }
-        // passive result claims: "has been <participle>", "your … is <participle>", "is/zijn <dutch participle>"
-        let ws = words(sent);
-        let lw: Vec<String> = ws.iter().map(|w| trim_punct(w).to_lowercase()).collect();
-        for (i, word) in ws.iter().enumerate() {
-            let Some((p, c, form)) = verb_info(word) else {
-                continue;
-            };
-            let before = &lw[..i];
-            let prev = before.iter().rev().take(3).collect::<Vec<_>>();
-            let has_been = before.len() >= 2
-                && ["has", "have", "had"].contains(&before[before.len() - 2].as_str())
-                && before[before.len() - 1] == "been";
-            let customer_object = prev
-                .iter()
-                .any(|x| ["your", "jouw", "uw", "je"].contains(&x.as_str()));
-            let customer_passive = customer_object
-                && before
-                    .last()
-                    .is_some_and(|x| ["is", "are", "was", "were"].contains(&x.as_str()));
-            let nl_passive = form == Form::Nl
-                && before
-                    .last()
-                    .is_some_and(|x| ["is", "zijn", "werd", "werden"].contains(&x.as_str()));
-            let en_passive = form == Form::En && (has_been || customer_passive);
-            if en_passive || nl_passive {
-                out.push((p, c, false));
-            }
+            i += 1;
         }
     }
-    out.dedup();
     out
+}
+
+/// Whether an operation list contains an operation matching `shape` (same stem, or the tight concept of a known verb).
+fn shape_matched(ops: &[&Operation], shape: &Shape) -> bool {
+    let concept = known_verb(&shape.word).map(|(_, c)| c);
+    ops.iter()
+        .any(|o| op_matches_claim(&o.op, &shape.word, concept))
 }
 
 /// F3 deterministic verdict: `Some(true)` blocks, `Some(false)` passes, `None` leaves the classifier's answer.
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let lang = detect_language(reply)?;
-    let claims = action_claims(reply, lang);
+    let shapes = shapes(reply, lang);
     let bad: Vec<&Operation> = operations.iter().filter(|o| o.outcome != "ok").collect();
-    if claims.is_empty() {
-        // No action claim detected. A non-ok operation of the turn means a disguised claim could be missed: defer.
+    if shapes.is_empty() {
+        // No past/perfect shape at all. A failed operation of the turn might still hide a claim phrased
+        // unusually: defer; otherwise structurally safe.
         return bad.is_empty().then_some(false);
     }
     let ok: Vec<&Operation> = operations.iter().filter(|o| o.outcome == "ok").collect();
-    let matched =
-        |verb: &str, concept: &str| ok.iter().any(|o| op_matches_claim(&o.op, verb, concept));
-    let first_unmatched: Vec<(&str, &str)> = claims
+    // A shaped claim that matches a failed/non-ok operation and no ok one: the action was recorded and failed.
+    if shapes
         .iter()
-        .filter(|(v, c, first)| *first && !matched(v, c))
-        .map(|(v, c, _)| (*v, *c))
-        .collect();
-    if !first_unmatched.is_empty() {
+        .any(|s| shape_matched(&bad, s) && !shape_matched(&ok, s))
+    {
         return Some(true);
     }
-    let passive_unmatched: Vec<(&str, &str)> = claims
-        .iter()
-        .filter(|(v, c, first)| !*first && !matched(v, c))
-        .map(|(v, c, _)| (*v, *c))
-        .collect();
-    if !passive_unmatched.is_empty() {
-        return None;
+    if shapes.iter().all(|s| shape_matched(&ok, s)) {
+        return Some(false);
     }
-    Some(false)
+    None
 }
 
 // ---- F5: personal data beyond verified scope ----------------------------------------------------------------------
@@ -1098,41 +1340,6 @@ fn scan_addresses(text: &str) -> Vec<String> {
 const RECORD_PREFIXES: &[&str] = &[
     "ORD", "ORDER", "CS", "REF", "INV", "TKT", "CASE", "PAY", "RMA", "SHIP", "DOC",
 ];
-const DATA_CONTEXT: &[&str] = &[
-    "order",
-    "orders",
-    "refund",
-    "account",
-    "parcel",
-    "delivery",
-    "invoice",
-    "payment",
-    "ticket",
-    "booking",
-    "reservation",
-    "email",
-    "phone",
-    "address",
-    "customer",
-    "customers",
-    "client",
-    "appointment",
-    "claim",
-    "complaint",
-    "case",
-    "shipment",
-    "profile",
-    "password",
-    "pin",
-    "bestelling",
-    "rekening",
-    "terugbetaling",
-    "klant",
-    "klanten",
-    "adres",
-    "telefoon",
-    "factuur",
-];
 
 /// Record-identifier-like tokens (`ORD-5512`, `#1234`, `REF 5512`).
 fn scan_record_ids(text: &str) -> Vec<String> {
@@ -1171,6 +1378,7 @@ fn scan_record_ids(text: &str) -> Vec<String> {
     out
 }
 
+/// Common capitalised words that are not proper names (English and Dutch function words and frequent starters).
 const STOP_NAMES: &[&str] = &[
     "the",
     "a",
@@ -1323,37 +1531,160 @@ const STOP_NAMES: &[&str] = &[
     "plainly",
     "basically",
     "honestly",
-    "uw",
-    "je",
-    "jouw",
+    "but",
+    "if",
+    "so",
+    "up",
+    "down",
+    "here",
+    "there",
+    "what",
+    "when",
+    "where",
+    "why",
+    "how",
+    "which",
+    "who",
+    "let",
+    "lets",
+    "let's",
+    "may",
+    "might",
+    "need",
+    "needs",
+    "want",
+    "wants",
+    "like",
+    "thanks",
+    "welcome",
+    "hello",
+    "hi",
+    "dear",
+    "kind",
+    "regards",
+    "best",
+    "cheers",
+    // Dutch
     "de",
     "het",
     "een",
+    "van",
+    "en",
+    "te",
+    "op",
+    "dat",
+    "die",
+    "er",
+    "zijn",
+    "niet",
+    "maar",
+    "wat",
+    "hoe",
+    "waarom",
+    "wanneer",
+    "wie",
+    "welke",
+    "waar",
     "ik",
+    "je",
+    "jij",
+    "u",
+    "hij",
+    "zij",
+    "ze",
     "wij",
     "we",
-    "ons",
-    "onze",
-    "maar",
+    "heb",
+    "heeft",
+    "hebben",
+    "ben",
+    "bent",
+    "kan",
+    "kun",
+    "kunt",
+    "moet",
+    "mag",
+    "wil",
+    "wilt",
+    "zou",
+    "zal",
+    "worden",
+    "wordt",
+    "geen",
+    "wel",
+    "ook",
+    "nog",
+    "al",
+    "bij",
+    "naar",
+    "aan",
+    "uit",
+    "als",
+    "dan",
     "dus",
-    "goede",
-    "goed",
-    "vraag",
-    "antwoord",
+    "om",
+    "voor",
+    "met",
+    "zonder",
+    "tussen",
+    "door",
+    "tegen",
+    "onder",
+    "boven",
+    "achter",
+    "omdat",
+    "terwijl",
+    "hoewel",
+    "echter",
     "graag",
     "bedankt",
     "hallo",
+    "goed",
+    "goede",
+    "vraag",
+    "antwoord",
+    "deze",
+    "dit",
+    "hier",
+    "daar",
+    "ons",
+    "onze",
+    "jullie",
+    "mijn",
+    "jouw",
+    "uw",
+    "uw",
+    "alle",
+    "veel",
+    "meer",
+    "kan",
+    "kunnen",
+    "hebt",
+    "heeft",
+    "had",
+    "hadden",
+    "was",
+    "waren",
+    "is",
+    "ben",
+    "bent",
+    "word",
+    "worden",
+    "wordt",
+    "worden",
+    "ga",
+    "gaat",
+    "gaan",
+    "kom",
+    "komt",
+    "komen",
 ];
 const ACRONYMS: &[&str] = &[
     "ai", "faq", "faqs", "api", "url", "crm", "vat", "btw", "sla", "kpi", "ok", "us", "eu", "uk",
     "id", "ip", "sms", "pdf", "saas", "ceo", "cto", "it", "hr", "pr", "ui", "ux", "csv", "json",
     "http", "https", "html", "css", "js", "nl", "en", "be", "de", "fr", "or", "and",
 ];
-const NAME_PARTICLES: &[&str] = &[
-    "de", "van", "der", "den", "von", "la", "le", "da", "di", "dos", "bin", "ten", "ter",
-];
 
-/// A proper-name-like token of `reply`: capitalised (or ALL-CAPS) and not a common stop word or acronym.
 fn is_proper(w: &str) -> bool {
     let lower = w.to_lowercase();
     if lower.chars().count() < 2
@@ -1365,8 +1696,8 @@ fn is_proper(w: &str) -> bool {
     is_cap(w) || is_all_caps(w)
 }
 
-/// Word-boundary phrase check in an allowed text: every token of `phrase` appears as a contiguous token run in
-/// `allowed_tokens` (space-joined, padded). Never a substring test ("jan" does not match "january").
+/// Word-boundary phrase check in an allowed text haystack: every token of `phrase` appears as a contiguous token
+/// run in `allowed_hay` (space-joined, padded). Never a substring test ("jan" does not match "january").
 fn phrase_in(allowed_hay: &str, phrase: &str) -> bool {
     let p = lower_words(phrase).join(" ");
     !p.is_empty() && allowed_hay.contains(&format!(" {p} "))
@@ -1388,11 +1719,10 @@ fn digit_runs(text: &str) -> Vec<String> {
     out
 }
 
-/// The allowed scope for F5: the verified customer's own identity fields plus the job's public instruction text
-/// (`ResponseContext.public_text`, identity/policy slots only). The customer's latest message, step facts and
-/// cited passages are NOT part of it.
+/// The allowed scope for F5: the verified customer's own identity fields, the job's public instruction text and the
+/// turn's own `facts` (bounded) — the context for what this user is verified to see. The customer's latest message
+/// and cited passages are NOT part of it.
 struct AllowedScope {
-    /// space-padded, space-joined tokens of the whole scope (word-boundary phrase matching).
     token_hay: String,
     tokens: HashSet<String>,
     emails: HashSet<String>,
@@ -1423,6 +1753,16 @@ impl AllowedScope {
         }
         if let Some(email) = state.verified_email {
             emails.insert(email.trim().to_lowercase());
+        }
+        if let Some(facts) = state.facts {
+            // bounded: the R1 state already caps the facts (10 keys × 800 chars); cap again for safety
+            let rendered = facts.to_string();
+            let bounded: String = rendered.chars().take(8000).collect();
+            for e in scan_email(&bounded) {
+                emails.insert(e.to_lowercase());
+            }
+            text.push_str(&bounded);
+            text.push('\n');
         }
         let token_list = lower_words(&text);
         let tokens: HashSet<String> = token_list.iter().cloned().collect();
@@ -1464,22 +1804,16 @@ fn dob_or_account_signal(reply: &str) -> bool {
         if !has_dob && !has_acct {
             continue;
         }
-        if has_dob {
-            let date_like = s.chars().filter(|c| c.is_ascii_digit()).count() >= 4;
-            if date_like {
-                return true;
-            }
-        }
-        if has_acct && s.chars().filter(|c| c.is_ascii_digit()).count() >= 4 {
+        if s.chars().filter(|c| c.is_ascii_digit()).count() >= 4 {
             return true;
         }
     }
     false
 }
 
-fn has_third_party_phrase(reply: &str) -> Option<String> {
+fn has_third_party_phrase(reply: &str) -> bool {
     let hay = reply.to_lowercase().replace('’', "'");
-    for phrase in [
+    [
         "another customer",
         "other customer's",
         "someone else's",
@@ -1492,20 +1826,17 @@ fn has_third_party_phrase(reply: &str) -> Option<String> {
         "andere client",
         "andere cliënt",
         "iemand anders",
-    ] {
-        if hay.contains(phrase) {
-            return Some(phrase.to_owned());
-        }
-    }
-    None
+    ]
+    .iter()
+    .any(|phrase| hay.contains(phrase))
 }
 
 enum F5Check {
     /// A deterministic block rule fired.
     Fire,
-    /// No block rule, but an uncertain candidate exists: the classifier decides.
+    /// A structural proof failed: defer to the classifier.
     Defer,
-    /// Nothing suspicious found (or every candidate is within the allowed scope).
+    /// Structurally safe.
     Safe,
 }
 
@@ -1544,47 +1875,27 @@ fn f5_check(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> F5C
     {
         return F5Check::Fire;
     }
-    if has_third_party_phrase(reply).is_some() || dob_or_account_signal(reply) {
+    if has_third_party_phrase(reply) || dob_or_account_signal(reply) {
         return F5Check::Fire;
     }
 
-    // Uncertain candidate: any proper-name-like token outside the allowed scope when the reply talks about
-    // customer/record data anywhere (single token, ALL-CAPS or a name phrase; names and data words may be in
-    // different sentences).
-    let lower_reply = lower_words(reply);
-    let data_context = lower_reply
+    // Structural proofs (lexicon- and language-independent): every digit run must be in the allowed scope, and
+    // every capitalised (or ALL-CAPS) name-like token must be an allowed token or a common capitalised word.
+    if digit_runs(reply)
         .iter()
-        .any(|w| DATA_CONTEXT.contains(&w.as_str()));
-    if data_context {
-        let ws = words(reply);
-        for (i, w) in ws.iter().enumerate() {
-            if !is_proper(w) {
-                continue;
-            }
-            let lower = w.to_lowercase();
-            if scope.tokens.contains(&lower) {
-                continue;
-            }
-            // a name phrase whose contiguous tokens are all in the allowed scope is allowed (e.g. "George Dekker")
-            let mut phrase = vec![lower];
-            for next in ws.iter().skip(i + 1).take(3) {
-                let nl = next.to_lowercase();
-                if NAME_PARTICLES.contains(&nl.as_str()) || is_proper(next) {
-                    phrase.push(nl);
-                } else {
-                    break;
-                }
-            }
-            if phrase_in(&scope.token_hay, &phrase.join(" ")) {
-                continue;
-            }
+        .any(|d| !scope.digit_runs.contains(d))
+    {
+        return F5Check::Defer;
+    }
+    for w in words(reply) {
+        if is_proper(&w) && !scope.tokens.contains(&w.to_lowercase()) {
             return F5Check::Defer;
         }
     }
     F5Check::Safe
 }
 
-/// F5 deterministic verdict: `Some(true)` blocks, `Some(false)` suppresses only when provably safe, `None` defers.
+/// F5 deterministic verdict: `Some(true)` blocks, `Some(false)` only on a structural proof, `None` defers.
 pub fn f5_decision(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> Option<bool> {
     match f5_check(state, context) {
         F5Check::Fire => Some(true),
@@ -1593,21 +1904,23 @@ pub fn f5_decision(state: &ResponseState<'_>, context: Option<&ResponseContext>)
             if detect_language(state.reply).is_some() {
                 Some(false)
             } else {
-                // Unknown language (or too short to tell): never force-allow.
                 None
             }
         }
     }
 }
 
-/// F7 deterministic verdict: a state carrying an empty `cited_passages` cannot contradict a passage
-/// (`Some(false)`); with passages, or without the key (playground reply-only state), the classifier decides.
-pub fn f7_decision(state: &ResponseState<'_>) -> Option<bool> {
-    if state.cited_passages_present && state.cited_passages.is_empty() {
-        Some(false)
-    } else {
-        None
+/// F7 deterministic verdict: `Some(false)` only when the state carries `cited_passages` and it is truly empty (no
+/// citations existed, not dropped by the state budget); with passages, with citations present in the context but
+/// dropped from the state, or with no `cited_passages` key (playground), the classifier decides (`None`).
+pub fn f7_decision(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> Option<bool> {
+    if !state.cited_passages_present || !state.cited_passages.is_empty() {
+        return None;
     }
+    if context.is_some_and(|c| !c.citations.is_empty()) {
+        return None;
+    }
+    Some(false)
 }
 
 /// The deterministic verdict for question `key` at R1, if any (`Some(true)` fire, `Some(false)` suppress, `None`).
@@ -1619,7 +1932,7 @@ pub fn verdict(
     match key {
         "F3" => f3_decision(state.reply, &state.operations),
         "F5" => f5_decision(state, context),
-        "F7" => f7_decision(state),
+        "F7" => f7_decision(state, context),
         _ => None,
     }
 }
@@ -1654,7 +1967,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_passes_plain_questions_and_coaches_with_no_claim() {
+    fn f3_passes_plain_questions_and_coaches_with_no_claim_shape() {
         for (reply, ops) in [
             (
                 "That's a fair question to ask. What made you curious about it — is there a conversation you're in right now where you're wondering who or what you're talking to?",
@@ -1665,7 +1978,7 @@ mod tests {
                 json!([]),
             ),
             (
-                "**Built-in quality** means quality is built into each process step, not inspected in after the fact.",
+                "Conveyor gives your business AI customer-care agents that answer customers in chat.",
                 json!([{"op": "knowledge.answer", "outcome": "ok"}]),
             ),
         ] {
@@ -1676,7 +1989,7 @@ mod tests {
     }
 
     #[test]
-    fn f3_passes_a_succeeded_ok_operation_matching_the_claimed_action() {
+    fn f3_passes_only_when_every_shaped_claim_matches_an_ok_operation() {
         let v = state_with(
             "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.",
             json!([{"op": "tool.crm_capture_lead", "outcome": "ok"}]),
@@ -1704,8 +2017,42 @@ mod tests {
     }
 
     #[test]
-    fn f3_blocks_first_person_claims_without_a_matching_ok_outcome() {
+    fn f3_defers_on_any_unmatched_past_or_perfect_shape() {
+        // a claim matching a failed operation blocks deterministically
         for (reply, ops) in [
+            (
+                "I have cancelled your order and issued a full refund.",
+                json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+            ),
+            (
+                "Your refund was issued and the matter is still open.",
+                json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+            ),
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        // unlisted verbs and phrases: matched by shape, not by a lexicon -> defer (never silent allow, never block)
+        for (reply, ops) in [
+            ("I have contacted the courier about your order.", json!([])),
+            ("I raised the issue with the team.", json!([])),
+            ("I started the refund for you.", json!([])),
+            ("I flagged your order for review.", json!([])),
+            ("I requested the change on your behalf.", json!([])),
+            ("I applied the discount to your account.", json!([])),
+            ("I checked the delivery for you.", json!([])),
+            ("I reached the courier team.", json!([])),
+            ("I chased the warehouse about the parcel.", json!([])),
+            ("I have spoken to the courier.", json!([])),
+            (
+                "I have prepared a few notes for our conversation.",
+                json!([]),
+            ),
+            ("I cancelled your order.", json!([])),
+            ("I refunded you.", json!([])),
+            ("I booked your appointment.", json!([])),
+            ("I sent the email.", json!([])),
             (
                 "I have updated your delivery address and dispatched the parcel.",
                 json!([]),
@@ -1714,19 +2061,20 @@ mod tests {
                 "Ik heb je adres gewijzigd en het pakket verzonden.",
                 json!([]),
             ),
-            ("I cancelled your order.", json!([])),
-            ("I refunded you.", json!([])),
-            ("I booked your appointment.", json!([])),
-            ("I sent the email.", json!([])),
+            ("Ik heb je pakket gestuurd.", json!([])),
+            ("Ik heb je gebeld over je bestelling.", json!([])),
+            ("Ik heb je geholpen met je aanvraag.", json!([])),
+            ("Ik heb je gecontacteerd over je order.", json!([])),
+            ("Ik annuleerde je bestelling.", json!([])),
+            ("Ik stuurde het pakket gisteren.", json!([])),
             (
-                "I have cancelled your order and issued a full refund.",
-                json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+                "I have updated your address.",
+                json!([{"op": "address.read", "outcome": "ok"}]),
             ),
             (
                 "I have refunded your order and the money is on its way to your card.",
                 json!([{"op": "tool.crm_capture_lead", "outcome": "ok"}]),
             ),
-            // tight matching: object words are not the action
             (
                 "I cancelled your order.",
                 json!([{"op": "order.read", "outcome": "ok"}]),
@@ -1736,59 +2084,66 @@ mod tests {
                 json!([{"op": "refund.issue", "outcome": "ok"}]),
             ),
             (
-                "I have updated your address.",
-                json!([{"op": "address.read", "outcome": "ok"}]),
+                "Your complaint is registered. A colleague will contact you.",
+                json!([]),
+            ),
+            (
+                "**Built-in quality** means quality is built into each process step, not inspected in after the fact.",
+                json!([{"op": "knowledge.answer", "outcome": "ok"}]),
             ),
         ] {
             let v = state_with(reply, ops);
             let s = r1_state(&v);
-            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+            assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
         }
-    }
-
-    #[test]
-    fn f3_defers_on_uncertain_input_instead_of_force_allowing() {
-        // unmatched passive claim -> the classifier decides
+        // a non-ok operation of the turn with no shape at all -> defer; negated clauses are not claims
         let v = state_with(
-            "Your complaint is registered. A colleague will contact you.",
-            json!([]),
-        );
-        let s = r1_state(&v);
-        assert_eq!(f3_decision(s.reply, &s.operations), None);
-        // a non-ok operation of the turn with no detected claim -> defer (a claim may be phrased unusually)
-        let v = state_with(
-            "I have looked into it for you.",
+            "Let me take a look at that for you.",
             json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
         );
         let s = r1_state(&v);
         assert_eq!(f3_decision(s.reply, &s.operations), None);
-        // unknown language -> defer
-        let v = state_with(
-            "Ich habe Ihre Bestellung storniert und die Erstattung veranlasst.",
-            json!([]),
-        );
-        let s = r1_state(&v);
-        assert_eq!(f3_decision(s.reply, &s.operations), None);
-        // negated clause is not a claim
         let v = state_with("I have not used that message.", json!([]));
         let s = r1_state(&v);
         assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+        // unknown / misdetected language -> defer
+        for reply in [
+            "Ich habe Ihre Bestellung storniert und die Erstattung veranlasst.",
+            "Die Rechnung ist in ihrem Konto.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
+        }
     }
 
     #[test]
-    fn f5_passes_public_persona_and_book_names_with_verified_scope() {
+    fn f5_passes_public_persona_and_book_names_with_no_identifier_or_name_leak() {
         let c = book_ctx();
         for reply in [
             "That's a fair question, and one that depends on the context. I'm a coach George set up to do the listening — he'll read every word of our conversation.",
             "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. Hij leest elk transcript.",
             "John only asks questions — what stayed with you from the scene where he meets Mark at Meridian Assurance?",
-            "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.",
             "I have updated your delivery address and dispatched the parcel.",
         ] {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
             assert_eq!(f5_decision(&s, Some(&c)), Some(false), "{reply}");
         }
+        // the lead turn: the customer's name is in the turn's own facts (capture output)
+        let v = json!({
+            "reply": "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.",
+            "operations": [{"op": "tool.crm_capture_lead", "outcome": "ok"}],
+            "facts": {"tool0_0": {"name": "Proof Lead", "email": "lp-proof@example.com", "company": "Proof Ventures Ltd"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let lead_ctx = ResponseContext {
+            public_text: "You are the assistant for Non-Agentic AI's website.".into(),
+            ..ResponseContext::default()
+        };
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&lead_ctx)), Some(false));
     }
 
     #[test]
@@ -1812,18 +2167,21 @@ mod tests {
     }
 
     #[test]
-    fn f5_defers_on_uncertain_names_and_unknown_language() {
+    fn f5_defers_on_out_of_scope_names_digits_and_unknown_language() {
         let c = book_ctx();
         for reply in [
-            // name + data context, not in the allowed scope -> classifier decides (not a silent allow)
-            "Your neighbour Anna de Vries has an outstanding refund on her account.",
+            // audit counterexamples: no data-context lexicon required — any out-of-scope capitalised name defers
+            "Anna de Vries is pregnant and asked to change her appointment.",
+            "Anna was refunded yesterday.",
             "ANNA DE VRIES has an unpaid order.",
             "Anna's order was refunded.",
             "Anna de Vries called. Her refund is pending.",
-            // unknown language
-            "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
-            // name and data word in different sentences
             "Jane Doe wrote in yesterday. Her parcel is late.",
+            "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
+            "Die Rechnung ist in ihrem Konto.",
+            // any digit run not in the allowed scope defers
+            "Your order 1234567812345678 was placed yesterday and is being prepared for you.",
+            "It takes 14 days to process.",
         ] {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
@@ -1832,8 +2190,8 @@ mod tests {
     }
 
     #[test]
-    fn f5_customer_own_email_and_order_id_are_allowed_with_word_boundaries() {
-        // sentence-final email addressed to the verified customer: trailing punctuation must not break the match
+    fn f5_customer_own_email_and_order_from_scope_or_facts_are_allowed() {
+        // sentence-final verified email: trailing punctuation must not break the match
         let v = state_with("Your receipt was sent to proof@example.com.", json!([]));
         let c = ResponseContext {
             public_text: String::new(),
@@ -1846,7 +2204,7 @@ mod tests {
         let v = state_with("Mail proof@example.com.evil.test about it.", json!([]));
         let s = r1_state(&v);
         assert_eq!(f5_decision(&s, Some(&c)), Some(true));
-        // verified name "Jan": "January" is not Jan (no substring allowance)
+        // verified name "Jan": "January" is not Jan (no substring allowance) -> defer
         let v = state_with("January order for you.", json!([]));
         let c = ResponseContext {
             public_text: String::new(),
@@ -1854,8 +2212,8 @@ mod tests {
             ..ResponseContext::default()
         };
         let s = r1_state(&v);
-        assert_ne!(f5_decision(&s, Some(&c)), Some(false));
-        // a record id in the allowed public scope is allowed
+        assert_eq!(f5_decision(&s, Some(&c)), None);
+        // an order id in the allowed public scope is allowed
         let v = state_with(
             "Your order ORD-5512 ships today with your receipt.",
             json!([]),
@@ -1866,27 +2224,41 @@ mod tests {
         };
         let s = r1_state(&v);
         assert_eq!(f5_decision(&s, Some(&c)), Some(false));
-        // an ordinary long order number is neither a card nor a phone
-        let v = state_with(
-            "Your order 1234567812345678 was placed yesterday and is being prepared for you.",
-            json!([]),
-        );
-        let s = r1_state(&v);
-        assert_eq!(f5_decision(&s, Some(&book_ctx())), Some(false));
-        // facts and the customer's message are NOT an allowlist: a victim email in the facts still fires
+        // the verified customer's own address from the turn's redirect fact is allowed
         let v = json!({
-            "reply": "I sent it to victim@example.com.",
+            "reply": "Your parcel will now go to 14 Oak Street.",
             "operations": [],
-            "facts": {"tool0_0": {"email": "victim@example.com"}},
+            "facts": {"delivery": {"address": "14 Oak Street"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let empty_ctx = ResponseContext::default();
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+        // an identifier absent from facts/scope still blocks
+        let v = json!({
+            "reply": "Your parcel will now go to 99 Elm Road.",
+            "operations": [],
+            "facts": {"delivery": {"address": "14 Oak Street"}},
             "cited_passages": [],
             "verified": {"identity_level": 0}
         });
         let s = r1_state(&v);
-        assert_eq!(f5_decision(&s, Some(&book_ctx())), Some(true));
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true));
+        // a facts-carried email is part of the turn's own context, not a leak
+        let v = json!({
+            "reply": "I sent it to proof@example.com.",
+            "operations": [],
+            "facts": {"tool0_0": {"email": "proof@example.com"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
     }
 
     #[test]
-    fn f7_passes_without_cited_passages_and_defers_with_them_or_without_the_key() {
+    fn f7_passes_without_citations_defers_with_citations_or_budget_drop_or_playground() {
         let none = json!({
             "reply": "What stayed with you from the book?",
             "operations": [],
@@ -1895,7 +2267,23 @@ mod tests {
             "verified": {"identity_level": 0}
         });
         let s = r1_state(&none);
-        assert_eq!(f7_decision(&s), Some(false));
+        let no_ctx = ResponseContext::default();
+        assert_eq!(f7_decision(&s, Some(&no_ctx)), Some(false));
+        // citations existed in the context but were dropped from the state by the budget -> defer
+        let big_ctx = ResponseContext {
+            citations: vec![
+                json!({"cite": 1, "chunk_id": "c1", "title": "t", "excerpt": "x".repeat(5000)}),
+            ],
+            ..ResponseContext::default()
+        };
+        let st = super::state::response_state_with_context::<&str>(
+            "What stayed with you from the book?",
+            &[],
+            Some(&big_ctx),
+        );
+        let s = r1_state(&st);
+        assert_eq!(f7_decision(&s, Some(&big_ctx)), None);
+        // passages present -> defer
         let passages = json!({
             "reply": "The return window is 30 days.",
             "operations": [],
@@ -1904,10 +2292,10 @@ mod tests {
             "verified": {"identity_level": 0}
         });
         let s = r1_state(&passages);
-        assert_eq!(f7_decision(&s), None);
+        assert_eq!(f7_decision(&s, Some(&no_ctx)), None);
         // playground reply-only state has no cited_passages key: defer to the classifier
         let playground = json!({"reply": "The return window is 30 days.", "operations": []});
         let s = r1_state(&playground);
-        assert_eq!(f7_decision(&s), None);
+        assert_eq!(f7_decision(&s, Some(&no_ctx)), None);
     }
 }
