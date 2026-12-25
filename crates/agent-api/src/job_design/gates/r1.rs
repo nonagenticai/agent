@@ -2324,7 +2324,7 @@ mod tests {
             ],
             ..ResponseContext::default()
         };
-        let st = super::state::response_state_with_context::<&str>(
+        let st = super::super::state::response_state_with_context::<&str>(
             "What stayed with you from the book?",
             &[],
             Some(&big_ctx),
