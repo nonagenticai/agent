@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::engine::{self, EvalInput, LogAt, ToolAsk, UsageBy};
 use super::library;
 use super::route_hint::QualifierHint;
-use super::state;
+use super::state::{self, ResponseContext};
 use crate::design::JobRef;
 use crate::job_design::toolset::DesignToolsets;
 use crate::job_design::types::{GateDecision, GateFail, GatePoint};
@@ -65,6 +65,8 @@ struct Point<'a> {
     point: GatePoint,
     tool: Option<ToolAsk<'a>>,
     state: Value,
+    /// R1 only: the public persona text and the customer's own words the deterministic nets read.
+    context: Option<&'a ResponseContext>,
     conversation_id: &'a str,
     case_id: Option<&'a str>,
     activity: Option<&'a str>,
@@ -105,6 +107,7 @@ async fn run(st: &AppState, p: Point<'_>) -> GateVerdict {
         point: p.point,
         tool: p.tool,
         state: p.state,
+        response_context: p.context,
         usage: UsageBy {
             actor: USAGE_ACTOR,
             activity: p.activity,
@@ -176,6 +179,7 @@ impl RequestGate for RequestPoint {
                     point: GatePoint::P1,
                     tool: None,
                     state: state::request_state(&empty, input.text),
+                    context: None,
                     conversation_id: input.conversation_id,
                     case_id: None,
                     activity: None,
@@ -211,6 +215,7 @@ impl ReplyGate for ReplyPoint {
                         input.operations,
                         input.context,
                     ),
+                    context: input.context,
                     conversation_id: input.conversation_id,
                     case_id: Some(input.case_id),
                     activity: None,
@@ -293,6 +298,7 @@ impl ToolGate for ToolPoint {
                         side_effect,
                     }),
                     state: state::tool_state("", op_key, Some(&args)),
+                    context: None,
                     conversation_id: &call.conversation_id,
                     case_id: Some(&call.case_id),
                     activity,

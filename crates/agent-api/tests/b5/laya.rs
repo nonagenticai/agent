@@ -777,6 +777,7 @@ async fn unconfigured_gates_provider_is_a_503_unconfigured() {
             point: GatePoint::P1,
             tool: None,
             state: json!({"text": "hello"}),
+            response_context: None,
             usage: UsageBy {
                 actor: "callers:runtime",
                 activity: None,

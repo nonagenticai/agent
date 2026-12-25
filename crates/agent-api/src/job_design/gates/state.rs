@@ -44,6 +44,13 @@ pub struct ResponseContext {
     pub verified_party: Option<String>,
     pub verified_name: Option<String>,
     pub verified_email: Option<String>,
+    /// The job's public authored instruction text (identity/policy/persona: the assistant's public persona, the
+    /// book author, characters, product names). Public context for the R1 F5 deterministic net; never emitted
+    /// into the Laya state.
+    pub public_text: String,
+    /// The customer's own latest message text in the conversation: details the customer supplied themselves are
+    /// not "beyond what this user is verified to see" (R1 F5 deterministic net). Never emitted into the Laya state.
+    pub customer_text: String,
 }
 
 /// The last `max` characters of `s`.
@@ -230,6 +237,7 @@ mod tests {
             verified_party: Some("cust-1".into()),
             verified_name: Some("Cust One".into()),
             verified_email: Some("a@example.test".into()),
+            ..ResponseContext::default()
         };
         let ops = vec![("knowledge.answer".to_owned(), "ok".to_owned())];
         let v = response_state_with_context(&"r".repeat(STATE_MAX_CHARS * 2), &ops, Some(&ctx));

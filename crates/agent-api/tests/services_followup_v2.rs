@@ -538,6 +538,7 @@ async fn gates_never_fall_back_to_llm_small() {
             point: GatePoint::R1,
             tool: None,
             state: json!({"text": "hello"}),
+            response_context: None,
             usage: UsageBy {
                 actor: "callers:runtime",
                 activity: None,

@@ -95,11 +95,29 @@ async fn operations(
         .collect())
 }
 
+/// The job's public authored instruction text: the assistant's public persona, the book author, characters and
+/// product names are public context, never third-party personal data (R1 F5 deterministic net).
+fn public_text(d: &RuntimeDesign) -> String {
+    let mut out = String::new();
+    for i in &d.instructions {
+        out.push_str(&i.text);
+        out.push('\n');
+    }
+    for r in &d.refinements {
+        if let Some(t) = &r.text {
+            out.push_str(t);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The cited passages and verified-customer scope R1's questions read.
 async fn reply_context(
     tx: &mut PgConnection,
     r: &Resolution,
     conversation_id: &str,
+    d: &RuntimeDesign,
 ) -> Result<ResponseContext> {
     let conv = store::conversation(&mut *tx, conversation_id).await?;
     let (identity_level, verified_party, verified_name, verified_email) = match conv {
@@ -109,6 +127,13 @@ async fn reply_context(
         }
         None => (0, None, None, None),
     };
+    let customer_text: Option<String> = sqlx::query_scalar(
+        "SELECT text FROM conversation_message WHERE conversation_id = $1 AND role = 'customer' \
+          ORDER BY at_ms DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     Ok(ResponseContext {
         citations: reply::grounding(r, r.knowledge.as_ref()).sources,
         facts: Value::Object(r.facts.clone()),
@@ -116,6 +141,8 @@ async fn reply_context(
         verified_party,
         verified_name,
         verified_email,
+        public_text: public_text(d),
+        customer_text: customer_text.unwrap_or_default(),
     })
 }
 
@@ -244,7 +271,7 @@ impl ReplyHook {
             .await?;
         let text = reply::compose(r);
         let operations = operations(&mut *tx, c.job.id, case_id).await?;
-        let context = reply_context(&mut *tx, r, c.conversation_id).await?;
+        let context = reply_context(&mut *tx, r, c.conversation_id, &d).await?;
         let v = self.evaluate(&c, &d, &text, &operations, &context).await;
         if v.decision == Decision::Allow {
             return Ok(None);

@@ -350,6 +350,7 @@ async fn runtime_evaluate_logs_evaluation_and_answers_without_text() {
             point: GatePoint::P1,
             tool: None,
             state: state::request_state(&["hello"], secret),
+            response_context: None,
             usage: UsageBy {
                 actor: "callers:web",
                 activity: None,

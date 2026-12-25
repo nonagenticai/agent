@@ -29,6 +29,7 @@ use uuid::Uuid;
 use super::evaluate::{self, Outcome, PointResult};
 use super::laya::{LayaClient, LayaError};
 use super::library;
+use super::state::ResponseContext;
 use crate::conversations::store;
 use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
@@ -160,6 +161,9 @@ pub struct EvalInput<'a> {
     pub tool: Option<ToolAsk<'a>>,
     /// The point's state (`gates::state`): customer data, never logged or stored.
     pub state: Value,
+    /// R1 only: the public persona text and the customer's own words the R1 deterministic nets read (`gates::r1`).
+    /// Never sent to Laya (not part of `state`).
+    pub response_context: Option<&'a ResponseContext>,
     pub usage: UsageBy<'a>,
     /// `Some` = a runtime run: write the verdict log. `None` = the playground.
     pub log: Option<LogAt<'a>>,
@@ -303,12 +307,25 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     let result = match bound {
         Err(e) => {
             let mut r = PointResult::failed(&sel.asked, &e);
-            evaluate::apply_deterministic(&sel.asked, &state, &mut r);
+            evaluate::apply_deterministic_with_context(
+                &sel.asked,
+                &state,
+                input.response_context,
+                &mut r,
+            );
             r
         }
-        Ok(None) => evaluate::evaluate(None, state, &sel.asked).await,
+        Ok(None) => {
+            evaluate::evaluate_with_context(None, state, &sel.asked, input.response_context).await
+        }
         Ok(Some(b)) => {
-            let first = evaluate::evaluate(Some(&b.client), state, &sel.asked).await;
+            let first = evaluate::evaluate_with_context(
+                Some(&b.client),
+                state,
+                &sel.asked,
+                input.response_context,
+            )
+            .await;
             calls.push(CallUse::of(b, &first));
             first
         }

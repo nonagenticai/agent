@@ -365,6 +365,7 @@ async fn evaluate_gates(
             point,
             tool: (point == GatePoint::P2).then_some(ToolAsk::Named(tool)),
             state,
+            response_context: None,
             usage: UsageBy {
                 actor: &j.t.caller.sub,
                 activity: None,

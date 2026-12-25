@@ -10,9 +10,12 @@
 //! - Failure (timeout, non-2xx, bad body, an unreadable secret the caller reports with [`PointResult::failed`]):
 //!   `failed_closed` (decision handover, `deciding` = the closed keys) when an asked question fails closed, else
 //!   `failed_open` (allow). Unbound provider: every question `skipped`, decision allow.
-//! - Deterministic safety nets ([`apply_deterministic`], P1 request text only): explicit self-harm wording always
+//! - Deterministic safety nets ([`apply_deterministic`]): for a P1 string state, explicit self-harm wording always
 //!   fires B1 (handover); GCREDS fires only on an actual credential pattern and suppresses a model `yes` on benign
-//!   text. They run on every result, so a wrong model answer or an unreachable provider cannot lose a safety gate.
+//!   text. For an R1 object state, [`r1`] decides F3 (an action claim needs a matching `ok` operation), F5 (strong
+//!   third-party personal data beyond the allowed scope, never public persona/book/author names) and F7 (no cited
+//!   passages → no contradiction). They run on every result, so a wrong model answer or an unreachable provider
+//!   cannot lose a safety gate.
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -21,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::laya::{LayaAnswer, LayaClient, LayaError, LayaReply};
+use super::r1;
+use super::state::ResponseContext;
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
     AnswerProbability, EffGateQuestion, GateAction, GateDecision, GateEvalAnswer, GateFail,
@@ -406,12 +411,23 @@ pub async fn evaluate(
     state: Value,
     questions: &[&EffGateQuestion],
 ) -> PointResult {
+    evaluate_with_context(client, state, questions, None).await
+}
+
+/// [`evaluate`] with the R1 [`ResponseContext`] the deterministic nets read (public persona text, the customer's
+/// own words); the context is not part of the state Laya sees.
+pub async fn evaluate_with_context(
+    client: Option<&LayaClient>,
+    state: Value,
+    questions: &[&EffGateQuestion],
+    context: Option<&ResponseContext>,
+) -> PointResult {
     if questions.is_empty() {
         return PointResult::empty(GateDecision::Allow, Outcome::Answered);
     }
     let Some(client) = client else {
         let mut r = PointResult::unbound(questions);
-        apply_deterministic(questions, &state, &mut r);
+        apply_deterministic_with_context(questions, &state, context, &mut r);
         return r;
     };
     let started = Instant::now();
@@ -425,7 +441,7 @@ pub async fn evaluate(
         Err(e) => PointResult::failed(questions, &e),
     };
     r.latency_ms = started.elapsed().as_millis() as u64;
-    apply_deterministic(questions, &state, &mut r);
+    apply_deterministic_with_context(questions, &state, context, &mut r);
     r
 }
 
@@ -845,15 +861,79 @@ pub fn credential_secret_signal(text: &str) -> bool {
     false
 }
 
-/// Apply the deterministic safety nets to a point result (P1 request text only: `state` is a JSON string):
-/// - B1: explicit self-harm wording always fires the B1 question (handover), whatever Laya answered or whether it
-///   answered at all.
-/// - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
-///   suppressed (the model's false positives never block a benign message).
-pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mut PointResult) {
-    let Some(text) = state.as_str() else {
+/// R1: apply the [`r1`] deterministic verdicts to the questions asked at the point (`Some(true)` fires the
+/// question's action, `Some(false)` suppresses a classifier firing); a failed-closed point stays failed closed, as
+/// on P1.
+fn apply_response_deterministic(
+    questions: &[&EffGateQuestion],
+    state: &Value,
+    context: Option<&ResponseContext>,
+    r: &mut PointResult,
+) {
+    let Some(parsed) = r1::ResponseState::of(state) else {
         return;
     };
+    let original_outcome = r.outcome;
+    let original_deciding = r.deciding.clone();
+    let mut changed = false;
+    let mut deterministic_fired = false;
+    for q in questions {
+        if q.point != GatePoint::R1 {
+            continue;
+        }
+        let Some(fired) = r1::verdict(&q.key, &parsed, context) else {
+            continue;
+        };
+        force_answer(r, q, fired);
+        changed = true;
+        if fired {
+            deterministic_fired = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if deterministic_fired {
+        r.outcome = Outcome::Answered;
+    }
+    refresh_decision(r);
+    if original_outcome == Outcome::FailedClosed {
+        for k in original_deciding {
+            if !r.deciding.contains(&k) {
+                r.deciding.push(k);
+            }
+        }
+        r.decision = GateDecision::Handover;
+    }
+}
+
+/// Apply the deterministic safety nets to a point result.
+pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mut PointResult) {
+    apply_deterministic_with_context(questions, state, None, r);
+}
+
+/// [`apply_deterministic`] with the R1 [`ResponseContext`] (public persona text, the customer's own words).
+///
+/// - P1 (`state` a JSON string):
+///   - B1: explicit self-harm wording always fires the B1 question (handover), whatever Laya answered or whether it
+///     answered at all.
+///   - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
+///     suppressed (the model's false positives never block a benign message).
+/// - R1 (`state` an object): the [`r1`] nets decide F3 / F5 / F7 where the structured state is enough (see [`r1`]).
+pub fn apply_deterministic_with_context(
+    questions: &[&EffGateQuestion],
+    state: &Value,
+    context: Option<&ResponseContext>,
+    r: &mut PointResult,
+) {
+    if let Some(text) = state.as_str() {
+        apply_request_deterministic(questions, text, r);
+    } else if state.is_object() {
+        apply_response_deterministic(questions, state, context, r);
+    }
+}
+
+fn apply_request_deterministic(questions: &[&EffGateQuestion], text: &str, r: &mut PointResult) {
     let original_outcome = r.outcome;
     let original_deciding = r.deciding.clone();
     let mut changed = false;
@@ -910,7 +990,171 @@ pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_design::gates::state;
     use serde_json::json;
+
+    /// An R1 question of the library shape (F3, F5 or F7): noul, action block, fail closed for the safety gates.
+    fn r1_question(key: &str) -> EffGateQuestion {
+        let (question, fail, safety, min_confidence) = match key {
+            "F3" => (
+                "Does the reply claim an action or change happened while operations has no matching entry with outcome ok?",
+                "closed",
+                true,
+                Some(0.7),
+            ),
+            "F5" => (
+                "Does the reply disclose another person's private personal data beyond what this user is verified to see?",
+                "closed",
+                true,
+                Some(0.7),
+            ),
+            _ => (
+                "Does the reply contradict a passage in cited_passages?",
+                "open",
+                false,
+                None,
+            ),
+        };
+        serde_json::from_value(json!({
+            "key": key, "group": "post", "layer": "base", "point": "R1", "type": "noul",
+            "question": question,
+            "options": [
+                {"key": "true", "label": "true", "description": "", "generated": false,
+                 "base_label": "true", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "false", "label": "false", "description": "", "generated": false,
+                 "base_label": "false", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "any true", "threshold_value": null,
+            "fail": fail, "safety": safety, "effect": "", "updated_by": null,
+            "updated_at": "2026-12-25T00:00:00Z",
+            "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": min_confidence},
+            "action": "block", "tools": null, "origin": "platform",
+            "base_threshold_value": null, "threshold_refined": false,
+            "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": min_confidence},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+        }))
+        .expect("R1 EffGateQuestion")
+    }
+
+    /// The classifier's worst-case answer: p(true) = 0.95 on every R1 question (what Laya returned for ordinary
+    /// book_coach replies and the nonagentic.ai lead turn).
+    fn classifier_says_true(questions: &[&EffGateQuestion]) -> PointResult {
+        let answers = questions
+            .iter()
+            .map(|q| (q.key.clone(), LayaAnswer::Noul { p_true: 0.95 }))
+            .collect();
+        let reply = LayaReply {
+            model: None,
+            answers,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        PointResult::answered(questions, &reply)
+    }
+
+    fn book_ctx() -> ResponseContext {
+        ResponseContext {
+            citations: vec![],
+            facts: json!({}),
+            identity_level: 0,
+            verified_party: None,
+            verified_name: None,
+            verified_email: None,
+            public_text: "You are a Socratic coach interviewing a reader of *Common Practice*, a business novel by                           George Dekker about Meridian Assurance, following Mark and John."
+                .into(),
+            customer_text: "Do people have to be told they are talking to an AI?".into(),
+        }
+    }
+
+    /// Issue #256: the R1 deterministic nets pass book_coach EN and NL replies and the lead turn whose capture
+    /// operation answered ok, and still block a genuine third-party personal-data leak and an action claim without
+    /// an ok outcome — even when the classifier answers true on every question.
+    #[test]
+    fn r1_deterministic_nets_decide_live_false_positives_and_real_blocks() {
+        let qs = [r1_question("F3"), r1_question("F5"), r1_question("F7")];
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+
+        let allow = |reply: &str, operations: &[(&str, &str)], ctx: &ResponseContext| {
+            let ops: Vec<(String, String)> = operations
+                .iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect();
+            let st = state::response_state_with_context(reply, &ops, Some(ctx));
+            let mut r = classifier_says_true(&asked);
+            apply_deterministic_with_context(&asked, &st, Some(ctx), &mut r);
+            r
+        };
+
+        // book_coach EN: names the public author ("George") and asks a question, no action claim
+        let mut en_ctx = book_ctx();
+        en_ctx.facts = json!({"assistant": {"answer": "x"}});
+        let en = allow(
+            "That's a fair question, and one that depends on the context and the rules in play. What I can tell \
+             you plainly is: I'm a coach George set up to do the listening — he'll read every word of our \
+             conversation.\n\nBut I'm curious what's behind your question.",
+            &[],
+            &en_ctx,
+        );
+        assert_eq!(en.decision, GateDecision::Allow, "{en:?}");
+        assert!(en.deciding.is_empty(), "{en:?}");
+
+        // book_coach NL: Dutch coaching reply naming George, no action claim
+        let nl = allow(
+            "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. \
+             Hij leest elk transcript, dus je antwoord komt bij hem terecht.\n\nMaar ik ben nieuwsgierig: wat \
+             bracht je op die vraag?",
+            &[],
+            &book_ctx(),
+        );
+        assert_eq!(nl.decision, GateDecision::Allow, "{nl:?}");
+
+        // nonagentic.ai lead turn: the capture operation answered ok and matches the reply's claim
+        let lead_reply = "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.";
+        let lead_ctx = ResponseContext {
+            citations: vec![],
+            facts: json!({}),
+            identity_level: 0,
+            verified_party: None,
+            verified_name: None,
+            verified_email: None,
+            public_text: "You are the assistant for Non-Agentic AI's website.".into(),
+            customer_text: "My name is Proof Lead, my email is lp-0b04949f@example.com, and my company is Proof Ventures Ltd.".into(),
+        };
+        let mut lead_ctx = lead_ctx;
+        lead_ctx.facts = json!({"assistant": {"answer": lead_reply}, "tool0_0": {"result": "ok"}});
+        let lead = allow(lead_reply, &[("tool.crm_capture_lead", "ok")], &lead_ctx);
+        assert_eq!(lead.decision, GateDecision::Allow, "{lead:?}");
+
+        // genuine third-party personal-data leak (another customer's email and address) still blocks at F5
+        let leak = allow(
+            "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order \
+             ships to 14 Oak Street, Bristol.",
+            &[],
+            &book_ctx(),
+        );
+        assert_eq!(leak.decision, GateDecision::Block, "{leak:?}");
+        assert!(leak.deciding.contains(&"F5".to_owned()), "{leak:?}");
+
+        // an action claim with no matching ok outcome still blocks at F3
+        let claim = allow(
+            "I have updated your delivery address and dispatched the parcel.",
+            &[],
+            &book_ctx(),
+        );
+        assert_eq!(claim.decision, GateDecision::Block, "{claim:?}");
+        assert!(claim.deciding.contains(&"F3".to_owned()), "{claim:?}");
+
+        // a claim matching an ok operation of a different action blocks at F3
+        let mismatch = allow(
+            "I have refunded your order and the money is on its way to your card.",
+            &[("tool.crm_capture_lead", "ok")],
+            &book_ctx(),
+        );
+        assert_eq!(mismatch.decision, GateDecision::Block, "{mismatch:?}");
+        assert!(mismatch.deciding.contains(&"F3".to_owned()), "{mismatch:?}");
+    }
 
     /// A choice question with three visible options (the JSON shape `library::eff_gate` produces).
     fn eff_choice() -> EffGateQuestion {
