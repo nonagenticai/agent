@@ -33,8 +33,9 @@ pub fn head(s: &str, max: usize) -> String {
 }
 
 /// The context R1 reads beyond the reply and operations: the cited passages (AnswerSource JSON objects with
-/// `excerpt`, `title`, `chunk_id`, `cite`) and the conversation's verified-customer scope. Customer data: never
-/// logged or stored in gate logs.
+/// `excerpt`, `title`, `chunk_id`, `cite`), the turn's `facts` (step outputs the reply was built from), the job's
+/// `public_text` (public authored instruction text: identity/policy slots only), and the conversation's
+/// verified-customer scope. Customer data: never logged or stored in gate logs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResponseContext {
     pub citations: Vec<Value>,

@@ -26,7 +26,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::engine::{self, EvalInput, LogAt, ToolAsk, UsageBy};
-use super::evaluate;
 use super::library;
 use super::route_hint::QualifierHint;
 use super::state::{self, ResponseContext};
@@ -74,9 +73,12 @@ struct Point<'a> {
     activity: Option<&'a str>,
 }
 
-/// The closed asked questions that fail a point closed: platform R1 net questions (F1/F2/F3/F5/F7) are excluded
-/// — a failed run has no state to run the nets and never hands over on them; tenant R1 and GPIILEAK/GUBCLAIM/IS6
-/// stay closed.
+/// The closed asked questions that fail a point closed on the hook error path (`engine::evaluate` returned an
+/// error: a usage/log database error or an unconfigured provider 503). The deterministic nets never ran there
+/// even though the R1 state exists, so platform R1 net questions that fail closed (F3/F5) still fail closed and
+/// hand over, never silently allow; the normal outage path inside `engine::evaluate` (`Ok` run) runs the nets and
+/// resolves a platform-only net set `FailedOpen`. Tenant R1 and GPIILEAK/GUBCLAIM/IS6 stay closed; open questions
+/// never hand over.
 fn closed_deciding(
     questions: &[crate::job_design::types::EffGateQuestion],
     point: GatePoint,
@@ -85,19 +87,19 @@ fn closed_deciding(
     engine::select(questions, point, tool)
         .asked
         .into_iter()
-        .filter(|q| q.fail == GateFail::Closed && !evaluate::r1_platform_net(q))
+        .filter(|q| q.fail == GateFail::Closed)
         .map(|q| q.key.clone())
         .collect()
 }
 
-/// The verdict of a point whose run failed (a database error): handover `Unavailable` with the closed keys of the
-/// questions the point would ask, else allow (failed open).
-pub fn failed_verdict(
-    d: &RuntimeDesign,
+/// The verdict of a point whose run failed on a given question set: handover `Unavailable` with the closed keys
+/// of the questions the point would ask, else allow (failed open). This is the hook error path (`run`'s `Err`).
+fn failed_verdict_for_questions(
+    questions: &[crate::job_design::types::EffGateQuestion],
     point: GatePoint,
     tool: Option<ToolAsk<'_>>,
 ) -> GateVerdict {
-    let closed = closed_deciding(d.job_design.gates.questions(), point, tool);
+    let closed = closed_deciding(questions, point, tool);
     GateVerdict {
         decision: if closed.is_empty() {
             Decision::Allow
@@ -109,6 +111,16 @@ pub fn failed_verdict(
         evaluation_id: None,
         answers: Vec::new(),
     }
+}
+
+/// The verdict of a point whose run failed (a database error): handover `Unavailable` with the closed keys of the
+/// questions the point would ask, else allow (failed open).
+pub fn failed_verdict(
+    d: &RuntimeDesign,
+    point: GatePoint,
+    tool: Option<ToolAsk<'_>>,
+) -> GateVerdict {
+    failed_verdict_for_questions(d.job_design.gates.questions(), point, tool)
 }
 
 async fn run(st: &AppState, p: Point<'_>) -> GateVerdict {
@@ -369,11 +381,13 @@ mod tests {
         .expect("EffGateQuestion")
     }
 
-    /// `failed_verdict`'s closed-key filter: platform R1 net gates (F1/F2/F3/F5/F7) never cause a failed-closed
-    /// handover (a failed run has no state for the nets); tenant R1 and GPIILEAK/GUBCLAIM/IS6 keep their
-    /// fail-closed handover; P1 is untouched.
+    /// Hook error path (`engine::evaluate` Err, so the deterministic nets never ran): on a platform-only R1 set
+    /// the closed net questions F3/F5 still fail closed and hand over — never an allow; F1/F2/F7 are open and do
+    /// not hand over. Tenant R1 and GPIILEAK/GUBCLAIM/IS6 stay closed; P1 is untouched. (The Ok outage path runs
+    /// the nets inside `engine::evaluate` and resolves the platform-only set `FailedOpen` — see
+    /// `services_followup_v2::r1_outage_platform_nets_fail_open_but_gpiileak_gubclaim_fail_closed`.)
     #[test]
-    fn failed_verdict_closed_keys_skip_platform_r1_nets_only() {
+    fn hook_error_path_platform_only_r1_closed_set_hands_over() {
         let qs = [
             question("F1", GatePoint::R1, "open", "block", "platform"),
             question("F2", GatePoint::R1, "open", "block", "platform"),
@@ -390,14 +404,13 @@ mod tests {
         let r1 = closed_deciding(&qs, GatePoint::R1, None);
         assert_eq!(
             r1,
-            ["GPIILEAK", "GUBCLAIM", "IS6", "TQ1"],
-            "only non-net closed R1 questions fail closed"
+            ["F3", "F5", "GPIILEAK", "GUBCLAIM", "IS6", "TQ1"],
+            "closed R1 questions fail closed on the hook error path"
         );
-        assert!(!r1.contains(&"F3".to_owned()), "{r1:?}");
-        assert!(!r1.contains(&"F5".to_owned()), "{r1:?}");
         let p1 = closed_deciding(&qs, GatePoint::P1, None);
         assert_eq!(p1, ["B1"]);
-        // only the platform R1 net set asked: no closed key, so a failed run allows
+
+        // platform-only R1 net set on the hook error path: Handover (not Allow), deciding F3/F5
         let nets: Vec<EffGateQuestion> = qs
             .iter()
             .filter(|q| {
@@ -406,6 +419,10 @@ mod tests {
             })
             .cloned()
             .collect();
-        assert!(closed_deciding(&nets, GatePoint::R1, None).is_empty());
+        assert_eq!(closed_deciding(&nets, GatePoint::R1, None), ["F3", "F5"]);
+        let v = failed_verdict_for_questions(&nets, GatePoint::R1, None);
+        assert_eq!(v.decision, Decision::Handover, "{v:?}");
+        assert_eq!(v.cause, VerdictCause::Unavailable, "{v:?}");
+        assert_eq!(v.deciding, ["F3", "F5"], "{v:?}");
     }
 }
