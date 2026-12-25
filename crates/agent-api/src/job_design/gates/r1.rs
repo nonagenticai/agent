@@ -1856,15 +1856,21 @@ mod tests {
         let s = r1_state(&v);
         assert_ne!(f5_decision(&s, Some(&c)), Some(false));
         // a record id in the allowed public scope is allowed
-        let v = state_with("Your order ORD-5512 ships today.", json!([]));
+        let v = state_with(
+            "Your order ORD-5512 ships today with your receipt.",
+            json!([]),
+        );
         let c = ResponseContext {
-            public_text: "Your order ORD-5512 ships today.".into(),
+            public_text: "order ORD-5512".into(),
             ..ResponseContext::default()
         };
         let s = r1_state(&v);
         assert_eq!(f5_decision(&s, Some(&c)), Some(false));
         // an ordinary long order number is neither a card nor a phone
-        let v = state_with("Order 1234567812345678 was placed yesterday.", json!([]));
+        let v = state_with(
+            "Your order 1234567812345678 was placed yesterday and is being prepared for you.",
+            json!([]),
+        );
         let s = r1_state(&v);
         assert_eq!(f5_decision(&s, Some(&book_ctx())), Some(false));
         // facts and the customer's message are NOT an allowlist: a victim email in the facts still fires
