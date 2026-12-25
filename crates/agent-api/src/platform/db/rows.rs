@@ -191,13 +191,14 @@ pub async fn write_revision(
     if kind == Kind::KnowledgePack && op != Op::Tombstone {
         crate::knowledge::packs::template::check_declared(&mut *conn, &layer, key).await?;
     }
-    // Issue #251 Part B: every non-tombstone procedure write is validated on the effective folded procedure (never
-    // on raw request fields alone — a partial patch merges over inherited layers, and even a label-only patch
-    // defines this layer's row and changes the fold). `validate_procedure_write` validates `success_criteria` on
-    // the effective runnable row and refuses any write that would convert a previously runnable effective procedure
-    // into a non-runnable one (a partial patch dropping its typed steps over a legacy bare-count lower layer);
-    // tombstones are never validated.
-    let check_procedure = kind == Kind::Procedure && op != Op::Tombstone;
+    // Issue #251 Part B: every procedure write (add, patch — including label-only patches — and tombstone) is
+    // validated on the effective folded procedure (never on raw request fields alone — a partial patch merges over
+    // inherited layers, and a tombstone can change the fold when a higher layer holds an override patch).
+    // `validate_procedure_write` validates `success_criteria` on the effective runnable row, refuses any write that
+    // would convert a previously runnable effective procedure into a non-runnable one (a partial patch dropping its
+    // typed steps over a legacy bare-count lower layer), and refuses a tombstone that leaves a non-runnable stub
+    // re-created by a higher-layer patch; a tombstone that removes the effective procedure is accepted.
+    let check_procedure = kind == Kind::Procedure;
     let mut fields = fields;
     let recompute = match op {
         Op::Add => true,

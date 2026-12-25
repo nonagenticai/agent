@@ -6,9 +6,8 @@
 //! unknown names are refused. Legacy non-runnable rows (a bare step count, or prose steps) are grandfathered.
 //!
 //! A partial `patch` merges over the inherited effective row, so raw request fields are never enough: **every**
-//! non-tombstone write (every `add` and every `patch`, including label-only patches) is validated against the
-//! effective folded procedure, never skipped. A tombstone is never validated (it removes the procedure). For each
-//! write this module folds the written layer with the compiler's own
+//! write (`add`, `patch` — including label-only patches — and `tombstone`) is validated against the effective
+//! folded procedure, never skipped. For each write this module folds the written layer with the compiler's own
 //! [`agent_model::compile::fold_overlay_item`] (there: `fold_order` + `apply_overlay`) for **every selection that
 //! can fold the written layer** (Decision 3):
 //!
@@ -38,10 +37,17 @@
 //! legacy non-runnable row. The full fields (including the typed `steps` array) must be sent instead. This is
 //! refused **by design**: a non-tombstone write can never intentionally turn a runnable procedure non-runnable;
 //! removing a procedure is what a tombstone is for.
+//!
+//! Tombstones are validated too: a tombstone that removes the effective procedure (the after fold has no fields —
+//! nothing left of the key) is accepted, and one that leaves the effective procedure runnable (a higher layer
+//! supplies it) is validated on its criteria like any other fold. A higher layer's override `patch` re-creates the
+//! entry from its own partial fields after a lower-layer tombstone (`apply_overlay`: a patch with no entry below it
+//! at `rev > 1` acts as the add), leaving a non-runnable stub — or, at `rev == 1`, a `patch_missing` fold error.
+//! Both are refused (`invalid_row` field `steps` / `validation_incomplete`), never silently written.
 use std::collections::BTreeSet;
 
 use agent_model::compile::{self, CompileInput, Selection};
-use agent_model::kinds::{FieldError, Kind};
+use agent_model::kinds::{FieldError, Kind, Op};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -202,14 +208,15 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
 
 /// Validate a `procedure` row write against the effective procedure of every selection that folds the written
 /// layer. `prospective` is the row as it will be current after this revision (fields after the summary recompute,
-/// `rev` = the new revision). Every non-tombstone write is validated (never gated on the request fields touching
-/// `steps` / `success_criteria` — a label-only patch still defines the layer's row and changes the effective fold).
-/// Errors, all 422: `invalid_row` with `errors[]` for an invalid effective `success_criteria`, or for a write that
-/// converts a previously runnable effective procedure into a non-runnable one (`errors[].field = "steps"`);
-/// `validation_selection_underivable` when no derived selection folds the layer (including a region sub-layer no
-/// stored selection names); `validation_incomplete` when the fold inputs are unreadable (a malformed
-/// profile/axis-rule definition row anywhere in the head, or a derived selection's fold failing). A stored
-/// selection that does not deserialize is skipped per candidate.
+/// `rev` = the new revision). Every write is validated (never gated on the request fields touching `steps` /
+/// `success_criteria` — a label-only patch still defines the layer's row and changes the effective fold; a
+/// tombstone can also change the fold when a higher layer holds an override patch). Errors, all 422: `invalid_row`
+/// with `errors[]` for an invalid effective `success_criteria`, for a write that converts a previously runnable
+/// effective procedure into a non-runnable one, or for a tombstone that leaves a non-runnable effective procedure
+/// (`errors[].field = "steps"`); `validation_selection_underivable` when no derived selection folds the layer
+/// (including a region sub-layer no stored selection names); `validation_incomplete` when the fold inputs are
+/// unreadable (a malformed profile/axis-rule definition row anywhere in the head, or a derived selection's fold
+/// failing). A stored selection that does not deserialize is skipped per candidate.
 pub(crate) async fn validate_procedure_write(
     conn: &mut PgConnection,
     layer: &Layer,
@@ -330,10 +337,25 @@ pub(crate) async fn validate_procedure_write(
                 criteria.insert(problem);
             }
         }
-        // Never let a write silently convert a runnable effective procedure into a non-runnable one: a partial
-        // patch at the layer that holds the typed steps folds over a lower layer whose legacy bare-count `steps`
-        // do not decode, so `base_steps` becomes empty and criteria validation would grandfather the result.
-        if !after_runnable {
+        if prospective.op == Op::Tombstone {
+            // A tombstone is a legitimate removal when the effective procedure disappears (fields None) or stays
+            // runnable (a higher layer supplies it, already criteria-checked above). A higher layer's override
+            // `patch` re-creates the entry from its own partial fields when the lower layer is gone
+            // (`apply_overlay`: a patch with no entry below at rev > 1 acts as the add) — a non-runnable stub that
+            // silently dropped the typed steps: refuse. (At rev == 1 the after fold already failed patch_missing
+            // above -> validation_incomplete.)
+            if folded.fields.is_some() && !after_runnable {
+                runnability.insert(
+                    "this tombstone leaves the effective procedure non-runnable: a higher layer's override patch \
+                     re-creates it from its own fields without the typed `steps`; tombstone the higher layer's row \
+                     first or send the full fields"
+                        .to_owned(),
+                );
+            }
+        } else if !after_runnable {
+            // Never let a write silently convert a runnable effective procedure into a non-runnable one: a partial
+            // patch at the layer that holds the typed steps folds over a lower layer whose legacy bare-count `steps`
+            // do not decode, so `base_steps` becomes empty and criteria validation would grandfather the result.
             let before_runnable = match compile::fold_overlay_item(
                 &before_input,
                 selection,

@@ -2537,14 +2537,55 @@ async fn procedure_job_layer_selection_fallback_and_fail_closed() {
 }
 
 #[tokio::test]
-async fn procedure_tombstone_is_not_criteria_validated() {
+async fn procedure_tombstone_removal_is_accepted() {
     let e = common::env_bare().await;
     let db = &e.state.db;
-    // a layer NO selection folds (orphan archetype, no job selection, no default department): if validation ran
-    // on the tombstone it would refuse 422 validation_selection_underivable; the tombstone must be accepted
-    let orphan = base_dept_layer(&e.owner, "orphan_tomb").await;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
 
-    // a legacy runnable row with prose criteria (owner SQL fixture)
+    // a legacy runnable row with prose criteria (owner SQL fixture): the tombstone removes the effective
+    // procedure entirely (after fold no fields), so it is accepted without criteria validation
+    insert_current_row(
+        &e.owner,
+        &cs,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Add,
+        json!({
+            "label": "Legacy",
+            "steps": [proc_step(1, "order", "order.read")],
+            "success_criteria": ["the order was read"]
+        }),
+    )
+    .await;
+
+    let tomb = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Tombstone,
+        json!({}),
+    )
+    .await
+    .expect("tombstone that removes the effective procedure accepted");
+    assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
+    assert!(tomb.is_current);
+    assert!(
+        effective_procedure(db, "retail", "customer_service", "legacy@1")
+            .await
+            .is_none(),
+        "the effective procedure is gone"
+    );
+
+    // a tombstone on a layer NO derived selection folds is refused like any other write (fail closed):
+    // validation cannot prove the removal removes the effective procedure
+    let orphan = base_dept_layer(&e.owner, "orphan_tomb").await;
     insert_current_row(
         &e.owner,
         &orphan,
@@ -2558,9 +2599,7 @@ async fn procedure_tombstone_is_not_criteria_validated() {
         }),
     )
     .await;
-
-    // the tombstone clears the row without criteria validation
-    let tomb = write(
+    let refused = write(
         db,
         &orphan,
         Kind::Procedure,
@@ -2568,10 +2607,170 @@ async fn procedure_tombstone_is_not_criteria_validated() {
         Op::Tombstone,
         json!({}),
     )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+}
+
+#[tokio::test]
+async fn procedure_tombstone_that_leaves_a_non_runnable_stub_is_refused() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let bd = base_dept_layer(&e.owner, "customer_service").await;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
+
+    // production shape: lower layer holds the typed steps, higher layer overrides with a label-only patch
+    write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Add,
+        procedure(
+            "Complaint intake",
+            json!([
+                proc_step(1, "complaint", "case.create"),
+                proc_step(2, "handover", "case.create")
+            ]),
+            json!(["complaint", "handover"]),
+        ),
+    )
     .await
-    .expect("tombstone accepted on a layer no selection folds");
-    assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
-    assert!(tomb.is_current);
+    .expect("lower layer add");
+    // upper override patch rev1 then rev2: after a lower-layer tombstone, rev > 1 re-creates the entry from its
+    // own fields (apply_overlay: patch with no entry below at rev > 1 acts as the add)
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Patch,
+        json!({"label": "Complaint intake"}),
+    )
+    .await
+    .expect("upper patch rev1");
+    let patched = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Patch,
+        json!({"label": "Complaint intake v2"}),
+    )
+    .await
+    .expect("upper patch rev2");
+    assert_eq!(patched.rev, 2);
+    assert_eq!(
+        effective_step_names(db, "complaint_intake@1").await,
+        ["complaint", "handover"]
+    );
+
+    // tombstoning the lower layer would let the upper patch rev2 re-create a non-runnable stub (typed steps
+    // silently dropped) -> 422 invalid_row field steps, no tombstone written
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &bd,
+            Kind::Procedure,
+            "complaint_intake@1",
+            Op::Tombstone,
+            json!({}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+    let msg = extra["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("tombstone"), "{msg}");
+    assert!(msg.contains("non-runnable"), "{msg}");
+    assert_eq!(
+        effective_step_names(db, "complaint_intake@1").await,
+        ["complaint", "handover"],
+        "the refused tombstone left the effective procedure runnable"
+    );
+
+    // upper patch at rev 1 only: after a lower tombstone it has no entry to extend and no rev > 1 -> patch_missing
+    // fold error -> 422 validation_incomplete (never 201 while the head compile for that selection is broken)
+    write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "upper_rev1@1",
+        Op::Add,
+        procedure(
+            "Upper rev1",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await
+    .expect("lower layer add for the rev1 case");
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "upper_rev1@1",
+        Op::Patch,
+        json!({"label": "Upper rev1"}),
+    )
+    .await
+    .expect("upper patch rev1");
+    let ((status, code), _) = detailed(
+        write(
+            db,
+            &bd,
+            Kind::Procedure,
+            "upper_rev1@1",
+            Op::Tombstone,
+            json!({}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "validation_incomplete"));
+
+    // neither lower-layer row was tombstoned
+    let mut tx = reader(db).await;
+    let l = layers::layer_by_key(&mut tx, &bd).await.expect("layer");
+    assert_eq!(
+        rows::revisions(&mut tx, l.id, Kind::Procedure, "complaint_intake@1")
+            .await
+            .expect("revisions")
+            .len(),
+        1
+    );
+    assert_eq!(
+        rows::revisions(&mut tx, l.id, Kind::Procedure, "upper_rev1@1")
+            .await
+            .expect("revisions")
+            .len(),
+        1
+    );
+    drop(tx);
+
+    // a legitimate removal is still accepted: tombstoning the upper layer removes the effective procedure
+    // (lower add + upper tombstone -> after fold no fields)
+    let tomb = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Tombstone,
+        json!({}),
+    )
+    .await
+    .expect("upper-layer tombstone that removes the effective procedure accepted");
+    assert_eq!(tomb.op.as_str(), "tombstone");
+    assert!(
+        effective_procedure(db, "retail", "customer_service", "complaint_intake@1")
+            .await
+            .is_none(),
+        "the effective procedure is gone"
+    );
 }
 
 #[tokio::test]
