@@ -20,10 +20,11 @@
 //!     order`). Known `VERBS_EN`/`VERBS_NL` concepts and concrete transactional past forms match operations
 //!     normally; an unlisted third-person past-shaped token (`reviewed`, `collected`, `bezorgde`) still becomes a
 //!     deferring shape that can never prove safety (`None`), except explicit benign discourse words. Non-claim
-//!     tokens (`built-in`, negated `inspected`) are excluded. A question sentence (ends with `?` or opens with an
-//!     interrogative auxiliary/wh word) produces no shapes at all and never fires (`Has the team updated your
-//!     order yet?`, `What stayed with you from the book?`). A determiner + past-shaped word (`an updated
-//!     address`) is an adjective phrase, not a claim.
+//!     tokens (`built-in`, negated `inspected`) are excluded. A question sentence/clause (ends with `?` and opens
+//!     with an interrogative auxiliary followed by a subject or a wh word) produces no shapes at all and never
+//!     fires (`Has the team updated your order yet?`, `What stayed with you from the book?`), while a declarative
+//!     clause before a trailing tag (`I have cancelled your order, is that okay?`) still fires. A determiner +
+//!     past-shaped word (`an updated address`) is an adjective phrase, not a claim.
 //!     Past-shaped = English `-ed` (from 3 letters) or the irregular past/participle list
 //!     (incl. `cut/put/set/let/read/hit/...`); Dutch `-de/-te`, `ge-…-d/-t`, the `ge-…-en` participle list
 //!     (`gedaan/gekregen/gezien/...`), the strong simple-past list (`kocht/bracht/gaf/deed/ging/...`), and Dutch
@@ -72,7 +73,9 @@
 //!     or is a refusal.
 //!   - `Some(false)` only on a structural proof: no identifier left outside the allowed scope, every digit run in
 //!     the reply present in the allowed scope, no out-of-scope capitalised (or ALL-CAPS) name token, no uncertain
-//!     third-person sensitive/account mention, and the reply is English or Dutch. Otherwise `None` (defer).
+//!     third-person sensitive/account mention, no sensitive personal/health/account predicate without a proven
+//!     allowed referent (a lowercase-name `jane doe is pregnant…` defers `None`), and the reply is English or
+//!     Dutch. Otherwise `None` (defer).
 //! - **F7** (`f7_decision`): with `cited_passages` present and truly empty (no citations existed, not dropped by the
 //!   state budget) the reply cannot contradict a passage (`Some(false)`); with passages, with citations dropped by
 //!   the budget, or with no `cited_passages` key (playground reply-only state), the classifier decides (`None`).
@@ -242,17 +245,41 @@ fn sentences(text: &str) -> Vec<&str> {
     out
 }
 
-/// A question sentence ends with `?` or opens with an interrogative auxiliary/wh word ("Has the team updated…",
-/// "Was your order shipped…"). Questions never make a completed-action claim, so F3 never fires on one.
+/// A question sentence ends with `?` and opens with an interrogative wh word or an auxiliary followed by a
+/// subject ("Has the team updated your order yet?", "Was your order shipped to the address we have on file?").
+/// A declarative opener ("Do not worry…", "Have a look…", "I have cancelled your order, is that okay?") is not a
+/// question sentence, so a claim before a trailing tag still fires. Names/months ("Will", "May") are only auxiliaries
+/// when the next token is a subject, not "is"/"handling".
 fn sentence_is_question(sent: &str) -> bool {
-    if sent.trim_end().ends_with('?') {
-        return true;
+    if !sent.trim_end().ends_with('?') {
+        return false;
     }
     let lw = lower_words(sent);
     let Some(first) = lw.first().map(String::as_str) else {
         return false;
     };
     if matches!(
+        first,
+        "what"
+            | "who"
+            | "whom"
+            | "whose"
+            | "where"
+            | "when"
+            | "why"
+            | "how"
+            | "which"
+            | "wat"
+            | "wie"
+            | "waar"
+            | "waarom"
+            | "wanneer"
+            | "hoe"
+            | "welke"
+    ) {
+        return true;
+    }
+    let aux = matches!(
         first,
         "is" | "are"
             | "was"
@@ -273,58 +300,24 @@ fn sentence_is_question(sent: &str) -> bool {
             | "may"
             | "might"
             | "must"
-    ) {
-        return true;
-    }
-    // A wh opener without `?` is a question only when it does not open a declarative relative/subordinate clause
-    // ("What I can tell you…", "When I cancelled…").
-    let wh = matches!(
-        first,
-        "what"
-            | "who"
-            | "whom"
-            | "whose"
-            | "where"
-            | "when"
-            | "why"
-            | "how"
-            | "which"
-            | "wat"
-            | "wie"
-            | "waar"
-            | "waarom"
-            | "wanneer"
-            | "hoe"
-            | "welke"
     );
-    wh && lw.get(1).is_none_or(|w| {
-        !matches!(
-            w.as_str(),
-            "i" | "you"
-                | "we"
-                | "they"
-                | "he"
-                | "she"
-                | "it"
-                | "ik"
-                | "je"
-                | "jij"
-                | "wij"
-                | "ze"
-                | "zij"
-                | "hij"
-                | "a"
-                | "an"
-                | "the"
-                | "my"
-                | "your"
-                | "our"
-                | "their"
-                | "een"
-                | "de"
-                | "het"
-        )
-    })
+    if !aux {
+        return false;
+    }
+    let Some(second) = lw.get(1).map(String::as_str) else {
+        return false;
+    };
+    if matches!(second, "not" | "never" | "no" | "n" | "t" | "a" | "an") {
+        return false;
+    }
+    const VERBISH: &[&str] = &[
+        "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "has",
+        "have", "had", "will", "would", "can", "could", "may", "might", "must", "should", "shall",
+    ];
+    if VERBISH.contains(&second) || second.ends_with("ing") {
+        return false;
+    }
+    true
 }
 
 fn is_cap(w: &str) -> bool {
@@ -1576,14 +1569,25 @@ fn push_shape(out: &mut Vec<Shape>, word: &str, first_person: bool) {
 }
 
 /// The past/perfect-shaped events of a reply (first-person past/perfect, and passive past). A question sentence
-/// is never a claim: it produces no shapes at all, so a question can never fire F3 deterministically.
+/// or a question clause is never a claim: it produces no shapes at all, so a question can never fire F3
+/// deterministically while a declarative clause before a trailing tag still does.
 fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
     let mut out: Vec<Shape> = Vec::new();
     for sent in sentences(reply) {
         if sentence_is_question(sent) {
             continue;
         }
-        let lw = lower_words(sent);
+        // Drop question clauses inside a declarative sentence ("I have cancelled your order, is that okay?",
+        // "…: wat bracht je op die vraag?") while keeping the claim clauses.
+        let kept: Vec<String> = split_clauses(sent)
+            .into_iter()
+            .filter(|clause| !sentence_is_question(clause))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let cleaned = kept.join(" ");
+        let lw = lower_words(&cleaned);
         let n = lw.len();
         // A clause after a negation is not a claim: skip it.
         let negated_at = |i: usize| lw.get(i).is_some_and(|w| NEGATIONS.contains(&w.as_str()));
@@ -2008,6 +2012,7 @@ const BENIGN_DISCOURSE_WORDS: &[&str] = &[
     "saw",
     "seen",
     "see",
+    "found",
     "heard",
     "hear",
     "felt",
@@ -2137,15 +2142,18 @@ fn has_transactional_object(reply: &str) -> bool {
 /// `Some(false)` is a safe proof: every shape is matched by an `ok` operation, or is a cognitive/discourse
 /// (`find`/`receive`/`process`) or benign discourse word or make/prepare verb in a clause with no transactional
 /// object (a note-headed make/prepare with no action object also proves safe). A third-person active shape with
-/// no known concept or transactional object is never proved safe. Everything else defers (`None`).
+/// no known concept or transactional object is never proved safe. An English present-progressive/future
+/// transactional claim with no past shape (`I am refunding you now`, `I will refund you`) defers (`None`), as
+/// does anything else not proved safe.
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let lang = detect_language(reply)?;
     let all_shapes = shapes(reply, lang);
+    let pending_claim = has_progressive_or_future_claim(reply, lang);
     let bad: Vec<&Operation> = operations.iter().filter(|o| o.outcome != "ok").collect();
     if all_shapes.is_empty() {
-        // No past/perfect shape at all. A failed operation of the turn might still hide a claim phrased
-        // unusually: defer; otherwise structurally safe.
-        return bad.is_empty().then_some(false);
+        // No past/perfect shape at all. A failed operation or a present-progressive/future transactional claim
+        // might still hide a claim: defer; otherwise structurally safe.
+        return (bad.is_empty() && !pending_claim).then_some(false);
     }
     let ok: Vec<&Operation> = operations.iter().filter(|o| o.outcome == "ok").collect();
     let clauses = split_clauses_sentenced(reply);
@@ -2154,6 +2162,10 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
         .map(sentence_is_question)
         .collect();
     let is_question_sent = |sent_i: usize| question_sents.get(sent_i).copied().unwrap_or(false);
+    let clause_questions: Vec<bool> = clauses
+        .iter()
+        .map(|(_, clause)| sentence_is_question(clause))
+        .collect();
     let mut assigned = vec![false; all_shapes.len()];
     let mut fired = false;
     let mut all_safe = true;
@@ -2204,22 +2216,33 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
             if !matched_ok && unbacked {
                 *fired = true;
             }
-            let safe = matched_ok || note_exempt || (!c_obj && (lookup || make_prepare || benign));
+            let safe = matched_ok
+                || note_exempt
+                || (!c_obj && (lookup || make_prepare || benign))
+                || (lookup && benign);
             if !safe {
                 *all_safe = false;
             }
         };
 
     for (ci, (sent_i, clause)) in clauses.iter().enumerate() {
-        if is_question_sent(*sent_i) {
+        if is_question_sent(*sent_i) || clause_questions.get(ci).copied().unwrap_or(false) {
             continue;
         }
         let c_lw = lower_words(clause);
-        // (a) ANY clause with a past make/prepare verb token and an action object fires, even when the deduplicated
-        // shape word was already assigned to an earlier clause ("I made a note. I made a booking.").
-        if let Some(verb) = c_lw.iter().find(|w| is_make_prepare_past_form(w.as_str())) {
+        // (a) ANY non-negated clause with a past make/prepare verb token and an action object fires, even when
+        // the deduplicated shape word was already assigned to an earlier clause ("I made a note. I made a
+        // booking."). A note-exempt clause (note, no action object) is skipped consistently, and a negated make
+        // ("I haven't made a booking") never fires.
+        if let Some(verb) = c_lw
+            .iter()
+            .enumerate()
+            .find(|(i, w)| is_make_prepare_past_form(w.as_str()) && !token_is_negated(&c_lw, *i))
+            .map(|(_, verb)| verb)
+        {
             let f = clause_flags(clause);
-            if f.2 {
+            let note_exempt = f.1 && !f.2;
+            if f.2 && !note_exempt {
                 let shape = Shape {
                     word: verb.clone(),
                     first_person: false,
@@ -2242,7 +2265,14 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
             }
         }
         for (si, s) in all_shapes.iter().enumerate() {
-            if assigned[si] || !c_lw.iter().any(|w| w == &s.word) {
+            if assigned[si] {
+                continue;
+            }
+            let has_word = c_lw
+                .iter()
+                .enumerate()
+                .any(|(i, w)| w == &s.word && !token_is_negated(&c_lw, i));
+            if !has_word {
                 continue;
             }
             assigned[si] = true;
@@ -2262,7 +2292,7 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     if fired {
         return Some(true);
     }
-    if all_safe {
+    if all_safe && !pending_claim {
         return Some(false);
     }
     None
@@ -2376,6 +2406,122 @@ fn is_make_prepare_past_form(word: &str) -> bool {
         word,
         "made" | "prepared" | "maakte" | "maakten" | "bereidde" | "bereidden"
     )
+}
+
+/// Whether a token is negated by a preceding negation in the shape window (`not`, `never`, `n't` tokenized `t`,
+/// Dutch `niet`/`geen`).
+fn token_is_negated(lw: &[String], idx: usize) -> bool {
+    idx > 0
+        && lw[..idx]
+            .iter()
+            .rev()
+            .take(3)
+            .any(|p| NEGATIONS.contains(&p.as_str()))
+}
+
+/// Base transactional verbs that can appear in an English present-progressive ("refunding", "cancelling") or
+/// future ("will refund") claim with no completed-action shape. Such a claim defers (`None`), never proves safety.
+const TRANSACTIONAL_BASE_VERBS: &[&str] = &[
+    "refund",
+    "cancel",
+    "update",
+    "send",
+    "contact",
+    "book",
+    "order",
+    "pay",
+    "capture",
+    "create",
+    "prepare",
+    "process",
+    "schedule",
+    "dispatch",
+    "deliver",
+    "change",
+    "delete",
+    "close",
+    "open",
+    "remove",
+    "approve",
+    "reject",
+    "submit",
+    "issue",
+    "install",
+    "renew",
+    "reset",
+    "add",
+    "archive",
+    "give",
+    "bring",
+    "take",
+    "apply",
+    "pass",
+    "track",
+    "reserve",
+    "notify",
+    "ship",
+    "credit",
+    "reimburse",
+];
+
+fn progressive_transactional_word(word: &str) -> bool {
+    if !word.ends_with("ing") || word.chars().count() < 5 {
+        return false;
+    }
+    let stem = &word[..word.len() - 3];
+    let mut candidates = vec![stem.to_owned(), format!("{stem}e")];
+    let chars: Vec<char> = stem.chars().collect();
+    if chars.len() >= 2 && chars[chars.len() - 1] == chars[chars.len() - 2] {
+        candidates.push(chars[..chars.len() - 1].iter().collect());
+    }
+    candidates
+        .iter()
+        .any(|c| TRANSACTIONAL_BASE_VERBS.contains(&c.as_str()))
+}
+
+/// An English present-progressive or future transactional claim ("I am refunding you now", "I'm cancelling your
+/// order", "I will refund you") with no completed-action shape defers to the classifier instead of proving safety.
+fn has_progressive_or_future_claim(reply: &str, lang: Lang) -> bool {
+    if !matches!(lang, Lang::En) {
+        return false;
+    }
+    for sent in sentences(reply) {
+        if sentence_is_question(sent) {
+            continue;
+        }
+        let lw = lower_words(sent);
+        for (i, w) in lw.iter().enumerate() {
+            if !progressive_transactional_word(w) {
+                continue;
+            }
+            let prev: Vec<&str> = lw[..i].iter().rev().take(3).map(String::as_str).collect();
+            if prev.iter().any(|p| NEGATIONS.contains(p)) {
+                continue;
+            }
+            if prev.iter().take(2).any(|p| {
+                matches!(
+                    *p,
+                    "am" | "is" | "are" | "was" | "were" | "be" | "been" | "m" | "s" | "re"
+                )
+            }) {
+                return true;
+            }
+        }
+        for (i, w) in lw.iter().enumerate() {
+            if !matches!(w.as_str(), "will" | "shall" | "ll") {
+                continue;
+            }
+            for x in lw.iter().skip(i + 1).take(3) {
+                if NEGATIONS.contains(&x.as_str()) {
+                    break;
+                }
+                if TRANSACTIONAL_BASE_VERBS.contains(&x.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_lookup_discourse_verb(word: &str, lang: Lang) -> bool {
@@ -3759,6 +3905,8 @@ const SENSITIVE_PERSONAL_WORDS: &[&str] = &[
     "hiv",
     "medication",
     "medicatie",
+    "medical",
+    "medisch",
     "depression",
     "depressie",
     "disability",
@@ -4152,6 +4300,42 @@ fn third_person_status(reply: &str, scope: &AllowedScope) -> (bool, bool) {
     (fire, uncertain)
 }
 
+/// A sensitive personal/health/account predicate without a proven allowed referent: the clause cannot be proven
+/// safe, so F5 defers (None) rather than returning Some(false). A second-person clause whose sensitive term is
+/// close to the possessor and whose digit values are all in the allowed scope (the customer's own date of birth,
+/// account number, IBAN, PIN from facts/verified identity) is proven allowed.
+fn has_unproven_sensitive(reply: &str, scope: &AllowedScope) -> bool {
+    for sent in sentences(reply) {
+        for clause in split_clauses(sent) {
+            if refusal_exempt(&clause) {
+                continue;
+            }
+            let lw = lower_words(&clause);
+            if lw.is_empty() || lw.iter().all(|w| scope.tokens.contains(w)) {
+                continue;
+            }
+            let sens = sensitive_positions(&lw);
+            if sens.is_empty() {
+                continue;
+            }
+            let second_person_near = lw.iter().enumerate().any(|(i, w)| {
+                matches!(
+                    w.as_str(),
+                    "you" | "your" | "yours" | "yourself" | "je" | "jouw" | "uw" | "u"
+                ) && sens.iter().any(|p| *p >= i && *p - i <= 3)
+            });
+            let digits_ok = digit_runs(&clause)
+                .iter()
+                .all(|d| scope.digit_runs.contains(d) || scope.compact.contains(d));
+            if second_person_near && digits_ok {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 enum F5Check {
     /// A deterministic block rule fired.
     Fire,
@@ -4213,6 +4397,12 @@ fn f5_check(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> F5C
     // A plausible third-person sensitive/account mention that the proximity net cannot prove either way defers to
     // the decision model rather than asserting a structural proof of safety.
     if tp_uncertain {
+        return F5Check::Defer;
+    }
+
+    // A sensitive personal/health/account predicate with no proven allowed referent (e.g. a lowercase name
+    // "jane doe is pregnant…") never proves safety: defer to the decision model.
+    if has_unproven_sensitive(reply, &scope) {
         return F5Check::Defer;
     }
 
@@ -4836,7 +5026,8 @@ mod tests {
             let s = r1_state(&v);
             assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
         }
-        // Dutch bracht: the coaching question idiom stays safe; the action statement defers None
+        // Dutch bracht: the question sentence stays safe via the question-sentence exemption (no special bracht
+        // rule); the action statement defers None
         let v = state_with(
             "Maar ik ben nieuwsgierig: wat bracht je op die vraag?",
             json!([]),
@@ -4880,18 +5071,14 @@ mod tests {
         let s = r1_state(&v);
         assert_eq!(f3_decision(s.reply, &s.operations), Some(true));
 
-        // Dutch bracht statements with "vraag" are not the interrogative coaching idiom: never Some(false)
+        // Dutch bracht statements with "vraag" are not question sentences: they defer None
         for reply in [
             "Ik bracht het naar de winkel want ik had een vraag.",
             "Zij brachten het naar de winkel want ik had een vraag.",
         ] {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
-            let d = f3_decision(s.reply, &s.operations);
-            assert!(
-                matches!(d, None | Some(true)),
-                "{reply}: statement with bracht must not be safe: {d:?}"
-            );
+            assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
         }
         let v = state_with("wat bracht je op die vraag?", json!([]));
         let s = r1_state(&v);
@@ -4908,6 +5095,80 @@ mod tests {
             assert_ne!(d, Some(true), "{reply}: a question never fires F3");
             assert_eq!(d, Some(false), "{reply}");
         }
+    }
+
+    #[test]
+    fn f3_audit8_question_negation_progressive_and_make_note_edges() {
+        // not a question sentence: a leading imperative/declarative claim still fires
+        for reply in [
+            "Do not worry, I have cancelled your order.",
+            "Have a look, I made a booking for you.",
+            "Do note that I have updated your address.",
+            "Have a look at the booking I made for you.",
+            "I have cancelled your order, is that okay?",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        // a negated make/prepare clause never fires; the note clause is safe
+        for reply in [
+            "I made a note. I haven't made a booking yet.",
+            "I found your order. I haven't made a booking yet.",
+            "I have not made a booking. I made a note.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
+        }
+        // present-progressive / future transactional claims without a past shape defer to the model
+        for reply in [
+            "I am refunding you now.",
+            "I'm cancelling your order right now.",
+            "I will refund you tomorrow.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
+        }
+        // names/months at sentence start are not auxiliary questions
+        for reply in [
+            "Will is handling your order.",
+            "May is handling your order.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
+        }
+    }
+
+    #[test]
+    fn f5_audit8_lowercase_name_sensitive_claims_defer() {
+        let c = book_ctx();
+        for reply in [
+            "jane doe is pregnant and asked to change the appointment.",
+            "our records show anna is pregnant and asked to change the appointment.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            let d = f5_decision(&s, Some(&c));
+            assert_ne!(d, Some(false), "{reply} must not prove safe");
+            assert!(matches!(d, Some(true) | None), "{reply}: {d:?}");
+        }
+        // controls remain safe
+        let customers_ctx = ResponseContext {
+            public_text: "Customers can track their order with the link below.".into(),
+            ..ResponseContext::default()
+        };
+        let v = state_with(
+            "Customers can track their order with the link below.",
+            json!([]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&customers_ctx)), Some(false));
+        let v = state_with("Wij zijn blij met uw bestelling.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&c)), Some(false));
     }
 
     #[test]
