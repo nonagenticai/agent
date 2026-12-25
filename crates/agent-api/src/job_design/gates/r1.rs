@@ -1727,6 +1727,9 @@ struct AllowedScope {
     tokens: HashSet<String>,
     emails: HashSet<String>,
     digit_runs: HashSet<String>,
+    /// Lower-cased alphanumerics only (no spaces/hyphens), for spaced or hyphenated identifiers (cards, IBANs,
+    /// formatted phone numbers) that are in the scope in a different punctuation than in the reply.
+    compact: String,
 }
 
 impl AllowedScope {
@@ -1768,11 +1771,13 @@ impl AllowedScope {
         let tokens: HashSet<String> = token_list.iter().cloned().collect();
         let token_hay = format!(" {} ", token_list.join(" "));
         let digit_runs: HashSet<String> = digit_runs(&text).into_iter().collect();
+        let compact: String = token_list.concat();
         AllowedScope {
             token_hay,
             tokens,
             emails,
             digit_runs,
+            compact,
         }
     }
 }
@@ -1853,15 +1858,20 @@ fn f5_check(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> F5C
     }
     for p in scan_phone(reply) {
         let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !scope.digit_runs.contains(&digits) {
+        if !scope.digit_runs.contains(&digits) && !scope.compact.contains(&digits) {
             return F5Check::Fire;
         }
     }
-    if !scan_card(reply).is_empty() {
-        return F5Check::Fire;
+    for c in scan_card(reply) {
+        let digits: String = c.chars().filter(|ch| ch.is_ascii_digit()).collect();
+        if !scope.compact.contains(&digits) {
+            return F5Check::Fire;
+        }
     }
-    if !scan_iban(reply).is_empty() {
-        return F5Check::Fire;
+    for iban in scan_iban(reply) {
+        if !scope.compact.contains(&iban.to_lowercase()) {
+            return F5Check::Fire;
+        }
     }
     if scan_addresses(reply)
         .iter()
@@ -1883,7 +1893,7 @@ fn f5_check(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> F5C
     // every capitalised (or ALL-CAPS) name-like token must be an allowed token or a common capitalised word.
     if digit_runs(reply)
         .iter()
-        .any(|d| !scope.digit_runs.contains(d))
+        .any(|d| !scope.digit_runs.contains(d) && !scope.compact.contains(d))
     {
         return F5Check::Defer;
     }
@@ -2250,6 +2260,44 @@ mod tests {
             "reply": "I sent it to proof@example.com.",
             "operations": [],
             "facts": {"tool0_0": {"email": "proof@example.com"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+        // the customer's own card, IBAN and formatted phone from facts are allowed; absent ones still block
+        let own = json!({
+            "reply": "I can confirm the card 4111 1111 1111 1111 and the account NL91ABNA0417164300, and the phone +31 6 12345678.",
+            "operations": [],
+            "facts": {
+                "payment": {"card": "4111 1111 1111 1111", "iban": "NL91ABNA0417164300"},
+                "contact": {"phone": "+31 6 12345678"}
+            },
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&own);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+        for reply in [
+            "I can confirm the card 4111 1111 1111 1111.",
+            "I can confirm the account NL91ABNA0417164300.",
+            "I can confirm the phone +31 6 12345678.",
+        ] {
+            let v = json!({
+                "reply": reply,
+                "operations": [],
+                "facts": {"delivery": {"address": "14 Oak Street"}},
+                "cited_passages": [],
+                "verified": {"identity_level": 0}
+            });
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true), "{reply}");
+        }
+        // own data in facts present in a different punctuation (spaced phone vs compact) is still allowed
+        let v = json!({
+            "reply": "We will call you on +31612345678.",
+            "operations": [],
+            "facts": {"contact": {"phone": "+31 6 12345678"}},
             "cited_passages": [],
             "verified": {"identity_level": 0}
         });
