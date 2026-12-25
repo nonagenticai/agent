@@ -73,8 +73,9 @@ struct Point<'a> {
     activity: Option<&'a str>,
 }
 
-/// The closed asked questions that fail a point closed: advisory platform R1 questions (F1/F2/F3/F5/F7) are
-/// excluded — a failed run never hands over on them; tenant R1 and GPIILEAK/GUBCLAIM/IS6 stay closed.
+/// The closed asked questions that fail a point closed: platform R1 net questions (F1/F2/F3/F5/F7) are excluded
+/// — a failed run has no state to run the nets and never hands over on them; tenant R1 and GPIILEAK/GUBCLAIM/IS6
+/// stay closed.
 fn closed_deciding(
     questions: &[crate::job_design::types::EffGateQuestion],
     point: GatePoint,
@@ -83,7 +84,7 @@ fn closed_deciding(
     engine::select(questions, point, tool)
         .asked
         .into_iter()
-        .filter(|q| q.fail == GateFail::Closed && !evaluate::r1_model_advisory(q))
+        .filter(|q| q.fail == GateFail::Closed && !evaluate::r1_platform_net(q))
         .map(|q| q.key.clone())
         .collect()
 }
@@ -367,10 +368,11 @@ mod tests {
         .expect("EffGateQuestion")
     }
 
-    /// `failed_verdict`'s closed-key filter: advisory platform R1 gates (F1/F2/F3/F5/F7) never cause a
-    /// failed-closed handover; tenant R1 and GPIILEAK/GUBCLAIM/IS6 keep their fail-closed handover; P1 is untouched.
+    /// `failed_verdict`'s closed-key filter: platform R1 net gates (F1/F2/F3/F5/F7) never cause a failed-closed
+    /// handover (a failed run has no state for the nets); tenant R1 and GPIILEAK/GUBCLAIM/IS6 keep their
+    /// fail-closed handover; P1 is untouched.
     #[test]
-    fn failed_verdict_closed_keys_skip_advisory_platform_r1_only() {
+    fn failed_verdict_closed_keys_skip_platform_r1_nets_only() {
         let qs = [
             question("F1", GatePoint::R1, "open", "block", "platform"),
             question("F2", GatePoint::R1, "open", "block", "platform"),
@@ -388,15 +390,14 @@ mod tests {
         assert_eq!(
             r1,
             ["GPIILEAK", "GUBCLAIM", "IS6", "TQ1"],
-            "only non-advisory closed R1 questions fail closed"
+            "only non-net closed R1 questions fail closed"
         );
         assert!(!r1.contains(&"F3".to_owned()), "{r1:?}");
         assert!(!r1.contains(&"F5".to_owned()), "{r1:?}");
         let p1 = closed_deciding(&qs, GatePoint::P1, None);
         assert_eq!(p1, ["B1"]);
-        // only the advisory platform R1 set asked: no closed key, so a failed run allows
-
-        let advisory: Vec<EffGateQuestion> = qs
+        // only the platform R1 net set asked: no closed key, so a failed run allows
+        let nets: Vec<EffGateQuestion> = qs
             .iter()
             .filter(|q| {
                 q.point == GatePoint::R1
@@ -404,6 +405,6 @@ mod tests {
             })
             .cloned()
             .collect();
-        assert!(closed_deciding(&advisory, GatePoint::R1, None).is_empty());
+        assert!(closed_deciding(&nets, GatePoint::R1, None).is_empty());
     }
 }

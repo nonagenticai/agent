@@ -443,23 +443,12 @@ pub struct LogEntry<'a> {
 }
 
 /// `gate_evaluation.outcome` of a run: `pass` (answered, nothing fired), `fired`, `failed_open`, `failed_closed`,
-/// `skipped` (no provider bound). At R1, an advisory platform model firing is not `fired` when it did not decide.
-pub fn outcome_text(point: GatePoint, r: &PointResult) -> &'static str {
+/// `skipped` (no provider bound). At R1 a deterministic safe proof (`Some(false)`) forces the answer to false, so
+/// it is not `fired`; a model `true` still fires when the net defers.
+pub fn outcome_text(_point: GatePoint, r: &PointResult) -> &'static str {
     match r.outcome {
-        Outcome::Answered => {
-            let fired = match point {
-                GatePoint::R1 => r.answers.iter().any(|a| {
-                    a.fired
-                        && (a.deterministic
-                            || a.action.is_some_and(|act| {
-                                matches!(act, GateAction::Annotate | GateAction::RouteHint)
-                            })
-                            || r.decision != GateDecision::Allow)
-                }),
-                _ => r.answers.iter().any(|a| a.fired),
-            };
-            if fired { "fired" } else { "pass" }
-        }
+        Outcome::Answered if r.answers.iter().any(|a| a.fired) => "fired",
+        Outcome::Answered => "pass",
         Outcome::Skipped => "skipped",
         Outcome::FailedOpen => "failed_open",
         Outcome::FailedClosed => "failed_closed",
@@ -756,17 +745,26 @@ mod tests {
         assert_eq!(sel.asked.len(), 1);
     }
 
-    /// At R1 an advisory platform model firing is logged as `pass` when it did not decide; a deterministic fire,
-    /// a non-advisory R1 fire (GPIILEAK/GUBCLAIM), an annotate fire (GCOMMIT) or any P1/P2 fire records `fired`.
+    /// Under the hybrid R1 override a model `true` that the net did not prove safe still decides (`fired`); a
+    /// deterministic safe proof forces the answer false (`pass`); a deterministic fire, a GPIILEAK/GUBCLAIM fire,
+    /// an annotate fire (GCOMMIT) or any P1/P2 fire records `fired`.
     #[test]
-    fn outcome_text_does_not_log_advisory_r1_model_fires_as_fired() {
-        // advisory F3 model fire: fired answer logged, but the point allowed
-        let advisory = result(
-            GateDecision::Allow,
+    fn outcome_text_logs_hybrid_r1_fires_and_safe_proofs() {
+        // F3 model fire that the net did not prove safe: blocks -> fired
+        let model_fire = result(
+            GateDecision::Block,
             Outcome::Answered,
             vec![answer("F3", true, false, Some(GateAction::Block))],
         );
-        assert_eq!(outcome_text(GatePoint::R1, &advisory), "pass");
+        assert_eq!(outcome_text(GatePoint::R1, &model_fire), "fired");
+
+        // deterministic safe proof forced the answer false -> pass
+        let safe_proof = result(
+            GateDecision::Allow,
+            Outcome::Answered,
+            vec![answer("F3", false, true, None)],
+        );
+        assert_eq!(outcome_text(GatePoint::R1, &safe_proof), "pass");
 
         // no fire at all
         let quiet = result(
@@ -784,7 +782,7 @@ mod tests {
         );
         assert_eq!(outcome_text(GatePoint::R1, &det), "fired");
 
-        // non-advisory platform R1 fire (GPIILEAK handover) decides
+        // platform R1 model fire outside the nets (GPIILEAK handover) decides
         let leak = result(
             GateDecision::Handover,
             Outcome::Answered,

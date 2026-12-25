@@ -525,11 +525,11 @@ fn base_r1_questions() -> Vec<EffGateQuestion> {
     out
 }
 
-/// The approved #256 design makes only platform R1 F1/F2/F3/F5/F7 advisory. The real base set also carries
-/// GPIILEAK, GUBCLAIM and IS6 (closed), so an R1 decision-model outage over that set is `FailedClosed` handover,
-/// while the advisory subset fails open unless a deterministic net fires.
+/// Under the hybrid R1 override the platform net set F1/F2/F3/F5/F7 resolves from the deterministic proofs on an
+/// outage (FailedOpen unless a net fires). The real base set also carries GPIILEAK, GUBCLAIM and IS6 (closed), so
+/// an R1 decision-model outage over that set is `FailedClosed` handover.
 #[tokio::test]
-async fn r1_outage_advisory_subset_fails_open_but_gpiileak_gubclaim_fail_closed() {
+async fn r1_outage_platform_nets_fail_open_but_gpiileak_gubclaim_fail_closed() {
     let decision_app = Router::new().route(
         "/v1/systemone",
         post(|| async {
@@ -587,7 +587,7 @@ async fn r1_outage_advisory_subset_fails_open_but_gpiileak_gubclaim_fail_closed(
         .expect("gate evaluation")
     }
 
-    // The real base set: GPIILEAK, GUBCLAIM and IS6 are non-advisory closed questions -> FailedClosed handover.
+    // The real base set: GPIILEAK, GUBCLAIM and IS6 are closed questions outside the net -> FailedClosed handover.
     let full = run_r1(&e, tenant, &job, &base, state.clone()).await;
     assert_eq!(full.result.outcome, Outcome::FailedClosed, "{full:?}");
     assert_eq!(full.result.decision, GateDecision::Handover, "{full:?}");
@@ -601,18 +601,18 @@ async fn r1_outage_advisory_subset_fails_open_but_gpiileak_gubclaim_fail_closed(
     for k in ["F1", "F2", "F3", "F5", "F7"] {
         assert!(
             !full.result.deciding.contains(&k.to_owned()),
-            "{k} is advisory: {:?}",
+            "{k} is a platform net question: {:?}",
             full.result
         );
     }
 
-    // Only the advisory platform R1 set: the outage resolves FailedOpen allow.
-    let advisory: Vec<EffGateQuestion> = base
+    // Only the platform R1 net set: the outage resolves FailedOpen allow.
+    let nets: Vec<EffGateQuestion> = base
         .iter()
         .filter(|q| matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7"))
         .cloned()
         .collect();
-    let sub = run_r1(&e, tenant, &job, &advisory, state).await;
+    let sub = run_r1(&e, tenant, &job, &nets, state).await;
     assert_eq!(sub.result.outcome, Outcome::FailedOpen, "{sub:?}");
     assert_eq!(sub.result.decision, GateDecision::Allow, "{sub:?}");
     assert!(sub.result.deciding.is_empty(), "{sub:?}");
@@ -687,7 +687,7 @@ async fn gates_never_fall_back_to_llm_small() {
     .await
     .expect("gate evaluation");
     // TSA2.5.1: the generic closed question keeps the fail-closed outage path; the decisive contract fact is that
-    // llm_small is never called (issue #256 advisory applies only to F1/F2/F3/F5/F7).
+    // llm_small is never called (issue #256: the judge is decision_model-only).
     assert_eq!(run.result.outcome, Outcome::FailedClosed, "{run:?}");
     assert_eq!(run.result.decision, GateDecision::Handover, "{run:?}");
     assert_eq!(run.result.error, Some("status"), "{run:?}");
