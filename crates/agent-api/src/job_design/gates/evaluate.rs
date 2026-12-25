@@ -864,10 +864,13 @@ pub fn credential_secret_signal(text: &str) -> bool {
     false
 }
 
-/// A platform R1 post-gate whose decision-model verdict is advisory (issue #256): only a deterministic safety net
-/// may block it. Tenant-added R1 questions keep the existing model-judged verdict path.
+/// A platform R1 post-gate whose decision-model verdict is advisory (issue #256: F1, F2, F3, F5, F7): only a
+/// deterministic safety net may block it. Tenant-added R1 questions and other platform R1 gates (GPIILEAK,
+/// GUBCLAIM) keep the existing model-judged verdict path.
 pub(crate) fn r1_model_advisory(q: &EffGateQuestion) -> bool {
-    q.point == GatePoint::R1 && q.origin == QuestionOrigin::Platform
+    q.point == GatePoint::R1
+        && q.origin == QuestionOrigin::Platform
+        && matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7")
 }
 
 /// Recompute an R1 point's decision from the answers that count: deterministic answers always, decision-model
