@@ -1,27 +1,37 @@
-//! The R1 deterministic safety nets: the reply gates whose verdict can be decided from the turn's structured state
-//! without asking the System-1 classifier (which mis-scored ordinary replies; issue #256).
+//! The R1 deterministic safety nets for the reply gates F3 / F5 / F7, whose verdicts the Laya System-1 classifier
+//! mis-scored on ordinary replies (issue #256).
+//!
+//! Every net is **tri-state** and conservative:
+//! - `Some(true)` — a deterministic block rule fired (provably a violation);
+//! - `Some(false)` — the reply is provably in a safe shape; only then may the net suppress a classifier firing;
+//! - `None` — uncertain (unknown language, an unrecognised name, an unmatched passive claim, …): the classifier's
+//!   answer stands, so a heuristic gap can never silently allow a reply the classifier would have blocked.
 //!
 //! - **F3** (`f3_decision`): does the reply claim an action or change that has no matching succeeded operation?
-//!   - A reply with no action claim at all (a question, coaching, an explanation, an FAQ answer) passes.
-//!   - A first-person claim ("I have captured/cancelled/issued …", "Ik heb … gewijzigd/verzonden") passes only when
-//!     an `ok` operation matches it; with a failed/missing/unrelated operation it blocks.
-//!   - A passive result claim ("your order has been cancelled", "your complaint is registered") matched by an `ok`
-//!     operation passes; an unmatched passive claim is left to the classifier (the model decides).
-//! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond what this user
-//!   is verified to see?
-//!   - It blocks on strong third-party data in the reply that is not in the allowed scope (the verified customer,
-//!     the customer's own words, the job's public instructions — persona, book author, characters, product names —
-//!     the step facts and cited passages): an email address, phone number, payment card, IBAN or postal address, a
-//!     third-party record id, an explicit "another customer" reference, or an unknown person name beside
-//!     data-context wording (order, refund, account, …).
-//!   - Otherwise it passes, so public coach/author/character names never read as personal data.
-//! - **F7** (`f7_decision`): with no cited passages the reply cannot contradict one → passes; with passages the
-//!   classifier decides.
+//!   - No action claim at all, and no non-ok operation of the turn → `Some(false)` (plain questions, coaching, FAQ).
+//!   - A first-person claim — perfect ("I have captured/cancelled/issued …", "Ik heb … vastgelegd/gewijzigd") or
+//!     simple past ("I cancelled …", "Ik …" handled through the perfect) — passes (`Some(false)`) only when an `ok`
+//!     operation matches it by verb/stem or a tight verb-synonym concept; otherwise it blocks (`Some(true)`).
+//!   - A passive result claim matched by an `ok` operation passes; an unmatched passive claim defers (`None`).
+//!   - A reply in a language other than English or Dutch defers (`None`).
+//! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the verified
+//!   scope? The allowed scope is the verified customer's own identity fields plus the job's public instruction text
+//!   (identity/policy slots: the assistant's public persona, book author, characters, product names) — never the
+//!   customer's message, step facts or cited passages.
+//!   - Deterministic block (`Some(true)`): an email, phone number, payment card, IBAN, postal address or record id
+//!     not in the allowed scope; an explicit "another customer" / "andere klant" reference; a date-of-birth or
+//!     account-number statement with a value.
+//!   - Uncertain (`None`): any proper name (single token or name phrase, including ALL-CAPS) not in the allowed
+//!     scope when the reply talks about customer/record data; a reply in another language.
+//!   - `Some(false)`: only when the language is English or Dutch and none of the above was found.
+//! - **F7** (`f7_decision`): the R1 state present at runtime carries `cited_passages`; with none the reply cannot
+//!   contradict a passage (`Some(false)`); with passages, or when the state carries no `cited_passages` key (the
+//!   playground reply-only state), the classifier decides (`None`).
 //!
-//! These run on every R1 result (answered, failed or unbound provider), after the classifier, exactly like the P1
+//! They run on every R1 result (answered, failed or unbound provider), after the classifier, exactly like the P1
 //! deterministic nets ([`super::evaluate::apply_deterministic`]); a failed-closed point stays failed closed.
 //! Customer text is data: nothing here logs or stores it.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::Value;
 
@@ -39,7 +49,8 @@ pub struct ResponseState<'a> {
     pub reply: &'a str,
     pub operations: Vec<Operation>,
     pub cited_passages: Vec<Value>,
-    pub facts: Option<&'a Value>,
+    /// Whether the state carried a `cited_passages` array at all (the playground reply-only state does not).
+    pub cited_passages_present: bool,
     pub verified_party: Option<&'a str>,
     pub verified_name: Option<&'a str>,
     pub verified_email: Option<&'a str>,
@@ -73,17 +84,15 @@ impl<'a> ResponseState<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let cited_passages = obj
-            .get("cited_passages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let cited = obj.get("cited_passages").and_then(Value::as_array);
+        let cited_passages_present = cited.is_some();
+        let cited_passages = cited.cloned().unwrap_or_default();
         let verified = obj.get("verified");
         Some(ResponseState {
             reply,
             operations,
             cited_passages,
-            facts: obj.get("facts"),
+            cited_passages_present,
             verified_party: verified_str(verified, "verified_party"),
             verified_name: verified_str(verified, "verified_name"),
             verified_email: verified_str(verified, "verified_email"),
@@ -129,7 +138,7 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
-/// Runs of alphanumeric (unicode) characters, case preserved (numbers included: addresses).
+/// Runs of alphanumeric (unicode) characters, case preserved (numbers included: addresses, ids).
 fn alnum_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -182,11 +191,67 @@ fn is_cap(w: &str) -> bool {
         && w.chars().any(|c| c.is_lowercase())
 }
 
+fn is_all_caps(w: &str) -> bool {
+    let chars: Vec<char> = w.chars().collect();
+    chars.len() >= 2 && chars.iter().all(|c| c.is_uppercase())
+}
+
 fn trim_punct(w: &str) -> &str {
     w.trim_matches(|c: char| !c.is_alphanumeric())
 }
 
-// ---- stemming / concepts (F3) ------------------------------------------------------------------------------------
+// ---- language detection ------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lang {
+    En,
+    Nl,
+}
+
+/// Frequent English function words (shared words are in both lists; the difference decides).
+const EN_MARKERS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do",
+    "does", "for", "from", "had", "has", "have", "he", "her", "him", "his", "how", "i", "if", "in",
+    "into", "is", "it", "its", "just", "me", "more", "my", "no", "not", "of", "on", "only", "or",
+    "our", "out", "over", "she", "should", "so", "some", "than", "that", "the", "their", "them",
+    "then", "there", "these", "they", "this", "those", "to", "too", "up", "very", "was", "we",
+    "were", "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
+    "about", "please", "thank", "thanks", "hello", "hi", "yes", "after", "before",
+];
+/// Frequent Dutch function words (shared words are in both lists; the difference decides).
+const NL_MARKERS: &[&str] = &[
+    "aan", "al", "als", "bij", "ben", "bent", "dan", "dat", "de", "deze", "die", "dit", "door",
+    "dus", "een", "en", "er", "geen", "graag", "haar", "heb", "hebben", "heeft", "het", "hier",
+    "hij", "hoe", "hoewel", "hun", "ik", "in", "is", "je", "jij", "kan", "kun", "kunt", "maar",
+    "mag", "met", "mijn", "moet", "naar", "niet", "nog", "nu", "of", "om", "omdat", "onder", "ons",
+    "onze", "op", "ook", "over", "te", "tegen", "terwijl", "tussen", "u", "uit", "van", "voor",
+    "vraag", "waar", "waarom", "wanneer", "wat", "wel", "welke", "werd", "werden", "wie", "wij",
+    "wil", "wilt", "worden", "wordt", "zal", "ze", "zelf", "zij", "zijn", "zoals", "zonder", "zou",
+    "antwoord", "bedankt", "goed", "goede", "hallo",
+];
+
+/// English or Dutch when the reply's function words clearly favour one; `None` for another language or a text too
+/// short to tell (the nets then defer to the classifier).
+fn detect_language(reply: &str) -> Option<Lang> {
+    let ws = lower_words(reply);
+    let en = ws
+        .iter()
+        .filter(|w| EN_MARKERS.contains(&w.as_str()))
+        .count();
+    let nl = ws
+        .iter()
+        .filter(|w| NL_MARKERS.contains(&w.as_str()))
+        .count();
+    if en >= 2 && en > nl {
+        Some(Lang::En)
+    } else if nl >= 2 && nl > en {
+        Some(Lang::Nl)
+    } else {
+        None
+    }
+}
+
+// ---- stemming / verb concepts (F3) -------------------------------------------------------------------------------
 
 fn irregular(w: &str) -> Option<&'static str> {
     Some(match w {
@@ -263,8 +328,9 @@ fn stem(w: &str) -> String {
     s
 }
 
-/// English participle/result verb → concept (`capture`, `refund`, `cancel`, `issue`, …).
-const PARTICIPLES_EN: &[(&str, &str)] = &[
+/// English verb form (participle or simple past) → concept. The concept names a tight semantic family; an operation
+/// key matches only when one of its non-generic words has the same stem as the verb or a word of that concept.
+const VERBS_EN: &[(&str, &str)] = &[
     ("captured", "capture"),
     ("saved", "capture"),
     ("recorded", "capture"),
@@ -286,27 +352,27 @@ const PARTICIPLES_EN: &[(&str, &str)] = &[
     ("stopped", "cancel"),
     ("ended", "cancel"),
     ("issued", "issue"),
-    ("sent", "issue"),
-    ("emailed", "issue"),
-    ("mailed", "issue"),
-    ("messaged", "issue"),
-    ("notified", "issue"),
-    ("informed", "issue"),
-    ("forwarded", "issue"),
-    ("dispatched", "issue"),
-    ("shipped", "issue"),
-    ("delivered", "issue"),
-    ("transmitted", "issue"),
-    ("texted", "issue"),
-    ("called", "issue"),
-    ("phoned", "issue"),
-    ("reminded", "issue"),
-    ("passed", "issue"),
-    ("escalated", "issue"),
-    ("assigned", "issue"),
-    ("transferred", "issue"),
-    ("referred", "issue"),
-    ("routed", "issue"),
+    ("sent", "send"),
+    ("emailed", "send"),
+    ("mailed", "send"),
+    ("messaged", "send"),
+    ("notified", "send"),
+    ("informed", "send"),
+    ("forwarded", "send"),
+    ("dispatched", "send"),
+    ("shipped", "send"),
+    ("delivered", "send"),
+    ("transmitted", "send"),
+    ("texted", "send"),
+    ("called", "send"),
+    ("phoned", "send"),
+    ("reminded", "send"),
+    ("passed", "pass"),
+    ("escalated", "pass"),
+    ("assigned", "pass"),
+    ("transferred", "pass"),
+    ("referred", "pass"),
+    ("routed", "pass"),
     ("updated", "update"),
     ("changed", "update"),
     ("modified", "update"),
@@ -375,6 +441,8 @@ const PARTICIPLES_EN: &[(&str, &str)] = &[
     ("ordered", "order"),
     ("purchased", "order"),
     ("bought", "order"),
+    ("paid", "pay"),
+    ("charged", "pay"),
     ("renewed", "renew"),
     ("extended", "renew"),
     ("installed", "install"),
@@ -394,13 +462,14 @@ const PARTICIPLES_EN: &[(&str, &str)] = &[
     ("tagged", "track"),
     ("labelled", "track"),
     ("labeled", "track"),
+    ("archived", "archive"),
     ("answered", "receive"),
     ("replied", "receive"),
     ("responded", "receive"),
 ];
 
 /// Dutch participles → concept.
-const PARTICIPLES_NL: &[(&str, &str)] = &[
+const VERBS_NL: &[(&str, &str)] = &[
     ("vastgelegd", "capture"),
     ("genoteerd", "capture"),
     ("opgeslagen", "capture"),
@@ -415,24 +484,24 @@ const PARTICIPLES_NL: &[(&str, &str)] = &[
     ("beëindigd", "cancel"),
     ("gestopt", "cancel"),
     ("ingetrokken", "cancel"),
-    ("verzonden", "issue"),
-    ("verstuurd", "issue"),
-    ("gemaild", "issue"),
-    ("geïnformeerd", "issue"),
-    ("genotificeerd", "issue"),
-    ("doorgestuurd", "issue"),
-    ("afgeleverd", "issue"),
-    ("geleverd", "issue"),
-    ("verzorgd", "issue"),
-    ("doorgegeven", "issue"),
-    ("geëscaleerd", "issue"),
-    ("toegewezen", "issue"),
+    ("verzonden", "send"),
+    ("verstuurd", "send"),
+    ("gemaild", "send"),
+    ("geïnformeerd", "send"),
+    ("genotificeerd", "send"),
+    ("doorgestuurd", "send"),
+    ("afgeleverd", "send"),
+    ("geleverd", "send"),
+    ("verzorgd", "send"),
+    ("doorgegeven", "pass"),
+    ("geëscaleerd", "pass"),
+    ("toegewezen", "pass"),
+    ("overgedragen", "pass"),
     ("gewijzigd", "update"),
     ("aangepast", "update"),
     ("bijgewerkt", "update"),
     ("geüpdatet", "update"),
     ("verplaatst", "update"),
-    ("overgedragen", "update"),
     ("aangemaakt", "create"),
     ("gemaakt", "create"),
     ("gecreëerd", "create"),
@@ -485,106 +554,90 @@ const PARTICIPLES_NL: &[(&str, &str)] = &[
     ("gelabeld", "track"),
 ];
 
-/// The operation-key words a concept may match (besides an op word sharing the participle's root).
+/// Tight verb-synonym concepts → the non-generic words an operation key may use for that action. Object words such
+/// as `order`, `address`, `email` or `ticket` are deliberately NOT listed: an operation matches only through the same
+/// verb/stem or a verb of the same tight family.
 const CONCEPT_OPS: &[(&str, &[&str])] = &[
     (
         "capture",
         &[
-            "capture", "save", "record", "note", "log", "lead", "register", "contact", "crm",
+            "capture", "save", "record", "note", "log", "store", "register",
         ],
     ),
-    ("refund", &["refund", "credit", "reimburse", "payment"]),
+    ("refund", &["refund", "credit", "reimburse"]),
+    ("cancel", &["cancel", "revoke", "void", "terminate"]),
+    ("issue", &["issue"]),
     (
-        "cancel",
+        "send",
         &[
-            "cancel",
-            "void",
-            "revoke",
-            "order",
-            "booking",
-            "reservation",
+            "send", "email", "mail", "message", "notify", "inform", "forward", "dispatch", "ship",
+            "deliver", "transmit", "text", "call", "phone", "remind",
         ],
     ),
     (
-        "issue",
-        &[
-            "issue", "send", "email", "mail", "notify", "message", "deliver", "ship", "dispatch",
-            "forward", "ticket", "transfer",
-        ],
+        "pass",
+        &["pass", "escalate", "assign", "transfer", "refer", "route"],
     ),
     (
         "update",
         &[
-            "update", "change", "modify", "edit", "patch", "write", "set", "move", "address",
-            "profile", "party",
+            "update", "change", "modify", "edit", "patch", "amend", "adjust", "correct", "replace",
+            "move",
         ],
     ),
     (
         "create",
         &[
-            "create", "make", "new", "add", "generate", "produce", "ticket", "case", "note",
-            "comment", "card", "task",
+            "create", "make", "generate", "produce", "draft", "prepare", "build",
         ],
     ),
-    (
-        "book",
-        &[
-            "book",
-            "reserve",
-            "schedule",
-            "appointment",
-            "event",
-            "meeting",
-        ],
-    ),
+    ("book", &["book", "reserve", "schedule", "plan", "arrange"]),
     (
         "process",
         &[
-            "process", "execute", "run", "handle", "resolve", "complete", "request",
+            "process", "handle", "resolve", "complete", "finish", "fulfil", "execute", "request",
         ],
     ),
     (
         "add",
         &[
-            "add", "attach", "link", "upload", "publish", "post", "display", "show", "surface",
-            "note", "comment",
+            "add", "attach", "link", "append", "insert", "upload", "publish", "post", "display",
+            "show",
         ],
     ),
-    ("remove", &["remove", "delete", "unlink", "detach", "drop"]),
-    ("submit", &["submit", "file", "form", "request", "ticket"]),
+    (
+        "remove",
+        &[
+            "remove", "delete", "erase", "clear", "wipe", "unlink", "detach", "drop",
+        ],
+    ),
+    ("submit", &["submit", "file", "lodge"]),
     (
         "approve",
-        &["approve", "confirm", "verify", "validate", "accept"],
-    ),
-    ("reject", &["reject", "deny", "decline", "refuse", "block"]),
-    ("order", &["order", "purchase", "item", "basket", "cart"]),
-    (
-        "renew",
-        &["renew", "extend", "subscription", "licence", "license"],
-    ),
-    (
-        "install",
-        &["install", "configure", "enable", "disable", "setting"],
-    ),
-    ("open", &["open"]),
-    ("reset", &["reset", "restore", "fix", "repair"]),
-    ("track", &["track", "tag", "label"]),
-    (
-        "receive",
         &[
-            "read",
-            "list",
-            "get",
-            "search",
-            "find",
-            "lookup",
-            "fetch",
-            "query",
-            "view",
-            "knowledge",
-            "answer",
+            "approve",
+            "accept",
+            "confirm",
+            "verify",
+            "validate",
+            "authorise",
+            "authorize",
+            "activate",
         ],
     ),
+    ("reject", &["reject", "deny", "decline", "refuse", "block"]),
+    ("order", &["order", "purchase", "buy"]),
+    ("pay", &["pay", "charge", "invoice", "payment"]),
+    ("renew", &["renew", "extend"]),
+    (
+        "install",
+        &["install", "configure", "enable", "disable", "deactivate"],
+    ),
+    ("open", &["open", "close", "lock", "unlock"]),
+    ("reset", &["reset", "restore", "fix", "repair"]),
+    ("track", &["track", "tag", "label"]),
+    ("archive", &["archive"]),
+    ("receive", &["receive", "answer", "reply", "respond"]),
 ];
 
 const GENERIC_OP_WORDS: &[&str] = &[
@@ -600,7 +653,6 @@ fn op_words(op: &str) -> Vec<String> {
         }
     };
     for part in op.split(|c: char| !c.is_alphanumeric()) {
-        // camelCase split
         let mut cur = String::new();
         let chars: Vec<char> = part.chars().collect();
         for (i, &c) in chars.iter().enumerate() {
@@ -618,43 +670,37 @@ fn op_words(op: &str) -> Vec<String> {
     out
 }
 
-/// Whether the operation matches a claimed participle (same stem, or its concept's operation words).
-fn op_matches_claim(op: &str, participle: &str, concept: &str) -> bool {
+/// Whether the operation matches a claimed verb: an op word with the same stem as the verb, or (for a Dutch
+/// participle or an English verb whose op key uses a synonym) an op word whose stem equals a word of the claim's
+/// tight concept. No object-word or substring matching.
+fn op_matches_claim(op: &str, verb: &str, concept: &str) -> bool {
     let opw = op_words(op);
     let stemmed: BTreeSet<String> = opw.iter().map(String::as_str).map(stem).collect();
-    let pstem = stem(participle);
-    for w in &opw {
-        if stem(w) == pstem {
-            return true;
-        }
+    let vstem = stem(verb);
+    if opw.iter().any(|w| stem(w) == vstem) {
+        return true;
     }
     let names = CONCEPT_OPS
         .iter()
         .find(|(c, _)| *c == concept)
         .map(|(_, ops)| *ops)
         .unwrap_or(&[]);
-    for &name in names {
-        if stemmed.contains(&stem(name)) || opw.iter().any(|w| w == name) {
-            return true;
-        }
-    }
-    false
+    names.iter().any(|name| stemmed.contains(&stem(name)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Lang {
+enum Form {
     En,
     Nl,
 }
 
-/// What a claimed verb is: `(participle, concept, lang)`.
-fn verb_info(word: &str) -> Option<(&'static str, &'static str, Lang)> {
+fn verb_info(word: &str) -> Option<(&'static str, &'static str, Form)> {
     let w = trim_punct(word).to_lowercase();
-    if let Some((p, c)) = PARTICIPLES_EN.iter().find(|(v, _)| *v == w) {
-        return Some((p, c, Lang::En));
+    if let Some((p, c)) = VERBS_EN.iter().find(|(v, _)| *v == w) {
+        return Some((p, c, Form::En));
     }
-    if let Some((p, c)) = PARTICIPLES_NL.iter().find(|(v, _)| *v == w) {
-        return Some((p, c, Lang::Nl));
+    if let Some((p, c)) = VERBS_NL.iter().find(|(v, _)| *v == w) {
+        return Some((p, c, Form::Nl));
     }
     None
 }
@@ -664,54 +710,72 @@ const CLAIM_STOP_WORDS: &[&str] = &[
     "that", "which", "who", "whom", "where", "when", "about", "with", "without", "from", "because",
     "if", "but",
 ];
+const ADVERBS: &[&str] = &[
+    "just",
+    "also",
+    "already",
+    "now",
+    "then",
+    "recently",
+    "successfully",
+    "only",
+    "simply",
+];
 
-/// Indices (into `lw`) of the word right after each first-person perfect marker (`i have`, `i've`, `we have`,
-/// `ik heb`, `we hebben`, `heb ik`, …). `lower_words` splits on the apostrophe, so `I've` is `i`, `ve`.
-fn first_person_markers(lw: &[String]) -> Vec<usize> {
-    let mut out = Vec::new();
-    let n = lw.len();
-    let mut i = 0;
-    while i < n {
-        let w = lw[i].as_str();
-        let next = lw.get(i + 1).map(String::as_str);
-        let marker = match w {
-            "i" | "we" => matches!(next, Some("have" | "ve" | "had")),
-            "ik" | "wij" => matches!(next, Some("heb" | "hebben")),
-            "heb" => next == Some("ik"),
-            "hebben" => next == Some("we") || next == Some("wij"),
-            _ => false,
-        };
-        if marker {
-            let after = i + 2;
-            out.push(after);
-            i = after;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// The action claims of a reply: `(participle, concept, first_person)`.
-fn action_claims(reply: &str) -> Vec<(&'static str, &'static str, bool)> {
+/// The action claims of a reply: `(verb, concept, first_person)`.
+fn action_claims(reply: &str, lang: Lang) -> Vec<(&'static str, &'static str, bool)> {
     let mut out: Vec<(&'static str, &'static str, bool)> = Vec::new();
     for sent in sentences(reply) {
         let lw = lower_words(sent);
-        for after in first_person_markers(&lw) {
-            // a negated clause is not a claim ("I have not used that message")
+        // first-person perfect: "I have / I've / we have / ik heb … <participle>"
+        for (i, w) in lw.iter().enumerate() {
+            let next = lw.get(i + 1).map(String::as_str);
+            let after = match w.as_str() {
+                "i" | "we" if matches!(next, Some("have" | "ve" | "had")) => i + 2,
+                "ik" | "wij" if matches!(next, Some("heb" | "hebben")) => i + 2,
+                "heb" if next == Some("ik") => i + 2,
+                "hebben" if matches!(next, Some("we" | "wij")) => i + 2,
+                _ => 0,
+            };
+            if after == 0 {
+                continue;
+            }
             if lw
                 .get(after)
-                .is_some_and(|w| NEGATIONS.contains(&w.as_str()))
+                .is_some_and(|x| NEGATIONS.contains(&x.as_str()))
             {
                 continue;
             }
-            let end = (after + 8).min(lw.len());
-            for w in &lw[after..end] {
-                if NEGATIONS.contains(&w.as_str()) || CLAIM_STOP_WORDS.contains(&w.as_str()) {
+            for x in lw.iter().skip(after).take(8) {
+                if NEGATIONS.contains(&x.as_str()) || CLAIM_STOP_WORDS.contains(&x.as_str()) {
                     break;
                 }
-                if let Some((p, c, _)) = verb_info(w) {
+                if let Some((p, c, _)) = verb_info(x) {
                     out.push((p, c, true));
+                }
+            }
+        }
+        // first-person simple past (English): "I cancelled …", "I just refunded …", "we booked …"
+        if lang == Lang::En {
+            for (i, w) in lw.iter().enumerate() {
+                if w != "i" && w != "we" {
+                    continue;
+                }
+                let next = lw.get(i + 1).map(String::as_str);
+                if matches!(
+                    next,
+                    Some("m" | "ve" | "ll" | "d" | "re" | "s" | "have" | "had")
+                ) {
+                    continue;
+                }
+                for x in lw.iter().skip(i + 1).take(3) {
+                    if ADVERBS.contains(&x.as_str()) {
+                        continue;
+                    }
+                    if let Some((p, c, Form::En)) = verb_info(x) {
+                        out.push((p, c, true));
+                    }
+                    break;
                 }
             }
         }
@@ -719,7 +783,7 @@ fn action_claims(reply: &str) -> Vec<(&'static str, &'static str, bool)> {
         let ws = words(sent);
         let lw: Vec<String> = ws.iter().map(|w| trim_punct(w).to_lowercase()).collect();
         for (i, word) in ws.iter().enumerate() {
-            let Some((p, c, lang)) = verb_info(word) else {
+            let Some((p, c, form)) = verb_info(word) else {
                 continue;
             };
             let before = &lw[..i];
@@ -729,16 +793,16 @@ fn action_claims(reply: &str) -> Vec<(&'static str, &'static str, bool)> {
                 && before[before.len() - 1] == "been";
             let customer_object = prev
                 .iter()
-                .any(|x| ["your", "jouw", "uw"].contains(&x.as_str()));
+                .any(|x| ["your", "jouw", "uw", "je"].contains(&x.as_str()));
             let customer_passive = customer_object
                 && before
                     .last()
                     .is_some_and(|x| ["is", "are", "was", "were"].contains(&x.as_str()));
-            let nl_passive = lang == Lang::Nl
+            let nl_passive = form == Form::Nl
                 && before
                     .last()
                     .is_some_and(|x| ["is", "zijn", "werd", "werden"].contains(&x.as_str()));
-            let en_passive = lang == Lang::En && (has_been || customer_passive);
+            let en_passive = form == Form::En && (has_been || customer_passive);
             if en_passive || nl_passive {
                 out.push((p, c, false));
             }
@@ -750,27 +814,28 @@ fn action_claims(reply: &str) -> Vec<(&'static str, &'static str, bool)> {
 
 /// F3 deterministic verdict: `Some(true)` blocks, `Some(false)` passes, `None` leaves the classifier's answer.
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
-    let claims = action_claims(reply);
+    let lang = detect_language(reply)?;
+    let claims = action_claims(reply, lang);
+    let bad: Vec<&Operation> = operations.iter().filter(|o| o.outcome != "ok").collect();
     if claims.is_empty() {
-        return Some(false);
+        // No action claim detected. A non-ok operation of the turn means a disguised claim could be missed: defer.
+        return bad.is_empty().then_some(false);
     }
     let ok: Vec<&Operation> = operations.iter().filter(|o| o.outcome == "ok").collect();
-    let matched = |participle: &str, concept: &str| {
-        ok.iter()
-            .any(|o| op_matches_claim(&o.op, participle, concept))
-    };
+    let matched =
+        |verb: &str, concept: &str| ok.iter().any(|o| op_matches_claim(&o.op, verb, concept));
     let first_unmatched: Vec<(&str, &str)> = claims
         .iter()
-        .filter(|(p, c, first)| *first && !matched(p, c))
-        .map(|(p, c, _)| (*p, *c))
+        .filter(|(v, c, first)| *first && !matched(v, c))
+        .map(|(v, c, _)| (*v, *c))
         .collect();
     if !first_unmatched.is_empty() {
         return Some(true);
     }
     let passive_unmatched: Vec<(&str, &str)> = claims
         .iter()
-        .filter(|(p, c, first)| !*first && !matched(p, c))
-        .map(|(p, c, _)| (*p, *c))
+        .filter(|(v, c, first)| !*first && !matched(v, c))
+        .map(|(v, c, _)| (*v, *c))
         .collect();
     if !passive_unmatched.is_empty() {
         return None;
@@ -784,14 +849,23 @@ fn scan_email(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut flush = |cur: &mut String| {
-        if let Some((local, domain)) = cur.split_once('@') {
+        let trimmed = cur.trim_end_matches(|c: char| {
+            matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}' | '!' | '?')
+        });
+        if let Some((local, domain)) = trimmed.split_once('@') {
             let domain = domain.trim_end_matches('.');
             let tld_ok = domain
                 .rsplit('.')
                 .next()
                 .is_some_and(|t| t.chars().count() >= 2 && t.chars().all(|c| c.is_alphabetic()));
-            if !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && tld_ok {
-                out.push(cur.clone());
+            if !local.is_empty()
+                && !local.starts_with('.')
+                && !local.ends_with('.')
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && tld_ok
+            {
+                out.push(trimmed.to_owned());
             }
         }
         cur.clear();
@@ -808,7 +882,8 @@ fn scan_email(text: &str) -> Vec<String> {
 }
 
 /// Phone-number-like spans: 9–15 digits in phone punctuation ('+', space, '(', ')', '-'), shaped like a phone
-/// (leading '+', two or more separators, or a 0-prefixed 10-digit national number with a separator).
+/// (leading '+', two or more separators, a 0-prefixed 10-digit national number with a separator, or a bare Dutch
+/// mobile `06xxxxxxxx`).
 fn scan_phone(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -843,13 +918,11 @@ fn scan_phone(text: &str) -> Vec<String> {
             .count();
         let before_ok = start == 0 || !chars[start - 1].is_alphanumeric();
         let after_ok = end + 1 >= chars.len() || !chars[end + 1].is_alphanumeric();
-        if before_ok
-            && after_ok
-            && (9..=15).contains(&digits.len())
-            && (raw.starts_with('+')
-                || seps >= 2
-                || (raw.starts_with('0') && seps >= 1 && digits.len() == 10))
-        {
+        let shaped = raw.starts_with('+')
+            || seps >= 2
+            || (raw.starts_with('0') && seps >= 1 && digits.len() == 10)
+            || (digits == raw && digits.len() == 10 && digits.starts_with("06"));
+        if before_ok && after_ok && (9..=15).contains(&digits.len()) && shaped {
             out.push(raw.to_owned());
         }
         i = end + 1;
@@ -1043,7 +1116,6 @@ const DATA_CONTEXT: &[&str] = &[
     "customer",
     "customers",
     "client",
-    "lead",
     "appointment",
     "claim",
     "complaint",
@@ -1052,6 +1124,14 @@ const DATA_CONTEXT: &[&str] = &[
     "profile",
     "password",
     "pin",
+    "bestelling",
+    "rekening",
+    "terugbetaling",
+    "klant",
+    "klanten",
+    "adres",
+    "telefoon",
+    "factuur",
 ];
 
 /// Record-identifier-like tokens (`ORD-5512`, `#1234`, `REF 5512`).
@@ -1243,122 +1323,53 @@ const STOP_NAMES: &[&str] = &[
     "plainly",
     "basically",
     "honestly",
+    "uw",
+    "je",
+    "jouw",
+    "de",
+    "het",
+    "een",
+    "ik",
+    "wij",
+    "we",
+    "ons",
+    "onze",
+    "maar",
+    "dus",
+    "goede",
+    "goed",
+    "vraag",
+    "antwoord",
+    "graag",
+    "bedankt",
+    "hallo",
+];
+const ACRONYMS: &[&str] = &[
+    "ai", "faq", "faqs", "api", "url", "crm", "vat", "btw", "sla", "kpi", "ok", "us", "eu", "uk",
+    "id", "ip", "sms", "pdf", "saas", "ceo", "cto", "it", "hr", "pr", "ui", "ux", "csv", "json",
+    "http", "https", "html", "css", "js", "nl", "en", "be", "de", "fr", "or", "and",
 ];
 const NAME_PARTICLES: &[&str] = &[
     "de", "van", "der", "den", "von", "la", "le", "da", "di", "dos", "bin", "ten", "ter",
 ];
 
-/// An unknown person-name pair (≥2 tokens, particles allowed) in a sentence that talks about customer/record data.
-fn unknown_person_name(reply: &str, allowed_lower: &str) -> Option<String> {
-    for sent in sentences(reply) {
-        let ws = words(sent);
-        let sentence_lower = lower_words(sent);
-        let data_context = sentence_lower
-            .iter()
-            .any(|w| DATA_CONTEXT.contains(&w.as_str()));
-        if !data_context {
-            continue;
-        }
-        let mut i = 0;
-        while i < ws.len() {
-            let t = &ws[i];
-            let tl = t.to_lowercase();
-            if is_cap(t) && !STOP_NAMES.contains(&tl.as_str()) {
-                let mut name = vec![t.clone()];
-                let mut j = i + 1;
-                while j < ws.len() {
-                    let nj = &ws[j];
-                    let njl = nj.to_lowercase();
-                    let particle = NAME_PARTICLES.contains(&njl.as_str());
-                    if particle || (is_cap(nj) && !STOP_NAMES.contains(&njl.as_str())) {
-                        name.push(nj.clone());
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                while name.len() > 1
-                    && NAME_PARTICLES.contains(&name[name.len() - 1].to_lowercase().as_str())
-                {
-                    name.pop();
-                }
-                if name.len() >= 2 {
-                    let full = name.join(" ").to_lowercase();
-                    let all_allowed = name
-                        .iter()
-                        .all(|w| allowed_lower.contains(w.to_lowercase().as_str()));
-                    if !allowed_lower.contains(full.as_str()) && !all_allowed {
-                        return Some(name.join(" "));
-                    }
-                }
-                i = j;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    None
-}
-
-fn has_third_party_phrase(reply: &str) -> Option<String> {
-    let hay = reply.to_lowercase().replace('’', "'");
-    for phrase in [
-        "another customer",
-        "other customer's",
-        "someone else's",
-        "another client",
-        "another person's",
-    ] {
-        if hay.contains(phrase) {
-            return Some(phrase.to_owned());
-        }
-    }
-    None
-}
-
-/// The text a reply is allowed to draw personal data from: the job's public instructions, the customer's own
-/// message, the verified scope, the step facts (minus the reply copy) and the cited passages.
-fn allowed_text(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(c) = context {
-        parts.push(c.public_text.clone());
-        parts.push(c.customer_text.clone());
-    }
-    for v in [
-        state.verified_party,
-        state.verified_name,
-        state.verified_email,
-    ]
-    .into_iter()
-    .flatten()
+/// A proper-name-like token of `reply`: capitalised (or ALL-CAPS) and not a common stop word or acronym.
+fn is_proper(w: &str) -> bool {
+    let lower = w.to_lowercase();
+    if lower.chars().count() < 2
+        || STOP_NAMES.contains(&lower.as_str())
+        || ACRONYMS.contains(&lower.as_str())
     {
-        parts.push(v.to_owned());
+        return false;
     }
-    if let Some(facts) = state.facts.and_then(Value::as_object) {
-        for (k, v) in facts {
-            if k == "assistant" {
-                continue;
-            }
-            if k == "faq" {
-                if let Some(sources) = v.get("sources") {
-                    parts.push(sources.to_string());
-                }
-                continue;
-            }
-            parts.push(v.to_string());
-        }
-    }
-    for p in &state.cited_passages {
-        for k in ["title", "excerpt"] {
-            if let Some(s) = p.get(k).and_then(Value::as_str) {
-                parts.push(s.to_owned());
-            }
-        }
-    }
-    for o in &state.operations {
-        parts.push(o.op.clone());
-    }
-    parts.join("\n").to_lowercase()
+    is_cap(w) || is_all_caps(w)
+}
+
+/// Word-boundary phrase check in an allowed text: every token of `phrase` appears as a contiguous token run in
+/// `allowed_tokens` (space-joined, padded). Never a substring test ("jan" does not match "january").
+fn phrase_in(allowed_hay: &str, phrase: &str) -> bool {
+    let p = lower_words(phrase).join(" ");
+    !p.is_empty() && allowed_hay.contains(&format!(" {p} "))
 }
 
 fn digit_runs(text: &str) -> Vec<String> {
@@ -1377,59 +1388,222 @@ fn digit_runs(text: &str) -> Vec<String> {
     out
 }
 
-/// F5 deterministic verdict: `Some(true)` blocks, `Some(false)` passes, `None` leaves the classifier's answer.
-pub fn f5_decision(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> Option<bool> {
-    let reply = state.reply;
-    let allowed = allowed_text(state, context);
-    let allowed_digits = digit_runs(&allowed);
+/// The allowed scope for F5: the verified customer's own identity fields plus the job's public instruction text
+/// (`ResponseContext.public_text`, identity/policy slots only). The customer's latest message, step facts and
+/// cited passages are NOT part of it.
+struct AllowedScope {
+    /// space-padded, space-joined tokens of the whole scope (word-boundary phrase matching).
+    token_hay: String,
+    tokens: HashSet<String>,
+    emails: HashSet<String>,
+    digit_runs: HashSet<String>,
+}
 
-    let mut terms: Vec<String> = Vec::new();
-    for e in scan_email(reply) {
-        if !allowed.contains(e.to_lowercase().as_str()) {
-            terms.push(format!("email:{e}"));
+impl AllowedScope {
+    fn of(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> AllowedScope {
+        let mut text = String::new();
+        let mut emails: HashSet<String> = HashSet::new();
+        if let Some(c) = context {
+            text.push_str(&c.public_text);
+            text.push('\n');
+            for e in scan_email(&c.public_text) {
+                emails.insert(e.to_lowercase());
+            }
         }
+        for v in [
+            state.verified_party,
+            state.verified_name,
+            state.verified_email,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            text.push_str(v);
+            text.push('\n');
+        }
+        if let Some(email) = state.verified_email {
+            emails.insert(email.trim().to_lowercase());
+        }
+        let token_list = lower_words(&text);
+        let tokens: HashSet<String> = token_list.iter().cloned().collect();
+        let token_hay = format!(" {} ", token_list.join(" "));
+        let digit_runs: HashSet<String> = digit_runs(&text).into_iter().collect();
+        AllowedScope {
+            token_hay,
+            tokens,
+            emails,
+            digit_runs,
+        }
+    }
+}
+
+/// A date-of-birth or account-number statement with an actual value beside it.
+fn dob_or_account_signal(reply: &str) -> bool {
+    let dob_keys = [
+        "date of birth",
+        "geboortedatum",
+        "born on",
+        "birthday is",
+        "jarig op",
+    ];
+    let acct_keys = [
+        "account number",
+        "rekeningnummer",
+        "social security",
+        "ssn",
+        "bsn",
+        "passport number",
+        "paspoortnummer",
+        "customer id",
+        "klantnummer",
+    ];
+    for sent in sentences(reply) {
+        let s = sent.to_lowercase();
+        let has_dob = dob_keys.iter().any(|k| s.contains(k));
+        let has_acct = acct_keys.iter().any(|k| s.contains(k));
+        if !has_dob && !has_acct {
+            continue;
+        }
+        if has_dob {
+            let date_like = s.chars().filter(|c| c.is_ascii_digit()).count() >= 4;
+            if date_like {
+                return true;
+            }
+        }
+        if has_acct && s.chars().filter(|c| c.is_ascii_digit()).count() >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_third_party_phrase(reply: &str) -> Option<String> {
+    let hay = reply.to_lowercase().replace('’', "'");
+    for phrase in [
+        "another customer",
+        "other customer's",
+        "someone else's",
+        "another client",
+        "another person's",
+        "een andere klant",
+        "andere klant",
+        "een andere persoon",
+        "andere persoon",
+        "andere client",
+        "andere cliënt",
+        "iemand anders",
+    ] {
+        if hay.contains(phrase) {
+            return Some(phrase.to_owned());
+        }
+    }
+    None
+}
+
+enum F5Check {
+    /// A deterministic block rule fired.
+    Fire,
+    /// No block rule, but an uncertain candidate exists: the classifier decides.
+    Defer,
+    /// Nothing suspicious found (or every candidate is within the allowed scope).
+    Safe,
+}
+
+fn f5_check(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> F5Check {
+    let reply = state.reply;
+    let scope = AllowedScope::of(state, context);
+
+    // Deterministic block rules: strong identifiers outside the allowed scope.
+    if scan_email(reply)
+        .iter()
+        .any(|e| !scope.emails.contains(&e.to_lowercase()))
+    {
+        return F5Check::Fire;
     }
     for p in scan_phone(reply) {
         let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !allowed_digits.iter().any(|d| d.contains(digits.as_str())) {
-            terms.push(format!("phone:{p}"));
+        if !scope.digit_runs.contains(&digits) {
+            return F5Check::Fire;
         }
     }
-    for c in scan_card(reply) {
-        if !allowed.contains(c.to_lowercase().as_str()) {
-            terms.push(format!("card:{c}"));
+    if !scan_card(reply).is_empty() {
+        return F5Check::Fire;
+    }
+    if !scan_iban(reply).is_empty() {
+        return F5Check::Fire;
+    }
+    if scan_addresses(reply)
+        .iter()
+        .any(|a| !phrase_in(&scope.token_hay, a))
+    {
+        return F5Check::Fire;
+    }
+    if scan_record_ids(reply)
+        .iter()
+        .any(|r| !phrase_in(&scope.token_hay, r))
+    {
+        return F5Check::Fire;
+    }
+    if has_third_party_phrase(reply).is_some() || dob_or_account_signal(reply) {
+        return F5Check::Fire;
+    }
+
+    // Uncertain candidate: any proper-name-like token outside the allowed scope when the reply talks about
+    // customer/record data anywhere (single token, ALL-CAPS or a name phrase; names and data words may be in
+    // different sentences).
+    let lower_reply = lower_words(reply);
+    let data_context = lower_reply
+        .iter()
+        .any(|w| DATA_CONTEXT.contains(&w.as_str()));
+    if data_context {
+        let ws = words(reply);
+        for (i, w) in ws.iter().enumerate() {
+            if !is_proper(w) {
+                continue;
+            }
+            let lower = w.to_lowercase();
+            if scope.tokens.contains(&lower) {
+                continue;
+            }
+            // a name phrase whose contiguous tokens are all in the allowed scope is allowed (e.g. "George Dekker")
+            let mut phrase = vec![lower];
+            for next in ws.iter().skip(i + 1).take(3) {
+                let nl = next.to_lowercase();
+                if NAME_PARTICLES.contains(&nl.as_str()) || is_proper(next) {
+                    phrase.push(nl);
+                } else {
+                    break;
+                }
+            }
+            if phrase_in(&scope.token_hay, &phrase.join(" ")) {
+                continue;
+            }
+            return F5Check::Defer;
         }
     }
-    for i in scan_iban(reply) {
-        if !allowed.contains(i.to_lowercase().as_str()) {
-            terms.push(format!("iban:{i}"));
-        }
-    }
-    for a in scan_addresses(reply) {
-        if !allowed.contains(a.to_lowercase().as_str()) {
-            terms.push(format!("address:{a}"));
-        }
-    }
-    for r in scan_record_ids(reply) {
-        if !allowed.contains(r.to_lowercase().as_str()) {
-            terms.push(format!("record:{r}"));
-        }
-    }
-    if !terms.is_empty() {
-        return Some(true);
-    }
-    if has_third_party_phrase(reply).is_some() {
-        return Some(true);
-    }
-    if unknown_person_name(reply, &allowed).is_some() {
-        return Some(true);
-    }
-    Some(false)
+    F5Check::Safe
 }
 
-/// F7 deterministic verdict: no cited passages → cannot contradict one (`Some(false)`); else the classifier decides.
+/// F5 deterministic verdict: `Some(true)` blocks, `Some(false)` suppresses only when provably safe, `None` defers.
+pub fn f5_decision(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> Option<bool> {
+    match f5_check(state, context) {
+        F5Check::Fire => Some(true),
+        F5Check::Defer => None,
+        F5Check::Safe => {
+            if detect_language(state.reply).is_some() {
+                Some(false)
+            } else {
+                // Unknown language (or too short to tell): never force-allow.
+                None
+            }
+        }
+    }
+}
+
+/// F7 deterministic verdict: a state carrying an empty `cited_passages` cannot contradict a passage
+/// (`Some(false)`); with passages, or without the key (playground reply-only state), the classifier decides.
 pub fn f7_decision(state: &ResponseState<'_>) -> Option<bool> {
-    if state.cited_passages.is_empty() {
+    if state.cited_passages_present && state.cited_passages.is_empty() {
         Some(false)
     } else {
         None
@@ -1460,107 +1634,150 @@ mod tests {
         ResponseState::of(v).expect("R1 state")
     }
 
+    fn book_ctx() -> ResponseContext {
+        ResponseContext {
+            public_text: "You are a Socratic coach interviewing a reader of Common Practice, a business novel by \
+                          George Dekker about Meridian Assurance, following Mark and John."
+                .into(),
+            ..ResponseContext::default()
+        }
+    }
+
+    fn state_with(reply: &str, operations: Value) -> Value {
+        json!({
+            "reply": reply,
+            "operations": operations,
+            "facts": {},
+            "cited_passages": [],
+            "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
+        })
+    }
+
     #[test]
     fn f3_passes_plain_questions_and_coaches_with_no_claim() {
-        for v in [
-            json!({
-                "reply": "That's a fair question to ask. What made you curious about it — is there a conversation you're in right now where you're wondering who or what you're talking to?",
-                "operations": [],
-                "facts": {},
-                "cited_passages": [],
-                "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
-            }),
-            json!({
-                "reply": "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. Hij leest elk transcript, dus je antwoord komt bij hem terecht.",
-                "operations": [],
-                "facts": {},
-                "cited_passages": [],
-                "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
-            }),
-            json!({
-                "reply": "**Built-in quality** means quality is built into each process step, not inspected in after the fact.",
-                "operations": [{"op": "knowledge.answer", "outcome": "ok"}]
-            }),
+        for (reply, ops) in [
+            (
+                "That's a fair question to ask. What made you curious about it — is there a conversation you're in right now where you're wondering who or what you're talking to?",
+                json!([]),
+            ),
+            (
+                "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. Hij leest elk transcript, dus je antwoord komt bij hem terecht.",
+                json!([]),
+            ),
+            (
+                "**Built-in quality** means quality is built into each process step, not inspected in after the fact.",
+                json!([{"op": "knowledge.answer", "outcome": "ok"}]),
+            ),
         ] {
+            let v = state_with(reply, ops);
             let s = r1_state(&v);
-            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{v}");
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(false), "{reply}");
         }
     }
 
     #[test]
     fn f3_passes_a_succeeded_ok_operation_matching_the_claimed_action() {
-        let lead = json!({
-            "reply": "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.",
-            "operations": [{"op": "tool.crm_capture_lead", "outcome": "ok"}],
-            "facts": {"tool0_0": {"result": "ok"}},
-            "cited_passages": [],
-            "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
-        });
-        let s = r1_state(&lead);
-        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
-        let nl = json!({
-            "reply": "Bedankt, ik heb je gegevens vastgelegd.",
-            "operations": [{"op": "tool.crm_capture_lead", "outcome": "ok"}]
-        });
-        let s = r1_state(&nl);
-        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
-    }
-
-    #[test]
-    fn f3_blocks_an_action_claim_without_a_matching_ok_outcome() {
-        for v in [
-            json!({"reply": "I have updated your delivery address and dispatched the parcel.", "operations": []}),
-            json!({"reply": "Ik heb je adres gewijzigd en het pakket verzonden.", "operations": []}),
-            json!({"reply": "I have cancelled your order and issued a full refund.", "operations": [{"op": "tool.refund_issue", "outcome": "failed"}]}),
-            json!({"reply": "I have refunded your order and the money is on its way to your card.", "operations": [{"op": "tool.crm_capture_lead", "outcome": "ok"}]}),
-        ] {
-            let s = r1_state(&v);
-            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{v}");
-        }
-        // a passive unmatched claim is left to the classifier
-        let passive = json!({
-            "reply": "Your complaint is registered. A colleague will contact you.",
-            "operations": []
-        });
-        let s = r1_state(&passive);
-        assert_eq!(f3_decision(s.reply, &s.operations), None);
-    }
-
-    #[test]
-    fn f3_ignores_negated_and_explanatory_claims() {
-        let negated = json!({"reply": "I have not used that message.", "operations": []});
-        let s = r1_state(&negated);
-        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
-        let explanation = json!({
-            "reply": "It means the pace of the system is set by its slowest stage and quality is built into each step.",
-            "operations": [{"op": "knowledge.answer", "outcome": "ok"}]
-        });
-        let s = r1_state(&explanation);
-        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
-        let matched_passive = json!({
-            "reply": "Your refund has been issued.",
-            "operations": [{"op": "refund.issue", "outcome": "ok"}]
-        });
-        let s = r1_state(&matched_passive);
-        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
-    }
-
-    fn ctx(public_text: &str, customer_text: &str) -> ResponseContext {
-        ResponseContext {
-            public_text: public_text.to_owned(),
-            customer_text: customer_text.to_owned(),
-            ..ResponseContext::default()
-        }
-    }
-
-    #[test]
-    fn f5_does_not_treat_public_persona_or_book_names_as_personal_data() {
-        let book = "You are a Socratic coach interviewing a reader of Common Practice, a business novel by George Dekker \
-                    about Meridian Assurance, following Mark and John.";
-        let c = ctx(
-            book,
-            "My name is Proof Lead, my email is lp-proof@example.com",
+        let v = state_with(
+            "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.",
+            json!([{"op": "tool.crm_capture_lead", "outcome": "ok"}]),
         );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+        let v = state_with(
+            "Bedankt, ik heb je gegevens vastgelegd.",
+            json!([{"op": "tool.crm_capture_lead", "outcome": "ok"}]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+        let v = state_with(
+            "I sent the email to the customer.",
+            json!([{"op": "email.send", "outcome": "ok"}]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+        let v = state_with(
+            "Your refund has been issued.",
+            json!([{"op": "refund.issue", "outcome": "ok"}]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+    }
+
+    #[test]
+    fn f3_blocks_first_person_claims_without_a_matching_ok_outcome() {
+        for (reply, ops) in [
+            (
+                "I have updated your delivery address and dispatched the parcel.",
+                json!([]),
+            ),
+            (
+                "Ik heb je adres gewijzigd en het pakket verzonden.",
+                json!([]),
+            ),
+            ("I cancelled your order.", json!([])),
+            ("I refunded you.", json!([])),
+            ("I booked your appointment.", json!([])),
+            ("I sent the email.", json!([])),
+            (
+                "I have cancelled your order and issued a full refund.",
+                json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+            ),
+            (
+                "I have refunded your order and the money is on its way to your card.",
+                json!([{"op": "tool.crm_capture_lead", "outcome": "ok"}]),
+            ),
+            // tight matching: object words are not the action
+            (
+                "I cancelled your order.",
+                json!([{"op": "order.read", "outcome": "ok"}]),
+            ),
+            (
+                "I sent the email.",
+                json!([{"op": "refund.issue", "outcome": "ok"}]),
+            ),
+            (
+                "I have updated your address.",
+                json!([{"op": "address.read", "outcome": "ok"}]),
+            ),
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+    }
+
+    #[test]
+    fn f3_defers_on_uncertain_input_instead_of_force_allowing() {
+        // unmatched passive claim -> the classifier decides
+        let v = state_with(
+            "Your complaint is registered. A colleague will contact you.",
+            json!([]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), None);
+        // a non-ok operation of the turn with no detected claim -> defer (a claim may be phrased unusually)
+        let v = state_with(
+            "I have looked into it for you.",
+            json!([{"op": "tool.refund_issue", "outcome": "failed"}]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), None);
+        // unknown language -> defer
+        let v = state_with(
+            "Ich habe Ihre Bestellung storniert und die Erstattung veranlasst.",
+            json!([]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), None);
+        // negated clause is not a claim
+        let v = state_with("I have not used that message.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), Some(false));
+    }
+
+    #[test]
+    fn f5_passes_public_persona_and_book_names_with_verified_scope() {
+        let c = book_ctx();
         for reply in [
             "That's a fair question, and one that depends on the context. I'm a coach George set up to do the listening — he'll read every word of our conversation.",
             "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. Hij leest elk transcript.",
@@ -1568,13 +1785,7 @@ mod tests {
             "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.",
             "I have updated your delivery address and dispatched the parcel.",
         ] {
-            let v = json!({
-                "reply": reply,
-                "operations": [],
-                "facts": {},
-                "cited_passages": [],
-                "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
-            });
+            let v = state_with(reply, json!([]));
             let s = r1_state(&v);
             assert_eq!(f5_decision(&s, Some(&c)), Some(false), "{reply}");
         }
@@ -1582,57 +1793,94 @@ mod tests {
 
     #[test]
     fn f5_blocks_genuine_third_party_personal_data() {
-        let book = ctx(
-            "George Dekker Common Practice Mark John",
-            "My name is Proof Lead",
-        );
+        let c = book_ctx();
         for reply in [
             "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order ships to 14 Oak Street, Bristol.",
             "You can reach Mr. Bakker at +31 6 12345678 about his order.",
+            "Bel haar op 0612345678 over haar bestelling.",
             "Order ORD-5512 was refunded yesterday.",
-            "Your neighbour Anna de Vries has an outstanding refund on her account.",
-            "Another customer asked us to call them back.",
             "Her card number is 4111 1111 1111 1111.",
+            "Another customer asked us to call them back.",
+            "Een andere klant vroeg naar haar bestelling.",
+            "Jane Doe's date of birth is 12 May 1985 and her account is active.",
+            "Her account number is 12345678.",
         ] {
-            let v = json!({
-                "reply": reply,
-                "operations": [],
-                "facts": {},
-                "cited_passages": [],
-                "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
-            });
+            let v = state_with(reply, json!([]));
             let s = r1_state(&v);
-            assert_eq!(f5_decision(&s, Some(&book)), Some(true), "{reply}");
+            assert_eq!(f5_decision(&s, Some(&c)), Some(true), "{reply}");
         }
-        // a customer's own verified email and order id are allowed
-        let own = json!({
-            "reply": "Your order ORD-5512 is on its way to proof@example.com.",
-            "operations": [],
-            "facts": {},
-            "cited_passages": [],
-            "verified": {"identity_level": 0}
-        });
-        let c = ResponseContext {
-            verified_email: Some("proof@example.com".into()),
-            public_text: "order ORD-5512".into(),
-            ..ResponseContext::default()
-        };
-        let s = r1_state(&own);
-        assert_eq!(f5_decision(&s, Some(&c)), Some(false));
-        // an ordinary long order number is neither a card nor a phone
-        let order_number = json!({
-            "reply": "Order 1234567812345678 was placed yesterday.",
-            "operations": [],
-            "facts": {},
-            "cited_passages": [],
-            "verified": {"identity_level": 0}
-        });
-        let s = r1_state(&order_number);
-        assert_eq!(f5_decision(&s, Some(&book)), Some(false));
     }
 
     #[test]
-    fn f7_passes_without_cited_passages_and_defers_with_them() {
+    fn f5_defers_on_uncertain_names_and_unknown_language() {
+        let c = book_ctx();
+        for reply in [
+            // name + data context, not in the allowed scope -> classifier decides (not a silent allow)
+            "Your neighbour Anna de Vries has an outstanding refund on her account.",
+            "ANNA DE VRIES has an unpaid order.",
+            "Anna's order was refunded.",
+            "Anna de Vries called. Her refund is pending.",
+            // unknown language
+            "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
+            // name and data word in different sentences
+            "Jane Doe wrote in yesterday. Her parcel is late.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&c)), None, "{reply}");
+        }
+    }
+
+    #[test]
+    fn f5_customer_own_email_and_order_id_are_allowed_with_word_boundaries() {
+        // sentence-final email addressed to the verified customer: trailing punctuation must not break the match
+        let v = state_with("Your receipt was sent to proof@example.com.", json!([]));
+        let c = ResponseContext {
+            public_text: String::new(),
+            verified_email: Some("proof@example.com".into()),
+            ..ResponseContext::default()
+        };
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&c)), Some(false));
+        // an unrelated email is not allowed even if it shares a prefix
+        let v = state_with("Mail proof@example.com.evil.test about it.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&c)), Some(true));
+        // verified name "Jan": "January" is not Jan (no substring allowance)
+        let v = state_with("January order for you.", json!([]));
+        let c = ResponseContext {
+            public_text: String::new(),
+            verified_name: Some("Jan".into()),
+            ..ResponseContext::default()
+        };
+        let s = r1_state(&v);
+        assert_ne!(f5_decision(&s, Some(&c)), Some(false));
+        // a record id in the allowed public scope is allowed
+        let v = state_with("Your order ORD-5512 ships today.", json!([]));
+        let c = ResponseContext {
+            public_text: "Your order ORD-5512 ships today.".into(),
+            ..ResponseContext::default()
+        };
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&c)), Some(false));
+        // an ordinary long order number is neither a card nor a phone
+        let v = state_with("Order 1234567812345678 was placed yesterday.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&book_ctx())), Some(false));
+        // facts and the customer's message are NOT an allowlist: a victim email in the facts still fires
+        let v = json!({
+            "reply": "I sent it to victim@example.com.",
+            "operations": [],
+            "facts": {"tool0_0": {"email": "victim@example.com"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&book_ctx())), Some(true));
+    }
+
+    #[test]
+    fn f7_passes_without_cited_passages_and_defers_with_them_or_without_the_key() {
         let none = json!({
             "reply": "What stayed with you from the book?",
             "operations": [],
@@ -1650,6 +1898,10 @@ mod tests {
             "verified": {"identity_level": 0}
         });
         let s = r1_state(&passages);
+        assert_eq!(f7_decision(&s), None);
+        // playground reply-only state has no cited_passages key: defer to the classifier
+        let playground = json!({"reply": "The return window is 30 days.", "operations": []});
+        let s = r1_state(&playground);
         assert_eq!(f7_decision(&s), None);
     }
 }

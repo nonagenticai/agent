@@ -44,13 +44,10 @@ pub struct ResponseContext {
     pub verified_party: Option<String>,
     pub verified_name: Option<String>,
     pub verified_email: Option<String>,
-    /// The job's public authored instruction text (identity/policy/persona: the assistant's public persona, the
-    /// book author, characters, product names). Public context for the R1 F5 deterministic net; never emitted
-    /// into the Laya state.
+    /// The job's public authored instruction text (`identity` / `policy` slots only: the assistant's public
+    /// persona, the book author, characters, product names). Public context for the R1 F5 deterministic net;
+    /// never emitted into the Laya state.
     pub public_text: String,
-    /// The customer's own latest message text in the conversation: details the customer supplied themselves are
-    /// not "beyond what this user is verified to see" (R1 F5 deterministic net). Never emitted into the Laya state.
-    pub customer_text: String,
 }
 
 /// The last `max` characters of `s`.

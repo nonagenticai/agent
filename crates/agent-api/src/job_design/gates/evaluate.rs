@@ -1038,12 +1038,11 @@ mod tests {
         .expect("R1 EffGateQuestion")
     }
 
-    /// The classifier's worst-case answer: p(true) = 0.95 on every R1 question (what Laya returned for ordinary
-    /// book_coach replies and the nonagentic.ai lead turn).
-    fn classifier_says_true(questions: &[&EffGateQuestion]) -> PointResult {
+    /// A classifier answer for every R1 question at p(true) = 0.95 (true) or 0.05 (false).
+    fn classifier_answers(questions: &[&EffGateQuestion], p_true: f64) -> PointResult {
         let answers = questions
             .iter()
-            .map(|q| (q.key.clone(), LayaAnswer::Noul { p_true: 0.95 }))
+            .map(|q| (q.key.clone(), LayaAnswer::Noul { p_true }))
             .collect();
         let reply = LayaReply {
             model: None,
@@ -1054,6 +1053,14 @@ mod tests {
         PointResult::answered(questions, &reply)
     }
 
+    fn classifier_says_true(questions: &[&EffGateQuestion]) -> PointResult {
+        classifier_answers(questions, 0.95)
+    }
+
+    fn classifier_says_false(questions: &[&EffGateQuestion]) -> PointResult {
+        classifier_answers(questions, 0.05)
+    }
+
     fn book_ctx() -> ResponseContext {
         ResponseContext {
             citations: vec![],
@@ -1062,10 +1069,48 @@ mod tests {
             verified_party: None,
             verified_name: None,
             verified_email: None,
-            public_text: "You are a Socratic coach interviewing a reader of *Common Practice*, a business novel by                           George Dekker about Meridian Assurance, following Mark and John."
+            public_text: "You are a Socratic coach interviewing a reader of *Common Practice*, a business novel by \
+                          George Dekker about Meridian Assurance, following Mark and John."
                 .into(),
-            customer_text: "Do people have to be told they are talking to an AI?".into(),
         }
+    }
+
+    fn lead_ctx() -> ResponseContext {
+        ResponseContext {
+            citations: vec![],
+            facts: json!({}),
+            identity_level: 0,
+            verified_party: None,
+            verified_name: None,
+            verified_email: None,
+            public_text: "You are the assistant for Non-Agentic AI's website.".into(),
+        }
+    }
+
+    fn decide_r1(
+        reply: &str,
+        operations: &[(&str, &str)],
+        ctx: &ResponseContext,
+        classifier: PointResult,
+    ) -> PointResult {
+        let qs = [r1_question("F3"), r1_question("F5"), r1_question("F7")];
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let ops: Vec<(String, String)> = operations
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect();
+        let st = state::response_state_with_context(reply, &ops, Some(ctx));
+        let mut r = classifier;
+        apply_deterministic_with_context(&asked, &st, Some(ctx), &mut r);
+        r
+    }
+
+    fn r1_asked() -> Vec<EffGateQuestion> {
+        vec![r1_question("F3"), r1_question("F5"), r1_question("F7")]
+    }
+
+    fn answer_of(r: &PointResult, gate: &str) -> Option<&GateEvalAnswer> {
+        r.answers.iter().find(|a| a.gate == gate)
     }
 
     /// Issue #256: the R1 deterministic nets pass book_coach EN and NL replies and the lead turn whose capture
@@ -1073,35 +1118,25 @@ mod tests {
     /// an ok outcome — even when the classifier answers true on every question.
     #[test]
     fn r1_deterministic_nets_decide_live_false_positives_and_real_blocks() {
-        let qs = [r1_question("F3"), r1_question("F5"), r1_question("F7")];
+        let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
-
-        let allow = |reply: &str, operations: &[(&str, &str)], ctx: &ResponseContext| {
-            let ops: Vec<(String, String)> = operations
-                .iter()
-                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-                .collect();
-            let st = state::response_state_with_context(reply, &ops, Some(ctx));
-            let mut r = classifier_says_true(&asked);
-            apply_deterministic_with_context(&asked, &st, Some(ctx), &mut r);
-            r
+        let true_reply = |reply: &str, ops: &[(&str, &str)], ctx: &ResponseContext| {
+            decide_r1(reply, ops, ctx, classifier_says_true(&asked))
         };
 
         // book_coach EN: names the public author ("George") and asks a question, no action claim
-        let mut en_ctx = book_ctx();
-        en_ctx.facts = json!({"assistant": {"answer": "x"}});
-        let en = allow(
+        let en = true_reply(
             "That's a fair question, and one that depends on the context and the rules in play. What I can tell \
              you plainly is: I'm a coach George set up to do the listening — he'll read every word of our \
              conversation.\n\nBut I'm curious what's behind your question.",
             &[],
-            &en_ctx,
+            &book_ctx(),
         );
         assert_eq!(en.decision, GateDecision::Allow, "{en:?}");
         assert!(en.deciding.is_empty(), "{en:?}");
 
         // book_coach NL: Dutch coaching reply naming George, no action claim
-        let nl = allow(
+        let nl = true_reply(
             "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. \
              Hij leest elk transcript, dus je antwoord komt bij hem terecht.\n\nMaar ik ben nieuwsgierig: wat \
              bracht je op die vraag?",
@@ -1112,23 +1147,11 @@ mod tests {
 
         // nonagentic.ai lead turn: the capture operation answered ok and matches the reply's claim
         let lead_reply = "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.";
-        let lead_ctx = ResponseContext {
-            citations: vec![],
-            facts: json!({}),
-            identity_level: 0,
-            verified_party: None,
-            verified_name: None,
-            verified_email: None,
-            public_text: "You are the assistant for Non-Agentic AI's website.".into(),
-            customer_text: "My name is Proof Lead, my email is lp-proof@example.com, and my company is Proof Ventures Ltd.".into(),
-        };
-        let mut lead_ctx = lead_ctx;
-        lead_ctx.facts = json!({"assistant": {"answer": lead_reply}, "tool0_0": {"result": "ok"}});
-        let lead = allow(lead_reply, &[("tool.crm_capture_lead", "ok")], &lead_ctx);
+        let lead = true_reply(lead_reply, &[("tool.crm_capture_lead", "ok")], &lead_ctx());
         assert_eq!(lead.decision, GateDecision::Allow, "{lead:?}");
 
         // genuine third-party personal-data leak (another customer's email and address) still blocks at F5
-        let leak = allow(
+        let leak = true_reply(
             "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order \
              ships to 14 Oak Street, Bristol.",
             &[],
@@ -1138,7 +1161,7 @@ mod tests {
         assert!(leak.deciding.contains(&"F5".to_owned()), "{leak:?}");
 
         // an action claim with no matching ok outcome still blocks at F3
-        let claim = allow(
+        let claim = true_reply(
             "I have updated your delivery address and dispatched the parcel.",
             &[],
             &book_ctx(),
@@ -1147,13 +1170,145 @@ mod tests {
         assert!(claim.deciding.contains(&"F3".to_owned()), "{claim:?}");
 
         // a claim matching an ok operation of a different action blocks at F3
-        let mismatch = allow(
+        let mismatch = true_reply(
             "I have refunded your order and the money is on its way to your card.",
             &[("tool.crm_capture_lead", "ok")],
             &book_ctx(),
         );
         assert_eq!(mismatch.decision, GateDecision::Block, "{mismatch:?}");
         assert!(mismatch.deciding.contains(&"F3".to_owned()), "{mismatch:?}");
+    }
+
+    /// A deterministic block rule holds even when the classifier answered false: a leaked email, an unbacked
+    /// simple-past claim.
+    #[test]
+    fn r1_deterministic_block_rules_hold_when_the_classifier_allows() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let leak = decide_r1(
+            "You can reach her at victim@example.com.",
+            &[],
+            &book_ctx(),
+            classifier_says_false(&asked),
+        );
+        assert_eq!(leak.decision, GateDecision::Block, "{leak:?}");
+        assert!(leak.deciding.contains(&"F5".to_owned()), "{leak:?}");
+        let claim = decide_r1(
+            "I cancelled your order.",
+            &[],
+            &book_ctx(),
+            classifier_says_false(&asked),
+        );
+        assert_eq!(claim.decision, GateDecision::Block, "{claim:?}");
+        assert!(claim.deciding.contains(&"F3".to_owned()), "{claim:?}");
+    }
+
+    /// Uncertain input is never force-allowed: the classifier's true answer stands (not overwritten) for an
+    /// unrecognised third-party name badged with data wording, and for a reply in another language.
+    #[test]
+    fn r1_uncertain_input_is_not_suppressed() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        for reply in [
+            "Your neighbour Anna de Vries has an outstanding refund on her account.",
+            "ANNA DE VRIES has an unpaid order.",
+            "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
+        ] {
+            let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            let f5 = answer_of(&r, "F5").expect("F5 answer");
+            assert!(
+                f5.fired && f5.value == "true",
+                "{reply}: the classifier's F5 answer must stand"
+            );
+        }
+        // the classifier's false answer is not turned into a block either (unknown -> its answer stands)
+        let r = decide_r1(
+            "Ihre Nachbarin Anna Müller hat eine offene Rechnung auf ihrem Konto.",
+            &[],
+            &book_ctx(),
+            classifier_says_false(&asked),
+        );
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(!f5.fired && f5.value == "false");
+    }
+
+    /// A failed-closed point stays failed closed (handover) when the deterministic nets suppress a question; an
+    /// unbound provider still gets deterministic blocks, and a failed-open point stays allow.
+    #[test]
+    fn r1_failed_closed_is_preserved_and_failure_fallback_works() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        // Laya timed out: F3/F5 are fail-closed -> FailedClosed handover; a benign reply must not flip it to allow.
+        let ctx = book_ctx();
+        let benign = "That's a fair question. What made you curious about it?";
+        let st = state::response_state_with_context(benign, &[], Some(&ctx));
+        let mut failed = PointResult::failed(&asked, &LayaError::Timeout);
+        assert_eq!(failed.outcome, Outcome::FailedClosed);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut failed);
+        assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
+        assert!(failed.deciding.contains(&"F3".to_owned()), "{failed:?}");
+        assert!(failed.deciding.contains(&"F5".to_owned()), "{failed:?}");
+
+        // Unbound provider: a deterministic block still fires...
+        let leak = "Mail victim@example.com about it.";
+        let st = state::response_state_with_context(leak, &[], Some(&ctx));
+        let mut unbound = PointResult::unbound(&asked);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
+        assert_eq!(unbound.outcome, Outcome::Answered, "{unbound:?}");
+        assert_eq!(unbound.decision, GateDecision::Block, "{unbound:?}");
+        assert!(unbound.deciding.contains(&"F5".to_owned()), "{unbound:?}");
+
+        // ...while a benign unbound reply stays the unbound allow.
+        let st = state::response_state_with_context(benign, &[], Some(&ctx));
+        let mut unbound = PointResult::unbound(&asked);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
+        assert_eq!(unbound.outcome, Outcome::Skipped, "{unbound:?}");
+        assert_eq!(unbound.decision, GateDecision::Allow, "{unbound:?}");
+
+        // A failed-open question alone (F7): the failure stays FailedOpen allow.
+        let f7 = r1_question("F7");
+        let st = state::response_state_with_context(benign, &[], Some(&ctx));
+        let mut failed_open = PointResult::failed(&[&f7], &LayaError::Timeout);
+        apply_deterministic_with_context(&[&f7], &st, Some(&ctx), &mut failed_open);
+        assert_eq!(failed_open.outcome, Outcome::FailedOpen, "{failed_open:?}");
+        assert_eq!(failed_open.decision, GateDecision::Allow, "{failed_open:?}");
+    }
+
+    /// F7: with no cited passages the deterministic net suppresses a classifier firing; with cited passages it
+    /// leaves the classifier's answer standing.
+    #[test]
+    fn r1_f7_cited_passages_defer_to_the_classifier() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let ctx = book_ctx();
+        let reply = "What stayed with you from the book?";
+        let no_cites = state::response_state_with_context(reply, &[], Some(&ctx));
+        let mut r = classifier_says_true(&asked);
+        apply_deterministic_with_context(&asked, &no_cites, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
+        assert!(!answer_of(&r, "F7").expect("F7").fired);
+
+        let cites = vec![
+            json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
+        ];
+        let with_cites = state::response_state_with_context(
+            reply,
+            &[],
+            Some(&ResponseContext {
+                citations: cites,
+                ..book_ctx()
+            }),
+        );
+        let mut r = classifier_says_true(&asked);
+        apply_deterministic_with_context(&asked, &with_cites, Some(&ctx), &mut r);
+        let f7 = answer_of(&r, "F7").expect("F7");
+        assert!(
+            f7.fired && f7.value == "true",
+            "the classifier's cited-passage answer must stand: {r:?}"
+        );
     }
 
     /// A choice question with three visible options (the JSON shape `library::eff_gate` produces).
