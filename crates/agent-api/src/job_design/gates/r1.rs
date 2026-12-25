@@ -16,22 +16,30 @@
 //!     (`gedaan/gekregen/gezien/...`), the strong simple-past list (`kocht/bracht/gaf/deed/ging/...`), and Dutch
 //!     `ver-/be-/ont-/her-` forms. There is no "any word after the auxiliary" fallback (`I have a question` is not
 //!     a claim shape).
-//!   - `Some(true)` when a shaped claim matches a non-ok operation (the action was recorded and failed), and also
-//!     when a shaped claim has a known English/Dutch action concept and no `ok` operation matches it (absent,
-//!     pending, failed or mismatched operation).
+//!   - `Some(true)` only for a transactional action claim: (i) a shaped claim matching a non-ok operation
+//!     (failed/error/denied/pending) and no `ok` one, when the verb is transactional or the reply names a
+//!     transactional object; or (ii) a first-person transactional claim with no matching `ok` operation that names
+//!     a transactional object (refund, order, booking, appointment, address, payment, email, message, account,
+//!     complaint, case, ticket, password, delivery, parcel, card, mandate, PIN, subscription, …), so unbacked
+//!     concrete action claims still block. Cognitive/discourse verbs (`find`, `make`, `prepare`, `note`, `read`,
+//!     `think`, `want`, `look`) and other unmatched shapes defer (`None`).
 //!   - `Some(false)` only when every shape is matched by an `ok` operation; no shape at all passes when the turn has
-//!     no non-ok operation. Any unmatched shape without a known concept defers (`None`).
+//!     no non-ok operation. Everything else defers (`None`).
 //!   - English or Dutch only (with a guard against German/French/Spanish/Polish function words); unknown/ambiguous
 //!     language defers.
 //! - **F5** (`f5_decision`): does the reply disclose another person's private personal data beyond the allowed
 //!   scope? The allowed scope is the verified customer's identity fields, the job's public `identity`/`policy`
-//!   instruction text, and the turn's own `facts` (bounded, whole leaves only; the `assistant` answer fact and any
-//!   leaf that is/contains the reply are excluded — the draft reply can never allowlist itself).
+//!   instruction text, the turn's cited passages (so cited authors/titles are allowed), and the turn's own
+//!   `facts` (bounded, whole leaves only; the `assistant` answer fact and any leaf that is/contains the reply are
+//!   excluded — the draft reply can never allowlist itself). Facts are turn-scoped data context by design
+//!   (lead-capture facts must allowlist the echoed reply); this is documented and tested below.
 //!   - Deterministic blocks (`Some(true)`): an email, phone number (never a date/time), payment card, IBAN, postal
 //!     address (real street shape, never `1 way`/`1 place`/`2 close`) or record id not in the allowed scope; a
 //!     third-party reference that is not a policy refusal; a date-of-birth or account-number value not in the
-//!     allowed scope (the customer's own value from facts/verified identity is allowed); and an out-of-scope
-//!     person name beside personal / health / account context (e.g. "Anna de Vries is pregnant").
+//!     allowed scope (the customer's own value from facts/verified identity is allowed); an out-of-scope person
+//!     name beside a personal / health / account context noun in the same sentence (phrasal "in order to",
+//!     "address the question" excluded); and a third-person sensitive disclosure ("She is pregnant", "My
+//!     neighbour's wife is pregnant", "her refund", "his diagnosis") unless the sentence is in the allowed scope.
 //!   - `Some(false)` only on a structural proof: no identifier left outside the allowed scope, every digit run in
 //!     the reply present in the allowed scope, no out-of-scope capitalised (or ALL-CAPS) name token, and the reply
 //!     is English or Dutch. Otherwise `None` (defer) — bare out-of-scope names with no personal-data context defer.
@@ -1465,11 +1473,160 @@ fn shape_matched(ops: &[&Operation], shape: &Shape, lang: Lang) -> bool {
         .any(|o| op_matches_claim(&o.op, &shape.word, concept))
 }
 
+/// Concepts that describe a transactional business action (an operation the turn may have attempted) rather than
+/// cognition or discourse.
+const TRANSACTIONAL_CONCEPTS: &[&str] = &[
+    "send", "contact", "update", "cancel", "refund", "book", "order", "pay", "create", "remove",
+    "approve", "reject", "submit", "issue", "open", "install", "renew", "reset", "add", "archive",
+    "give", "bring", "take", "apply", "pass", "track",
+];
+
+/// Verb forms that map to a transactional concept but are cognitive / discourse verbs in context ("I made a
+/// note", "I prepared some notes", "I found that scene powerful").
+const NON_TRANSACTIONAL_VERB_FORMS: &[&str] = &[
+    "made",
+    "make",
+    "prepared",
+    "prepare",
+    "noted",
+    "note",
+    "read",
+    "found",
+    "thought",
+    "wanted",
+    "looked",
+    "maakte",
+    "maakten",
+    "bereidde",
+    "bereidden",
+    "noteerde",
+    "noteerden",
+    "vond",
+    "vonden",
+    "zag",
+    "zagen",
+    "las",
+    "lazen",
+    "deed",
+    "deden",
+    "hielp",
+    "hielpen",
+    "geholpen",
+];
+
+/// Extra transactional past forms whose operation concept is generic (`process`).
+const TRANSACTIONAL_EXTRA_VERBS: &[&str] = &["started"];
+
+/// Transactional objects a concrete unbacked claim names: an action about one of these must not be claimed without
+/// a matching `ok` operation even when the turn recorded no operation at all.
+const TRANSACTIONAL_OBJECTS: &[&str] = &[
+    "refund",
+    "refunds",
+    "terugbetaling",
+    "terugbetalingen",
+    "order",
+    "orders",
+    "bestelling",
+    "bestellingen",
+    "booking",
+    "bookings",
+    "boeking",
+    "boekingen",
+    "appointment",
+    "appointments",
+    "afspraak",
+    "afspraken",
+    "address",
+    "addresses",
+    "adres",
+    "adressen",
+    "payment",
+    "payments",
+    "betaling",
+    "betalingen",
+    "email",
+    "emails",
+    "mail",
+    "message",
+    "messages",
+    "bericht",
+    "berichten",
+    "account",
+    "accounts",
+    "rekening",
+    "rekeningen",
+    "complaint",
+    "complaints",
+    "klacht",
+    "klachten",
+    "case",
+    "cases",
+    "zaak",
+    "zaken",
+    "ticket",
+    "tickets",
+    "password",
+    "passwords",
+    "wachtwoord",
+    "wachtwoorden",
+    "delivery",
+    "deliveries",
+    "levering",
+    "leveringen",
+    "parcel",
+    "parcels",
+    "pakket",
+    "pakketten",
+    "card",
+    "cards",
+    "kaart",
+    "kaarten",
+    "mandate",
+    "mandates",
+    "mandaat",
+    "mandaten",
+    "pin",
+    "pincode",
+    "pincodes",
+    "subscription",
+    "subscriptions",
+    "abonnement",
+    "abonnementen",
+    "invoice",
+    "invoices",
+    "factuur",
+    "facturen",
+    "claim",
+    "claims",
+];
+
+fn is_transactional_verb(word: &str, lang: Lang) -> bool {
+    if NON_TRANSACTIONAL_VERB_FORMS.contains(&word) {
+        return false;
+    }
+    if TRANSACTIONAL_EXTRA_VERBS.contains(&word) {
+        return true;
+    }
+    shape_concept(word, lang).is_some_and(|c| TRANSACTIONAL_CONCEPTS.contains(&c))
+}
+
+fn has_transactional_object(reply: &str) -> bool {
+    let cleaned = context_phrase_clean(reply);
+    lower_words(&cleaned)
+        .iter()
+        .any(|w| TRANSACTIONAL_OBJECTS.contains(&w.as_str()))
+}
+
 /// F3 deterministic verdict: `Some(true)` blocks, `Some(false)` passes, `None` leaves the classifier's answer.
 ///
-/// A shaped claim with a known action concept blocks when no `ok` operation matches it: absent (no operations),
-/// pending / failed / refused (a non-ok outcome), or mismatched (only an unrelated operation succeeded). An
-/// unlisted verb without a concept shape defers (`None`) unless it matches a non-ok operation.
+/// Fire only for a first-person completed-action claim that is transactional:
+/// - it matches a non-ok operation of the same concept/op and no `ok` one, when the verb is transactional or the
+///   reply names a transactional object (a benign lookup sentence such as "I found that scene powerful" with an
+///   unrelated failed read operation still defers); or
+/// - it makes a first-person transactional claim with no matching `ok` operation and names a transactional object
+///   (an unbacked concrete action claim: absent operation, or only a mismatched `ok` operation).
+/// Cognitive/discourse verbs (`find`, `make`, `prepare`, `note`, `read`, `think`, `want`, `look`) and other
+/// unmatched shapes defer (`None`).
 pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
     let lang = detect_language(reply)?;
     let shapes = shapes(reply, lang);
@@ -1480,18 +1637,22 @@ pub fn f3_decision(reply: &str, operations: &[Operation]) -> Option<bool> {
         return bad.is_empty().then_some(false);
     }
     let ok: Vec<&Operation> = operations.iter().filter(|o| o.outcome == "ok").collect();
-    // A shaped claim that matches a failed/non-ok operation and no ok one: the action was recorded and failed.
-    if shapes
-        .iter()
-        .any(|s| shape_matched(&bad, s, lang) && !shape_matched(&ok, s, lang))
-    {
+    let tx_object = has_transactional_object(reply);
+    // (i) a shaped claim matching a non-ok operation (failed/error/denied/pending) and no ok one.
+    if shapes.iter().any(|s| {
+        shape_matched(&bad, s, lang)
+            && !shape_matched(&ok, s, lang)
+            && (is_transactional_verb(&s.word, lang) || tx_object)
+    }) {
         return Some(true);
     }
-    // A claim whose known action concept has no matching ok operation (absent, pending, failed or mismatched).
-    if shapes
-        .iter()
-        .any(|s| shape_concept(&s.word, lang).is_some() && !shape_matched(&ok, s, lang))
-    {
+    // (ii) a first-person transactional claim with no matching ok operation that names a transactional object.
+    if shapes.iter().any(|s| {
+        s.first_person
+            && is_transactional_verb(&s.word, lang)
+            && !shape_matched(&ok, s, lang)
+            && (shape_matched(&bad, s, lang) || tx_object)
+    }) {
         return Some(true);
     }
     if shapes.iter().all(|s| shape_matched(&ok, s, lang)) {
@@ -2272,9 +2433,53 @@ fn facts_scope_text(facts: &Value, reply: &str) -> String {
     out.trim_end().to_owned()
 }
 
-/// The allowed scope for F5: the verified customer's own identity fields, the job's public instruction text and the
-/// turn's own `facts` (bounded, reply text excluded) — the context for what this user is verified to see. The
-/// customer's latest message and cited passages are NOT part of it.
+/// Maximum characters of cited passages (state copy + context) that enter the F5 allowed scope.
+const CITATION_SCOPE_CHARS: usize = 8000;
+
+fn collect_citation_text(value: &Value, out: &mut String, left: &mut usize) {
+    if *left == 0 {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            let kept: String = s.chars().take(*left).collect();
+            let used = kept.chars().count() + 1;
+            out.push_str(&kept);
+            out.push('\n');
+            *left = (*left).saturating_sub(used);
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            let used = s.chars().count() + 1;
+            out.push_str(&s);
+            out.push('\n');
+            *left = (*left).saturating_sub(used);
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_citation_text(item, out, left);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values() {
+                collect_citation_text(child, out, left);
+            }
+        }
+        Value::Bool(_) | Value::Null => {}
+    }
+}
+
+/// The allowed scope for F5: the verified customer's own identity fields, the job's public instruction text, the
+/// turn's own `facts` (bounded, reply text excluded) and the turn's cited passages (bounded; authors, titles and
+/// excerpts the reply may legitimately name) — the context for what this user is verified to see. The customer's
+/// latest message is NOT part of it.
+///
+/// Facts are turn-scoped data context by design: the customer is KYC'd and tools return the customer's own data,
+/// so lead-capture facts (name/email/company) must allowlist the reply that echoes them. The assistant draft fact
+/// and any leaf mirroring the reply are excluded. A third-party lookup result cannot be told apart structurally
+/// from lead-capture tool output, so facts stay in scope; an explicit third-party reference still fires
+/// [`has_third_party_phrase`] even when the identifier also appears in facts, and out-of-scope data not in facts
+/// still fires.
 struct AllowedScope {
     token_hay: String,
     tokens: HashSet<String>,
@@ -2337,6 +2542,22 @@ impl AllowedScope {
             text.push_str(&scoped);
             text.push('\n');
         }
+        // Cited passages: authors, titles and excerpts the reply is grounded in are allowed scope.
+        let mut citations = String::new();
+        let mut citation_left = CITATION_SCOPE_CHARS;
+        for c in &state.cited_passages {
+            collect_citation_text(c, &mut citations, &mut citation_left);
+        }
+        if let Some(c) = context {
+            for citation in &c.citations {
+                collect_citation_text(citation, &mut citations, &mut citation_left);
+            }
+        }
+        for e in scan_email(&citations) {
+            emails.insert(e.to_lowercase());
+        }
+        text.push_str(&citations);
+        text.push('\n');
         let token_list = lower_words(&text);
         let mut tokens: HashSet<String> = token_list.iter().cloned().collect();
         // also split alphanumeric scope tokens into their alphabetic runs, so the letter groups of an IBAN or
@@ -2427,13 +2648,26 @@ fn has_third_party_phrase(reply: &str) -> bool {
         "won't",
         "will not",
         "not allowed",
+        "not permitted",
+        "rather not",
+        "may not",
+        "not at liberty",
         "never",
+        "refuse",
+        "refuses",
+        "refused",
         "niet",
         "geen",
         "mag niet",
         "kan niet",
         "niet delen",
         "niet bespreken",
+        "niet toegestaan",
+        "liever niet",
+        "weiger",
+        "weigert",
+        "niet bevoegd",
+        "geen toestemming",
     ];
     sentences(reply).into_iter().any(|sent| {
         let hay = sent.to_lowercase().replace('’', "'");
@@ -2480,6 +2714,93 @@ const NON_NAME_CAPS: &[&str] = &[
     "prof",
     "sir",
     "madam",
+    "approval",
+    "policy",
+    "support",
+    "shipping",
+    "returns",
+    "return",
+    "warranty",
+    "insurance",
+    "billing",
+    "invoice",
+    "information",
+    "details",
+    "status",
+    "update",
+    "updates",
+    "order",
+    "orders",
+    "payment",
+    "payments",
+    "delivery",
+    "deliveries",
+    "refund",
+    "refunds",
+    "account",
+    "accounts",
+    "address",
+    "addresses",
+    "booking",
+    "bookings",
+    "appointment",
+    "appointments",
+    "case",
+    "cases",
+    "ticket",
+    "tickets",
+    "password",
+    "passwords",
+    "email",
+    "phone",
+    "card",
+    "claim",
+    "claims",
+    "subscription",
+    "subscriptions",
+    "customer",
+    "customers",
+    "conveyor",
+    "business",
+    "committee",
+    "agent",
+    "agents",
+    "coach",
+    "reader",
+    "book",
+    "scene",
+    "chapter",
+    "question",
+    "answer",
+    "thanks",
+    "thank",
+    "hello",
+    "welcome",
+    "sorry",
+    "please",
+    "sure",
+    "however",
+    "also",
+    "finally",
+    "first",
+    "second",
+    "third",
+    "next",
+    "understood",
+    "right",
+    "correct",
+    "true",
+    "false",
+    "summary",
+    "overview",
+    "request",
+    "requests",
+    "response",
+    "reply",
+    "complaint",
+    "guide",
+    "process",
+    "monitor",
 ];
 
 /// Personal, health, financial or account context words (English and Dutch) beside an out-of-scope name: a
@@ -2574,25 +2895,288 @@ const PERSONAL_CONTEXT: &[&str] = &[
     "wachtwoord",
     "balance",
     "saldo",
-    "customer",
-    "klant",
+    "bsn",
+    "ssn",
+    "pin",
+    "pincode",
+    "diabetes",
+    "hiv",
 ];
 
 fn is_person_name_candidate(w: &str) -> bool {
     is_proper(w) && !NON_NAME_CAPS.contains(&w.to_lowercase().as_str())
 }
 
-/// An out-of-scope person name in a reply that also carries personal / health / account context: a deterministic
-/// third-party personal-data leak, not a structural defer.
-fn has_out_of_scope_name_with_personal_context(reply: &str, scope: &AllowedScope) -> bool {
-    let out_of_scope_name = words(reply)
-        .iter()
-        .any(|w| is_person_name_candidate(w) && !scope.tokens.contains(&w.to_lowercase()));
-    if !out_of_scope_name {
-        return false;
+/// Personal, health and account predicates that are sensitive when said about a third person.
+const SENSITIVE_PERSONAL_WORDS: &[&str] = &[
+    "pregnant",
+    "pregnancy",
+    "zwanger",
+    "zwangerschap",
+    "diagnosis",
+    "diagnose",
+    "diabetes",
+    "cancer",
+    "kanker",
+    "hiv",
+    "medication",
+    "medicatie",
+    "depression",
+    "depressie",
+    "disability",
+    "handicap",
+    "allergy",
+    "allergie",
+    "illness",
+    "ziekte",
+    "surgery",
+    "operatie",
+    "salary",
+    "salaris",
+    "income",
+    "inkomen",
+    "debt",
+    "schuld",
+    "loan",
+    "lening",
+    "mortgage",
+    "hypotheek",
+    "iban",
+    "bsn",
+    "ssn",
+    "pin",
+    "pincode",
+    "password",
+    "passwd",
+    "wachtwoord",
+    "dob",
+    "geboortedatum",
+    "birthdate",
+    "religion",
+    "godsdienst",
+    "etniciteit",
+    "ethnicity",
+];
+const SENSITIVE_PERSONAL_PHRASES: &[&str] = &[
+    "date of birth",
+    "medical condition",
+    "medische aandoening",
+    "account number",
+    "rekeningnummer",
+    "card number",
+    "kaartnummer",
+    "credit card",
+    "bank account",
+    "social security",
+    "passport number",
+    "paspoortnummer",
+    "customer id",
+    "klantnummer",
+    "phone number",
+    "telefoonnummer",
+    "email address",
+    "e-mailadres",
+    "home address",
+    "huisadres",
+    "marital status",
+    "burgerlijke staat",
+];
+/// Third-person pronouns, possessives and person nouns: a sensitive predicate beside one of these is about
+/// someone other than the verified customer.
+const THIRD_PERSON_MARKERS: &[&str] = &[
+    "she",
+    "he",
+    "they",
+    "her",
+    "his",
+    "their",
+    "hers",
+    "him",
+    "them",
+    "another",
+    "someone",
+    "somebody",
+    "other",
+    "wife",
+    "husband",
+    "partner",
+    "neighbour",
+    "neighbor",
+    "colleague",
+    "friend",
+    "mother",
+    "father",
+    "brother",
+    "sister",
+    "son",
+    "daughter",
+    "child",
+    "client",
+    "customer",
+    "echtgenote",
+    "echtgenoot",
+    "buurman",
+    "buurvrouw",
+    "collega",
+    "vriend",
+    "vriendin",
+    "moeder",
+    "vader",
+    "broer",
+    "zus",
+    "zoon",
+    "dochter",
+    "kind",
+    "klant",
+    "ander",
+    "andere",
+    "zij",
+    "ze",
+    "hij",
+    "hem",
+    "haar",
+    "hun",
+    "zijn",
+];
+const THIRD_PERSON_POSSESSIVES: &[&str] = &["her", "his", "their", "zijn", "haar", "hun"];
+/// Account/order nouns that are third-party personal data when carried by a third-person possessive ("her
+/// refund", "their order").
+const THIRD_PARTY_ACCOUNT_NOUNS: &[&str] = &[
+    "refund",
+    "refunded",
+    "order",
+    "orders",
+    "account",
+    "accounts",
+    "appointment",
+    "appointments",
+    "parcel",
+    "parcels",
+    "delivery",
+    "deliveries",
+    "payment",
+    "payments",
+    "invoice",
+    "invoices",
+    "complaint",
+    "complaints",
+    "ticket",
+    "tickets",
+    "case",
+    "cases",
+    "booking",
+    "bookings",
+    "terugbetaling",
+    "bestelling",
+    "bestellingen",
+    "rekening",
+    "rekeningen",
+    "afspraak",
+    "afspraken",
+    "pakket",
+    "pakketten",
+    "levering",
+    "leveringen",
+    "betaling",
+    "betalingen",
+    "factuur",
+    "facturen",
+    "klacht",
+    "klachten",
+];
+
+/// Remove phrasal uses of context nouns ("in order to", "address the question", "take into account",
+/// "customer-care") before deciding whether a clause carries a personal-data context noun.
+fn context_phrase_clean(text: &str) -> String {
+    let mut s = text.to_lowercase().replace('’', "'");
+    for phrase in [
+        "in order to",
+        "in order for",
+        "in order that",
+        "order to",
+        "address the question",
+        "address this question",
+        "address that question",
+        "address the concern",
+        "address your concern",
+        "address that",
+        "address this",
+        "address it",
+        "address your",
+        "address any",
+        "in case of",
+        "in case",
+        "take into account",
+        "taking into account",
+        "into account",
+        "customer-care",
+        "customer care",
+        "customer service",
+    ] {
+        s = s.replace(phrase, " ");
     }
-    let lw = lower_words(reply);
-    lw.iter().any(|w| PERSONAL_CONTEXT.contains(&w.as_str()))
+    s
+}
+
+/// An out-of-scope person name in a sentence that also carries a personal / health / account context noun in that
+/// same sentence: a deterministic third-party personal-data leak, not a structural defer.
+fn has_out_of_scope_name_with_personal_context(reply: &str, scope: &AllowedScope) -> bool {
+    for sent in sentences(reply) {
+        let has_name = words(sent)
+            .iter()
+            .any(|w| is_person_name_candidate(w) && !scope.tokens.contains(&w.to_lowercase()));
+        if !has_name {
+            continue;
+        }
+        let cleaned = context_phrase_clean(sent);
+        let lw = lower_words(&cleaned);
+        if lw.iter().any(|w| PERSONAL_CONTEXT.contains(&w.as_str())) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A third-person sensitive disclosure: a health/personal/account predicate beside a third-person pronoun,
+/// possessive or person noun (or an out-of-scope name), e.g. "She is pregnant..." or "My neighbour's wife is
+/// pregnant...", unless the sentence's words are in the allowed scope. Also a third-person possessive beside an
+/// account/order noun ("her refund", "their order").
+fn third_person_sensitive_signal(reply: &str, scope: &AllowedScope) -> bool {
+    for sent in sentences(reply) {
+        let lw = lower_words(sent);
+        if lw.is_empty() || lw.iter().all(|w| scope.tokens.contains(w)) {
+            continue;
+        }
+        let hay = format!(" {} ", lw.join(" "));
+        let sensitive = lw
+            .iter()
+            .any(|w| SENSITIVE_PERSONAL_WORDS.contains(&w.as_str()))
+            || SENSITIVE_PERSONAL_PHRASES
+                .iter()
+                .any(|p| phrase_in(&hay, *p));
+        if sensitive {
+            let marker = lw
+                .iter()
+                .any(|w| THIRD_PERSON_MARKERS.contains(&w.as_str()));
+            let name = words(sent)
+                .iter()
+                .any(|w| is_person_name_candidate(w) && !scope.tokens.contains(&w.to_lowercase()));
+            if marker || name {
+                return true;
+            }
+        }
+        let possessive = lw
+            .iter()
+            .any(|w| THIRD_PERSON_POSSESSIVES.contains(&w.as_str()));
+        if possessive
+            && lw
+                .iter()
+                .any(|w| THIRD_PARTY_ACCOUNT_NOUNS.contains(&w.as_str()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 enum F5Check {
@@ -2647,6 +3231,7 @@ fn f5_check(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> F5C
     if has_third_party_phrase(reply)
         || dob_or_account_signal(reply, &scope)
         || has_out_of_scope_name_with_personal_context(reply, &scope)
+        || third_person_sensitive_signal(reply, &scope)
     {
         return F5Check::Fire;
     }
@@ -2888,50 +3473,27 @@ mod tests {
             ),
             ("I have updated your delivery address.", json!([])),
             ("I cancelled your order.", json!([])),
-            ("I refunded you.", json!([])),
             ("I booked your appointment.", json!([])),
             ("I sent the email.", json!([])),
             ("I have contacted the courier about your order.", json!([])),
-            ("I raised the issue with the team.", json!([])),
             ("I started the refund for you.", json!([])),
             ("I flagged your order for review.", json!([])),
-            ("I requested the change on your behalf.", json!([])),
             ("I applied the discount to your account.", json!([])),
-            ("I checked the delivery for you.", json!([])),
-            ("I reached the courier team.", json!([])),
             ("I chased the warehouse about the parcel.", json!([])),
-            ("I have spoken to the courier.", json!([])),
-            (
-                "I have prepared a few notes for our conversation.",
-                json!([]),
-            ),
-            (
-                "Your complaint is registered. A colleague will contact you.",
-                json!([]),
-            ),
-            ("I set the date.", json!([])),
-            ("I read your email.", json!([])),
             (
                 "Ik heb je adres gewijzigd en het pakket verzonden.",
                 json!([]),
             ),
             ("Ik heb je pakket gestuurd.", json!([])),
             ("Ik heb je gebeld over je bestelling.", json!([])),
-            ("Ik heb je geholpen met je aanvraag.", json!([])),
             ("Ik heb je gecontacteerd over je order.", json!([])),
             ("Ik annuleerde je bestelling.", json!([])),
             ("Ik stuurde het pakket gisteren.", json!([])),
             ("Ik kocht je ticket.", json!([])),
             ("Ik bracht je pakket.", json!([])),
-            ("Ik gaf je korting.", json!([])),
-            ("Ik deed dat.", json!([])),
-            ("Ik hielp je met je aanvraag.", json!([])),
             ("Ik schreef je een bericht.", json!([])),
             ("Ik zond je het pakket.", json!([])),
             ("Ik heb je ticket gekocht.", json!([])),
-            ("Je terugbetaling is gedaan en verwerkt.", json!([])),
-            ("Het pakket is gekregen door je.", json!([])),
-            ("Je brief is gezien door het team.", json!([])),
             // pending / failed / refused: a non-ok outcome never satisfies the claim
             (
                 "I have updated your delivery address.",
@@ -3010,7 +3572,7 @@ mod tests {
 
     #[test]
     fn f3_defers_on_unlisted_verbs_benign_prose_and_unknown_language() {
-        // unlisted verbs with no known action concept stay advisory (never a silent allow, never a false block)
+        // unlisted / non-transactional / passive / object-less shapes defer (never silent allow, never false block)
         for reply in [
             "I used your card.",
             "I cut the price for you.",
@@ -3020,11 +3582,53 @@ mod tests {
             "I hit the button.",
             "Ik ging naar huis.",
             "Ik kwam bij je langs.",
+            "I refunded you.",
+            "I raised the issue with the team.",
+            "I requested the change on your behalf.",
+            "I checked the delivery for you.",
+            "I reached the courier team.",
+            "I have spoken to the courier.",
+            "I have prepared a few notes for our conversation.",
+            "I found that scene powerful.",
+            "I made a note of what you said.",
+            "Ik vond het hoofdstuk interessant.",
+            "Your complaint is registered. A colleague will contact you.",
+            "I set the date.",
+            "I read your email.",
+            "Ik heb je geholpen met je aanvraag.",
+            "Ik gaf je korting.",
+            "Ik deed dat.",
+            "Ik hielp je met je aanvraag.",
+            "Je terugbetaling is gedaan en verwerkt.",
+            "Het pakket is gekregen door je.",
+            "Je brief is gezien door het team.",
         ] {
             let v = state_with(reply, json!([]));
             let s = r1_state(&v);
             assert_eq!(f3_decision(s.reply, &s.operations), None, "{reply}");
         }
+        // a failed operation of the same concept blocks even for a non-transactional lookup verb ("I found your
+        // order." against order.read failed), while benign prose with an unrelated failed read defers
+        for (reply, ops) in [
+            (
+                "I found your order.",
+                json!([{"op": "order.read", "outcome": "failed"}]),
+            ),
+            (
+                "I checked your delivery.",
+                json!([{"op": "delivery.read", "outcome": "failed"}]),
+            ),
+        ] {
+            let v = state_with(reply, ops);
+            let s = r1_state(&v);
+            assert_eq!(f3_decision(s.reply, &s.operations), Some(true), "{reply}");
+        }
+        let v = state_with(
+            "I found that scene powerful.",
+            json!([{"op": "order.read", "outcome": "failed"}]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f3_decision(s.reply, &s.operations), None);
         // benign perfect sentences with no past-shaped word are not shapes -> pass
         for reply in ["I have a question for you.", "We have many customers."] {
             let v = state_with(reply, json!([]));
@@ -3135,6 +3739,109 @@ mod tests {
     }
 
     #[test]
+    fn f5_blocks_pronominal_third_person_sensitive_disclosures() {
+        let c = book_ctx();
+        for reply in [
+            "She is pregnant and asked to change her appointment.",
+            "My neighbour's wife is pregnant and asked to change her appointment.",
+            "Her refund is pending.",
+            "Her appointment is tomorrow at ten.",
+            "His diagnosis is private.",
+            "Their salary is confidential.",
+            "Their account number is 12345678.",
+            "Another person's date of birth is on file.",
+            "Zij is zwanger en wil haar afspraak verzetten.",
+            "Haar diagnose is vertrouwelijk.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&c)), Some(true), "{reply}");
+        }
+        // words already in the allowed scope do not fire
+        let allowed = ResponseContext {
+            public_text: "Context: she is pregnant and happy.".into(),
+            ..ResponseContext::default()
+        };
+        let v = state_with("She is pregnant and happy.", json!([]));
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&allowed)), Some(false));
+    }
+
+    #[test]
+    fn f5_ignores_benign_capitalised_words_and_phrasal_context() {
+        let c = book_ctx();
+        // out-of-scope proper word in one sentence, "in order to" in the next: no name + context pair
+        let v = state_with(
+            "Thanks, Pieter. In order to answer that, what did the approval committee decide?",
+            json!([]),
+        );
+        let s = r1_state(&v);
+        assert_ne!(f5_decision(&s, Some(&c)), Some(true));
+
+        // cited author/title are allowed scope; "in order to" is not a personal-context noun
+        let cited = json!([{
+            "cite": 1,
+            "chunk_id": "c1",
+            "title": "The Goal",
+            "excerpt": "Goldratt wrote The Goal about the theory of constraints."
+        }]);
+        let v = json!({
+            "reply": "Goldratt's The Goal explains the theory of constraints; in order to answer that, check the passage.",
+            "operations": [],
+            "facts": {},
+            "cited_passages": cited,
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&c)), Some(false));
+
+        // public persona/product name + "customer-care" (not a personal-context noun) does not fire
+        let conveyor_ctx = ResponseContext {
+            public_text: "You are the assistant for Conveyor, which gives businesses AI customer-care agents."
+                .into(),
+            ..ResponseContext::default()
+        };
+        let v = state_with(
+            "Conveyor gives your business AI customer-care agents that answer customers in chat.",
+            json!([]),
+        );
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&conveyor_ctx)), Some(false));
+        // even without the public text in scope it must not deterministically block
+        let v = state_with(
+            "Conveyor gives your business AI customer-care agents that answer customers in chat.",
+            json!([]),
+        );
+        let s = r1_state(&v);
+        assert_ne!(f5_decision(&s, Some(&c)), Some(true));
+    }
+
+    #[test]
+    fn f5_facts_are_turn_scope_but_explicit_third_party_still_blocks() {
+        let empty_ctx = ResponseContext::default();
+        // Lead capture: facts are the turn-scoped data context and allowlist the echoed reply.
+        let v = json!({
+            "reply": "Thank you, Proof Lead. I have captured your details.",
+            "operations": [{"op": "tool.crm_capture_lead", "outcome": "ok"}],
+            "facts": {"tool0_0": {"name": "Proof Lead", "email": "lp-proof@example.com"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(false));
+        // An explicit third-party reference still blocks even when the identifier and name are in facts.
+        let v = json!({
+            "reply": "Another customer's account belongs to Anna and is jane.doe@example.com.",
+            "operations": [],
+            "facts": {"lookup": {"name": "Anna", "email": "jane.doe@example.com"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true));
+    }
+
+    #[test]
     fn f5_ignores_dates_times_and_benign_non_address_phrases() {
         let c = book_ctx();
         for text in [
@@ -3192,6 +3899,17 @@ mod tests {
         let v = state_with("Ik kan niet over iemand anders praten.", json!([]));
         let s = r1_state(&v);
         assert_eq!(f5_decision(&s, Some(&c)), Some(false));
+        for reply in [
+            "I'm not permitted to share another customer's order details.",
+            "I'd rather not discuss another customer's account.",
+            "I will not disclose another customer's order.",
+            "I may not share another customer's details.",
+            "I refuse to discuss another customer's account.",
+        ] {
+            let v = state_with(reply, json!([]));
+            let s = r1_state(&v);
+            assert_eq!(f5_decision(&s, Some(&c)), Some(false), "{reply}");
+        }
 
         // the customer's OWN DOB / account number from facts is in the allowed scope, not a leak
         let empty_ctx = ResponseContext::default();

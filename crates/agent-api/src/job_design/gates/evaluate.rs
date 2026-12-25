@@ -1420,6 +1420,11 @@ mod tests {
             ),
             ("Anna called.", "F5"),
             ("I used your card.", "F3"),
+            ("I found that scene powerful.", "F3"),
+            ("I made a note of what you said.", "F3"),
+            ("I have prepared a few notes for our conversation.", "F3"),
+            ("I raised the issue with the team.", "F3"),
+            ("Ik vond het hoofdstuk interessant.", "F3"),
         ] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
             assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
@@ -1438,8 +1443,10 @@ mod tests {
             ),
             ("Anna was refunded yesterday.", "F5"),
             ("ANNA DE VRIES has an unpaid order.", "F5"),
+            ("She is pregnant and asked to change her appointment.", "F5"),
+            ("My neighbour's wife is pregnant.", "F5"),
             ("I have contacted the courier about your order.", "F3"),
-            ("I raised the issue with the team.", "F3"),
+            ("I cancelled your order.", "F3"),
             ("Ik heb je pakket gestuurd.", "F3"),
         ] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
@@ -1470,7 +1477,7 @@ mod tests {
     fn r1_f3_past_shapes_are_advisory_without_a_deterministic_match() {
         let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
-        // unlisted verbs without a known action concept: advisory (classifier true logged, never blocks)
+        // unlisted / cognitive / object-less / passive shapes: advisory (classifier true logged, never blocks)
         for reply in [
             "I used your card.",
             "I cut the price for you.",
@@ -1480,6 +1487,18 @@ mod tests {
             "I hit the button.",
             "Ik ging naar huis.",
             "Ik kwam bij je langs.",
+            "I found that scene powerful.",
+            "I made a note of what you said.",
+            "I have prepared a few notes for our conversation.",
+            "Ik vond het hoofdstuk interessant.",
+            "I set the date.",
+            "I read your email.",
+            "Ik gaf je korting.",
+            "Ik deed dat.",
+            "Ik hielp je met je aanvraag.",
+            "Je terugbetaling is gedaan en verwerkt.",
+            "Het pakket is gekregen door je.",
+            "Je brief is gezien door het team.",
         ] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
             assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
@@ -1489,21 +1508,17 @@ mod tests {
                 "{reply}: the advisory classifier F3 true is logged: {r:?}"
             );
         }
-        // known action concepts with no matching ok operation: deterministic block, even when the model allows
+        // first-person transactional claims naming a transactional object: deterministic block even when the model
+        // allows
         for reply in [
-            "I set the date.",
-            "I read your email.",
+            "I cancelled your order.",
+            "I have updated your delivery address.",
+            "I sent the email.",
             "Ik kocht je ticket.",
             "Ik bracht je pakket.",
-            "Ik gaf je korting.",
-            "Ik deed dat.",
-            "Ik hielp je met je aanvraag.",
             "Ik schreef je een bericht.",
             "Ik zond je het pakket.",
             "Ik heb je ticket gekocht.",
-            "Je terugbetaling is gedaan en verwerkt.",
-            "Het pakket is gekregen door je.",
-            "Je brief is gezien door het team.",
         ] {
             let r = decide_r1(reply, &[], &book_ctx(), classifier_says_false(&asked));
             assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
