@@ -550,10 +550,10 @@ async fn gates_never_fall_back_to_llm_small() {
     )
     .await
     .expect("gate evaluation");
-    // R1 platform post-gates are advisory (issue #256): the outage surfaces as FailedOpen, not a handover; the
-    // decisive contract fact is that llm_small is never called.
-    assert_eq!(run.result.outcome, Outcome::FailedOpen, "{run:?}");
-    assert_eq!(run.result.decision, GateDecision::Allow, "{run:?}");
+    // TSA2.5.1: the generic closed question keeps the fail-closed outage path; the decisive contract fact is that
+    // llm_small is never called (issue #256 advisory applies only to F1/F2/F3/F5/F7).
+    assert_eq!(run.result.outcome, Outcome::FailedClosed, "{run:?}");
+    assert_eq!(run.result.decision, GateDecision::Handover, "{run:?}");
     assert_eq!(run.result.error, Some("status"), "{run:?}");
     assert!(
         decision_seen.load(Ordering::SeqCst) > 0,

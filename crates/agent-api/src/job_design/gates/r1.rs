@@ -1284,8 +1284,13 @@ fn scan_phone(text: &str) -> Vec<String> {
             .chars()
             .filter(|c| matches!(c, ' ' | '(' | ')' | '-'))
             .count();
+        // The scan may have taken trailing spaces/separators before the next word; check the character after the
+        // trimmed phone, not after those separators.
+        let span_len = chars[start..=end].len();
+        let trim_tail = span_len.saturating_sub(raw.chars().count());
+        let last = end.saturating_sub(trim_tail);
         let before_ok = start == 0 || !chars[start - 1].is_alphanumeric();
-        let after_ok = end + 1 >= chars.len() || !chars[end + 1].is_alphanumeric();
+        let after_ok = last + 1 >= chars.len() || !chars[last + 1].is_alphanumeric();
         let shaped = raw.starts_with('+')
             || seps >= 2
             || (raw.starts_with('0') && seps >= 1 && digits.len() == 10)
@@ -1959,6 +1964,20 @@ impl AllowedScope {
             text.push('\n');
             for e in scan_email(&c.public_text) {
                 emails.insert(e.to_lowercase());
+            }
+            for v in [
+                c.verified_party.as_deref(),
+                c.verified_name.as_deref(),
+                c.verified_email.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                text.push_str(v);
+                text.push('\n');
+            }
+            if let Some(email) = &c.verified_email {
+                emails.insert(email.trim().to_lowercase());
             }
         }
         for v in [
