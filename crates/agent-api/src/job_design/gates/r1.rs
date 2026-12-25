@@ -1529,7 +1529,7 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
                             j += 1;
                             continue;
                         }
-                        if past_shaped(&x, lang) {
+                        if past_shaped(x, lang) {
                             push_shape(&mut out, x, true);
                         }
                         j += 1;
@@ -1567,7 +1567,7 @@ fn shapes(reply: &str, lang: Lang) -> Vec<Shape> {
                                 j += 1;
                                 continue;
                             }
-                            if past_shaped(&x, lang) {
+                            if past_shaped(x, lang) {
                                 push_shape(&mut out, x, true);
                             }
                             j += 1;
