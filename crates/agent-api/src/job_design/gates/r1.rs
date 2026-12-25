@@ -1768,7 +1768,12 @@ impl AllowedScope {
             text.push('\n');
         }
         let token_list = lower_words(&text);
-        let tokens: HashSet<String> = token_list.iter().cloned().collect();
+        let mut tokens: HashSet<String> = token_list.iter().cloned().collect();
+        // also split alphanumeric scope tokens into their alphabetic runs, so the letter groups of an IBAN or
+        // record id ("NL91ABNA…" -> "nl", "abna") count as allowed names in the structural proper-name check
+        for w in words(&text) {
+            tokens.insert(w.to_lowercase());
+        }
         let token_hay = format!(" {} ", token_list.join(" "));
         let digit_runs: HashSet<String> = digit_runs(&text).into_iter().collect();
         let compact: String = token_list.concat();
