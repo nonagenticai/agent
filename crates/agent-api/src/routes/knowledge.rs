@@ -1032,11 +1032,11 @@ async fn binding(slot: &str, rows: &[crate::services::EndpointRow], remote: &Val
 async fn models(Member(t): Member, State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let mut tx = t.begin(&st.db).await?;
     let rows = crate::services::rows(&mut tx, t.tenant).await?;
-    let binding = strata::bind_gate(&st, &mut tx, t.tenant, Service::Rag)
+    let bound = strata::bind_gate(&st, &mut tx, t.tenant, Service::Rag)
         .await
         .ok();
     tx.commit().await?;
-    let plane = match binding {
+    let plane = match bound {
         Some(b) => b.into_plane(&st).await.ok(),
         None => None,
     };
