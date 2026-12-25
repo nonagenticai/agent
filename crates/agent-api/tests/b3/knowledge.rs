@@ -1412,8 +1412,7 @@ async fn rag_plane(w: &W) -> strata::Plane<'_> {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let p = b.into_plane(&w.e.state).await.unwrap();
-    p
+    b.into_plane(&w.e.state).await.unwrap()
 }
 
 /// A pin with one leaf (the fake answers any pack root id as a readable store, so a root id stands in for a leaf).
