@@ -6,9 +6,17 @@
 //! unknown names are refused. Legacy non-runnable rows (a bare step count, or prose steps) are grandfathered.
 //!
 //! A partial `patch` merges over the inherited effective row, so raw request fields are never enough: for every
-//! `add` and every `patch` touching `steps` or `success_criteria` (tombstones and unrelated patches are skipped)
-//! this module folds the written layer with the compiler's own [`agent_model::compile::fold_overlay_item`] (there:
-//! `fold_order` + `apply_overlay`) for **every selection that can fold the written layer** (Decision 3):
+//! non-tombstone write this module also compares the effective folded procedure **before** the write (`head.rows`
+//! as-is: the written layer's previous current row) with the procedure **after** it (the prospective row in place).
+//! A write that converts a runnable effective procedure (`base_steps` non-empty before) into a non-runnable one
+//! (`base_steps` empty after) is refused 422 `invalid_row` with `errors[].field = "steps"`: a partial patch over a
+//! legacy bare-count lower layer silently drops the layer's typed steps and would otherwise be grandfathered as a
+//! legacy non-runnable row. The full fields (including the typed `steps` array) must be sent instead.
+//!
+//! For every `add` and every `patch` touching `steps` or `success_criteria` (tombstones and unrelated patches are
+//! skipped for criteria validation, though still checked for the runnability transition) this module folds the
+//! written layer with the compiler's own [`agent_model::compile::fold_overlay_item`] (there: `fold_order` +
+//! `apply_overlay`) for **every selection that can fold the written layer** (Decision 3):
 //!
 //! - every tenant job's stored `job_target.selection` (the `SECURITY DEFINER` read `agent_job_selections_all()`,
 //!   migration 0305; paired with the job layer key from the job's pins), falling back to the job layer's
@@ -30,8 +38,8 @@
 use std::collections::BTreeSet;
 
 use agent_model::compile::{self, CompileInput, Selection};
-use agent_model::kinds::{FieldError, Kind};
-use serde_json::Value;
+use agent_model::kinds::{FieldError, Kind, Op};
+use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -191,21 +199,35 @@ async fn candidates(conn: &mut PgConnection, all_layers: &[Layer]) -> ApiResult<
     Ok(out)
 }
 
+/// Whether a folded procedure's fields are runnable: its `steps` decode to `ProcedureStep` bodies — the runtime's
+/// [`crate::runtime::spaces::base_steps`] definition (legacy bare-count and prose-step rows are non-runnable).
+fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
+    fields.is_some_and(|f| !crate::runtime::spaces::base_steps(key, f).is_empty())
+}
+
 /// Validate a `procedure` row write against the effective procedure of every selection that folds the written
 /// layer. `prospective` is the row as it will be current after this revision (fields after the summary recompute,
 /// `rev` = the new revision). Errors, all 422: `invalid_row` with `errors[]` for an invalid effective
-/// `success_criteria`; `validation_selection_underivable` when no derived selection folds the layer (including a
-/// region sub-layer no stored selection names); `validation_incomplete` when the fold inputs (profile/axis-rule
-/// definition rows, the target fold) are unreadable. A stored selection that does not deserialize is skipped
-/// per candidate.
+/// `success_criteria`, or for a write that converts a previously runnable effective procedure into a non-runnable
+/// one (`errors[].field = "steps"`); `validation_selection_underivable` when no derived selection folds the layer
+/// (including a region sub-layer no stored selection names — only for writes touching `steps`/`success_criteria`
+/// or an `add`); `validation_incomplete` when the fold inputs (profile/axis-rule definition rows, the target fold)
+/// are unreadable. A stored selection that does not deserialize is skipped per candidate.
 pub(crate) async fn validate_procedure_write(
     conn: &mut PgConnection,
     layer: &Layer,
     prospective: &compile::Row,
 ) -> ApiResult<()> {
     let key = prospective.key.as_str();
+    // Criteria validation is strict for `add`s and `patch`es touching `steps`/`success_criteria`; every
+    // non-tombstone write still gets the runnable -> non-runnable transition check below.
+    let check_criteria = prospective.op == Op::Add || touches_criteria(&prospective.fields);
     let head = templates::head_model(&mut *conn).await?;
     if let Some(first) = head.errors.first() {
+        if !check_criteria {
+            // an unrelated patch (label/description/summary) does not fail on a malformed definition row elsewhere
+            return Ok(());
+        }
         return Err(ApiError::Unprocessable(
             "validation_incomplete",
             format!(
@@ -216,7 +238,9 @@ pub(crate) async fn validate_procedure_write(
         ));
     }
     let all_layers = layers::layers(&mut *conn).await?;
-    // the row as this revision will leave it current (layer_head's view: one current row per (layer, kind, key))
+    // The effective fold BEFORE this write: `layer_head` as-is, including the written layer's previous current row.
+    let before_input = head.input();
+    // The row as this revision will leave it current (layer_head's view: one current row per (layer, kind, key)).
     let mut rows = head.rows.clone();
     rows.retain(|r| {
         !(r.layer_id == prospective.layer_id
@@ -224,7 +248,7 @@ pub(crate) async fn validate_procedure_write(
             && r.key == prospective.key)
     });
     rows.push(prospective.clone());
-    let input = CompileInput {
+    let after_input = CompileInput {
         layers: &head.layers,
         rows: &rows,
         rules: &head.rules,
@@ -233,7 +257,8 @@ pub(crate) async fn validate_procedure_write(
     };
     let target_id = layer.id.to_string();
     let mut folded_any = false;
-    let mut problems: BTreeSet<String> = BTreeSet::new();
+    let mut criteria: BTreeSet<String> = BTreeSet::new();
+    let mut runnability: BTreeSet<String> = BTreeSet::new();
     for candidate in candidates(&mut *conn, &all_layers).await? {
         // D111: a region sub-layer folds only for a selection naming its region; candidates whose stored
         // selection names another region (or none) do not fold it (no synthesized region)
@@ -250,7 +275,7 @@ pub(crate) async fn validate_procedure_write(
             continue;
         }
         let layers_for = match compile::folded_layer_ids(
-            &input,
+            &after_input,
             selection,
             candidate.job.as_deref(),
         ) {
@@ -265,6 +290,9 @@ pub(crate) async fn validate_procedure_write(
                 continue;
             }
             Err(errors) => {
+                if !check_criteria {
+                    continue; // an unrelated patch is not failed by a fold error elsewhere
+                }
                 let detail = errors
                     .iter()
                     .map(|e| format!("{}: {}", e.code, e.message))
@@ -283,7 +311,7 @@ pub(crate) async fn validate_procedure_write(
             continue; // this selection does not fold the written layer
         }
         let folded = match compile::fold_overlay_item(
-            &input,
+            &after_input,
             selection,
             candidate.job.as_deref(),
             &target_id,
@@ -292,6 +320,9 @@ pub(crate) async fn validate_procedure_write(
         ) {
             Ok(f) => f,
             Err(errors) => {
+                if !check_criteria {
+                    continue;
+                }
                 let detail = errors
                     .iter()
                     .map(|e| format!("{}: {}", e.code, e.message))
@@ -307,13 +338,39 @@ pub(crate) async fn validate_procedure_write(
             }
         };
         folded_any = true;
-        if let Some(fields) = folded.fields {
-            for problem in criteria_problems(key, &fields) {
-                problems.insert(problem);
+        let after_runnable = folded_runnable(key, folded.fields.as_ref());
+        if check_criteria && let Some(fields) = &folded.fields {
+            for problem in criteria_problems(key, fields) {
+                criteria.insert(problem);
+            }
+        }
+        // Never let a write silently convert a runnable effective procedure into a non-runnable one: a partial
+        // patch at the layer that holds the typed steps folds over a lower layer whose legacy bare-count `steps`
+        // do not decode, so `base_steps` becomes empty and criteria validation would grandfather the result.
+        if !after_runnable {
+            let before_runnable = match compile::fold_overlay_item(
+                &before_input,
+                selection,
+                candidate.job.as_deref(),
+                &target_id,
+                Kind::Procedure,
+                key,
+            ) {
+                Ok(before) => folded_runnable(key, before.fields.as_ref()),
+                // the previous head does not fold for this selection — it was not a runnable effective procedure
+                Err(_) => false,
+            };
+            if before_runnable {
+                runnability.insert(
+                    "this write drops the procedure's typed steps and makes the effective procedure non-runnable \
+                     (the lower layers supply no decodable steps); send the full fields, including the typed \
+                     `steps` array"
+                        .to_owned(),
+                );
             }
         }
     }
-    if !folded_any {
+    if check_criteria && !folded_any {
         return Err(ApiError::Unprocessable(
             "validation_selection_underivable",
             format!(
@@ -324,23 +381,32 @@ pub(crate) async fn validate_procedure_write(
             ),
         ));
     }
-    if !problems.is_empty() {
-        let problems: Vec<String> = problems.into_iter().collect();
-        let errors: Vec<FieldError> = problems
-            .iter()
-            .map(|m| FieldError::new("invalid_value", Some("success_criteria"), m.as_str()))
-            .collect();
-        let message = format!(
-            "The procedure row {key} is not valid: {}",
-            problems.join("; ")
-        );
-        return Err(unprocessable(
-            "invalid_row",
-            message,
-            serde_json::to_value(&errors).unwrap_or(Value::Null),
+    if runnability.is_empty() && criteria.is_empty() {
+        return Ok(());
+    }
+    let mut problems: Vec<String> = Vec::new();
+    let mut errors: Vec<FieldError> = Vec::new();
+    for m in &runnability {
+        problems.push(m.clone());
+        errors.push(FieldError::new("invalid_value", Some("steps"), m.as_str()));
+    }
+    for m in &criteria {
+        problems.push(m.clone());
+        errors.push(FieldError::new(
+            "invalid_value",
+            Some("success_criteria"),
+            m.as_str(),
         ));
     }
-    Ok(())
+    let message = format!(
+        "The procedure row {key} is not valid: {}",
+        problems.join("; ")
+    );
+    Err(unprocessable(
+        "invalid_row",
+        message,
+        serde_json::to_value(&errors).unwrap_or(Value::Null),
+    ))
 }
 
 #[cfg(test)]

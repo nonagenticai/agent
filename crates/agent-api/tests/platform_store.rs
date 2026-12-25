@@ -1110,6 +1110,53 @@ fn detailed(r: Result<rows::Row, ApiError>) -> ((u16, &'static str), Map<String,
     }
 }
 
+/// The effective folded `procedure` fields of `key` for the default selection of `industry_dept/<industry>/<dept>`
+/// over the head rows (what a release cut from head would compile).
+async fn effective_procedure(
+    db: &PgPool,
+    industry: &str,
+    dept: &str,
+    key: &str,
+) -> Option<Map<String, Value>> {
+    let mut tx = reader(db).await;
+    let head = agent_api::platform::templates::head_model(&mut *tx)
+        .await
+        .expect("head model");
+    let layer_key = format!("industry_dept/{industry}/{dept}");
+    let layer_id: Uuid = sqlx::query_scalar("SELECT id FROM layer WHERE key = $1")
+        .bind(&layer_key)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("layer id");
+    let selection = agent_model::compile::Selection {
+        industry: industry.to_owned(),
+        departments: vec![layer_key],
+        ..Default::default()
+    };
+    let input = head.input();
+    agent_model::compile::fold_overlay_item(
+        &input,
+        &selection,
+        None,
+        &layer_id.to_string(),
+        Kind::Procedure,
+        key,
+    )
+    .expect("fold the procedure")
+    .fields
+}
+
+/// The effective step names of `key` for the default retail/customer_service selection; empty = non-runnable.
+async fn effective_step_names(db: &PgPool, key: &str) -> Vec<String> {
+    let folded = effective_procedure(db, "retail", "customer_service", key)
+        .await
+        .expect("effective procedure");
+    agent_api::runtime::spaces::base_steps(key, &folded)
+        .into_iter()
+        .map(|s| s.name)
+        .collect()
+}
+
 #[tokio::test]
 async fn procedure_criteria_decision_1a_accepts_empty_and_valid_step_names() {
     let e = common::env_bare().await;
@@ -1372,6 +1419,227 @@ async fn procedure_partial_patch_validates_the_inherited_effective_row() {
     .await
     .expect("label patch accepted");
     assert_eq!(ok.rev, 4);
+}
+
+#[tokio::test]
+async fn procedure_partial_patch_cannot_drop_steps_over_legacy_lower_layer() {
+    // The live production shape (2026-12-25): the lower archetype layer holds a legacy bare-count row (`steps: 5`,
+    // prose criteria) and the department layer holds the full runnable row (typed steps, valid criteria). A partial
+    // patch on the department layer folds over the bare-count lower row: `base_steps` becomes empty and the result
+    // is grandfathered as a legacy non-runnable row unless the runnable -> non-runnable transition is refused.
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let bd = base_dept_layer(&e.owner, "customer_service").await;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
+
+    // lower layer: legacy bare-count row (steps: 5, prose criteria)
+    write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Add,
+        json!({
+            "label": "Complaint intake",
+            "steps": 5,
+            "uses_slots": ["helpdesk"],
+            "description": "Acknowledge the complaint and record it.",
+            "context_space": "customer_service:complaints:complaint_intake",
+            "success_criteria": [
+                "every complaint is recorded as a case",
+                "the person gets a reference and an expected response time"
+            ],
+            "tool_requirements": ["case.create{complaint}", "interaction.send"]
+        }),
+    )
+    .await
+    .expect("legacy bare-count lower-layer row");
+
+    // upper layer: the runnable row (typed steps + valid criteria), a patch over the lower layer as in production
+    let steps = json!([
+        proc_step(1, "complaint", "case.create"),
+        proc_step(2, "handover", "case.create")
+    ]);
+    let full = json!({
+        "label": "Complaint intake",
+        "steps": steps.clone(),
+        "success_criteria": ["complaint", "handover"]
+    });
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Patch,
+        full.clone(),
+    )
+    .await
+    .expect("full runnable row over the legacy lower layer");
+    assert_eq!(
+        effective_step_names(db, "complaint_intake@1").await,
+        ["complaint", "handover"]
+    );
+
+    let mut tx = reader(db).await;
+    let cs_layer = layers::layer_by_key(&mut tx, &cs).await.expect("layer");
+    let revs_before = rows::revisions(&mut tx, cs_layer.id, Kind::Procedure, "complaint_intake@1")
+        .await
+        .expect("revisions")
+        .len();
+    drop(tx);
+
+    // the exact live probe: partial success_criteria patch with prose over the bare-count lower layer -> refused
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &cs,
+            Kind::Procedure,
+            "complaint_intake@1",
+            Op::Patch,
+            json!({"success_criteria": ["every complaint is recorded as a case"]}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+    let msg = extra["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("drops the procedure's typed steps"), "{msg}");
+    assert!(msg.contains("non-runnable"), "{msg}");
+    assert!(msg.contains("full fields"), "{msg}");
+
+    // a partial patch naming a step id is refused the same way (it drops the steps just the same)
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &cs,
+            Kind::Procedure,
+            "complaint_intake@1",
+            Op::Patch,
+            json!({"success_criteria": ["not_a_step"]}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+
+    // a label-only partial patch on the runnable row also drops the layer's typed steps -> refused
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &cs,
+            Kind::Procedure,
+            "complaint_intake@1",
+            Op::Patch,
+            json!({"label": "Complaint intake v2"}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+
+    // full-fields patch with prose criteria is still refused on criteria validation (field success_criteria)
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &cs,
+            Kind::Procedure,
+            "complaint_intake@1",
+            Op::Patch,
+            json!({
+                "label": "Complaint intake",
+                "steps": steps.clone(),
+                "success_criteria": ["every complaint is recorded as a case"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("success_criteria"));
+    let msg = extra["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("not a step name"), "{msg}");
+
+    // every refusal wrote no revision and left the effective procedure runnable with its criteria intact
+    let mut tx = reader(db).await;
+    let revs_after = rows::revisions(&mut tx, cs_layer.id, Kind::Procedure, "complaint_intake@1")
+        .await
+        .expect("revisions")
+        .len();
+    drop(tx);
+    assert_eq!(revs_after, revs_before, "refused patches wrote no revision");
+    let folded = effective_procedure(db, "retail", "customer_service", "complaint_intake@1")
+        .await
+        .expect("effective procedure");
+    assert_eq!(
+        folded.get("success_criteria").cloned(),
+        Some(json!(["complaint", "handover"]))
+    );
+    assert_eq!(
+        effective_step_names(db, "complaint_intake@1").await,
+        ["complaint", "handover"]
+    );
+
+    // restored full-fields patch with valid criteria is accepted
+    let restored = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Patch,
+        full.clone(),
+    )
+    .await
+    .expect("restored full-fields patch accepted");
+    assert_eq!(restored.op.as_str(), "patch");
+    assert_eq!(
+        effective_step_names(db, "complaint_intake@1").await,
+        ["complaint", "handover"]
+    );
+
+    // a label-only patch on a truly legacy non-runnable row stays accepted (grandfathering boundary)
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "order_status@1",
+        Op::Add,
+        json!({
+            "label": "Order status",
+            "steps": 4,
+            "success_criteria": ["the customer was told where the parcel is"]
+        }),
+    )
+    .await
+    .expect("legacy bare-count row with prose criteria");
+    let relabel = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "order_status@1",
+        Op::Patch,
+        json!({"label": "Order status v2"}),
+    )
+    .await
+    .expect("label-only patch on a legacy non-runnable row accepted");
+    assert_eq!(relabel.op.as_str(), "patch");
+
+    // a tombstone is never validated and stays accepted
+    let tomb = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "complaint_intake@1",
+        Op::Tombstone,
+        json!({}),
+    )
+    .await
+    .expect("tombstone accepted");
+    assert_eq!(tomb.op.as_str(), "tombstone");
 }
 
 #[tokio::test]
