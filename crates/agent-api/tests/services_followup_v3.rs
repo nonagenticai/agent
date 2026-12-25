@@ -192,7 +192,7 @@ async fn strata_deployment_url_uses_pinned_policy_client() {
         with_keys(v);
         v.insert(
             "STRATA_RAG_URL".into(),
-            "http://strata-rag.strata-rag.svc.cluster.local:8092".into(),
+            "http://strata-rag.example.test:8092".into(),
         );
         v.insert("STRATA_RAG_TOKENS".into(), format!("{tenant}:tok"));
     })
@@ -205,7 +205,7 @@ async fn strata_deployment_url_uses_pinned_policy_client() {
     assert!(err.to_string().contains("insecure_scheme"), "{err}");
 
     // An https deployment URL whose host resolves to a refused address is refused by the policy...
-    let bad_host = format!("strata-bad-{}.internal", Uuid::new_v4().simple());
+    let bad_host = format!("strata-bad-{}.example.test", Uuid::new_v4().simple());
     policy::allow_test_host_resolution(&bad_host, &["127.0.0.1".parse().unwrap()]);
     let tenant_bad = Uuid::new_v4();
     let e_bad = common::env_with(|v| {
@@ -227,7 +227,7 @@ async fn strata_deployment_url_uses_pinned_policy_client() {
     assert!(err.to_string().contains("loopback"), "{err}");
 
     // ...and an allowed https deployment URL is admitted and pinned through the policy client.
-    let good_host = format!("strata-good-{}.internal", Uuid::new_v4().simple());
+    let good_host = format!("strata-good-{}.example.test", Uuid::new_v4().simple());
     policy::allow_test_host_resolution(&good_host, &["10.0.0.5".parse().unwrap()]);
     let tenant_good = Uuid::new_v4();
     let e_good = common::env_with(|v| {

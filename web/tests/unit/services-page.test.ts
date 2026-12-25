@@ -503,6 +503,7 @@ describe('/admin/services page', () => {
 			'unlimited_svg',
 			'jeveration',
 			'docling',
+			'media_discovery',
 		]);
 		expect(keysOf('data')).toEqual(['strata_rag', 'strata_ingest']);
 		const small = screen.getByTestId('service-row-llm_small');
