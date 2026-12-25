@@ -1541,17 +1541,41 @@ async fn procedure_region_and_archetype_validation_follows_fold_order() {
     .await
     .expect("region sub-layer patch with a valid step name");
 
-    // the archetype's own region sub-layer validates the same way
+    // the archetype's own region sub-layer validates the same way (a key no department layer patches)
+    write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "archetype@1",
+        Op::Add,
+        procedure(
+            "Archetype",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!([]),
+        ),
+    )
+    .await
+    .expect("base_dept archetype add for the region sub-layer check");
     let refused = write(
         db,
         &bd_nl,
         Kind::Procedure,
-        "handover@1",
+        "archetype@1",
         Op::Patch,
         json!({"success_criteria": ["the person was told"]}),
     )
     .await;
     assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &bd_nl,
+        Kind::Procedure,
+        "archetype@1",
+        Op::Patch,
+        json!({"success_criteria": ["notify"]}),
+    )
+    .await
+    .expect("archetype region sub-layer patch with a valid step name");
 }
 
 #[tokio::test]
