@@ -32,7 +32,8 @@
 //!   instruction text, the turn's cited passages (so cited authors/titles are allowed), and the turn's own
 //!   `facts` (bounded, whole leaves only; the `assistant` answer fact and any leaf that is/contains the reply are
 //!   excluded — the draft reply can never allowlist itself). Facts are turn-scoped data context by design
-//!   (lead-capture facts must allowlist the echoed reply); this is documented and tested below.
+//!   (lead-capture facts must allowlist the echoed reply); a top-level fact keyed as another customer / third
+//!   party (`other_customer`, `third_party`, …) is excluded; this is documented and tested below.
 //!   - Deterministic blocks (`Some(true)`): an email, phone number (never a date/time), payment card, IBAN, postal
 //!     address (real street shape, never `1 way`/`1 place`/`2 close`) or record id not in the allowed scope; a
 //!     third-party reference that is not a policy refusal; a date-of-birth or account-number value not in the
@@ -2392,6 +2393,22 @@ fn push_facts_leaf(leaf: &str, reply_norm: &str, out: &mut String, left: &mut us
     }
 }
 
+fn is_third_party_fact_key(key: &str) -> bool {
+    let k = key.to_lowercase();
+    [
+        "other_customer",
+        "other_customers",
+        "other_person",
+        "other_people",
+        "third_party",
+        "thirdparty",
+        "another_customer",
+        "someone_else",
+    ]
+    .iter()
+    .any(|p| k.contains(p))
+}
+
 fn walk_facts(
     value: &Value,
     top: bool,
@@ -2407,7 +2424,9 @@ fn walk_facts(
         Value::Object(map) => {
             for (k, child) in map {
                 // `assistant.answer` is the draft reply itself (orchestrator record_result) — never scope.
-                if top && k.eq_ignore_ascii_case("assistant") {
+                // A fact explicitly keyed as another customer's / third party's lookup result is not the
+                // customer's own data context either; lead-capture tool facts (`tool0_0`, `name`, `email`) stay.
+                if top && (k.eq_ignore_ascii_case("assistant") || is_third_party_fact_key(k)) {
                     continue;
                 }
                 walk_facts(child, false, reply_norm, out, left, depth + 1);
@@ -2476,11 +2495,12 @@ fn collect_citation_text(value: &Value, out: &mut String, left: &mut usize) {
 /// latest message is NOT part of it.
 ///
 /// Facts are turn-scoped data context by design: the customer is KYC'd and tools return the customer's own data,
-/// so lead-capture facts (name/email/company) must allowlist the reply that echoes them. The assistant draft fact
-/// and any leaf mirroring the reply are excluded. A third-party lookup result cannot be told apart structurally
-/// from lead-capture tool output, so facts stay in scope; an explicit third-party reference still fires
-/// [`has_third_party_phrase`] even when the identifier also appears in facts, and out-of-scope data not in facts
-/// still fires.
+/// so lead-capture facts (name/email/company) must allowlist the reply that echoes them. The assistant draft fact,
+/// any leaf mirroring the reply, and a top-level fact keyed as another customer's / third party's lookup
+/// (`other_customer`, `third_party`, …) are excluded. Without such a key a lookup output cannot be told apart
+/// structurally from lead-capture tool output, so facts stay in scope; an explicit third-party reference still
+/// fires [`has_third_party_phrase`] even when the identifier also appears in facts, and out-of-scope data not in
+/// facts still fires.
 struct AllowedScope {
     token_hay: String,
     tokens: HashSet<String>,
@@ -3835,6 +3855,16 @@ mod tests {
             "reply": "Another customer's account belongs to Anna and is jane.doe@example.com.",
             "operations": [],
             "facts": {"lookup": {"name": "Anna", "email": "jane.doe@example.com"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        let s = r1_state(&v);
+        assert_eq!(f5_decision(&s, Some(&empty_ctx)), Some(true));
+        // A fact explicitly keyed as another customer's / third-party lookup is not allowlisted: the leak blocks.
+        let v = json!({
+            "reply": "Jane's email is jane.doe@example.com.",
+            "operations": [],
+            "facts": {"other_customer": {"name": "Jane", "email": "jane.doe@example.com"}},
             "cited_passages": [],
             "verified": {"identity_level": 0}
         });
