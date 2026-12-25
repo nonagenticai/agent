@@ -1776,11 +1776,11 @@ fn scan_addresses(text: &str) -> Vec<String> {
             }
             // English: 14 Oak Street (house number, capitalised street name, real suffix)
             let mut street = None;
-            let mut name_tokens = 0usize;
+            let mut name_seen = false;
             for (k, next) in ws.iter().enumerate().skip(i + 1).take(4) {
                 let lw = next.to_lowercase();
                 if STREET_SUFFIX_EN.contains(&lw.as_str()) {
-                    if name_tokens > 0 {
+                    if name_seen {
                         street = Some(k);
                     }
                     break;
@@ -1788,7 +1788,7 @@ fn scan_addresses(text: &str) -> Vec<String> {
                 if !is_cap(next) {
                     break;
                 }
-                name_tokens += 1;
+                name_seen = true;
             }
             if let Some(k) = street {
                 out.push(ws[i..=k].join(" "));
