@@ -1,0 +1,446 @@
+//! Write-time validation of a `procedure` row's `success_criteria` (issue #251 Part B; owner decisions 2026-12-25).
+//!
+//! The rule (Decision 1A): for a runnable effective procedure — its `steps` decode to `ProcedureStep` bodies, the
+//! runtime's `base_steps` definition — every `success_criteria` entry must be a `conditions::valid_id` naming one of
+//! the effective step names and be unique; `[]` (and an absent field) is valid, "no designed final check". Prose or
+//! unknown names are refused. Legacy non-runnable rows (a bare step count, or prose steps) are grandfathered.
+//!
+//! A partial `patch` merges over the inherited effective row, so raw request fields are never enough: for every
+//! write touching `steps` or `success_criteria` this module folds the written layer with the compiler's own
+//! [`agent_model::compile::fold_overlay_item`] (there: `fold_order` + `apply_overlay`) for **every selection that
+//! can fold the written layer** (Decision 3):
+//!
+//! - every tenant job's stored `job_target.selection` (the `SECURITY DEFINER` read `agent_job_selections_all()`,
+//!   migration 0305; paired with the job layer key from the job's pins), falling back to the job layer's
+//!   `template_selection` (Decision 2);
+//! - every job head layer's `template_selection` and every `industry_dept` layer's `template_selection`;
+//! - every department's own default selection (`industry = <i>`, `departments = [industry_dept/<i>/<d>]`), so an
+//!   orphan department layer or a `base_dept/<a>` archetype still folds for its department;
+//! - for a region sub-layer, the same selection shapes with `region = <r>` (D111: only a selection naming that
+//!   region folds the sub-layer).
+//!
+//! Multi-department selections fold their departments in declared order, channel layers fold only when the
+//! selection's `dimensions.channel` names the layer's value, and `language=<tag>` job layers fold for every
+//! selection — all as [`agent_model::compile::fold_order`] defines them. Fail closed (Decision 5): a layer no
+//! derived selection folds is 422 `validation_selection_underivable`; unreadable fold inputs (unreadable stored
+//! selection or definition rows, an unresolved target fold) are 422 `validation_incomplete`. Never a 500.
+use std::collections::BTreeSet;
+
+use agent_model::compile::{self, CompileInput, Selection};
+use agent_model::kinds::{FieldError, Kind};
+use serde_json::Value;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::layers::{self, Layer};
+use super::unprocessable;
+use crate::error::{ApiError, ApiResult};
+use crate::platform::routes::compile::job_of_pins;
+use crate::platform::templates;
+
+/// Whether a row write touches the fields procedure criteria validation checks: `steps` or `success_criteria`.
+/// A patch that changes only e.g. `label` / `description` / `summary` does not touch them (legacy rows stay
+/// editable). Tombstones are never validated (`write_revision` skips them).
+pub(crate) fn touches_criteria(fields: &Value) -> bool {
+    fields.get("steps").is_some() || fields.get("success_criteria").is_some()
+}
+
+/// The problems of a procedure's effective `success_criteria` against its effective steps: none when the procedure
+/// does not decode to `ProcedureStep` bodies (`runtime::spaces::base_steps` — legacy non-runnable rows are
+/// grandfathered), when the list is absent or empty (`[]` = "no designed final check"), or when every entry is a
+/// unique `conditions::valid_id` naming one of the effective step names. Prose entries, unknown step names, invalid
+/// ids, duplicates and non-strings are reported, in entry order.
+pub(crate) fn criteria_problems(key: &str, fields: &serde_json::Map<String, Value>) -> Vec<String> {
+    let steps = crate::runtime::spaces::base_steps(key, fields);
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let Some(value) = fields.get("success_criteria") else {
+        return Vec::new();
+    };
+    let Some(entries) = value.as_array() else {
+        return vec![format!(
+            "success_criteria must be an array of step names, got {value}"
+        )];
+    };
+    let names: BTreeSet<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut problems = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(name) = entry.as_str() else {
+            problems.push(format!("success_criteria[{i}] is not a string"));
+            continue;
+        };
+        if !crate::runtime::conditions::valid_id(name) {
+            problems.push(format!(
+                "success_criteria[{i}] {name:?} is not a step name (lowercase letters, digits and underscores, \
+                 starting with a letter, at most 32 characters)"
+            ));
+            continue;
+        }
+        if !names.contains(name) {
+            let steps_list: Vec<&str> = names.iter().copied().collect();
+            problems.push(format!(
+                "success_criteria[{i}] {name:?} names no step of this procedure (effective steps: {})",
+                steps_list.join(", ")
+            ));
+            continue;
+        }
+        if !seen.insert(name) {
+            problems.push(format!("success_criteria[{i}] repeats {name:?}"));
+        }
+    }
+    problems
+}
+
+/// One selection that can fold the written layer, with the job layer key (`job/<job>`) it compiles under.
+#[derive(Debug, Clone)]
+struct Candidate {
+    selection: Selection,
+    job: Option<String>,
+}
+
+fn parse_selection(value: &Value, what: &str) -> ApiResult<Selection> {
+    crate::design::read::selection_of_value(value).map_err(|e| {
+        ApiError::Unprocessable(
+            "validation_incomplete",
+            format!(
+                "The procedure row cannot be validated: the stored selection of {what} is unreadable ({e})."
+            ),
+        )
+    })
+}
+
+/// Every selection shape that can fold a platform layer (Decision 3). Fetched inside the caller's
+/// `agent_platform` transaction.
+async fn candidates(conn: &mut PgConnection, all_layers: &[Layer]) -> ApiResult<Vec<Candidate>> {
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let mut push = |selection: Selection, job: Option<String>| {
+        let key = (
+            serde_json::to_string(&selection).unwrap_or_default(),
+            job.clone(),
+        );
+        if seen.insert(key) {
+            out.push(Candidate { selection, job });
+        }
+    };
+
+    // Every tenant job's stored selection (`agent_job_selections_all()`, migration 0305), with the job layer key
+    // from the job's pins — exactly as `compile_pinned` reads the job layer. Decision 2 fallback: a job with no
+    // stored `job_target.selection` uses its job layer's `template_selection`; with neither it has no candidate
+    // (a write to its job layer then fails closed `validation_selection_underivable`).
+    let jobs: Vec<(Uuid, Uuid, String, Option<Value>, Value)> = sqlx::query_as(
+        "SELECT tenant_id, job_id, job_key, selection, pins FROM agent_job_selections_all() \
+          ORDER BY tenant_id, job_key, job_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (_, _, job_key, selection, pins) in jobs {
+        let job = job_of_pins(&pins);
+        let selected = match selection {
+            Some(v) if !v.is_null() => Some(v),
+            _ => job.as_deref().and_then(|j| {
+                all_layers
+                    .iter()
+                    .find(|l| {
+                        l.scope == "job" && l.dimension_key.is_none() && l.job.as_deref() == Some(j)
+                    })
+                    .and_then(|l| l.template_selection.clone())
+                    .filter(|v| !v.is_null())
+            }),
+        };
+        if let Some(v) = selected {
+            let what = format!("job {job_key}");
+            push(parse_selection(&v, &what)?, job);
+        }
+    }
+
+    // Job head layers' and department layers' template selections (a template no tenant job uses yet)
+    for l in all_layers {
+        let Some(ts) = l.template_selection.as_ref().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match l.scope.as_str() {
+            "job" if l.dimension_key.is_none() => {
+                let sel = parse_selection(ts, &format!("layer {}", l.key))?;
+                if let Some(job) = l.job.clone() {
+                    push(sel, Some(job));
+                }
+            }
+            "industry_dept" if l.region.is_none() => {
+                let sel = parse_selection(ts, &format!("layer {}", l.key))?;
+                push(sel, None);
+            }
+            _ => {}
+        }
+    }
+
+    // Every department's own default selection
+    for l in all_layers {
+        if l.scope == "industry_dept" && l.region.is_none() && l.department.is_some() {
+            let selection = Selection {
+                industry: l.industry.clone().unwrap_or_default(),
+                departments: vec![l.key.clone()],
+                ..Selection::default()
+            };
+            push(selection, None);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a `procedure` row write against the effective procedure of every selection that folds the written
+/// layer. `prospective` is the row as it will be current after this revision (fields after the summary recompute,
+/// `rev` = the new revision). Errors, all 422: `invalid_row` with `errors[]` for an invalid effective
+/// `success_criteria`; `validation_selection_underivable` when no derived selection folds the layer;
+/// `validation_incomplete` when the fold inputs (definition rows, stored selections, the target fold) are
+/// unreadable.
+pub(crate) async fn validate_procedure_write(
+    conn: &mut PgConnection,
+    layer: &Layer,
+    prospective: &compile::Row,
+) -> ApiResult<()> {
+    let key = prospective.key.as_str();
+    let head = templates::head_model(&mut *conn).await?;
+    if let Some(first) = head.errors.first() {
+        return Err(ApiError::Unprocessable(
+            "validation_incomplete",
+            format!(
+                "The procedure row {key} in {} cannot be validated: the platform model has unreadable definition \
+                 rows ({}).",
+                layer.key, first.message
+            ),
+        ));
+    }
+    let all_layers = layers::layers(&mut *conn).await?;
+    // the row as this revision will leave it current (layer_head's view: one current row per (layer, kind, key))
+    let mut rows = head.rows.clone();
+    rows.retain(|r| {
+        !(r.layer_id == prospective.layer_id
+            && r.kind == prospective.kind
+            && r.key == prospective.key)
+    });
+    rows.push(prospective.clone());
+    let input = CompileInput {
+        layers: &head.layers,
+        rows: &rows,
+        rules: &head.rules,
+        profiles: &head.profiles,
+        departments: &head.departments,
+    };
+    let target_id = layer.id.to_string();
+    let mut folded_any = false;
+    let mut problems: BTreeSet<String> = BTreeSet::new();
+    for candidate in candidates(&mut *conn, &all_layers).await? {
+        let mut selection = candidate.selection.clone();
+        // D111: a region sub-layer folds only for a selection naming its region; validate it under that shape
+        if let Some(region) = &layer.region {
+            selection.region = Some(region.clone());
+        }
+        if !selection.is_base_only_preview(candidate.job.as_deref())
+            && !selection.hierarchy_issues().is_empty()
+        {
+            // an incomplete selection never compiles to a runtime effective procedure
+            continue;
+        }
+        let layers_for = match compile::folded_layer_ids(
+            &input,
+            &selection,
+            candidate.job.as_deref(),
+        ) {
+            Ok(ids) => ids,
+            Err(errors)
+                if errors
+                    .iter()
+                    .all(|e| e.code == compile::code::PROFILE_NOT_FOUND) =>
+            {
+                // a selection naming an unknown profile cannot compile (profile_not_found); it has no effective
+                // procedure to validate
+                continue;
+            }
+            Err(errors) => {
+                let detail = errors
+                    .iter()
+                    .map(|e| format!("{}: {}", e.code, e.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ApiError::Unprocessable(
+                    "validation_incomplete",
+                    format!(
+                        "The procedure row {key} in {} cannot be validated: the effective fold failed ({detail}).",
+                        layer.key
+                    ),
+                ));
+            }
+        };
+        if !layers_for.iter().any(|id| id == &target_id) {
+            continue; // this selection does not fold the written layer
+        }
+        let folded = match compile::fold_overlay_item(
+            &input,
+            &selection,
+            candidate.job.as_deref(),
+            &target_id,
+            Kind::Procedure,
+            key,
+        ) {
+            Ok(f) => f,
+            Err(errors) => {
+                let detail = errors
+                    .iter()
+                    .map(|e| format!("{}: {}", e.code, e.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ApiError::Unprocessable(
+                    "validation_incomplete",
+                    format!(
+                        "The procedure row {key} in {} cannot be validated: the effective fold failed ({detail}).",
+                        layer.key
+                    ),
+                ));
+            }
+        };
+        folded_any = true;
+        if let Some(fields) = folded.fields {
+            for problem in criteria_problems(key, &fields) {
+                problems.insert(problem);
+            }
+        }
+    }
+    if !folded_any {
+        return Err(ApiError::Unprocessable(
+            "validation_selection_underivable",
+            format!(
+                "The procedure row {key} in {} folds under no derived selection, so its success_criteria cannot be \
+                 validated. A job selection, a job layer template_selection or a department that folds this layer \
+                 is needed.",
+                layer.key
+            ),
+        ));
+    }
+    if !problems.is_empty() {
+        let problems: Vec<String> = problems.into_iter().collect();
+        let errors: Vec<FieldError> = problems
+            .iter()
+            .map(|m| FieldError::new("invalid_value", Some("success_criteria"), m.as_str()))
+            .collect();
+        let message = format!(
+            "The procedure row {key} is not valid: {}",
+            problems.join("; ")
+        );
+        return Err(unprocessable(
+            "invalid_row",
+            message,
+            serde_json::to_value(&errors).unwrap_or(Value::Null),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, json};
+
+    fn step(n: u32, name: &str) -> Value {
+        json!({
+            "step_number": n, "phase": n - 1, "name": name, "operation": "order.read",
+            "variant": null, "modality": "observe", "side_effect": "R", "identity_level": "0",
+            "confirm_back": false, "gate": false, "args": {},
+            "preconditions": [], "postconditions": [], "performed_by": null, "max_per_case": null
+        })
+    }
+
+    fn fields(steps: Value, criteria: Option<Value>) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("label".into(), json!("P"));
+        m.insert("steps".into(), steps);
+        if let Some(c) = criteria {
+            m.insert("success_criteria".into(), c);
+        }
+        m
+    }
+
+    #[test]
+    fn empty_and_absent_criteria_are_valid_for_a_runnable_procedure() {
+        let steps = json!([step(1, "order"), step(2, "handover")]);
+        assert!(criteria_problems("p@1", &fields(steps.clone(), None)).is_empty());
+        assert!(criteria_problems("p@1", &fields(steps.clone(), Some(json!([])))).is_empty());
+        assert!(
+            criteria_problems("p@1", &fields(steps, Some(json!(["order", "handover"])))).is_empty()
+        );
+    }
+
+    #[test]
+    fn prose_unknown_duplicate_and_invalid_ids_are_rejected() {
+        let one = |criteria: Value| {
+            let mut f = fields(json!([step(1, "order"), step(2, "handover")]), None);
+            f.insert("success_criteria".into(), criteria);
+            criteria_problems("p@1", &f)
+        };
+        let prose = one(json!(["the customer was told where the parcel is"]));
+        assert_eq!(prose.len(), 1, "{prose:?}");
+        assert!(prose[0].contains("not a step name"), "{prose:?}");
+
+        let unknown = one(json!(["refund"]));
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert!(unknown[0].contains("names no step"), "{unknown:?}");
+
+        let dup = one(json!(["order", "order"]));
+        assert_eq!(dup.len(), 1, "{dup:?}");
+        assert!(dup[0].contains("repeats"), "{dup:?}");
+
+        let bad_id = one(json!(["Order", "a.b", "a-b", "1x", ""]));
+        assert_eq!(bad_id.len(), 5, "{bad_id:?}");
+        assert!(
+            bad_id.iter().all(|m| m.contains("not a step name")),
+            "{bad_id:?}"
+        );
+
+        let non_string = one(json!(["order", 7]));
+        assert_eq!(non_string.len(), 1, "{non_string:?}");
+        assert!(non_string[0].contains("not a string"), "{non_string:?}");
+
+        let long = one(json!(["a".repeat(33)]));
+        assert_eq!(long.len(), 1, "{long:?}");
+        assert!(long[0].contains("not a step name"), "{long:?}");
+
+        let not_list = one(json!({"order": true}));
+        assert_eq!(not_list.len(), 1, "{not_list:?}");
+        assert!(not_list[0].contains("must be an array"), "{not_list:?}");
+    }
+
+    #[test]
+    fn legacy_non_runnable_rows_are_grandfathered() {
+        // bare step count
+        let count = fields(
+            json!(4),
+            Some(json!(["the customer was told where the parcel is"])),
+        );
+        assert!(criteria_problems("order_status@1", &count).is_empty());
+        // prose steps (operation null) do not decode to ProcedureStep bodies
+        let prose_steps = fields(
+            json!([{"step_number": 1, "phase": 0, "name": "ask", "operation": null}]),
+            Some(json!(["prose"])),
+        );
+        assert!(criteria_problems("x@1", &prose_steps).is_empty());
+        // one undecodable step in an otherwise typed list -> all or nothing (runtime drops the bodies)
+        let mixed = fields(
+            json!([
+                step(1, "order"),
+                {"step_number": 2, "phase": 1, "name": "gate", "operation": null}
+            ]),
+            Some(json!(["prose"])),
+        );
+        assert!(criteria_problems("x@1", &mixed).is_empty());
+    }
+
+    #[test]
+    fn touches_criteria_only_for_steps_or_success_criteria() {
+        assert!(touches_criteria(&json!({"steps": 1})));
+        assert!(touches_criteria(&json!({"success_criteria": []})));
+        assert!(!touches_criteria(&json!({"label": "x"})));
+        assert!(!touches_criteria(&json!({})));
+    }
+}

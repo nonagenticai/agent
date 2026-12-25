@@ -191,6 +191,11 @@ pub async fn write_revision(
     if kind == Kind::KnowledgePack && op != Op::Tombstone {
         crate::knowledge::packs::template::check_declared(&mut *conn, &layer, key).await?;
     }
+    // Issue #251 Part B: a procedure write touching `steps` or `success_criteria` is validated on the effective
+    // folded procedure (never on raw request fields alone — a partial patch merges over inherited layers).
+    let check_procedure = kind == Kind::Procedure
+        && op != Op::Tombstone
+        && super::procedure::touches_criteria(&fields);
     let mut fields = fields;
     let recompute = match op {
         Op::Add => true,
@@ -228,6 +233,19 @@ pub async fn write_revision(
     .fetch_one(&mut *conn)
     .await?;
     let rev = last.unwrap_or(0) + 1;
+    if check_procedure {
+        // the row as this revision will leave it current: `fields` after the summary recompute, at `rev`
+        let prospective = agent_model::compile::Row {
+            id: format!("pending:{key}"),
+            layer_id: layer.id.to_string(),
+            kind: Kind::Procedure,
+            key: key.to_owned(),
+            op,
+            fields: fields.clone(),
+            rev,
+        };
+        super::procedure::validate_procedure_write(&mut *conn, &layer, &prospective).await?;
+    }
     if let Some(id) = current {
         sqlx::query("UPDATE layer_row SET is_current = false WHERE id = $1")
             .bind(id)

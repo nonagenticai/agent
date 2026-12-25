@@ -940,3 +940,971 @@ async fn sql_draft_op_equals_agent_model_draft_op() {
         ]
     );
 }
+
+// --- issue #251 Part B: procedure success_criteria write-time validation ---------------------------------------
+
+/// A `base_dept/<dept>` layer; its key.
+async fn base_dept_layer(owner: &PgPool, dept: &str) -> String {
+    let key = format!("base_dept/{dept}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, department, family, label) VALUES ($1, 'base_dept', $2, $1, $3)",
+    )
+    .bind(&key)
+    .bind(dept)
+    .bind(format!("Base {dept}"))
+    .execute(owner)
+    .await
+    .expect("insert a base_dept layer");
+    key
+}
+
+/// An industry_dept head with an optional D116 archetype `extends`; its key.
+async fn dept_layer_ext(
+    owner: &PgPool,
+    industry: &str,
+    dept: &str,
+    extends: Option<&str>,
+) -> String {
+    let key = format!("industry_dept/{industry}/{dept}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, industry, department, extends, family) \
+         VALUES ($1, 'industry_dept', $2, $3, $4, $1)",
+    )
+    .bind(&key)
+    .bind(industry)
+    .bind(dept)
+    .bind(extends)
+    .execute(owner)
+    .await
+    .expect("insert an industry_dept layer with extends");
+    key
+}
+
+/// A region sub-layer `<parent>/region/<region>` of an existing layer; its key.
+async fn region_layer(owner: &PgPool, parent: &str, region: &str) -> String {
+    let key = format!("{parent}/region/{region}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, industry, department, job, region, family, label) \
+         SELECT $1, scope, industry, department, job, $2, key, label FROM layer WHERE key = $3",
+    )
+    .bind(&key)
+    .bind(region)
+    .bind(parent)
+    .execute(owner)
+    .await
+    .expect("insert a region sub-layer");
+    key
+}
+
+/// A job head layer `job/<job>` with an optional explicit `template_selection`; its key.
+async fn job_layer_sel(owner: &PgPool, job: &str, selection: Option<Value>) -> String {
+    let key = format!("job/{job}");
+    sqlx::query(
+        "INSERT INTO layer (key, scope, job, family, label, template_selection) \
+         VALUES ($1, 'job', $2, $1, $3, $4)",
+    )
+    .bind(&key)
+    .bind(job)
+    .bind(format!("Job {job}"))
+    .bind(selection)
+    .execute(owner)
+    .await
+    .expect("insert a job layer");
+    key
+}
+
+/// A tenant job row (`jobs`) with its pins and optional stored `job_target.selection` (NULL when `None`).
+async fn tenant_job(owner: &PgPool, job_key: &str, selection: Option<Value>, pins: Value) -> Uuid {
+    let tenant = Uuid::new_v4();
+    common::insert_tenant(owner, tenant, &format!("T {job_key}")).await;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (tenant_id, key, label, pins, created_by) \
+         VALUES ($1, $2, $3, $4, 'test') RETURNING id",
+    )
+    .bind(tenant)
+    .bind(job_key)
+    .bind(format!("Job {job_key}"))
+    .bind(&pins)
+    .fetch_one(owner)
+    .await
+    .expect("insert a job");
+    if let Some(sel) = selection {
+        sqlx::query(
+            "INSERT INTO job_target (tenant_id, job_id, selection, updated_by, updated_at) \
+             VALUES ($1, $2, $3, 'test', now())",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(sel)
+        .execute(owner)
+        .await
+        .expect("insert a job_target selection");
+    }
+    id
+}
+
+/// A full `ProcedureStep` object (the shape `procedure_steps_decode` / `base_steps` require).
+fn proc_step(n: u32, name: &str, operation: &str) -> Value {
+    json!({
+        "step_number": n, "phase": n - 1, "name": name, "operation": operation,
+        "variant": null, "modality": "observe", "side_effect": "R", "identity_level": "0",
+        "confirm_back": false, "gate": false, "args": {},
+        "preconditions": [], "postconditions": [], "performed_by": null, "max_per_case": null
+    })
+}
+
+/// A runnable procedure row's fields: `label`, typed `steps` and `success_criteria`.
+fn procedure(label: &str, steps: Value, criteria: Value) -> Value {
+    json!({"label": label, "steps": steps, "success_criteria": criteria})
+}
+
+/// The stored JSON of the default selection of `industry_dept/<industry>/<dept>`.
+fn dept_selection(industry: &str, dept: &str) -> Value {
+    json!({
+        "profile": null,
+        "industry": industry,
+        "departments": [format!("industry_dept/{industry}/{dept}")],
+    })
+}
+
+/// Insert a current `layer_row` directly as the owner (a legacy fixture bypassing `write_revision`).
+async fn insert_current_row(
+    owner: &PgPool,
+    layer_key: &str,
+    kind: Kind,
+    key: &str,
+    op: Op,
+    fields: Value,
+) -> Uuid {
+    let layer_id: Uuid = sqlx::query_scalar("SELECT id FROM layer WHERE key = $1")
+        .bind(layer_key)
+        .fetch_one(owner)
+        .await
+        .expect("layer id");
+    let hash = agent_model::canonical::fields_hash(&fields);
+    sqlx::query_scalar(
+        "INSERT INTO layer_row (layer_id, kind, key, op, fields, rev, is_current, author, fields_hash) \
+         VALUES ($1, $2, $3, $4, $5, 1, true, 'legacy-fixture', $6) RETURNING id",
+    )
+    .bind(layer_id)
+    .bind(kind.as_str())
+    .bind(key)
+    .bind(op.as_str())
+    .bind(&fields)
+    .bind(&hash)
+    .fetch_one(owner)
+    .await
+    .expect("insert a legacy row")
+}
+
+/// (status, code) and the error object's `errors[]` of a detailed refusal.
+fn detailed(r: Result<rows::Row, ApiError>) -> ((u16, &'static str), Map<String, Value>) {
+    match r.expect_err("expected a refusal") {
+        ApiError::Detailed {
+            status,
+            code,
+            extra,
+            ..
+        } => ((status.as_u16(), code), extra),
+        other => panic!("expected a detailed refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn procedure_criteria_decision_1a_accepts_empty_and_valid_step_names() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let dept = dept_layer(&e.owner, "retail", "customer_service").await;
+
+    // [] is valid for a runnable procedure: "no designed final check"
+    let empty = write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "order_status@1",
+        Op::Add,
+        procedure(
+            "Order status",
+            json!([proc_step(1, "order", "order.read")]),
+            json!([]),
+        ),
+    )
+    .await
+    .expect("empty success_criteria is valid");
+    assert_eq!(empty.rev, 1);
+
+    // valid ids naming the effective step names pass
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "return_request@1",
+        Op::Add,
+        procedure(
+            "Return request",
+            json!([
+                proc_step(1, "order", "order.read"),
+                proc_step(2, "rma", "case.create")
+            ]),
+            json!(["order", "rma"]),
+        ),
+    )
+    .await
+    .expect("valid step names pass");
+
+    // an absent success_criteria field reads as [] at runtime
+    write(
+        db,
+        &dept,
+        Kind::Procedure,
+        "cancel_order@1",
+        Op::Add,
+        json!({"label": "Cancel", "steps": [proc_step(1, "order", "order.read")]}),
+    )
+    .await
+    .expect("absent criteria is valid");
+}
+
+#[tokio::test]
+async fn procedure_criteria_decision_1a_rejects_prose_unknown_and_duplicates() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let dept = dept_layer(&e.owner, "retail", "customer_service").await;
+    let steps = json!([
+        proc_step(1, "order", "order.read"),
+        proc_step(2, "delivery", "delivery.read")
+    ]);
+
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &dept,
+            Kind::Procedure,
+            "complaint_intake@1",
+            Op::Add,
+            procedure(
+                "Complaint intake",
+                steps.clone(),
+                json!(["every complaint is recorded as a case"]),
+            ),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("success_criteria"));
+    let msg = extra["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("not a step name"), "{msg}");
+
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &dept,
+            Kind::Procedure,
+            "complaint_intake@2",
+            Op::Add,
+            procedure("Complaint intake", steps.clone(), json!(["refund"])),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    let msg = extra["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("names no step"), "{msg}");
+
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &dept,
+            Kind::Procedure,
+            "complaint_intake@3",
+            Op::Add,
+            procedure("Complaint intake", steps, json!(["order", "order"])),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    let msg = extra["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("repeats"), "{msg}");
+
+    // the refusals wrote no row and no audit entry
+    assert_eq!(
+        count(
+            &e.owner,
+            "SELECT count(*) FROM layer_row WHERE kind = 'procedure'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &e.owner,
+            "SELECT count(*) FROM platform_audit WHERE action = 'layer.revision'"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn procedure_partial_patch_validates_the_inherited_effective_row() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let bd = base_dept_layer(&e.owner, "customer_service").await;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
+
+    // the steps live in the archetype layer (base_dept); the department patches only fields
+    write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "return_request@1",
+        Op::Add,
+        procedure(
+            "Return request",
+            json!([
+                proc_step(1, "order", "order.read"),
+                proc_step(2, "rma", "case.create")
+            ]),
+            json!(["order", "rma"]),
+        ),
+    )
+    .await
+    .expect("base_dept add");
+
+    // a partial patch with only success_criteria folds over the inherited typed steps
+    for (label, criteria) in [
+        ("prose", json!(["the return was filed"])),
+        ("unknown", json!(["refund"])),
+        ("duplicate", json!(["order", "order"])),
+    ] {
+        let refused = write(
+            db,
+            &cs,
+            Kind::Procedure,
+            "return_request@1",
+            Op::Patch,
+            json!({"success_criteria": criteria}),
+        )
+        .await;
+        assert_eq!(refusal(refused), (422, "invalid_row"), "{label}");
+    }
+    let mut tx = reader(db).await;
+    let l = layers::layer_by_key(&mut tx, &cs).await.unwrap();
+    assert!(
+        rows::revisions(&mut tx, l.id, Kind::Procedure, "return_request@1")
+            .await
+            .unwrap()
+            .is_empty(),
+        "refused patches wrote no revision"
+    );
+    drop(tx);
+
+    // [] and valid step names are accepted
+    let empty = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "return_request@1",
+        Op::Patch,
+        json!({"success_criteria": []}),
+    )
+    .await
+    .expect("[] accepted");
+    assert_eq!(empty.rev, 1);
+    let valid = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "return_request@1",
+        Op::Patch,
+        json!({"success_criteria": ["order", "rma"]}),
+    )
+    .await
+    .expect("valid step names accepted");
+    assert_eq!(valid.rev, 2);
+
+    // a patch touching steps drops "rma" while the inherited criteria still name it -> refused
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &cs,
+            Kind::Procedure,
+            "return_request@1",
+            Op::Patch,
+            json!({"steps": [proc_step(1, "order", "order.read")]}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    let msg = extra["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("rma"), "{msg}");
+
+    // giving both fields keeps the effective row valid
+    let ok = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "return_request@1",
+        Op::Patch,
+        json!({
+            "steps": [proc_step(1, "order", "order.read")],
+            "success_criteria": ["order"],
+        }),
+    )
+    .await
+    .expect("steps + matching criteria accepted");
+    assert_eq!(ok.rev, 3);
+
+    // a patch that touches neither steps nor success_criteria runs no criteria validation
+    let ok = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "return_request@1",
+        Op::Patch,
+        json!({"label": "Return request v2"}),
+    )
+    .await
+    .expect("label patch accepted");
+    assert_eq!(ok.rev, 4);
+}
+
+#[tokio::test]
+async fn procedure_legacy_non_runnable_rows_are_grandfathered() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let bd = base_dept_layer(&e.owner, "customer_service").await;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
+
+    // a legacy runnable row with prose criteria, written before validation existed (owner SQL fixture)
+    insert_current_row(
+        &e.owner,
+        &bd,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Add,
+        json!({
+            "label": "Legacy",
+            "steps": [
+                proc_step(1, "order", "order.read"),
+                proc_step(2, "delivery", "delivery.read")
+            ],
+            "success_criteria": ["the customer was told where the parcel is"]
+        }),
+    )
+    .await;
+
+    // an unrelated partial patch on a higher layer stays accepted even though the folded row holds prose criteria
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Patch,
+        json!({"label": "Renamed"}),
+    )
+    .await
+    .expect("label patch accepted");
+
+    // a patch touching success_criteria is validated against the inherited steps: prose refused, valid accepted
+    let refused = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Patch,
+        json!({"success_criteria": ["another prose sentence"]}),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Patch,
+        json!({"success_criteria": ["order"]}),
+    )
+    .await
+    .expect("valid criterion accepted");
+
+    // a bare-count row with prose criteria stays accepted (non-runnable, grandfathered)
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "order_status@1",
+        Op::Add,
+        json!({
+            "label": "Order status",
+            "steps": 4,
+            "success_criteria": ["the customer was told where the parcel is"]
+        }),
+    )
+    .await
+    .expect("bare-count row with prose criteria is grandfathered");
+
+    // a full prose-step rewrite is still refused by procedure_steps_decode
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &cs,
+            Kind::Procedure,
+            "prose_steps@1",
+            Op::Add,
+            json!({
+                "label": "Prose steps",
+                "steps": [{"step_number": 1, "phase": 0, "name": "ask", "operation": null}],
+                "success_criteria": ["prose"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+}
+
+#[tokio::test]
+async fn procedure_region_and_archetype_validation_follows_fold_order() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let bd = base_dept_layer(&e.owner, "customer_service").await;
+    let bd_nl = region_layer(&e.owner, &bd, "nl").await;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
+    let cs_nl = region_layer(&e.owner, &cs, "nl").await;
+
+    write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "handover@1",
+        Op::Add,
+        procedure(
+            "Handover",
+            json!([
+                proc_step(1, "handover", "case.create"),
+                proc_step(2, "notify", "channel.send")
+            ]),
+            json!([]),
+        ),
+    )
+    .await
+    .expect("base_dept archetype add");
+
+    write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "handover@1",
+        Op::Patch,
+        json!({"success_criteria": ["notify"]}),
+    )
+    .await
+    .expect("department patch over the archetype steps");
+
+    // a region sub-layer patch folds after the archetype and the department: prose criteria refused
+    let refused = write(
+        db,
+        &cs_nl,
+        Kind::Procedure,
+        "handover@1",
+        Op::Patch,
+        json!({"success_criteria": ["the person was told"]}),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &cs_nl,
+        Kind::Procedure,
+        "handover@1",
+        Op::Patch,
+        json!({"success_criteria": ["handover"]}),
+    )
+    .await
+    .expect("region sub-layer patch with a valid step name");
+
+    // the archetype's own region sub-layer validates the same way
+    let refused = write(
+        db,
+        &bd_nl,
+        Kind::Procedure,
+        "handover@1",
+        Op::Patch,
+        json!({"success_criteria": ["the person was told"]}),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+}
+
+#[tokio::test]
+async fn procedure_channel_language_and_multi_department_validation() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
+    let billing = dept_layer_ext(&e.owner, "retail", "billing", Some("billing")).await;
+    let job = job_layer_sel(
+        &e.owner,
+        "care",
+        Some(dept_selection("retail", "customer_service")),
+    )
+    .await;
+    let chan_email = dimension_layer(&e.owner, "care", "channel", "email").await;
+    let chan_chat = dimension_layer(&e.owner, "care", "channel", "web_chat").await;
+    let lang_nl = dimension_layer(&e.owner, "care", "language", "nl").await;
+    assert_eq!(job, "job/care");
+
+    // a tenant job whose stored selection names channel=email (Decision 2 helper path)
+    let mut email_selection = dept_selection("retail", "customer_service");
+    email_selection["dimensions"] = json!({"channel": ["email"]});
+    tenant_job(
+        &e.owner,
+        "care_email",
+        Some(email_selection),
+        json!([{"layer": "job/care", "version": 1}]),
+    )
+    .await;
+
+    // channel=email folds only for a selection naming that channel
+    let refused = write(
+        db,
+        &chan_email,
+        Kind::Procedure,
+        "email_reply@1",
+        Op::Add,
+        procedure(
+            "Email reply",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["the customer was emailed"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &chan_email,
+        Kind::Procedure,
+        "email_reply@1",
+        Op::Add,
+        procedure(
+            "Email reply",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await
+    .expect("channel=email add with valid criterion");
+
+    // channel=web_chat is folded by no derived selection -> fail closed
+    let refused = write(
+        db,
+        &chan_chat,
+        Kind::Procedure,
+        "chat_reply@1",
+        Op::Add,
+        procedure(
+            "Chat reply",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+
+    // language layers fold for every selection
+    let refused = write(
+        db,
+        &lang_nl,
+        Kind::Procedure,
+        "lang_only@1",
+        Op::Add,
+        procedure(
+            "Lang",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["the customer was told in Dutch"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &lang_nl,
+        Kind::Procedure,
+        "lang_only@1",
+        Op::Add,
+        procedure(
+            "Lang",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await
+    .expect("language layer add with valid criterion");
+
+    // a multi-department stored selection folds every declared department
+    let mut multi = dept_selection("retail", "customer_service");
+    multi["departments"] = json!([
+        "industry_dept/retail/customer_service",
+        "industry_dept/retail/billing"
+    ]);
+    let job_multi = job_layer_sel(&e.owner, "care_multi", Some(multi.clone())).await;
+    tenant_job(
+        &e.owner,
+        "care_multi_job",
+        Some(multi),
+        json!([{"layer": job_multi, "version": 1}]),
+    )
+    .await;
+    let refused = write(
+        db,
+        &billing,
+        Kind::Procedure,
+        "multi@1",
+        Op::Add,
+        procedure(
+            "Multi",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["prose criterion"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &billing,
+        Kind::Procedure,
+        "multi@1",
+        Op::Add,
+        procedure(
+            "Multi",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await
+    .expect("multi-department add with valid criterion");
+    let _ = cs;
+}
+
+#[tokio::test]
+async fn procedure_job_layer_selection_fallback_and_fail_closed() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let cs = dept_layer_ext(
+        &e.owner,
+        "retail",
+        "customer_service",
+        Some("customer_service"),
+    )
+    .await;
+
+    // fallback 1: a job layer's own template_selection when job_target.selection is NULL
+    let fallback = job_layer_sel(
+        &e.owner,
+        "fallback",
+        Some(dept_selection("retail", "customer_service")),
+    )
+    .await;
+    tenant_job(
+        &e.owner,
+        "fallback_job",
+        None,
+        json!([{"layer": fallback, "version": 1}]),
+    )
+    .await;
+    let refused = write(
+        db,
+        &fallback,
+        Kind::Procedure,
+        "job_proc@1",
+        Op::Add,
+        procedure(
+            "Job proc",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["prose on the job layer"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &fallback,
+        Kind::Procedure,
+        "job_proc@1",
+        Op::Add,
+        procedure(
+            "Job proc",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await
+    .expect("fallback template_selection validates the job layer");
+
+    // fallback 2: stored job_target.selection drives the fold when the job layer has no template_selection
+    let stored = job_layer_sel(&e.owner, "stored", None).await;
+    tenant_job(
+        &e.owner,
+        "stored_job",
+        Some(dept_selection("retail", "customer_service")),
+        json!([{"layer": stored, "version": 1}]),
+    )
+    .await;
+    let refused = write(
+        db,
+        &stored,
+        Kind::Procedure,
+        "job_proc@1",
+        Op::Add,
+        procedure(
+            "Job proc",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["prose from stored selection"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "invalid_row"));
+    write(
+        db,
+        &stored,
+        Kind::Procedure,
+        "job_proc@1",
+        Op::Add,
+        procedure(
+            "Job proc",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await
+    .expect("stored job_target.selection validates the job layer");
+
+    // fail closed: a job layer with neither a stored selection nor a template_selection
+    let noselect = job_layer_sel(&e.owner, "noselect", None).await;
+    tenant_job(
+        &e.owner,
+        "noselect_job",
+        None,
+        json!([{"layer": noselect, "version": 1}]),
+    )
+    .await;
+    let refused = write(
+        db,
+        &noselect,
+        Kind::Procedure,
+        "job_proc@1",
+        Op::Add,
+        procedure(
+            "Job proc",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+
+    // fail closed: an archetype no department extends folds under no selection
+    let orphan = base_dept_layer(&e.owner, "orphan").await;
+    let refused = write(
+        db,
+        &orphan,
+        Kind::Procedure,
+        "orphan@1",
+        Op::Add,
+        procedure(
+            "Orphan",
+            json!([proc_step(1, "notify", "channel.send")]),
+            json!(["notify"]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+
+    // fail closed: unreadable fold inputs (a malformed profile definition row) are validation_incomplete
+    sqlx::query("INSERT INTO layer (key, scope, family) VALUES ('base', 'base', 'base')")
+        .execute(&e.owner)
+        .await
+        .expect("base layer");
+    insert_current_row(
+        &e.owner,
+        "base",
+        Kind::Profile,
+        "broken_profile",
+        Op::Add,
+        json!({}),
+    )
+    .await;
+    let refused = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "order_status@1",
+        Op::Add,
+        procedure(
+            "Order status",
+            json!([proc_step(1, "order", "order.read")]),
+            json!([]),
+        ),
+    )
+    .await;
+    assert_eq!(refusal(refused), (422, "validation_incomplete"));
+}
+
+#[tokio::test]
+async fn procedure_tombstone_is_not_criteria_validated() {
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let cs = dept_layer(&e.owner, "retail", "customer_service").await;
+
+    // a legacy runnable row with prose criteria (owner SQL fixture)
+    insert_current_row(
+        &e.owner,
+        &cs,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Add,
+        json!({
+            "label": "Legacy",
+            "steps": [proc_step(1, "order", "order.read")],
+            "success_criteria": ["the order was read"]
+        }),
+    )
+    .await;
+
+    // the tombstone clears the row without criteria validation
+    let tomb = write(
+        db,
+        &cs,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Tombstone,
+        json!({}),
+    )
+    .await
+    .expect("tombstone accepted");
+    assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
+    assert!(tomb.is_current);
+}
