@@ -423,10 +423,10 @@ struct Binding {
 /// The slot service row's binding fields when it can be pushed to strata: a configured slot service with a
 /// destination and model whose slot sync is not blocked (public host, and chat only in the `openai_chat` format).
 /// `blocked` is the slot-sync block reason precomputed outside any DB connection/transaction.
-fn binding_fields_with(
-    r: &services::EndpointRow,
+fn binding_fields_with<'a>(
+    r: &'a services::EndpointRow,
     blocked: Option<&'static str>,
-) -> Option<(Slot, &str, &str, Option<i64>)> {
+) -> Option<(Slot, &'a str, &'a str, Option<i64>)> {
     let slot = Slot::for_service(&r.service)?;
     let base_url = r.destination_url.as_deref()?;
     let model = r.model.as_deref()?;

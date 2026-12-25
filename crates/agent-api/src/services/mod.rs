@@ -1772,7 +1772,7 @@ pub fn merge_test_draft(
             "destination_url is too long",
         ));
     }
-    let settings = match map.get("settings") {
+    let _settings = match map.get("settings") {
         None | Some(Value::Null) => stored
             .map(|r| r.settings.clone())
             .unwrap_or_else(|| json!({})),
