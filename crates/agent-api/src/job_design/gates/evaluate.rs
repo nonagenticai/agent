@@ -1120,7 +1120,7 @@ mod tests {
             verified_name: None,
             verified_email: None,
             public_text: "You are the assistant for Non-Agentic AI's website.".into(),
-            customer_text: "My name is Proof Lead, my email is lp-0b04949f@example.com, and my company is Proof Ventures Ltd.".into(),
+            customer_text: "My name is Proof Lead, my email is lp-proof@example.com, and my company is Proof Ventures Ltd.".into(),
         };
         let mut lead_ctx = lead_ctx;
         lead_ctx.facts = json!({"assistant": {"answer": lead_reply}, "tool0_0": {"result": "ok"}});

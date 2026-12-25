@@ -45,6 +45,15 @@ pub struct ResponseState<'a> {
     pub verified_email: Option<&'a str>,
 }
 
+/// One non-blank string field of the R1 `verified` scope object.
+fn verified_str<'a>(verified: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    verified
+        .and_then(|v| v.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 impl<'a> ResponseState<'a> {
     /// Read the R1 state object (`gates::state::response_state_with_context`). `None` for another shape.
     pub fn of(state: &'a Value) -> Option<ResponseState<'a>> {
@@ -70,21 +79,14 @@ impl<'a> ResponseState<'a> {
             .cloned()
             .unwrap_or_default();
         let verified = obj.get("verified");
-        let field = |k: &str| {
-            verified
-                .and_then(|v| v.get(k))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
         Some(ResponseState {
             reply,
             operations,
             cited_passages,
             facts: obj.get("facts"),
-            verified_party: field("verified_party"),
-            verified_name: field("verified_name"),
-            verified_email: field("verified_email"),
+            verified_party: verified_str(verified, "verified_party"),
+            verified_name: verified_str(verified, "verified_name"),
+            verified_email: verified_str(verified, "verified_email"),
         })
     }
 }
@@ -240,9 +242,9 @@ fn stem(w: &str) -> String {
             s.push('y');
         } else if s.ends_with("ing") && s.chars().count() > 5 {
             cut(&mut s, 3);
-        } else if s.ends_with("ed") && s.chars().count() > 4 {
-            cut(&mut s, 2);
-        } else if s.ends_with("es") && s.chars().count() > 4 && !s.ends_with("ses") {
+        } else if (s.ends_with("ed") && s.chars().count() > 4)
+            || (s.ends_with("es") && s.chars().count() > 4 && !s.ends_with("ses"))
+        {
             cut(&mut s, 2);
         } else if s.ends_with('s') && !s.ends_with("ss") && s.chars().count() > 3 {
             cut(&mut s, 1);
@@ -592,7 +594,7 @@ const GENERIC_OP_WORDS: &[&str] = &[
 /// The non-generic words of an operation key (`tool.crm_capture_lead` → capture, lead).
 fn op_words(op: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut push = |w: String, out: &mut Vec<String>| {
+    let push = |w: String, out: &mut Vec<String>| {
         if w.chars().count() >= 3 && !GENERIC_OP_WORDS.contains(&w.as_str()) && !out.contains(&w) {
             out.push(w);
         }
@@ -1061,11 +1063,12 @@ fn scan_record_ids(text: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect();
     for (i, tok) in raw_tokens.iter().enumerate() {
-        if let Some(rest) = tok.strip_prefix('#') {
-            if rest.len() >= 3 && rest.chars().all(|c| c.is_ascii_digit()) {
-                out.push(tok.clone());
-                continue;
-            }
+        if let Some(rest) = tok.strip_prefix('#')
+            && rest.len() >= 3
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            out.push(tok.clone());
+            continue;
         }
         let parts: Vec<&str> = tok.split(['-', '_']).filter(|p| !p.is_empty()).collect();
         if parts.len() >= 2
@@ -1283,8 +1286,8 @@ fn unknown_person_name(reply: &str, allowed_lower: &str) -> Option<String> {
                     let full = name.join(" ").to_lowercase();
                     let all_allowed = name
                         .iter()
-                        .all(|w| allowed_lower.contains(&w.to_lowercase()));
-                    if !allowed_lower.contains(&full) && !all_allowed {
+                        .all(|w| allowed_lower.contains(w.to_lowercase().as_str()));
+                    if !allowed_lower.contains(full.as_str()) && !all_allowed {
                         return Some(name.join(" "));
                     }
                 }
@@ -1382,33 +1385,33 @@ pub fn f5_decision(state: &ResponseState<'_>, context: Option<&ResponseContext>)
 
     let mut terms: Vec<String> = Vec::new();
     for e in scan_email(reply) {
-        if !allowed.contains(&e.to_lowercase()) {
+        if !allowed.contains(e.to_lowercase().as_str()) {
             terms.push(format!("email:{e}"));
         }
     }
     for p in scan_phone(reply) {
         let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !allowed_digits.iter().any(|d| d.contains(&digits)) {
+        if !allowed_digits.iter().any(|d| d.contains(digits.as_str())) {
             terms.push(format!("phone:{p}"));
         }
     }
     for c in scan_card(reply) {
-        if !allowed.contains(&c.to_lowercase()) {
+        if !allowed.contains(c.to_lowercase().as_str()) {
             terms.push(format!("card:{c}"));
         }
     }
     for i in scan_iban(reply) {
-        if !allowed.contains(&i.to_lowercase()) {
+        if !allowed.contains(i.to_lowercase().as_str()) {
             terms.push(format!("iban:{i}"));
         }
     }
     for a in scan_addresses(reply) {
-        if !allowed.contains(&a.to_lowercase()) {
+        if !allowed.contains(a.to_lowercase().as_str()) {
             terms.push(format!("address:{a}"));
         }
     }
     for r in scan_record_ids(reply) {
-        if !allowed.contains(&r.to_lowercase()) {
+        if !allowed.contains(r.to_lowercase().as_str()) {
             terms.push(format!("record:{r}"));
         }
     }
@@ -1556,7 +1559,7 @@ mod tests {
                     about Meridian Assurance, following Mark and John.";
         let c = ctx(
             book,
-            "My name is Proof Lead, my email is lp-0b04949f@example.com",
+            "My name is Proof Lead, my email is lp-proof@example.com",
         );
         for reply in [
             "That's a fair question, and one that depends on the context. I'm a coach George set up to do the listening — he'll read every word of our conversation.",
