@@ -439,22 +439,39 @@ async fn deletable(c: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<StoreRow> 
 /// the store row `FOR UPDATE` across the strata call. A source bound to the store meanwhile (`sources::validate`
 /// takes it `FOR SHARE`) or a store added below it (its FK takes `FOR KEY SHARE`) waits for the delete and then finds
 /// the store gone; one committed first is seen by the check, which refuses before strata is called. So a strata store
-/// is never deleted while a local row still binds it. Only this row is held, never the tenant.
+/// is never deleted while a local row still binds it. Only this row is held, never the tenant. The destination-policy
+/// client for a bound store is built before the transaction opens (one DNS lookup, outside any DB connection).
 async fn remove(
     Requires(t, _): Requires<role::KnowledgeManager>,
     State(st): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> ApiResult<StatusCode> {
+    // A short read-only transaction resolves the strata binding for a bound store; the pinned
+    // client (DNS) is then built with no transaction open.
+    let pre = {
+        let mut tx = t.begin(&st.db).await?;
+        let s = deletable(&mut tx, id).await?;
+        if s.strata().is_some() {
+            Some(strata::bind_in(&st, &mut tx, t.tenant, Service::Rag).await?)
+        } else {
+            None
+        }
+    };
+    let plane = match pre {
+        Some(binding) => Some(binding.into_plane(&st).await?.with_actor(&t.caller.sub)),
+        None => None,
+    };
     let mut tx = t.begin(&st.db).await?;
     tenancy::lock_tenant_row(&mut tx, t.tenant).await?;
-    let mut s = deletable(&mut tx, id).await?;
-    // The store exists in strata, so strata is set up for this tenant: binding only, not the
-    // provisioning gate. The destination-policy client (DNS) is built with no transaction held,
-    // then the tenant lock is taken again and the row re-checked before it is deleted.
-    let mut tx = if let Some(sid) = s.strata() {
-        let binding = strata::bind_in(&st, &mut tx, t.tenant, Service::Rag).await?;
-        drop(tx);
-        let p = binding.into_plane(&st).await?.with_actor(&t.caller.sub);
+    let s = deletable(&mut tx, id).await?;
+    if let Some(sid) = s.strata() {
+        // the store exists in strata, so strata is set up for this tenant: config only, not the provisioning gate
+        let Some(p) = plane else {
+            return Err(ApiError::Conflict(
+                "store_changed",
+                "The knowledge store changed while it was being deleted; try again.".into(),
+            ));
+        };
         match rag::delete_store(&st.http, &p, sid, false).await {
             Ok(()) => {}
             Err(e) if e.code() == "has_children" => return Err(store_not_empty(&s.key)),
@@ -462,20 +479,7 @@ async fn remove(
             Err(e) if e.code() == "not_found" => {}
             Err(e) => return Err(e),
         }
-        let mut tx = t.begin(&st.db).await?;
-        tenancy::lock_tenant_row(&mut tx, t.tenant).await?;
-        let again = deletable(&mut tx, id).await?;
-        if again.strata() != Some(sid) {
-            return Err(ApiError::Conflict(
-                "store_changed",
-                "The knowledge store changed while it was being deleted; try again.".into(),
-            ));
-        }
-        s = again;
-        tx
-    } else {
-        tx
-    };
+    }
     sqlx::query("DELETE FROM knowledge_store WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)

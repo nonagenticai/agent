@@ -412,6 +412,19 @@ async fn services_problems_carry_instance_request_id_and_allow() {
     assert_eq!(r.body["instance"], "/api/services/llm_medium/unknown/path");
     assert_eq!(r.body["request_id"], "req-261-404");
 
+    // A trailing slash on the collection or a service path is a 404 problem too.
+    for (path, rid) in [
+        ("/api/services/", "req-261-slash-a"),
+        ("/api/services/llm_medium/", "req-261-slash-b"),
+    ] {
+        let r = raw_with(&e, "GET", path, Some(&admin), Some(rid), json!({})).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {:?}", r.body);
+        assert_eq!(r.content_type, "application/problem+json", "{path}");
+        assert_eq!(r.body["type"], "not_found", "{path}: {:?}", r.body);
+        assert_eq!(r.body["instance"], path);
+        assert_eq!(r.body["request_id"], rid);
+    }
+
     // A wrong method is a problem 405 carrying the RFC-required Allow header.
     let r = raw_with(
         &e,
