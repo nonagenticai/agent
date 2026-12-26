@@ -62,8 +62,8 @@ pub fn r1_judge_budget() -> Duration {
     })
 }
 
-/// Test-only: override the R1 judge budget for the current thread (debug builds only; a no-op in release). An
-/// integration test uses a small budget to exercise the timeout path without waiting the 30 s default.
+// Test-only thread-local override of the R1 judge budget (debug builds only; compiled out in release). An
+// integration test uses a small budget to exercise the timeout path without waiting the 30 s default.
 #[cfg(debug_assertions)]
 thread_local! {
     static TEST_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
