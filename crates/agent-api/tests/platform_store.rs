@@ -13,6 +13,7 @@ use agent_api::platform::hooks::{BoxFuture, GeneratorGuard, NoHooks};
 use agent_api::platform_db::begin_platform;
 use agent_model::kinds::{Kind, Op};
 use agent_model::tags::{draft_op, member_keys};
+use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -1105,6 +1106,34 @@ async fn insert_current_row(
     .expect("insert a legacy row")
 }
 
+/// The id of layer `key`.
+async fn layer_id_of(owner: &PgPool, key: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM layer WHERE key = $1")
+        .bind(key)
+        .fetch_one(owner)
+        .await
+        .unwrap_or_else(|e| panic!("layer {key}: {e}"))
+}
+
+/// `POST /api/layers/{id}/rows` as super_admin: (status, body).
+async fn post_row(
+    e: &common::TestEnv,
+    layer_key: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    let id = layer_id_of(&e.owner, layer_key).await;
+    common::send(
+        &e.app,
+        common::json(
+            "POST",
+            &format!("/api/layers/{id}/rows"),
+            Some(&common::super_admin()),
+            body,
+        ),
+    )
+    .await
+}
+
 /// (status, code) and the error object's `errors[]` of a detailed refusal.
 fn detailed(r: Result<rows::Row, ApiError>) -> ((u16, &'static str), Map<String, Value>) {
     match r.expect_err("expected a refusal") {
@@ -1428,6 +1457,389 @@ async fn procedure_partial_patch_validates_the_inherited_effective_row() {
     .await
     .expect("label patch accepted");
     assert_eq!(ok.rev, 4);
+}
+
+#[tokio::test]
+async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_key() {
+    // An orphan `base_dept/<a>` row is validated stand-alone ONLY when no other layer of any scope defines a
+    // procedure row for the same key. Legal procedure holders — a job head, a non-extending industry_dept
+    // layer and its region sub-layer, another department's base_dept layer — all make the write fail closed
+    // with `validation_selection_underivable` (no fold context is guessed or merged).
+    let e = common::env_bare().await;
+    let bd = base_dept_layer(&e.owner, "cs").await;
+    let steps = json!([
+        proc_step(1, "order", "order.read"),
+        proc_step(2, "notify", "channel.send")
+    ]);
+
+    // a job head layer with its own template selection; its procedure row is created through the route
+    job_layer_sel(
+        &e.owner,
+        "j",
+        Some(dept_selection("retail", "customer_service")),
+    )
+    .await;
+    let (s, b) = post_row(
+        &e,
+        "job/j",
+        json!({
+            "kind": "procedure",
+            "key": "job_proc@1",
+            "op": "add",
+            "fields": procedure("Job", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // a non-extending industry_dept layer and its region sub-layer (a stored selection names region nl)
+    let dept = dept_layer_ext(&e.owner, "retail", "accounts", None).await;
+    let (s, b) = post_row(
+        &e,
+        &dept,
+        json!({
+            "kind": "procedure",
+            "key": "dept_proc@1",
+            "op": "add",
+            "fields": procedure("Accounts", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let dept_nl = region_layer(&e.owner, &dept, "nl").await;
+    let mut nl_selection = dept_selection("retail", "accounts");
+    nl_selection["region"] = json!("nl");
+    tenant_job(&e.owner, "region_nl_job", Some(nl_selection), json!([])).await;
+    let (s, b) = post_row(
+        &e,
+        &dept_nl,
+        json!({
+            "kind": "procedure",
+            "key": "region_proc@1",
+            "op": "add",
+            "fields": procedure("Accounts NL", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // another department's base_dept layer
+    let other_bd = base_dept_layer(&e.owner, "hr").await;
+    let (s, b) = post_row(
+        &e,
+        &other_bd,
+        json!({
+            "kind": "procedure",
+            "key": "other_bd_proc@1",
+            "op": "add",
+            "fields": procedure("HR", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // a job dimension layer (job/j/channel=email) folded by a stored selection naming channel=email
+    let dim_email = dimension_layer(&e.owner, "j", "channel", "email").await;
+    let mut email_selection = dept_selection("retail", "accounts");
+    email_selection["dimensions"] = json!({"channel": ["email"]});
+    tenant_job(
+        &e.owner,
+        "dim_email_job",
+        Some(email_selection),
+        json!([{"layer": "job/j", "version": 1}]),
+    )
+    .await;
+    let (s, b) = post_row(
+        &e,
+        &dim_email,
+        json!({
+            "kind": "procedure",
+            "key": "dim_proc@1",
+            "op": "add",
+            "fields": procedure("Email channel", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    for key in [
+        "job_proc@1",
+        "dept_proc@1",
+        "region_proc@1",
+        "other_bd_proc@1",
+        "dim_proc@1",
+    ] {
+        let (s, b) = post_row(
+            &e,
+            &bd,
+            json!({
+                "kind": "procedure",
+                "key": key,
+                "op": "add",
+                "fields": procedure("Orphan", steps.clone(), json!(["notify"]))
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{key}: {b}");
+        assert_eq!(
+            b["error"]["code"], "validation_selection_underivable",
+            "{key}: {b}"
+        );
+    }
+
+    // a tombstoned current row in another layer counts conservatively too
+    let (s, b) = post_row(
+        &e,
+        "job/j",
+        json!({
+            "kind": "procedure",
+            "key": "job_proc@1",
+            "op": "tombstone",
+            "expected_rev": 1,
+            "fields": {}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "job_proc@1",
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["notify"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(
+        b["error"]["code"], "validation_selection_underivable",
+        "{b}"
+    );
+
+    // an orphan base_dept row that already has its own live row for a key while another layer also defines
+    // that key: a patch on the orphan still fails closed (never validated stand-alone, never merged)
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "shared_live@1",
+            "op": "add",
+            "fields": procedure("Shared", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_row(
+        &e,
+        "job/j",
+        json!({
+            "kind": "procedure",
+            "key": "shared_live@1",
+            "op": "add",
+            "fields": procedure("Shared job", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "shared_live@1",
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": {"success_criteria": ["the customer was told"]}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(
+        b["error"]["code"], "validation_selection_underivable",
+        "{b}"
+    );
+
+    // an unrelated key in another layer does not block the archetype
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "unrelated_proc@1",
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["notify"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 1, "{b}");
+}
+
+#[tokio::test]
+async fn procedure_orphan_base_dept_route_own_row_semantics() {
+    // An orphan `base_dept/<a>` layer with no row in any other layer validates its own row sequence through
+    // the authored route: add/patch/tombstone semantics, criteria on the runnable row, and the runnable ->
+    // non-runnable rule.
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let bd = base_dept_layer(&e.owner, "orphan_route").await;
+    let key = "orphan_proc@1";
+    let steps = json!([
+        proc_step(1, "order", "order.read"),
+        proc_step(2, "handover", "case.create")
+    ]);
+
+    // a patch on a missing own row -> 404 row_not_found (authored-route semantics)
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": {"success_criteria": ["order"]}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(b["error"]["code"], "row_not_found", "{b}");
+
+    // prose criteria on a runnable add -> 422 invalid_row, field success_criteria
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["the customer was told"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "invalid_row", "{b}");
+    assert_eq!(b["error"]["errors"][0]["field"], "success_criteria", "{b}");
+
+    // valid steps + criteria -> 201
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["order", "handover"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 1, "{b}");
+
+    // an add over the existing own row -> 409 duplicate_add; a direct store write matches the route semantics
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["order"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "duplicate_add", "{b}");
+    let refused = write(
+        db,
+        &bd,
+        Kind::Procedure,
+        key,
+        Op::Add,
+        procedure("Orphan", steps.clone(), json!(["order"])),
+    )
+    .await;
+    assert_eq!(refusal(refused), (409, "duplicate_add"));
+    let refused = write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "missing@1",
+        Op::Patch,
+        json!({"success_criteria": ["order"]}),
+    )
+    .await;
+    assert_eq!(refusal(refused), (404, "row_not_found"));
+
+    // a partial prose patch over the runnable row drops the typed steps -> 422 invalid_row, field steps
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": {"success_criteria": ["the customer was told"]}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "invalid_row", "{b}");
+    assert_eq!(b["error"]["errors"][0]["field"], "steps", "{b}");
+
+    // a full-fields patch with matching criteria -> 201 rev 2
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": procedure(
+                "Orphan v2",
+                json!([proc_step(1, "order", "order.read")]),
+                json!(["order"])
+            )
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 2, "{b}");
+
+    // a tombstone removes the row -> 201 rev 3; adding the retired key again is add_tombstoned
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "tombstone",
+            "expected_rev": 2,
+            "fields": {}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 3, "{b}");
+    assert_eq!(b["op"], "tombstone", "{b}");
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["order"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "add_tombstoned", "{b}");
 }
 
 #[tokio::test]
@@ -2441,9 +2853,9 @@ async fn procedure_job_layer_selection_fallback_and_fail_closed() {
     .await;
     assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
 
-    // fail closed: an archetype no department extends folds under no selection
+    // a base_dept archetype no department extends validates its own row stand-alone (not fail closed)
     let orphan = base_dept_layer(&e.owner, "orphan").await;
-    let refused = write(
+    write(
         db,
         &orphan,
         Kind::Procedure,
@@ -2455,8 +2867,8 @@ async fn procedure_job_layer_selection_fallback_and_fail_closed() {
             json!(["notify"]),
         ),
     )
-    .await;
-    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+    .await
+    .expect("an orphan base_dept archetype validates its own row");
 
     // an unparseable stored selection is skipped per candidate, never poisoning unrelated writes
     let broken = job_layer_sel(&e.owner, "broken", None).await;
@@ -2595,12 +3007,40 @@ async fn procedure_tombstone_removal_is_accepted() {
         "the effective procedure is gone"
     );
 
-    // a tombstone on a layer NO derived selection folds is refused like any other write (fail closed):
-    // validation cannot prove the removal removes the effective procedure
+    // a tombstone on an orphan base_dept archetype (no derived selection folds it) removes the layer's own
+    // row stand-alone, like a tombstone that removes the effective procedure
     let orphan = base_dept_layer(&e.owner, "orphan_tomb").await;
     insert_current_row(
         &e.owner,
         &orphan,
+        Kind::Procedure,
+        "orphan_legacy@1",
+        Op::Add,
+        json!({
+            "label": "Legacy",
+            "steps": [proc_step(1, "order", "order.read")],
+            "success_criteria": ["the order was read"]
+        }),
+    )
+    .await;
+    let tomb = write(
+        db,
+        &orphan,
+        Kind::Procedure,
+        "orphan_legacy@1",
+        Op::Tombstone,
+        json!({}),
+    )
+    .await
+    .expect("tombstone on an orphan base_dept archetype removes it");
+    assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
+
+    // a tombstone on a NON-base_dept layer no derived selection folds is still refused (fail closed):
+    // validation cannot prove the removal removes the effective procedure
+    let noselect = job_layer_sel(&e.owner, "orphan_tomb_job", None).await;
+    insert_current_row(
+        &e.owner,
+        &noselect,
         Kind::Procedure,
         "legacy@1",
         Op::Add,
@@ -2613,7 +3053,7 @@ async fn procedure_tombstone_removal_is_accepted() {
     .await;
     let refused = write(
         db,
-        &orphan,
+        &noselect,
         Kind::Procedure,
         "legacy@1",
         Op::Tombstone,
@@ -2791,11 +3231,11 @@ async fn procedure_tombstone_that_leaves_a_non_runnable_stub_is_refused() {
 async fn procedure_add_without_steps_or_criteria_is_still_validated() {
     let e = common::env_bare().await;
     let db = &e.state.db;
-    // an add defines the row: a label-only add on a layer no selection folds fails closed
-    let orphan = base_dept_layer(&e.owner, "orphan_add").await;
+    // an add defines the row: a label-only add on a non-base_dept layer no selection folds still fails closed
+    let noselect = job_layer_sel(&e.owner, "orphan_add_job", None).await;
     let refused = write(
         db,
-        &orphan,
+        &noselect,
         Kind::Procedure,
         "label_only@1",
         Op::Add,
@@ -2803,6 +3243,20 @@ async fn procedure_add_without_steps_or_criteria_is_still_validated() {
     )
     .await;
     assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+
+    // an orphan base_dept archetype validates its own row stand-alone: a label-only add is a legacy
+    // non-runnable row (no steps -> grandfathered, no criteria to check) and is accepted
+    let orphan = base_dept_layer(&e.owner, "orphan_add").await;
+    write(
+        db,
+        &orphan,
+        Kind::Procedure,
+        "label_only@1",
+        Op::Add,
+        json!({"label": "Label only"}),
+    )
+    .await
+    .expect("label-only add on an orphan base_dept archetype is accepted stand-alone");
 
     // on a folded layer the same label-only add is accepted (no steps -> non-runnable; no criteria to check)
     let dept = dept_layer(&e.owner, "retail", "customer_service").await;
