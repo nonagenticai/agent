@@ -12,9 +12,15 @@
 //!   `provider_deleted` / kind mismatch / `secret_unreadable`, 503 without the keyring) is a Laya failure: the fail
 //!   policy decides (`failed_closed` hands over). There is no `llm_small` failover or contest: verdicts come only
 //!   from the tenant's `decision_model`, and an outage stays an outage. A database failure is the caller's error.
-//! - Usage: one `usage_event` row per Laya call (`source = "gate"`), written with metering emit OFF whatever the
-//!   deployment says: Laya is billed by license-authz on the Laya licence, so agent writes no outbox / billing row
-//!   (plan "Global constraints", no double billing).
+//! - R1 split (#256, measured Candidate B): the platform F3 / F5 / F7 questions are asked to the tenant's
+//!   dedicated `gate_judge` service (measured v2 prompt + guided json_schema); every other R1 question stays on
+//!   `decision_model`. A missing/unconfigured `gate_judge` row falls back to `decision_model` for F3/F5/F7 (no
+//!   regression); both calls run concurrently when both subsets are non-empty and merge in design order, then the
+//!   deterministic email backstop runs once on the merged point. P1 / P2 are untouched.
+//! - Usage: one `usage_event` row per model call (`source = "gate"`, `use` = the point's label: `gate_r1` for the
+//!   judge and the Laya part alike, the model field distinguishes them), written with metering emit OFF whatever
+//!   the deployment says: Laya is billed by license-authz on the Laya licence and the router meters `local-llm`,
+//!   so agent writes no outbox / billing row (plan "Global constraints", no double billing).
 //! - The verdict log ([`log`]): one `gate_evaluation` row per runtime gate-point call that asked something with a
 //!   bound provider (T12: an unbound point logs nothing), and
 //!   one `gate_answer` row per asked question (the answer LABEL and key, never the customer or reply text). The
@@ -29,13 +35,14 @@ use uuid::Uuid;
 use super::evaluate::{self, Outcome, PointResult};
 use super::laya::{LayaClient, LayaError};
 use super::library;
+use super::r1_judge::r1_judge_budget;
 use super::state::ResponseContext;
 use crate::conversations::store;
 use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
-    EffGateQuestion, GateAction, GateDecision, GatePoint, GateType, SkippedQuestion,
+    EffGateQuestion, GateAction, GateDecision, GatePoint, GateType, QuestionOrigin, SkippedQuestion,
 };
 use crate::providers::llm::{self, Use};
 use crate::runtime::gates::GateVerdict;
@@ -288,12 +295,94 @@ impl CallUse {
     }
 }
 
+/// Whether `q` is one of the platform R1 questions the dedicated `gate_judge` service judges (F3/F5/F7).
+fn is_r1_judge_question(q: &EffGateQuestion) -> bool {
+    q.point == GatePoint::R1
+        && q.origin == QuestionOrigin::Platform
+        && matches!(q.key.as_str(), "F3" | "F5" | "F7")
+}
+
+/// A resolved `gate_judge` binding, or why it cannot serve.
+enum JudgeBound {
+    /// Usable: the judge client (its own `R1_JUDGE_BUDGET_SECS` budget).
+    Usable(Bound),
+    /// No usable registration (absent / unconfigured / token missing / no keyring): fall back to `decision_model`.
+    Missing,
+    /// Bound but unusable (provider deleted, kind mismatch, unreadable secret): a judge failure (fail closed).
+    Failed(LayaError),
+}
+
+/// The `gate_judge` provider of the tenant: `Ok(JudgeBound::Missing)` when there is no usable row (fallback to
+/// `decision_model`), `Ok(JudgeBound::Failed(..))` when bound but unusable (a gate failure), `Err` a database
+/// failure. Resolved in its own short transaction; no transaction is open during the judge call.
+async fn judge_provider(st: &AppState, tenant: Uuid, job: &JobRef) -> ApiResult<JudgeBound> {
+    let mut tx = store::begin_job(&st.db, tenant, job.id).await?;
+    let resolved = match llm::resolve_service(&mut tx, st, tenant, "gate_judge").await {
+        Ok(r) => Ok(r),
+        // T12: a process without the provider keyring cannot reach a keyed binding; fall back to the
+        // decision_model path, which applies the same unbound semantics.
+        Err(ApiError::Unavailable(UNCONFIGURED, ..)) => Ok(None),
+        // Absent row / missing destination / missing required token: fall back to decision_model for F3/F5/F7.
+        Err(ApiError::Unavailable("unconfigured", ..)) => Ok(None),
+        Err(ApiError::Unprocessable("token_required", _)) => Ok(None),
+        Err(ApiError::Conflict(code, _)) => Err(cannot_serve(code)),
+        Err(ApiError::Unavailable(code, ..)) if code != "unavailable" => Err(cannot_serve(code)),
+        Err(e) => return Err(e),
+    };
+    tx.commit().await?;
+    let r = match resolved {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(JudgeBound::Missing),
+        Err(e) => return Ok(JudgeBound::Failed(e)),
+    };
+    let provider_id = r
+        .provider_id
+        .map_or_else(|| r.service.clone(), |p| p.to_string());
+    Ok(LayaClient::for_resolved_with_timeout(
+        &r,
+        &st.cfg.connector_policy,
+        tenant,
+        r1_judge_budget(),
+    )
+    .await
+    .map(|client| {
+        JudgeBound::Usable(Bound {
+            client,
+            provider_id,
+            funding: r.funding,
+        })
+    })
+    .unwrap_or_else(JudgeBound::Failed))
+}
+
 /// Run one gate point: select, resolve, ask Laya (one call, within the client's budget), record the usage of every
 /// call made and, with `input.log`, write the verdict log. A database failure is an error; a Laya failure is a
-/// verdict. Verdicts come only from the tenant's `decision_model`: there is no `llm_small` failover or contest.
+/// verdict. Verdicts come only from the tenant's `decision_model` and — for platform R1 F3/F5/F7 — the tenant's
+/// `gate_judge`; there is no `llm_small` failover or contest.
 pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun> {
     let sel = select(input.questions, input.point, input.tool);
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
+    if input.point == GatePoint::R1 && !sel.asked.is_empty() {
+        let (judge_qs, model_qs): (Vec<&EffGateQuestion>, Vec<&EffGateQuestion>) = sel
+            .asked
+            .iter()
+            .copied()
+            .partition(|q: &&EffGateQuestion| is_r1_judge_question(*q));
+        if !judge_qs.is_empty() {
+            match judge_provider(st, input.tenant, input.job).await? {
+                JudgeBound::Missing => {
+                    tracing::warn!(
+                        job = %input.job.key,
+                        "gate_judge_unconfigured_fallback_decision_model"
+                    );
+                }
+                judge => {
+                    return evaluate_r1_split(st, input, sel, asked, judge, judge_qs, model_qs)
+                        .await;
+                }
+            }
+        }
+    }
     let bound = if sel.asked.is_empty() {
         Ok(None)
     } else {
@@ -331,6 +420,84 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
             first
         }
     };
+    finish_evaluate(st, input, sel, asked, result, calls, primary_bound).await
+}
+
+/// The R1 split run: platform F3/F5/F7 on `gate_judge` and every other R1 question on `decision_model`. The
+/// `gate_judge` provider is already resolved; `decision_model` is resolved in its own short transaction when the
+/// model subset is non-empty. Both calls run concurrently (`tokio::join!`), their results merge in design order
+/// ([`evaluate::merge_point_results`]) and the deterministic safety nets run once after the merge.
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_r1_split(
+    st: &AppState,
+    input: EvalInput<'_>,
+    sel: Selection<'_>,
+    asked: Vec<String>,
+    judge: JudgeBound,
+    judge_qs: Vec<&EffGateQuestion>,
+    model_qs: Vec<&EffGateQuestion>,
+) -> ApiResult<GateRun> {
+    let state = input.state.clone();
+    let model_bound = if model_qs.is_empty() {
+        None
+    } else {
+        Some(provider(st, input.tenant, input.job, input.of).await?)
+    };
+    let judge_primary = !matches!(&judge, JudgeBound::Missing);
+    let model_primary = model_bound.as_ref().is_some_and(|b| !matches!(b, Ok(None)));
+    let primary_bound = judge_primary || model_primary;
+
+    let judge_state = state.clone();
+    let model_state = state.clone();
+    let judge_fut = async move {
+        match judge {
+            JudgeBound::Usable(b) => {
+                let r = evaluate::evaluate_r1_judge(Some(&b.client), judge_state, &judge_qs).await;
+                let call = CallUse::of(b, &r);
+                (r, Some(call))
+            }
+            JudgeBound::Failed(e) => (PointResult::failed(&judge_qs, &e), None),
+            JudgeBound::Missing => unreachable!("a missing gate_judge is handled before the split"),
+        }
+    };
+    let model_fut = async move {
+        let Some(bound) = model_bound else {
+            return (None, None);
+        };
+        match bound {
+            Err(e) => (Some(PointResult::failed(&model_qs, &e)), None),
+            Ok(None) => (
+                Some(evaluate::evaluate_core(None, model_state, &model_qs).await),
+                None,
+            ),
+            Ok(Some(b)) => {
+                let r = evaluate::evaluate_core(Some(&b.client), model_state, &model_qs).await;
+                let call = CallUse::of(b, &r);
+                (Some(r), Some(call))
+            }
+        }
+    };
+    let ((judge_result, judge_call), (model_result, model_call)) =
+        tokio::join!(judge_fut, model_fut);
+
+    let mut parts = vec![judge_result];
+    if let Some(m) = model_result {
+        parts.push(m);
+    }
+    let mut result = evaluate::merge_point_results(&asked, parts);
+    evaluate::apply_deterministic_with_context(
+        &sel.asked,
+        &state,
+        input.response_context,
+        &mut result,
+    );
+    let mut calls = Vec::new();
+    if let Some(c) = judge_call {
+        calls.push(c);
+    }
+    if let Some(c) = model_call {
+        calls.push(c);
+    }
     finish_evaluate(st, input, sel, asked, result, calls, primary_bound).await
 }
 
