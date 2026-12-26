@@ -346,14 +346,29 @@ pub fn internal_router_base(
         .then(|| internal.to_string())
 }
 
-/// Test-only: pin an in-cluster hostname to a loopback address for [`internal_client`] (debug builds only; a
-/// no-op in release). Mirrors [`crate::services::policy::allow_test_host_resolution`]: an integration test can
-/// keep the boot-validated `*.svc.cluster.local` `INTERNAL_INFERENCE_ROUTER_URL` and reach a local fake.
+/// Test-only: pin a hostname to a loopback address for [`internal_client`] and admit it as a synthetic
+/// `INTERNAL_INFERENCE_ROUTER_URL` host (debug builds only; a no-op in release). Mirrors
+/// [`crate::services::policy::allow_test_host_resolution`]: an integration test can configure an internal-router
+/// URL on a reserved test host (RFC 2606 `.test`) and reach a local fake.
 pub fn allow_test_internal_host(host: &str, ip: std::net::IpAddr) {
     #[cfg(debug_assertions)]
     test_internal_hosts::allow(host, ip);
     #[cfg(not(debug_assertions))]
     let _ = (host, ip);
+}
+
+/// Whether `host` is a test host registered by [`allow_test_internal_host`] (debug builds only; always `false`
+/// in release). Boot validation consults it so a test may configure a synthetic `.test` internal-router host.
+pub(crate) fn is_test_internal_host(host: &str) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        test_internal_hosts::contains(host)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = host;
+        false
+    }
 }
 
 /// Debug-only host pins for [`internal_client`]; release builds compile this module out.
@@ -368,11 +383,22 @@ mod test_internal_hosts {
         MAP.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn norm(host: &str) -> String {
+        host.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
     pub fn allow(host: &str, ip: IpAddr) {
         map()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(host.trim().trim_end_matches('.').to_ascii_lowercase(), ip);
+            .insert(norm(host), ip);
+    }
+
+    pub fn contains(host: &str) -> bool {
+        map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&norm(host))
     }
 
     pub fn entries() -> Vec<(String, IpAddr)> {

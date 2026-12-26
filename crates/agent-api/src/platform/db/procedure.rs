@@ -29,8 +29,9 @@
 //! is 422 `validation_selection_underivable`; unreadable fold inputs (profile/axis-rule definition rows, an
 //! unresolved target fold) are 422 `validation_incomplete`; database read errors propagate as before.
 //! Exception: a `base_dept/<a>` archetype layer no department extends (and no selection names) is validated
-//! stand-alone against its own previous current row (criteria + runnable -> non-runnable, a tombstone removes
-//! it), so an archetype can be authored before any department extends it.
+//! stand-alone: the effective item folded over the lower `base`/profile/industry rows for that key and the
+//! layer's own previous current row (criteria + runnable -> non-runnable, a tombstone removes the key), so an
+//! archetype can be authored before any department extends it.
 //!
 //! Runnable -> non-runnable transition: the effective folded procedure **before** the write (`head.rows` as-is: the
 //! written layer's previous current row) is compared with the procedure **after** it (the prospective row in
@@ -209,39 +210,94 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
     fields.is_some_and(|f| !crate::runtime::spaces::base_steps(key, f).is_empty())
 }
 
+/// Apply one procedure row to an overlay fold (`apply_overlay` semantics): add replaces, patch extends,
+/// tombstone removes the key.
+fn apply_procedure_row(fields: &mut Option<Map<String, Value>>, row: &compile::Row) {
+    match row.op {
+        Op::Add => *fields = Some(row.fields.as_object().cloned().unwrap_or_default()),
+        Op::Patch => {
+            let patch = row.fields.as_object().cloned().unwrap_or_default();
+            if let Some(entry) = fields.as_mut() {
+                entry.extend(patch);
+            } else {
+                *fields = Some(patch);
+            }
+        }
+        Op::Tombstone => *fields = None,
+    }
+}
+
+/// The compile-order rank of a layer that folds BEFORE a `base_dept/<a>` archetype: `base` (then its
+/// region sub-layers), `profile`, then `industry` (then its region sub-layers). `None` for any other layer.
+fn lower_archetype_rank(layer: &Layer) -> Option<u8> {
+    match layer.scope.as_str() {
+        "base" => Some(if layer.region.is_none() { 0 } else { 1 }),
+        "profile" => Some(2),
+        "industry" => Some(if layer.region.is_none() { 3 } else { 4 }),
+        _ => None,
+    }
+}
+
 /// Stand-alone validation of a written `base_dept/<a>` procedure row when no derived selection folds the layer:
-/// the prospective row against the layer's own previous current row with the fold path's checks. A tombstone
-/// removes the row (no selection folds the layer, so no effective procedure remains) and is accepted; any other
-/// write is criteria-checked on its own fields and refused when it converts the layer's runnable row into a
-/// non-runnable one.
+/// the before/after effective item computed over the lower rows for the same key (`base`, `profile`,
+/// `industry` — and the layer's own previous current row for "before") plus the prospective row, with the fold
+/// path's criteria and runnable -> non-runnable checks. A tombstone removes the key and is validated like the
+/// fold path; a partial patch over a lower layer's typed steps is therefore checked on the merged row.
 fn standalone_base_dept_checks(
+    all_layers: &[Layer],
     previous_rows: &[compile::Row],
     layer: &Layer,
     prospective: &compile::Row,
     criteria: &mut BTreeSet<String>,
     runnability: &mut BTreeSet<String>,
 ) {
-    if prospective.op == Op::Tombstone {
-        return;
-    }
     let key = prospective.key.as_str();
     let layer_id = layer.id.to_string();
-    let before_runnable = previous_rows.iter().any(|r| {
-        r.layer_id == layer_id
-            && r.kind == prospective.kind
-            && r.key == prospective.key
-            && r.op != Op::Tombstone
-            && r.fields
-                .as_object()
-                .is_some_and(|f| folded_runnable(key, Some(f)))
+    let row_in = |layer_id: &str| {
+        previous_rows.iter().find(|r| {
+            r.layer_id == layer_id && r.kind == prospective.kind && r.key == prospective.key
+        })
+    };
+    let mut lower_layers: Vec<&Layer> = all_layers
+        .iter()
+        .filter(|l| lower_archetype_rank(*l).is_some())
+        .collect();
+    lower_layers.sort_by(|a, b| {
+        (lower_archetype_rank(*a), a.key.as_str()).cmp(&(lower_archetype_rank(*b), b.key.as_str()))
     });
-    let after = prospective.fields.as_object();
-    if let Some(fields) = after {
+    let mut lower_fields: Option<Map<String, Value>> = None;
+    for l in lower_layers {
+        if let Some(row) = row_in(&l.id.to_string()) {
+            apply_procedure_row(&mut lower_fields, row);
+        }
+    }
+    let mut before = lower_fields.clone();
+    if let Some(row) = row_in(&layer_id) {
+        apply_procedure_row(&mut before, row);
+    }
+    let before_runnable = before
+        .as_ref()
+        .is_some_and(|f| folded_runnable(key, Some(f)));
+    let mut after = lower_fields;
+    apply_procedure_row(&mut after, prospective);
+    let after_runnable = after
+        .as_ref()
+        .is_some_and(|f| folded_runnable(key, Some(f)));
+    if let Some(fields) = &after {
         for problem in criteria_problems(key, fields) {
             criteria.insert(problem);
         }
     }
-    if !after.is_some_and(|f| folded_runnable(key, Some(f))) && before_runnable {
+    if prospective.op == Op::Tombstone {
+        if after.is_some() && !after_runnable {
+            runnability.insert(
+                "this tombstone leaves the effective procedure non-runnable: a higher layer's override patch \
+                 re-creates it from its own fields without the typed `steps`; tombstone the higher layer's row \
+                 first or send the full fields"
+                    .to_owned(),
+            );
+        }
+    } else if !after_runnable && before_runnable {
         runnability.insert(
             "this write drops the procedure's typed steps and makes the effective procedure non-runnable \
              (the lower layers supply no decodable steps); send the full fields, including the typed \
@@ -432,6 +488,7 @@ pub(crate) async fn validate_procedure_write(
         // names) stays fail closed.
         if layer.scope == "base_dept" && layer.region.is_none() {
             standalone_base_dept_checks(
+                &all_layers,
                 &head.rows,
                 layer,
                 prospective,

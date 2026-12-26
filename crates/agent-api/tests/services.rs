@@ -3445,7 +3445,7 @@ async fn router_probe_fake(status: u16) -> (std::net::SocketAddr, SeenRouter) {
 async fn estate_inference_router_probe_uses_the_internal_endpoint_and_byo_ignores_it() {
     let (internal_addr, internal_seen) = router_probe_fake(200).await;
     let (byo_addr, byo_seen) = router_probe_fake(200).await;
-    let internal_host = format!("router-{}.svc.cluster.local", Uuid::new_v4().simple());
+    let internal_host = format!("router-{}.test", Uuid::new_v4().simple());
     agent_api::providers::llm::allow_test_internal_host(
         &internal_host,
         "127.0.0.1".parse().expect("loopback ip"),
@@ -3542,7 +3542,7 @@ async fn estate_inference_router_probe_is_unreachable_when_the_internal_endpoint
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = dead.local_addr().unwrap().port();
     drop(dead);
-    let internal_host = format!("router-{}.svc.cluster.local", Uuid::new_v4().simple());
+    let internal_host = format!("router-{}.test", Uuid::new_v4().simple());
     agent_api::providers::llm::allow_test_internal_host(
         &internal_host,
         "127.0.0.1".parse().expect("loopback ip"),
@@ -3582,6 +3582,86 @@ async fn estate_inference_router_probe_is_unreachable_when_the_internal_endpoint
     assert_eq!(
         b["destination_url"], "https://api.nonagentic.ai/inference-router",
         "{b}"
+    );
+}
+
+/// @verify=TSAF.4.7: the draft probe skips the destination policy ONLY for the internal target. A stored
+/// estate destination whose stored URL the policy would refuse (plain http on the internal host) still
+/// probes the internal endpoint; a BYO `inference_router` destination (unadmitted loopback) is refused
+/// `destination_not_allowed` even while `INTERNAL_INFERENCE_ROUTER_URL` is configured.
+#[tokio::test]
+async fn draft_probe_policy_skip_is_scoped_to_the_internal_target() {
+    let (internal_addr, internal_seen) = router_probe_fake(200).await;
+    let internal_host = format!("router-{}.test", Uuid::new_v4().simple());
+    agent_api::providers::llm::allow_test_internal_host(
+        &internal_host,
+        "127.0.0.1".parse().expect("loopback ip"),
+    );
+    let internal_url = format!("http://{internal_host}:{}/api", internal_addr.port());
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        with_keys(v);
+        v.insert("INTERNAL_INFERENCE_ROUTER_URL".to_string(), internal_url);
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, &format!("Probe policy {tenant}")).await;
+    common::insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    let admin = common::person(ADMIN, &[]);
+
+    // Stored destination on the same host as the internal endpoint (estate): its plain-http URL would be
+    // refused by the destination policy, but the internal branch skips the policy and probes the endpoint.
+    let stored_estate = format!("http://{internal_host}:{}/api", internal_addr.port());
+    common::services::put(
+        &e,
+        tenant,
+        "llm_medium",
+        Some("inference-router"),
+        "inference_router",
+        &stored_estate,
+        "local-llm",
+        "router-token",
+    )
+    .await;
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/llm_medium/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["state"], "reachable", "{b}");
+    assert_eq!(b["detail"], "internal_endpoint", "{b}");
+    assert_eq!(b["destination_url"], stored_estate, "{b}");
+    assert_eq!(
+        internal_seen.lock().unwrap().len(),
+        1,
+        "the internal endpoint is probed"
+    );
+
+    // A BYO `inference_router` draft destination (unadmitted loopback) is NOT the internal target and is
+    // still refused by the destination policy while the internal URL is configured.
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/llm_small/test",
+        &admin,
+        json!({
+            "destination_url": "https://127.0.0.1:9/api",
+            "provider": "acme",
+            "api_format": "inference_router"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "draft", "{b}");
+    assert_eq!(b["state"], "destination_not_allowed", "{b}");
+    assert_eq!(b["detail"], "loopback", "{b}");
+    assert_eq!(
+        internal_seen.lock().unwrap().len(),
+        1,
+        "the internal endpoint is not called for a refused BYO destination"
     );
 }
 

@@ -1462,7 +1462,10 @@ fn internal_inference_router_url_from(
     if host.ends_with('.') && !host.ends_with("..") {
         host.pop();
     }
-    if !host.ends_with(".svc.cluster.local") {
+    // Debug builds also admit a host pinned by `providers::llm::allow_test_internal_host`, so an integration
+    // test can configure a synthetic reserved test host and reach a local fake; release builds compile it out.
+    if !host.ends_with(".svc.cluster.local") && !crate::providers::llm::is_test_internal_host(&host)
+    {
         anyhow::bail!(
             "{K} must name an in-cluster Service (*.svc.cluster.local) so identity headers never leave the mesh"
         );

@@ -1507,6 +1507,85 @@ async fn procedure_orphan_base_dept_archetype_validates_its_own_row() {
 }
 
 #[tokio::test]
+async fn procedure_orphan_base_dept_validates_over_lower_layers_for_the_same_key() {
+    // A base-layer procedure row supplies the typed steps; a partial patch on an orphan base_dept archetype
+    // must be validated on the merged effective row (lower layers + own row), not on the patch alone.
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    sqlx::query("INSERT INTO layer (key, scope, family) VALUES ('base', 'base', 'base')")
+        .execute(&e.owner)
+        .await
+        .expect("base layer");
+    let key = "shared_proc@1";
+    insert_current_row(
+        &e.owner,
+        "base",
+        Kind::Procedure,
+        key,
+        Op::Add,
+        procedure(
+            "Shared",
+            json!([
+                proc_step(1, "order", "order.read"),
+                proc_step(2, "notify", "channel.send")
+            ]),
+            json!([]),
+        ),
+    )
+    .await;
+    let bd = base_dept_layer(&e.owner, "orphan_lower").await;
+
+    // a partial patch with prose criteria folds over the base typed steps -> 422 invalid_row success_criteria
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &bd,
+            Kind::Procedure,
+            key,
+            Op::Patch,
+            json!({"success_criteria": ["the customer was told"]}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("success_criteria"));
+
+    // a partial patch with a valid step name over the base typed steps is accepted
+    let ok = write(
+        db,
+        &bd,
+        Kind::Procedure,
+        key,
+        Op::Patch,
+        json!({"success_criteria": ["order"]}),
+    )
+    .await
+    .expect("partial patch over the base typed steps with a valid criterion");
+    assert_eq!(ok.rev, 1);
+
+    // a partial patch replacing the base typed steps with a bare count makes it non-runnable -> field steps
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &bd,
+            Kind::Procedure,
+            key,
+            Op::Patch,
+            json!({"steps": 3}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+
+    // a tombstone removes the key from the effective fold (base row included) -> accepted
+    let tomb = write(db, &bd, Kind::Procedure, key, Op::Tombstone, json!({}))
+        .await
+        .expect("tombstone accepted");
+    assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
+}
+
+#[tokio::test]
 async fn procedure_partial_patch_cannot_drop_steps_over_legacy_lower_layer() {
     // The live production shape (2026-12-25): the lower archetype layer holds a legacy bare-count row (`steps: 5`,
     // prose criteria) and the department layer holds the full runnable row (typed steps, valid criteria). A partial
