@@ -297,7 +297,7 @@ pub async fn store(
                 .bind(ctx.job.id)
                 .bind(&ctx.release_id)
                 .bind(q.id)
-                .bind(answer_error_code(*code))
+                .bind(answer_error_code(code))
                 .execute(&mut *tx)
                 .await?;
                 continue;
