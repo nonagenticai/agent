@@ -3437,7 +3437,7 @@ async fn router_probe_fake(status: u16) -> (std::net::SocketAddr, SeenRouter) {
     (addr, seen)
 }
 
-/// @verify=TSAF.4.2: an estate `inference_router` dependency is probed at the configured internal endpoint's
+/// @verify=TSAF.4.2b: an estate `inference_router` dependency is probed at the configured internal endpoint's
 /// origin `/health` with its Bearer token; the response keeps the stored estate destination (never leaking
 /// the internal host). A BYO `inference_router` destination ignores the internal endpoint and probes its
 /// stored URL through the destination policy.

@@ -1538,11 +1538,36 @@ async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
+    // a job dimension layer (job/j/channel=email) folded by a stored selection naming channel=email
+    let dim_email = dimension_layer(&e.owner, "j", "channel", "email").await;
+    let mut email_selection = dept_selection("retail", "accounts");
+    email_selection["dimensions"] = json!({"channel": ["email"]});
+    tenant_job(
+        &e.owner,
+        "dim_email_job",
+        Some(email_selection),
+        json!([{"layer": "job/j", "version": 1}]),
+    )
+    .await;
+    let (s, b) = post_row(
+        &e,
+        &dim_email,
+        json!({
+            "kind": "procedure",
+            "key": "dim_proc@1",
+            "op": "add",
+            "fields": procedure("Email channel", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
     for key in [
         "job_proc@1",
         "dept_proc@1",
         "region_proc@1",
         "other_bd_proc@1",
+        "dim_proc@1",
     ] {
         let (s, b) = post_row(
             &e,
@@ -1584,6 +1609,50 @@ async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_
             "key": "job_proc@1",
             "op": "add",
             "fields": procedure("Orphan", steps.clone(), json!(["notify"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(
+        b["error"]["code"], "validation_selection_underivable",
+        "{b}"
+    );
+
+    // an orphan base_dept row that already has its own live row for a key while another layer also defines
+    // that key: a patch on the orphan still fails closed (never validated stand-alone, never merged)
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "shared_live@1",
+            "op": "add",
+            "fields": procedure("Shared", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_row(
+        &e,
+        "job/j",
+        json!({
+            "kind": "procedure",
+            "key": "shared_live@1",
+            "op": "add",
+            "fields": procedure("Shared job", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "shared_live@1",
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": {"success_criteria": ["the customer was told"]}
         }),
     )
     .await;
