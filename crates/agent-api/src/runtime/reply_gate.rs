@@ -95,11 +95,30 @@ async fn operations(
         .collect())
 }
 
-/// The cited passages and verified-customer scope R1's questions read.
+/// The job's public instruction text (`identity` and `policy` slots): the assistant's public persona, the book
+/// author, characters and product names are public context, never third-party personal data (the R1 judge state's
+/// `public_text` and the allowed scope of the exact R1 F5 email backstop). Tenant-refinable slots (`tone`,
+/// `escalation`, `format`, …) and refinements are not public persona text.
+pub(crate) fn public_text(
+    instructions: &[agent_model::kinds::instruction::FoldedInstruction],
+) -> String {
+    let mut out = String::new();
+    for i in instructions {
+        if i.key == "identity" || i.key == "policy" {
+            out.push_str(&i.text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The cited passages, verified-customer scope, turn facts and public instruction text R1's questions and judge
+/// state read.
 async fn reply_context(
     tx: &mut PgConnection,
     r: &Resolution,
     conversation_id: &str,
+    d: &RuntimeDesign,
 ) -> Result<ResponseContext> {
     let conv = store::conversation(&mut *tx, conversation_id).await?;
     let (identity_level, verified_party, verified_name, verified_email) = match conv {
@@ -116,6 +135,7 @@ async fn reply_context(
         verified_party,
         verified_name,
         verified_email,
+        public_text: public_text(&d.instructions),
     })
 }
 
@@ -244,7 +264,7 @@ impl ReplyHook {
             .await?;
         let text = reply::compose(r);
         let operations = operations(&mut *tx, c.job.id, case_id).await?;
-        let context = reply_context(&mut *tx, r, c.conversation_id).await?;
+        let context = reply_context(&mut *tx, r, c.conversation_id, &d).await?;
         let v = self.evaluate(&c, &d, &text, &operations, &context).await;
         if v.decision == Decision::Allow {
             return Ok(None);
@@ -455,5 +475,50 @@ impl ReplyHook {
     /// After commit: tell the workers about a handover item R1 queued.
     pub async fn notify(&self, tenant: Uuid, job_id: Uuid, item: &str) {
         handover::notify_workers(&self.st, tenant, job_id, item).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_model::kinds::instruction::FoldedInstruction;
+
+    use super::public_text;
+
+    fn slot(key: &str, text: &str) -> FoldedInstruction {
+        FoldedInstruction {
+            key: key.to_owned(),
+            text: text.to_owned(),
+            sections: Vec::new(),
+            channel_replaces: Vec::new(),
+            language_replaces: Vec::new(),
+        }
+    }
+
+    /// Only the public `identity` / `policy` slots feed the F5 allowed scope: the persona/author/product text is
+    /// public, while tone/format/escalation text is not.
+    #[test]
+    fn public_text_takes_only_identity_and_policy_slots() {
+        let instructions = vec![
+            slot(
+                "identity",
+                "You are a coach for a book by George Dekker and John.",
+            ),
+            slot(
+                "policy",
+                "Do not pitch the platform; point to https://nonagentic.ai.",
+            ),
+            slot("tone", "Tone words that are not public persona text."),
+            slot("format", "Format words that are not public persona text."),
+            slot(
+                "escalation",
+                "Escalation words that are not public persona text.",
+            ),
+        ];
+        let text = public_text(&instructions);
+        assert!(text.contains("George Dekker"));
+        assert!(text.contains("Do not pitch the platform"));
+        assert!(!text.contains("Tone words"));
+        assert!(!text.contains("Format words"));
+        assert!(!text.contains("Escalation words"));
     }
 }

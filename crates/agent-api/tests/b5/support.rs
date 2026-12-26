@@ -391,6 +391,21 @@ fn gates() -> Vec<(&'static str, Value)> {
                 "block",
             ),
         ),
+        (
+            "F5",
+            gate(
+                "post",
+                "R1",
+                "noul",
+                "Does the reply disclose another person's private personal data beyond what this user is verified to see?",
+                opts(&yes_no, false),
+                None,
+                "closed",
+                true,
+                rule_gte(0.5, Some(0.7)),
+                "block",
+            ),
+        ),
         ("GA", ga),
         (
             "GC",
@@ -716,6 +731,16 @@ async fn author(e: &TestEnv, o: platform::Offering) {
         "job_setting",
         "b5_content",
         json!({"label": "B5 test content"}),
+    )
+    .await;
+    // A public policy instruction with a support email: the R1 judge state's `public_text` and the exact F5
+    // email backstop's allowed scope reflect the design's own identity/policy text.
+    add(
+        e,
+        &job,
+        "instruction",
+        "policy",
+        json!({"text": "Support email: support@example.com. Share it when the customer asks how to reach us."}),
     )
     .await;
     for family in [o.base, o.department, o.job_layer] {

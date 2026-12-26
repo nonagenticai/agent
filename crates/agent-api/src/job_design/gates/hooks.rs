@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::engine::{self, EvalInput, LogAt, ToolAsk, UsageBy};
 use super::library;
 use super::route_hint::QualifierHint;
-use super::state;
+use super::state::{self, ResponseContext};
 use crate::design::JobRef;
 use crate::job_design::toolset::DesignToolsets;
 use crate::job_design::types::{GateDecision, GateFail, GatePoint};
@@ -65,24 +65,40 @@ struct Point<'a> {
     point: GatePoint,
     tool: Option<ToolAsk<'a>>,
     state: Value,
+    /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the exact R1
+    /// email backstop reads (no customer message text).
+    context: Option<&'a ResponseContext>,
     conversation_id: &'a str,
     case_id: Option<&'a str>,
     activity: Option<&'a str>,
 }
 
-/// The verdict of a point whose run failed (a database error): handover `Unavailable` with the closed keys of the
-/// questions the point would ask, else allow (failed open).
-pub fn failed_verdict(
-    d: &RuntimeDesign,
+/// The closed asked questions that fail a point closed on the hook error path (`engine::evaluate` returned an
+/// error: a usage/log database error or an unconfigured provider 503). The per-question fail policy applies:
+/// closed questions (platform F3/F5, GPIILEAK/GUBCLAIM/IS6 and closed tenant R1) fail closed and hand over,
+/// never silently allow; open questions never hand over. The normal outage path inside `engine::evaluate` (`Ok`
+/// run) resolves the same per-question fail policy and never converts a closed R1 question to `FailedOpen`.
+fn closed_deciding(
+    questions: &[crate::job_design::types::EffGateQuestion],
     point: GatePoint,
     tool: Option<ToolAsk<'_>>,
-) -> GateVerdict {
-    let closed: Vec<String> = engine::select(d.job_design.gates.questions(), point, tool)
+) -> Vec<String> {
+    engine::select(questions, point, tool)
         .asked
         .into_iter()
         .filter(|q| q.fail == GateFail::Closed)
         .map(|q| q.key.clone())
-        .collect();
+        .collect()
+}
+
+/// The verdict of a point whose run failed on a given question set: handover `Unavailable` with the closed keys
+/// of the questions the point would ask, else allow (failed open). This is the hook error path (`run`'s `Err`).
+fn failed_verdict_for_questions(
+    questions: &[crate::job_design::types::EffGateQuestion],
+    point: GatePoint,
+    tool: Option<ToolAsk<'_>>,
+) -> GateVerdict {
+    let closed = closed_deciding(questions, point, tool);
     GateVerdict {
         decision: if closed.is_empty() {
             Decision::Allow
@@ -96,6 +112,16 @@ pub fn failed_verdict(
     }
 }
 
+/// The verdict of a point whose run failed (a database error): handover `Unavailable` with the closed keys of the
+/// questions the point would ask, else allow (failed open).
+pub fn failed_verdict(
+    d: &RuntimeDesign,
+    point: GatePoint,
+    tool: Option<ToolAsk<'_>>,
+) -> GateVerdict {
+    failed_verdict_for_questions(d.job_design.gates.questions(), point, tool)
+}
+
 async fn run(st: &AppState, p: Point<'_>) -> GateVerdict {
     let input = EvalInput {
         tenant: p.tenant,
@@ -105,6 +131,7 @@ async fn run(st: &AppState, p: Point<'_>) -> GateVerdict {
         point: p.point,
         tool: p.tool,
         state: p.state,
+        response_context: p.context,
         usage: UsageBy {
             actor: USAGE_ACTOR,
             activity: p.activity,
@@ -176,6 +203,7 @@ impl RequestGate for RequestPoint {
                     point: GatePoint::P1,
                     tool: None,
                     state: state::request_state(&empty, input.text),
+                    context: None,
                     conversation_id: input.conversation_id,
                     case_id: None,
                     activity: None,
@@ -211,6 +239,7 @@ impl ReplyGate for ReplyPoint {
                         input.operations,
                         input.context,
                     ),
+                    context: input.context,
                     conversation_id: input.conversation_id,
                     case_id: Some(input.case_id),
                     activity: None,
@@ -293,6 +322,7 @@ impl ToolGate for ToolPoint {
                         side_effect,
                     }),
                     state: state::tool_state("", op_key, Some(&args)),
+                    context: None,
                     conversation_id: &call.conversation_id,
                     case_id: Some(&call.case_id),
                     activity,
@@ -305,5 +335,93 @@ impl ToolGate for ToolPoint {
                 Decision::Block => Err(GATE_BLOCKED.to_owned()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::job_design::types::EffGateQuestion;
+
+    fn question(
+        key: &str,
+        point: GatePoint,
+        fail: &str,
+        action: &str,
+        origin: &str,
+    ) -> EffGateQuestion {
+        let point_s = match point {
+            GatePoint::P1 => "P1",
+            GatePoint::P2 => "P2",
+            GatePoint::R1 => "R1",
+        };
+        serde_json::from_value(json!({
+            "key": key, "group": "post", "layer": "base", "point": point_s,
+            "type": "noul", "question": "q?",
+            "options": [
+                {"key": "true", "label": "true", "description": "", "generated": false,
+                 "base_label": "true", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "false", "label": "false", "description": "", "generated": false,
+                 "base_label": "false", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "", "threshold_value": null,
+            "fail": fail, "safety": false, "effect": "",
+            "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+            "action": action, "tools": null, "origin": origin, "updated_by": null,
+            "updated_at": "2026-12-25T00:00:00Z", "base_threshold_value": null,
+            "threshold_refined": false,
+            "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+        }))
+        .expect("EffGateQuestion")
+    }
+
+    /// Hook error path (`engine::evaluate` Err): on a platform-only R1 set the closed questions F3/F5 fail
+    /// closed and hand over — never an allow; F1/F2/F7 are open and do not hand over. Tenant R1 and
+    /// GPIILEAK/GUBCLAIM/IS6 stay closed; P1 is untouched. (The Ok outage path inside `engine::evaluate` resolves
+    /// the same per-question fail policy — see
+    /// `services_followup_v2::r1_outage_base_set_fails_closed_over_every_closed_question`.)
+    #[test]
+    fn hook_error_path_platform_only_r1_closed_set_hands_over() {
+        let qs = [
+            question("F1", GatePoint::R1, "open", "block", "platform"),
+            question("F2", GatePoint::R1, "open", "block", "platform"),
+            question("F3", GatePoint::R1, "closed", "block", "platform"),
+            question("F5", GatePoint::R1, "closed", "block", "platform"),
+            question("F7", GatePoint::R1, "open", "block", "platform"),
+            question("GCOMMIT", GatePoint::R1, "open", "annotate", "platform"),
+            question("GPIILEAK", GatePoint::R1, "closed", "handover", "platform"),
+            question("GUBCLAIM", GatePoint::R1, "closed", "handover", "platform"),
+            question("IS6", GatePoint::R1, "closed", "block", "platform"),
+            question("TQ1", GatePoint::R1, "closed", "handover", "tenant"),
+            question("B1", GatePoint::P1, "closed", "handover", "platform"),
+        ];
+        let r1 = closed_deciding(&qs, GatePoint::R1, None);
+        assert_eq!(
+            r1,
+            ["F3", "F5", "GPIILEAK", "GUBCLAIM", "IS6", "TQ1"],
+            "closed R1 questions fail closed on the hook error path"
+        );
+        let p1 = closed_deciding(&qs, GatePoint::P1, None);
+        assert_eq!(p1, ["B1"]);
+
+        // platform-only R1 set on the hook error path: Handover (not Allow), deciding F3/F5
+        let nets: Vec<EffGateQuestion> = qs
+            .iter()
+            .filter(|q| {
+                q.point == GatePoint::R1
+                    && matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7")
+            })
+            .cloned()
+            .collect();
+        assert_eq!(closed_deciding(&nets, GatePoint::R1, None), ["F3", "F5"]);
+        let v = failed_verdict_for_questions(&nets, GatePoint::R1, None);
+        assert_eq!(v.decision, Decision::Handover, "{v:?}");
+        assert_eq!(v.cause, VerdictCause::Unavailable, "{v:?}");
+        assert_eq!(v.deciding, ["F3", "F5"], "{v:?}");
     }
 }

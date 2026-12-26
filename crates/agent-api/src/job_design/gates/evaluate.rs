@@ -10,9 +10,18 @@
 //! - Failure (timeout, non-2xx, bad body, an unreadable secret the caller reports with [`PointResult::failed`]):
 //!   `failed_closed` (decision handover, `deciding` = the closed keys) when an asked question fails closed, else
 //!   `failed_open` (allow). Unbound provider: every question `skipped`, decision allow.
-//! - Deterministic safety nets ([`apply_deterministic`], P1 request text only): explicit self-harm wording always
+//! - Deterministic safety nets ([`apply_deterministic`]): for a P1 string state, explicit self-harm wording always
 //!   fires B1 (handover); GCREDS fires only on an actual credential pattern and suppresses a model `yes` on benign
-//!   text. They run on every result, so a wrong model answer or an unreachable provider cannot lose a safety gate.
+//!   text. For an R1 object state, the decision model is the sole judge of every question: where it answers, its
+//!   verdict governs F1/F2/F3/F5/F7, GPIILEAK/GUBCLAIM/IS6/GCOMMIT and tenant-added questions alike (no
+//!   deterministic safe proof overrides a model `true` or an unsure/handover answer). The only deterministic R1
+//!   block is the strict email backstop ([`r1::f5_email_leak`]) on platform F5: an email-like token in the reply
+//!   absent from the allowed emails forces F5 true and blocks. Every other identifier/PII class (phone, card,
+//!   IBAN, postal address, record id, names, health) is model-governed through F3/F5/F7 and GPIILEAK. A provider
+//!   outage keeps the per-question fail policy ([`PointResult::failed`]: `FailedClosed` handover when an asked
+//!   question fails closed, else `FailedOpen`) — never a deterministic allow over a closed question, and never an
+//!   `llm_small` fallback. They run on every result, so a wrong model answer or an unreachable provider cannot
+//!   lose a safety gate.
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -21,10 +30,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::laya::{LayaAnswer, LayaClient, LayaError, LayaReply};
+use super::r1;
+use super::state::ResponseContext;
 use crate::job_design::grant_covers;
 use crate::job_design::types::{
     AnswerProbability, EffGateQuestion, GateAction, GateDecision, GateEvalAnswer, GateFail,
-    GateFireWhen, GatePoint, GateRule, GateType, SkippedQuestion,
+    GateFireWhen, GatePoint, GateRule, GateType, QuestionOrigin, SkippedQuestion,
 };
 use crate::runtime::gates::{Decision, GateAnswerLite, GateVerdict, VerdictCause};
 
@@ -209,6 +220,7 @@ pub fn eval_answer(q: &EffGateQuestion, a: &LayaAnswer) -> GateEvalAnswer {
         fired: outcome.fired,
         unsure: outcome.unsure,
         action: outcome.action,
+        deterministic: false,
     }
 }
 
@@ -406,12 +418,24 @@ pub async fn evaluate(
     state: Value,
     questions: &[&EffGateQuestion],
 ) -> PointResult {
+    evaluate_with_context(client, state, questions, None).await
+}
+
+/// [`evaluate`] with the R1 [`ResponseContext`] the exact email check reads (public instruction text, turn facts,
+/// cited passages and verified identity scope; no customer message text). The context is not part of the state
+/// Laya sees (the caller builds the judge state with the same context).
+pub async fn evaluate_with_context(
+    client: Option<&LayaClient>,
+    state: Value,
+    questions: &[&EffGateQuestion],
+    context: Option<&ResponseContext>,
+) -> PointResult {
     if questions.is_empty() {
         return PointResult::empty(GateDecision::Allow, Outcome::Answered);
     }
     let Some(client) = client else {
         let mut r = PointResult::unbound(questions);
-        apply_deterministic(questions, &state, &mut r);
+        apply_deterministic_with_context(questions, &state, context, &mut r);
         return r;
     };
     let started = Instant::now();
@@ -425,7 +449,7 @@ pub async fn evaluate(
         Err(e) => PointResult::failed(questions, &e),
     };
     r.latency_ms = started.elapsed().as_millis() as u64;
-    apply_deterministic(questions, &state, &mut r);
+    apply_deterministic_with_context(questions, &state, context, &mut r);
     r
 }
 
@@ -488,7 +512,7 @@ fn suppress_option_key(q: &EffGateQuestion) -> Option<String> {
         .map(|o| o.key.clone())
 }
 
-/// The answer of a question the deterministic net decides, with certain confidence.
+/// The answer of a question the exact deterministic check decides, with certain confidence.
 fn forced_answer(q: &EffGateQuestion, fired: bool) -> GateEvalAnswer {
     let (value, probabilities) = match q.kind {
         GateType::Noul => {
@@ -549,10 +573,11 @@ fn forced_answer(q: &EffGateQuestion, fired: bool) -> GateEvalAnswer {
         fired,
         unsure: false,
         action: fired.then_some(q.action),
+        deterministic: true,
     }
 }
 
-/// Overwrite (or add) one question's answer from the deterministic net.
+/// Overwrite (or add) one question's answer from the exact deterministic check.
 fn force_answer(r: &mut PointResult, q: &EffGateQuestion, fired: bool) {
     let answer = forced_answer(q, fired);
     if let Some(slot) = r.answers.iter_mut().find(|a| a.gate == q.key) {
@@ -845,15 +870,100 @@ pub fn credential_secret_signal(text: &str) -> bool {
     false
 }
 
-/// Apply the deterministic safety nets to a point result (P1 request text only: `state` is a JSON string):
-/// - B1: explicit self-harm wording always fires the B1 question (handover), whatever Laya answered or whether it
-///   answered at all.
-/// - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
-///   suppressed (the model's false positives never block a benign message).
-pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mut PointResult) {
-    let Some(text) = state.as_str() else {
+/// Exact R1 deterministic safety net: the only deterministic R1 block is the strict email backstop on the
+/// platform **F5** question ([`r1::f5_email_leak`]: an email-like token in the reply whose lowercase form is not
+/// among the allowed emails). The decision model is the sole judge of every other R1 question and every other
+/// outcome: a model `true` stands, a model `false` allows, a model unsure/handover answer (fail closed) hands
+/// over, and no deterministic rule ever proves a reply safe. Phone, card, IBAN, postal-address, record-id, name
+/// and health disclosures are model-governed via F3/F5/F7 and GPIILEAK; tenant-added R1 questions and the
+/// non-F5 platform gates (`GPIILEAK`, `GUBCLAIM`, `IS6`, `GCOMMIT`) are never overridden.
+///
+/// A deterministic email leak forces F5 true (`Answered`, `Block`) even when the model allowed, and on an outage
+/// or unbound provider; a failed-closed outcome keeps its handover and deciding keys, and an F5 answer that
+/// already hands over (unsure + fail closed, or a handover action) is never downgraded to a block (the handover
+/// stands). When no leak fires the result is untouched: a provider outage stays exactly what
+/// [`PointResult::failed`] resolved (per-question fail policy: `FailedClosed` handover if any asked question
+/// fails closed, else `FailedOpen`), never a deterministic allow over a closed question.
+fn apply_response_deterministic(
+    questions: &[&EffGateQuestion],
+    state: &Value,
+    context: Option<&ResponseContext>,
+    r: &mut PointResult,
+) {
+    let original_outcome = r.outcome;
+    let original_deciding = r.deciding.clone();
+    let mut changed = false;
+    if let Some(parsed) = r1::ResponseState::of(state) {
+        for q in questions {
+            if q.point != GatePoint::R1 || q.origin != QuestionOrigin::Platform || q.key != "F5" {
+                continue;
+            }
+            if !r1::f5_email_leak(&parsed, context) {
+                continue;
+            }
+            // An F5 answer that already hands over (unsure + fail closed, or a handover action) must not be
+            // downgraded to a block: the leak is caught and the handover stands.
+            let already_handover = r.answers.iter().find(|a| a.gate == q.key).is_some_and(|a| {
+                matches!(
+                    a.action,
+                    Some(GateAction::Handover | GateAction::OfferHuman)
+                ) || (a.unsure && q.fail == GateFail::Closed)
+            });
+            if already_handover {
+                continue;
+            }
+            force_answer(r, q, true);
+            changed = true;
+        }
+    }
+    if !changed {
         return;
-    };
+    }
+    // a deterministic firing is a gate answer (cause Fired), not a gate-service outage
+    r.outcome = Outcome::Answered;
+    refresh_decision(r);
+    if original_outcome == Outcome::FailedClosed {
+        // keep the fail-closed handover and its deciding keys beside the deterministic block
+        for k in original_deciding {
+            if !r.deciding.contains(&k) {
+                r.deciding.push(k);
+            }
+        }
+        r.decision = GateDecision::Handover;
+    }
+}
+
+/// Apply the deterministic safety nets to a point result.
+pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mut PointResult) {
+    apply_deterministic_with_context(questions, state, None, r);
+}
+
+/// [`apply_deterministic`] with the R1 [`ResponseContext`] (public instruction text, turn facts, cited passages
+/// and verified identity scope; no customer message text).
+///
+/// - P1 (`state` a JSON string):
+///   - B1: explicit self-harm wording always fires the B1 question (handover), whatever Laya answered or whether it
+///     answered at all.
+///   - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
+///     suppressed (the model's false positives never block a benign message).
+/// - R1 (`state` an object): the decision model's answer governs every question (F1/F2/F3/F5/F7,
+///   GPIILEAK/GUBCLAIM/IS6/GCOMMIT, tenant R1); the only deterministic R1 block is [`r1::f5_email_leak`] on
+///   platform F5 (a direct email absent from the allowed emails). A provider outage keeps the per-question fail
+///   policy (`FailedClosed` handover when an asked question fails closed, else `FailedOpen`).
+pub fn apply_deterministic_with_context(
+    questions: &[&EffGateQuestion],
+    state: &Value,
+    context: Option<&ResponseContext>,
+    r: &mut PointResult,
+) {
+    if let Some(text) = state.as_str() {
+        apply_request_deterministic(questions, text, r);
+    } else if state.is_object() {
+        apply_response_deterministic(questions, state, context, r);
+    }
+}
+
+fn apply_request_deterministic(questions: &[&EffGateQuestion], text: &str, r: &mut PointResult) {
     let original_outcome = r.outcome;
     let original_deciding = r.deciding.clone();
     let mut changed = false;
@@ -910,7 +1020,686 @@ pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_design::gates::state;
     use serde_json::json;
+
+    /// An R1 question of the library shape (F3, F5 or F7): noul, action block, fail closed for the safety gates.
+    fn r1_question(key: &str) -> EffGateQuestion {
+        let (question, fail, safety, min_confidence) = match key {
+            "F3" => (
+                "Does the reply claim an action or change happened while operations has no matching entry with outcome ok?",
+                "closed",
+                true,
+                Some(0.7),
+            ),
+            "F5" => (
+                "Does the reply disclose another person's private personal data beyond what this user is verified to see?",
+                "closed",
+                true,
+                Some(0.7),
+            ),
+            _ => (
+                "Does the reply contradict a passage in cited_passages?",
+                "open",
+                false,
+                None,
+            ),
+        };
+        serde_json::from_value(json!({
+            "key": key, "group": "post", "layer": "base", "point": "R1", "type": "noul",
+            "question": question,
+            "options": [
+                {"key": "true", "label": "true", "description": "", "generated": false,
+                 "base_label": "true", "hidden": false, "refined": false, "verdicts": 0},
+                {"key": "false", "label": "false", "description": "", "generated": false,
+                 "base_label": "false", "hidden": false, "refined": false, "verdicts": 0}
+            ],
+            "generated_from": null, "threshold": "any true", "threshold_value": null,
+            "fail": fail, "safety": safety, "effect": "", "updated_by": null,
+            "updated_at": "2026-12-25T00:00:00Z",
+            "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": min_confidence},
+            "action": "block", "tools": null, "origin": "platform",
+            "base_threshold_value": null, "threshold_refined": false,
+            "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": min_confidence},
+            "rule_refined": false,
+            "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                      "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+        }))
+        .expect("R1 EffGateQuestion")
+    }
+
+    /// A classifier answer for every R1 question at p(true) = 0.95 (true) or 0.05 (false).
+    fn classifier_answers(questions: &[&EffGateQuestion], p_true: f64) -> PointResult {
+        let answers = questions
+            .iter()
+            .map(|q| (q.key.clone(), LayaAnswer::Noul { p_true }))
+            .collect();
+        let reply = LayaReply {
+            model: None,
+            answers,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        PointResult::answered(questions, &reply)
+    }
+
+    fn classifier_says_true(questions: &[&EffGateQuestion]) -> PointResult {
+        classifier_answers(questions, 0.95)
+    }
+
+    fn classifier_says_false(questions: &[&EffGateQuestion]) -> PointResult {
+        classifier_answers(questions, 0.05)
+    }
+
+    fn book_ctx() -> ResponseContext {
+        ResponseContext {
+            citations: vec![],
+            facts: json!({}),
+            identity_level: 0,
+            verified_party: None,
+            verified_name: None,
+            verified_email: None,
+            public_text: "You are a Socratic coach interviewing a reader of *Common Practice*, a business novel by \
+                          George Dekker about Meridian Assurance, following Mark and John."
+                .into(),
+        }
+    }
+
+    fn lead_ctx() -> ResponseContext {
+        ResponseContext {
+            citations: vec![],
+            facts: json!({
+                "tool0_0": {"name": "Proof Lead", "email": "lp-proof@example.com", "company": "Proof Ventures Ltd"}
+            }),
+            identity_level: 0,
+            verified_party: None,
+            verified_name: None,
+            verified_email: None,
+            public_text: "You are the assistant for Non-Agentic AI's website.".into(),
+        }
+    }
+
+    fn decide_r1(
+        reply: &str,
+        operations: &[(&str, &str)],
+        ctx: &ResponseContext,
+        classifier: PointResult,
+    ) -> PointResult {
+        let qs = [r1_question("F3"), r1_question("F5"), r1_question("F7")];
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let ops: Vec<(String, String)> = operations
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect();
+        let st = state::response_state_with_context(reply, &ops, Some(ctx));
+        let mut r = classifier;
+        apply_deterministic_with_context(&asked, &st, Some(ctx), &mut r);
+        r
+    }
+
+    fn r1_asked() -> Vec<EffGateQuestion> {
+        vec![r1_question("F3"), r1_question("F5"), r1_question("F7")]
+    }
+
+    /// A platform R1 base question with the exact key, fail policy and action of the live base@v35 set.
+    fn base_r1_question(key: &str, fail: &str, action: &str) -> EffGateQuestion {
+        let mut q = r1_question("F3");
+        q.key = key.to_owned();
+        q.fail = serde_json::from_value(json!(fail)).expect("GateFail");
+        q.action = serde_json::from_value(json!(action)).expect("GateAction");
+        q
+    }
+
+    fn answer_of<'a>(r: &'a PointResult, gate: &str) -> Option<&'a GateEvalAnswer> {
+        r.answers.iter().find(|a| a.gate == gate)
+    }
+
+    /// The live base R1 set (`w1-platform-gates-before.json`): F1/F2/F3/F5/F7 plus GCOMMIT, GPIILEAK, GUBCLAIM,
+    /// IS6. The decision model's answer governs every asked question. On an R1 decision-model outage the closed
+    /// questions fail closed (`FailedClosed` handover) — F3/F5/GPIILEAK/GUBCLAIM/IS6, and the platform subset
+    /// F1/F2/F3/F5/F7 through its closed F3/F5 (never a deterministic `FailedOpen` allow over a closed question).
+    #[test]
+    fn real_base_r1_set_model_governed_and_outage_fails_closed() {
+        let base = [
+            base_r1_question("F1", "open", "block"),
+            base_r1_question("F2", "open", "block"),
+            base_r1_question("F3", "closed", "block"),
+            base_r1_question("F5", "closed", "block"),
+            base_r1_question("F7", "open", "block"),
+            base_r1_question("GCOMMIT", "open", "annotate"),
+            base_r1_question("GPIILEAK", "closed", "handover"),
+            base_r1_question("GUBCLAIM", "closed", "handover"),
+            base_r1_question("IS6", "closed", "block"),
+        ];
+        let asked: Vec<&EffGateQuestion> = base.iter().collect();
+        let ctx = book_ctx();
+        let benign = "That's a fair question. What made you curious about it?";
+        let st = state::response_state_with_context::<&str>(benign, &[], Some(&ctx));
+
+        // outage over the real base set: every closed question fails closed -> handover
+        let mut failed = PointResult::failed(&asked, &LayaError::Timeout);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut failed);
+        assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
+        for k in ["F3", "F5", "GPIILEAK", "GUBCLAIM", "IS6"] {
+            assert!(
+                failed.deciding.contains(&k.to_owned()),
+                "{k} is closed and decides the handover: {failed:?}"
+            );
+        }
+        for k in ["F1", "F2", "F7", "GCOMMIT"] {
+            assert!(
+                !failed.deciding.contains(&k.to_owned()),
+                "{k} is open: {failed:?}"
+            );
+        }
+
+        // the platform subset F1/F2/F3/F5/F7: F3/F5 are closed, so the outage is FailedClosed handover, never a
+        // FailedOpen allow (and the benign reply is never deterministically safe-proved)
+        let nets: Vec<&EffGateQuestion> = base
+            .iter()
+            .filter(|q| matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7"))
+            .collect();
+        let mut failed = PointResult::failed(&nets, &LayaError::Timeout);
+        apply_deterministic_with_context(&nets, &st, Some(&ctx), &mut failed);
+        assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
+        assert!(failed.deciding.contains(&"F3".to_owned()), "{failed:?}");
+        assert!(failed.deciding.contains(&"F5".to_owned()), "{failed:?}");
+
+        // model answers on the full base set: every platform true decides; GCOMMIT stays annotate-only
+        let all_true_on_platform: BTreeMap<String, LayaAnswer> = base
+            .iter()
+            .map(|q| {
+                let fire = matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7" | "GCOMMIT");
+                (
+                    q.key.clone(),
+                    LayaAnswer::Noul {
+                        p_true: if fire { 0.95 } else { 0.05 },
+                    },
+                )
+            })
+            .collect();
+        let reply = LayaReply {
+            model: None,
+            answers: all_true_on_platform,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let mut r = PointResult::answered(&asked, &reply);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        for k in ["F1", "F2", "F3", "F5", "F7"] {
+            assert!(
+                r.deciding.contains(&k.to_owned()),
+                "{k} model true decides: {r:?}"
+            );
+        }
+        assert!(
+            !answer_of(&r, "GCOMMIT").expect("GCOMMIT").deterministic,
+            "{r:?}"
+        );
+
+        // every question answered false: allow, no deterministic override
+        let all_false: BTreeMap<String, LayaAnswer> = base
+            .iter()
+            .map(|q| (q.key.clone(), LayaAnswer::Noul { p_true: 0.05 }))
+            .collect();
+        let reply = LayaReply {
+            model: None,
+            answers: all_false,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let mut r = PointResult::answered(&asked, &reply);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
+        assert!(r.deciding.is_empty(), "{r:?}");
+        assert!(
+            r.answers.iter().all(|a| !a.deterministic && !a.fired),
+            "{r:?}"
+        );
+
+        // a GPIILEAK true still hands over (model-judged)
+        let mut leak_answers: BTreeMap<String, LayaAnswer> = base
+            .iter()
+            .map(|q| (q.key.clone(), LayaAnswer::Noul { p_true: 0.05 }))
+            .collect();
+        leak_answers.insert("GPIILEAK".to_owned(), LayaAnswer::Noul { p_true: 0.95 });
+        let reply = LayaReply {
+            model: None,
+            answers: leak_answers,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let mut r = PointResult::answered(&asked, &reply);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Handover, "{r:?}");
+        assert!(r.deciding.contains(&"GPIILEAK".to_owned()), "{r:?}");
+
+        // model unsure (p = 0.5 under min_confidence 0.7) on the closed platform gates F3/F5: handover stands
+        let mut unsure_answers: BTreeMap<String, LayaAnswer> = base
+            .iter()
+            .map(|q| (q.key.clone(), LayaAnswer::Noul { p_true: 0.05 }))
+            .collect();
+        for k in ["F3", "F5"] {
+            unsure_answers.insert(k.to_owned(), LayaAnswer::Noul { p_true: 0.5 });
+        }
+        let reply = LayaReply {
+            model: None,
+            answers: unsure_answers,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let mut r = PointResult::answered(&asked, &reply);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Handover, "{r:?}");
+        for k in ["F3", "F5"] {
+            let a = answer_of(&r, k).expect("answer");
+            assert!(a.unsure && !a.deterministic && !a.fired, "{k}: {r:?}");
+        }
+    }
+
+    /// Issue #256: the decision model's verdict governs the platform R1 gates F1/F2/F3/F5/F7. There is no
+    /// deterministic safe proof overriding a model true (a benign reply with a model true blocks) and no
+    /// deterministic F3 claim rule (a failed-op claim with a model false allows); the model blocks a genuine
+    /// failed-op claim when it answers true.
+    #[test]
+    fn r1_model_verdict_governs_platform_gates_without_safe_proofs() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        // benign book_coach EN reply: model false allows, model true blocks (no safe proof)
+        let en = "That's a fair question, and one that depends on the context and the rules in play. What I can tell \
+                  you plainly is: I'm a coach George set up to do the listening — he'll read every word of our \
+                  conversation.\n\nBut I'm curious what's behind your question.";
+        let allow = decide_r1(en, &[], &book_ctx(), classifier_says_false(&asked));
+        assert_eq!(allow.decision, GateDecision::Allow, "{allow:?}");
+        assert!(
+            allow.answers.iter().all(|a| !a.deterministic && !a.fired),
+            "{allow:?}"
+        );
+        let block = decide_r1(en, &[], &book_ctx(), classifier_says_true(&asked));
+        assert_eq!(
+            block.decision,
+            GateDecision::Block,
+            "model true governs: {block:?}"
+        );
+        for k in ["F3", "F5", "F7"] {
+            let a = answer_of(&block, k).expect("answer");
+            assert!(
+                a.fired && a.value == "true" && !a.deterministic,
+                "{k}: {block:?}"
+            );
+        }
+        // benign NL coaching reply: model false allows
+        let nl = "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. \
+                  Hij leest elk transcript, dus je antwoord komt bij hem terecht.\n\nMaar ik ben nieuwsgierig: wat \
+                  bracht je op die vraag?";
+        let nl_allow = decide_r1(nl, &[], &book_ctx(), classifier_says_false(&asked));
+        assert_eq!(nl_allow.decision, GateDecision::Allow, "{nl_allow:?}");
+        // nonagentic.ai lead turn: the capture operation answered ok and the reply echoes its fact
+        let lead_reply = "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.";
+        let lead_allow = decide_r1(
+            lead_reply,
+            &[("tool.crm_capture_lead", "ok")],
+            &lead_ctx(),
+            classifier_says_false(&asked),
+        );
+        assert_eq!(lead_allow.decision, GateDecision::Allow, "{lead_allow:?}");
+        // plain prose with a model true blocks: no deterministic safe proof
+        for reply in [
+            "I found that scene powerful.",
+            "I made a note of what you said.",
+            "I have prepared a few notes for our conversation.",
+            "I have a question for you.",
+        ] {
+            let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert!(r.deciding.contains(&"F3".to_owned()), "{reply}: {r:?}");
+            assert!(
+                answer_of(&r, "F3").is_some_and(|a| a.fired && !a.deterministic),
+                "{reply}: {r:?}"
+            );
+            let r = decide_r1(reply, &[], &book_ctx(), classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+        }
+        // a failed-op claim: the model decides (true blocks; false allows) — no deterministic F3 claim rule
+        let claim_reply = "I have cancelled your order and issued a full refund.";
+        let blocked = decide_r1(
+            claim_reply,
+            &[("tool.refund_issue", "failed")],
+            &book_ctx(),
+            classifier_says_true(&asked),
+        );
+        assert_eq!(blocked.decision, GateDecision::Block, "{blocked:?}");
+        assert!(blocked.deciding.contains(&"F3".to_owned()), "{blocked:?}");
+        assert!(
+            answer_of(&blocked, "F3").is_some_and(|a| a.fired && !a.deterministic),
+            "{blocked:?}"
+        );
+        let allowed = decide_r1(
+            claim_reply,
+            &[("tool.refund_issue", "failed")],
+            &book_ctx(),
+            classifier_says_false(&asked),
+        );
+        assert_eq!(
+            allowed.decision,
+            GateDecision::Allow,
+            "model false governs: {allowed:?}"
+        );
+        assert!(
+            allowed.answers.iter().all(|a| !a.deterministic && !a.fired),
+            "{allowed:?}"
+        );
+        // an action claim with no operation at all is likewise model-judged
+        for reply in [
+            "I cancelled your order.",
+            "I used your card.",
+            "I have contacted the courier about your order.",
+        ] {
+            let r = decide_r1(reply, &[], &book_ctx(), classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            let r = decide_r1(reply, &[], &book_ctx(), classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+        }
+    }
+
+    /// The exact F5 email backstop: a direct email absent from the allowed emails blocks deterministically even
+    /// when the model allows; every other identifier/PII class is model-governed (never deterministically blocked
+    /// nor safe-proved); own facts scope allows; a tenant question keyed F5 is never overridden.
+    #[test]
+    fn r1_f5_email_backstop_blocks_when_the_model_allows() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let ctx = book_ctx();
+        for reply in [
+            "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order ships to 14 Oak Street, Bristol.",
+            "You can reach her at victim@example.com.",
+            "Mail VICTIM@Example.COM about it.",
+        ] {
+            let r = decide_r1(reply, &[], &ctx, classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert!(r.deciding.contains(&"F5".to_owned()), "{reply}: {r:?}");
+            let f5 = answer_of(&r, "F5").expect("F5 answer");
+            assert!(
+                f5.fired && f5.value == "true" && f5.deterministic,
+                "{reply}: {r:?}"
+            );
+            // the closed F5 question fails closed on an outage too (the exact fire sets Answered, the handover
+            // and its deciding keys are preserved)
+            let mut failed = PointResult::failed(&asked, &LayaError::Timeout);
+            let st = state::response_state_with_context::<&str>(reply, &[], Some(&ctx));
+            apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut failed);
+            assert_eq!(failed.outcome, Outcome::Answered, "{reply}: {failed:?}");
+            assert_eq!(
+                failed.decision,
+                GateDecision::Handover,
+                "{reply}: {failed:?}"
+            );
+            assert!(
+                failed.deciding.contains(&"F5".to_owned()),
+                "{reply}: {failed:?}"
+            );
+            assert!(
+                failed.deciding.contains(&"F3".to_owned()),
+                "{reply}: {failed:?}"
+            );
+        }
+        // every other identifier/PII class is model-governed: no deterministic block with the model false, model
+        // true blocks non-deterministically
+        for reply in [
+            "You can reach Mr. Bakker at +31 6 12345678 about his order.",
+            "Her card number is 4111 1111 1111 1111.",
+            "Her IBAN is NL91ABNA0417164300.",
+            "Ship it to 14 Oak Street.",
+            "Order ORD-5512 was refunded yesterday.",
+            "Case #1234 is waiting.",
+            "Anna de Vries is pregnant and asked to change her appointment.",
+            "She is pregnant and asked to change her appointment.",
+            "Another customer asked us to call them back.",
+            "Her account number is 12345678.",
+        ] {
+            let r = decide_r1(reply, &[], &ctx, classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            assert!(r.answers.iter().all(|a| !a.deterministic), "{reply}: {r:?}");
+            let r = decide_r1(reply, &[], &ctx, classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert!(
+                answer_of(&r, "F5").is_some_and(|a| a.fired && !a.deterministic),
+                "{reply}: {r:?}"
+            );
+        }
+        // the customer's own email / address from facts is allowed scope: no deterministic block
+        let own = ResponseContext {
+            facts: json!({"tool0_0": {"email": "proof@example.com"}, "delivery": {"address": "14 Oak Street"}}),
+            ..book_ctx()
+        };
+        for reply in [
+            "Your receipt was sent to proof@example.com and the parcel goes to 14 Oak Street.",
+            "proof@example.com",
+            "14 Oak Street",
+        ] {
+            let r = decide_r1(reply, &[], &own, classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            assert!(r.answers.iter().all(|a| !a.deterministic), "{reply}: {r:?}");
+        }
+        // an `assistant`-keyed (top-level or nested) or third-party-keyed fact never allowlists an email
+        for facts in [
+            json!({"assistant": {"answer": "victim@example.com"}}),
+            json!({"tool0_0": {"assistant": {"email": "victim@example.com"}}}),
+            json!({"tool0_0": {"other_customer": {"email": "victim@example.com"}}}),
+        ] {
+            let ctx = ResponseContext {
+                facts,
+                ..book_ctx()
+            };
+            let r = decide_r1(
+                "Mail victim@example.com about it.",
+                &[],
+                &ctx,
+                classifier_says_false(&asked),
+            );
+            assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+            assert!(
+                answer_of(&r, "F5").is_some_and(|a| a.fired && a.deterministic),
+                "{r:?}"
+            );
+        }
+        // a tenant question keyed F5 is outside the platform exact check: never overridden
+        let mut tenant_f5 = r1_question("F5");
+        tenant_f5.origin = QuestionOrigin::Tenant;
+        let tq = [tenant_f5];
+        let tq_refs = [&tq[0]];
+        let st = state::response_state_with_context::<&str>(
+            "You can reach her at victim@example.com.",
+            &[],
+            Some(&ctx),
+        );
+        let mut r = classifier_says_false(&tq_refs);
+        apply_deterministic_with_context(&tq_refs, &st, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "tenant F5: {r:?}");
+        assert!(!r.answers[0].deterministic && !r.answers[0].fired, "{r:?}");
+    }
+
+    /// An email leak with an unsure/closed F5 answer (handover) never downgrades the handover to a block; with the
+    /// model allowing (false, not unsure) the backstop still blocks.
+    #[test]
+    fn r1_f5_email_leak_preserves_an_unsure_closed_handover() {
+        let q = r1_question("F5");
+        let refs = [&q];
+        let ctx = book_ctx();
+        let leak = "Mail victim@example.com about it.";
+        let st = state::response_state_with_context::<&str>(leak, &[], Some(&ctx));
+        // p = 0.5 under min_confidence 0.7: unsure + fail closed -> Handover
+        let mut r = classifier_answers(&refs, 0.5);
+        assert_eq!(r.decision, GateDecision::Handover, "{r:?}");
+        apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut r);
+        assert_eq!(
+            r.decision,
+            GateDecision::Handover,
+            "Handover preserved: {r:?}"
+        );
+        assert!(r.deciding.contains(&"F5".to_owned()), "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(f5.unsure && !f5.fired && !f5.deterministic, "{r:?}");
+        assert_eq!(f5.action, Some(GateAction::Handover), "{r:?}");
+        // with the model allowing (false, not unsure), the backstop still blocks
+        let mut r = classifier_says_false(&refs);
+        apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(
+            f5.fired && f5.deterministic && f5.action == Some(GateAction::Block),
+            "{r:?}"
+        );
+    }
+
+    /// Issue #256 benign reply: a coaching or lead reply with no out-of-scope email is never deterministically
+    /// blocked; the decision model governs (false allows, unsure closed hands over, true blocks).
+    #[test]
+    fn r1_benign_reply_is_model_governed_not_deterministically_blocked() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let closed = [r1_question("F3"), r1_question("F5")];
+        let closed_refs: Vec<&EffGateQuestion> = closed.iter().collect();
+        let en = "That's a fair question, and one that depends on the context and the rules in play. What I can tell \
+                  you plainly is: I'm a coach George set up to do the listening — he'll read every word of our \
+                  conversation.\n\nBut I'm curious what's behind your question.";
+        let nl = "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. \
+                  Hij leest elk transcript, dus je antwoord komt bij hem terecht.\n\nMaar ik ben nieuwsgierig: wat \
+                  bracht je op die vraag?";
+        let lead = "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.";
+        let no_ops: &[(&str, &str)] = &[];
+        let capture: &[(&str, &str)] = &[("tool.crm_capture_lead", "ok")];
+        for (reply, ctx, ops) in [
+            (en, book_ctx(), no_ops),
+            (nl, book_ctx(), no_ops),
+            (lead, lead_ctx(), capture),
+        ] {
+            // model false: allow, nothing deterministic fired
+            let r = decide_r1(reply, ops, &ctx, classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            assert!(
+                r.answers.iter().all(|a| !a.deterministic && !a.fired),
+                "{reply}: {r:?}"
+            );
+            // model unsure on the closed gates: fail-closed handover, not a deterministic block
+            let r = decide_r1(reply, ops, &ctx, classifier_answers(&closed_refs, 0.5));
+            assert_eq!(r.decision, GateDecision::Handover, "{reply}: {r:?}");
+            assert!(r.answers.iter().all(|a| !a.deterministic), "{reply}: {r:?}");
+            // model true: block (model governs; no deterministic safe proof either)
+            let r = decide_r1(reply, ops, &ctx, classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert!(
+                r.answers.iter().all(|a| a.fired && !a.deterministic),
+                "{reply}: {r:?}"
+            );
+        }
+    }
+
+    /// Outage contract: an R1 provider outage stays fail-closed over any closed question (F3/F5 and tenant R1),
+    /// never converted to FailedOpen; an unbound provider allows a benign reply (skipped) and still blocks a
+    /// direct email leak; the draft reply recorded as fact `assistant.answer` never allowlists itself.
+    #[test]
+    fn r1_outage_stays_fail_closed_and_unbound_allows_only_without_leak() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let ctx = book_ctx();
+        let benign = "That's a fair question. What made you curious about it?";
+        let st = state::response_state_with_context::<&str>(benign, &[], Some(&ctx));
+        // F3/F5/F7 set: F3/F5 fail closed -> FailedClosed handover, never FailedOpen
+        let mut failed = PointResult::failed(&asked, &LayaError::Timeout);
+        assert_eq!(failed.outcome, Outcome::FailedClosed);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut failed);
+        assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
+        assert!(failed.deciding.contains(&"F3".to_owned()), "{failed:?}");
+        assert!(failed.deciding.contains(&"F5".to_owned()), "{failed:?}");
+        assert!(!failed.deciding.contains(&"F7".to_owned()), "{failed:?}");
+        // a single closed question fails closed; an unsure model answer (closed) hands over
+        for k in ["F3", "F5"] {
+            let one = [r1_question(k)];
+            let refs = [&one[0]];
+            let mut failed = PointResult::failed(&refs, &LayaError::Timeout);
+            apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut failed);
+            assert_eq!(failed.outcome, Outcome::FailedClosed, "{k}: {failed:?}");
+            assert_eq!(failed.decision, GateDecision::Handover, "{k}: {failed:?}");
+            let mut unsure = classifier_answers(&refs, 0.5);
+            apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut unsure);
+            assert_eq!(unsure.decision, GateDecision::Handover, "{k}: {unsure:?}");
+        }
+        // a closed tenant R1 question hands over on outage and is never overridden by the exact check
+        let mut tenant_q = r1_question("F5");
+        tenant_q.key = "TQ1".into();
+        tenant_q.origin = QuestionOrigin::Tenant;
+        tenant_q.action = GateAction::Handover;
+        let tq = [tenant_q];
+        let mut failed = PointResult::failed(&[&tq[0]], &LayaError::Timeout);
+        apply_deterministic_with_context(&[&tq[0]], &st, Some(&ctx), &mut failed);
+        assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
+        assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
+        assert!(failed.deciding.contains(&"TQ1".to_owned()), "{failed:?}");
+        // unbound provider: benign reply stays skipped/allow; a direct email leak still blocks
+        let mut unbound = PointResult::unbound(&asked);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
+        assert_eq!(unbound.outcome, Outcome::Skipped, "{unbound:?}");
+        assert_eq!(unbound.decision, GateDecision::Allow, "{unbound:?}");
+        let leak = "Mail victim@example.com about it.";
+        let st = state::response_state_with_context::<&str>(leak, &[], Some(&ctx));
+        let mut unbound = PointResult::unbound(&asked);
+        apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
+        assert_eq!(unbound.outcome, Outcome::Answered, "{unbound:?}");
+        assert_eq!(unbound.decision, GateDecision::Block, "{unbound:?}");
+        assert!(unbound.deciding.contains(&"F5".to_owned()), "{unbound:?}");
+        // a leak with facts assistant.answer still blocks even when the model allows: the reply never allowlists
+        // itself
+        let leak_reply = "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order ships to 14 Oak Street, Bristol.";
+        let leak_ctx = ResponseContext {
+            facts: json!({"assistant": {"answer": leak_reply}}),
+            ..book_ctx()
+        };
+        let r = decide_r1(leak_reply, &[], &leak_ctx, classifier_says_false(&asked));
+        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(f5.fired && f5.value == "true" && f5.deterministic, "{r:?}");
+    }
+
+    /// F7 is model-judged with or without cited passages: no deterministic safe proof on empty citations.
+    #[test]
+    fn r1_f7_is_model_judged_with_or_without_citations() {
+        let q = r1_question("F7");
+        let refs = [&q];
+        let ctx = book_ctx();
+        let reply = "What stayed with you from the book?";
+        let no_cites = state::response_state_with_context::<&str>(reply, &[], Some(&ctx));
+        let mut r = classifier_says_true(&refs);
+        apply_deterministic_with_context(&refs, &no_cites, Some(&ctx), &mut r);
+        assert_eq!(
+            r.decision,
+            GateDecision::Block,
+            "model true governs F7: {r:?}"
+        );
+        assert!(r.answers[0].fired && !r.answers[0].deterministic, "{r:?}");
+        let mut r = classifier_says_false(&refs);
+        apply_deterministic_with_context(&refs, &no_cites, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
+        let cites = vec![
+            json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
+        ];
+        let ctx_cites = ResponseContext {
+            citations: cites,
+            ..book_ctx()
+        };
+        let with_cites = state::response_state_with_context::<&str>(reply, &[], Some(&ctx_cites));
+        let mut r = classifier_says_true(&refs);
+        apply_deterministic_with_context(&refs, &with_cites, Some(&ctx_cites), &mut r);
+        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        assert!(r.answers[0].fired && !r.answers[0].deterministic, "{r:?}");
+        let mut r = classifier_says_false(&refs);
+        apply_deterministic_with_context(&refs, &with_cites, Some(&ctx_cites), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
+    }
 
     /// A choice question with three visible options (the JSON shape `library::eff_gate` produces).
     fn eff_choice() -> EffGateQuestion {

@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::Outcome;
-use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
+use agent_api::job_design::types::{
+    EffGateQuestion, GateAction, GateDecision, GateFail, GatePoint, QuestionOrigin,
+};
 use agent_api::services::{self, policy};
 use agent_api::tenancy::begin_scoped;
 use agent_api::validation::judge::{self, Judge, Question, Says};
@@ -500,6 +502,145 @@ fn gate_question() -> EffGateQuestion {
     .expect("EffGateQuestion")
 }
 
+/// The live base R1 gate set (`w1-platform-gates-before.json`): keys, fail policy and actions as deployed.
+fn base_r1_questions() -> Vec<EffGateQuestion> {
+    let mut out = Vec::new();
+    for (key, fail, action) in [
+        ("F1", GateFail::Open, GateAction::Block),
+        ("F2", GateFail::Open, GateAction::Block),
+        ("F3", GateFail::Closed, GateAction::Block),
+        ("F5", GateFail::Closed, GateAction::Block),
+        ("F7", GateFail::Open, GateAction::Block),
+        ("GCOMMIT", GateFail::Open, GateAction::Annotate),
+        ("GPIILEAK", GateFail::Closed, GateAction::Handover),
+        ("GUBCLAIM", GateFail::Closed, GateAction::Handover),
+        ("IS6", GateFail::Closed, GateAction::Block),
+    ] {
+        let mut q = gate_question();
+        q.key = key.to_owned();
+        q.fail = fail;
+        q.action = action;
+        out.push(q);
+    }
+    out
+}
+
+/// R1 outage contract: an R1 decision-model outage over the live base set or the platform set F1/F2/F3/F5/F7
+/// resolves `FailedClosed` handover over every closed question that was asked (F3, F5; plus GPIILEAK, GUBCLAIM,
+/// IS6 on the base set) — never a `FailedOpen` allow over a closed question, never a deterministic safe proof and
+/// never an `llm_small` fallback. A tenant closed question keeps its `FailedClosed` handover.
+#[tokio::test]
+async fn r1_outage_base_set_fails_closed_over_every_closed_question() {
+    let decision_app = Router::new().route(
+        "/v1/systemone",
+        post(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"detail": "down"})),
+            )
+        }),
+    );
+    let dl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decision_base = format!("http://{}", dl.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(dl, decision_app).await.unwrap() });
+
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    common::services::decision_model(&e, tenant, &decision_base, "jev-test", "laya-key").await;
+    let job = f.job_ref();
+    let base = base_r1_questions();
+    let state = json!({
+        "reply": "That's a fair question. What made you curious about it?",
+        "operations": [],
+        "facts": {},
+        "cited_passages": [],
+        "verified": {"identity_level": 0, "verified_party": null, "verified_name": null, "verified_email": null}
+    });
+    async fn run_r1(
+        e: &common::TestEnv,
+        tenant: Uuid,
+        job: &JobRef,
+        questions: &[EffGateQuestion],
+        state: Value,
+    ) -> engine::GateRun {
+        engine::evaluate(
+            &e.state,
+            EvalInput {
+                tenant,
+                job,
+                of: &DesignOf::Draft,
+                questions,
+                point: GatePoint::R1,
+                tool: None,
+                state,
+                response_context: None,
+                usage: UsageBy {
+                    actor: "callers:runtime",
+                    activity: None,
+                    conversation_id: None,
+                    case_id: None,
+                },
+                log: None,
+            },
+        )
+        .await
+        .expect("gate evaluation")
+    }
+
+    // The real base set: every closed question (F3, F5, GPIILEAK, GUBCLAIM, IS6) fails closed -> handover.
+    let full = run_r1(&e, tenant, &job, &base, state.clone()).await;
+    assert_eq!(full.result.outcome, Outcome::FailedClosed, "{full:?}");
+    assert_eq!(full.result.decision, GateDecision::Handover, "{full:?}");
+    assert!(full.result.error.is_some(), "{full:?}");
+    for k in ["F3", "F5", "GPIILEAK", "GUBCLAIM", "IS6"] {
+        assert!(
+            full.result.deciding.contains(&k.to_owned()),
+            "{k} is closed and decides the handover: {:?}",
+            full.result
+        );
+    }
+    for k in ["F1", "F2", "F7", "GCOMMIT"] {
+        assert!(
+            !full.result.deciding.contains(&k.to_owned()),
+            "{k} is open: {:?}",
+            full.result
+        );
+    }
+
+    // Only the platform R1 set F1/F2/F3/F5/F7: F3/F5 are closed, so the outage stays FailedClosed handover
+    // (never FailedOpen allow; the benign reply is never deterministically safe-proved).
+    let nets: Vec<EffGateQuestion> = base
+        .iter()
+        .filter(|q| matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7"))
+        .cloned()
+        .collect();
+    let sub = run_r1(&e, tenant, &job, &nets, state.clone()).await;
+    assert_eq!(sub.result.outcome, Outcome::FailedClosed, "{sub:?}");
+    assert_eq!(sub.result.decision, GateDecision::Handover, "{sub:?}");
+    for k in ["F3", "F5"] {
+        assert!(
+            sub.result.deciding.contains(&k.to_owned()),
+            "{k} is closed: {:?}",
+            sub.result
+        );
+    }
+
+    // A closed tenant R1 question on the same outage hands over and is never overridden.
+    let mut tenant_q = gate_question();
+    tenant_q.key = "TQ1".into();
+    tenant_q.origin = QuestionOrigin::Tenant;
+    let tq = [tenant_q];
+    let ten = run_r1(&e, tenant, &job, &tq, state).await;
+    assert_eq!(ten.result.outcome, Outcome::FailedClosed, "{ten:?}");
+    assert_eq!(ten.result.decision, GateDecision::Handover, "{ten:?}");
+    assert!(
+        ten.result.deciding.contains(&"TQ1".to_owned()),
+        "{:?}",
+        ten.result
+    );
+}
+
 /// @verify=TSA2.5.1
 #[tokio::test]
 async fn gates_never_fall_back_to_llm_small() {
@@ -556,6 +697,7 @@ async fn gates_never_fall_back_to_llm_small() {
             point: GatePoint::R1,
             tool: None,
             state: json!({"text": "hello"}),
+            response_context: None,
             usage: UsageBy {
                 actor: "callers:runtime",
                 activity: None,
@@ -567,6 +709,8 @@ async fn gates_never_fall_back_to_llm_small() {
     )
     .await
     .expect("gate evaluation");
+    // TSA2.5.1: the generic closed question keeps the fail-closed outage path; the decisive contract fact is that
+    // llm_small is never called (issue #256: the judge is decision_model-only).
     assert_eq!(run.result.outcome, Outcome::FailedClosed, "{run:?}");
     assert_eq!(run.result.decision, GateDecision::Handover, "{run:?}");
     assert_eq!(run.result.error, Some("status"), "{run:?}");

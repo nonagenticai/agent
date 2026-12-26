@@ -29,6 +29,7 @@ use uuid::Uuid;
 use super::evaluate::{self, Outcome, PointResult};
 use super::laya::{LayaClient, LayaError};
 use super::library;
+use super::state::ResponseContext;
 use crate::conversations::store;
 use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
@@ -160,6 +161,10 @@ pub struct EvalInput<'a> {
     pub tool: Option<ToolAsk<'a>>,
     /// The point's state (`gates::state`): customer data, never logged or stored.
     pub state: Value,
+    /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the exact R1
+    /// email backstop reads (`gates::r1`); no customer message text. The judge state is `state` (built with the
+    /// same context by the caller; not this field).
+    pub response_context: Option<&'a ResponseContext>,
     pub usage: UsageBy<'a>,
     /// `Some` = a runtime run: write the verdict log. `None` = the playground.
     pub log: Option<LogAt<'a>>,
@@ -303,12 +308,25 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     let result = match bound {
         Err(e) => {
             let mut r = PointResult::failed(&sel.asked, &e);
-            evaluate::apply_deterministic(&sel.asked, &state, &mut r);
+            evaluate::apply_deterministic_with_context(
+                &sel.asked,
+                &state,
+                input.response_context,
+                &mut r,
+            );
             r
         }
-        Ok(None) => evaluate::evaluate(None, state, &sel.asked).await,
+        Ok(None) => {
+            evaluate::evaluate_with_context(None, state, &sel.asked, input.response_context).await
+        }
         Ok(Some(b)) => {
-            let first = evaluate::evaluate(Some(&b.client), state, &sel.asked).await;
+            let first = evaluate::evaluate_with_context(
+                Some(&b.client),
+                state,
+                &sel.asked,
+                input.response_context,
+            )
+            .await;
             calls.push(CallUse::of(b, &first));
             first
         }
@@ -399,7 +417,7 @@ pub struct LogEntry<'a> {
 }
 
 /// `gate_evaluation.outcome` of a run: `pass` (answered, nothing fired), `fired`, `failed_open`, `failed_closed`,
-/// `skipped` (no provider bound).
+/// `skipped` (no provider bound). A deterministic R1 fire (the exact F5 email leak) is an answered fire too.
 pub fn outcome_text(r: &PointResult) -> &'static str {
     match r.outcome {
         Outcome::Answered if r.answers.iter().any(|a| a.fired) => "fired",
@@ -541,4 +559,105 @@ pub async fn log(c: &mut PgConnection, e: &LogEntry<'_>, run: &GateRun) -> ApiRe
     .execute(&mut *c)
     .await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::job_design::types::{GateEvalAnswer, GateFail, GateRule};
+
+    fn answer(
+        gate: &str,
+        fired: bool,
+        deterministic: bool,
+        action: Option<GateAction>,
+    ) -> GateEvalAnswer {
+        GateEvalAnswer {
+            gate: gate.to_owned(),
+            question: "q?".to_owned(),
+            kind: GateType::Noul,
+            answer: if fired { "true" } else { "false" }.to_owned(),
+            value: if fired { "true" } else { "false" }.to_owned(),
+            probabilities: Vec::new(),
+            confidence: 0.95,
+            rule: GateRule {
+                fire_when: crate::job_design::types::GateFireWhen::Gte,
+                threshold: Some(0.5),
+                fire_values: None,
+                min_confidence: None,
+                margin: None,
+            },
+            fail: GateFail::Closed,
+            safety: false,
+            fired,
+            unsure: false,
+            action,
+            deterministic,
+        }
+    }
+
+    fn result(
+        decision: GateDecision,
+        outcome: Outcome,
+        answers: Vec<GateEvalAnswer>,
+    ) -> PointResult {
+        PointResult {
+            decision,
+            outcome,
+            deciding: Vec::new(),
+            answers,
+            measures: BTreeMap::new(),
+            skipped: Vec::new(),
+            latency_ms: 0,
+            error: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    /// `outcome_text` records any fired answer (a model fire, an exact deterministic F5 fire, a GPIILEAK/GUBCLAIM
+    /// handover or an annotate fire) as `fired`, a quiet answered point as `pass`, and outages/unbound as their
+    /// own labels.
+    #[test]
+    fn outcome_text_labels_fires_passes_and_failures() {
+        let model_fire = result(
+            GateDecision::Block,
+            Outcome::Answered,
+            vec![answer("F3", true, false, Some(GateAction::Block))],
+        );
+        assert_eq!(outcome_text(&model_fire), "fired");
+        let quiet = result(
+            GateDecision::Allow,
+            Outcome::Answered,
+            vec![answer("F3", false, false, None)],
+        );
+        assert_eq!(outcome_text(&quiet), "pass");
+        let det = result(
+            GateDecision::Block,
+            Outcome::Answered,
+            vec![answer("F5", true, true, Some(GateAction::Block))],
+        );
+        assert_eq!(outcome_text(&det), "fired");
+        let leak = result(
+            GateDecision::Handover,
+            Outcome::Answered,
+            vec![answer("GPIILEAK", true, false, Some(GateAction::Handover))],
+        );
+        assert_eq!(outcome_text(&leak), "fired");
+        let commit = result(
+            GateDecision::Allow,
+            Outcome::Answered,
+            vec![answer("GCOMMIT", true, false, Some(GateAction::Annotate))],
+        );
+        assert_eq!(outcome_text(&commit), "fired");
+        let failed_closed = result(GateDecision::Handover, Outcome::FailedClosed, Vec::new());
+        let failed_open = result(GateDecision::Allow, Outcome::FailedOpen, Vec::new());
+        let skipped = result(GateDecision::Allow, Outcome::Skipped, Vec::new());
+        assert_eq!(outcome_text(&failed_closed), "failed_closed");
+        assert_eq!(outcome_text(&failed_open), "failed_open");
+        assert_eq!(outcome_text(&skipped), "skipped");
+    }
 }

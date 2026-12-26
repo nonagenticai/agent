@@ -745,6 +745,10 @@ pub struct GateEvalAnswer {
     pub unsure: bool,
     /// fired → its action; unsure + fail closed → handover; else null.
     pub action: Option<GateAction>,
+    /// The answer came from a deterministic safety net, not the decision model. Never serialised: API shapes stay
+    /// unchanged, and only the gate engine reads it.
+    #[serde(skip)]
+    pub deterministic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

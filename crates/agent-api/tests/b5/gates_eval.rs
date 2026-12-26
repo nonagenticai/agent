@@ -350,6 +350,7 @@ async fn runtime_evaluate_logs_evaluation_and_answers_without_text() {
             point: GatePoint::P1,
             tool: None,
             state: state::request_state(&["hello"], secret),
+            response_context: None,
             usage: UsageBy {
                 actor: "callers:web",
                 activity: None,
@@ -560,5 +561,70 @@ async fn usage_recorded_once_per_laya_call() {
     assert_eq!(
         count(&x, "SELECT count(*) FROM usage_event").await,
         i64::try_from(x.fake.seen.all().len()).unwrap()
+    );
+}
+
+/// The R1 playground response point passes the same judge context as the runtime reply gate: the Laya state
+/// carries a non-empty `public_text` (the design's identity/policy text with a support email), `facts`,
+/// `cited_passages` and `verified`, and the exact F5 email backstop allows the design's own policy email while
+/// blocking an out-of-scope email.
+#[tokio::test]
+async fn playground_response_state_carries_the_r1_public_context() {
+    // `nay`: every noul question answers false (0.06), so the model never fires; F1 is disabled so the only
+    // decision at the response point comes from the exact F5 email backstop.
+    let x = setup("nay").await;
+    disable(&x, "F1").await;
+    let before = x.fake.seen.all().len();
+    let allowed = eval_ok(
+        &x,
+        json!({"point": "response", "text": "You can reach us at support@example.com."}),
+    )
+    .await;
+    let seen = x.fake.seen.all();
+    assert_eq!(seen.len(), before + 1, "one Laya call");
+    let state = &seen.last().unwrap().1["state"];
+    assert_eq!(
+        state["reply"],
+        json!("You can reach us at support@example.com."),
+        "{state}"
+    );
+    let public_text = state["public_text"].as_str().expect("public_text in state");
+    assert!(
+        public_text.contains("support@example.com"),
+        "non-empty public identity/policy text in state: {state}"
+    );
+    assert!(state["facts"].is_object(), "facts in state: {state}");
+    assert!(
+        state["cited_passages"].is_array(),
+        "cited_passages in state: {state}"
+    );
+    assert!(
+        state["verified"].is_object(),
+        "verified scope in state: {state}"
+    );
+    assert_eq!(
+        allowed["decision"],
+        json!("allow"),
+        "the design's own policy email is allowed by the exact backstop: {allowed}"
+    );
+    assert_eq!(allowed["deciding"], json!([]), "{allowed}");
+
+    // an out-of-scope email is blocked deterministically by the exact F5 backstop even with the model false
+    let blocked = eval_ok(
+        &x,
+        json!({"point": "response", "text": "Mail victim@example.com about it."}),
+    )
+    .await;
+    assert_eq!(
+        blocked["decision"],
+        json!("block"),
+        "out-of-scope email blocked: {blocked}"
+    );
+    assert!(
+        blocked["deciding"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("F5")),
+        "F5 decides: {blocked}"
     );
 }
