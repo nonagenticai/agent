@@ -139,6 +139,9 @@
 												{r.verdict === 'pending' ? 'not graded' : r.verdict}
 											</span>
 											{#if r.reason}<div class="cell-sub err-text">{REASON[r.reason]}</div>{/if}
+											{#if r.answer_error}<div class="cell-sub err-text">
+													answer failed · {r.answer_error}
+												</div>{/if}
 										</td>
 									</tr>
 								{/each}

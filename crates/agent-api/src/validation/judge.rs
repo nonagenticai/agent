@@ -48,6 +48,9 @@ pub const STRATA_QUERY_LIMIT: usize = 8;
 /// (`KIND_CONCURRENCY` 1) and a real grid run measured ~55 s (2026-12-20); 60 s timed out three-question
 /// grids at exactly the limit. 120 s covers that while the request path still honours [`REQUEST_BUDGET`].
 pub const PER_QUESTION: Duration = Duration::from_secs(120);
+/// One grid question's budget: the grid has no request waiting on it and a multi-kind question at the observed
+/// strata latency (p90 18.8 s, one attempt bounded at `QUERY_TIMEOUT` 45 s) may need more than [`PER_QUESTION`].
+pub const GRID_PER_QUESTION: Duration = Duration::from_secs(240);
 /// A request's total budget (B8-5: Cloudflare cuts at ~100 s). The approve-triggered grid has none (no request
 /// waits for it, T12a).
 pub const REQUEST_BUDGET: Duration = Duration::from_secs(85);
@@ -170,11 +173,11 @@ impl Limits {
         }
     }
 
-    /// The approve-triggered grid: no total budget.
+    /// The approve-triggered grid: no total budget; a longer per-question bound.
     pub fn grid() -> Self {
         Self {
             concurrency: CONCURRENCY,
-            per_question: PER_QUESTION,
+            per_question: GRID_PER_QUESTION,
             budget: None,
         }
     }

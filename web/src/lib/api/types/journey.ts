@@ -593,6 +593,8 @@ export interface ValidationRow {
 	reason: RejectReason;
 	/** Who set the verdict (`judge` = LLM-as-judge, else a person). */
 	judged_by: string | null;
+	/** Why the answerer call failed (e.g. `timeout`, `unavailable`): set on a pending row with no response. */
+	answer_error: string | null;
 }
 
 export interface ValidationCut {
