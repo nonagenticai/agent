@@ -900,6 +900,11 @@ async fn grid_that_grades_no_question_fails_with_its_error_code() {
     let v = read(&x, &format!("releases/{rel}/validation"), &x.observer).await;
     assert_eq!(v["grid"]["status"], "failed", "{v}");
     assert_eq!(v["rows"][0]["verdict"], "pending", "{v}");
+    assert_eq!(
+        v["rows"][0]["answer_error"], "no_knowledge",
+        "a row whose answer failed says why instead of a silent pending: {v}"
+    );
+    assert!(v["rows"][0]["response"].is_null(), "{v}");
 }
 
 struct OneBearer {
@@ -982,4 +987,73 @@ async fn cut_judge_401_on_byo_token_is_not_reminted() {
         ["tenant-token".to_string()],
         "a BYO service token is sent once and never re-minted"
     );
+}
+
+#[tokio::test]
+async fn failed_answer_is_stored_on_the_row_and_a_later_grade_clears_it() {
+    use agent_api::validation::cuts::{self, RunCtx};
+    use agent_api::validation::judge::{Graded, Outcome, Question, Verdict};
+    let x = setup().await;
+    let rel = design_contract::publish(&x.e, &x.f).await;
+    add(&x, "Answer fails first").await;
+    let id = question_id(&x, "Answer fails first").await;
+    let ctx = RunCtx {
+        tenant: x.f.tenant,
+        job: x.f.job_ref(),
+        release_id: rel.clone(),
+        by: ADMIN.into(),
+    };
+    let q = Question {
+        id,
+        question: "Answer fails first".into(),
+        expected: "30 days".into(),
+        reference: "policy.returns §2".into(),
+        activity: String::new(),
+        behavior: false,
+    };
+    let counts = cuts::store(
+        &x.e.state,
+        &ctx,
+        std::slice::from_ref(&q),
+        &[Outcome::Failed("timeout")],
+    )
+    .await
+    .expect("failed outcome stored");
+    assert_eq!((counts.failed, counts.graded), (1, 0));
+    assert_eq!(counts.first_error, Some("timeout"));
+    let v = read(&x, &format!("releases/{rel}/validation"), &x.observer).await;
+    assert_eq!(v["rows"][0]["verdict"], "pending", "{v}");
+    assert!(v["rows"][0]["response"].is_null(), "{v}");
+    assert_eq!(v["rows"][0]["answer_error"], "timeout", "{v}");
+    // a later graded run replaces the visible failure
+    let graded = Graded {
+        response: "You have 30 days.".into(),
+        cited: vec!["policy.returns".into()],
+        verdict: Verdict::Pass,
+        reason: None,
+        usage: None,
+    };
+    cuts::store(
+        &x.e.state,
+        &ctx,
+        std::slice::from_ref(&q),
+        &[Outcome::Graded(graded)],
+    )
+    .await
+    .expect("graded outcome stored");
+    let v = read(&x, &format!("releases/{rel}/validation"), &x.observer).await;
+    assert_eq!(v["rows"][0]["verdict"], "pass", "{v}");
+    assert!(v["rows"][0]["answer_error"].is_null(), "{v}");
+    // a failed re-run never hides a graded row
+    cuts::store(
+        &x.e.state,
+        &ctx,
+        std::slice::from_ref(&q),
+        &[Outcome::Failed("unavailable")],
+    )
+    .await
+    .expect("second failure stored");
+    let v = read(&x, &format!("releases/{rel}/validation"), &x.observer).await;
+    assert_eq!(v["rows"][0]["verdict"], "pass", "{v}");
+    assert!(v["rows"][0]["answer_error"].is_null(), "{v}");
 }

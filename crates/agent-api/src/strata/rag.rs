@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::{Plane, StrataStoreId, enc, query_string};
 use crate::error::{ApiError, ApiResult};
-use crate::upstream::{LONG_TIMEOUT, Reply};
+use crate::upstream::{LONG_TIMEOUT, QUERY_TIMEOUT, Reply};
 
 /// The counter of 409 `ambiguous_root` answers that reached agent (each one is a bug, G7).
 pub const AMBIGUOUS_ROOT_TOTAL: &str = "agent_strata_ambiguous_root_total";
@@ -518,15 +518,29 @@ fn retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
     Duration::from_millis(base + jitter).min(QUERY_RETRY_MAX)
 }
 
-/// `POST /api/query` on `target` (timeout [`LONG_TIMEOUT`]), with bounded retry ([`QUERY_ATTEMPTS`]) on transient
-/// 429 / 503 / 502 `upstream_unavailable` answers (and transport unavailability), honouring `Retry-After` when
-/// present with small jittered exponential backoff otherwise. An empty `Roots` / `Leaves` makes no call and answers
-/// an empty result (strata would refuse it 422). Errors as `upstream`; see [`unreadable_store`] for a 404.
+/// `POST /api/query` on `target` (one attempt, timeout [`QUERY_TIMEOUT`]), with bounded retry ([`QUERY_ATTEMPTS`])
+/// on explicit transient 429 / 503 / 502 `upstream_unavailable` answers, honouring `Retry-After` when present with
+/// small jittered exponential backoff otherwise. A transport failure or a client-side timeout is NOT retried: the
+/// timeout already is the real-latency bound, and retrying it would spend a question's budget several times over.
+/// An empty `Roots` / `Leaves` makes no call and answers an empty result (strata would refuse it 422). Errors as
+/// `upstream`; see [`unreadable_store`] for a 404.
 pub async fn query(
     http: &reqwest::Client,
     p: &Plane<'_>,
     target: &QueryTarget,
     req: &QueryReq,
+) -> ApiResult<QueryResp> {
+    query_with_timeout(http, p, target, req, QUERY_TIMEOUT).await
+}
+
+/// [`query`] with an explicit per-attempt bound (tests drive a short one instead of waiting [`QUERY_TIMEOUT`]).
+#[doc(hidden)]
+pub async fn query_with_timeout(
+    http: &reqwest::Client,
+    p: &Plane<'_>,
+    target: &QueryTarget,
+    req: &QueryReq,
+    timeout: Duration,
 ) -> ApiResult<QueryResp> {
     if target.is_empty() {
         return Ok(QueryResp::default());
@@ -542,20 +556,13 @@ pub async fn query(
         let sent = p
             .call("query", Method::POST, "/api/query")
             .json(body.clone())
-            .timeout(LONG_TIMEOUT)
+            .timeout(timeout)
             .send_any(http)
             .await;
         let reply = match sent {
             Ok(r) => r,
-            Err(e) => {
-                let transient_error =
-                    e.status_and_code() == (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-                if transient_error && attempt < QUERY_ATTEMPTS {
-                    tokio::time::sleep(retry_delay(attempt, None)).await;
-                    continue;
-                }
-                return Err(note_ambiguous("query", e));
-            }
+            // no readable answer (transport error, timeout, refused URL): one attempt, never retried
+            Err(e) => return Err(note_ambiguous("query", e)),
         };
         if reply.status.is_success() {
             return p.decode("query", reply.body);

@@ -618,6 +618,47 @@ async fn query_stops_after_three_attempts_and_returns_the_upstream_error() {
     assert_eq!(fake.rag_requests().len() - before, 1);
 }
 
+/// A timed-out `/api/query` is not retried: one attempt, then the error. Retrying a client timeout spent a
+/// question's budget several times over (issue #266: 3 x 30 s per kind search, so questions hit the 120 s limit).
+#[tokio::test]
+async fn query_does_not_retry_a_timeout() {
+    let a = Uuid::new_v4();
+    let (e, fake) = setup(&[a], &[]).await;
+    let leaf = {
+        let mut g = lock(&fake.rag);
+        let root = g.add_store(a, None, "router", "faq");
+        g.add_store(a, Some(root), "leaf", "policy")
+    };
+    let p = plane(&e, a, Service::Rag).await;
+    let target = QueryTarget::Leaves(vec![StrataStoreId(leaf)]);
+    let pause = lock(&fake.rag).pause_at("POST", "/api/query");
+    let call = rag::query_with_timeout(
+        &e.state.http,
+        &p,
+        &target,
+        &q("hours"),
+        std::time::Duration::from_millis(150),
+    );
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        _ = pause.reached.notified() => {}
+        _ = &mut call => panic!("the query ended before the paused request arrived"),
+    }
+    let err = call.await.expect_err("the timeout is an error");
+    pause.release.notify_one();
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    let sent = fake
+        .rag_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/query")
+        .count();
+    assert_eq!(sent, 1, "a timed-out query is not retried");
+}
+
 /// R10/R11 client half: a pack root the tenant can no longer read answers 404 naming the store, told apart from
 /// other errors; the pack listing reads 404 (platform knowledge off) as no packs.
 #[tokio::test]

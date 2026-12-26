@@ -238,6 +238,9 @@
 																{c}
 															</span>{:else}<span class="chip err">no citation</span>{/each}
 													</div>
+												{:else if r.answer_error}<span class="muted err-text">
+														Answer failed: {r.answer_error}
+													</span>
 												{:else}<span class="muted">Not run on this cut</span>{/if}
 											</td>
 											<td>
@@ -251,7 +254,9 @@
 													{r.verdict === 'pending' ? 'pending' : r.verdict}
 												</span>
 												{#if r.reason}<div class="cell-sub err-text">{REASON[r.reason]}</div>{/if}
-												{#if r.judged_by === 'judge'}
+												{#if r.answer_error}
+													<div class="cell-sub err-text">answer failed · {r.answer_error}</div>
+												{:else if r.judged_by === 'judge'}
 													<div class="cell-sub">set by LLM judge</div>
 												{:else if r.judged_by}
 													<div class="cell-sub">human verdict · {r.judged_by}</div>

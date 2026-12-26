@@ -42,8 +42,11 @@ pub const LICENCE_HEADER: &str = "x-license-id";
 
 /// The default bound on one call (plan §1).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Multipart uploads and `/api/query`.
+/// Multipart uploads.
 pub const LONG_TIMEOUT: Duration = Duration::from_secs(30);
+/// `POST /api/query` on strata_rag. Measured latency 2026-12-26: median 5.8 s, p90 18.8 s, max 29.4 s; 45 s is the
+/// one attempt's bound (a timed-out query is not retried, so this is the whole wait for that kind search).
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
 /// `DELETE …/ingest/jobs/{id}` (rag's 202 path waits 5 s).
 pub const INGEST_DELETE_TIMEOUT: Duration = Duration::from_secs(8);
 
