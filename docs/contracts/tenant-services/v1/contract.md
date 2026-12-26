@@ -11,7 +11,7 @@ deployment's `standard_dependency`. Strata overrides are optional base/token pai
 
 Canonical keys, in catalogue order: `llm_small`, `llm_medium`, `llm_large`, `decision_model`,
 `embedding`, `reranker`, `vlm`, `ocr`, `asr`, `tts`, `image_gen`, `video_gen`, `unlimited_svg`,
-`jeveration`, `docling`, `media_discovery`, `strata_rag`, `strata_ingest`.
+`jeveration`, `docling`, `media_discovery`, `strata_rag`, `strata_ingest`, `gate_judge`.
 
 LLM tiers are independent registrations: each has its own `provider`, `api_format`,
 `destination_url`, `model` and `token`. `decision_model` is provider-neutral; `systemone_jev` is a
@@ -166,5 +166,5 @@ and pins in all three repos together.
 
 | File | SHA-256 |
 |---|---|
-| `catalogue.json` | `2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909` |
+| `catalogue.json` | `b7bdc1e1bde6560bd6f28b5ff46d263dcc851b6b1e4628f265f471e25313c059` |
 | `destination-policy.json` | `dbc6f095fb67fb3c70e08a050d7e4c97c9e8642db2d876ebc7ccc4ffcaa14f0f` |
