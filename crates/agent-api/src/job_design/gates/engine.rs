@@ -305,7 +305,7 @@ fn is_r1_judge_question(q: &EffGateQuestion) -> bool {
 /// A resolved `gate_judge` binding, or why it cannot serve.
 enum JudgeBound {
     /// Usable: the judge client (its own `R1_JUDGE_BUDGET_SECS` budget).
-    Usable(Bound),
+    Usable(Box<Bound>),
     /// No usable registration (absent / unconfigured / token missing / no keyring): fall back to `decision_model`.
     Missing,
     /// Bound but unusable (provider deleted, kind mismatch, unreadable secret): a judge failure (fail closed).
@@ -367,7 +367,7 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
             .asked
             .iter()
             .copied()
-            .partition(|q: &&EffGateQuestion| is_r1_judge_question(*q));
+            .partition(|q: &&EffGateQuestion| is_r1_judge_question(q));
         if !judge_qs.is_empty() {
             match judge_provider(st, input.tenant, input.job).await? {
                 JudgeBound::Missing => {
@@ -452,6 +452,7 @@ async fn evaluate_r1_split(
     let judge_fut = async move {
         match judge {
             JudgeBound::Usable(b) => {
+                let b = *b;
                 let r = evaluate::evaluate_r1_judge(Some(&b.client), judge_state, &judge_qs).await;
                 let call = CallUse::of(b, &r);
                 (r, Some(call))
