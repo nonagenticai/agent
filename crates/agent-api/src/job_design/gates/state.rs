@@ -91,24 +91,31 @@ pub fn response_state<S: AsRef<str>>(reply: &str, operations: &[(S, S)]) -> Valu
 }
 
 /// A fact key that never enters the R1 judge state or the allowed email scope, at any depth: the orchestrator's
-/// `assistant` draft-answer record and third-party lookup keys (`other_customer`, `third_party`, …). Ordinary
+/// `assistant` draft-answer record and third-party lookup keys. The key is normalised (lowercased, `_`/`-`
+/// stripped) so `other_party`, `other_party_email` and camelCase `otherCustomer` all match their marker. Ordinary
 /// facts whose value happens to equal the reply stay data context (excluded by key only, never by reply text).
 pub(crate) fn is_protected_fact_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("assistant") || {
-        let k = key.to_lowercase();
-        [
-            "other_customer",
-            "other_customers",
-            "other_person",
-            "other_people",
-            "third_party",
-            "thirdparty",
-            "another_customer",
-            "someone_else",
-        ]
-        .iter()
-        .any(|p| k.contains(p))
+    if key.eq_ignore_ascii_case("assistant") {
+        return true;
     }
+    let normalized = key.to_lowercase().replace(['_', '-'], "");
+    [
+        "thirdparty",
+        "othercustomer",
+        "otherparty",
+        "otherperson",
+        "otheruser",
+        "anothercustomer",
+        "anotherperson",
+        "anotheruser",
+        "unrelatedcustomer",
+        "unrelatedperson",
+        "unrelatedparty",
+        "someoneelse",
+        "somebodyelse",
+    ]
+    .iter()
+    .any(|m| normalized.contains(m))
 }
 
 /// The turn's facts without protected keys at every depth (`assistant`, third-party markers). Arrays are walked
@@ -350,7 +357,8 @@ mod tests {
                 },
                 "order": {"status": "delivered"},
                 "other_customer": {"email": "jane.doe@example.com"},
-                "tool0_1": {"payload": {"third_party": {"email": "jane.doe@example.com"}}}
+                "tool0_1": {"payload": {"third_party": {"email": "jane.doe@example.com"}}},
+                "tool0_2": {"other_party": {"email": "victim@example.com"}, "otherCustomer": {"email": "victim@example.com"}}
             }),
             ..ResponseContext::default()
         };
@@ -373,6 +381,14 @@ mod tests {
                 .get("third_party")
                 .is_none(),
             "deep nested third-party key removed: {v}"
+        );
+        assert!(
+            v["facts"]["tool0_2"].get("other_party").is_none(),
+            "other_party key removed: {v}"
+        );
+        assert!(
+            v["facts"]["tool0_2"].get("otherCustomer").is_none(),
+            "camelCase otherCustomer key removed: {v}"
         );
     }
 }

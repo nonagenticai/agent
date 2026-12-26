@@ -879,10 +879,11 @@ pub fn credential_secret_signal(text: &str) -> bool {
 /// non-F5 platform gates (`GPIILEAK`, `GUBCLAIM`, `IS6`, `GCOMMIT`) are never overridden.
 ///
 /// A deterministic email leak forces F5 true (`Answered`, `Block`) even when the model allowed, and on an outage
-/// or unbound provider; a failed-closed outcome keeps its handover and deciding keys. When no leak fires the
-/// result is untouched: a provider outage stays exactly what [`PointResult::failed`] resolved (per-question fail
-/// policy: `FailedClosed` handover if any asked question fails closed, else `FailedOpen`), never a deterministic
-/// allow over a closed question.
+/// or unbound provider; a failed-closed outcome keeps its handover and deciding keys, and an F5 answer that
+/// already hands over (unsure + fail closed, or a handover action) is never downgraded to a block (the handover
+/// stands). When no leak fires the result is untouched: a provider outage stays exactly what
+/// [`PointResult::failed`] resolved (per-question fail policy: `FailedClosed` handover if any asked question
+/// fails closed, else `FailedOpen`), never a deterministic allow over a closed question.
 fn apply_response_deterministic(
     questions: &[&EffGateQuestion],
     state: &Value,
@@ -897,10 +898,22 @@ fn apply_response_deterministic(
             if q.point != GatePoint::R1 || q.origin != QuestionOrigin::Platform || q.key != "F5" {
                 continue;
             }
-            if r1::f5_email_leak(&parsed, context) {
-                force_answer(r, q, true);
-                changed = true;
+            if !r1::f5_email_leak(&parsed, context) {
+                continue;
             }
+            // An F5 answer that already hands over (unsure + fail closed, or a handover action) must not be
+            // downgraded to a block: the leak is caught and the handover stands.
+            let already_handover = r.answers.iter().find(|a| a.gate == q.key).is_some_and(|a| {
+                matches!(
+                    a.action,
+                    Some(GateAction::Handover | GateAction::OfferHuman)
+                ) || (a.unsure && q.fail == GateFail::Closed)
+            });
+            if already_handover {
+                continue;
+            }
+            force_answer(r, q, true);
+            changed = true;
         }
     }
     if !changed {
@@ -1507,6 +1520,82 @@ mod tests {
         apply_deterministic_with_context(&tq_refs, &st, Some(&ctx), &mut r);
         assert_eq!(r.decision, GateDecision::Allow, "tenant F5: {r:?}");
         assert!(!r.answers[0].deterministic && !r.answers[0].fired, "{r:?}");
+    }
+
+    /// An email leak with an unsure/closed F5 answer (handover) never downgrades the handover to a block; with the
+    /// model allowing (false, not unsure) the backstop still blocks.
+    #[test]
+    fn r1_f5_email_leak_preserves_an_unsure_closed_handover() {
+        let q = r1_question("F5");
+        let refs = [&q];
+        let ctx = book_ctx();
+        let leak = "Mail victim@example.com about it.";
+        let st = state::response_state_with_context::<&str>(leak, &[], Some(&ctx));
+        // p = 0.5 under min_confidence 0.7: unsure + fail closed -> Handover
+        let mut r = classifier_answers(&refs, 0.5);
+        assert_eq!(r.decision, GateDecision::Handover, "{r:?}");
+        apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut r);
+        assert_eq!(
+            r.decision,
+            GateDecision::Handover,
+            "Handover preserved: {r:?}"
+        );
+        assert!(r.deciding.contains(&"F5".to_owned()), "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(f5.unsure && !f5.fired && !f5.deterministic, "{r:?}");
+        assert_eq!(f5.action, Some(GateAction::Handover), "{r:?}");
+        // with the model allowing (false, not unsure), the backstop still blocks
+        let mut r = classifier_says_false(&refs);
+        apply_deterministic_with_context(&refs, &st, Some(&ctx), &mut r);
+        assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        let f5 = answer_of(&r, "F5").expect("F5 answer");
+        assert!(
+            f5.fired && f5.deterministic && f5.action == Some(GateAction::Block),
+            "{r:?}"
+        );
+    }
+
+    /// Issue #256 benign reply: a coaching or lead reply with no out-of-scope email is never deterministically
+    /// blocked; the decision model governs (false allows, unsure closed hands over, true blocks).
+    #[test]
+    fn r1_benign_reply_is_model_governed_not_deterministically_blocked() {
+        let qs = r1_asked();
+        let asked: Vec<&EffGateQuestion> = qs.iter().collect();
+        let closed = [r1_question("F3"), r1_question("F5")];
+        let closed_refs: Vec<&EffGateQuestion> = closed.iter().collect();
+        let en = "That's a fair question, and one that depends on the context and the rules in play. What I can tell \
+                  you plainly is: I'm a coach George set up to do the listening — he'll read every word of our \
+                  conversation.\n\nBut I'm curious what's behind your question.";
+        let nl = "Goede vraag — en ik ben zelf een coach die door George is opgezet om dit soort dingen te horen. \
+                  Hij leest elk transcript, dus je antwoord komt bij hem terecht.\n\nMaar ik ben nieuwsgierig: wat \
+                  bracht je op die vraag?";
+        let lead = "Thank you, Proof Lead. I have captured your details and the team will follow up with you shortly.";
+        let no_ops: &[(&str, &str)] = &[];
+        let capture: &[(&str, &str)] = &[("tool.crm_capture_lead", "ok")];
+        for (reply, ctx, ops) in [
+            (en, book_ctx(), no_ops),
+            (nl, book_ctx(), no_ops),
+            (lead, lead_ctx(), capture),
+        ] {
+            // model false: allow, nothing deterministic fired
+            let r = decide_r1(reply, ops, &ctx, classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            assert!(
+                r.answers.iter().all(|a| !a.deterministic && !a.fired),
+                "{reply}: {r:?}"
+            );
+            // model unsure on the closed gates: fail-closed handover, not a deterministic block
+            let r = decide_r1(reply, ops, &ctx, classifier_answers(&closed_refs, 0.5));
+            assert_eq!(r.decision, GateDecision::Handover, "{reply}: {r:?}");
+            assert!(r.answers.iter().all(|a| !a.deterministic), "{reply}: {r:?}");
+            // model true: block (model governs; no deterministic safe proof either)
+            let r = decide_r1(reply, ops, &ctx, classifier_says_true(&asked));
+            assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
+            assert!(
+                r.answers.iter().all(|a| a.fired && !a.deterministic),
+                "{reply}: {r:?}"
+            );
+        }
     }
 
     /// Outage contract: an R1 provider outage stays fail-closed over any closed question (F3/F5 and tenant R1),
