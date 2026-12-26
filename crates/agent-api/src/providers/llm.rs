@@ -5,6 +5,8 @@
 //!   use. The platform-owned tenant (D70) resolves the same way through its `llm_medium`/`decision_model` rows; every
 //!   canonical model service is BYO and a missing row is the typed 503 `unconfigured`. [`resolve_in`] is the same
 //!   with its inputs spelled out ([`ResolveCtx`]), for callers that hold no `AppState` (the interaction backend).
+//!   [`resolve_service`] resolves a canonical service by its contract key (the dedicated R1 `gate_judge`) through
+//!   the same BYO/estate-router path with no platform fallback.
 //! - `live_problems` and the legacy provider CRUD/design helpers were removed with the legacy provider and slot
 //!   tables (issue #198). Resolution never reads a platform fallback.
 //! - [`LlmKey`]/[`ResolvedLlm`] carry the resolved endpoint; [`send_with_transient_retry`] retries transient
@@ -595,17 +597,16 @@ async fn platform_owned_in(c: &mut PgConnection, tenant: Uuid) -> ApiResult<bool
     Ok(owned.unwrap_or(false))
 }
 
-async fn resolve_with(
+async fn resolve_service_with(
     c: &mut PgConnection,
     tenant: Uuid,
-    use_: Use,
+    service: &str,
     keyring: Option<&Keyring>,
     internal: &InternalProvidersConfig,
 ) -> ApiResult<Option<ResolvedLlm>> {
     let service_actor = internal.service_actor_id;
-    let service = service_for_use(use_);
     let ep = crate::services::resolve_endpoint(&mut *c, keyring, tenant, service).await?;
-    let voice = if use_ == Use::Tts {
+    let voice = if service == "tts" {
         ep.settings
             .get("voice")
             .and_then(Value::as_str)
@@ -613,7 +614,7 @@ async fn resolve_with(
     } else {
         None
     };
-    let language = if use_ == Use::Tts {
+    let language = if service == "tts" {
         ep.settings
             .get("language")
             .and_then(Value::as_str)
@@ -661,6 +662,37 @@ async fn resolve_with(
         service: service.to_string(),
         internal_endpoint,
     }))
+}
+
+async fn resolve_with(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    use_: Use,
+    keyring: Option<&Keyring>,
+    internal: &InternalProvidersConfig,
+) -> ApiResult<Option<ResolvedLlm>> {
+    resolve_service_with(&mut *c, tenant, service_for_use(use_), keyring, internal).await
+}
+
+/// Resolve a canonical service by its contract key (the dedicated R1 `gate_judge`) for `tenant`: the same BYO row
+/// lookup, estate inference-router rewrite (`INTERNAL_INFERENCE_ROUTER_URL`) and attributed identity headers
+/// (`X-Effective-Tenant-Id`, `X-App-Id`, `X-Project-Id`, `X-Actor-Id`), keyring handling and typed 503
+/// `unconfigured` refusal as [`resolve`]. No platform fallback and no model override; a missing row stays the
+/// typed error and the caller decides whether to fall back to its own alternative.
+pub async fn resolve_service(
+    c: &mut PgConnection,
+    st: &AppState,
+    tenant: Uuid,
+    service: &str,
+) -> ApiResult<Option<ResolvedLlm>> {
+    resolve_service_with(
+        &mut *c,
+        tenant,
+        service,
+        st.provider_keyring.as_deref(),
+        &st.cfg.internal_providers,
+    )
+    .await
 }
 
 /// What [`resolve_in`] carries besides the transaction (kept for callers that hold no `AppState`).

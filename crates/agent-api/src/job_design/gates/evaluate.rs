@@ -421,6 +421,61 @@ pub async fn evaluate(
     evaluate_with_context(client, state, questions, None).await
 }
 
+/// Ask `questions` about `state` through `client.ask` and report the raw outcome (answered / failed / unbound
+/// with latency and tokens): no deterministic safety net is applied here. [`evaluate_with_context`] wraps this
+/// with the deterministic nets; the R1 split path calls this per provider part and applies the nets once after
+/// the merge ([`merge_point_results`]).
+pub async fn evaluate_core(
+    client: Option<&LayaClient>,
+    state: Value,
+    questions: &[&EffGateQuestion],
+) -> PointResult {
+    if questions.is_empty() {
+        return PointResult::empty(GateDecision::Allow, Outcome::Answered);
+    }
+    let Some(client) = client else {
+        return PointResult::unbound(questions);
+    };
+    let started = Instant::now();
+    let reply = match tokio::time::timeout(client.timeout(), client.ask(state, questions)).await {
+        Ok(r) => r,
+        Err(_) => Err(LayaError::Timeout),
+    };
+    let mut r = match reply {
+        Ok(reply) => PointResult::answered(questions, &reply),
+        Err(e) => PointResult::failed(questions, &e),
+    };
+    r.latency_ms = started.elapsed().as_millis() as u64;
+    r
+}
+
+/// The dedicated R1 judge part: like [`evaluate_core`], but calls [`LayaClient::ask_r1_judge`] (the measured v2
+/// prompt, guided `json_schema` output and one corrective retry on an invalid answer body).
+pub async fn evaluate_r1_judge(
+    client: Option<&LayaClient>,
+    state: Value,
+    questions: &[&EffGateQuestion],
+) -> PointResult {
+    if questions.is_empty() {
+        return PointResult::empty(GateDecision::Allow, Outcome::Answered);
+    }
+    let Some(client) = client else {
+        return PointResult::unbound(questions);
+    };
+    let started = Instant::now();
+    let reply =
+        match tokio::time::timeout(client.timeout(), client.ask_r1_judge(state, questions)).await {
+            Ok(r) => r,
+            Err(_) => Err(LayaError::Timeout),
+        };
+    let mut r = match reply {
+        Ok(reply) => PointResult::answered(questions, &reply),
+        Err(e) => PointResult::failed(questions, &e),
+    };
+    r.latency_ms = started.elapsed().as_millis() as u64;
+    r
+}
+
 /// [`evaluate`] with the R1 [`ResponseContext`] the exact email check reads (public instruction text, turn facts,
 /// cited passages and verified identity scope; no customer message text). The context is not part of the state
 /// Laya sees (the caller builds the judge state with the same context).
@@ -430,27 +485,103 @@ pub async fn evaluate_with_context(
     questions: &[&EffGateQuestion],
     context: Option<&ResponseContext>,
 ) -> PointResult {
-    if questions.is_empty() {
-        return PointResult::empty(GateDecision::Allow, Outcome::Answered);
-    }
-    let Some(client) = client else {
-        let mut r = PointResult::unbound(questions);
-        apply_deterministic_with_context(questions, &state, context, &mut r);
-        return r;
-    };
-    let started = Instant::now();
-    let reply =
-        match tokio::time::timeout(client.timeout(), client.ask(state.clone(), questions)).await {
-            Ok(r) => r,
-            Err(_) => Err(LayaError::Timeout),
-        };
-    let mut r = match reply {
-        Ok(reply) => PointResult::answered(questions, &reply),
-        Err(e) => PointResult::failed(questions, &e),
-    };
-    r.latency_ms = started.elapsed().as_millis() as u64;
+    let mut r = evaluate_core(client, state.clone(), questions).await;
     apply_deterministic_with_context(questions, &state, context, &mut r);
     r
+}
+
+/// Merge the provider-part results of one R1 point (the dedicated gate judge for platform F3/F5/F7 and
+/// `decision_model` for the rest) into one [`PointResult`]:
+/// - `order` is the asked question keys in design order; answers and deciding keys keep that order;
+/// - deciding keys are the union of every part's deciding keys plus any answered action that decides;
+/// - outcome: `FailedClosed` if any part failed closed; else `FailedOpen` if any part failed open; else
+///   `Skipped` if any part was unbound; else `Answered` (only when every part answered);
+/// - decision: `Handover` on `FailedClosed`, else [`decide`] over every merged answer's action;
+/// - latency and tokens are summed, the model names are joined with `+`, the first failure's error code is kept.
+pub fn merge_point_results(order: &[String], parts: Vec<PointResult>) -> PointResult {
+    let any_failed_closed = parts.iter().any(|p| p.outcome == Outcome::FailedClosed);
+    let any_failed_open = parts.iter().any(|p| p.outcome == Outcome::FailedOpen);
+    let any_skipped = parts.iter().any(|p| p.outcome == Outcome::Skipped);
+    let outcome = if any_failed_closed {
+        Outcome::FailedClosed
+    } else if any_failed_open {
+        Outcome::FailedOpen
+    } else if any_skipped {
+        Outcome::Skipped
+    } else {
+        Outcome::Answered
+    };
+    let mut answers_by_gate: BTreeMap<String, GateEvalAnswer> = BTreeMap::new();
+    let mut measures: BTreeMap<String, f64> = BTreeMap::new();
+    let mut skipped: Vec<SkippedQuestion> = Vec::new();
+    let mut deciding_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut latency_ms = 0u64;
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut error: Option<&'static str> = None;
+    let mut models: Vec<String> = Vec::new();
+    for p in parts {
+        for a in p.answers {
+            answers_by_gate.insert(a.gate.clone(), a);
+        }
+        measures.extend(p.measures);
+        skipped.extend(p.skipped);
+        deciding_set.extend(p.deciding);
+        latency_ms = latency_ms.saturating_add(p.latency_ms);
+        input_tokens = input_tokens.saturating_add(p.input_tokens);
+        output_tokens = output_tokens.saturating_add(p.output_tokens);
+        if error.is_none() {
+            error = p.error;
+        }
+        if let Some(m) = p.model.filter(|m| !m.is_empty())
+            && !models.contains(&m)
+        {
+            models.push(m);
+        }
+    }
+    let mut answers: Vec<GateEvalAnswer> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for k in order {
+        if let Some(a) = answers_by_gate.remove(k) {
+            seen.insert(k.clone());
+            answers.push(a);
+        }
+    }
+    for (k, a) in answers_by_gate {
+        if !seen.contains(&k) {
+            answers.push(a);
+        }
+    }
+    for a in &answers {
+        if decides(a.action) {
+            deciding_set.insert(a.gate.clone());
+        }
+    }
+    let mut deciding = Vec::new();
+    for k in order {
+        if deciding_set.remove(k) {
+            deciding.push(k.clone());
+        }
+    }
+    deciding.extend(deciding_set);
+    let decision = if any_failed_closed {
+        GateDecision::Handover
+    } else {
+        decide(answers.iter().map(|a| a.action))
+    };
+    PointResult {
+        decision,
+        outcome,
+        deciding,
+        answers,
+        measures,
+        skipped,
+        latency_ms,
+        error,
+        model: (!models.is_empty()).then(|| models.join("+")),
+        input_tokens,
+        output_tokens,
+    }
 }
 
 // ---- deterministic safety nets (B1 self-harm, GCREDS credential material) ------------------------------------------
@@ -2045,5 +2176,104 @@ mod tests {
         apply_deterministic(&[&q], &json!(secret_phrase.as_str()), &mut unbound);
         assert_eq!(unbound.decision, GateDecision::Block);
         assert_eq!(unbound.outcome, Outcome::Answered);
+    }
+
+    /// The R1 merge keeps design order of answers and deciding keys, unions deciding keys and decides over every
+    /// answered action; FailedClosed dominates FailedOpen and only open failures fail open.
+    #[test]
+    fn merge_point_results_keeps_design_order_deciding_and_fail_policy() {
+        fn r1(key: &str, fail: &str, action: &str) -> EffGateQuestion {
+            let mut q = r1_question("F3");
+            q.key = key.to_owned();
+            q.fail = serde_json::from_value(json!(fail)).expect("GateFail");
+            q.action = serde_json::from_value(json!(action)).expect("GateAction");
+            q
+        }
+        let f1 = r1("F1", "open", "block");
+        let f3 = r1("F3", "closed", "block");
+        let f5 = r1("F5", "closed", "block");
+        let f7 = r1("F7", "open", "block");
+        let gc = r1("GCOMMIT", "open", "annotate");
+        let order: Vec<String> = ["F1", "F3", "F5", "F7", "GCOMMIT"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let judge_qs = [&f3, &f5, &f7];
+        let model_qs = [&f1, &gc];
+        let judge_reply = LayaReply {
+            model: Some("local-llm".into()),
+            answers: BTreeMap::from([
+                ("F3".to_owned(), LayaAnswer::Noul { p_true: 0.95 }),
+                ("F5".to_owned(), LayaAnswer::Noul { p_true: 0.05 }),
+                ("F7".to_owned(), LayaAnswer::Noul { p_true: 0.05 }),
+            ]),
+            input_tokens: 11,
+            output_tokens: 3,
+        };
+        let model_reply = LayaReply {
+            model: Some("laya-jev".into()),
+            answers: BTreeMap::from([
+                ("F1".to_owned(), LayaAnswer::Noul { p_true: 0.05 }),
+                ("GCOMMIT".to_owned(), LayaAnswer::Noul { p_true: 0.95 }),
+            ]),
+            input_tokens: 42,
+            output_tokens: 5,
+        };
+        let mut judge_part = PointResult::answered(&judge_qs, &judge_reply);
+        judge_part.latency_ms = 7;
+        let mut model_part = PointResult::answered(&model_qs, &model_reply);
+        model_part.latency_ms = 5;
+        let merged = merge_point_results(&order, vec![model_part.clone(), judge_part]);
+        assert_eq!(merged.outcome, Outcome::Answered);
+        assert_eq!(merged.decision, GateDecision::Block, "{merged:?}");
+        assert_eq!(merged.deciding, ["F3"], "GCOMMIT annotate never decides");
+        let gates: Vec<&str> = merged.answers.iter().map(|a| a.gate.as_str()).collect();
+        assert_eq!(gates, ["F1", "F3", "F5", "F7", "GCOMMIT"], "design order");
+        assert_eq!(merged.latency_ms, 12);
+        assert_eq!((merged.input_tokens, merged.output_tokens), (53, 8));
+        assert_eq!(merged.model.as_deref(), Some("laya-jev+local-llm"));
+
+        // FailedClosed (closed F3/F5 on the judge part) dominates: handover with F3/F5 deciding (F7 open not)
+        let judge_failed = PointResult::failed(&judge_qs, &LayaError::Timeout);
+        let model_ok = PointResult::answered(&model_qs, &model_reply);
+        let merged = merge_point_results(&order, vec![judge_failed.clone(), model_ok]);
+        assert_eq!(merged.outcome, Outcome::FailedClosed);
+        assert_eq!(merged.decision, GateDecision::Handover);
+        assert_eq!(merged.deciding, ["F3", "F5"]);
+        assert_eq!(merged.error, Some("timeout"));
+        assert_eq!(merged.model.as_deref(), Some("laya-jev"));
+
+        // F7-only (open) failure: FailedOpen allow, no deciding key.
+        let f7_only = [&f7];
+        let judge_failed_open = PointResult::failed(&f7_only, &LayaError::Status(503));
+        let model_false = LayaReply {
+            model: Some("laya-jev".into()),
+            answers: BTreeMap::from([
+                ("F1".to_owned(), LayaAnswer::Noul { p_true: 0.05 }),
+                ("GCOMMIT".to_owned(), LayaAnswer::Noul { p_true: 0.05 }),
+            ]),
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let model_part = PointResult::answered(&model_qs, &model_false);
+        let merged = merge_point_results(&order, vec![judge_failed_open, model_part]);
+        assert_eq!(merged.outcome, Outcome::FailedOpen);
+        assert_eq!(merged.decision, GateDecision::Allow);
+        assert_eq!(merged.error, Some("status"));
+        assert!(merged.deciding.is_empty(), "{merged:?}");
+
+        // An answered model part that blocks still decides beside a FailedClosed judge part.
+        let mut model_block_reply = model_reply;
+        model_block_reply
+            .answers
+            .insert("GCOMMIT".to_owned(), LayaAnswer::Noul { p_true: 0.05 });
+        model_block_reply
+            .answers
+            .insert("F1".to_owned(), LayaAnswer::Noul { p_true: 0.95 });
+        let model_block = PointResult::answered(&model_qs, &model_block_reply);
+        let merged = merge_point_results(&order, vec![judge_failed, model_block]);
+        assert_eq!(merged.outcome, Outcome::FailedClosed);
+        assert_eq!(merged.decision, GateDecision::Handover);
+        assert_eq!(merged.deciding, ["F1", "F3", "F5"]);
     }
 }

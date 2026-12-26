@@ -179,7 +179,7 @@ impl LayaError {
     }
 }
 
-fn transport(e: reqwest::Error) -> LayaError {
+pub(crate) fn transport(e: reqwest::Error) -> LayaError {
     if e.is_timeout() {
         LayaError::Timeout
     } else {
@@ -190,18 +190,18 @@ fn transport(e: reqwest::Error) -> LayaError {
 /// A Laya (or decision-model chat) endpoint with its key.
 #[derive(Clone)]
 pub struct LayaClient {
-    http: reqwest::Client,
-    url: Url,
-    model: String,
+    pub(crate) http: reqwest::Client,
+    pub(crate) url: Url,
+    pub(crate) model: String,
     /// The bearer (a licence token or provider key). Never printed.
-    key: Option<String>,
+    pub(crate) key: Option<String>,
     /// `systemone_jev` or one of the four chat decision formats.
-    api_format: String,
-    timeout: Duration,
+    pub(crate) api_format: String,
+    pub(crate) timeout: Duration,
     /// The router identity of an `inference_router` decision-model call (crate::providers::llm::router_identity_headers):
     /// `None` for Laya and every other provider, which never see our tenant id.
-    effective_tenant: Option<Uuid>,
-    actor: Option<Uuid>,
+    pub(crate) effective_tenant: Option<Uuid>,
+    pub(crate) actor: Option<Uuid>,
 }
 
 impl std::fmt::Debug for LayaClient {

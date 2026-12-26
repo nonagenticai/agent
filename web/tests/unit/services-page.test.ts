@@ -159,7 +159,7 @@ describe('groups and capability helpers', () => {
 			'Models',
 			'Data plane',
 		]);
-		expect([...SERVICE_GROUPS[0]!.keys]).toEqual(['llm_small', 'llm_medium', 'llm_large']);
+		expect([...SERVICE_GROUPS[0]!.keys]).toEqual(['llm_small', 'llm_medium', 'llm_large', 'gate_judge']);
 		expect([...SERVICE_GROUPS[1]!.keys]).toEqual(['decision_model']);
 		expect([...SERVICE_GROUPS[3]!.keys]).toEqual(['strata_rag', 'strata_ingest']);
 		expect([...SERVICE_GROUPS[2]!.keys]).toContain('media_discovery');
@@ -489,7 +489,7 @@ describe('/admin/services page', () => {
 			[...container.querySelectorAll<HTMLElement>(`[data-testid="service-group-${id}"] [data-service]`)].map(
 				(r) => r.dataset.service,
 			);
-		expect(keysOf('llm')).toEqual(['llm_small', 'llm_medium', 'llm_large']);
+		expect(keysOf('llm')).toEqual(['llm_small', 'llm_medium', 'llm_large', 'gate_judge']);
 		expect(keysOf('decision')).toEqual(['decision_model']);
 		expect(keysOf('models')).toEqual([
 			'embedding',

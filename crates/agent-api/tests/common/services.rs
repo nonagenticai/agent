@@ -185,6 +185,27 @@ pub async fn decision_model(
     .await
 }
 
+/// A tenant's `gate_judge` service (dedicated R1 F3/F5/F7 judge) using the OpenAI chat format.
+pub async fn gate_judge(
+    e: &TestEnv,
+    tenant: Uuid,
+    destination_url: &str,
+    model: &str,
+    token: &str,
+) -> Uuid {
+    put(
+        e,
+        tenant,
+        "gate_judge",
+        Some("inference-router"),
+        "openai_chat",
+        destination_url,
+        model,
+        token,
+    )
+    .await
+}
+
 /// A tenant's `asr` service (OpenAI-compatible transcription).
 pub async fn asr(
     e: &TestEnv,

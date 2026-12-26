@@ -113,11 +113,11 @@ async fn contract_v2_files_are_pinned() {
     let contract = std::fs::read(dir.join("contract.md")).expect("contract.md");
     assert_eq!(
         sha256_hex(&catalogue),
-        "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
+        "ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"
     );
     assert_eq!(
         services::contract_sha256(&catalogue),
-        "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
+        "ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"
     );
     assert_eq!(
         sha256_hex(&policy_json),
@@ -125,7 +125,7 @@ async fn contract_v2_files_are_pinned() {
     );
     assert_eq!(
         sha256_hex(&contract),
-        "1bdab2519c8321ebea5f265fb0dab355e2ff661851607fcf30849b5ef072c9a6"
+        "26c152110b7cb0da82c99bac51522027caedbddae5edd675803acbbb91949760"
     );
     let c: Value = serde_json::from_slice(&catalogue).expect("catalogue parses");
     let keys: Vec<&str> = c["services"]
@@ -134,10 +134,11 @@ async fn contract_v2_files_are_pinned() {
         .iter()
         .map(|s| s["key"].as_str().expect("key"))
         .collect();
-    assert_eq!(keys.len(), 18, "18 canonical keys: {keys:?}");
-    assert_eq!(keys[14], "docling");
-    assert_eq!(keys[15], "media_discovery");
-    assert_eq!(keys[16], "strata_rag");
+    assert_eq!(keys.len(), 19, "19 canonical keys: {keys:?}");
+    assert_eq!(keys[3], "gate_judge");
+    assert_eq!(keys[15], "docling");
+    assert_eq!(keys[16], "media_discovery");
+    assert_eq!(keys[17], "strata_rag");
     let p: Value = serde_json::from_slice(&policy_json).expect("policy parses");
     assert_eq!(p["policy"]["query_string"], "allow_preserve");
     assert_eq!(p["policy"]["url_fragment"], "refuse");
@@ -721,11 +722,12 @@ async fn media_discovery_registers_lists_and_probes() {
             .unwrap();
     assert_eq!(outbox, 0, "media_discovery has slot_sync null");
 
-    // Listed in catalogue order: 18 keys, media_discovery between docling and strata_rag.
+    // Listed in catalogue order: 19 keys (gate_judge in the LLM group after llm_large); media_discovery sits
+    // between docling and strata_rag.
     let (s, list) = common::send(&e.app, common::get("/api/services", Some(&admin))).await;
     assert_eq!(s, StatusCode::OK, "{list}");
     let items = list["services"].as_array().expect("services");
-    assert_eq!(items.len(), 18, "{list}");
+    assert_eq!(items.len(), 19, "{list}");
     let keys: Vec<&str> = items
         .iter()
         .map(|v| v["service"].as_str().unwrap_or(""))
@@ -754,6 +756,118 @@ async fn media_discovery_registers_lists_and_probes() {
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0].0, "/health");
     assert_eq!(seen[0].1, "Bearer md-secret");
+}
+
+/// @verify=W1JUDGE-SVC-1
+#[tokio::test]
+async fn gate_judge_registers_lists_and_probes_write_only() {
+    let hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let count = Arc::new(AtomicUsize::new(0));
+    #[derive(Clone)]
+    struct Fake {
+        hits: Arc<Mutex<Vec<(String, String)>>>,
+        count: Arc<AtomicUsize>,
+    }
+    async fn health(State(f): State<Fake>, headers: HeaderMap) -> StatusCode {
+        f.count.fetch_add(1, Ordering::SeqCst);
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        f.hits.lock().unwrap().push(("/health".to_string(), auth));
+        StatusCode::OK
+    }
+    let fake_state = Fake {
+        hits: hits.clone(),
+        count: count.clone(),
+    };
+    let app = Router::new()
+        .route("/health", get(health))
+        .with_state(fake_state);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    common::services::allow_loopback_url(&base);
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (e, tenant, admin) = world().await;
+
+    // Absent row: unconfigured, no probe request.
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/gate_judge/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "unconfigured", "{b}");
+    assert_eq!(b["state"], "unconfigured", "{b}");
+    assert_eq!(count.load(Ordering::SeqCst), 0, "no probe on an absent row");
+
+    // PUT registers the 19th service (the 0307 CHECK accepts gate_judge) with a write-only token.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/gate_judge",
+        &admin,
+        json!({
+            "destination_url": base,
+            "provider": "inference-router",
+            "api_format": "inference_router",
+            "model": "local-llm",
+            "token": "gj-secret",
+            "settings": {}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["service"], "gate_judge", "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["token_present"], true, "{b}");
+    assert!(b.get("token").is_none(), "{b}");
+    assert!(!b.to_string().contains("gj-secret"), "{b}");
+
+    // Read back: write-only token never returned; listed 19th in catalogue order.
+    let (s, got) = common::send(
+        &e.app,
+        common::get("/api/services/gate_judge", Some(&admin)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    assert_eq!(got["token_present"], true, "{got}");
+    assert!(!got.to_string().contains("gj-secret"), "{got}");
+    let (s, list) = common::send(&e.app, common::get("/api/services", Some(&admin))).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let items = list["services"].as_array().expect("services");
+    assert_eq!(items.len(), 19, "{list}");
+    assert_eq!(items[3]["service"], "gate_judge", "{list}");
+    let outbox: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM provision_outbox WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(outbox, 0, "gate_judge has slot_sync null");
+
+    // The probe uses the inference_router /health path with the format's Bearer token.
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/gate_judge/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["state"], "reachable", "{b}");
+    assert_eq!(b["http_status"], 200, "{b}");
+    let seen = hits.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "/health");
+    assert_eq!(seen[0].1, "Bearer gj-secret");
 }
 
 /// @verify=TSA3.6.1

@@ -12,7 +12,7 @@ export interface ServiceGroup {
 
 /** UI groups, each in catalogue order (strata_rag / strata_ingest last). */
 export const SERVICE_GROUPS: readonly ServiceGroup[] = [
-	{ id: 'llm', label: 'LLM tiers', keys: ['llm_small', 'llm_medium', 'llm_large'] },
+	{ id: 'llm', label: 'LLM tiers', keys: ['llm_small', 'llm_medium', 'llm_large', 'gate_judge'] },
 	{ id: 'decision', label: 'Decision model', keys: ['decision_model'] },
 	{
 		id: 'models',
@@ -113,6 +113,24 @@ export const SERVICE_SPECS: readonly ServiceSpec[] = [
 	{
 		key: 'llm_large',
 		label: 'Large LLM',
+		contract_group: 'llm',
+		group: 'llm',
+		formats: LLM_FORMATS,
+		provider_label: 'Provider',
+		required_fields: LLM_REQUIRED,
+		optional_fields: [],
+		required_any_of: [],
+		closed_field_values: {},
+		settings_schema: {},
+		default_model: null,
+		default_model_format: null,
+		absent_behavior: 'unconfigured',
+		strata_standard_dependency: false,
+		slot_sync: null,
+	},
+	{
+		key: 'gate_judge',
+		label: 'R1 gate judge',
 		contract_group: 'llm',
 		group: 'llm',
 		formats: LLM_FORMATS,

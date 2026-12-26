@@ -2022,7 +2022,7 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_has_the_eighteen_services_in_order() {
+    fn catalogue_has_the_nineteen_services_in_order() {
         let keys: Vec<&str> = service_keys().collect();
         assert_eq!(
             keys,
@@ -2030,6 +2030,7 @@ mod tests {
                 "llm_small",
                 "llm_medium",
                 "llm_large",
+                "gate_judge",
                 "decision_model",
                 "embedding",
                 "reranker",
@@ -2119,6 +2120,52 @@ mod tests {
         });
         let ok = validate_write("decision_model", None, &body).unwrap();
         assert_eq!(ok.model.as_deref(), Some("jev-latest"));
+    }
+
+    #[test]
+    fn gate_judge_accepts_chat_formats_only_and_requires_model_and_token() {
+        let body = json!({
+            "destination_url": "https://router.example.com/inference-router",
+            "provider": "inference-router",
+            "api_format": "inference_router",
+            "model": "local-llm",
+            "token": "secret"
+        });
+        let ok = validate_write("gate_judge", None, &body).unwrap();
+        assert_eq!(ok.api_format, "inference_router");
+        assert_eq!(ok.model.as_deref(), Some("local-llm"));
+        for format in [
+            "openai_chat",
+            "inference_router",
+            "anthropic_messages",
+            "google_generate_content",
+        ] {
+            let mut b = body.clone();
+            b["api_format"] = json!(format);
+            assert!(validate_write("gate_judge", None, &b).is_ok(), "{format}");
+        }
+        let mut bad = body.clone();
+        bad["api_format"] = json!("systemone_jev");
+        assert_eq!(
+            validate_write("gate_judge", None, &bad).unwrap_err().code,
+            "invalid_format"
+        );
+        let mut no_model = body.clone();
+        no_model.as_object_mut().unwrap().remove("model");
+        assert_eq!(
+            validate_write("gate_judge", None, &no_model)
+                .unwrap_err()
+                .code,
+            "missing_required_field"
+        );
+        let mut no_token = body.clone();
+        no_token.as_object_mut().unwrap().remove("token");
+        assert_eq!(
+            validate_write("gate_judge", None, &no_token)
+                .unwrap_err()
+                .code,
+            "token_required"
+        );
     }
 
     #[test]

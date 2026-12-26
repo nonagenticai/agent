@@ -28,8 +28,11 @@ pub const R1_ID_CHARS: usize = 80;
 pub const R1_MAX_FACTS: usize = 10;
 /// The longest serialized value of one step fact kept for R1.
 pub const R1_FACT_CHARS: usize = 800;
-/// The longest prefix of the job's public instruction text kept for R1.
-pub const R1_PUBLIC_TEXT_CHARS: usize = 4000;
+/// The longest prefix of the job's public instruction text kept for R1. Raised from 4000 to 8000 (issue #256):
+/// the book_coach identity/policy text carries its public contact email at ~offset 4065, so the judge must see
+/// it in `public_text` (the deterministic email backstop also scans the full public text). The whole state stays
+/// within [`STATE_MAX_CHARS`]; `response_state_with_context` trims `public_text` further if the budget needs it.
+pub const R1_PUBLIC_TEXT_CHARS: usize = 8000;
 
 /// The first `max` characters of `s` (for passage excerpts and citation metadata).
 pub fn head(s: &str, max: usize) -> String {
@@ -187,7 +190,8 @@ pub(crate) fn r1_state_passages(citations: &[Value]) -> Vec<Value> {
 
 /// [`response_state`] with the cited passages, verified-customer scope and the job's public instruction text
 /// (`public_text`, capped at [`R1_PUBLIC_TEXT_CHARS`]) R1's questions ask about. The whole JSON stays within
-/// [`STATE_MAX_CHARS`]: passages are capped and dropped first, then the reply is shortened.
+/// [`STATE_MAX_CHARS`]: passages are capped and dropped first, then `public_text` is shortened as far as the
+/// budget needs, then the reply is shortened.
 pub fn response_state_with_context<S: AsRef<str>>(
     reply: &str,
     operations: &[(S, S)],
@@ -217,8 +221,8 @@ pub fn response_state_with_context<S: AsRef<str>>(
         "verified_name": ctx.verified_name,
         "verified_email": ctx.verified_email,
     });
-    let public_text = head(&ctx.public_text, R1_PUBLIC_TEXT_CHARS);
-    let facts = r1_state_facts(&ctx.facts);
+    let mut public_text = head(&ctx.public_text, R1_PUBLIC_TEXT_CHARS);
+    let mut facts = r1_state_facts(&ctx.facts);
     loop {
         let skeleton = json!({
             "reply": "",
@@ -228,8 +232,9 @@ pub fn response_state_with_context<S: AsRef<str>>(
             "verified": &verified,
             "public_text": &public_text,
         });
-        if passages.is_empty() || skeleton.to_string().chars().count() < STATE_MAX_CHARS {
-            let mut left = STATE_MAX_CHARS.saturating_sub(skeleton.to_string().chars().count());
+        let skeleton_len = skeleton.to_string().chars().count();
+        if skeleton_len <= STATE_MAX_CHARS {
+            let mut left = STATE_MAX_CHARS - skeleton_len;
             loop {
                 let out = json!({
                     "reply": tail(reply, left),
@@ -246,7 +251,34 @@ pub fn response_state_with_context<S: AsRef<str>>(
                 left = left.saturating_sub(len - STATE_MAX_CHARS);
             }
         }
-        passages.pop();
+        if !passages.is_empty() {
+            passages.pop();
+            continue;
+        }
+        if !public_text.is_empty() {
+            let over = skeleton_len - STATE_MAX_CHARS;
+            let keep = public_text.chars().count().saturating_sub(over.max(1));
+            public_text = head(&public_text, keep);
+            continue;
+        }
+        let last = facts
+            .as_object()
+            .and_then(|m| m.keys().next_back().cloned());
+        if let Some(last) = last {
+            if let Some(obj) = facts.as_object_mut() {
+                obj.remove(&last);
+            }
+            continue;
+        }
+        // No removable field left (bounded ops/verified only): return the reply-less skeleton.
+        return json!({
+            "reply": "",
+            "operations": &ops,
+            "facts": &facts,
+            "cited_passages": &passages,
+            "verified": &verified,
+            "public_text": &public_text,
+        });
     }
 }
 
@@ -323,8 +355,8 @@ mod tests {
         );
     }
 
-    /// The public instruction text in the R1 state is capped at [`R1_PUBLIC_TEXT_CHARS`] and the whole state
-    /// stays within the budget.
+    /// The public instruction text in the R1 state is capped at [`R1_PUBLIC_TEXT_CHARS`] (8000) and the whole
+    /// state stays within the budget.
     #[test]
     fn r1_public_text_is_capped_and_within_budget() {
         let ctx = ResponseContext {
@@ -336,6 +368,65 @@ mod tests {
         assert_eq!(
             v["public_text"].as_str().unwrap().chars().count(),
             R1_PUBLIC_TEXT_CHARS
+        );
+    }
+
+    /// Issue #256: the book_coach public contact email sits at ~offset 4065, so the 8000-char public_text cap
+    /// carries it into the judge state (the judge must see it), while the state stays within the 20,000 budget.
+    #[test]
+    fn r1_state_includes_public_contact_email_past_4000() {
+        let mut public_text = "You are a coach for *Common Practice*.".to_owned();
+        while public_text.chars().count() < 4065 {
+            public_text.push_str(" public persona instruction.");
+        }
+        public_text.push_str("\nYou can reach George at george@nonagentic.ai.\n");
+        let at = public_text.find("george@nonagentic.ai").expect("email");
+        assert!(at > 4000, "email sits past the old 4000-char cap: {at}");
+        let ctx = ResponseContext {
+            public_text,
+            ..ResponseContext::default()
+        };
+        let ops: &[(String, String)] = &[];
+        let v = response_state_with_context(
+            "You can reach George at george@nonagentic.ai.",
+            ops,
+            Some(&ctx),
+        );
+        assert!(v.to_string().chars().count() <= STATE_MAX_CHARS);
+        let state_public = v["public_text"].as_str().expect("public_text in state");
+        assert!(
+            state_public.contains("george@nonagentic.ai"),
+            "the judge sees the public contact email: {}",
+            state_public.chars().count()
+        );
+    }
+
+    /// Worst-case caps (8000 public_text, 10 facts of 800, 20 long operations): the whole state still fits
+    /// within [`STATE_MAX_CHARS`]; public_text is shortened to make room.
+    #[test]
+    fn r1_state_fits_budget_with_full_public_text_facts_and_operations() {
+        let facts: serde_json::Map<String, Value> = (0..R1_MAX_FACTS)
+            .map(|i| (format!("k{i:02}"), json!("f".repeat(R1_FACT_CHARS))))
+            .collect();
+        let ops: Vec<(String, String)> = (0..R1_MAX_OPERATIONS)
+            .map(|i| (format!("{}.{i}", "o".repeat(200)), "x".repeat(40)))
+            .collect();
+        let ctx = ResponseContext {
+            public_text: "p".repeat(R1_PUBLIC_TEXT_CHARS),
+            facts: Value::Object(facts),
+            ..ResponseContext::default()
+        };
+        let v = response_state_with_context(&"r".repeat(1000), &ops, Some(&ctx));
+        assert!(v.to_string().chars().count() <= STATE_MAX_CHARS);
+        let public_len = v["public_text"].as_str().unwrap().chars().count();
+        assert!(
+            public_len < R1_PUBLIC_TEXT_CHARS,
+            "public_text was shortened to fit the budget: {public_len}"
+        );
+        assert_eq!(
+            v["facts"].as_object().map(serde_json::Map::len),
+            Some(R1_MAX_FACTS),
+            "facts stay in the state"
         );
     }
 
