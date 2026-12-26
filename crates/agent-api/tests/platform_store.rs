@@ -13,6 +13,7 @@ use agent_api::platform::hooks::{BoxFuture, GeneratorGuard, NoHooks};
 use agent_api::platform_db::begin_platform;
 use agent_model::kinds::{Kind, Op};
 use agent_model::tags::{draft_op, member_keys};
+use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -1105,6 +1106,34 @@ async fn insert_current_row(
     .expect("insert a legacy row")
 }
 
+/// The id of layer `key`.
+async fn layer_id_of(owner: &PgPool, key: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM layer WHERE key = $1")
+        .bind(key)
+        .fetch_one(owner)
+        .await
+        .unwrap_or_else(|e| panic!("layer {key}: {e}"))
+}
+
+/// `POST /api/layers/{id}/rows` as super_admin: (status, body).
+async fn post_row(
+    e: &common::TestEnv,
+    layer_key: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    let id = layer_id_of(&e.owner, layer_key).await;
+    common::send(
+        &e.app,
+        common::json(
+            "POST",
+            &format!("/api/layers/{id}/rows"),
+            Some(&common::super_admin()),
+            body,
+        ),
+    )
+    .await
+}
+
 /// (status, code) and the error object's `errors[]` of a detailed refusal.
 fn detailed(r: Result<rows::Row, ApiError>) -> ((u16, &'static str), Map<String, Value>) {
     match r.expect_err("expected a refusal") {
@@ -1431,158 +1460,294 @@ async fn procedure_partial_patch_validates_the_inherited_effective_row() {
 }
 
 #[tokio::test]
-async fn procedure_orphan_base_dept_archetype_validates_its_own_row() {
-    // A `base_dept/<a>` layer no department extends (and no selection names) folds under no derived selection.
-    // Its own row is validated stand-alone — the fold path's success_criteria and runnable -> non-runnable
-    // checks against the layer's previous current row — so the archetype can be authored before any
-    // department extends it.
+async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_key() {
+    // An orphan `base_dept/<a>` row is validated stand-alone ONLY when no other layer defines a procedure row
+    // for the same key. Any base, profile or industry row (region sub-layers included), or a base_dept region
+    // sub-layer of the same department, makes the write fail closed — unrelated fold contexts are never merged.
+    let e = common::env_bare().await;
+    let bd = base_dept_layer(&e.owner, "cs").await;
+    let steps = json!([
+        proc_step(1, "order", "order.read"),
+        proc_step(2, "notify", "channel.send")
+    ]);
+
+    // a base-layer procedure row
+    sqlx::query("INSERT INTO layer (key, scope, family) VALUES ('base', 'base', 'base')")
+        .execute(&e.owner)
+        .await
+        .expect("base layer");
+    insert_current_row(
+        &e.owner,
+        "base",
+        Kind::Procedure,
+        "base_proc@1",
+        Op::Add,
+        procedure("Base", steps.clone(), json!([])),
+    )
+    .await;
+
+    // two industries define the same key: alpha typed, zeta a legacy bare count
+    industry_layer(&e.owner, "alpha").await;
+    industry_layer(&e.owner, "zeta").await;
+    insert_current_row(
+        &e.owner,
+        "industry/alpha",
+        Kind::Procedure,
+        "industry_proc@1",
+        Op::Add,
+        procedure("Alpha", steps.clone(), json!([])),
+    )
+    .await;
+    insert_current_row(
+        &e.owner,
+        "industry/zeta",
+        Kind::Procedure,
+        "industry_proc@1",
+        Op::Add,
+        json!({"label": "Zeta", "steps": 4, "success_criteria": ["a prose criterion"]}),
+    )
+    .await;
+
+    // an industry region sub-layer
+    let alpha_nl = region_layer(&e.owner, "industry/alpha", "nl").await;
+    insert_current_row(
+        &e.owner,
+        &alpha_nl,
+        Kind::Procedure,
+        "industry_region_proc@1",
+        Op::Add,
+        procedure("Alpha NL", steps.clone(), json!([])),
+    )
+    .await;
+
+    // a base_dept region sub-layer of the same department
+    let bd_nl = region_layer(&e.owner, &bd, "nl").await;
+    insert_current_row(
+        &e.owner,
+        &bd_nl,
+        Kind::Procedure,
+        "bd_region_proc@1",
+        Op::Add,
+        procedure("CS NL", steps.clone(), json!([])),
+    )
+    .await;
+
+    for key in [
+        "base_proc@1",
+        "industry_proc@1",
+        "industry_region_proc@1",
+        "bd_region_proc@1",
+    ] {
+        let (s, b) = post_row(
+            &e,
+            &bd,
+            json!({
+                "kind": "procedure",
+                "key": key,
+                "op": "add",
+                "fields": procedure("Orphan", steps.clone(), json!(["notify"]))
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{key}: {b}");
+        assert_eq!(
+            b["error"]["code"], "validation_selection_underivable",
+            "{key}: {b}"
+        );
+    }
+
+    // the concrete two-industry shape: seed an own row on the archetype and patch prose criteria over it —
+    // still refused validation_selection_underivable (never merged with the unrelated industry rows)
+    insert_current_row(
+        &e.owner,
+        &bd,
+        Kind::Procedure,
+        "industry_proc@1",
+        Op::Add,
+        procedure("CS", steps.clone(), json!([])),
+    )
+    .await;
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "industry_proc@1",
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": {"success_criteria": ["the customer was told"]}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(
+        b["error"]["code"], "validation_selection_underivable",
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn procedure_orphan_base_dept_route_own_row_semantics() {
+    // An orphan `base_dept/<a>` layer with no row in any other layer validates its own row sequence through
+    // the authored route: add/patch/tombstone semantics, criteria on the runnable row, and the runnable ->
+    // non-runnable rule.
     let e = common::env_bare().await;
     let db = &e.state.db;
-    let bd = base_dept_layer(&e.owner, "orphan_standalone").await;
+    let bd = base_dept_layer(&e.owner, "orphan_route").await;
     let key = "orphan_proc@1";
     let steps = json!([
         proc_step(1, "order", "order.read"),
         proc_step(2, "handover", "case.create")
     ]);
 
-    // prose criteria on a runnable row -> 422 invalid_row, field success_criteria
-    let ((status, code), extra) = detailed(
-        write(
-            db,
-            &bd,
-            Kind::Procedure,
-            key,
-            Op::Add,
-            procedure("Orphan", steps.clone(), json!(["the customer was told"])),
-        )
-        .await,
-    );
-    assert_eq!((status, code), (422, "invalid_row"));
-    assert_eq!(extra["errors"][0]["field"], json!("success_criteria"));
-
-    // valid steps + criteria -> accepted (the equivalent of 201 on the route)
-    let added = write(
-        db,
+    // a patch on a missing own row -> 404 row_not_found (authored-route semantics)
+    let (s, b) = post_row(
+        &e,
         &bd,
-        Kind::Procedure,
-        key,
-        Op::Add,
-        procedure("Orphan", steps.clone(), json!(["order", "handover"])),
-    )
-    .await
-    .expect("an orphan base_dept archetype validates its own row");
-    assert_eq!(added.rev, 1);
-
-    // a partial prose patch over the runnable add drops the typed steps -> 422 invalid_row, field steps
-    let ((status, code), extra) = detailed(
-        write(
-            db,
-            &bd,
-            Kind::Procedure,
-            key,
-            Op::Patch,
-            json!({"success_criteria": ["the customer was told"]}),
-        )
-        .await,
-    );
-    assert_eq!((status, code), (422, "invalid_row"));
-    assert_eq!(extra["errors"][0]["field"], json!("steps"));
-
-    // a full-fields patch with matching criteria is accepted
-    let patched = write(
-        db,
-        &bd,
-        Kind::Procedure,
-        key,
-        Op::Patch,
-        procedure(
-            "Orphan v2",
-            json!([proc_step(1, "order", "order.read")]),
-            json!(["order"]),
-        ),
-    )
-    .await
-    .expect("full-fields patch on the orphan archetype accepted");
-    assert_eq!(patched.rev, 2);
-}
-
-#[tokio::test]
-async fn procedure_orphan_base_dept_validates_over_lower_layers_for_the_same_key() {
-    // A base-layer procedure row supplies the typed steps; a partial patch on an orphan base_dept archetype
-    // must be validated on the merged effective row (lower layers + own row), not on the patch alone.
-    let e = common::env_bare().await;
-    let db = &e.state.db;
-    sqlx::query("INSERT INTO layer (key, scope, family) VALUES ('base', 'base', 'base')")
-        .execute(&e.owner)
-        .await
-        .expect("base layer");
-    let key = "shared_proc@1";
-    insert_current_row(
-        &e.owner,
-        "base",
-        Kind::Procedure,
-        key,
-        Op::Add,
-        procedure(
-            "Shared",
-            json!([
-                proc_step(1, "order", "order.read"),
-                proc_step(2, "notify", "channel.send")
-            ]),
-            json!([]),
-        ),
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": {"success_criteria": ["order"]}
+        }),
     )
     .await;
-    let bd = base_dept_layer(&e.owner, "orphan_lower").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(b["error"]["code"], "row_not_found", "{b}");
 
-    // a partial patch with prose criteria folds over the base typed steps -> 422 invalid_row success_criteria
-    let ((status, code), extra) = detailed(
-        write(
-            db,
-            &bd,
-            Kind::Procedure,
-            key,
-            Op::Patch,
-            json!({"success_criteria": ["the customer was told"]}),
-        )
-        .await,
-    );
-    assert_eq!((status, code), (422, "invalid_row"));
-    assert_eq!(extra["errors"][0]["field"], json!("success_criteria"));
+    // prose criteria on a runnable add -> 422 invalid_row, field success_criteria
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["the customer was told"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "invalid_row", "{b}");
+    assert_eq!(b["error"]["errors"][0]["field"], "success_criteria", "{b}");
 
-    // a partial patch with a valid step name over the base typed steps is accepted
-    let ok = write(
+    // valid steps + criteria -> 201
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["order", "handover"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 1, "{b}");
+
+    // an add over the existing own row -> 409 duplicate_add; a direct store write matches the route semantics
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["order"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "duplicate_add", "{b}");
+    let refused = write(
         db,
         &bd,
         Kind::Procedure,
         key,
+        Op::Add,
+        procedure("Orphan", steps.clone(), json!(["order"])),
+    )
+    .await;
+    assert_eq!(refusal(refused), (409, "duplicate_add"));
+    let refused = write(
+        db,
+        &bd,
+        Kind::Procedure,
+        "missing@1",
         Op::Patch,
         json!({"success_criteria": ["order"]}),
     )
-    .await
-    .expect("partial patch over the base typed steps with a valid criterion");
-    assert_eq!(ok.rev, 1);
+    .await;
+    assert_eq!(refusal(refused), (404, "row_not_found"));
 
-    // a partial patch replacing the base typed steps with a bare count makes it non-runnable -> field steps
-    let ((status, code), extra) = detailed(
-        write(
-            db,
-            &bd,
-            Kind::Procedure,
-            key,
-            Op::Patch,
-            json!({"steps": 3}),
-        )
-        .await,
-    );
-    assert_eq!((status, code), (422, "invalid_row"));
-    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+    // a partial prose patch over the runnable row drops the typed steps -> 422 invalid_row, field steps
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": {"success_criteria": ["the customer was told"]}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "invalid_row", "{b}");
+    assert_eq!(b["error"]["errors"][0]["field"], "steps", "{b}");
 
-    // a tombstone removes the key from the effective fold (base row included) -> accepted
-    let tomb = write(db, &bd, Kind::Procedure, key, Op::Tombstone, json!({}))
-        .await
-        .expect("tombstone accepted");
-    assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
+    // a full-fields patch with matching criteria -> 201 rev 2
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "patch",
+            "expected_rev": 1,
+            "fields": procedure(
+                "Orphan v2",
+                json!([proc_step(1, "order", "order.read")]),
+                json!(["order"])
+            )
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 2, "{b}");
+
+    // a tombstone removes the row -> 201 rev 3; adding the retired key again is add_tombstoned
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "tombstone",
+            "expected_rev": 2,
+            "fields": {}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 3, "{b}");
+    assert_eq!(b["op"], "tombstone", "{b}");
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": key,
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["order"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "add_tombstoned", "{b}");
 }
 
 #[tokio::test]

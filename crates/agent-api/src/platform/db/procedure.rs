@@ -29,9 +29,10 @@
 //! is 422 `validation_selection_underivable`; unreadable fold inputs (profile/axis-rule definition rows, an
 //! unresolved target fold) are 422 `validation_incomplete`; database read errors propagate as before.
 //! Exception: a `base_dept/<a>` archetype layer no department extends (and no selection names) is validated
-//! stand-alone: the effective item folded over the lower `base`/profile/industry rows for that key and the
-//! layer's own previous current row (criteria + runnable -> non-runnable, a tombstone removes the key), so an
-//! archetype can be authored before any department extends it.
+//! stand-alone against its own row sequence (criteria + runnable -> non-runnable, authored-route add/patch/
+//! tombstone semantics), so an archetype can be authored before any department extends it — but only when no
+//! other `base`, profile, `industry` or same-department `base_dept` region-sub-layer row defines the same key;
+//! such a row fails closed `validation_selection_underivable` (no fold context is guessed).
 //!
 //! Runnable -> non-runnable transition: the effective folded procedure **before** the write (`head.rows` as-is: the
 //! written layer's previous current row) is compared with the procedure **after** it (the prospective row in
@@ -210,94 +211,102 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
     fields.is_some_and(|f| !crate::runtime::spaces::base_steps(key, f).is_empty())
 }
 
-/// Apply one procedure row to an overlay fold (`apply_overlay` semantics): add replaces, patch extends,
-/// tombstone removes the key.
-fn apply_procedure_row(fields: &mut Option<Map<String, Value>>, row: &compile::Row) {
-    match row.op {
-        Op::Add => *fields = Some(row.fields.as_object().cloned().unwrap_or_default()),
-        Op::Patch => {
-            let patch = row.fields.as_object().cloned().unwrap_or_default();
-            if let Some(entry) = fields.as_mut() {
-                entry.extend(patch);
-            } else {
-                *fields = Some(patch);
-            }
-        }
-        Op::Tombstone => *fields = None,
-    }
-}
-
-/// The compile-order rank of a layer that folds BEFORE a `base_dept/<a>` archetype: `base` (then its
-/// region sub-layers), `profile`, then `industry` (then its region sub-layers). `None` for any other layer.
-fn lower_archetype_rank(layer: &Layer) -> Option<u8> {
-    match layer.scope.as_str() {
-        "base" => Some(if layer.region.is_none() { 0 } else { 1 }),
-        "profile" => Some(2),
-        "industry" => Some(if layer.region.is_none() { 3 } else { 4 }),
-        _ => None,
-    }
-}
-
-/// Stand-alone validation of a written `base_dept/<a>` procedure row when no derived selection folds the layer:
-/// the before/after effective item computed over the lower rows for the same key (`base`, `profile`,
-/// `industry` — and the layer's own previous current row for "before") plus the prospective row, with the fold
-/// path's criteria and runnable -> non-runnable checks. A tombstone removes the key and is validated like the
-/// fold path; a partial patch over a lower layer's typed steps is therefore checked on the merged row.
-fn standalone_base_dept_checks(
+/// Whether a layer OTHER than `layer` that an orphan `base_dept/<a>` row depends on defines a procedure row for
+/// the same key: any `base`, `profile` or `industry` layer (region sub-layers included), or a `base_dept`
+/// region sub-layer of the same department. A row in any of those means the write depends on fold contexts this
+/// stand-alone check cannot reproduce, so it fails closed.
+fn other_layer_defines_key(
     all_layers: &[Layer],
+    previous_rows: &[compile::Row],
+    layer: &Layer,
+    kind: Kind,
+    key: &str,
+) -> bool {
+    let relevant: BTreeSet<String> = all_layers
+        .iter()
+        .filter(|l| {
+            if l.id == layer.id {
+                return false;
+            }
+            match l.scope.as_str() {
+                "base" | "profile" | "industry" => true,
+                "base_dept" => {
+                    l.region.is_some() && l.department.is_some() && l.department == layer.department
+                }
+                _ => false,
+            }
+        })
+        .map(|l| l.id.to_string())
+        .collect();
+    previous_rows
+        .iter()
+        .any(|r| r.kind == kind && r.key == key && relevant.contains(&r.layer_id))
+}
+
+/// Stand-alone validation of a written `base_dept/<a>` procedure row when no derived selection folds the layer
+/// and no other layer defines a procedure row for the same key ([`other_layer_defines_key`]): validate the
+/// layer's OWN row sequence. The write semantics match the authored route: an `add` needs no current row
+/// (`duplicate_add` / `add_tombstoned` otherwise), a `patch` / `tombstone` needs a live current row
+/// (`row_not_found` otherwise), and a tombstone removes the row. The after row is checked with the fold path's
+/// `criteria_problems` and the runnable -> non-runnable rule.
+fn standalone_base_dept_checks(
     previous_rows: &[compile::Row],
     layer: &Layer,
     prospective: &compile::Row,
     criteria: &mut BTreeSet<String>,
     runnability: &mut BTreeSet<String>,
-) {
+) -> ApiResult<()> {
     let key = prospective.key.as_str();
     let layer_id = layer.id.to_string();
-    let row_in = |layer_id: &str| {
-        previous_rows.iter().find(|r| {
-            r.layer_id == layer_id && r.kind == prospective.kind && r.key == prospective.key
-        })
-    };
-    let mut lower_layers: Vec<&Layer> = all_layers
+    let current = previous_rows
         .iter()
-        .filter(|l| lower_archetype_rank(l).is_some())
-        .collect();
-    lower_layers.sort_by(|a, b| {
-        (lower_archetype_rank(a), a.key.as_str()).cmp(&(lower_archetype_rank(b), b.key.as_str()))
-    });
-    let mut lower_fields: Option<Map<String, Value>> = None;
-    for l in lower_layers {
-        if let Some(row) = row_in(&l.id.to_string()) {
-            apply_procedure_row(&mut lower_fields, row);
+        .find(|r| r.layer_id == layer_id && r.kind == prospective.kind && r.key == prospective.key);
+    match prospective.op {
+        Op::Add => {
+            if let Some(row) = current {
+                let (code, message) = if row.op == Op::Tombstone {
+                    (
+                        "add_tombstoned",
+                        format!(
+                            "The {} {key} was retired here; its key cannot be added again.",
+                            prospective.kind
+                        ),
+                    )
+                } else {
+                    (
+                        "duplicate_add",
+                        format!(
+                            "The {} {key} already exists here; edit it instead.",
+                            prospective.kind
+                        ),
+                    )
+                };
+                return Err(ApiError::Conflict(code, message).with("current_rev", row.rev));
+            }
+        }
+        Op::Patch | Op::Tombstone => {
+            if current.is_none_or(|r| r.op == Op::Tombstone) {
+                return Err(ApiError::Missing(
+                    "row_not_found",
+                    format!("No current {} {key} here.", prospective.kind),
+                ));
+            }
         }
     }
-    let mut before = lower_fields.clone();
-    if let Some(row) = row_in(&layer_id) {
-        apply_procedure_row(&mut before, row);
+    if prospective.op == Op::Tombstone {
+        return Ok(());
     }
-    let before_runnable = before
-        .as_ref()
+    let before_runnable = current
+        .and_then(|r| r.fields.as_object())
         .is_some_and(|f| folded_runnable(key, Some(f)));
-    let mut after = lower_fields;
-    apply_procedure_row(&mut after, prospective);
-    let after_runnable = after
-        .as_ref()
-        .is_some_and(|f| folded_runnable(key, Some(f)));
-    if let Some(fields) = &after {
+    let after = prospective.fields.as_object();
+    if let Some(fields) = after {
         for problem in criteria_problems(key, fields) {
             criteria.insert(problem);
         }
     }
-    if prospective.op == Op::Tombstone {
-        if after.is_some() && !after_runnable {
-            runnability.insert(
-                "this tombstone leaves the effective procedure non-runnable: a higher layer's override patch \
-                 re-creates it from its own fields without the typed `steps`; tombstone the higher layer's row \
-                 first or send the full fields"
-                    .to_owned(),
-            );
-        }
-    } else if !after_runnable && before_runnable {
+    let after_runnable = after.is_some_and(|f| folded_runnable(key, Some(f)));
+    if !after_runnable && before_runnable {
         runnability.insert(
             "this write drops the procedure's typed steps and makes the effective procedure non-runnable \
              (the lower layers supply no decodable steps); send the full fields, including the typed \
@@ -305,6 +314,7 @@ fn standalone_base_dept_checks(
                 .to_owned(),
         );
     }
+    Ok(())
 }
 
 /// Validate a `procedure` row write against the effective procedure of every selection that folds the written
@@ -315,10 +325,10 @@ fn standalone_base_dept_checks(
 /// with `errors[]` for an invalid effective `success_criteria`, for a write that converts a previously runnable
 /// effective procedure into a non-runnable one, or for a tombstone that leaves a non-runnable effective procedure
 /// (`errors[].field = "steps"`); `validation_selection_underivable` when no derived selection folds the layer
-/// (including a region sub-layer no stored selection names) — except a `base_dept/<a>` archetype layer, whose
-/// own row is validated stand-alone; `validation_incomplete` when the fold inputs are unreadable (a malformed
-/// profile/axis-rule definition row anywhere in the head, or a derived selection's fold failing). A stored
-/// selection that does not deserialize is skipped per candidate.
+/// (including a region sub-layer no stored selection names) — except a `base_dept/<a>` archetype layer whose
+/// own row is validated stand-alone when no other layer defines the same key; `validation_incomplete` when the
+/// fold inputs are unreadable (a malformed profile/axis-rule definition row anywhere in the head, or a derived
+/// selection's fold failing). A stored selection that does not deserialize is skipped per candidate.
 pub(crate) async fn validate_procedure_write(
     conn: &mut PgConnection,
     layer: &Layer,
@@ -482,19 +492,30 @@ pub(crate) async fn validate_procedure_write(
     }
     if !folded_any {
         // A `base_dept/<a>` archetype layer no department extends (and no selection names) folds under no
-        // derived selection: it still has an own row to validate, so validate the prospective row against the
-        // layer's own previous current row with the same criteria and runnable -> non-runnable checks as the
-        // fold path. Any other underivable layer (a job layer, a channel layer, a region sub-layer no selection
-        // names) stays fail closed.
+        // derived selection: when NO other layer defines a procedure row for the same key, validate the
+        // layer's own row sequence stand-alone (criteria + runnable -> non-runnable, authored-route write
+        // semantics). Any other layer defining the key, and any other underivable layer (a job layer, a channel
+        // layer, a region sub-layer no selection names), stays fail closed.
         if layer.scope == "base_dept" && layer.region.is_none() {
+            if other_layer_defines_key(&all_layers, &head.rows, layer, prospective.kind, key) {
+                return Err(ApiError::Unprocessable(
+                    "validation_selection_underivable",
+                    format!(
+                        "The procedure row {key} in {} folds under no derived selection, and another \
+                         base/profile/industry layer defines a procedure row for the same key, so the row \
+                         cannot be validated stand-alone. A job selection, a job layer template_selection \
+                         or a department that folds this layer is needed.",
+                        layer.key
+                    ),
+                ));
+            }
             standalone_base_dept_checks(
-                &all_layers,
                 &head.rows,
                 layer,
                 prospective,
                 &mut criteria,
                 &mut runnability,
-            );
+            )?;
         } else {
             return Err(ApiError::Unprocessable(
                 "validation_selection_underivable",
