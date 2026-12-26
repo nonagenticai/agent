@@ -1461,9 +1461,10 @@ async fn procedure_partial_patch_validates_the_inherited_effective_row() {
 
 #[tokio::test]
 async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_key() {
-    // An orphan `base_dept/<a>` row is validated stand-alone ONLY when no other layer defines a procedure row
-    // for the same key. Any base, profile or industry row (region sub-layers included), or a base_dept region
-    // sub-layer of the same department, makes the write fail closed — unrelated fold contexts are never merged.
+    // An orphan `base_dept/<a>` row is validated stand-alone ONLY when no other layer of any scope defines a
+    // procedure row for the same key. Legal procedure holders — a job head, a non-extending industry_dept
+    // layer and its region sub-layer, another department's base_dept layer — all make the write fail closed
+    // with `validation_selection_underivable` (no fold context is guessed or merged).
     let e = common::env_bare().await;
     let bd = base_dept_layer(&e.owner, "cs").await;
     let steps = json!([
@@ -1471,72 +1472,77 @@ async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_
         proc_step(2, "notify", "channel.send")
     ]);
 
-    // a base-layer procedure row
-    sqlx::query("INSERT INTO layer (key, scope, family) VALUES ('base', 'base', 'base')")
-        .execute(&e.owner)
-        .await
-        .expect("base layer");
-    insert_current_row(
+    // a job head layer with its own template selection; its procedure row is created through the route
+    job_layer_sel(
         &e.owner,
-        "base",
-        Kind::Procedure,
-        "base_proc@1",
-        Op::Add,
-        procedure("Base", steps.clone(), json!([])),
+        "j",
+        Some(dept_selection("retail", "customer_service")),
     )
     .await;
+    let (s, b) = post_row(
+        &e,
+        "job/j",
+        json!({
+            "kind": "procedure",
+            "key": "job_proc@1",
+            "op": "add",
+            "fields": procedure("Job", steps.clone(), json!([]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    // two industries define the same key: alpha typed, zeta a legacy bare count
-    industry_layer(&e.owner, "alpha").await;
-    industry_layer(&e.owner, "zeta").await;
-    insert_current_row(
-        &e.owner,
-        "industry/alpha",
-        Kind::Procedure,
-        "industry_proc@1",
-        Op::Add,
-        procedure("Alpha", steps.clone(), json!([])),
+    // a non-extending industry_dept layer and its region sub-layer (a stored selection names region nl)
+    let dept = dept_layer_ext(&e.owner, "retail", "accounts", None).await;
+    let (s, b) = post_row(
+        &e,
+        &dept,
+        json!({
+            "kind": "procedure",
+            "key": "dept_proc@1",
+            "op": "add",
+            "fields": procedure("Accounts", steps.clone(), json!([]))
+        }),
     )
     .await;
-    insert_current_row(
-        &e.owner,
-        "industry/zeta",
-        Kind::Procedure,
-        "industry_proc@1",
-        Op::Add,
-        json!({"label": "Zeta", "steps": 4, "success_criteria": ["a prose criterion"]}),
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let dept_nl = region_layer(&e.owner, &dept, "nl").await;
+    let mut nl_selection = dept_selection("retail", "accounts");
+    nl_selection["region"] = json!("nl");
+    tenant_job(&e.owner, "region_nl_job", Some(nl_selection), json!([])).await;
+    let (s, b) = post_row(
+        &e,
+        &dept_nl,
+        json!({
+            "kind": "procedure",
+            "key": "region_proc@1",
+            "op": "add",
+            "fields": procedure("Accounts NL", steps.clone(), json!([]))
+        }),
     )
     .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    // an industry region sub-layer
-    let alpha_nl = region_layer(&e.owner, "industry/alpha", "nl").await;
-    insert_current_row(
-        &e.owner,
-        &alpha_nl,
-        Kind::Procedure,
-        "industry_region_proc@1",
-        Op::Add,
-        procedure("Alpha NL", steps.clone(), json!([])),
+    // another department's base_dept layer
+    let other_bd = base_dept_layer(&e.owner, "hr").await;
+    let (s, b) = post_row(
+        &e,
+        &other_bd,
+        json!({
+            "kind": "procedure",
+            "key": "other_bd_proc@1",
+            "op": "add",
+            "fields": procedure("HR", steps.clone(), json!([]))
+        }),
     )
     .await;
-
-    // a base_dept region sub-layer of the same department
-    let bd_nl = region_layer(&e.owner, &bd, "nl").await;
-    insert_current_row(
-        &e.owner,
-        &bd_nl,
-        Kind::Procedure,
-        "bd_region_proc@1",
-        Op::Add,
-        procedure("CS NL", steps.clone(), json!([])),
-    )
-    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
 
     for key in [
-        "base_proc@1",
-        "industry_proc@1",
-        "industry_region_proc@1",
-        "bd_region_proc@1",
+        "job_proc@1",
+        "dept_proc@1",
+        "region_proc@1",
+        "other_bd_proc@1",
     ] {
         let (s, b) = post_row(
             &e,
@@ -1556,26 +1562,28 @@ async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_
         );
     }
 
-    // the concrete two-industry shape: seed an own row on the archetype and patch prose criteria over it —
-    // still refused validation_selection_underivable (never merged with the unrelated industry rows)
-    insert_current_row(
-        &e.owner,
-        &bd,
-        Kind::Procedure,
-        "industry_proc@1",
-        Op::Add,
-        procedure("CS", steps.clone(), json!([])),
+    // a tombstoned current row in another layer counts conservatively too
+    let (s, b) = post_row(
+        &e,
+        "job/j",
+        json!({
+            "kind": "procedure",
+            "key": "job_proc@1",
+            "op": "tombstone",
+            "expected_rev": 1,
+            "fields": {}
+        }),
     )
     .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = post_row(
         &e,
         &bd,
         json!({
             "kind": "procedure",
-            "key": "industry_proc@1",
-            "op": "patch",
-            "expected_rev": 1,
-            "fields": {"success_criteria": ["the customer was told"]}
+            "key": "job_proc@1",
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["notify"]))
         }),
     )
     .await;
@@ -1584,6 +1592,21 @@ async fn procedure_orphan_base_dept_fails_closed_when_another_layer_defines_the_
         b["error"]["code"], "validation_selection_underivable",
         "{b}"
     );
+
+    // an unrelated key in another layer does not block the archetype
+    let (s, b) = post_row(
+        &e,
+        &bd,
+        json!({
+            "kind": "procedure",
+            "key": "unrelated_proc@1",
+            "op": "add",
+            "fields": procedure("Orphan", steps.clone(), json!(["notify"]))
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["rev"], 1, "{b}");
 }
 
 #[tokio::test]
@@ -2922,7 +2945,7 @@ async fn procedure_tombstone_removal_is_accepted() {
         &e.owner,
         &orphan,
         Kind::Procedure,
-        "legacy@1",
+        "orphan_legacy@1",
         Op::Add,
         json!({
             "label": "Legacy",
@@ -2935,7 +2958,7 @@ async fn procedure_tombstone_removal_is_accepted() {
         db,
         &orphan,
         Kind::Procedure,
-        "legacy@1",
+        "orphan_legacy@1",
         Op::Tombstone,
         json!({}),
     )

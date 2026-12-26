@@ -30,9 +30,10 @@
 //! unresolved target fold) are 422 `validation_incomplete`; database read errors propagate as before.
 //! Exception: a `base_dept/<a>` archetype layer no department extends (and no selection names) is validated
 //! stand-alone against its own row sequence (criteria + runnable -> non-runnable, authored-route add/patch/
-//! tombstone semantics), so an archetype can be authored before any department extends it — but only when no
-//! other `base`, profile, `industry` or same-department `base_dept` region-sub-layer row defines the same key;
-//! such a row fails closed `validation_selection_underivable` (no fold context is guessed).
+//! tombstone semantics), so an archetype can be authored before any department extends it — but only when NO
+//! other layer of any scope, department, region or job dimension defines a procedure row for the same key
+//! (a tombstoned current row counts, conservatively); such a row fails closed `validation_selection_underivable`
+//! (no fold context is guessed).
 //!
 //! Runnable -> non-runnable transition: the effective folded procedure **before** the write (`head.rows` as-is: the
 //! written layer's previous current row) is compared with the procedure **after** it (the prospective row in
@@ -211,36 +212,21 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
     fields.is_some_and(|f| !crate::runtime::spaces::base_steps(key, f).is_empty())
 }
 
-/// Whether a layer OTHER than `layer` that an orphan `base_dept/<a>` row depends on defines a procedure row for
-/// the same key: any `base`, `profile` or `industry` layer (region sub-layers included), or a `base_dept`
-/// region sub-layer of the same department. A row in any of those means the write depends on fold contexts this
-/// stand-alone check cannot reproduce, so it fails closed.
+/// Whether ANY OTHER layer defines a procedure row for the same key: any scope (base_dept — including another
+/// department or a region sub-layer — industry_dept including region sub-layers, job heads and job dimension
+/// layers). The check is deliberately total: a procedure row in any other layer means the write depends on a
+/// fold context this stand-alone check cannot reproduce, so it fails closed. A tombstoned current row in
+/// another layer counts too (conservative: the key was authored there).
 fn other_layer_defines_key(
-    all_layers: &[Layer],
     previous_rows: &[compile::Row],
     layer: &Layer,
     kind: Kind,
     key: &str,
 ) -> bool {
-    let relevant: BTreeSet<String> = all_layers
-        .iter()
-        .filter(|l| {
-            if l.id == layer.id {
-                return false;
-            }
-            match l.scope.as_str() {
-                "base" | "profile" | "industry" => true,
-                "base_dept" => {
-                    l.region.is_some() && l.department.is_some() && l.department == layer.department
-                }
-                _ => false,
-            }
-        })
-        .map(|l| l.id.to_string())
-        .collect();
+    let layer_id = layer.id.to_string();
     previous_rows
         .iter()
-        .any(|r| r.kind == kind && r.key == key && relevant.contains(&r.layer_id))
+        .any(|r| r.kind == kind && r.key == key && r.layer_id != layer_id)
 }
 
 /// Stand-alone validation of a written `base_dept/<a>` procedure row when no derived selection folds the layer
@@ -497,14 +483,14 @@ pub(crate) async fn validate_procedure_write(
         // semantics). Any other layer defining the key, and any other underivable layer (a job layer, a channel
         // layer, a region sub-layer no selection names), stays fail closed.
         if layer.scope == "base_dept" && layer.region.is_none() {
-            if other_layer_defines_key(&all_layers, &head.rows, layer, prospective.kind, key) {
+            if other_layer_defines_key(&head.rows, layer, prospective.kind, key) {
                 return Err(ApiError::Unprocessable(
                     "validation_selection_underivable",
                     format!(
-                        "The procedure row {key} in {} folds under no derived selection, and another \
-                         base/profile/industry layer defines a procedure row for the same key, so the row \
-                         cannot be validated stand-alone. A job selection, a job layer template_selection \
-                         or a department that folds this layer is needed.",
+                        "The procedure row {key} in {} folds under no derived selection, and another layer \
+                         defines a procedure row for the same key, so the row cannot be validated \
+                         stand-alone. A job selection, a job layer template_selection or a department that \
+                         folds this layer is needed.",
                         layer.key
                     ),
                 ));

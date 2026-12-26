@@ -2503,7 +2503,13 @@ mod tests {
             assert_eq!(outcome.state, expected, "{status}");
             assert_eq!(outcome.http_status, Some(status));
             assert_eq!(outcome.detail.as_deref(), Some("internal_endpoint"));
-            assert_eq!(seen.lock().unwrap().len(), 1);
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(
+                seen[0].0, "/health",
+                "the origin probe path, not the /api/health join: {seen:?}"
+            );
+            assert_eq!(seen[0].1.as_deref(), Some("Bearer tok"));
         }
     }
 }
