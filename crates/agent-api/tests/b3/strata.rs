@@ -632,11 +632,12 @@ async fn query_does_not_retry_a_timeout() {
     let p = plane(&e, a, Service::Rag).await;
     let target = QueryTarget::Leaves(vec![StrataStoreId(leaf)]);
     let pause = lock(&fake.rag).pause_at("POST", "/api/query");
+    let query = q("hours");
     let call = rag::query_with_timeout(
         &e.state.http,
         &p,
         &target,
-        &q("hours"),
+        &query,
         std::time::Duration::from_millis(150),
     );
     tokio::pin!(call);
