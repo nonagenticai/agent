@@ -260,10 +260,10 @@ fn standalone_base_dept_checks(
     };
     let mut lower_layers: Vec<&Layer> = all_layers
         .iter()
-        .filter(|l| lower_archetype_rank(*l).is_some())
+        .filter(|l| lower_archetype_rank(l).is_some())
         .collect();
     lower_layers.sort_by(|a, b| {
-        (lower_archetype_rank(*a), a.key.as_str()).cmp(&(lower_archetype_rank(*b), b.key.as_str()))
+        (lower_archetype_rank(a), a.key.as_str()).cmp(&(lower_archetype_rank(b), b.key.as_str()))
     });
     let mut lower_fields: Option<Map<String, Value>> = None;
     for l in lower_layers {
