@@ -3539,7 +3539,7 @@ async fn estate_inference_router_probe_uses_the_internal_endpoint_and_byo_ignore
 /// `unreachable` (never sent to the stored public destination).
 #[tokio::test]
 async fn estate_inference_router_probe_is_unreachable_when_the_internal_endpoint_is_down() {
-    let dead = std::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = dead.local_addr().unwrap().port();
     drop(dead);
     let internal_host = format!("router-{}.svc.cluster.local", Uuid::new_v4().simple());
