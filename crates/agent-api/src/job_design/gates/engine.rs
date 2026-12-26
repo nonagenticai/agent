@@ -379,7 +379,8 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     let sel = select(input.questions, input.point, input.tool);
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
     let mut judge_fallback = false;
-    let judge_is: Option<fn(&EffGateQuestion) -> bool> = match input.point {
+    let point = input.point;
+    let judge_is: Option<fn(&EffGateQuestion) -> bool> = match point {
         GatePoint::R1 => Some(is_r1_judge_question),
         GatePoint::P1 => Some(is_p1_judge_question),
         _ => None,
@@ -403,14 +404,7 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
                 }
                 judge => {
                     return evaluate_judge_split(
-                        st,
-                        input,
-                        sel,
-                        asked,
-                        judge,
-                        judge_qs,
-                        model_qs,
-                        input.point,
+                        st, input, sel, asked, judge, judge_qs, model_qs, point,
                     )
                     .await;
                 }

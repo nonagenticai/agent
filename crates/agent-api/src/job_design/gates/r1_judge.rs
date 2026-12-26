@@ -310,7 +310,7 @@ struct JudgeBody {
 /// `response_format` json_schema (strict).
 #[cfg(test)]
 fn judge_body(model: &str, messages: Vec<Value>, keys: &[&str]) -> Value {
-    judge_body_with_schema(model, messages, keys, response_format(keys))
+    judge_body_with_schema(model, messages, response_format(keys))
 }
 
 /// [`judge_body`] with an explicit `response_format` (the P1 gate judge shares the chat transport and schema
@@ -318,7 +318,6 @@ fn judge_body(model: &str, messages: Vec<Value>, keys: &[&str]) -> Value {
 pub(crate) fn judge_body_with_schema(
     model: &str,
     messages: Vec<Value>,
-    keys: &[&str],
     response_format: Value,
 ) -> Value {
     let body = JudgeBody {
@@ -566,12 +565,8 @@ impl LayaClient {
         let mut output_tokens = 0u64;
         loop {
             attempt += 1;
-            let payload = judge_body_with_schema(
-                &self.model,
-                messages.clone(),
-                &keys,
-                response_format.clone(),
-            );
+            let payload =
+                judge_body_with_schema(&self.model, messages.clone(), response_format.clone());
             let encoded = crate::services::formats::encode_chat_body(&self.api_format, &payload);
             let mut req = self
                 .http
