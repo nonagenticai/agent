@@ -1502,6 +1502,27 @@ fn status_class(status: u16) -> &'static str {
 /// client, sends a GET with no redirects and the format's token header, and maps the answer to the
 /// contract's probe states. Never returns or logs the token.
 pub async fn probe(api_format: &str, destination_url: &str, token: Option<&str>) -> ProbeOutcome {
+    probe_with_internal(api_format, destination_url, token, None).await
+}
+
+/// [`probe`] with the operator-configured in-cluster inference-router base
+/// (`INTERNAL_INFERENCE_ROUTER_URL`). An estate `inference_router` destination is probed at the
+/// internal endpoint's ORIGIN `/health` — the same endpoint the runtime calls — with no destination
+/// policy call (the URL is operator config, not tenant input); the outcome names it only as
+/// `internal_endpoint`, never the URL. Every other destination and format keeps the policy path.
+pub async fn probe_with_internal(
+    api_format: &str,
+    destination_url: &str,
+    token: Option<&str>,
+    internal_router_url: Option<&str>,
+) -> ProbeOutcome {
+    if let Some(base) = crate::providers::llm::internal_router_base(
+        destination_url,
+        api_format,
+        internal_router_url,
+    ) {
+        return probe_internal(&base, api_format, token).await;
+    }
     let Some(url_string) = formats::probe_url(destination_url, api_format) else {
         // No probe path for the format is not a destination refusal: the format is not one this
         // contract can probe, so the probe makes no request and says which format it could not probe.
@@ -1553,6 +1574,52 @@ pub async fn probe(api_format: &str, destination_url: &str, token: Option<&str>)
         status_class: Some(class),
         latency_ms: Some(ms),
         detail: None,
+    }
+}
+
+/// The internal-endpoint branch of [`probe_with_internal`]: the operator's in-cluster inference-router
+/// client (no destination policy), the format's probe path at the origin, the format's token header,
+/// and the same probe state mapping. The outcome's detail is `internal_endpoint`, never the URL.
+async fn probe_internal(base: &str, api_format: &str, token: Option<&str>) -> ProbeOutcome {
+    let Some(url_string) = formats::origin_probe_url(base, api_format) else {
+        return ProbeOutcome::unconfigured_with_detail(Some(format!(
+            "no probe path for api_format {api_format:?}"
+        )));
+    };
+    let internal_unreachable = || ProbeOutcome {
+        state: "unreachable",
+        http_status: None,
+        status_class: None,
+        latency_ms: None,
+        detail: Some("internal_endpoint".into()),
+    };
+    let Ok(client) = crate::providers::llm::internal_client(PROBE_TIMEOUT) else {
+        return internal_unreachable();
+    };
+    let started = Instant::now();
+    let req = formats::apply_auth(client.get(url_string), api_format, token);
+    let sent =
+        crate::observability::upstream_http("service_endpoint", "test".into(), req.send()).await;
+    let ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let resp = match sent {
+        Ok(r) => r,
+        Err(_) => return internal_unreachable(),
+    };
+    let status = resp.status().as_u16();
+    let class = status_class(status);
+    let state = if (200..300).contains(&status) {
+        "reachable"
+    } else if status == 401 || status == 403 {
+        "unauthorized"
+    } else {
+        "unexpected_status"
+    };
+    ProbeOutcome {
+        state,
+        http_status: Some(status),
+        status_class: Some(class),
+        latency_ms: Some(ms),
+        detail: Some("internal_endpoint".into()),
     }
 }
 
@@ -1875,9 +1942,20 @@ pub async fn probe_with_draft(
             outcome.detail.as_deref(),
         ));
     };
+    // An estate `inference_router` destination is probed at the operator's internal endpoint (the one the
+    // runtime calls). Decide that before the destination policy: the internal URL is operator config, not
+    // tenant input, so only that branch skips the policy check.
+    let internal_router_url = st
+        .cfg
+        .internal_providers
+        .internal_inference_router_url
+        .as_deref();
+    let internal_target =
+        crate::providers::llm::internal_router_base(dest, &draft.api_format, internal_router_url)
+            .is_some();
     // The destination policy is evaluated before the missing-token-pair `unconfigured` short
     // circuit: a disallowed draft URL reports destination_not_allowed, never unconfigured.
-    if let Err(refusal) = policy::check_destination_url(dest) {
+    if !internal_target && let Err(refusal) = policy::check_destination_url(dest) {
         return Ok(probe_view(
             draft.source,
             service,
@@ -1916,7 +1994,13 @@ pub async fn probe_with_draft(
             outcome.detail.as_deref(),
         ));
     }
-    let outcome = probe(&draft.api_format, dest, draft.token.as_deref()).await;
+    let outcome = probe_with_internal(
+        &draft.api_format,
+        dest,
+        draft.token.as_deref(),
+        internal_router_url,
+    )
+    .await;
     Ok(probe_view(
         draft.source,
         service,
@@ -2255,5 +2339,177 @@ mod tests {
         assert_eq!(outcome.state, "unconfigured");
         let detail = outcome.detail.expect("detail names the format");
         assert!(detail.contains("format_with_no_probe_path"), "{detail}");
+    }
+
+    type SeenProbe = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    /// A loopback fake answering `200`/`status` on `/health` and `/api/health`, recording the request path and
+    /// the `Authorization` header.
+    async fn probe_fake(status: u16) -> (String, SeenProbe) {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+
+        #[derive(Clone)]
+        struct Fake {
+            status: u16,
+            seen: SeenProbe,
+        }
+        async fn hit(
+            State(f): State<Fake>,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+        ) -> StatusCode {
+            f.seen.lock().unwrap().push((
+                uri.path().to_string(),
+                headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            ));
+            StatusCode::from_u16(f.status).expect("status")
+        }
+        let seen: SeenProbe = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/health", get(hit))
+            .route("/api/health", get(hit))
+            .with_state(Fake {
+                status,
+                seen: seen.clone(),
+            });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(l, app).await.unwrap();
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn port_of(base: &str) -> u16 {
+        reqwest::Url::parse(base)
+            .expect("fake base url")
+            .port()
+            .expect("fake port")
+    }
+
+    /// @verify=TSAF.4.2: an estate inference_router destination probes the operator's internal endpoint at its
+    /// ORIGIN `/health` with the format's Bearer token, naming only `internal_endpoint` in the detail.
+    #[tokio::test]
+    async fn estate_inference_router_probes_the_internal_origin_health() {
+        let (base, seen) = probe_fake(200).await;
+        for internal in [format!("{base}/api"), base.clone()] {
+            let outcome = probe_with_internal(
+                "inference_router",
+                "https://api.nonagentic.ai/inference-router",
+                Some("router-token"),
+                Some(&internal),
+            )
+            .await;
+            assert_eq!(outcome.state, "reachable", "{internal}");
+            assert_eq!(outcome.http_status, Some(200));
+            assert_eq!(outcome.status_class, Some("2xx"));
+            assert!(outcome.latency_ms.is_some());
+            assert_eq!(outcome.detail.as_deref(), Some("internal_endpoint"));
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for (path, auth) in seen {
+            assert_eq!(path, "/health");
+            assert_eq!(auth.as_deref(), Some("Bearer router-token"));
+        }
+    }
+
+    /// @verify=TSAF.4.3: a BYO inference_router destination keeps its stored URL and the destination policy
+    /// (never the internal endpoint), and no internal URL configured keeps the existing policy path.
+    #[tokio::test]
+    async fn byo_inference_router_probes_the_stored_destination() {
+        let (byo_base, byo_seen) = probe_fake(200).await;
+        let (internal_base, internal_seen) = probe_fake(200).await;
+        policy::allow_test_loopback_port(port_of(&byo_base));
+        let stored = format!("{byo_base}/api");
+        // Distinct hosts: the destination is 127.0.0.1 and the internal base is localhost, so the stored
+        // destination is BYO, not the configured internal host.
+        let internal = format!("http://localhost:{}/api", port_of(&internal_base));
+        let outcome = probe_with_internal(
+            "inference_router",
+            &stored,
+            Some("byo-token"),
+            Some(&internal),
+        )
+        .await;
+        assert_eq!(outcome.state, "reachable");
+        assert_eq!(outcome.detail, None, "BYO probe carries no internal detail");
+        let seen = byo_seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].0, "/api/health");
+        assert_eq!(seen[0].1.as_deref(), Some("Bearer byo-token"));
+        assert!(
+            internal_seen.lock().unwrap().is_empty(),
+            "the internal endpoint is never called for BYO"
+        );
+
+        // No configured internal URL keeps the existing policy path (still the stored destination, no detail).
+        let hidden =
+            probe_with_internal("inference_router", &stored, Some("byo-token"), None).await;
+        assert_eq!(hidden.state, "reachable");
+        assert_eq!(hidden.detail, None);
+        let seen = byo_seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].0, "/api/health");
+    }
+
+    /// @verify=TSAF.4.4: an internal endpoint that is down answers `unreachable` and never falls back to the
+    /// stored destination.
+    #[tokio::test]
+    async fn internal_endpoint_down_is_unreachable_without_stored_fallback() {
+        let (stored_base, stored_seen) = probe_fake(200).await;
+        policy::allow_test_loopback_port(port_of(&stored_base));
+        // A dead loopback port for the internal endpoint; the stored destination shares its host (localhost)
+        // with the internal URL, so it is an estate-router destination that the rewrite replaces.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let stored = format!("http://localhost:{}/api", port_of(&stored_base));
+        let internal = format!("http://localhost:{dead_port}/api");
+        let outcome =
+            probe_with_internal("inference_router", &stored, Some("token"), Some(&internal)).await;
+        assert_eq!(outcome.state, "unreachable");
+        assert_eq!(outcome.http_status, None);
+        assert_eq!(outcome.detail.as_deref(), Some("internal_endpoint"));
+        assert!(
+            stored_seen.lock().unwrap().is_empty(),
+            "no fallback request reaches the stored destination"
+        );
+    }
+
+    /// @verify=TSAF.4.5: the internal probe maps 401/403 to `unauthorized` and any other non-2xx to
+    /// `unexpected_status`, naming only `internal_endpoint`.
+    #[tokio::test]
+    async fn internal_probe_status_mapping() {
+        for (status, expected) in [
+            (401u16, "unauthorized"),
+            (403, "unauthorized"),
+            (404, "unexpected_status"),
+            (302, "unexpected_status"),
+        ] {
+            let (base, seen) = probe_fake(status).await;
+            let outcome = probe_with_internal(
+                "inference_router",
+                "https://api.nonagentic.ai/inference-router",
+                Some("tok"),
+                Some(&format!("{base}/api")),
+            )
+            .await;
+            assert_eq!(outcome.state, expected, "{status}");
+            assert_eq!(outcome.http_status, Some(status));
+            assert_eq!(outcome.detail.as_deref(), Some("internal_endpoint"));
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(
+                seen[0].0, "/health",
+                "the origin probe path, not the /api/health join: {seen:?}"
+            );
+            assert_eq!(seen[0].1.as_deref(), Some("Bearer tok"));
+        }
     }
 }

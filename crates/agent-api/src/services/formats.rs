@@ -110,6 +110,20 @@ pub fn probe_url(base: &str, format: &str) -> Option<String> {
     Some(join_url(base, &probe_path(format)?))
 }
 
+/// The format's probe path at the ORIGIN of `base`: keep the scheme, host and port of `base`, set the
+/// path to the format's probe path and clear any query or fragment. The estate inference-router serves
+/// its health check at the ROOT `GET /health` while the configured internal base carries the `/api`
+/// request prefix, so appending the probe path (`/api/health`) would 404. `None` when `base` is not a
+/// URL or the format has no probe path.
+pub fn origin_probe_url(base: &str, format: &str) -> Option<String> {
+    let path = probe_path(format)?;
+    let mut url = reqwest::Url::parse(base.trim()).ok()?;
+    url.set_path(&path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
 /// The full chat request URL for `format`.
 pub fn chat_url(base: &str, format: &str, model: &str) -> Option<String> {
     Some(join_url(base, &request_path(format, model)?))
@@ -480,6 +494,38 @@ mod tests {
             probe_url("https://strata.example", "native").as_deref(),
             Some("https://strata.example/health")
         );
+    }
+
+    #[test]
+    fn origin_probe_url_keeps_the_origin_and_the_root_probe_path() {
+        // The estate inference-router serves /health at the origin, not under the /api prefix of its
+        // configured internal base.
+        assert_eq!(
+            origin_probe_url("http://router.router:8150/api", "inference_router").as_deref(),
+            Some("http://router.router:8150/health")
+        );
+        assert_eq!(
+            origin_probe_url("http://router.router:8150", "inference_router").as_deref(),
+            Some("http://router.router:8150/health")
+        );
+        // Scheme, host and port are preserved; a query or fragment on the base is dropped.
+        assert_eq!(
+            origin_probe_url(
+                "https://router.example:9443/api?x=1#frag",
+                "inference_router"
+            )
+            .as_deref(),
+            Some("https://router.example:9443/health")
+        );
+        assert_eq!(
+            probe_url("http://router.router:8150/api", "inference_router").as_deref(),
+            Some("http://router.router:8150/api/health")
+        );
+        assert_eq!(
+            origin_probe_url("http://router.router:8150/api", "no_such_format"),
+            None
+        );
+        assert_eq!(origin_probe_url("not a url", "inference_router"), None);
     }
 
     #[test]

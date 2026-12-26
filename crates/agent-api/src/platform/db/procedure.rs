@@ -28,6 +28,12 @@
 //! and must not poison unrelated procedure writes). Fail closed (Decision 5): a layer no derived selection folds
 //! is 422 `validation_selection_underivable`; unreadable fold inputs (profile/axis-rule definition rows, an
 //! unresolved target fold) are 422 `validation_incomplete`; database read errors propagate as before.
+//! Exception: a `base_dept/<a>` archetype layer no department extends (and no selection names) is validated
+//! stand-alone against its own row sequence (criteria + runnable -> non-runnable, authored-route add/patch/
+//! tombstone semantics), so an archetype can be authored before any department extends it — but only when NO
+//! other layer of any scope, department, region or job dimension defines a procedure row for the same key
+//! (a tombstoned current row counts, conservatively); such a row fails closed `validation_selection_underivable`
+//! (no fold context is guessed).
 //!
 //! Runnable -> non-runnable transition: the effective folded procedure **before** the write (`head.rows` as-is: the
 //! written layer's previous current row) is compared with the procedure **after** it (the prospective row in
@@ -206,6 +212,97 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
     fields.is_some_and(|f| !crate::runtime::spaces::base_steps(key, f).is_empty())
 }
 
+/// Whether ANY OTHER layer defines a procedure row for the same key: any scope (base_dept — including another
+/// department or a region sub-layer — industry_dept including region sub-layers, job heads and job dimension
+/// layers). The check is deliberately total: a procedure row in any other layer means the write depends on a
+/// fold context this stand-alone check cannot reproduce, so it fails closed. A tombstoned current row in
+/// another layer counts too (conservative: the key was authored there).
+fn other_layer_defines_key(
+    previous_rows: &[compile::Row],
+    layer: &Layer,
+    kind: Kind,
+    key: &str,
+) -> bool {
+    let layer_id = layer.id.to_string();
+    previous_rows
+        .iter()
+        .any(|r| r.kind == kind && r.key == key && r.layer_id != layer_id)
+}
+
+/// Stand-alone validation of a written `base_dept/<a>` procedure row when no derived selection folds the layer
+/// and no other layer defines a procedure row for the same key ([`other_layer_defines_key`]): validate the
+/// layer's OWN row sequence. The write semantics match the authored route: an `add` needs no current row
+/// (`duplicate_add` / `add_tombstoned` otherwise), a `patch` / `tombstone` needs a live current row
+/// (`row_not_found` otherwise), and a tombstone removes the row. The after row is checked with the fold path's
+/// `criteria_problems` and the runnable -> non-runnable rule.
+fn standalone_base_dept_checks(
+    previous_rows: &[compile::Row],
+    layer: &Layer,
+    prospective: &compile::Row,
+    criteria: &mut BTreeSet<String>,
+    runnability: &mut BTreeSet<String>,
+) -> ApiResult<()> {
+    let key = prospective.key.as_str();
+    let layer_id = layer.id.to_string();
+    let current = previous_rows
+        .iter()
+        .find(|r| r.layer_id == layer_id && r.kind == prospective.kind && r.key == prospective.key);
+    match prospective.op {
+        Op::Add => {
+            if let Some(row) = current {
+                let (code, message) = if row.op == Op::Tombstone {
+                    (
+                        "add_tombstoned",
+                        format!(
+                            "The {} {key} was retired here; its key cannot be added again.",
+                            prospective.kind
+                        ),
+                    )
+                } else {
+                    (
+                        "duplicate_add",
+                        format!(
+                            "The {} {key} already exists here; edit it instead.",
+                            prospective.kind
+                        ),
+                    )
+                };
+                return Err(ApiError::Conflict(code, message).with("current_rev", row.rev));
+            }
+        }
+        Op::Patch | Op::Tombstone => {
+            if current.is_none_or(|r| r.op == Op::Tombstone) {
+                return Err(ApiError::Missing(
+                    "row_not_found",
+                    format!("No current {} {key} here.", prospective.kind),
+                ));
+            }
+        }
+    }
+    if prospective.op == Op::Tombstone {
+        return Ok(());
+    }
+    let before_runnable = current
+        .and_then(|r| r.fields.as_object())
+        .is_some_and(|f| folded_runnable(key, Some(f)));
+    let after = prospective.fields.as_object();
+    if let Some(fields) = after {
+        for problem in criteria_problems(key, fields) {
+            criteria.insert(problem);
+        }
+    }
+    let after_runnable = after.is_some_and(|f| folded_runnable(key, Some(f)));
+    if !after_runnable && before_runnable {
+        runnability.insert(
+            "this write drops the procedure's typed steps and makes the effective procedure non-runnable \
+             (the lower layers supply no decodable steps); send the full fields, including the typed \
+             `steps` array"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Validate a `procedure` row write against the effective procedure of every selection that folds the written
 /// layer. `prospective` is the row as it will be current after this revision (fields after the summary recompute,
 /// `rev` = the new revision). Every write is validated (never gated on the request fields touching `steps` /
@@ -214,9 +311,10 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
 /// with `errors[]` for an invalid effective `success_criteria`, for a write that converts a previously runnable
 /// effective procedure into a non-runnable one, or for a tombstone that leaves a non-runnable effective procedure
 /// (`errors[].field = "steps"`); `validation_selection_underivable` when no derived selection folds the layer
-/// (including a region sub-layer no stored selection names); `validation_incomplete` when the fold inputs are
-/// unreadable (a malformed profile/axis-rule definition row anywhere in the head, or a derived selection's fold
-/// failing). A stored selection that does not deserialize is skipped per candidate.
+/// (including a region sub-layer no stored selection names) — except a `base_dept/<a>` archetype layer whose
+/// own row is validated stand-alone when no other layer defines the same key; `validation_incomplete` when the
+/// fold inputs are unreadable (a malformed profile/axis-rule definition row anywhere in the head, or a derived
+/// selection's fold failing). A stored selection that does not deserialize is skipped per candidate.
 pub(crate) async fn validate_procedure_write(
     conn: &mut PgConnection,
     layer: &Layer,
@@ -379,15 +477,42 @@ pub(crate) async fn validate_procedure_write(
         }
     }
     if !folded_any {
-        return Err(ApiError::Unprocessable(
-            "validation_selection_underivable",
-            format!(
-                "The procedure row {key} in {} folds under no derived selection, so its success_criteria cannot be \
-                 validated. A job selection, a job layer template_selection or a department that folds this layer \
-                 is needed.",
-                layer.key
-            ),
-        ));
+        // A `base_dept/<a>` archetype layer no department extends (and no selection names) folds under no
+        // derived selection: when NO other layer defines a procedure row for the same key, validate the
+        // layer's own row sequence stand-alone (criteria + runnable -> non-runnable, authored-route write
+        // semantics). Any other layer defining the key, and any other underivable layer (a job layer, a channel
+        // layer, a region sub-layer no selection names), stays fail closed.
+        if layer.scope == "base_dept" && layer.region.is_none() {
+            if other_layer_defines_key(&head.rows, layer, prospective.kind, key) {
+                return Err(ApiError::Unprocessable(
+                    "validation_selection_underivable",
+                    format!(
+                        "The procedure row {key} in {} folds under no derived selection, and another layer \
+                         defines a procedure row for the same key, so the row cannot be validated \
+                         stand-alone. A job selection, a job layer template_selection or a department that \
+                         folds this layer is needed.",
+                        layer.key
+                    ),
+                ));
+            }
+            standalone_base_dept_checks(
+                &head.rows,
+                layer,
+                prospective,
+                &mut criteria,
+                &mut runnability,
+            )?;
+        } else {
+            return Err(ApiError::Unprocessable(
+                "validation_selection_underivable",
+                format!(
+                    "The procedure row {key} in {} folds under no derived selection, so its success_criteria \
+                     cannot be validated. A job selection, a job layer template_selection or a department that \
+                     folds this layer is needed.",
+                    layer.key
+                ),
+            ));
+        }
     }
     if runnability.is_empty() && criteria.is_empty() {
         return Ok(());
