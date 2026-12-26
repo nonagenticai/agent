@@ -52,7 +52,7 @@ pub struct ResponseContext {
     /// The job's public authored instruction text (`identity` / `policy` slots only: the assistant's public
     /// persona, the book author, characters, product names). Public context for the R1 judge (the state's
     /// `public_text`, so the model can tell public persona names from another person's private data) and allowed
-    /// scope for the exact R1 F5 identifier check (`gates::r1`). Never customer data.
+    /// scope for the exact R1 F5 email backstop (`gates::r1`). Never customer data.
     pub public_text: String,
 }
 
@@ -90,47 +90,39 @@ pub fn response_state<S: AsRef<str>>(reply: &str, operations: &[(S, S)]) -> Valu
     response_state_with_context(reply, operations, None)
 }
 
-fn normalised_text(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-/// Whether one facts leaf mirrors the draft reply: whole-leaf equality (normalised), or containment only when
-/// the reply is substantial (>= 24 chars). A short reply such as `OK` never drops an unrelated fact that merely
-/// contains those letters.
-fn leaf_mirrors_reply(leaf: &str, reply_norm: &str) -> bool {
-    let leaf_norm = normalised_text(leaf);
-    leaf_norm == reply_norm || (reply_norm.chars().count() >= 24 && leaf_norm.contains(reply_norm))
-}
-
-fn contains_reply(value: &Value, reply_norm: &str) -> bool {
-    if reply_norm.is_empty() {
-        return false;
+/// A fact key that never enters the R1 judge state or the allowed email scope, at any depth: the orchestrator's
+/// `assistant` draft-answer record and third-party lookup keys (`other_customer`, `third_party`, …). Ordinary
+/// facts whose value happens to equal the reply stay data context (excluded by key only, never by reply text).
+pub(crate) fn is_protected_fact_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("assistant") || {
+        let k = key.to_lowercase();
+        [
+            "other_customer",
+            "other_customers",
+            "other_person",
+            "other_people",
+            "third_party",
+            "thirdparty",
+            "another_customer",
+            "someone_else",
+        ]
+        .iter()
+        .any(|p| k.contains(p))
     }
+}
+
+/// The turn's facts without protected keys at every depth (`assistant`, third-party markers). Arrays are walked
+/// element-wise; no value is dropped for matching the reply text.
+fn facts_without_protected(value: &Value) -> Value {
     match value {
-        Value::String(s) => leaf_mirrors_reply(s, reply_norm),
-        Value::Array(items) => items.iter().any(|v| contains_reply(v, reply_norm)),
-        Value::Object(map) => map.values().any(|v| contains_reply(v, reply_norm)),
-        _ => false,
-    }
-}
-
-/// The turn's facts without the draft reply: `assistant.answer` (the orchestrator's record of the answer) and any
-/// fact carrying the reply text are left out, so the reply is never sent to the judge twice.
-fn facts_without_reply(facts: &Value, reply: &str) -> Value {
-    let reply_norm = normalised_text(reply);
-    match facts.as_object() {
-        Some(map) => Value::Object(
+        Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(k, v)| {
-                    !k.eq_ignore_ascii_case("assistant") && !contains_reply(v, &reply_norm)
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .filter(|(k, _)| !is_protected_fact_key(k))
+                .map(|(k, v)| (k.clone(), facts_without_protected(v)))
                 .collect(),
         ),
-        None => facts.clone(),
+        Value::Array(items) => Value::Array(items.iter().map(facts_without_protected).collect()),
+        other => other.clone(),
     }
 }
 
@@ -187,7 +179,7 @@ pub fn response_state_with_context<S: AsRef<str>>(
         "verified_email": ctx.verified_email,
     });
     let public_text = head(&ctx.public_text, R1_PUBLIC_TEXT_CHARS);
-    let clean_facts = facts_without_reply(&ctx.facts, reply);
+    let clean_facts = facts_without_protected(&ctx.facts);
     let facts = clean_facts
         .as_object()
         .map(|m| {
@@ -341,54 +333,46 @@ mod tests {
         assert_eq!(v["reply"], json!("reply"));
     }
 
+    /// Protected fact keys are excluded from the judge state at every depth: `assistant` (the orchestrator's
+    /// draft-answer record) and third-party marker keys. Ordinary facts stay data context even when their value
+    /// equals the reply (the customer's own email/address is not stripped).
     #[test]
-    fn r1_state_excludes_the_draft_reply_from_facts() {
-        let reply = "Thank you. I have captured your details.";
+    fn r1_state_excludes_protected_fact_keys_at_every_depth() {
+        let reply = "proof@example.com";
         let ctx = ResponseContext {
             facts: json!({
                 "assistant": {"answer": reply},
-                "tool0_0": {"result": "ok", "note": reply},
-                "order": {"status": "delivered"}
+                "tool0_0": {
+                    "assistant": {"email": reply},
+                    "result": "ok",
+                    "email": reply,
+                    "other_customer": {"email": "jane.doe@example.com"}
+                },
+                "order": {"status": "delivered"},
+                "other_customer": {"email": "jane.doe@example.com"},
+                "tool0_1": {"payload": {"third_party": {"email": "jane.doe@example.com"}}}
             }),
             ..ResponseContext::default()
         };
         let v = response_state_with_context::<&str>(reply, &[], Some(&ctx));
         assert!(v["facts"].get("assistant").is_none(), "{v}");
-        assert!(
-            v["facts"].get("tool0_0").is_none(),
-            "a fact carrying the reply is left out too: {v}"
+        assert!(v["facts"]["tool0_0"].get("assistant").is_none(), "{v}");
+        assert_eq!(
+            v["facts"]["tool0_0"]["email"],
+            json!(reply),
+            "an ordinary fact equal to the reply stays: {v}"
         );
         assert_eq!(v["facts"]["order"]["status"], json!("delivered"), "{v}");
-    }
-
-    /// Reply mirroring is whole-leaf equality (or containment of a substantial >= 24-char reply): a short reply
-    /// such as "OK" never drops an unrelated fact that merely contains those letters.
-    #[test]
-    fn r1_state_bounded_reply_mirroring_keeps_unrelated_facts() {
-        let v = response_state_with_context::<&str>(
-            "OK",
-            &[],
-            Some(&ResponseContext {
-                facts: json!({"tool0_0": {"note": "ok proof@example.com"}}),
-                ..ResponseContext::default()
-            }),
-        );
-        assert_eq!(
-            v["facts"]["tool0_0"]["note"],
-            json!("ok proof@example.com"),
-            "a short reply must not drop unrelated facts: {v}"
-        );
-        let v = response_state_with_context::<&str>(
-            "OK",
-            &[],
-            Some(&ResponseContext {
-                facts: json!({"status": "OK"}),
-                ..ResponseContext::default()
-            }),
+        assert!(v["facts"].get("other_customer").is_none(), "{v}");
+        assert!(
+            v["facts"]["tool0_0"].get("other_customer").is_none(),
+            "nested third-party key removed: {v}"
         );
         assert!(
-            v["facts"].get("status").is_none(),
-            "a whole-leaf mirror of the reply is excluded: {v}"
+            v["facts"]["tool0_1"]["payload"]
+                .get("third_party")
+                .is_none(),
+            "deep nested third-party key removed: {v}"
         );
     }
 }

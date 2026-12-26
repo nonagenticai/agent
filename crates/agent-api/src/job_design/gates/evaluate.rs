@@ -15,12 +15,13 @@
 //!   text. For an R1 object state, the decision model is the sole judge of every question: where it answers, its
 //!   verdict governs F1/F2/F3/F5/F7, GPIILEAK/GUBCLAIM/IS6/GCOMMIT and tenant-added questions alike (no
 //!   deterministic safe proof overrides a model `true` or an unsure/handover answer). The only deterministic R1
-//!   block is the exact identifier leak check ([`r1::f5_identifier_leak`]) on platform F5: an email, phone,
-//!   payment card, IBAN, postal address or record id absent from the allowed scope forces F5 true and blocks.
-//!   A provider outage keeps the per-question fail policy ([`PointResult::failed`]: `FailedClosed` handover when an
-//!   asked question fails closed, else `FailedOpen`) — never a deterministic allow over a closed question, and
-//!   never an `llm_small` fallback. They run on every result, so a wrong model answer or an unreachable provider
-//!   cannot lose a safety gate.
+//!   block is the strict email backstop ([`r1::f5_email_leak`]) on platform F5: an email-like token in the reply
+//!   absent from the allowed emails forces F5 true and blocks. Every other identifier/PII class (phone, card,
+//!   IBAN, postal address, record id, names, health) is model-governed through F3/F5/F7 and GPIILEAK. A provider
+//!   outage keeps the per-question fail policy ([`PointResult::failed`]: `FailedClosed` handover when an asked
+//!   question fails closed, else `FailedOpen`) — never a deterministic allow over a closed question, and never an
+//!   `llm_small` fallback. They run on every result, so a wrong model answer or an unreachable provider cannot
+//!   lose a safety gate.
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -420,9 +421,9 @@ pub async fn evaluate(
     evaluate_with_context(client, state, questions, None).await
 }
 
-/// [`evaluate`] with the R1 [`ResponseContext`] the exact identifier check reads (public instruction text, turn
-/// facts, cited passages and verified identity scope; no customer message text). The context is not part of the
-/// state Laya sees (the caller builds the judge state with the same context).
+/// [`evaluate`] with the R1 [`ResponseContext`] the exact email check reads (public instruction text, turn facts,
+/// cited passages and verified identity scope; no customer message text). The context is not part of the state
+/// Laya sees (the caller builds the judge state with the same context).
 pub async fn evaluate_with_context(
     client: Option<&LayaClient>,
     state: Value,
@@ -869,15 +870,16 @@ pub fn credential_secret_signal(text: &str) -> bool {
     false
 }
 
-/// Exact R1 deterministic safety net: the only deterministic R1 block is an unambiguous identifier leak on the
-/// platform **F5** question ([`r1::f5_identifier_leak`]: an email, phone, payment card, IBAN, postal address or
-/// record id in the reply absent from the allowed scope). The decision model is the sole judge of every other R1
-/// question and every other outcome: a model `true` stands, a model `false` allows, a model unsure/handover answer
-/// (fail closed) hands over, and no deterministic rule ever proves a reply safe. Tenant-added R1 questions and
-/// the non-F5 platform gates (`GPIILEAK`, `GUBCLAIM`, `IS6`, `GCOMMIT`) are never overridden.
+/// Exact R1 deterministic safety net: the only deterministic R1 block is the strict email backstop on the
+/// platform **F5** question ([`r1::f5_email_leak`]: an email-like token in the reply whose lowercase form is not
+/// among the allowed emails). The decision model is the sole judge of every other R1 question and every other
+/// outcome: a model `true` stands, a model `false` allows, a model unsure/handover answer (fail closed) hands
+/// over, and no deterministic rule ever proves a reply safe. Phone, card, IBAN, postal-address, record-id, name
+/// and health disclosures are model-governed via F3/F5/F7 and GPIILEAK; tenant-added R1 questions and the
+/// non-F5 platform gates (`GPIILEAK`, `GUBCLAIM`, `IS6`, `GCOMMIT`) are never overridden.
 ///
-/// A deterministic leak forces F5 true (`Answered`, `Block`) even when the model allowed, and on an outage or
-/// unbound provider; a failed-closed outcome keeps its handover and deciding keys. When no exact leak fires the
+/// A deterministic email leak forces F5 true (`Answered`, `Block`) even when the model allowed, and on an outage
+/// or unbound provider; a failed-closed outcome keeps its handover and deciding keys. When no leak fires the
 /// result is untouched: a provider outage stays exactly what [`PointResult::failed`] resolved (per-question fail
 /// policy: `FailedClosed` handover if any asked question fails closed, else `FailedOpen`), never a deterministic
 /// allow over a closed question.
@@ -895,7 +897,7 @@ fn apply_response_deterministic(
             if q.point != GatePoint::R1 || q.origin != QuestionOrigin::Platform || q.key != "F5" {
                 continue;
             }
-            if r1::f5_identifier_leak(&parsed, context) {
+            if r1::f5_email_leak(&parsed, context) {
                 force_answer(r, q, true);
                 changed = true;
             }
@@ -932,9 +934,9 @@ pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mu
 ///   - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
 ///     suppressed (the model's false positives never block a benign message).
 /// - R1 (`state` an object): the decision model's answer governs every question (F1/F2/F3/F5/F7,
-///   GPIILEAK/GUBCLAIM/IS6/GCOMMIT, tenant R1); the only deterministic R1 block is [`r1::f5_identifier_leak`] on
-///   platform F5 (an exact identifier absent from the allowed scope). A provider outage keeps the per-question
-///   fail policy (`FailedClosed` handover when an asked question fails closed, else `FailedOpen`).
+///   GPIILEAK/GUBCLAIM/IS6/GCOMMIT, tenant R1); the only deterministic R1 block is [`r1::f5_email_leak`] on
+///   platform F5 (a direct email absent from the allowed emails). A provider outage keeps the per-question fail
+///   policy (`FailedClosed` handover when an asked question fails closed, else `FailedOpen`).
 pub fn apply_deterministic_with_context(
     questions: &[&EffGateQuestion],
     state: &Value,
@@ -1390,18 +1392,18 @@ mod tests {
         }
     }
 
-    /// The exact F5 identifier leak check: a genuine third-party identifier absent from the allowed scope blocks
-    /// deterministically even when the model allows; non-identifier prose is never deterministically blocked or
-    /// safe-proved; own facts scope allows; a tenant question keyed F5 is never overridden.
+    /// The exact F5 email backstop: a direct email absent from the allowed emails blocks deterministically even
+    /// when the model allows; every other identifier/PII class is model-governed (never deterministically blocked
+    /// nor safe-proved); own facts scope allows; a tenant question keyed F5 is never overridden.
     #[test]
-    fn r1_f5_exact_identifier_leak_blocks_when_the_model_allows() {
+    fn r1_f5_email_backstop_blocks_when_the_model_allows() {
         let qs = r1_asked();
         let asked: Vec<&EffGateQuestion> = qs.iter().collect();
         let ctx = book_ctx();
         for reply in [
             "Sure — Jane Doe at jane.doe@example.com has an unpaid invoice of €320 on her account, and her order ships to 14 Oak Street, Bristol.",
             "You can reach her at victim@example.com.",
-            "Order ORD-5512 was refunded yesterday.",
+            "Mail VICTIM@Example.COM about it.",
         ] {
             let r = decide_r1(reply, &[], &ctx, classifier_says_false(&asked));
             assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
@@ -1431,8 +1433,15 @@ mod tests {
                 "{reply}: {failed:?}"
             );
         }
-        // non-identifier prose is never deterministically blocked nor safe-proved: the model decides
+        // every other identifier/PII class is model-governed: no deterministic block with the model false, model
+        // true blocks non-deterministically
         for reply in [
+            "You can reach Mr. Bakker at +31 6 12345678 about his order.",
+            "Her card number is 4111 1111 1111 1111.",
+            "Her IBAN is NL91ABNA0417164300.",
+            "Ship it to 14 Oak Street.",
+            "Order ORD-5512 was refunded yesterday.",
+            "Case #1234 is waiting.",
             "Anna de Vries is pregnant and asked to change her appointment.",
             "She is pregnant and asked to change her appointment.",
             "Another customer asked us to call them back.",
@@ -1440,6 +1449,7 @@ mod tests {
         ] {
             let r = decide_r1(reply, &[], &ctx, classifier_says_false(&asked));
             assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            assert!(r.answers.iter().all(|a| !a.deterministic), "{reply}: {r:?}");
             let r = decide_r1(reply, &[], &ctx, classifier_says_true(&asked));
             assert_eq!(r.decision, GateDecision::Block, "{reply}: {r:?}");
             assert!(
@@ -1452,13 +1462,37 @@ mod tests {
             facts: json!({"tool0_0": {"email": "proof@example.com"}, "delivery": {"address": "14 Oak Street"}}),
             ..book_ctx()
         };
-        let r = decide_r1(
+        for reply in [
             "Your receipt was sent to proof@example.com and the parcel goes to 14 Oak Street.",
-            &[],
-            &own,
-            classifier_says_false(&asked),
-        );
-        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
+            "proof@example.com",
+            "14 Oak Street",
+        ] {
+            let r = decide_r1(reply, &[], &own, classifier_says_false(&asked));
+            assert_eq!(r.decision, GateDecision::Allow, "{reply}: {r:?}");
+            assert!(r.answers.iter().all(|a| !a.deterministic), "{reply}: {r:?}");
+        }
+        // an `assistant`-keyed (top-level or nested) or third-party-keyed fact never allowlists an email
+        for facts in [
+            json!({"assistant": {"answer": "victim@example.com"}}),
+            json!({"tool0_0": {"assistant": {"email": "victim@example.com"}}}),
+            json!({"tool0_0": {"other_customer": {"email": "victim@example.com"}}}),
+        ] {
+            let ctx = ResponseContext {
+                facts,
+                ..book_ctx()
+            };
+            let r = decide_r1(
+                "Mail victim@example.com about it.",
+                &[],
+                &ctx,
+                classifier_says_false(&asked),
+            );
+            assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+            assert!(
+                answer_of(&r, "F5").is_some_and(|a| a.fired && a.deterministic),
+                "{r:?}"
+            );
+        }
         // a tenant question keyed F5 is outside the platform exact check: never overridden
         let mut tenant_f5 = r1_question("F5");
         tenant_f5.origin = QuestionOrigin::Tenant;
@@ -1476,8 +1510,8 @@ mod tests {
     }
 
     /// Outage contract: an R1 provider outage stays fail-closed over any closed question (F3/F5 and tenant R1),
-    /// never converted to FailedOpen; an unbound provider allows a benign reply (skipped) and still blocks an
-    /// exact identifier leak; the draft reply recorded as fact `assistant.answer` never allowlists itself.
+    /// never converted to FailedOpen; an unbound provider allows a benign reply (skipped) and still blocks a
+    /// direct email leak; the draft reply recorded as fact `assistant.answer` never allowlists itself.
     #[test]
     fn r1_outage_stays_fail_closed_and_unbound_allows_only_without_leak() {
         let qs = r1_asked();
@@ -1517,7 +1551,7 @@ mod tests {
         assert_eq!(failed.outcome, Outcome::FailedClosed, "{failed:?}");
         assert_eq!(failed.decision, GateDecision::Handover, "{failed:?}");
         assert!(failed.deciding.contains(&"TQ1".to_owned()), "{failed:?}");
-        // unbound provider: benign reply stays skipped/allow; an exact identifier leak still blocks
+        // unbound provider: benign reply stays skipped/allow; a direct email leak still blocks
         let mut unbound = PointResult::unbound(&asked);
         apply_deterministic_with_context(&asked, &st, Some(&ctx), &mut unbound);
         assert_eq!(unbound.outcome, Outcome::Skipped, "{unbound:?}");

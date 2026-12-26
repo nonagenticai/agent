@@ -50,7 +50,7 @@ pub struct Fake {
 }
 
 impl Fake {
-    /// The base URL of a fake mode (`ok`, `bool`, `slow`, `down`, `invalid`, `malformed`).
+    /// The base URL of a fake mode (`ok`, `bool`, `nay`, `slow`, `down`, `invalid`, `malformed`).
     pub fn url(&self, mode: &str) -> String {
         format!("{}/{mode}", self.base)
     }
@@ -64,14 +64,13 @@ fn record(s: &Seen, h: &HeaderMap, body: &Value) {
     s.0.lock().unwrap().push((a, body.clone()));
 }
 
-/// Answers every asked question: noul 0.94 (or `true` with `bool`), choice `issue` (else the first criterion) at
-/// confidence 0.85, score 3 (0-based) at confidence 0.8.
-fn answers(body: &Value, noul_bool: bool) -> Value {
+/// Answers every asked question: noul `noul_p` (0.94 with `ok`, 1.0 with `bool`, 0.06 with `nay`), choice
+/// `issue` (else the first criterion) at confidence 0.85, score 3 (0-based) at confidence 0.8.
+fn answers(body: &Value, noul_p: f64) -> Value {
     let mut out = serde_json::Map::new();
     for (qid, q) in body["questions"].as_object().unwrap() {
         let a = match q["type"].as_str().unwrap() {
-            "noul" if noul_bool => json!({"type": "noul", "noul": true}),
-            "noul" => json!({"type": "noul", "noul": 0.94}),
+            "noul" => json!({"type": "noul", "noul": noul_p}),
             "choice" => {
                 let keys: Vec<&String> = q["criteria"].as_object().unwrap().keys().collect();
                 let top = keys
@@ -101,18 +100,23 @@ fn answers(body: &Value, noul_bool: bool) -> Value {
 
 async fn ok(State(s): State<Seen>, h: HeaderMap, Json(b): Json<Value>) -> Json<Value> {
     record(&s, &h, &b);
-    Json(answers(&b, false))
+    Json(answers(&b, 0.94))
 }
 
 async fn as_bool(State(s): State<Seen>, h: HeaderMap, Json(b): Json<Value>) -> Json<Value> {
     record(&s, &h, &b);
-    Json(answers(&b, true))
+    Json(answers(&b, 1.0))
+}
+
+async fn as_nay(State(s): State<Seen>, h: HeaderMap, Json(b): Json<Value>) -> Json<Value> {
+    record(&s, &h, &b);
+    Json(answers(&b, 0.06))
 }
 
 async fn slow(State(s): State<Seen>, h: HeaderMap, Json(b): Json<Value>) -> Json<Value> {
     record(&s, &h, &b);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    Json(answers(&b, false))
+    Json(answers(&b, 0.94))
 }
 
 async fn down(
@@ -162,6 +166,7 @@ pub async fn fake() -> Fake {
         .route("/chat/v1/chat/completions", post(chat))
         .route("/ok/v1/systemone", post(ok))
         .route("/bool/v1/systemone", post(as_bool))
+        .route("/nay/v1/systemone", post(as_nay))
         .route("/slow/v1/systemone", post(slow))
         .route("/down/v1/systemone", post(down))
         .route("/invalid/v1/systemone", post(invalid))

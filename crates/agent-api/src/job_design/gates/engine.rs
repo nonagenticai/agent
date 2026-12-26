@@ -162,7 +162,7 @@ pub struct EvalInput<'a> {
     /// The point's state (`gates::state`): customer data, never logged or stored.
     pub state: Value,
     /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the exact R1
-    /// identifier check reads (`gates::r1`); no customer message text. The judge state is `state` (built with the
+    /// email backstop reads (`gates::r1`); no customer message text. The judge state is `state` (built with the
     /// same context by the caller; not this field).
     pub response_context: Option<&'a ResponseContext>,
     pub usage: UsageBy<'a>,
@@ -417,7 +417,7 @@ pub struct LogEntry<'a> {
 }
 
 /// `gate_evaluation.outcome` of a run: `pass` (answered, nothing fired), `fired`, `failed_open`, `failed_closed`,
-/// `skipped` (no provider bound). A deterministic R1 fire (the exact F5 identifier leak) is an answered fire too.
+/// `skipped` (no provider bound). A deterministic R1 fire (the exact F5 email leak) is an answered fire too.
 pub fn outcome_text(r: &PointResult) -> &'static str {
     match r.outcome {
         Outcome::Answered if r.answers.iter().any(|a| a.fired) => "fired",

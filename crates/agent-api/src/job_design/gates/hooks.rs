@@ -66,7 +66,7 @@ struct Point<'a> {
     tool: Option<ToolAsk<'a>>,
     state: Value,
     /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the exact R1
-    /// identifier check reads (no customer message text).
+    /// email backstop reads (no customer message text).
     context: Option<&'a ResponseContext>,
     conversation_id: &'a str,
     case_id: Option<&'a str>,

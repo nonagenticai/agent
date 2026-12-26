@@ -352,8 +352,8 @@ async fn evaluate_gates(
         .filter(|t| !t.is_empty());
     // R1: the same context the runtime's reply gate passes — the chosen design's public `identity` / `policy`
     // instruction text as `public_text` (the playground has no conversation, case facts or cited passages, so the
-    // verified scope is empty). The judge state is built with it, and the exact F5 identifier check allows the
-    // design's own public identifiers (e.g. a policy support email).
+    // verified scope is empty). The judge state is built with it, and the exact F5 email backstop allows the
+    // design's own public email (e.g. a policy support address).
     let response_context = match input.point {
         GateRunPoint::Response => {
             let mut tx = j.begin(&st.db).await?;
