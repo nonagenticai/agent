@@ -722,7 +722,8 @@ async fn media_discovery_registers_lists_and_probes() {
             .unwrap();
     assert_eq!(outbox, 0, "media_discovery has slot_sync null");
 
-    // Listed in catalogue order: 18 keys, media_discovery between docling and strata_rag.
+    // Listed in catalogue order: 19 keys (gate_judge in the LLM group after llm_large); media_discovery sits
+    // between docling and strata_rag.
     let (s, list) = common::send(&e.app, common::get("/api/services", Some(&admin))).await;
     assert_eq!(s, StatusCode::OK, "{list}");
     let items = list["services"].as_array().expect("services");

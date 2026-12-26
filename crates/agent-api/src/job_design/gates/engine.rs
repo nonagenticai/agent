@@ -423,6 +423,25 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     finish_evaluate(st, input, sel, asked, result, calls, primary_bound).await
 }
 
+/// Label a judge failure's `skipped` entries as the gate judge (not the decision model / Laya).
+fn relabel_judge_skipped(r: &mut PointResult) {
+    let Some(code) = r.error else {
+        return;
+    };
+    let reason = format!("gate judge unavailable ({code})");
+    for s in &mut r.skipped {
+        s.reason = reason.clone();
+    }
+}
+
+/// The failed result of the judge part (fail policy from the asked judge questions, `skipped` labelled gate
+/// judge).
+fn judge_failed(questions: &[&EffGateQuestion], e: &LayaError) -> PointResult {
+    let mut r = PointResult::failed(questions, e);
+    relabel_judge_skipped(&mut r);
+    r
+}
+
 /// The R1 split run: platform F3/F5/F7 on `gate_judge` and every other R1 question on `decision_model`. The
 /// `gate_judge` provider is already resolved; `decision_model` is resolved in its own short transaction when the
 /// model subset is non-empty. Both calls run concurrently (`tokio::join!`), their results merge in design order
@@ -453,11 +472,15 @@ async fn evaluate_r1_split(
         match judge {
             JudgeBound::Usable(b) => {
                 let b = *b;
-                let r = evaluate::evaluate_r1_judge(Some(&b.client), judge_state, &judge_qs).await;
+                let mut r =
+                    evaluate::evaluate_r1_judge(Some(&b.client), judge_state, &judge_qs).await;
+                if matches!(r.outcome, Outcome::FailedClosed | Outcome::FailedOpen) {
+                    relabel_judge_skipped(&mut r);
+                }
                 let call = CallUse::of(b, &r);
                 (r, Some(call))
             }
-            JudgeBound::Failed(e) => (PointResult::failed(&judge_qs, &e), None),
+            JudgeBound::Failed(e) => (judge_failed(&judge_qs, &e), None),
             JudgeBound::Missing => unreachable!("a missing gate_judge is handled before the split"),
         }
     };

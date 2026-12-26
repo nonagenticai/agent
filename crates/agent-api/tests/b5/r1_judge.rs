@@ -533,6 +533,27 @@ async fn r1_judge_503_fails_closed_handover_with_f3_f5_deciding() {
         "the model part's answers are merged: {:?}",
         run.result
     );
+    let judge_skip = run
+        .result
+        .skipped
+        .iter()
+        .find(|s| s.gate == "F3")
+        .expect("F3 skipped entry for the failed judge part");
+    assert!(
+        judge_skip
+            .reason
+            .starts_with("gate judge unavailable (status)"),
+        "a judge failure is labelled gate judge, not Laya: {:?}",
+        judge_skip
+    );
+    assert!(
+        run.result
+            .skipped
+            .iter()
+            .all(|s| !s.reason.starts_with("Laya unavailable")),
+        "no judge-part skip is labelled Laya: {:?}",
+        run.result.skipped
+    );
 
     let rows: Vec<(String, String, String)> =
         sqlx::query_as("SELECT use, model, funding FROM usage_event WHERE job_id = $1 ORDER BY id")
@@ -836,6 +857,46 @@ async fn r1_tenant_origin_f3_stays_on_decision_model() {
     assert_eq!(asked_keys(&laya_calls[0]), ["F3"]);
 }
 
+/// @verify=W1JUDGE-ENG-10: with only F3+F5 enabled the judge is asked just those keys, the prompt and
+/// json_schema require only the asked subset, the subset reply decodes and decides, and no decision_model call
+/// is made.
+#[tokio::test]
+async fn r1_subset_judge_questions_use_subset_schema_and_decode() {
+    let reply = "I have cancelled your order.";
+    let by_reply = HashMap::from([(reply.to_owned(), json!({"F3": true, "F5": false}))]);
+    let (e, tenant, job, judge_base, judge_seen, judge_violations, laya_seen) =
+        setup(200, 0, by_reply, 200).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let qs = [v2_question("F3"), v2_question("F5")];
+    let state = state::response_state_with_context::<&str>(reply, &[], None);
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::R1, state, None).await;
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+    assert_eq!(run.result.decision, GateDecision::Block, "{:?}", run.result);
+    assert_eq!(run.result.deciding, ["F3"], "{:?}", run.result);
+    let judge_calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(judge_calls.len(), 1);
+    let body = &judge_calls[0];
+    let schema = &body["response_format"]["json_schema"]["schema"];
+    let answers = &schema["properties"]["answers"];
+    assert_eq!(answers["required"], json!(["F3", "F5"]), "{schema}");
+    let props = answers["properties"].as_object().expect("properties");
+    assert_eq!(props.len(), 2, "{schema}");
+    assert!(props.contains_key("F3") && props.contains_key("F5"));
+    assert!(!props.contains_key("F7"), "{schema}");
+    assert_eq!(judge_asked_keys(body), ["F3", "F5"]);
+    let system = body["messages"][0]["content"].as_str().expect("system");
+    assert!(
+        !system.contains("F7"),
+        "the subset prompt does not name F7: {system}"
+    );
+    assert!(judge_violations.lock().unwrap().is_empty());
+    assert_eq!(
+        laya_seen.lock().unwrap().len(),
+        0,
+        "no decision_model call when only F3/F5 are asked"
+    );
+}
+
 // ---- provider resolution ----------------------------------------------------------------------------------------
 
 /// @verify=W1JUDGE-SVC-2: the canonical `gate_judge` service resolves BYO from its own row, rewrites an estate
@@ -844,13 +905,18 @@ async fn r1_tenant_origin_f3_stays_on_decision_model() {
 /// service (no llm_small, no platform default).
 #[tokio::test]
 async fn gate_judge_service_resolves_estate_router_with_identity_and_no_fallback() {
-    const INTERNAL_ROUTER: &str = "http://router.router.svc.cluster.local:8150/api";
+    // A reserved `.test` host pinned for this process: config validation admits it via
+    // `allow_test_internal_host` (as tests/services.rs does), so no real in-cluster hostname is referenced.
+    let internal_host = format!("router-{}.test", Uuid::new_v4().simple());
+    llm::allow_test_internal_host(&internal_host, "127.0.0.1".parse().expect("loopback ip"));
+    let internal_router = format!("http://{internal_host}:8150/api");
+    let internal_for_env = internal_router.clone();
     const SERVICE_ACTOR: &str = "0195f48b-d000-7000-8000-0000000000aa";
-    let e = common::env_with(|vars| {
+    let e = common::env_with(move |vars| {
         common::services::with_keys(vars);
         vars.insert(
             "INTERNAL_INFERENCE_ROUTER_URL".to_string(),
-            INTERNAL_ROUTER.to_string(),
+            internal_for_env,
         );
         vars.insert("SERVICE_ACTOR_ID".to_string(), SERVICE_ACTOR.to_string());
     })
@@ -886,7 +952,7 @@ async fn gate_judge_service_resolves_estate_router_with_identity_and_no_fallback
     tx.commit().await.unwrap();
     assert_eq!(r.service, "gate_judge");
     assert_eq!(r.kind, Kind::Openai);
-    assert_eq!(r.base_url, INTERNAL_ROUTER);
+    assert_eq!(r.base_url, internal_router);
     assert!(r.internal_endpoint);
     assert_eq!(r.model, "local-llm");
     assert_eq!(r.effective_tenant, Some(tenant));
