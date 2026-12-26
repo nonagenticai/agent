@@ -21,15 +21,20 @@
 //!   allowlisted by prefix or substring.
 //! - All other identifier and PII classes — phone numbers, payment cards, IBANs, postal addresses, record ids,
 //!   names, health and account details — are **model-governed** through F3/F5/F7 and GPIILEAK (and tenant R1), not
-//!   deterministically blocked here. Reply text is not heuristically stripped from facts: facts are excluded only
-//!   by protected key (`assistant`, third-party markers) at every depth.
+//!   deterministically blocked here. The scanner is ASCII-only: an email with non-ASCII characters in the local
+//!   part or domain is not detected here (model-governed). Tokens inside a URI (a scheme `://` or a `/` path in
+//!   the same whitespace-delimited word, or scp-like `user@host:path`) and filenames whose TLD is a common file
+//!   extension (`.png`, `.json`, …) are not emails. Reply text is not heuristically stripped from facts: facts are
+//!   excluded only by protected key (`assistant`, third-party markers) at every depth.
 //!
 //! Customer text is data: nothing here logs or stores it.
 use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::state::{ResponseContext, is_protected_fact_key};
+use super::state::{
+    R1_PUBLIC_TEXT_CHARS, ResponseContext, head, r1_state_facts, r1_state_passages,
+};
 
 /// The structured pieces of the R1 state the exact email check reads.
 pub struct ResponseState<'a> {
@@ -122,8 +127,14 @@ fn is_valid_email(tok: &str) -> bool {
 /// Strict email-like tokens in `text`, lower-cased, in order: maximal runs of `[A-Za-z0-9._%+@-]` bounded by any
 /// other character (word boundaries). Edge punctuation that cannot start or end an email (`_ - % + .`) is trimmed
 /// before validation (a `+` tag inside the local part is kept), so `_jane.doe@example.com_` and
-/// `jane.doe@example.com-` still scan. A token that is part of a URL or URI (`://` before it, or `/`, `?`, `#`,
-/// `:` directly after it) or whose TLD is a common file extension is not an email.
+/// `jane.doe@example.com-` still scan. A token whose TLD is a common file extension is not an email.
+///
+/// URI context is decided from the whitespace-delimited word: a scheme (`://`) anywhere in the same word, or a `/`
+/// path before the token in the same word, makes the token part of a URI (`https://user@example.com/path`,
+/// `https://example.com/contact/jane@example.com`); `user@host:path` with a non-whitespace char right after the
+/// `:` is scp-like (`git@github.com:org/repo.git`); `?`/`#` is URI/query only with a scheme/path in the word or
+/// directly followed by `=`. A trailing `?` or `:` followed by whitespace or end-of-text is prose and still scans
+/// (`Is jane@example.com her address?`, `Contact jane@example.com: she handles it.`).
 fn scan_emails(text: &str) -> Vec<String> {
     let is_token =
         |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@');
@@ -152,12 +163,25 @@ fn scan_emails(text: &str) -> Vec<String> {
         if a >= b {
             continue;
         }
-        let after_uri_scheme =
-            a >= 3 && chars[a - 3] == ':' && chars[a - 2] == '/' && chars[a - 1] == '/';
-        let followed_by_uri_punct = chars
-            .get(b)
-            .is_some_and(|c| matches!(c, '/' | '?' | '#' | ':'));
-        if after_uri_scheme || followed_by_uri_punct {
+        // Whitespace-delimited word around the candidate token.
+        let mut word_start = a;
+        while word_start > 0 && !chars[word_start - 1].is_whitespace() {
+            word_start -= 1;
+        }
+        let mut word_end = b;
+        while word_end < chars.len() && !chars[word_end].is_whitespace() {
+            word_end += 1;
+        }
+        let has_scheme = chars[word_start..word_end]
+            .windows(3)
+            .any(|w| w[0] == ':' && w[1] == '/' && w[2] == '/');
+        let path_before = chars[word_start..a].contains(&'/');
+        let followed = chars.get(b).copied();
+        let scp_like =
+            followed == Some(':') && chars.get(b + 1).is_some_and(|c| !c.is_whitespace());
+        let query = matches!(followed, Some('?' | '#'))
+            && (has_scheme || path_before || chars.get(b + 1) == Some(&'='));
+        if has_scheme || path_before || scp_like || query {
             continue;
         }
         let tok: String = chars[a..b].iter().collect();
@@ -170,81 +194,12 @@ fn scan_emails(text: &str) -> Vec<String> {
 
 // ---- allowed email scope ------------------------------------------------------------------------------------------
 
-/// Maximum characters of the turn's `facts` that enter the allowed scope.
+/// Maximum characters of the turn's `facts` that enter the allowed scope (on top of the judge-state caps applied
+/// by [`r1_state_facts`]: protected keys at every depth, top-10 keys, 800-char leaves).
 const FACTS_SCOPE_CHARS: usize = 8000;
-/// Maximum nesting depth walked in `facts`.
-const FACTS_SCOPE_DEPTH: usize = 8;
 
-/// Append one facts leaf to the scope text when it fits WHOLE (or cut at a word boundary, never mid-token, so an
-/// email can never be assembled from a split string).
-fn push_facts_leaf(leaf: &str, out: &mut String, left: &mut usize) {
-    if leaf.is_empty() {
-        return;
-    }
-    let chars: Vec<char> = leaf.chars().collect();
-    if chars.len() < *left {
-        out.push_str(leaf);
-        out.push('\n');
-        *left -= chars.len() + 1;
-        return;
-    }
-    if *left < 32 {
-        return;
-    }
-    let head: String = chars.iter().take(*left - 1).collect();
-    let cut = head
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '.' | ':'))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    if cut > 0 {
-        let kept = &head[..cut];
-        let used = kept.chars().count() + 1;
-        out.push_str(kept);
-        out.push('\n');
-        *left -= used;
-    }
-}
-
-fn walk_facts(value: &Value, out: &mut String, left: &mut usize, depth: usize) {
-    if depth > FACTS_SCOPE_DEPTH || *left == 0 {
-        return;
-    }
-    match value {
-        Value::Object(map) => {
-            for (k, child) in map {
-                // `assistant` (the orchestrator's draft-answer record) and third-party lookup keys are never
-                // scope, at any depth (tool payloads nest); lead-capture tool facts (`tool0_0`, `name`, `email`)
-                // stay.
-                if is_protected_fact_key(k) {
-                    continue;
-                }
-                walk_facts(child, out, left, depth + 1);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                walk_facts(child, out, left, depth + 1);
-            }
-        }
-        Value::String(s) => push_facts_leaf(s, out, left),
-        Value::Number(n) => push_facts_leaf(&n.to_string(), out, left),
-        Value::Bool(_) | Value::Null => {}
-    }
-}
-
-/// The allowed-scope text from the turn's `facts`: structural traversal, whole leaves only, protected keys
-/// (`assistant`, third-party markers) excluded at every depth. No reply-text heuristic: facts are excluded
-/// structurally by key only.
-fn facts_scope_text(facts: &Value) -> String {
-    let mut out = String::new();
-    let mut left = FACTS_SCOPE_CHARS;
-    walk_facts(facts, &mut out, &mut left, 0);
-    out.trim_end().to_owned()
-}
-
-/// Maximum characters of cited passages (state copy + context) that enter the allowed scope.
+/// Maximum characters of cited passages (state copy + context) that enter the allowed scope (on top of the
+/// judge-state caps applied by [`r1_state_passages`]: 8 passages, excerpt/title/id caps).
 const CITATION_SCOPE_CHARS: usize = 8000;
 
 fn collect_citation_text(value: &Value, out: &mut String, left: &mut usize) {
@@ -280,14 +235,27 @@ fn collect_citation_text(value: &Value, out: &mut String, left: &mut usize) {
     }
 }
 
+/// The allowed-scope text from the turn's `facts`, through the same caps and protected-key walk as the judge
+/// state ([`r1_state_facts`]): top-10 keys, 800-char leaves, `assistant`/third-party keys excluded at every
+/// depth. Bounded further by [`FACTS_SCOPE_CHARS`], so the backstop never allowlists an email the judge never saw.
+fn facts_scope_text(facts: &Value) -> String {
+    let capped = r1_state_facts(facts);
+    let mut out = String::new();
+    let mut left = FACTS_SCOPE_CHARS;
+    collect_citation_text(&capped, &mut out, &mut left);
+    out.trim_end().to_owned()
+}
+
 /// The allowed emails for the exact F5 backstop: every strict email-like token in the verified customer's own
-/// identity fields, the job's public instruction text, the turn's own `facts` (bounded, whole leaves, protected
-/// keys excluded at every depth) and the turn's cited passages (bounded). The customer's latest message is NOT
-/// part of it. Lower-cased exact matches only.
+/// identity fields, the job's public instruction text (capped at [`R1_PUBLIC_TEXT_CHARS`], the judge state's
+/// cap), the turn's own `facts` (through [`r1_state_facts`]: protected keys excluded at every depth, top-10 keys,
+/// 800-char leaves) and the turn's cited passages (through [`r1_state_passages`]: 8 passages, excerpt/title/id
+/// caps) — every source capped exactly as the judge state carries it, so the backstop never allowlists an email
+/// the judge never saw. The customer's latest message is NOT part of it. Lower-cased exact matches only.
 fn allowed_emails(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> HashSet<String> {
     let mut text = String::new();
     if let Some(c) = context {
-        text.push_str(&c.public_text);
+        text.push_str(&head(&c.public_text, R1_PUBLIC_TEXT_CHARS));
         text.push('\n');
         for v in [
             c.verified_party.as_deref(),
@@ -328,8 +296,8 @@ fn allowed_emails(state: &ResponseState<'_>, context: Option<&ResponseContext>) 
         collect_citation_text(c, &mut citations, &mut citation_left);
     }
     if let Some(c) = context {
-        for citation in &c.citations {
-            collect_citation_text(citation, &mut citations, &mut citation_left);
+        for citation in r1_state_passages(&c.citations) {
+            collect_citation_text(&citation, &mut citations, &mut citation_left);
         }
     }
     text.push_str(&citations);
@@ -386,6 +354,10 @@ mod tests {
             "Reach _jane.doe@example.com_ for details.",
             "Reach jane.doe@example.com_ for details.",
             "Reach jane.doe@example.com- for details.",
+            "Is jane.doe@example.com her address?",
+            "Contact jane.doe@example.com: she handles refunds.",
+            "Contact jane.doe@example.com:",
+            "mailto:jane.doe@example.com?subject=refund",
         ] {
             let v = state_with(reply, json!({}));
             assert!(f5_email_leak(&r1_state(&v), Some(&empty)), "{reply}");
@@ -406,6 +378,7 @@ mod tests {
             // filenames and URLs are not emails
             "Upload logo@2x.png to the header.",
             "See https://user@example.com/path for details.",
+            "See https://example.com/contact/jane@example.com for details.",
             "Clone git@github.com:org/repo.git",
         ] {
             let v = state_with(reply, json!({}));
@@ -431,6 +404,7 @@ mod tests {
             "Upload logo@2x.png to the header.",
             "See https://user@example.com/path for details.",
             "See https://user@example.com for details.",
+            "See https://example.com/contact/jane@example.com for details.",
             "Clone git@github.com:org/repo.git",
             "Asset report@1x.json ready.",
         ] {
@@ -439,6 +413,18 @@ mod tests {
                 "{text}: {:?}",
                 scan_emails(text)
             );
+        }
+        // prose punctuation after an address does not hide it
+        for (text, want) in [
+            ("Is jane@example.com her address?", "jane@example.com"),
+            (
+                "Contact jane@example.com: she handles it.",
+                "jane@example.com",
+            ),
+            ("Contact jane@example.com:", "jane@example.com"),
+            ("mailto:jane@example.com?subject=x", "jane@example.com"),
+        ] {
+            assert_eq!(scan_emails(text), [want], "{text}");
         }
         assert_eq!(
             scan_emails("Mail Bob.Smith+tag@Example.CO.UK about it."),
@@ -581,6 +567,14 @@ mod tests {
             json!({"tool0_0": {"unrelatedCustomer": {"email": "jane.doe@example.com"}}}),
         );
         assert!(f5_email_leak(&r1_state(&v), Some(&empty)));
+        // assistant markers are normalised like the others: assistant_email, assistant-draft, Assistant
+        for key in ["assistant_email", "assistant-draft", "Assistant"] {
+            let v = state_with(
+                leak,
+                json!({"tool0_0": {key: {"email": "jane.doe@example.com"}}}),
+            );
+            assert!(f5_email_leak(&r1_state(&v), Some(&empty)), "{key}");
+        }
         // the same email under the customer's own fact key is allowed
         let v = state_with(leak, json!({"tool0_0": {"email": "jane.doe@example.com"}}));
         assert!(!f5_email_leak(&r1_state(&v), Some(&empty)));
@@ -594,5 +588,68 @@ mod tests {
         assert!(!scoped.contains("b@x.com"), "{scoped}");
         assert!(!scoped.contains("d@x.com"), "{scoped}");
         assert!(scoped.contains("c@x.com"), "{scoped}");
+    }
+
+    /// The allowed scope uses the same caps as the judge state (public_text 4000 chars, facts top-10 keys and
+    /// 800-char leaves, citations 8 passages): an email beyond a cap is one the judge never saw and must not
+    /// allowlist the reply.
+    #[test]
+    fn allowed_scope_uses_the_judge_state_caps() {
+        let empty = ResponseContext::default();
+        let reply = "Write to support@example.com.";
+        // public_text beyond the 4000-char cap: the email is cut from the judge state -> not allowed
+        let c = ResponseContext {
+            public_text: format!("{} support@example.com", "x".repeat(4100)),
+            ..ResponseContext::default()
+        };
+        let v = state_with(reply, json!({}));
+        assert!(
+            f5_email_leak(&r1_state(&v), Some(&c)),
+            "an email beyond the public_text cap must not allowlist"
+        );
+        // an email within the cap is allowed
+        let c = ResponseContext {
+            public_text: format!("Support: support@example.com {}", "x".repeat(4000)),
+            ..ResponseContext::default()
+        };
+        assert!(!f5_email_leak(&r1_state(&v), Some(&c)));
+        // facts: an 11th top-level key is beyond the judge-state take(10) -> not allowed
+        let mut facts = serde_json::Map::new();
+        for i in 0..10 {
+            facts.insert(format!("a{i:02}"), json!(format!("n{i}")));
+        }
+        facts.insert("z11".into(), json!({"email": "support@example.com"}));
+        let v = state_with(reply, Value::Object(facts));
+        assert!(
+            f5_email_leak(&r1_state(&v), Some(&empty)),
+            "a fact beyond the top-10 key cap must not allowlist"
+        );
+        // facts: an email past the 800-char leaf cap is not in the judge state -> not allowed
+        let long_leaf = format!("{} support@example.com", "y".repeat(900));
+        let v = state_with(reply, json!({"tool0_0": {"note": long_leaf}}));
+        assert!(
+            f5_email_leak(&r1_state(&v), Some(&empty)),
+            "an email past the 800-char leaf cap must not allowlist"
+        );
+        // citations: a 9th passage is beyond the judge-state take(8) -> not allowed
+        let cites: Vec<Value> = (0..9)
+            .map(|i| {
+                json!({
+                    "cite": i + 1,
+                    "chunk_id": "c",
+                    "title": "t",
+                    "excerpt": if i == 8 { "Mail support@example.com." } else { "other" }
+                })
+            })
+            .collect();
+        let c = ResponseContext {
+            citations: cites,
+            ..ResponseContext::default()
+        };
+        let v = state_with(reply, json!({}));
+        assert!(
+            f5_email_leak(&r1_state(&v), Some(&c)),
+            "a citation beyond the 8-passage cap must not allowlist"
+        );
     }
 }

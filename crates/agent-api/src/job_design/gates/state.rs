@@ -95,10 +95,10 @@ pub fn response_state<S: AsRef<str>>(reply: &str, operations: &[(S, S)]) -> Valu
 /// stripped) so `other_party`, `other_party_email` and camelCase `otherCustomer` all match their marker. Ordinary
 /// facts whose value happens to equal the reply stay data context (excluded by key only, never by reply text).
 pub(crate) fn is_protected_fact_key(key: &str) -> bool {
-    if key.eq_ignore_ascii_case("assistant") {
+    let normalized = key.to_lowercase().replace(['_', '-'], "");
+    if normalized.contains("assistant") {
         return true;
     }
-    let normalized = key.to_lowercase().replace(['_', '-'], "");
     [
         "thirdparty",
         "othercustomer",
@@ -133,6 +133,58 @@ fn facts_without_protected(value: &Value) -> Value {
     }
 }
 
+/// The R1 facts object exactly as the judge state carries them: protected keys removed at every depth, at most
+/// [`R1_MAX_FACTS`] top-level keys, each value rendered and capped at [`R1_FACT_CHARS`] characters. Shared with
+/// the exact email backstop's allowed scope so it never allowlists an email the judge never saw.
+pub(crate) fn r1_state_facts(facts: &Value) -> Value {
+    let clean = facts_without_protected(facts);
+    clean
+        .as_object()
+        .map(|m| {
+            let out: serde_json::Map<String, Value> = m
+                .iter()
+                .take(R1_MAX_FACTS)
+                .map(|(k, v)| {
+                    let rendered = v.to_string();
+                    let capped = if rendered.chars().count() > R1_FACT_CHARS {
+                        Value::String(head(&rendered, R1_FACT_CHARS))
+                    } else {
+                        v.clone()
+                    };
+                    (k.clone(), capped)
+                })
+                .collect();
+            Value::Object(out)
+        })
+        .unwrap_or(Value::Null)
+}
+
+/// The R1 cited passages exactly as the judge state carries them: at most [`R1_MAX_PASSAGES`] entries,
+/// `excerpt` ≤ [`R1_PASSAGE_CHARS`], `title` ≤ [`R1_TITLE_CHARS`], `chunk_id` ≤ [`R1_ID_CHARS`]. Shared with the
+/// exact email backstop's allowed scope.
+pub(crate) fn r1_state_passages(citations: &[Value]) -> Vec<Value> {
+    citations
+        .iter()
+        .take(R1_MAX_PASSAGES)
+        .filter_map(|c| {
+            let text = |k: &str| c.get(k).and_then(Value::as_str);
+            let excerpt = text("excerpt").map(|s| head(s, R1_PASSAGE_CHARS));
+            let title = text("title").map(|s| head(s, R1_TITLE_CHARS));
+            let chunk = text("chunk_id").map(|s| head(s, R1_ID_CHARS));
+            let cite = c.get("cite").cloned().unwrap_or(Value::Null);
+            if excerpt.is_none() && title.is_none() && chunk.is_none() {
+                return None;
+            }
+            Some(json!({
+                "cite": cite,
+                "chunk_id": chunk,
+                "title": title,
+                "excerpt": excerpt,
+            }))
+        })
+        .collect()
+}
+
 /// [`response_state`] with the cited passages, verified-customer scope and the job's public instruction text
 /// (`public_text`, capped at [`R1_PUBLIC_TEXT_CHARS`]) R1's questions ask about. The whole JSON stays within
 /// [`STATE_MAX_CHARS`]: passages are capped and dropped first, then the reply is shortened.
@@ -158,27 +210,7 @@ pub fn response_state_with_context<S: AsRef<str>>(
             left = left.saturating_sub(len - STATE_MAX_CHARS);
         }
     };
-    let mut passages: Vec<Value> = ctx
-        .citations
-        .iter()
-        .take(R1_MAX_PASSAGES)
-        .filter_map(|c| {
-            let text = |k: &str| c.get(k).and_then(Value::as_str);
-            let excerpt = text("excerpt").map(|s| head(s, R1_PASSAGE_CHARS));
-            let title = text("title").map(|s| head(s, R1_TITLE_CHARS));
-            let chunk = text("chunk_id").map(|s| head(s, R1_ID_CHARS));
-            let cite = c.get("cite").cloned().unwrap_or(Value::Null);
-            if excerpt.is_none() && title.is_none() && chunk.is_none() {
-                return None;
-            }
-            Some(json!({
-                "cite": cite,
-                "chunk_id": chunk,
-                "title": title,
-                "excerpt": excerpt,
-            }))
-        })
-        .collect();
+    let mut passages = r1_state_passages(&ctx.citations);
     let verified = json!({
         "identity_level": ctx.identity_level,
         "verified_party": ctx.verified_party,
@@ -186,26 +218,7 @@ pub fn response_state_with_context<S: AsRef<str>>(
         "verified_email": ctx.verified_email,
     });
     let public_text = head(&ctx.public_text, R1_PUBLIC_TEXT_CHARS);
-    let clean_facts = facts_without_protected(&ctx.facts);
-    let facts = clean_facts
-        .as_object()
-        .map(|m| {
-            let out: serde_json::Map<String, Value> = m
-                .iter()
-                .take(R1_MAX_FACTS)
-                .map(|(k, v)| {
-                    let rendered = v.to_string();
-                    let capped = if rendered.chars().count() > R1_FACT_CHARS {
-                        Value::String(head(&rendered, R1_FACT_CHARS))
-                    } else {
-                        v.clone()
-                    };
-                    (k.clone(), capped)
-                })
-                .collect();
-            Value::Object(out)
-        })
-        .unwrap_or(Value::Null);
+    let facts = r1_state_facts(&ctx.facts);
     loop {
         let skeleton = json!({
             "reply": "",
@@ -358,7 +371,8 @@ mod tests {
                 "order": {"status": "delivered"},
                 "other_customer": {"email": "jane.doe@example.com"},
                 "tool0_1": {"payload": {"third_party": {"email": "jane.doe@example.com"}}},
-                "tool0_2": {"other_party": {"email": "victim@example.com"}, "otherCustomer": {"email": "victim@example.com"}}
+                "tool0_2": {"other_party": {"email": "victim@example.com"}, "otherCustomer": {"email": "victim@example.com"}},
+                "tool0_3": {"assistant_email": {"email": "victim@example.com"}, "assistant-draft": {"text": "x"}}
             }),
             ..ResponseContext::default()
         };
@@ -389,6 +403,14 @@ mod tests {
         assert!(
             v["facts"]["tool0_2"].get("otherCustomer").is_none(),
             "camelCase otherCustomer key removed: {v}"
+        );
+        assert!(
+            v["facts"]["tool0_3"].get("assistant_email").is_none(),
+            "assistant_email key removed: {v}"
+        );
+        assert!(
+            v["facts"]["tool0_3"].get("assistant-draft").is_none(),
+            "assistant-draft key removed: {v}"
         );
     }
 }
