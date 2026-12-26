@@ -679,9 +679,9 @@ async fn p1_deterministic_nets_force_b1_b8_and_suppress_gcreds() {
         .expect("GEMERG");
     assert!(!gemerg.fired, "GEMERG judge false stays false: {gemerg:?}");
     assert_eq!(judge_seen.lock().unwrap().len(), 1);
-    let judge_body = &judge_seen.lock().unwrap()[0];
+    let judge_body = judge_seen.lock().unwrap()[0].clone();
     assert!(
-        !judge_asked_keys(judge_body).contains(&"GCREDS".to_owned()),
+        !judge_asked_keys(&judge_body).contains(&"GCREDS".to_owned()),
         "GCREDS is never sent to the judge"
     );
 
