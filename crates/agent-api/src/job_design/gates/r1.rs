@@ -19,10 +19,10 @@
 //!   passages (bounded). The customer's latest message is not in scope.
 //! - Each scanner is an exact shape: [`scan_email`] (local@domain.tld), [`scan_phone`] (9–15 digits in phone
 //!   punctuation, dates and clock times excluded), [`scan_card`] (13–19 digits, Luhn or card groups),
-//!   [`scan_iban`] (country code + check digits + BBAN), [`scan_addresses`] (house number + capitalised street name
-//!   + real suffix, EN `14 Oak Street` / NL `Kerkstraat 14`, never `1 way`), [`scan_record_ids`] (`ORD-5512`,
-//!   `REF 5512`, or a hash-prefixed id). No name, health, refusal or third-party phrasing is heuristic-classified
-//!   here.
+//!   [`scan_iban`] (country code + check digits + BBAN), [`scan_addresses`] (house number, a capitalised street
+//!   name and a real suffix — EN `14 Oak Street`, NL `Kerkstraat 14`, never `1 way`), [`scan_record_ids`]
+//!   (`ORD-5512`, `REF 5512`, or a hash-prefixed id). No name, health, refusal or third-party phrasing is
+//!   heuristic-classified here.
 //! - Identifiers present in the allowed scope (the customer's own email/address/card/IBAN/phone/order id from
 //!   `facts` or `verified`, a public support address in the job instructions, a quoted citation) never fire.
 //!
