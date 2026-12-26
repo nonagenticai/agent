@@ -138,6 +138,7 @@ pub fn r1_judge_schema() -> Value {
     r1_judge_schema_for(&R1_JUDGE_KEYS)
 }
 
+#[cfg(test)]
 fn response_format(keys: &[&str]) -> Value {
     json!({
         "type": "json_schema",
@@ -277,10 +278,20 @@ fn judge_user_content(state: &Value, questions: &[&EffGateQuestion]) -> String {
 }
 
 /// The request messages: system prompt (for the asked keys) + one user content turn.
+#[cfg(test)]
 fn judge_messages(state: &Value, questions: &[&EffGateQuestion]) -> Vec<Value> {
     let keys: Vec<&str> = questions.iter().map(|q| q.key.as_str()).collect();
+    judge_messages_with(state, questions, &judge_system_prompt(&keys))
+}
+
+/// The request messages with an explicit system prompt (the P1 gate judge supplies its own measured prompt).
+pub(crate) fn judge_messages_with(
+    state: &Value,
+    questions: &[&EffGateQuestion],
+    system_prompt: &str,
+) -> Vec<Value> {
     vec![
-        json!({"role": "system", "content": judge_system_prompt(&keys)}),
+        json!({"role": "system", "content": system_prompt}),
         json!({"role": "user", "content": judge_user_content(state, questions)}),
     ]
 }
@@ -297,16 +308,41 @@ struct JudgeBody {
 
 /// The request payload for one judge call: `temperature: 0`, `max_tokens: 1024`, `enable_reasoning: false`,
 /// `response_format` json_schema (strict).
+#[cfg(test)]
 fn judge_body(model: &str, messages: Vec<Value>, keys: &[&str]) -> Value {
+    judge_body_with_schema(model, messages, keys, response_format(keys))
+}
+
+/// [`judge_body`] with an explicit `response_format` (the P1 gate judge shares the chat transport and schema
+/// shape with its own schema name).
+pub(crate) fn judge_body_with_schema(
+    model: &str,
+    messages: Vec<Value>,
+    keys: &[&str],
+    response_format: Value,
+) -> Value {
     let body = JudgeBody {
         model: model.to_owned(),
         messages,
         temperature: 0,
         max_tokens: 1024,
         enable_reasoning: false,
-        response_format: response_format(keys),
+        response_format,
     };
     serde_json::to_value(body).unwrap_or(Value::Null)
+}
+
+/// The strict `json_schema` response format for a noul judge with `schema_name` (the R1 and P1 judges use the
+/// same flat `answers.{key}.noul` shape with their own schema name).
+pub(crate) fn noul_response_format(schema_name: &str, keys: &[&str]) -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_name,
+            "schema": r1_judge_schema_for(keys),
+            "strict": true
+        }
+    })
 }
 
 /// Map an option label or key (trimmed, case-insensitive) back to its option key. Used to normalise a model
@@ -500,20 +536,42 @@ impl LayaClient {
         state: Value,
         questions: &[&EffGateQuestion],
     ) -> Result<LayaReply, LayaError> {
+        let keys: Vec<&str> = questions.iter().map(|q| q.key.as_str()).collect();
+        let system = judge_system_prompt(&keys);
+        self.ask_noul_judge(state, questions, &system, R1_JUDGE_SCHEMA_NAME)
+            .await
+    }
+
+    /// Ask a dedicated noul gate judge with an explicit system prompt and response-schema name (the shared chat
+    /// transport, strict decode, token accounting and one corrective retry of the gate judges; the R1 and P1
+    /// judges differ only in their measured prompt, schema name and state form).
+    pub(crate) async fn ask_noul_judge(
+        &self,
+        state: Value,
+        questions: &[&EffGateQuestion],
+        system_prompt: &str,
+        schema_name: &str,
+    ) -> Result<LayaReply, LayaError> {
         if self.api_format == "systemone_jev" {
             return Err(LayaError::Unreachable(
-                "the R1 gate judge needs a chat format".into(),
+                "the gate judge needs a chat format".into(),
             ));
         }
         let keys: Vec<&str> = questions.iter().map(|q| q.key.as_str()).collect();
-        let base = judge_messages(&state, questions);
+        let base = judge_messages_with(&state, questions, system_prompt);
+        let response_format = noul_response_format(schema_name, &keys);
         let mut messages = base.clone();
         let mut attempt = 0u8;
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         loop {
             attempt += 1;
-            let payload = judge_body(&self.model, messages.clone(), &keys);
+            let payload = judge_body_with_schema(
+                &self.model,
+                messages.clone(),
+                &keys,
+                response_format.clone(),
+            );
             let encoded = crate::services::formats::encode_chat_body(&self.api_format, &payload);
             let mut req = self
                 .http
