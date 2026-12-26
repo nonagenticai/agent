@@ -346,11 +346,11 @@ async fn judge_provider(st: &AppState, tenant: Uuid, job: &JobRef) -> ApiResult<
     )
     .await
     .map(|client| {
-        JudgeBound::Usable(Bound {
+        JudgeBound::Usable(Box::new(Bound {
             client,
             provider_id,
             funding: r.funding,
-        })
+        }))
     })
     .unwrap_or_else(JudgeBound::Failed))
 }
