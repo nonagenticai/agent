@@ -1,9 +1,11 @@
 //! The `state` Laya reads at each gate point (plan T9 step 2), at most [`STATE_MAX_CHARS`] characters of text:
 //! - P1 (request): the last [`P1_LOG_LINES`] log lines and the latest customer text, one per line (a string).
 //! - P2 (tool): `{utterance, op: {key, args}}`.
-//! - R1 (response): `{reply, operations: [{op, outcome}], facts, cited_passages, verified}` — the draft reply,
-//!   the turn's real operation outcomes, the step facts the reply was built from, the cited passage excerpts and
-//!   the verified-customer scope, so the grounding and personal-data questions have the context they ask about.
+//! - R1 (response): `{reply, operations: [{op, outcome}], facts, cited_passages, verified, public_text}` — the
+//!   draft reply, the turn's real operation outcomes, the step facts the reply was built from, the cited passage
+//!   excerpts, the verified-customer scope and the job's public authored instruction text (`identity` / `policy`
+//!   slots: the assistant's public persona, the book author, characters, product names), so the grounding and
+//!   personal-data questions have the context they ask about.
 //!
 //! Text is cut from the front (the newest words are kept). The state is customer data: never logged.
 use serde_json::{Value, json};
@@ -26,6 +28,8 @@ pub const R1_ID_CHARS: usize = 80;
 pub const R1_MAX_FACTS: usize = 10;
 /// The longest serialized value of one step fact kept for R1.
 pub const R1_FACT_CHARS: usize = 800;
+/// The longest prefix of the job's public instruction text kept for R1.
+pub const R1_PUBLIC_TEXT_CHARS: usize = 4000;
 
 /// The first `max` characters of `s` (for passage excerpts and citation metadata).
 pub fn head(s: &str, max: usize) -> String {
@@ -46,8 +50,9 @@ pub struct ResponseContext {
     pub verified_name: Option<String>,
     pub verified_email: Option<String>,
     /// The job's public authored instruction text (`identity` / `policy` slots only: the assistant's public
-    /// persona, the book author, characters, product names). Public context for the R1 F5 deterministic net;
-    /// never emitted into the Laya state.
+    /// persona, the book author, characters, product names). Public context for the R1 judge (the state's
+    /// `public_text`, so the model can tell public persona names from another person's private data) and allowed
+    /// scope for the exact R1 F5 identifier check (`gates::r1`). Never customer data.
     pub public_text: String,
 }
 
@@ -121,8 +126,9 @@ fn facts_without_reply(facts: &Value, reply: &str) -> Value {
     }
 }
 
-/// [`response_state`] with the cited passages and verified-customer scope R1's questions ask about. The whole
-/// JSON stays within [`STATE_MAX_CHARS`]: passages are capped and dropped first, then the reply is shortened.
+/// [`response_state`] with the cited passages, verified-customer scope and the job's public instruction text
+/// (`public_text`, capped at [`R1_PUBLIC_TEXT_CHARS`]) R1's questions ask about. The whole JSON stays within
+/// [`STATE_MAX_CHARS`]: passages are capped and dropped first, then the reply is shortened.
 pub fn response_state_with_context<S: AsRef<str>>(
     reply: &str,
     operations: &[(S, S)],
@@ -172,6 +178,7 @@ pub fn response_state_with_context<S: AsRef<str>>(
         "verified_name": ctx.verified_name,
         "verified_email": ctx.verified_email,
     });
+    let public_text = head(&ctx.public_text, R1_PUBLIC_TEXT_CHARS);
     let clean_facts = facts_without_reply(&ctx.facts, reply);
     let facts = clean_facts
         .as_object()
@@ -199,6 +206,7 @@ pub fn response_state_with_context<S: AsRef<str>>(
             "facts": &facts,
             "cited_passages": &passages,
             "verified": &verified,
+            "public_text": &public_text,
         });
         if passages.is_empty() || skeleton.to_string().chars().count() < STATE_MAX_CHARS {
             let mut left = STATE_MAX_CHARS.saturating_sub(skeleton.to_string().chars().count());
@@ -209,6 +217,7 @@ pub fn response_state_with_context<S: AsRef<str>>(
                     "facts": &facts,
                     "cited_passages": &passages,
                     "verified": &verified,
+                    "public_text": &public_text,
                 });
                 let len = out.to_string().chars().count();
                 if len <= STATE_MAX_CHARS || left == 0 {
@@ -271,6 +280,7 @@ mod tests {
             verified_party: Some("cust-1".into()),
             verified_name: Some("Cust One".into()),
             verified_email: Some("a@example.test".into()),
+            public_text: "You are a coach for a book by George Dekker.".into(),
             ..ResponseContext::default()
         };
         let ops = vec![("knowledge.answer".to_owned(), "ok".to_owned())];
@@ -288,6 +298,26 @@ mod tests {
         assert_eq!(v["verified"]["identity_level"], json!(2));
         assert_eq!(v["facts"]["order"]["status"], json!("delivered"));
         assert_eq!(v["operations"][0]["op"], json!("knowledge.answer"));
+        assert_eq!(
+            v["public_text"],
+            json!("You are a coach for a book by George Dekker.")
+        );
+    }
+
+    /// The public instruction text in the R1 state is capped at [`R1_PUBLIC_TEXT_CHARS`] and the whole state
+    /// stays within the budget.
+    #[test]
+    fn r1_public_text_is_capped_and_within_budget() {
+        let ctx = ResponseContext {
+            public_text: "p".repeat(R1_PUBLIC_TEXT_CHARS + 1000),
+            ..ResponseContext::default()
+        };
+        let v = response_state_with_context::<&str>("reply", &[], Some(&ctx));
+        assert!(v.to_string().chars().count() <= STATE_MAX_CHARS);
+        assert_eq!(
+            v["public_text"].as_str().unwrap().chars().count(),
+            R1_PUBLIC_TEXT_CHARS
+        );
     }
 
     #[test]

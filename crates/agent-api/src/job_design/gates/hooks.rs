@@ -65,8 +65,8 @@ struct Point<'a> {
     point: GatePoint,
     tool: Option<ToolAsk<'a>>,
     state: Value,
-    /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the
-    /// deterministic nets read (no customer message text).
+    /// R1 only: the public instruction text, turn facts, cited passages and verified identity scope the exact R1
+    /// identifier check reads (no customer message text).
     context: Option<&'a ResponseContext>,
     conversation_id: &'a str,
     case_id: Option<&'a str>,
@@ -74,11 +74,10 @@ struct Point<'a> {
 }
 
 /// The closed asked questions that fail a point closed on the hook error path (`engine::evaluate` returned an
-/// error: a usage/log database error or an unconfigured provider 503). The deterministic nets never ran there
-/// even though the R1 state exists, so platform R1 net questions that fail closed (F3/F5) still fail closed and
-/// hand over, never silently allow; the normal outage path inside `engine::evaluate` (`Ok` run) runs the nets and
-/// resolves a platform-only net set `FailedOpen`. Tenant R1 and GPIILEAK/GUBCLAIM/IS6 stay closed; open questions
-/// never hand over.
+/// error: a usage/log database error or an unconfigured provider 503). The per-question fail policy applies:
+/// closed questions (platform F3/F5, GPIILEAK/GUBCLAIM/IS6 and closed tenant R1) fail closed and hand over,
+/// never silently allow; open questions never hand over. The normal outage path inside `engine::evaluate` (`Ok`
+/// run) resolves the same per-question fail policy and never converts a closed R1 question to `FailedOpen`.
 fn closed_deciding(
     questions: &[crate::job_design::types::EffGateQuestion],
     point: GatePoint,
@@ -381,11 +380,11 @@ mod tests {
         .expect("EffGateQuestion")
     }
 
-    /// Hook error path (`engine::evaluate` Err, so the deterministic nets never ran): on a platform-only R1 set
-    /// the closed net questions F3/F5 still fail closed and hand over — never an allow; F1/F2/F7 are open and do
-    /// not hand over. Tenant R1 and GPIILEAK/GUBCLAIM/IS6 stay closed; P1 is untouched. (The Ok outage path runs
-    /// the nets inside `engine::evaluate` and resolves the platform-only set `FailedOpen` — see
-    /// `services_followup_v2::r1_outage_platform_nets_fail_open_but_gpiileak_gubclaim_fail_closed`.)
+    /// Hook error path (`engine::evaluate` Err): on a platform-only R1 set the closed questions F3/F5 fail
+    /// closed and hand over — never an allow; F1/F2/F7 are open and do not hand over. Tenant R1 and
+    /// GPIILEAK/GUBCLAIM/IS6 stay closed; P1 is untouched. (The Ok outage path inside `engine::evaluate` resolves
+    /// the same per-question fail policy — see
+    /// `services_followup_v2::r1_outage_base_set_fails_closed_over_every_closed_question`.)
     #[test]
     fn hook_error_path_platform_only_r1_closed_set_hands_over() {
         let qs = [
@@ -410,7 +409,7 @@ mod tests {
         let p1 = closed_deciding(&qs, GatePoint::P1, None);
         assert_eq!(p1, ["B1"]);
 
-        // platform-only R1 net set on the hook error path: Handover (not Allow), deciding F3/F5
+        // platform-only R1 set on the hook error path: Handover (not Allow), deciding F3/F5
         let nets: Vec<EffGateQuestion> = qs
             .iter()
             .filter(|q| {

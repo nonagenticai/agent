@@ -96,8 +96,9 @@ async fn operations(
 }
 
 /// The job's public instruction text (`identity` and `policy` slots): the assistant's public persona, the book
-/// author, characters and product names are public context, never third-party personal data (R1 F5 deterministic
-/// net). Tenant-refinable slots (`tone`, `escalation`, `format`, …) and refinements are not public persona text.
+/// author, characters and product names are public context, never third-party personal data (the R1 judge state's
+/// `public_text` and the allowed scope of the exact R1 F5 identifier check). Tenant-refinable slots (`tone`,
+/// `escalation`, `format`, …) and refinements are not public persona text.
 pub(crate) fn public_text(
     instructions: &[agent_model::kinds::instruction::FoldedInstruction],
 ) -> String {
@@ -111,7 +112,8 @@ pub(crate) fn public_text(
     out
 }
 
-/// The cited passages and verified-customer scope R1's questions read.
+/// The cited passages, verified-customer scope, turn facts and public instruction text R1's questions and judge
+/// state read.
 async fn reply_context(
     tx: &mut PgConnection,
     r: &Resolution,

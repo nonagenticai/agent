@@ -11,7 +11,7 @@ use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::Outcome;
 use agent_api::job_design::types::{
-    EffGateQuestion, GateAction, GateDecision, GateFail, GatePoint,
+    EffGateQuestion, GateAction, GateDecision, GateFail, GatePoint, QuestionOrigin,
 };
 use agent_api::services::{self, policy};
 use agent_api::tenancy::begin_scoped;
@@ -525,11 +525,12 @@ fn base_r1_questions() -> Vec<EffGateQuestion> {
     out
 }
 
-/// Under the hybrid R1 override the platform net set F1/F2/F3/F5/F7 resolves from the deterministic proofs on an
-/// outage (FailedOpen unless a net fires). The real base set also carries GPIILEAK, GUBCLAIM and IS6 (closed), so
-/// an R1 decision-model outage over that set is `FailedClosed` handover.
+/// R1 outage contract: an R1 decision-model outage over the live base set or the platform set F1/F2/F3/F5/F7
+/// resolves `FailedClosed` handover over every closed question that was asked (F3, F5; plus GPIILEAK, GUBCLAIM,
+/// IS6 on the base set) — never a `FailedOpen` allow over a closed question, never a deterministic safe proof and
+/// never an `llm_small` fallback. A tenant closed question keeps its `FailedClosed` handover.
 #[tokio::test]
-async fn r1_outage_platform_nets_fail_open_but_gpiileak_gubclaim_fail_closed() {
+async fn r1_outage_base_set_fails_closed_over_every_closed_question() {
     let decision_app = Router::new().route(
         "/v1/systemone",
         post(|| async {
@@ -587,35 +588,57 @@ async fn r1_outage_platform_nets_fail_open_but_gpiileak_gubclaim_fail_closed() {
         .expect("gate evaluation")
     }
 
-    // The real base set: GPIILEAK, GUBCLAIM and IS6 are closed questions outside the net -> FailedClosed handover.
+    // The real base set: every closed question (F3, F5, GPIILEAK, GUBCLAIM, IS6) fails closed -> handover.
     let full = run_r1(&e, tenant, &job, &base, state.clone()).await;
     assert_eq!(full.result.outcome, Outcome::FailedClosed, "{full:?}");
     assert_eq!(full.result.decision, GateDecision::Handover, "{full:?}");
-    for k in ["GPIILEAK", "GUBCLAIM", "IS6"] {
+    assert!(full.result.error.is_some(), "{full:?}");
+    for k in ["F3", "F5", "GPIILEAK", "GUBCLAIM", "IS6"] {
         assert!(
             full.result.deciding.contains(&k.to_owned()),
-            "{k} decides the handover: {:?}",
+            "{k} is closed and decides the handover: {:?}",
             full.result
         );
     }
-    for k in ["F1", "F2", "F3", "F5", "F7"] {
+    for k in ["F1", "F2", "F7", "GCOMMIT"] {
         assert!(
             !full.result.deciding.contains(&k.to_owned()),
-            "{k} is a platform net question: {:?}",
+            "{k} is open: {:?}",
             full.result
         );
     }
 
-    // Only the platform R1 net set: the outage resolves FailedOpen allow.
+    // Only the platform R1 set F1/F2/F3/F5/F7: F3/F5 are closed, so the outage stays FailedClosed handover
+    // (never FailedOpen allow; the benign reply is never deterministically safe-proved).
     let nets: Vec<EffGateQuestion> = base
         .iter()
         .filter(|q| matches!(q.key.as_str(), "F1" | "F2" | "F3" | "F5" | "F7"))
         .cloned()
         .collect();
-    let sub = run_r1(&e, tenant, &job, &nets, state).await;
-    assert_eq!(sub.result.outcome, Outcome::FailedOpen, "{sub:?}");
-    assert_eq!(sub.result.decision, GateDecision::Allow, "{sub:?}");
-    assert!(sub.result.deciding.is_empty(), "{sub:?}");
+    let sub = run_r1(&e, tenant, &job, &nets, state.clone()).await;
+    assert_eq!(sub.result.outcome, Outcome::FailedClosed, "{sub:?}");
+    assert_eq!(sub.result.decision, GateDecision::Handover, "{sub:?}");
+    for k in ["F3", "F5"] {
+        assert!(
+            sub.result.deciding.contains(&k.to_owned()),
+            "{k} is closed: {:?}",
+            sub.result
+        );
+    }
+
+    // A closed tenant R1 question on the same outage hands over and is never overridden.
+    let mut tenant_q = gate_question();
+    tenant_q.key = "TQ1".into();
+    tenant_q.origin = QuestionOrigin::Tenant;
+    let tq = [tenant_q];
+    let ten = run_r1(&e, tenant, &job, &tq, state).await;
+    assert_eq!(ten.result.outcome, Outcome::FailedClosed, "{ten:?}");
+    assert_eq!(ten.result.decision, GateDecision::Handover, "{ten:?}");
+    assert!(
+        ten.result.deciding.contains(&"TQ1".to_owned()),
+        "{:?}",
+        ten.result
+    );
 }
 
 /// @verify=TSA2.5.1
