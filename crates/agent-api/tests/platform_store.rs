@@ -1431,6 +1431,82 @@ async fn procedure_partial_patch_validates_the_inherited_effective_row() {
 }
 
 #[tokio::test]
+async fn procedure_orphan_base_dept_archetype_validates_its_own_row() {
+    // A `base_dept/<a>` layer no department extends (and no selection names) folds under no derived selection.
+    // Its own row is validated stand-alone — the fold path's success_criteria and runnable -> non-runnable
+    // checks against the layer's previous current row — so the archetype can be authored before any
+    // department extends it.
+    let e = common::env_bare().await;
+    let db = &e.state.db;
+    let bd = base_dept_layer(&e.owner, "orphan_standalone").await;
+    let key = "orphan_proc@1";
+    let steps = json!([
+        proc_step(1, "order", "order.read"),
+        proc_step(2, "handover", "case.create")
+    ]);
+
+    // prose criteria on a runnable row -> 422 invalid_row, field success_criteria
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &bd,
+            Kind::Procedure,
+            key,
+            Op::Add,
+            procedure("Orphan", steps.clone(), json!(["the customer was told"])),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("success_criteria"));
+
+    // valid steps + criteria -> accepted (the equivalent of 201 on the route)
+    let added = write(
+        db,
+        &bd,
+        Kind::Procedure,
+        key,
+        Op::Add,
+        procedure("Orphan", steps.clone(), json!(["order", "handover"])),
+    )
+    .await
+    .expect("an orphan base_dept archetype validates its own row");
+    assert_eq!(added.rev, 1);
+
+    // a partial prose patch over the runnable add drops the typed steps -> 422 invalid_row, field steps
+    let ((status, code), extra) = detailed(
+        write(
+            db,
+            &bd,
+            Kind::Procedure,
+            key,
+            Op::Patch,
+            json!({"success_criteria": ["the customer was told"]}),
+        )
+        .await,
+    );
+    assert_eq!((status, code), (422, "invalid_row"));
+    assert_eq!(extra["errors"][0]["field"], json!("steps"));
+
+    // a full-fields patch with matching criteria is accepted
+    let patched = write(
+        db,
+        &bd,
+        Kind::Procedure,
+        key,
+        Op::Patch,
+        procedure(
+            "Orphan v2",
+            json!([proc_step(1, "order", "order.read")]),
+            json!(["order"]),
+        ),
+    )
+    .await
+    .expect("full-fields patch on the orphan archetype accepted");
+    assert_eq!(patched.rev, 2);
+}
+
+#[tokio::test]
 async fn procedure_partial_patch_cannot_drop_steps_over_legacy_lower_layer() {
     // The live production shape (2026-12-25): the lower archetype layer holds a legacy bare-count row (`steps: 5`,
     // prose criteria) and the department layer holds the full runnable row (typed steps, valid criteria). A partial
@@ -2441,9 +2517,9 @@ async fn procedure_job_layer_selection_fallback_and_fail_closed() {
     .await;
     assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
 
-    // fail closed: an archetype no department extends folds under no selection
+    // a base_dept archetype no department extends validates its own row stand-alone (not fail closed)
     let orphan = base_dept_layer(&e.owner, "orphan").await;
-    let refused = write(
+    write(
         db,
         &orphan,
         Kind::Procedure,
@@ -2455,8 +2531,8 @@ async fn procedure_job_layer_selection_fallback_and_fail_closed() {
             json!(["notify"]),
         ),
     )
-    .await;
-    assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+    .await
+    .expect("an orphan base_dept archetype validates its own row");
 
     // an unparseable stored selection is skipped per candidate, never poisoning unrelated writes
     let broken = job_layer_sel(&e.owner, "broken", None).await;
@@ -2595,8 +2671,8 @@ async fn procedure_tombstone_removal_is_accepted() {
         "the effective procedure is gone"
     );
 
-    // a tombstone on a layer NO derived selection folds is refused like any other write (fail closed):
-    // validation cannot prove the removal removes the effective procedure
+    // a tombstone on an orphan base_dept archetype (no derived selection folds it) removes the layer's own
+    // row stand-alone, like a tombstone that removes the effective procedure
     let orphan = base_dept_layer(&e.owner, "orphan_tomb").await;
     insert_current_row(
         &e.owner,
@@ -2611,9 +2687,37 @@ async fn procedure_tombstone_removal_is_accepted() {
         }),
     )
     .await;
-    let refused = write(
+    let tomb = write(
         db,
         &orphan,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Tombstone,
+        json!({}),
+    )
+    .await
+    .expect("tombstone on an orphan base_dept archetype removes it");
+    assert_eq!((tomb.rev, tomb.op.as_str()), (2, "tombstone"));
+
+    // a tombstone on a NON-base_dept layer no derived selection folds is still refused (fail closed):
+    // validation cannot prove the removal removes the effective procedure
+    let noselect = job_layer_sel(&e.owner, "orphan_tomb_job", None).await;
+    insert_current_row(
+        &e.owner,
+        &noselect,
+        Kind::Procedure,
+        "legacy@1",
+        Op::Add,
+        json!({
+            "label": "Legacy",
+            "steps": [proc_step(1, "order", "order.read")],
+            "success_criteria": ["the order was read"]
+        }),
+    )
+    .await;
+    let refused = write(
+        db,
+        &noselect,
         Kind::Procedure,
         "legacy@1",
         Op::Tombstone,
@@ -2791,11 +2895,11 @@ async fn procedure_tombstone_that_leaves_a_non_runnable_stub_is_refused() {
 async fn procedure_add_without_steps_or_criteria_is_still_validated() {
     let e = common::env_bare().await;
     let db = &e.state.db;
-    // an add defines the row: a label-only add on a layer no selection folds fails closed
-    let orphan = base_dept_layer(&e.owner, "orphan_add").await;
+    // an add defines the row: a label-only add on a non-base_dept layer no selection folds still fails closed
+    let noselect = job_layer_sel(&e.owner, "orphan_add_job", None).await;
     let refused = write(
         db,
-        &orphan,
+        &noselect,
         Kind::Procedure,
         "label_only@1",
         Op::Add,
@@ -2803,6 +2907,20 @@ async fn procedure_add_without_steps_or_criteria_is_still_validated() {
     )
     .await;
     assert_eq!(refusal(refused), (422, "validation_selection_underivable"));
+
+    // an orphan base_dept archetype validates its own row stand-alone: a label-only add is a legacy
+    // non-runnable row (no steps -> grandfathered, no criteria to check) and is accepted
+    let orphan = base_dept_layer(&e.owner, "orphan_add").await;
+    write(
+        db,
+        &orphan,
+        Kind::Procedure,
+        "label_only@1",
+        Op::Add,
+        json!({"label": "Label only"}),
+    )
+    .await
+    .expect("label-only add on an orphan base_dept archetype is accepted stand-alone");
 
     // on a folded layer the same label-only add is accepted (no steps -> non-runnable; no criteria to check)
     let dept = dept_layer(&e.owner, "retail", "customer_service").await;

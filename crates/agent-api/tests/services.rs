@@ -3397,6 +3397,194 @@ async fn slot_sync_skips_platform_internal_destination_without_outbox_row() {
     );
 }
 
+type SeenRouter = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+/// A loopback fake router answering `GET /health` and `GET /api/health`, recording the path and the
+/// `Authorization` header of every request.
+async fn router_probe_fake(status: u16) -> (std::net::SocketAddr, SeenRouter) {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+
+    #[derive(Clone)]
+    struct Fake {
+        status: u16,
+        seen: SeenRouter,
+    }
+    async fn hit(State(f): State<Fake>, uri: axum::http::Uri, headers: HeaderMap) -> StatusCode {
+        f.seen.lock().unwrap().push((
+            uri.path().to_string(),
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+        ));
+        StatusCode::from_u16(f.status).expect("status")
+    }
+    let seen: SeenRouter = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = axum::Router::new()
+        .route("/health", get(hit))
+        .route("/api/health", get(hit))
+        .with_state(Fake {
+            status,
+            seen: seen.clone(),
+        });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l, app).await.unwrap();
+    });
+    (addr, seen)
+}
+
+/// @verify=TSAF.4.2: an estate `inference_router` dependency is probed at the configured internal endpoint's
+/// origin `/health` with its Bearer token; the response keeps the stored estate destination (never leaking
+/// the internal host). A BYO `inference_router` destination ignores the internal endpoint and probes its
+/// stored URL through the destination policy.
+#[tokio::test]
+async fn estate_inference_router_probe_uses_the_internal_endpoint_and_byo_ignores_it() {
+    let (internal_addr, internal_seen) = router_probe_fake(200).await;
+    let (byo_addr, byo_seen) = router_probe_fake(200).await;
+    let internal_host = format!("router-{}.svc.cluster.local", Uuid::new_v4().simple());
+    agent_api::providers::llm::allow_test_internal_host(
+        &internal_host,
+        "127.0.0.1".parse().expect("loopback ip"),
+    );
+    let internal_url = format!("http://{internal_host}:{}/api", internal_addr.port());
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        with_keys(v);
+        v.insert("INTERNAL_INFERENCE_ROUTER_URL".to_string(), internal_url);
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, &format!("Probe {tenant}")).await;
+    common::insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    let admin = common::person(ADMIN, &[]);
+
+    // Estate row: stored public gateway destination, runtime internal endpoint.
+    common::services::put(
+        &e,
+        tenant,
+        "llm_medium",
+        Some("inference-router"),
+        "inference_router",
+        "https://api.nonagentic.ai/inference-router",
+        "local-llm",
+        "router-token",
+    )
+    .await;
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/llm_medium/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["source"], "tenant", "{b}");
+    assert_eq!(b["state"], "reachable", "{b}");
+    assert_eq!(b["http_status"], 200, "{b}");
+    assert_eq!(b["detail"], "internal_endpoint", "{b}");
+    assert_eq!(
+        b["destination_url"], "https://api.nonagentic.ai/inference-router",
+        "reported destination stays the stored estate URL: {b}"
+    );
+    assert!(
+        !b.to_string().contains(&internal_host),
+        "the internal host is never echoed to the tenant: {b}"
+    );
+    let seen = internal_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "/health");
+    assert_eq!(seen[0].1.as_deref(), Some("Bearer router-token"));
+
+    // BYO `inference_router` row: ignores the internal endpoint, probes the stored destination.
+    let byo_url = format!("http://{byo_addr}/api");
+    common::services::put(
+        &e,
+        tenant,
+        "llm_small",
+        Some("acme"),
+        "inference_router",
+        &byo_url,
+        "byo-model",
+        "byo-token",
+    )
+    .await;
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/llm_small/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["state"], "reachable", "{b}");
+    assert!(b["detail"].is_null(), "{b}");
+    assert_eq!(b["destination_url"], byo_url, "{b}");
+    let seen = byo_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "/api/health");
+    assert_eq!(seen[0].1.as_deref(), Some("Bearer byo-token"));
+    assert_eq!(
+        internal_seen.lock().unwrap().len(),
+        1,
+        "the internal endpoint is not called for a BYO row"
+    );
+}
+
+/// @verify=TSAF.4.6: when the configured internal endpoint is down, an estate `inference_router` probe is
+/// `unreachable` (never sent to the stored public destination).
+#[tokio::test]
+async fn estate_inference_router_probe_is_unreachable_when_the_internal_endpoint_is_down() {
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let internal_host = format!("router-{}.svc.cluster.local", Uuid::new_v4().simple());
+    agent_api::providers::llm::allow_test_internal_host(
+        &internal_host,
+        "127.0.0.1".parse().expect("loopback ip"),
+    );
+    let internal_url = format!("http://{internal_host}:{dead_port}/api");
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(|v| {
+        with_keys(v);
+        v.insert("INTERNAL_INFERENCE_ROUTER_URL".to_string(), internal_url);
+    })
+    .await;
+    common::insert_tenant(&e.owner, tenant, &format!("Probe down {tenant}")).await;
+    common::insert_user(&e.owner, ADMIN, tenant, "tenant_admin").await;
+    let admin = common::person(ADMIN, &[]);
+    common::services::put(
+        &e,
+        tenant,
+        "llm_medium",
+        Some("inference-router"),
+        "inference_router",
+        "https://api.nonagentic.ai/inference-router",
+        "local-llm",
+        "router-token",
+    )
+    .await;
+    let (s, b) = call(
+        &e,
+        "POST",
+        "/api/services/llm_medium/test",
+        &admin,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["state"], "unreachable", "{b}");
+    assert_eq!(b["detail"], "internal_endpoint", "{b}");
+    assert_eq!(
+        b["destination_url"], "https://api.nonagentic.ai/inference-router",
+        "{b}"
+    );
+}
+
 #[tokio::test]
 async fn slot_sync_skips_hostname_resolving_non_public_without_outbox_row() {
     let (e, tenant, admin, _observer) = world().await;

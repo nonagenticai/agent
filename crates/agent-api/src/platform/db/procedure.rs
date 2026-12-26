@@ -28,6 +28,9 @@
 //! and must not poison unrelated procedure writes). Fail closed (Decision 5): a layer no derived selection folds
 //! is 422 `validation_selection_underivable`; unreadable fold inputs (profile/axis-rule definition rows, an
 //! unresolved target fold) are 422 `validation_incomplete`; database read errors propagate as before.
+//! Exception: a `base_dept/<a>` archetype layer no department extends (and no selection names) is validated
+//! stand-alone against its own previous current row (criteria + runnable -> non-runnable, a tombstone removes
+//! it), so an archetype can be authored before any department extends it.
 //!
 //! Runnable -> non-runnable transition: the effective folded procedure **before** the write (`head.rows` as-is: the
 //! written layer's previous current row) is compared with the procedure **after** it (the prospective row in
@@ -206,6 +209,48 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
     fields.is_some_and(|f| !crate::runtime::spaces::base_steps(key, f).is_empty())
 }
 
+/// Stand-alone validation of a written `base_dept/<a>` procedure row when no derived selection folds the layer:
+/// the prospective row against the layer's own previous current row with the fold path's checks. A tombstone
+/// removes the row (no selection folds the layer, so no effective procedure remains) and is accepted; any other
+/// write is criteria-checked on its own fields and refused when it converts the layer's runnable row into a
+/// non-runnable one.
+fn standalone_base_dept_checks(
+    previous_rows: &[compile::Row],
+    layer: &Layer,
+    prospective: &compile::Row,
+    criteria: &mut BTreeSet<String>,
+    runnability: &mut BTreeSet<String>,
+) {
+    if prospective.op == Op::Tombstone {
+        return;
+    }
+    let key = prospective.key.as_str();
+    let layer_id = layer.id.to_string();
+    let before_runnable = previous_rows.iter().any(|r| {
+        r.layer_id == layer_id
+            && r.kind == prospective.kind
+            && r.key == prospective.key
+            && r.op != Op::Tombstone
+            && r.fields
+                .as_object()
+                .is_some_and(|f| folded_runnable(key, Some(f)))
+    });
+    let after = prospective.fields.as_object();
+    if let Some(fields) = after {
+        for problem in criteria_problems(key, fields) {
+            criteria.insert(problem);
+        }
+    }
+    if !after.is_some_and(|f| folded_runnable(key, Some(f))) && before_runnable {
+        runnability.insert(
+            "this write drops the procedure's typed steps and makes the effective procedure non-runnable \
+             (the lower layers supply no decodable steps); send the full fields, including the typed \
+             `steps` array"
+                .to_owned(),
+        );
+    }
+}
+
 /// Validate a `procedure` row write against the effective procedure of every selection that folds the written
 /// layer. `prospective` is the row as it will be current after this revision (fields after the summary recompute,
 /// `rev` = the new revision). Every write is validated (never gated on the request fields touching `steps` /
@@ -214,9 +259,10 @@ fn folded_runnable(key: &str, fields: Option<&Map<String, Value>>) -> bool {
 /// with `errors[]` for an invalid effective `success_criteria`, for a write that converts a previously runnable
 /// effective procedure into a non-runnable one, or for a tombstone that leaves a non-runnable effective procedure
 /// (`errors[].field = "steps"`); `validation_selection_underivable` when no derived selection folds the layer
-/// (including a region sub-layer no stored selection names); `validation_incomplete` when the fold inputs are
-/// unreadable (a malformed profile/axis-rule definition row anywhere in the head, or a derived selection's fold
-/// failing). A stored selection that does not deserialize is skipped per candidate.
+/// (including a region sub-layer no stored selection names) — except a `base_dept/<a>` archetype layer, whose
+/// own row is validated stand-alone; `validation_incomplete` when the fold inputs are unreadable (a malformed
+/// profile/axis-rule definition row anywhere in the head, or a derived selection's fold failing). A stored
+/// selection that does not deserialize is skipped per candidate.
 pub(crate) async fn validate_procedure_write(
     conn: &mut PgConnection,
     layer: &Layer,
@@ -379,15 +425,30 @@ pub(crate) async fn validate_procedure_write(
         }
     }
     if !folded_any {
-        return Err(ApiError::Unprocessable(
-            "validation_selection_underivable",
-            format!(
-                "The procedure row {key} in {} folds under no derived selection, so its success_criteria cannot be \
-                 validated. A job selection, a job layer template_selection or a department that folds this layer \
-                 is needed.",
-                layer.key
-            ),
-        ));
+        // A `base_dept/<a>` archetype layer no department extends (and no selection names) folds under no
+        // derived selection: it still has an own row to validate, so validate the prospective row against the
+        // layer's own previous current row with the same criteria and runnable -> non-runnable checks as the
+        // fold path. Any other underivable layer (a job layer, a channel layer, a region sub-layer no selection
+        // names) stays fail closed.
+        if layer.scope == "base_dept" && layer.region.is_none() {
+            standalone_base_dept_checks(
+                &head.rows,
+                layer,
+                prospective,
+                &mut criteria,
+                &mut runnability,
+            );
+        } else {
+            return Err(ApiError::Unprocessable(
+                "validation_selection_underivable",
+                format!(
+                    "The procedure row {key} in {} folds under no derived selection, so its success_criteria \
+                     cannot be validated. A job selection, a job layer template_selection or a department that \
+                     folds this layer is needed.",
+                    layer.key
+                ),
+            ));
+        }
     }
     if runnability.is_empty() && criteria.is_empty() {
         return Ok(());
