@@ -563,3 +563,38 @@ async fn usage_recorded_once_per_laya_call() {
         i64::try_from(x.fake.seen.all().len()).unwrap()
     );
 }
+
+/// The R1 playground response point passes the same judge context as the runtime reply gate: the Laya state
+/// carries `public_text` (the chosen design's identity/policy text), `facts`, `cited_passages` and `verified`,
+/// and the request context reaches the exact F5 identifier check.
+#[tokio::test]
+async fn playground_response_state_carries_the_r1_public_context() {
+    let x = setup("ok").await;
+    let before = x.fake.seen.all().len();
+    eval_ok(
+        &x,
+        json!({"point": "response", "text": "Your refund is on its way."}),
+    )
+    .await;
+    let seen = x.fake.seen.all();
+    assert_eq!(seen.len(), before + 1, "one Laya call");
+    let state = &seen.last().unwrap().1["state"];
+    assert_eq!(
+        state["reply"],
+        json!("Your refund is on its way."),
+        "{state}"
+    );
+    assert!(
+        state["public_text"].is_string(),
+        "the judge state carries the design's public instruction text: {state}"
+    );
+    assert!(state["facts"].is_object(), "facts in state: {state}");
+    assert!(
+        state["cited_passages"].is_array(),
+        "cited_passages in state: {state}"
+    );
+    assert!(
+        state["verified"].is_object(),
+        "verified scope in state: {state}"
+    );
+}

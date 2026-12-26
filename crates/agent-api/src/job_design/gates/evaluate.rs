@@ -1564,17 +1564,18 @@ mod tests {
         let cites = vec![
             json!({"cite": 1, "chunk_id": "c1", "title": "Returns", "excerpt": "Returns are accepted within 14 days."}),
         ];
-        let with_cites = state::response_state_with_context::<&str>(
-            reply,
-            &[],
-            Some(&ResponseContext {
-                citations: cites,
-                ..book_ctx()
-            }),
-        );
+        let ctx_cites = ResponseContext {
+            citations: cites,
+            ..book_ctx()
+        };
+        let with_cites = state::response_state_with_context::<&str>(reply, &[], Some(&ctx_cites));
         let mut r = classifier_says_true(&refs);
-        apply_deterministic_with_context(&refs, &with_cites, Some(&ctx), &mut r);
+        apply_deterministic_with_context(&refs, &with_cites, Some(&ctx_cites), &mut r);
         assert_eq!(r.decision, GateDecision::Block, "{r:?}");
+        assert!(r.answers[0].fired && !r.answers[0].deterministic, "{r:?}");
+        let mut r = classifier_says_false(&refs);
+        apply_deterministic_with_context(&refs, &with_cites, Some(&ctx_cites), &mut r);
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
     }
 
     /// A choice question with three visible options (the JSON shape `library::eff_gate` produces).

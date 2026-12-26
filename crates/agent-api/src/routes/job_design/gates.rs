@@ -47,7 +47,7 @@ use crate::job_design::gates::library::{
     self, BaseOption, GateRows, MAX_REPLY_CHARS, Question, js_num, normalise_rule, rule_error,
     rule_short, threshold_error,
 };
-use crate::job_design::gates::state;
+use crate::job_design::gates::state::{self, ResponseContext};
 use crate::job_design::gates::stats::{self, Stats};
 use crate::job_design::keys::is_gate_key;
 use crate::job_design::targets::gate_settings::{self, GateSetting};
@@ -350,10 +350,30 @@ async fn evaluate_gates(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
+    // R1: the same context the runtime's reply gate passes — the chosen design's public `identity` / `policy`
+    // instruction text as `public_text` (the playground has no conversation, case facts or cited passages, so the
+    // verified scope is empty). The judge state is built with it, and the exact F5 identifier check allows the
+    // design's own public identifiers (e.g. a policy support email).
+    let response_context = match input.point {
+        GateRunPoint::Response => {
+            let mut tx = j.begin(&st.db).await?;
+            let design =
+                crate::runtime::design::RuntimeDesign::load(&mut tx, &st.design, &jr, &of).await?;
+            tx.commit().await?;
+            Some(ResponseContext {
+                public_text: crate::runtime::reply_gate::public_text(&design.instructions),
+                facts: json!({}),
+                ..ResponseContext::default()
+            })
+        }
+        GateRunPoint::Request | GateRunPoint::Tool => None,
+    };
     let state = match input.point {
         GateRunPoint::Request => state::request_state::<&str>(&[], text),
         GateRunPoint::Tool => state::tool_state(text, tool.unwrap_or_default(), None),
-        GateRunPoint::Response => state::response_state::<&str>(text, &[]),
+        GateRunPoint::Response => {
+            state::response_state_with_context::<&str>(text, &[], response_context.as_ref())
+        }
     };
     let run = engine::evaluate(
         &st,
@@ -365,7 +385,7 @@ async fn evaluate_gates(
             point,
             tool: (point == GatePoint::P2).then_some(ToolAsk::Named(tool)),
             state,
-            response_context: None,
+            response_context: response_context.as_ref(),
             usage: UsageBy {
                 actor: &j.t.caller.sub,
                 activity: None,

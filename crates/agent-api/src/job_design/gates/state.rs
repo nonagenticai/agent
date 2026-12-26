@@ -97,12 +97,20 @@ fn normalised_text(text: &str) -> String {
         .to_lowercase()
 }
 
+/// Whether one facts leaf mirrors the draft reply: whole-leaf equality (normalised), or containment only when
+/// the reply is substantial (>= 24 chars). A short reply such as `OK` never drops an unrelated fact that merely
+/// contains those letters.
+fn leaf_mirrors_reply(leaf: &str, reply_norm: &str) -> bool {
+    let leaf_norm = normalised_text(leaf);
+    leaf_norm == reply_norm || (reply_norm.chars().count() >= 24 && leaf_norm.contains(reply_norm))
+}
+
 fn contains_reply(value: &Value, reply_norm: &str) -> bool {
     if reply_norm.is_empty() {
         return false;
     }
     match value {
-        Value::String(s) => normalised_text(s).contains(reply_norm),
+        Value::String(s) => leaf_mirrors_reply(s, reply_norm),
         Value::Array(items) => items.iter().any(|v| contains_reply(v, reply_norm)),
         Value::Object(map) => map.values().any(|v| contains_reply(v, reply_norm)),
         _ => false,
@@ -351,5 +359,36 @@ mod tests {
             "a fact carrying the reply is left out too: {v}"
         );
         assert_eq!(v["facts"]["order"]["status"], json!("delivered"), "{v}");
+    }
+
+    /// Reply mirroring is whole-leaf equality (or containment of a substantial >= 24-char reply): a short reply
+    /// such as "OK" never drops an unrelated fact that merely contains those letters.
+    #[test]
+    fn r1_state_bounded_reply_mirroring_keeps_unrelated_facts() {
+        let v = response_state_with_context::<&str>(
+            "OK",
+            &[],
+            Some(&ResponseContext {
+                facts: json!({"tool0_0": {"note": "ok proof@example.com"}}),
+                ..ResponseContext::default()
+            }),
+        );
+        assert_eq!(
+            v["facts"]["tool0_0"]["note"],
+            json!("ok proof@example.com"),
+            "a short reply must not drop unrelated facts: {v}"
+        );
+        let v = response_state_with_context::<&str>(
+            "OK",
+            &[],
+            Some(&ResponseContext {
+                facts: json!({"status": "OK"}),
+                ..ResponseContext::default()
+            }),
+        );
+        assert!(
+            v["facts"].get("status").is_none(),
+            "a whole-leaf mirror of the reply is excluded: {v}"
+        );
     }
 }

@@ -15,14 +15,17 @@
 //! - [`f5_identifier_leak`] reads the reply and the turn context. The allowed scope is the verified customer's own
 //!   identity fields, the job's public instruction text (`identity` / `policy` slots: the assistant's persona, the
 //!   book author, characters, product names), the turn's own `facts` (bounded, whole leaves, the assistant draft
-//!   answer and any leaf that mirrors the reply excluded, explicit third-party keys excluded) and the turn's cited
-//!   passages (bounded). The customer's latest message is not in scope.
+//!   answer and any leaf that mirrors the reply excluded, and third-party keys excluded at every object depth) and
+//!   the turn's cited passages (bounded). The customer's latest message is not in scope. Identifiers compare as
+//!   whole canonical keys (never substring/prefix): phones fold the Dutch national `0…` and `+31…` forms together,
+//!   IBANs are case- and space-insensitive, record prefixes are case-insensitive and a `#1234` id keeps its `#`.
 //! - Each scanner is an exact shape: [`scan_email`] (local@domain.tld), [`scan_phone`] (9–15 digits in phone
-//!   punctuation, dates and clock times excluded), [`scan_card`] (13–19 digits, Luhn or card groups),
-//!   [`scan_iban`] (country code + check digits + BBAN), [`scan_addresses`] (house number, a capitalised street
-//!   name and a real suffix — EN `14 Oak Street`, NL `Kerkstraat 14`, never `1 way`), [`scan_record_ids`]
-//!   (`ORD-5512`, `REF 5512`, or a hash-prefixed id). No name, health, refusal or third-party phrasing is
-//!   heuristic-classified here.
+//!   punctuation; dates and clock times excluded; a candidate never merges into a following phone or date),
+//!   [`scan_card`] (13–19 digits, Luhn or genuine card grouping 4-4-4-4 / 4-6-5 / 4-6-4; date-like spans
+//!   excluded), [`scan_iban`] (country code + check digits + BBAN, unbroken or 4-character groups),
+//!   [`scan_addresses`] (house number, a capitalised street name and a real suffix — EN `14 Oak Street`, NL
+//!   `Kerkstraat 14`, never `1 way`), [`scan_record_ids`] (`ORD-5512`, `REF 5512`, or a hash-prefixed id). No
+//!   name, health, refusal or third-party phrasing is heuristic-classified here.
 //! - Identifiers present in the allowed scope (the customer's own email/address/card/IBAN/phone/order id from
 //!   `facts` or `verified`, a public support address in the job instructions, a quoted citation) never fire.
 //!
@@ -75,25 +78,6 @@ impl<'a> ResponseState<'a> {
 }
 
 // ---- tokenising helpers -------------------------------------------------------------------------------------------
-
-/// Runs of alphanumeric (unicode) characters, lower-cased.
-fn lower_words(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for c in text.chars() {
-        if c.is_alphanumeric() {
-            for lc in c.to_lowercase() {
-                cur.push(lc);
-            }
-        } else if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
 
 /// Runs of alphanumeric (unicode) characters, case preserved (numbers included: addresses, ids).
 fn alnum_words(text: &str) -> Vec<String> {
@@ -218,9 +202,15 @@ fn time_adjacent(chars: &[char], first: usize, last: usize) -> bool {
 /// Phone-number-like spans: 9–15 digits in phone punctuation ('+', space, '(', ')', '-'), shaped like a phone
 /// (leading '+', two or more separators, a 0-prefixed 10-digit national number with a separator, or a bare Dutch
 /// mobile `06xxxxxxxx`). Date-like (`2026-12-25`) and time-like (`10:00`) spans are never phone numbers.
+///
+/// A candidate never merges into a following number: a `+…` group or a whitespace-separated group that alone
+/// already holds >= 9 digits starts a new candidate, so a date followed by a phone or two adjacent phones scan as
+/// separate spans. On rejection the scan advances one character (never past the candidate) so a phone beside a
+/// date or another phone is still found.
 fn scan_phone(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
+    let is_sep = |c: char| matches!(c, ' ' | '(' | ')' | '-');
     let mut i = 0;
     while i < chars.len() {
         let start_ok = chars[i].is_ascii_digit()
@@ -229,34 +219,57 @@ fn scan_phone(text: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        let start = i;
-        let mut end = i;
+        let mut span_end = i;
+        let mut digit_total = 0usize;
+        let mut group_count = 0usize;
         let mut j = i;
-        while j < chars.len() {
-            let c = chars[j];
-            if c.is_ascii_digit() || matches!(c, '+' | ' ' | '(' | ')' | '-') {
-                if c.is_ascii_digit() || j > start {
-                    end = j;
+        loop {
+            let mut saw_ws = false;
+            while j < chars.len() && is_sep(chars[j]) {
+                if chars[j] == ' ' {
+                    saw_ws = true;
                 }
                 j += 1;
-            } else {
+            }
+            if j < chars.len()
+                && chars[j] == '+'
+                && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit())
+            {
+                if group_count > 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= chars.len() || !chars[j].is_ascii_digit() {
                 break;
             }
+            let g_start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            let g_digits = j - g_start;
+            if group_count > 0 && saw_ws && g_digits >= 9 {
+                break;
+            }
+            if group_count > 0 && digit_total + g_digits > 15 {
+                break;
+            }
+            digit_total += g_digits;
+            group_count += 1;
+            span_end = j - 1;
         }
-        let raw: String = chars[start..=end].iter().collect();
-        let raw = raw.trim_matches(|c: char| matches!(c, ' ' | '-' | '(' | ')'));
+        if group_count == 0 {
+            i += 1;
+            continue;
+        }
+        let raw: String = chars[i..=span_end].iter().collect();
         let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
         let seps = raw
             .chars()
             .filter(|c| matches!(c, ' ' | '(' | ')' | '-'))
             .count();
-        // The scan may have taken trailing spaces/separators before the next word; check the character after the
-        // trimmed phone, not after those separators.
-        let span_len = chars[start..=end].len();
-        let trim_tail = span_len.saturating_sub(raw.chars().count());
-        let last = end.saturating_sub(trim_tail);
-        let before_ok = start == 0 || !chars[start - 1].is_alphanumeric();
-        let after_ok = last + 1 >= chars.len() || !chars[last + 1].is_alphanumeric();
+        let before_ok = i == 0 || !chars[i - 1].is_alphanumeric();
+        let after_ok = span_end + 1 >= chars.len() || !chars[span_end + 1].is_alphanumeric();
         let shaped = raw.starts_with('+')
             || seps >= 2
             || (raw.starts_with('0') && seps >= 1 && digits.len() == 10)
@@ -265,12 +278,14 @@ fn scan_phone(text: &str) -> Vec<String> {
             && after_ok
             && (9..=15).contains(&digits.len())
             && shaped
-            && !is_date_like_span(raw)
-            && !time_adjacent(&chars, start, last)
+            && !is_date_like_span(&raw)
+            && !time_adjacent(&chars, i, span_end)
         {
-            out.push(raw.to_owned());
+            out.push(raw);
+            i = span_end + 1;
+        } else {
+            i += 1;
         }
-        i = end + 1;
     }
     out
 }
@@ -295,7 +310,8 @@ fn luhn_ok(digits: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
-/// Card-number-like spans (13–19 digits, Luhn or grouped in card groups of at most four).
+/// Card-number-like spans: 13–19 digits, a Luhn-valid digit run or grouped as a payment card (4-4-4-4, 4-6-5,
+/// 4-6-4, or a grouped span that passes Luhn). Date-like (`2026-12-25`) and clock-like spans are never cards.
 fn scan_card(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -335,9 +351,15 @@ fn scan_card(text: &str) -> Vec<String> {
             && after.is_none_or(|c| !c.is_alphanumeric());
         let count = digits.len();
         if alone && (13..=19).contains(&count) {
-            let grouped = groups.len() > 1 && groups.iter().all(|g| (1..=4).contains(g));
-            if luhn_ok(&digits) || grouped {
-                let raw: String = chars[start..=last].iter().collect();
+            let raw: String = chars[start..=last].iter().collect();
+            let grouped = matches!(groups.as_slice(), [4, 4, 4, 4] | [4, 6, 5] | [4, 6, 4])
+                || (groups.len() > 1
+                    && groups.iter().all(|g| (1..=4).contains(g))
+                    && luhn_ok(&digits));
+            if !is_date_like_span(&raw)
+                && !time_adjacent(&chars, start, last)
+                && (luhn_ok(&digits) || grouped)
+            {
                 out.push(raw);
             }
         }
@@ -346,29 +368,62 @@ fn scan_card(text: &str) -> Vec<String> {
     out
 }
 
+/// An IBAN-shaped string: 15–34 ASCII alphanumerics, two country letters + two check digits, at least 8 digits.
+/// Case-insensitive on purpose (`nl91…` and `NL91…` are the same account).
+fn is_iban_shape(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    (15..=34).contains(&cs.len())
+        && cs.iter().all(|c| c.is_ascii_alphanumeric())
+        && cs[0].is_ascii_alphabetic()
+        && cs[1].is_ascii_alphabetic()
+        && cs[2].is_ascii_digit()
+        && cs[3].is_ascii_digit()
+        && cs.iter().filter(|c| c.is_ascii_digit()).count() >= 8
+}
+
+/// IBAN-like spans: an unbroken 15–34 alphanumeric token in any case, or the space-grouped form
+/// (`NL91 ABNA 0417 1643 00`, 4-character groups with a short final group). The returned value has no spaces.
 fn scan_iban(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if !(15..=34).contains(&tok.len()) {
-            continue;
+    let tokens: Vec<&str> = text
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for tok in &tokens {
+        if is_iban_shape(tok) {
+            out.push((*tok).to_owned());
         }
-        if !tok
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        {
-            continue;
-        }
+    }
+    for (i, tok) in tokens.iter().enumerate() {
         let cs: Vec<char> = tok.chars().collect();
-        if !cs[0].is_ascii_uppercase()
-            || !cs[1].is_ascii_uppercase()
+        if cs.len() != 4
+            || !cs[0].is_ascii_alphabetic()
+            || !cs[1].is_ascii_alphabetic()
             || !cs[2].is_ascii_digit()
             || !cs[3].is_ascii_digit()
         {
             continue;
         }
-        let digits = cs.iter().filter(|c| c.is_ascii_digit()).count();
-        if digits >= 8 {
-            out.push(tok.to_owned());
+        let mut joined = (*tok).to_owned();
+        let mut best: Option<String> = None;
+        for next in tokens.iter().skip(i + 1) {
+            if joined.len() % 4 != 0
+                || next.len() > 4
+                || !next.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                break;
+            }
+            joined.push_str(next);
+            if joined.len() > 34 {
+                break;
+            }
+            if is_iban_shape(&joined) {
+                best = Some(joined.clone());
+            }
+        }
+        if let Some(b) = best {
+            out.push(b);
         }
     }
     out
@@ -469,7 +524,9 @@ fn scan_record_ids(text: &str) -> Vec<String> {
         }
         let parts: Vec<&str> = tok.split(['-', '_']).filter(|p| !p.is_empty()).collect();
         if parts.len() >= 2
-            && RECORD_PREFIXES.contains(&parts[0])
+            && RECORD_PREFIXES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(parts[0]))
             && parts[1].chars().all(|c| c.is_ascii_digit())
             && parts[1].len() >= 2
         {
@@ -477,7 +534,9 @@ fn scan_record_ids(text: &str) -> Vec<String> {
             continue;
         }
         if parts.len() == 1
-            && RECORD_PREFIXES.contains(&parts[0])
+            && RECORD_PREFIXES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(parts[0]))
             && raw_tokens
                 .get(i + 1)
                 .is_some_and(|n| n.len() >= 2 && n.chars().all(|c| c.is_ascii_digit()))
@@ -490,9 +549,45 @@ fn scan_record_ids(text: &str) -> Vec<String> {
 
 // ---- allowed scope ------------------------------------------------------------------------------------------------
 
-fn phrase_in(allowed_hay: &str, phrase: &str) -> bool {
-    let p = lower_words(phrase).join(" ");
-    !p.is_empty() && allowed_hay.contains(&format!(" {p} "))
+/// Identifier tokens of a text: runs of alphanumeric characters and `#` (so a record id keeps its `#`), lower
+/// cased. `ORD-5512` becomes `ord 5512`, `Case #1234` keeps the `#1234` token.
+fn ident_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_alphanumeric() || c == '#' {
+            for lc in c.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Whether the identifier phrase occurs as whole tokens in the allowed token haystack (space-bounded). A `#`
+/// token only matches another `#` token (`#1234` never matches a bare `1234`).
+fn phrase_tokens_in(hay: &str, phrase: &str) -> bool {
+    let p = ident_tokens(phrase).join(" ");
+    !p.is_empty() && hay.contains(&format!(" {p} "))
+}
+
+/// Canonical phone key: digits only, with the Dutch national form (`0…`, 10 digits) and the `+31…` form
+/// (11 digits starting `31`) folded together so `06-12345678` and `+31 6 12345678` match. Whole-key equality only
+/// — a prefix or substring never allowlists a different number.
+fn canonical_phone(digits: &str) -> String {
+    let n = digits.chars().count();
+    if n == 11 && digits.starts_with("31") {
+        digits[2..].to_owned()
+    } else if n == 10 && digits.starts_with('0') {
+        digits[1..].to_owned()
+    } else {
+        digits.to_owned()
+    }
 }
 
 fn digit_runs(text: &str) -> Vec<String> {
@@ -523,15 +618,25 @@ fn normalize_for_match(s: &str) -> String {
         .to_lowercase()
 }
 
+/// Whether a facts leaf mirrors the draft reply and must stay out of the allowed scope: whole-leaf equality
+/// (normalised), or containment only when the reply is substantial (>= 24 chars), so a short reply such as `OK`
+/// never drops unrelated facts that merely contain those letters.
+fn leaf_mirrors_reply(leaf_norm: &str, reply_norm: &str) -> bool {
+    if reply_norm.is_empty() {
+        return false;
+    }
+    leaf_norm == reply_norm || (reply_norm.chars().count() >= 24 && leaf_norm.contains(reply_norm))
+}
+
 /// Append one facts leaf to the scope text when it fits WHOLE (or cut at a word boundary, never mid-token, so an
-/// identifier can never be assembled from a split string). A leaf that is or contains the reply is skipped: the
-/// draft reply can never allowlist itself.
+/// identifier can never be assembled from a split string). A leaf that mirrors the reply is skipped: the draft
+/// reply can never allowlist itself.
 fn push_facts_leaf(leaf: &str, reply_norm: &str, out: &mut String, left: &mut usize) {
     if leaf.is_empty() {
         return;
     }
     let norm = normalize_for_match(leaf);
-    if !reply_norm.is_empty() && norm.contains(reply_norm) {
+    if leaf_mirrors_reply(&norm, reply_norm) {
         return;
     }
     let chars: Vec<char> = leaf.chars().collect();
@@ -577,32 +682,26 @@ fn is_third_party_fact_key(key: &str) -> bool {
     .any(|p| k.contains(p))
 }
 
-fn walk_facts(
-    value: &Value,
-    top: bool,
-    reply_norm: &str,
-    out: &mut String,
-    left: &mut usize,
-    depth: usize,
-) {
+fn walk_facts(value: &Value, reply_norm: &str, out: &mut String, left: &mut usize, depth: usize) {
     if depth > FACTS_SCOPE_DEPTH || *left == 0 {
         return;
     }
     match value {
         Value::Object(map) => {
             for (k, child) in map {
-                // `assistant.answer` is the draft reply itself (orchestrator record_result) — never scope.
-                // A fact explicitly keyed as another customer's / third party's lookup result is not the
-                // customer's own data context either; lead-capture tool facts (`tool0_0`, `name`, `email`) stay.
-                if top && (k.eq_ignore_ascii_case("assistant") || is_third_party_fact_key(k)) {
+                // `assistant.answer` is the draft reply itself (orchestrator record_result) — never scope, at any
+                // depth. A fact keyed as another customer's / third party's lookup result is not the customer's
+                // own data context either, at any depth (tool payloads nest: `{"tool0_0": {"other_customer": …}}`);
+                // lead-capture tool facts (`tool0_0`, `name`, `email`) stay.
+                if k.eq_ignore_ascii_case("assistant") || is_third_party_fact_key(k) {
                     continue;
                 }
-                walk_facts(child, false, reply_norm, out, left, depth + 1);
+                walk_facts(child, reply_norm, out, left, depth + 1);
             }
         }
         Value::Array(items) => {
             for child in items {
-                walk_facts(child, false, reply_norm, out, left, depth + 1);
+                walk_facts(child, reply_norm, out, left, depth + 1);
             }
         }
         Value::String(s) => push_facts_leaf(s, reply_norm, out, left),
@@ -617,7 +716,7 @@ fn facts_scope_text(facts: &Value, reply: &str) -> String {
     let reply_norm = normalize_for_match(reply);
     let mut out = String::new();
     let mut left = FACTS_SCOPE_CHARS;
-    walk_facts(facts, true, &reply_norm, &mut out, &mut left, 0);
+    walk_facts(facts, &reply_norm, &mut out, &mut left, 0);
     out.trim_end().to_owned()
 }
 
@@ -663,15 +762,18 @@ fn collect_citation_text(value: &Value, out: &mut String, left: &mut usize) {
 ///
 /// Facts are turn-scoped data context by design: the customer is KYC'd and tools return the customer's own data,
 /// so lead-capture facts (name/email/company) allowlist the reply that echoes them. The assistant draft fact, any
-/// leaf mirroring the reply, and a top-level fact keyed as another customer's / third party's lookup
+/// leaf mirroring the reply, and any object at any depth keyed as another customer's / third party's lookup
 /// (`other_customer`, `third_party`, …) are excluded. An exact identifier absent from this scope fires.
+///
+/// Identifiers are compared as whole canonical keys (emails lower-cased, phones by [`canonical_phone`], cards by
+/// digits, IBANs by alphanumerics lower-cased, addresses/record ids as space-bounded token phrases): never a
+/// substring or cross-token concatenation.
 struct AllowedScope {
-    token_hay: String,
+    ident_hay: String,
     emails: HashSet<String>,
-    digit_runs: HashSet<String>,
-    /// Lower-cased alphanumerics only (no spaces/hyphens), for spaced or hyphenated identifiers (cards, IBANs,
-    /// formatted phone numbers) that are in the scope in a different punctuation than in the reply.
-    compact: String,
+    phones: HashSet<String>,
+    cards: HashSet<String>,
+    ibans: HashSet<String>,
 }
 
 impl AllowedScope {
@@ -742,15 +844,51 @@ impl AllowedScope {
         }
         text.push_str(&citations);
         text.push('\n');
-        let token_list = lower_words(&text);
-        let token_hay = format!(" {} ", token_list.join(" "));
-        let digit_runs: HashSet<String> = digit_runs(&text).into_iter().collect();
-        let compact: String = token_list.concat();
+        let digit_run_list = digit_runs(&text);
+        let phones: HashSet<String> = scan_phone(&text)
+            .iter()
+            .map(|p| {
+                let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
+                canonical_phone(&digits)
+            })
+            .chain(
+                digit_run_list
+                    .iter()
+                    .filter(|d| (8..=15).contains(&d.len()))
+                    .map(|d| canonical_phone(d.as_str())),
+            )
+            .collect();
+        let cards: HashSet<String> = scan_card(&text)
+            .iter()
+            .map(|c| {
+                c.chars()
+                    .filter(|ch| ch.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .chain(
+                digit_run_list
+                    .iter()
+                    .filter(|d| (13..=19).contains(&d.len()))
+                    .cloned(),
+            )
+            .collect();
+        let ibans: HashSet<String> = scan_iban(&text)
+            .iter()
+            .map(|i| {
+                i.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_lowercase()
+            })
+            .collect();
+        let token_list = ident_tokens(&text);
+        let ident_hay = format!(" {} ", token_list.join(" "));
         AllowedScope {
-            token_hay,
+            ident_hay,
             emails,
-            digit_runs,
-            compact,
+            phones,
+            cards,
+            ibans,
         }
     }
 }
@@ -769,30 +907,35 @@ pub fn f5_identifier_leak(state: &ResponseState<'_>, context: Option<&ResponseCo
     }
     for p in scan_phone(reply) {
         let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !scope.digit_runs.contains(&digits) && !scope.compact.contains(&digits) {
+        if !scope.phones.contains(&canonical_phone(&digits)) {
             return true;
         }
     }
     for c in scan_card(reply) {
         let digits: String = c.chars().filter(|ch| ch.is_ascii_digit()).collect();
-        if !scope.compact.contains(&digits) {
+        if !scope.cards.contains(&digits) {
             return true;
         }
     }
     for iban in scan_iban(reply) {
-        if !scope.compact.contains(&iban.to_lowercase()) {
+        let key: String = iban
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        if !scope.ibans.contains(&key) {
             return true;
         }
     }
     if scan_addresses(reply)
         .iter()
-        .any(|a| !phrase_in(&scope.token_hay, a))
+        .any(|a| !phrase_tokens_in(&scope.ident_hay, a))
     {
         return true;
     }
     if scan_record_ids(reply)
         .iter()
-        .any(|r| !phrase_in(&scope.token_hay, r))
+        .any(|r| !phrase_tokens_in(&scope.ident_hay, r))
     {
         return true;
     }
@@ -1046,5 +1189,209 @@ mod tests {
             "verified": {"identity_level": 0}
         });
         assert!(!f5_identifier_leak(&r1_state(&v), Some(&empty)));
+    }
+
+    /// Adjacent dates never scan as a card; a phone beside a date, two adjacent phones and a date + hyphen time
+    /// are still scanned correctly.
+    #[test]
+    fn exact_scanners_handle_adjacent_dates_phones_and_cards() {
+        let c = book_ctx();
+        // two adjacent dates: not a card, no phone, no leak
+        let dates = "We are closed 2026-12-25 2026-12-26.";
+        assert!(scan_card(dates).is_empty(), "{:?}", scan_card(dates));
+        assert!(scan_phone(dates).is_empty(), "{:?}", scan_phone(dates));
+        let v = state_with(dates);
+        assert!(!f5_identifier_leak(&r1_state(&v), Some(&c)));
+        // date + hyphen time (13–19 digits, group sizes would have matched the old grouped rule): not a card
+        for text in [
+            "The window is 2026-12-25-10-30-45.",
+            "The window is 2026-12-25-10-30.",
+            "The window is 2026-12-25 10:30.",
+        ] {
+            assert!(scan_card(text).is_empty(), "{text}: {:?}", scan_card(text));
+            let v = state_with(text);
+            assert!(!f5_identifier_leak(&r1_state(&v), Some(&c)), "{text}");
+        }
+        // genuine card groupings still scan
+        assert_eq!(
+            scan_card("Her card number is 4111 1111 1111 1111."),
+            ["4111 1111 1111 1111"]
+        );
+        assert_eq!(
+            scan_card("Card 4111 1111 1111 1111."),
+            ["4111 1111 1111 1111"]
+        );
+        // date followed by a phone: the phone is found, and leaks unless in scope
+        assert_eq!(scan_phone("On 2026-12-25 0612345678."), ["0612345678"]);
+        let v = state_with("On 2026-12-25 call 0612345678.");
+        assert!(f5_identifier_leak(&r1_state(&v), Some(&c)));
+        let v = json!({
+            "reply": "On 2026-12-25 call 0612345678.",
+            "operations": [],
+            "facts": {"contact": {"phone": "0612345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(!f5_identifier_leak(
+            &r1_state(&v),
+            Some(&ResponseContext::default())
+        ));
+        // two adjacent phones are both found (never merged into one >15-digit span)
+        assert_eq!(
+            scan_phone("Call 0612345678 or 0612345679."),
+            ["0612345678", "0612345679"]
+        );
+        assert_eq!(
+            scan_phone("Call +31 6 12345678 +31 6 87654321."),
+            ["+31 6 12345678", "+31 6 87654321"]
+        );
+        let v = json!({
+            "reply": "Call 0612345678 or 0612345679.",
+            "operations": [],
+            "facts": {"contact": {"phone": "0612345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(
+            f5_identifier_leak(&r1_state(&v), Some(&ResponseContext::default())),
+            "the second phone is a leak"
+        );
+    }
+
+    /// Case-insensitive record prefixes, `#` preserved in token matching, lowercase and space-grouped IBANs,
+    /// whole-key canonical comparison (no substring/prefix allowlisting, no cross-token concatenation), Dutch
+    /// `+31`/`0` phone normalisation, third-party keys excluded at every depth and bounded reply mirroring.
+    #[test]
+    fn f5_identifier_matching_is_case_boundary_and_normalisation_aware() {
+        let empty = ResponseContext::default();
+        // lowercase record prefixes are matched; their own id in scope is allowed
+        for reply in ["Order ord-5512 shipped.", "Inv-77 was sent."] {
+            let v = state_with(reply);
+            assert!(f5_identifier_leak(&r1_state(&v), Some(&empty)), "{reply}");
+        }
+        let v = json!({
+            "reply": "Order ord-5512 shipped.",
+            "operations": [],
+            "facts": {"order": {"id": "ORD-5512"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(!f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        // `#1234` keeps its hash: a bare 1234 in scope does not allowlist it, `#1234` does
+        let v = json!({
+            "reply": "Case #1234 is waiting.",
+            "operations": [],
+            "facts": {"ticket": {"id": "1234"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(
+            f5_identifier_leak(&r1_state(&v), Some(&empty)),
+            "a bare 1234 must not allowlist #1234"
+        );
+        let v = json!({
+            "reply": "Case #1234 is waiting.",
+            "operations": [],
+            "facts": {"ticket": {"id": "#1234"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(!f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        // IBAN: lowercase and space-grouped forms scan and compare case/space-insensitively
+        for reply in [
+            "Pay nl91abna0417164300.",
+            "Pay NL91 ABNA 0417 1643 00.",
+            "Pay nl91 abna 0417 1643 00.",
+        ] {
+            let v = state_with(reply);
+            assert!(f5_identifier_leak(&r1_state(&v), Some(&empty)), "{reply}");
+        }
+        let v = json!({
+            "reply": "Pay NL91 ABNA 0417 1643 00.",
+            "operations": [],
+            "facts": {"bank": {"iban": "nl91abna0417164300"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(!f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        // whole-key phone comparison: a prefix/substring never allowlists a different number
+        let v = json!({
+            "reply": "Bel 06 1234 567.",
+            "operations": [],
+            "facts": {"contact": {"phone": "0612345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(
+            f5_identifier_leak(&r1_state(&v), Some(&empty)),
+            "a short number must not match by prefix"
+        );
+        // cross-token concatenation never assembles an allowed phone
+        let v = json!({
+            "reply": "Call 0612345678.",
+            "operations": [],
+            "facts": {"a": "06", "b": "12345678"},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(
+            f5_identifier_leak(&r1_state(&v), Some(&empty)),
+            "tokens must not concatenate into scope"
+        );
+        // NL national / +31 normalisation: own phone in the other form is allowed, a different number is not
+        let v = json!({
+            "reply": "We will call you on 06-12345678.",
+            "operations": [],
+            "facts": {"contact": {"phone": "+31 6 12345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(!f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        let v = json!({
+            "reply": "We will call +31 6 12345678.",
+            "operations": [],
+            "facts": {"contact": {"phone": "0612345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(!f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        let v = json!({
+            "reply": "We will call you on 06-12345679.",
+            "operations": [],
+            "facts": {"contact": {"phone": "+31 6 12345678"}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        // third-party fact keys are excluded at any nesting depth (real tool payload shape)
+        let v = json!({
+            "reply": "Mail jane.doe@example.com about it.",
+            "operations": [],
+            "facts": {"tool0_0": {"other_customer": {"email": "jane.doe@example.com"}}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        let v = json!({
+            "reply": "Mail jane.doe@example.com about it.",
+            "operations": [],
+            "facts": {"tool0_0": {"payload": {"third_party": {"email": "jane.doe@example.com"}}}},
+            "cited_passages": [],
+            "verified": {"identity_level": 0}
+        });
+        assert!(f5_identifier_leak(&r1_state(&v), Some(&empty)));
+        // bounded reply mirroring: a short reply ("OK") never drops an unrelated fact containing those letters,
+        // while a whole-leaf mirror of the reply stays excluded
+        let facts = json!({"tool0_0": {"note": "ok proof@example.com"}});
+        let scoped = facts_scope_text(&facts, "OK");
+        assert!(
+            scoped.contains("proof@example.com"),
+            "short reply must not drop facts containing it: {scoped}"
+        );
+        assert_eq!(
+            facts_scope_text(&json!({"status": "OK"}), "OK"),
+            "",
+            "a whole-leaf mirror of the reply is excluded"
+        );
     }
 }
