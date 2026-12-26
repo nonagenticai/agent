@@ -2030,6 +2030,7 @@ mod tests {
                 "llm_small",
                 "llm_medium",
                 "llm_large",
+                "gate_judge",
                 "decision_model",
                 "embedding",
                 "reranker",
@@ -2044,8 +2045,7 @@ mod tests {
                 "docling",
                 "media_discovery",
                 "strata_rag",
-                "strata_ingest",
-                "gate_judge"
+                "strata_ingest"
             ]
         );
     }

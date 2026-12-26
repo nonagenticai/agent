@@ -9,9 +9,9 @@ model services, and no `byo_mode`, `local_allowed` or `platform_only` switch. A 
 is the typed state `unconfigured`. A missing `strata_rag` or `strata_ingest` override row uses the
 deployment's `standard_dependency`. Strata overrides are optional base/token pairs.
 
-Canonical keys, in catalogue order: `llm_small`, `llm_medium`, `llm_large`, `decision_model`,
+Canonical keys, in catalogue order: `llm_small`, `llm_medium`, `llm_large`, `gate_judge`, `decision_model`,
 `embedding`, `reranker`, `vlm`, `ocr`, `asr`, `tts`, `image_gen`, `video_gen`, `unlimited_svg`,
-`jeveration`, `docling`, `media_discovery`, `strata_rag`, `strata_ingest`, `gate_judge`.
+`jeveration`, `docling`, `media_discovery`, `strata_rag`, `strata_ingest`.
 
 LLM tiers are independent registrations: each has its own `provider`, `api_format`,
 `destination_url`, `model` and `token`. `decision_model` is provider-neutral; `systemone_jev` is a
@@ -166,5 +166,5 @@ and pins in all three repos together.
 
 | File | SHA-256 |
 |---|---|
-| `catalogue.json` | `b7bdc1e1bde6560bd6f28b5ff46d263dcc851b6b1e4628f265f471e25313c059` |
+| `catalogue.json` | `ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db` |
 | `destination-policy.json` | `dbc6f095fb67fb3c70e08a050d7e4c97c9e8642db2d876ebc7ccc4ffcaa14f0f` |

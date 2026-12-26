@@ -113,11 +113,11 @@ async fn contract_v2_files_are_pinned() {
     let contract = std::fs::read(dir.join("contract.md")).expect("contract.md");
     assert_eq!(
         sha256_hex(&catalogue),
-        "b7bdc1e1bde6560bd6f28b5ff46d263dcc851b6b1e4628f265f471e25313c059"
+        "ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"
     );
     assert_eq!(
         services::contract_sha256(&catalogue),
-        "b7bdc1e1bde6560bd6f28b5ff46d263dcc851b6b1e4628f265f471e25313c059"
+        "ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"
     );
     assert_eq!(
         sha256_hex(&policy_json),
@@ -125,7 +125,7 @@ async fn contract_v2_files_are_pinned() {
     );
     assert_eq!(
         sha256_hex(&contract),
-        "8b755847c5c672edc6c205c871f78fceb2eee1eb4253a96018dc4c0e25b1b29a"
+        "26c152110b7cb0da82c99bac51522027caedbddae5edd675803acbbb91949760"
     );
     let c: Value = serde_json::from_slice(&catalogue).expect("catalogue parses");
     let keys: Vec<&str> = c["services"]
@@ -135,10 +135,10 @@ async fn contract_v2_files_are_pinned() {
         .map(|s| s["key"].as_str().expect("key"))
         .collect();
     assert_eq!(keys.len(), 19, "19 canonical keys: {keys:?}");
-    assert_eq!(keys[18], "gate_judge");
-    assert_eq!(keys[14], "docling");
-    assert_eq!(keys[15], "media_discovery");
-    assert_eq!(keys[16], "strata_rag");
+    assert_eq!(keys[3], "gate_judge");
+    assert_eq!(keys[15], "docling");
+    assert_eq!(keys[16], "media_discovery");
+    assert_eq!(keys[17], "strata_rag");
     let p: Value = serde_json::from_slice(&policy_json).expect("policy parses");
     assert_eq!(p["policy"]["query_string"], "allow_preserve");
     assert_eq!(p["policy"]["url_fragment"], "refuse");
@@ -841,7 +841,7 @@ async fn gate_judge_registers_lists_and_probes_write_only() {
     assert_eq!(s, StatusCode::OK, "{list}");
     let items = list["services"].as_array().expect("services");
     assert_eq!(items.len(), 19, "{list}");
-    assert_eq!(items[18]["service"], "gate_judge", "{list}");
+    assert_eq!(items[3]["service"], "gate_judge", "{list}");
     let outbox: i64 =
         sqlx::query_scalar("SELECT count(*) FROM provision_outbox WHERE tenant_id = $1")
             .bind(tenant)

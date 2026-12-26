@@ -696,6 +696,58 @@
     {
       "absent_behavior": "unconfigured",
       "closed_field_values": {},
+      "default_model": null,
+      "default_model_format": null,
+      "formats": [
+        "openai_chat",
+        "inference_router",
+        "anthropic_messages",
+        "google_generate_content"
+      ],
+      "group": "llm",
+      "key": "gate_judge",
+      "label": "R1 gate judge",
+      "optional_fields": [],
+      "probe": {
+        "auth": "format_auth_header_when_token_present",
+        "method": "GET",
+        "on_absent": "unconfigured",
+        "path_by_format": {
+          "anthropic_messages": "/v1/models",
+          "google_generate_content": "/v1beta/models",
+          "inference_router": "/health",
+          "openai_chat": "/v1/models"
+        },
+        "redirects": "refuse",
+        "states": [
+          "reachable",
+          "unauthorized",
+          "unexpected_status",
+          "unreachable",
+          "destination_not_allowed",
+          "unconfigured"
+        ]
+      },
+      "provider_label": "Provider",
+      "required_any_of": [],
+      "required_fields": [
+        "provider",
+        "api_format",
+        "destination_url",
+        "model",
+        "token"
+      ],
+      "settings_schema": {
+        "additional_properties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "slot_sync": null,
+      "strata_standard_dependency": false
+    },
+    {
+      "absent_behavior": "unconfigured",
+      "closed_field_values": {},
       "decision_semantics": {
         "chat_formats": [
           "openai_chat",
@@ -1439,58 +1491,6 @@
       },
       "slot_sync": null,
       "strata_standard_dependency": true
-    },
-    {
-      "absent_behavior": "unconfigured",
-      "closed_field_values": {},
-      "default_model": null,
-      "default_model_format": null,
-      "formats": [
-        "openai_chat",
-        "inference_router",
-        "anthropic_messages",
-        "google_generate_content"
-      ],
-      "group": "llm",
-      "key": "gate_judge",
-      "label": "R1 gate judge",
-      "optional_fields": [],
-      "probe": {
-        "auth": "format_auth_header_when_token_present",
-        "method": "GET",
-        "on_absent": "unconfigured",
-        "path_by_format": {
-          "anthropic_messages": "/v1/models",
-          "google_generate_content": "/v1beta/models",
-          "inference_router": "/health",
-          "openai_chat": "/v1/models"
-        },
-        "redirects": "refuse",
-        "states": [
-          "reachable",
-          "unauthorized",
-          "unexpected_status",
-          "unreachable",
-          "destination_not_allowed",
-          "unconfigured"
-        ]
-      },
-      "provider_label": "Provider",
-      "required_any_of": [],
-      "required_fields": [
-        "provider",
-        "api_format",
-        "destination_url",
-        "model",
-        "token"
-      ],
-      "settings_schema": {
-        "additional_properties": false,
-        "properties": {},
-        "type": "object"
-      },
-      "slot_sync": null,
-      "strata_standard_dependency": false
     }
   ],
   "slot_sync": {

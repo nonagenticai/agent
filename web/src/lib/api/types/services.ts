@@ -8,6 +8,7 @@ export const SERVICE_KEYS = [
 	'llm_small',
 	'llm_medium',
 	'llm_large',
+	'gate_judge',
 	'decision_model',
 	'embedding',
 	'reranker',
