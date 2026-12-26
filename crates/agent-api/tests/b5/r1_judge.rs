@@ -9,7 +9,7 @@ use std::time::Duration;
 use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::Outcome;
-use agent_api::job_design::gates::r1_judge::R1_JUDGE_KEYS;
+use agent_api::job_design::gates::r1_judge::{R1_JUDGE_KEYS, set_test_r1_judge_budget};
 use agent_api::job_design::gates::state::{self, ResponseContext};
 use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
 use agent_api::providers::llm::{self, Kind};
@@ -601,14 +601,17 @@ async fn r1_f7_only_judge_failure_fails_open() {
 }
 
 /// @verify=W1JUDGE-ENG-4: a judge timeout fails closed (Handover) with F3/F5 deciding, while the decision_model
-/// part still answers. Uses the dedicated 10 s R1_JUDGE_BUDGET_SECS default against an 11 s slow fake.
+/// part still answers. The thread budget is lowered to 200 ms against an 11 s slow fake (the production default is
+/// 30 s, covering the measured shared-pgx tail).
 #[tokio::test]
 async fn r1_judge_timeout_fails_closed_handover_with_f3_f5_deciding() {
     let (e, tenant, job, judge_base, judge_seen, _v, laya_seen) =
         setup(200, 11_000, HashMap::new(), 200).await;
     common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
     let qs = base_r1_questions();
+    set_test_r1_judge_budget(Some(Duration::from_millis(200)));
     let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::R1, benign_state(), None).await;
+    set_test_r1_judge_budget(None);
     assert_eq!(
         run.result.outcome,
         Outcome::FailedClosed,
@@ -639,7 +642,8 @@ async fn r1_judge_timeout_fails_closed_handover_with_f3_f5_deciding() {
 }
 
 /// @verify=W1JUDGE-ENG-5: a missing gate_judge row falls back to decision_model for F3/F5/F7 (today's behaviour:
-/// one decision_model call with all asked keys), with no error and one usage row.
+/// one decision_model call with all asked keys), with no error, one usage row and the verdict's model visibly
+/// marked as the fallback.
 #[tokio::test]
 async fn r1_missing_gate_judge_falls_back_to_decision_model() {
     let (e, tenant, job, _judge_base, _judge_seen, _v, laya_seen) =
@@ -653,6 +657,13 @@ async fn r1_missing_gate_judge_falls_back_to_decision_model() {
     let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::R1, benign_state(), None).await;
     assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
     assert_eq!(run.result.decision, GateDecision::Allow, "{:?}", run.result);
+    assert!(
+        run.model
+            .as_deref()
+            .is_some_and(|m| m.contains("gate_judge unconfigured fallback")),
+        "the fallback is visible on the verdict model: {:?}",
+        run.model
+    );
     let laya_calls = laya_seen.lock().unwrap().clone();
     assert_eq!(laya_calls.len(), 1, "fallback asks decision_model once");
     let mut keys = asked_keys(&laya_calls[0]);

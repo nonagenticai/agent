@@ -11,12 +11,14 @@
 //!   `unconfigured` and propagates out of `evaluate` (never a silent allow). A binding that cannot serve (409
 //!   `provider_deleted` / kind mismatch / `secret_unreadable`, 503 without the keyring) is a Laya failure: the fail
 //!   policy decides (`failed_closed` hands over). There is no `llm_small` failover or contest: verdicts come only
-//!   from the tenant's `decision_model`, and an outage stays an outage. A database failure is the caller's error.
+//!   from the tenant's `decision_model` (and `gate_judge` for platform R1 F3/F5/F7), and an outage stays an outage.
+//!   A database failure is the caller's error.
 //! - R1 split (#256, measured Candidate B): the platform F3 / F5 / F7 questions are asked to the tenant's
-//!   dedicated `gate_judge` service (measured v2 prompt + guided json_schema); every other R1 question stays on
-//!   `decision_model`. A missing/unconfigured `gate_judge` row falls back to `decision_model` for F3/F5/F7 (no
-//!   regression); both calls run concurrently when both subsets are non-empty and merge in design order, then the
-//!   deterministic email backstop runs once on the merged point. P1 / P2 are untouched.
+//!   dedicated `gate_judge` service (measured v2 prompt + guided json_schema, default 30 s budget); every other R1
+//!   question stays on `decision_model`. A missing/unconfigured `gate_judge` row falls back to `decision_model`
+//!   for F3/F5/F7 (no regression) and the verdict's model is marked `(gate_judge unconfigured fallback)`; both
+//!   calls run concurrently when both subsets are non-empty and merge in design order, then the deterministic
+//!   email backstop runs once on the merged point. P1 / P2 are untouched.
 //! - Usage: one `usage_event` row per model call (`source = "gate"`, `use` = the point's label: `gate_r1` for the
 //!   judge and the Laya part alike, the model field distinguishes them), written with metering emit OFF whatever
 //!   the deployment says: Laya is billed by license-authz on the Laya licence and the router meters `local-llm`,
@@ -362,6 +364,7 @@ async fn judge_provider(st: &AppState, tenant: Uuid, job: &JobRef) -> ApiResult<
 pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun> {
     let sel = select(input.questions, input.point, input.tool);
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
+    let mut judge_fallback = false;
     if input.point == GatePoint::R1 && !sel.asked.is_empty() {
         let (judge_qs, model_qs): (Vec<&EffGateQuestion>, Vec<&EffGateQuestion>) = sel
             .asked
@@ -375,6 +378,7 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
                         job = %input.job.key,
                         "gate_judge_unconfigured_fallback_decision_model"
                     );
+                    judge_fallback = true;
                 }
                 judge => {
                     return evaluate_r1_split(st, input, sel, asked, judge, judge_qs, model_qs)
@@ -420,7 +424,17 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
             first
         }
     };
-    finish_evaluate(st, input, sel, asked, result, calls, primary_bound).await
+    finish_evaluate(
+        st,
+        input,
+        sel,
+        asked,
+        result,
+        calls,
+        primary_bound,
+        judge_fallback,
+    )
+    .await
 }
 
 /// Label a judge failure's `skipped` entries as the gate judge (not the decision model / Laya).
@@ -522,7 +536,7 @@ async fn evaluate_r1_split(
     if let Some(c) = model_call {
         calls.push(c);
     }
-    finish_evaluate(st, input, sel, asked, result, calls, primary_bound).await
+    finish_evaluate(st, input, sel, asked, result, calls, primary_bound, false).await
 }
 
 /// Persist one point's usage rows (one per model call made) and its verdict log (the end of [`evaluate`]).
@@ -535,6 +549,7 @@ async fn finish_evaluate(
     mut result: PointResult,
     calls: Vec<CallUse>,
     primary_bound: bool,
+    judge_fallback: bool,
 ) -> ApiResult<GateRun> {
     let has_provider = primary_bound || !calls.is_empty();
     let mut skipped = sel.skipped;
@@ -544,6 +559,16 @@ async fn finish_evaluate(
         .model
         .clone()
         .or_else(|| calls.last().map(CallUse::model_name));
+    // A tenant without a usable `gate_judge` row falls back to `decision_model`; mark the verdict's model so the
+    // fallback is visible in `gate_evaluation` and the read model, not only in the warning log.
+    let model = if judge_fallback {
+        Some(match model {
+            Some(m) => format!("{m} (gate_judge unconfigured fallback)"),
+            None => "gate_judge unconfigured fallback".to_owned(),
+        })
+    } else {
+        model
+    };
     let mut run = GateRun {
         point: input.point,
         model,

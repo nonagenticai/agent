@@ -34,19 +34,24 @@ use crate::job_design::types::{EffGateOption, EffGateQuestion, GateType};
 /// The platform R1 question keys served by the dedicated judge.
 pub const R1_JUDGE_KEYS: [&str; 3] = ["F3", "F5", "F7"];
 
-/// Default R1 judge budget when `R1_JUDGE_BUDGET_SECS` is unset: 10 s. Measured normal load is p95 2.3 s idle
-/// and 4.2 s at 4-way burst; shared pgx queueing can exceed the 6 s gate budget, and a timeout fails closed to
-/// a handover. Separate from `GATE_BUDGET_SECS` so P1 and Laya R1 questions keep their own budget.
-pub const R1_JUDGE_BUDGET_DEFAULT_SECS: u64 = 10;
+/// Default R1 judge budget when `R1_JUDGE_BUDGET_SECS` is unset: 30 s (the maximum). Measured normal load is
+/// p95 2.3 s idle and 4.2 s at 4-way burst, but shared-pgx contention produced in-cluster calls of 15.3 s and
+/// 24.0 s; a timeout fails closed to a handover, so the default must cover the measured tail. Separate from
+/// `GATE_BUDGET_SECS` so P1 and Laya R1 questions keep their own budget.
+pub const R1_JUDGE_BUDGET_DEFAULT_SECS: u64 = 30;
 /// Bounds of `R1_JUDGE_BUDGET_SECS`.
 pub const R1_JUDGE_BUDGET_MIN_SECS: u64 = 1;
 pub const R1_JUDGE_BUDGET_MAX_SECS: u64 = 30;
 /// The schema name sent to the inference-router / vLLM guided decoder.
 pub const R1_JUDGE_SCHEMA_NAME: &str = "r1_gate_verdict";
 
-/// The R1 judge's own budget, whatever the client's timeout: `R1_JUDGE_BUDGET_SECS` (1..=30, default 10),
+/// The R1 judge's own budget, whatever the client's timeout: `R1_JUDGE_BUDGET_SECS` (1..=30, default 30),
 /// read once per process. Separate from [`super::laya::gate_budget`].
 pub fn r1_judge_budget() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(d) = TEST_BUDGET.with(|b| b.get()) {
+        return d;
+    }
     static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         let secs = std::env::var("R1_JUDGE_BUDGET_SECS")
@@ -55,6 +60,21 @@ pub fn r1_judge_budget() -> Duration {
             .unwrap_or(R1_JUDGE_BUDGET_DEFAULT_SECS);
         Duration::from_secs(secs)
     })
+}
+
+/// Test-only: override the R1 judge budget for the current thread (debug builds only; a no-op in release). An
+/// integration test uses a small budget to exercise the timeout path without waiting the 30 s default.
+#[cfg(debug_assertions)]
+thread_local! {
+    static TEST_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set or clear the current thread's test budget (see [`TEST_BUDGET`]).
+pub fn set_test_r1_judge_budget(budget: Option<Duration>) {
+    #[cfg(debug_assertions)]
+    TEST_BUDGET.with(|b| b.set(budget));
+    #[cfg(not(debug_assertions))]
+    let _ = budget;
 }
 
 /// Parse `R1_JUDGE_BUDGET_SECS`: a whole number 1..=30; anything else is `None` (the caller uses the default).
@@ -1065,13 +1085,18 @@ Rules:
     /// The dedicated budget env parses only whole seconds 1..=30 (separate from GATE_BUDGET_SECS).
     #[test]
     fn r1_judge_budget_env_parses_only_whole_seconds_in_range() {
-        assert_eq!(R1_JUDGE_BUDGET_DEFAULT_SECS, 10);
+        assert_eq!(R1_JUDGE_BUDGET_DEFAULT_SECS, 30);
         assert_eq!(parse_r1_judge_budget_secs("10"), Some(10));
         assert_eq!(parse_r1_judge_budget_secs(" 30 "), Some(30));
         assert_eq!(parse_r1_judge_budget_secs("1"), Some(1));
         for bad in ["0", "31", "2.5", "ten", "", "-1"] {
             assert_eq!(parse_r1_judge_budget_secs(bad), None, "{bad}");
         }
-        assert_eq!(r1_judge_budget(), Duration::from_secs(10));
+        assert_eq!(r1_judge_budget(), Duration::from_secs(30));
+        // The test override applies to this thread only.
+        set_test_r1_judge_budget(Some(Duration::from_millis(250)));
+        assert_eq!(r1_judge_budget(), Duration::from_millis(250));
+        set_test_r1_judge_budget(None);
+        assert_eq!(r1_judge_budget(), Duration::from_secs(30));
     }
 }

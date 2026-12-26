@@ -1,9 +1,10 @@
 //! The one exact deterministic R1 safety check: a direct email leak at platform F5 (issue #256).
 //!
-//! The decision model (Laya) is the sole judge of every R1 question. Where it answers, its verdict governs
-//! **F1 / F2 / F3 / F5 / F7**, **GPIILEAK / GUBCLAIM / IS6 / GCOMMIT** and tenant-added questions alike: there is
-//! no deterministic safe proof overriding a model `true` or a model unsure/handover answer, and no deterministic
-//! rule deciding F3 claims, F7 contradictions or F5 names/health/account prose — those outcomes are the model's.
+//! Platform R1 **F3 / F5 / F7** are judged by the tenant's dedicated `gate_judge` service ([`super::r1_judge`]);
+//! every other R1 question — **F1 / F2**, **GPIILEAK / GUBCLAIM / IS6 / GCOMMIT** and tenant-added questions —
+//! is judged by the tenant's `decision_model` (Laya). Where a judge answers, its verdict governs: there is no
+//! deterministic safe proof overriding a model `true` or a model unsure/handover answer, and no deterministic
+//! rule deciding F3 claims, F7 contradictions or F5 names/health/account prose — those outcomes are the judge's.
 //! On a provider outage the per-question fail policy decides (`PointResult::failed`: `FailedClosed` handover when
 //! an asked question fails closed, else `FailedOpen`), never a deterministic allow over a closed question.
 //!
