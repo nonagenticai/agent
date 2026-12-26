@@ -281,7 +281,6 @@ mod tests {
             verified_name: Some("Cust One".into()),
             verified_email: Some("a@example.test".into()),
             public_text: "You are a coach for a book by George Dekker.".into(),
-            ..ResponseContext::default()
         };
         let ops = vec![("knowledge.answer".to_owned(), "ok".to_owned())];
         let v = response_state_with_context(&"r".repeat(STATE_MAX_CHARS * 2), &ops, Some(&ctx));
