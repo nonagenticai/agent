@@ -759,7 +759,7 @@ mod tests {
         let hex = hex::encode(h.finalize());
         assert_eq!(
             hex,
-            "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
+            "ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"
         );
     }
 

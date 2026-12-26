@@ -131,15 +131,15 @@ async fn contract_files_match_the_new_catalogue_pin() {
     h.update(&bytes);
     assert_eq!(
         hex::encode(h.finalize()),
-        "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
+        "ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"
     );
     assert_eq!(
         services::contract_sha256(bytes.as_slice()),
-        "2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"
+        "ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"
     );
     let contract = std::fs::read_to_string(dir.join("contract.md")).expect("contract.md");
     assert!(
-        contract.contains("2693128a1813a4e67dbeae6c94f044424b2e96984b03ccca041296c9415db909"),
+        contract.contains("ec6699b7f134a52332d69ad1f856756b784da0302c0b93652c61a1e1ee1373db"),
         "contract.md pins the new catalogue"
     );
     let policy_bytes =

@@ -12,6 +12,7 @@ mod gates_eval;
 mod laya;
 mod ontology;
 mod procedures;
+mod r1_judge;
 mod route_hint;
 mod runtime;
 mod schema;

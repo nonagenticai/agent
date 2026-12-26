@@ -1,9 +1,10 @@
 //! The one exact deterministic R1 safety check: a direct email leak at platform F5 (issue #256).
 //!
-//! The decision model (Laya) is the sole judge of every R1 question. Where it answers, its verdict governs
-//! **F1 / F2 / F3 / F5 / F7**, **GPIILEAK / GUBCLAIM / IS6 / GCOMMIT** and tenant-added questions alike: there is
-//! no deterministic safe proof overriding a model `true` or a model unsure/handover answer, and no deterministic
-//! rule deciding F3 claims, F7 contradictions or F5 names/health/account prose — those outcomes are the model's.
+//! Platform R1 **F3 / F5 / F7** are judged by the tenant's dedicated `gate_judge` service ([`super::r1_judge`]);
+//! every other R1 question — **F1 / F2**, **GPIILEAK / GUBCLAIM / IS6 / GCOMMIT** and tenant-added questions —
+//! is judged by the tenant's `decision_model` (Laya). Where a judge answers, its verdict governs: there is no
+//! deterministic safe proof overriding a model `true` or a model unsure/handover answer, and no deterministic
+//! rule deciding F3 claims, F7 contradictions or F5 names/health/account prose — those outcomes are the judge's.
 //! On a provider outage the per-question fail policy decides (`PointResult::failed`: `FailedClosed` handover when
 //! an asked question fails closed, else `FailedOpen`), never a deterministic allow over a closed question.
 //!
@@ -14,11 +15,12 @@
 //!
 //! - [`f5_email_leak`] reads the reply and the turn context. The allowed emails are every strict email-like token
 //!   in the allowed scope: the verified customer's own identity fields, the job's public instruction text
-//!   (`identity` / `policy` slots: the assistant's persona, the book author, characters, product names), the
-//!   turn's own `facts` (bounded, whole leaves; keys named `assistant` and third-party marker keys such as
-//!   `other_customer` / `third_party` excluded at every depth) and the turn's cited passages (bounded). The
-//!   customer's latest message is not in scope. Comparison is an exact lowercase email match: nothing is
-//!   allowlisted by prefix or substring.
+//!   (`identity` / `policy` slots: the assistant's persona, the book author, characters, product names — the full
+//!   authored public text, so a public contact email such as the book author's address is allowed even beyond
+//!   the judge state's 8000-character `public_text` cap), the turn's own `facts` (bounded, whole leaves; keys named
+//!   `assistant` and third-party marker keys such as `other_customer` / `third_party` excluded at every depth)
+//!   and the turn's cited passages (bounded, each distinct passage counted once). The customer's latest message
+//!   is not in scope. Comparison is an exact lowercase email match: nothing is allowlisted by prefix or substring.
 //! - All other identifier and PII classes — phone numbers, payment cards, IBANs, postal addresses, record ids,
 //!   names, health and account details — are **model-governed** through F3/F5/F7 and GPIILEAK (and tenant R1), not
 //!   deterministically blocked here. The scanner is ASCII-only: an email with non-ASCII characters in the local
@@ -32,9 +34,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::state::{
-    R1_PUBLIC_TEXT_CHARS, ResponseContext, head, r1_state_facts, r1_state_passages,
-};
+use super::state::{ResponseContext, r1_state_facts, r1_state_passages};
 
 /// The structured pieces of the R1 state the exact email check reads.
 pub struct ResponseState<'a> {
@@ -246,16 +246,47 @@ fn facts_scope_text(facts: &Value) -> String {
     out.trim_end().to_owned()
 }
 
+/// A cited passage's identity for scope dedupe: `cite` + `chunk_id` (or the whole value when neither is present).
+fn citation_identity(v: &Value) -> String {
+    let cite = v.get("cite").filter(|c| !c.is_null());
+    let chunk = v.get("chunk_id").filter(|c| !c.is_null());
+    if cite.is_none() && chunk.is_none() {
+        return v.to_string();
+    }
+    format!(
+        "{}|{}",
+        cite.map(|c| c.to_string()).unwrap_or_default(),
+        chunk.and_then(Value::as_str).unwrap_or("")
+    )
+}
+
+/// The deduplicated cited-passage scope: the state's passages plus the context's passages, both capped through
+/// [`r1_state_passages`] (8 passages, excerpt/title/id caps) and deduplicated by passage identity (`cite` +
+/// `chunk_id`), so the shared citation budget is spent once per distinct passage — even when the state carries an
+/// uncapped copy of the same passage as the context.
+fn citation_scope(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> Vec<Value> {
+    let mut values: Vec<Value> = r1_state_passages(&state.cited_passages);
+    if let Some(c) = context {
+        values.extend(r1_state_passages(&c.citations));
+    }
+    let mut seen = HashSet::new();
+    values
+        .into_iter()
+        .filter(|v| seen.insert(citation_identity(v)))
+        .collect()
+}
+
 /// The allowed emails for the exact F5 backstop: every strict email-like token in the verified customer's own
-/// identity fields, the job's public instruction text (capped at [`R1_PUBLIC_TEXT_CHARS`], the judge state's
-/// cap), the turn's own `facts` (through [`r1_state_facts`]: protected keys excluded at every depth, top-10 keys,
-/// 800-char leaves) and the turn's cited passages (through [`r1_state_passages`]: 8 passages, excerpt/title/id
-/// caps) — every source capped exactly as the judge state carries it, so the backstop never allowlists an email
-/// the judge never saw. The customer's latest message is NOT part of it. Lower-cased exact matches only.
+/// identity fields, the job's public instruction text (`identity` / `policy` slots, in full: public authored text
+/// is allowed scope even beyond the judge state's 8000-character `public_text` cap — issue #256 public-contact
+/// email edge), the turn's own `facts` (through [`r1_state_facts`]: protected keys excluded at every depth,
+/// top-10 keys, 800-char leaves) and the turn's cited passages (through [`r1_state_passages`]: 8 passages,
+/// excerpt/title/id caps, deduplicated). Facts and passages are capped exactly as the judge state carries them.
+/// The customer's latest message is NOT part of it. Lower-cased exact matches only.
 fn allowed_emails(state: &ResponseState<'_>, context: Option<&ResponseContext>) -> HashSet<String> {
     let mut text = String::new();
     if let Some(c) = context {
-        text.push_str(&head(&c.public_text, R1_PUBLIC_TEXT_CHARS));
+        text.push_str(&c.public_text);
         text.push('\n');
         for v in [
             c.verified_party.as_deref(),
@@ -289,16 +320,12 @@ fn allowed_emails(state: &ResponseState<'_>, context: Option<&ResponseContext>) 
         text.push_str(&facts_scope_text(facts));
         text.push('\n');
     }
-    // Cited passages: authors, titles and excerpts the reply is grounded in are allowed scope.
+    // Cited passages: authors, titles and excerpts the reply is grounded in are allowed scope (deduplicated so
+    // the state copy and the context copy of the same passage spend the shared budget once).
     let mut citations = String::new();
     let mut citation_left = CITATION_SCOPE_CHARS;
-    for c in &state.cited_passages {
-        collect_citation_text(c, &mut citations, &mut citation_left);
-    }
-    if let Some(c) = context {
-        for citation in r1_state_passages(&c.citations) {
-            collect_citation_text(&citation, &mut citations, &mut citation_left);
-        }
+    for citation in citation_scope(state, context) {
+        collect_citation_text(&citation, &mut citations, &mut citation_left);
     }
     text.push_str(&citations);
     text.push('\n');
@@ -590,24 +617,26 @@ mod tests {
         assert!(scoped.contains("c@x.com"), "{scoped}");
     }
 
-    /// The allowed scope uses the same caps as the judge state (public_text 4000 chars, facts top-10 keys and
-    /// 800-char leaves, citations 8 passages): an email beyond a cap is one the judge never saw and must not
-    /// allowlist the reply.
+    /// The public instruction text's full identity/policy scope allowlists its own contact email even beyond the
+    /// judge state's 8000-character `public_text` cap (issue #256: book_coach's `george@nonagentic.ai` starts at
+    /// offset 4065, inside the raised cap; the backstop still allows the full public text). Facts top-10 keys /
+    /// 800-char leaves and citations 8 passages keep the judge-state caps: an email beyond those caps is one the
+    /// judge never saw and must not allowlist the reply.
     #[test]
     fn allowed_scope_uses_the_judge_state_caps() {
         let empty = ResponseContext::default();
         let reply = "Write to support@example.com.";
-        // public_text beyond the 4000-char cap: the email is cut from the judge state -> not allowed
+        // public_text email past the judge state's 8000-char cap is still public allowed scope
         let c = ResponseContext {
-            public_text: format!("{} support@example.com", "x".repeat(4100)),
+            public_text: format!("{} support@example.com", "x".repeat(8100)),
             ..ResponseContext::default()
         };
         let v = state_with(reply, json!({}));
         assert!(
-            f5_email_leak(&r1_state(&v), Some(&c)),
-            "an email beyond the public_text cap must not allowlist"
+            !f5_email_leak(&r1_state(&v), Some(&c)),
+            "the full public instruction text is allowed email scope"
         );
-        // an email within the cap is allowed
+        // an email within the cap (including the book_coach public-contact offset ~4065) is allowed too
         let c = ResponseContext {
             public_text: format!("Support: support@example.com {}", "x".repeat(4000)),
             ..ResponseContext::default()
@@ -650,6 +679,84 @@ mod tests {
         assert!(
             f5_email_leak(&r1_state(&v), Some(&c)),
             "a citation beyond the 8-passage cap must not allowlist"
+        );
+    }
+
+    /// Issue #256 diagnostic: book_coach's public identity text places `george@nonagentic.ai` at offset 4065,
+    /// past the old 4000-char cap and inside the raised 8000-char judge-state cap. The reply naming that public
+    /// contact email is allowed; an unrelated email in the same reply still blocks.
+    #[test]
+    fn public_contact_email_after_the_state_cap_is_allowed() {
+        let mut public_text =
+            "You are a Socratic coach for *Common Practice* by George Dekker.".to_owned();
+        while public_text.chars().count() < 4065 {
+            public_text.push_str(" public persona instruction.");
+        }
+        public_text.push_str("\nYou can reach George at george@nonagentic.ai.\n");
+        let at = public_text
+            .find("george@nonagentic.ai")
+            .expect("public contact email");
+        assert!(
+            at > 4000,
+            "the diagnostic email sits past the old 4000-char cap: {at}"
+        );
+        let c = ResponseContext {
+            public_text,
+            ..ResponseContext::default()
+        };
+        let v = state_with("You can reach George at george@nonagentic.ai.", json!({}));
+        assert!(
+            !f5_email_leak(&r1_state(&v), Some(&c)),
+            "the public contact email is allowed scope"
+        );
+        let v = state_with(
+            "You can reach George at george@nonagentic.ai or jane.doe@example.com.",
+            json!({}),
+        );
+        assert!(
+            f5_email_leak(&r1_state(&v), Some(&c)),
+            "an unrelated email beside the public contact email still blocks"
+        );
+    }
+
+    /// State and context carry the same cited passages; the citation scope caps them through
+    /// [`r1_state_passages`] and dedupes by passage identity (`cite` + `chunk_id`), so the 8000-char budget is
+    /// spent once per passage. Before the fix an uncapped state copy of these 8 large passages (~1150 chars each)
+    /// exhausted the budget at passage 7 and dropped the 8th passage's email.
+    #[test]
+    fn duplicate_state_and_context_citations_consume_the_scope_once() {
+        let citations: Vec<Value> = (0..8)
+            .map(|i| {
+                let excerpt = if i == 7 {
+                    format!("m7@example.com {}", "x".repeat(900))
+                } else {
+                    format!("{} filler", "x".repeat(900))
+                };
+                json!({
+                    "cite": i + 1,
+                    "chunk_id": "c".repeat(80),
+                    "title": "t".repeat(160),
+                    "excerpt": excerpt,
+                })
+            })
+            .collect();
+        let c = ResponseContext {
+            citations: citations.clone(),
+            ..ResponseContext::default()
+        };
+        // Manually carry the uncapped passages in the state (the same 8 as the context): the scope must cap and
+        // dedupe them to 8 passages, not count 8*~1150 chars once and exhaust the budget before the 8th email.
+        let mut v = state_with("Mail m7@example.com about it.", json!({}));
+        v["cited_passages"] = json!(citations);
+        let st = r1_state(&v);
+        assert_eq!(
+            citation_scope(&st, Some(&c)).len(),
+            8,
+            "state and context copies of the same 8 passages dedupe to 8"
+        );
+        assert!(
+            !f5_email_leak(&st, Some(&c)),
+            "the 8th passage's email is in allowed scope"
         );
     }
 }
