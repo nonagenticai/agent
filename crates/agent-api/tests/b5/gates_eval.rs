@@ -377,6 +377,9 @@ async fn runtime_evaluate_logs_evaluation_and_answers_without_text() {
         .fetch_one(&x.e.owner)
         .await
         .unwrap();
+    // This job's P1 design includes platform safety questions (GEMERG/B1/...), which route to the tenant's
+    // `gate_judge` (#270). The fixture configures no `gate_judge` row, so the engine falls back to
+    // `decision_model` and marks the verdict's model — the fallback is visible in the log, not silent.
     assert_eq!(
         (
             env.as_str(),
@@ -385,7 +388,13 @@ async fn runtime_evaluate_logs_evaluation_and_answers_without_text() {
             case_id.as_deref(),
             model.as_deref()
         ),
-        ("test", "P1", "conv-t10", Some("C-1"), Some("laya-jev-test"))
+        (
+            "test",
+            "P1",
+            "conv-t10",
+            Some("C-1"),
+            Some("laya-jev-test (gate_judge unconfigured fallback)")
+        )
     );
     assert!(["pass", "fired"].contains(&outcome.as_str()), "{outcome}");
     let mut gates: Vec<String> =

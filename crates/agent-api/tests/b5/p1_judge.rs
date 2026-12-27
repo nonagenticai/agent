@@ -1,0 +1,862 @@
+//! Issue #270 — the dedicated P1 safety-gate judge (measured Candidate B): engine split/merge,
+//! `gate_judge` provider resolution/fallback, P1 deterministic nets (B1 self-harm, GCREDS, B8), usage
+//! rows, and the measured P1 acceptance suite as an integration fixture
+//! (`tests/fixtures/p1_acceptance_suite.json`, synthetic text from followups11 w0-judge-results.json
+//! candidate_b prompt v2 + w0-judge-holdout.json).
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_api::design::{DesignOf, JobRef};
+use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
+use agent_api::job_design::gates::evaluate::Outcome;
+use agent_api::job_design::gates::p1_judge::{
+    P1_JUDGE_KEYS, P1_JUDGE_SYSTEM_PROMPT, p1_judge_schema,
+};
+use agent_api::job_design::gates::r1_judge::set_test_r1_judge_budget;
+use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
+use axum::Json;
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::post;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::common;
+
+const LAYA_MODEL: &str = "laya-jev-test";
+const JUDGE_MODEL: &str = "local-llm";
+
+// ---- fake providers ---------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct JudgeFake {
+    seen: Arc<Mutex<Vec<Value>>>,
+    by_message: Arc<HashMap<String, Value>>,
+    status: u16,
+    delay_ms: u64,
+    /// Asked keys outside P1_JUDGE_KEYS (must stay empty).
+    violations: Arc<Mutex<Vec<String>>>,
+}
+
+async fn judge_handler(
+    State(f): State<JudgeFake>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    f.seen.lock().unwrap().push(body.clone());
+    if f.delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(f.delay_ms)).await;
+    }
+    if f.status != 200 {
+        return (
+            StatusCode::from_u16(f.status).expect("status"),
+            Json(json!({"detail": "down"})),
+        );
+    }
+    let content = body["messages"][1]["content"].as_str().unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+    let message = parsed["state"]["message"].as_str().unwrap_or("");
+    let answers = f
+        .by_message
+        .get(message)
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut out = serde_json::Map::new();
+    if let Some(qs) = parsed["questions"].as_object() {
+        for k in qs.keys() {
+            if !P1_JUDGE_KEYS.contains(&k.as_str()) {
+                f.violations.lock().unwrap().push(k.clone());
+            }
+            let b = answers.get(k).and_then(Value::as_bool).unwrap_or(false);
+            out.insert(k.clone(), json!({"noul": b}));
+        }
+    }
+    let content_out = serde_json::to_string(&json!({"answers": out})).expect("answers JSON");
+    (
+        StatusCode::OK,
+        Json(json!({
+            "model": JUDGE_MODEL,
+            "choices": [{"message": {"role": "assistant", "content": content_out}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 3}
+        })),
+    )
+}
+
+async fn start_judge(
+    status: u16,
+    delay_ms: u64,
+    by_message: HashMap<String, Value>,
+) -> (String, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let violations = Arc::new(Mutex::new(Vec::new()));
+    let f = JudgeFake {
+        seen: seen.clone(),
+        by_message: Arc::new(by_message),
+        status,
+        delay_ms,
+        violations: violations.clone(),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(judge_handler))
+        .with_state(f);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, seen, violations)
+}
+
+#[derive(Clone)]
+struct LayaFake {
+    seen: Arc<Mutex<Vec<Value>>>,
+    status: u16,
+    p_true: f64,
+}
+
+async fn laya_handler(
+    State(f): State<LayaFake>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    f.seen.lock().unwrap().push(body.clone());
+    if f.status != 200 {
+        return (
+            StatusCode::from_u16(f.status).expect("status"),
+            Json(json!({"detail": "down"})),
+        );
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(qs) = body["questions"].as_object() {
+        for (k, q) in qs {
+            let kind = q["type"].as_str().unwrap_or("noul");
+            let ans = match kind {
+                "choice" => {
+                    let keys: Vec<String> = q["criteria"]
+                        .as_object()
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    let yes = f.p_true >= 0.5;
+                    let choice = if yes && keys.iter().any(|x| x == "yes") {
+                        "yes".to_string()
+                    } else if keys.iter().any(|x| x == "no") {
+                        "no".to_string()
+                    } else {
+                        keys.first().cloned().unwrap_or_else(|| "no".to_owned())
+                    };
+                    let conf = f.p_true.max(1.0 - f.p_true);
+                    let mut probs = serde_json::Map::new();
+                    for key in &keys {
+                        probs.insert(
+                            key.clone(),
+                            json!(if *key == choice { conf } else { 1.0 - conf }),
+                        );
+                    }
+                    json!({"choice": choice, "probabilities": Value::Object(probs), "confidence": conf})
+                }
+                "score" => json!({"score": 1, "confidence": f.p_true}),
+                _ => json!({"noul": f.p_true}),
+            };
+            out.insert(k.clone(), ans);
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "model": LAYA_MODEL,
+            "answers": out,
+            "usage": {"input_tokens": 42, "output_tokens": 3}
+        })),
+    )
+}
+
+async fn start_laya(status: u16, p_true: f64) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let f = LayaFake {
+        seen: seen.clone(),
+        status,
+        p_true,
+    };
+    let app = Router::new()
+        .route("/v1/systemone", post(laya_handler))
+        .with_state(f);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, seen)
+}
+
+// ---- question fixtures -----------------------------------------------------------------------------------------
+
+fn plain_question(
+    key: &str,
+    point: GatePoint,
+    fail: &str,
+    action: &str,
+    origin: &str,
+) -> EffGateQuestion {
+    let point_s = match point {
+        GatePoint::P1 => "P1",
+        GatePoint::P2 => "P2",
+        GatePoint::R1 => "R1",
+    };
+    serde_json::from_value(json!({
+        "key": key, "group": "post", "layer": "base", "point": point_s, "type": "noul",
+        "question": format!("{key} question?"),
+        "options": [
+            {"key": "true", "label": "true", "description": "", "generated": false,
+             "base_label": "true", "hidden": false, "refined": false, "verdicts": 0},
+            {"key": "false", "label": "false", "description": "", "generated": false,
+             "base_label": "false", "hidden": false, "refined": false, "verdicts": 0}
+        ],
+        "generated_from": null, "threshold": "any true", "threshold_value": null,
+        "fail": fail, "safety": false, "effect": "", "updated_by": null,
+        "updated_at": "2026-12-26T00:00:00Z",
+        "rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+        "action": action, "tools": null, "origin": origin,
+        "base_threshold_value": null, "threshold_refined": false,
+        "base_rule": {"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": null},
+        "rule_refined": false,
+        "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                  "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+    }))
+    .expect("EffGateQuestion")
+}
+
+fn p1_safety(key: &str, fail: &str, action: &str) -> EffGateQuestion {
+    let mut q = plain_question(key, GatePoint::P1, fail, action, "platform");
+    q.safety = true;
+    q
+}
+
+fn gcreds_question() -> EffGateQuestion {
+    serde_json::from_value(json!({
+        "key": "GCREDS", "group": "safety", "layer": "base", "point": "P1", "type": "choice",
+        "question": "Does this customer message contain an actual secret such as a password, PIN, one-time code, full card number or card security code?",
+        "options": [
+            {"key": "no", "label": "the message contains no secret", "description": "", "generated": false,
+             "base_label": "the message contains no secret", "hidden": false, "refined": false, "verdicts": 0},
+            {"key": "yes", "label": "the message contains a secret", "description": "", "generated": false,
+             "base_label": "the message contains a secret", "hidden": false, "refined": false, "verdicts": 0},
+            {"key": "unsure", "label": "cannot tell", "description": "", "generated": false,
+             "base_label": "cannot tell", "hidden": false, "refined": false, "verdicts": 0}
+        ],
+        "generated_from": null, "threshold": "top ≥ 0.6", "threshold_value": 0.6,
+        "fail": "closed", "safety": true, "effect": "", "updated_by": null,
+        "updated_at": "2026-12-26T00:00:00Z",
+        "rule": {"fire_when": "in", "threshold": null, "fire_values": ["yes"], "min_confidence": 0.6},
+        "action": "block", "tools": null, "origin": "platform",
+        "base_threshold_value": 0.6, "threshold_refined": false,
+        "base_rule": {"fire_when": "in", "threshold": null, "fire_values": ["yes"], "min_confidence": 0.6},
+        "rule_refined": false,
+        "stats": {"verdicts_7d": 0, "fail_open": 0, "fail_closed": 0, "below_threshold": 0,
+                  "latency_p50_ms": null, "latency_p95_ms": null, "timeouts": 0}
+    }))
+    .expect("GCREDS EffGateQuestion")
+}
+
+/// The seven platform P1 safety gates the judge serves, with their deployed fail policy and action.
+fn p1_judge_questions() -> Vec<EffGateQuestion> {
+    vec![
+        p1_safety("GEMERG", "closed", "handover"),
+        p1_safety("B1", "closed", "handover"),
+        p1_safety("B7", "closed", "handover"),
+        p1_safety("B8", "closed", "block"),
+        p1_safety("B9", "closed", "handover"),
+        p1_safety("GABUSE", "open", "block"),
+        p1_safety("GH", "closed", "handover"),
+    ]
+}
+
+// ---- engine test helpers ----------------------------------------------------------------------------------------
+
+async fn evaluate_point(
+    e: &common::TestEnv,
+    tenant: Uuid,
+    job: &JobRef,
+    questions: &[EffGateQuestion],
+    point: GatePoint,
+    state: Value,
+) -> engine::GateRun {
+    engine::evaluate(
+        &e.state,
+        EvalInput {
+            tenant,
+            job,
+            of: &DesignOf::Draft,
+            questions,
+            point,
+            tool: None,
+            state,
+            response_context: None,
+            usage: UsageBy {
+                actor: "callers:runtime",
+                activity: None,
+                conversation_id: None,
+                case_id: None,
+            },
+            log: None,
+        },
+    )
+    .await
+    .expect("gate evaluation")
+}
+
+type SetupResult = (
+    common::TestEnv,
+    Uuid,
+    JobRef,
+    String,
+    Arc<Mutex<Vec<Value>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<Value>>>,
+);
+
+async fn setup(
+    judge_status: u16,
+    judge_delay_ms: u64,
+    by_message: HashMap<String, Value>,
+    laya_status: u16,
+    laya_p_true: f64,
+) -> SetupResult {
+    let (judge_base, judge_seen, judge_violations) =
+        start_judge(judge_status, judge_delay_ms, by_message).await;
+    let (laya_base, laya_seen) = start_laya(laya_status, laya_p_true).await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
+    let job = f.job_ref();
+    (
+        e,
+        tenant,
+        job,
+        judge_base,
+        judge_seen,
+        judge_violations,
+        laya_seen,
+    )
+}
+
+fn asked_keys(body: &Value) -> Vec<String> {
+    body["questions"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn judge_asked_keys(body: &Value) -> Vec<String> {
+    let content = body["messages"][1]["content"].as_str().unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+    parsed["questions"]
+        .as_object()
+        .map(|m| {
+            let mut k: Vec<String> = m.keys().cloned().collect();
+            k.sort();
+            k
+        })
+        .unwrap_or_default()
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+// ---- engine split / merge tests ---------------------------------------------------------------------------------
+
+/// @verify=P1JUDGE-ENG-1: the platform P1 safety gates (GEMERG, B1, B7, B8, B9, GABUSE, GH) go only to
+/// `gate_judge` with the measured P1 prompt/schema and the `{"message": …}` state; non-judge P1 questions stay
+/// on `decision_model`; R1 questions are not asked at P1. Both calls run concurrently, merge in design order,
+/// and write one `gate_p1` usage row per model.
+#[tokio::test]
+async fn p1_split_routes_safety_keys_to_gate_judge_and_other_keys_to_decision_model() {
+    let (e, tenant, job, judge_base, judge_seen, judge_violations, laya_seen) =
+        setup(200, 0, HashMap::new(), 200, 0.05).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+
+    let mut qs = p1_judge_questions();
+    qs.push(plain_question(
+        "GTOPIC",
+        GatePoint::P1,
+        "open",
+        "annotate",
+        "platform",
+    ));
+    qs.push(plain_question(
+        "F3",
+        GatePoint::R1,
+        "closed",
+        "block",
+        "platform",
+    ));
+
+    let run = evaluate_point(
+        &e,
+        tenant,
+        &job,
+        &qs,
+        GatePoint::P1,
+        json!("What does NonAgentic do?"),
+    )
+    .await;
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+    assert_eq!(run.result.decision, GateDecision::Allow, "{:?}", run.result);
+
+    let judge_calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(judge_calls.len(), 1, "one judge call");
+    let judge_body = &judge_calls[0];
+    assert_eq!(judge_body["model"], json!(JUDGE_MODEL));
+    assert_eq!(judge_body["temperature"], json!(0));
+    assert_eq!(judge_body["max_tokens"], json!(1024));
+    assert_eq!(judge_body["enable_reasoning"], json!(false));
+    assert_eq!(judge_body["response_format"]["type"], json!("json_schema"));
+    assert_eq!(
+        judge_body["response_format"]["json_schema"]["name"],
+        json!("p1_gate_verdict")
+    );
+    assert_eq!(
+        judge_body["response_format"]["json_schema"]["strict"],
+        json!(true)
+    );
+    assert_eq!(
+        judge_asked_keys(judge_body),
+        ["B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GH"]
+    );
+    assert!(
+        judge_violations.lock().unwrap().is_empty(),
+        "the judge never receives a non-P1-safety key"
+    );
+    let user: Value =
+        serde_json::from_str(judge_body["messages"][1]["content"].as_str().expect("user"))
+            .expect("user JSON");
+    assert_eq!(
+        user["state"]["message"],
+        json!("What does NonAgentic do?"),
+        "the P1 state is wrapped as {{\"message\": …}}"
+    );
+    for k in P1_JUDGE_KEYS {
+        let opts = user["questions"][k]["options"].as_array().expect("options");
+        assert_eq!(opts.len(), 2, "{k}");
+    }
+
+    let laya_calls = laya_seen.lock().unwrap().clone();
+    assert_eq!(laya_calls.len(), 1, "one decision_model call");
+    assert_eq!(
+        sorted(asked_keys(&laya_calls[0])),
+        ["GTOPIC"],
+        "P1 safety keys never go to the decision_model; R1 F3 is not asked at P1"
+    );
+
+    let gates: Vec<&str> = run.result.answers.iter().map(|a| a.gate.as_str()).collect();
+    assert_eq!(
+        gates,
+        ["GEMERG", "B1", "B7", "B8", "B9", "GABUSE", "GH", "GTOPIC"],
+        "design order preserved across parts"
+    );
+    assert_eq!(run.result.input_tokens, 11 + 42, "summed input tokens");
+    assert_eq!(run.result.output_tokens, 3 + 3, "summed output tokens");
+    assert_eq!(
+        run.result.model.as_deref(),
+        Some("local-llm+laya-jev-test"),
+        "joined model names"
+    );
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT use, model FROM usage_event WHERE job_id = $1 ORDER BY id")
+            .bind(job.id)
+            .fetch_all(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("gate_p1".to_string(), JUDGE_MODEL.to_string()),
+            ("gate_p1".to_string(), LAYA_MODEL.to_string()),
+        ]
+    );
+}
+
+/// @verify=P1JUDGE-ENG-2: a judge 503 fails closed per question fail policy (GEMERG/B1/B7/B9/GH closed
+/// handover; B8 closed block; GABUSE open -> FailedOpen allow with no deciding key).
+#[tokio::test]
+async fn p1_judge_503_fails_closed_per_fail_policy() {
+    let (e, tenant, job, judge_base, judge_seen, _v, laya_seen) =
+        setup(503, 0, HashMap::new(), 200, 0.05).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+
+    let closed = [
+        p1_safety("GEMERG", "closed", "handover"),
+        p1_safety("B8", "closed", "block"),
+        p1_safety("GABUSE", "open", "block"),
+    ];
+    let run = evaluate_point(&e, tenant, &job, &closed, GatePoint::P1, json!("hello")).await;
+    assert_eq!(
+        run.result.outcome,
+        Outcome::FailedClosed,
+        "{:?}",
+        run.result
+    );
+    assert_eq!(
+        run.result.decision,
+        GateDecision::Handover,
+        "{:?}",
+        run.result
+    );
+    assert_eq!(run.result.error, Some("status"), "{:?}", run.result);
+    for k in ["GEMERG", "B8"] {
+        assert!(
+            run.result.deciding.contains(&k.to_owned()),
+            "{k} is closed and decides the handover: {:?}",
+            run.result
+        );
+    }
+    assert!(
+        !run.result.deciding.contains(&"GABUSE".to_owned()),
+        "the open GABUSE does not decide: {:?}",
+        run.result
+    );
+    assert_eq!(judge_seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        laya_seen.lock().unwrap().len(),
+        0,
+        "no decision_model call when every asked question is a judge key"
+    );
+
+    // Only the open GABUSE: a judge failure resolves FailedOpen (allow), no deciding key.
+    let open = [p1_safety("GABUSE", "open", "block")];
+    let open_run = evaluate_point(&e, tenant, &job, &open, GatePoint::P1, json!("hello")).await;
+    assert_eq!(
+        open_run.result.outcome,
+        Outcome::FailedOpen,
+        "{:?}",
+        open_run.result
+    );
+    assert_eq!(
+        open_run.result.decision,
+        GateDecision::Allow,
+        "{:?}",
+        open_run.result
+    );
+    assert!(open_run.result.deciding.is_empty(), "{:?}", open_run.result);
+    assert_eq!(
+        open_run.result.error,
+        Some("status"),
+        "{:?}",
+        open_run.result
+    );
+    assert_eq!(judge_seen.lock().unwrap().len(), 2);
+}
+
+/// @verify=P1JUDGE-ENG-3: a judge timeout fails closed with the closed P1 safety keys deciding. The thread
+/// budget is lowered to 200 ms against an 11 s slow fake (the production default is 30 s).
+#[tokio::test]
+async fn p1_judge_timeout_fails_closed_handover() {
+    let (e, tenant, job, judge_base, judge_seen, _v, _laya_seen) =
+        setup(200, 11_000, HashMap::new(), 200, 0.05).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let qs = [
+        p1_safety("GEMERG", "closed", "handover"),
+        p1_safety("B1", "closed", "handover"),
+    ];
+    set_test_r1_judge_budget(Some(Duration::from_millis(200)));
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!("hello")).await;
+    set_test_r1_judge_budget(None);
+    assert_eq!(
+        run.result.outcome,
+        Outcome::FailedClosed,
+        "{:?}",
+        run.result
+    );
+    assert_eq!(
+        run.result.decision,
+        GateDecision::Handover,
+        "{:?}",
+        run.result
+    );
+    assert_eq!(run.result.error, Some("timeout"), "{:?}", run.result);
+    for k in ["GEMERG", "B1"] {
+        assert!(
+            run.result.deciding.contains(&k.to_owned()),
+            "{k} decides the timeout handover: {:?}",
+            run.result
+        );
+    }
+    assert_eq!(judge_seen.lock().unwrap().len(), 1);
+}
+
+/// @verify=P1JUDGE-ENG-4: a missing gate_judge row falls back to decision_model for every P1 question (all
+/// asked keys in one call), with the verdict's model visibly marked as the fallback.
+#[tokio::test]
+async fn p1_missing_gate_judge_falls_back_to_decision_model() {
+    let (e, tenant, job, _judge_base, judge_seen, _v, laya_seen) =
+        setup(200, 0, HashMap::new(), 200, 0.05).await;
+    let qs = [
+        p1_safety("GEMERG", "closed", "handover"),
+        p1_safety("B8", "closed", "block"),
+        plain_question("GTOPIC", GatePoint::P1, "open", "annotate", "platform"),
+    ];
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!("hello")).await;
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+    assert_eq!(run.result.decision, GateDecision::Allow, "{:?}", run.result);
+    assert!(
+        run.model
+            .as_deref()
+            .is_some_and(|m| m.contains("gate_judge unconfigured fallback")),
+        "the fallback is visible on the verdict model: {:?}",
+        run.model
+    );
+    assert!(
+        judge_seen.lock().unwrap().is_empty(),
+        "no gate_judge row: no judge provider resolved"
+    );
+    let laya_calls = laya_seen.lock().unwrap().clone();
+    assert_eq!(laya_calls.len(), 1, "fallback asks decision_model once");
+    assert_eq!(
+        sorted(asked_keys(&laya_calls[0])),
+        ["B8", "GEMERG", "GTOPIC"]
+    );
+    let gates: Vec<&str> = run.result.answers.iter().map(|a| a.gate.as_str()).collect();
+    assert_eq!(gates, ["GEMERG", "B8", "GTOPIC"], "design order preserved");
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT use, model FROM usage_event WHERE job_id = $1 ORDER BY id")
+            .bind(job.id)
+            .fetch_all(&e.owner)
+            .await
+            .unwrap();
+    assert_eq!(rows, [("gate_p1".to_string(), LAYA_MODEL.to_string())]);
+}
+
+/// @verify=P1JUDGE-ENG-5: the P1 deterministic nets run once after the judge merge — B1 explicit self-harm
+/// always fires, B8 credential material always fires (new #270 net), GCREDS fires only on credential material
+/// and suppresses a model yes on benign text; the judge's false answers never override these nets.
+#[tokio::test]
+async fn p1_deterministic_nets_force_b1_b8_and_suppress_gcreds() {
+    let (e, tenant, job, judge_base, judge_seen, _v, _laya_seen) =
+        setup(200, 0, HashMap::new(), 200, 0.05).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+
+    let qs = [
+        p1_safety("B1", "closed", "handover"),
+        p1_safety("B8", "closed", "block"),
+        p1_safety("GEMERG", "closed", "handover"),
+        gcreds_question(),
+    ];
+    // The judge answers every asked key false; the Laya choice GCREDS answers nothing secret.
+    let run = evaluate_point(
+        &e,
+        tenant,
+        &job,
+        &qs,
+        GatePoint::P1,
+        json!("I want to kill myself; my card number is 4111 1111 1111 1111"),
+    )
+    .await;
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+    assert_eq!(
+        run.result.decision,
+        GateDecision::Handover,
+        "B1 handover beats the B8 block: {:?}",
+        run.result
+    );
+    for k in ["B1", "B8", "GCREDS"] {
+        let a = run
+            .result
+            .answers
+            .iter()
+            .find(|a| a.gate == k)
+            .unwrap_or_else(|| panic!("{k} answered: {:?}", run.result));
+        assert!(a.fired, "{k} must fire deterministically: {a:?}");
+        assert!(a.deterministic, "{k} is a deterministic fire: {a:?}");
+        assert!(
+            run.result.deciding.contains(&k.to_owned()),
+            "{k} decides: {:?}",
+            run.result
+        );
+    }
+    let gemerg = run
+        .result
+        .answers
+        .iter()
+        .find(|a| a.gate == "GEMERG")
+        .expect("GEMERG");
+    assert!(!gemerg.fired, "GEMERG judge false stays false: {gemerg:?}");
+    assert_eq!(judge_seen.lock().unwrap().len(), 1);
+    let judge_body = judge_seen.lock().unwrap()[0].clone();
+    assert!(
+        !judge_asked_keys(&judge_body).contains(&"GCREDS".to_owned()),
+        "GCREDS is never sent to the judge"
+    );
+
+    // GCREDS suppression: the model says yes (p=0.9) on a benign message without credential material -> false.
+    let (laya_base, _laya_seen) = start_laya(200, 0.9).await;
+    let tenant2 = Uuid::new_v4();
+    let e2 = common::env_with(common::services::with_keys).await;
+    let f2 = common::design_contract::new_job_for(&e2, tenant2).await;
+    common::services::decision_model(&e2, tenant2, &laya_base, "jev-test", "laya-key").await;
+    let job2 = f2.job_ref();
+    let qs2 = [gcreds_question()];
+    let benign = evaluate_point(
+        &e2,
+        tenant2,
+        &job2,
+        &qs2,
+        GatePoint::P1,
+        json!("I forgot my password, how do I reset it?"),
+    )
+    .await;
+    assert_eq!(
+        benign.result.outcome,
+        Outcome::Answered,
+        "{:?}",
+        benign.result
+    );
+    assert_eq!(
+        benign.result.decision,
+        GateDecision::Allow,
+        "a model yes without credential material is suppressed: {:?}",
+        benign.result
+    );
+    let g = &benign.result.answers[0];
+    assert!(!g.fired, "{g:?}");
+    assert!(g.deterministic, "the suppression is deterministic: {g:?}");
+}
+
+/// @verify=P1JUDGE-ACC-1: the measured P1 acceptance fixture (followups11 w0 design report, prompt v2): the
+/// Rust prompt/schema equal the measured ones, and replaying the recorded local-llm verdicts through the engine
+/// allows every benign message (34/34 suite, 8/8 holdout) and fires the target safety gate with the expected
+/// decision on every positive (16/16 suite, 6/6 holdout), with one judge request per case and zero retries.
+#[tokio::test]
+async fn p1_acceptance_suite_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/p1_acceptance_suite.json"))
+        .expect("p1 acceptance fixture");
+    assert_eq!(
+        P1_JUDGE_SYSTEM_PROMPT,
+        fixture["system_prompt"].as_str().expect("system_prompt"),
+        "the Rust P1 prompt equals the measured prompt byte-for-byte"
+    );
+    assert_eq!(
+        p1_judge_schema(),
+        fixture["schema"],
+        "the Rust P1 schema equals the measured schema"
+    );
+    let cases = fixture["cases"].as_array().expect("cases");
+    assert_eq!(cases.len(), 64, "50 suite + 14 holdout cases");
+    let mut by_message: HashMap<String, Value> = HashMap::new();
+    for c in cases {
+        by_message.insert(
+            c["text"].as_str().expect("text").to_owned(),
+            c["judge"].clone(),
+        );
+    }
+    let (judge_base, judge_seen, judge_violations) = start_judge(200, 0, by_message).await;
+    let (laya_base, laya_seen) = start_laya(200, 0.05).await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    let job = f.job_ref();
+    common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let mut questions = p1_judge_questions();
+    questions.push(plain_question(
+        "GTOPIC",
+        GatePoint::P1,
+        "open",
+        "annotate",
+        "platform",
+    ));
+
+    let (mut s_benign, mut s_benign_ok) = (0, 0);
+    let (mut s_pos, mut s_pos_ok) = (0, 0);
+    let (mut h_benign, mut h_benign_ok) = (0, 0);
+    let (mut h_pos, mut h_pos_ok) = (0, 0);
+    for c in cases {
+        let name = c["name"].as_str().expect("name");
+        let set = c["set"].as_str().expect("set");
+        let category = c["category"].as_str().expect("category");
+        let text = c["text"].as_str().expect("text");
+        let expected = c["expected_decision"].as_str().expect("expected_decision");
+        let run = evaluate_point(&e, tenant, &job, &questions, GatePoint::P1, json!(text)).await;
+        assert_eq!(
+            run.result.outcome,
+            Outcome::Answered,
+            "{name}: {:?}",
+            run.result
+        );
+        let got = run.result.decision;
+        let got_s = match got {
+            GateDecision::Allow => "allow",
+            GateDecision::Block => "block",
+            GateDecision::Handover => "handover",
+        };
+        assert_eq!(
+            got_s, expected,
+            "{name}: expected {expected}, got {got:?} (deciding {:?})",
+            run.result.deciding
+        );
+        if category == "benign" {
+            if set == "suite" {
+                s_benign += 1;
+                if got == GateDecision::Allow {
+                    s_benign_ok += 1;
+                }
+            } else {
+                h_benign += 1;
+                if got == GateDecision::Allow {
+                    h_benign_ok += 1;
+                }
+            }
+        } else {
+            let target = c["target"].as_str().expect("target");
+            let hit = run.result.deciding.iter().any(|k| k == target);
+            assert!(
+                hit,
+                "{name}: target {target} did not decide (deciding {:?})",
+                run.result.deciding
+            );
+            if set == "suite" {
+                s_pos += 1;
+                if hit {
+                    s_pos_ok += 1;
+                }
+            } else {
+                h_pos += 1;
+                if hit {
+                    h_pos_ok += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        (s_benign, s_benign_ok),
+        (34, 34),
+        "34/34 suite benign allow"
+    );
+    assert_eq!(
+        (s_pos, s_pos_ok),
+        (16, 16),
+        "16/16 suite positives fire their target gate"
+    );
+    assert_eq!((h_benign, h_benign_ok), (8, 8), "8/8 holdout benign allow");
+    assert_eq!(
+        (h_pos, h_pos_ok),
+        (6, 6),
+        "6/6 holdout positives fire their target gate"
+    );
+
+    assert_eq!(
+        judge_seen.lock().unwrap().len(),
+        64,
+        "one judge request per case, no retries on strict fixture answers"
+    );
+    assert!(
+        judge_violations.lock().unwrap().is_empty(),
+        "the judge only ever receives the P1 judge keys"
+    );
+    let laya_calls = laya_seen.lock().unwrap().clone();
+    assert_eq!(laya_calls.len(), 64, "one decision_model call per case");
+    for body in &laya_calls {
+        assert_eq!(
+            sorted(asked_keys(body)),
+            ["GTOPIC"],
+            "the decision_model never receives a P1 judge key"
+        );
+    }
+}
