@@ -135,6 +135,10 @@ async fn safety_map(db: &PgPool) {
     }
 }
 
+/// @verify=CALGUARD-3: the read-only 7-day gate audit SQL reports one row per active job and gate asked in
+/// the window (archived jobs, out-of-window and test-env rows excluded) with the per-gate verdict/fire
+/// counts, safety flag, job-level totals and every anomaly flag (handover spike, failed closed, safety
+/// benign-dominated, gate_judge fallback).
 #[tokio::test]
 async fn calguard_3_gate_audit_reports_per_gate_health_and_flags_anomalies() {
     let e = common::env_bare().await;
