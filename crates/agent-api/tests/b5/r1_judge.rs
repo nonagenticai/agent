@@ -956,6 +956,8 @@ async fn gate_judge_service_resolves_estate_router_with_identity_and_no_fallback
         "router-token",
     )
     .await;
+    // #276: the estate lane mints the tenant's own inference-router token; the stored row token is not used.
+    common::minter::grant_shared(tenant, "inference-router", "router-tenant-token");
     let mut tx = begin_scoped(&e.state.db, tenant).await.unwrap();
     let r = llm::resolve_service(&mut tx, &e.state, tenant, "gate_judge")
         .await
@@ -969,6 +971,15 @@ async fn gate_judge_service_resolves_estate_router_with_identity_and_no_fallback
     assert_eq!(r.model, "local-llm");
     assert_eq!(r.effective_tenant, Some(tenant));
     assert_eq!(r.actor, Some(Uuid::parse_str(SERVICE_ACTOR).unwrap()));
+    assert_eq!(
+        r.key.as_ref().map(|k| k.expose()),
+        Some("router-tenant-token"),
+        "the minted per-tenant token, not the stored row token"
+    );
+    assert_eq!(
+        r.tenant_licence,
+        Some(agent_api::tenants::app_licence::App::InferenceRouter)
+    );
     let headers = llm::router_identity_headers(tenant, r.actor);
     let header = |k: &str| {
         headers
@@ -1006,6 +1017,8 @@ async fn gate_judge_service_resolves_estate_router_with_identity_and_no_fallback
     assert!(!r.internal_endpoint);
     assert_eq!(r.effective_tenant, None);
     assert_eq!(r.actor, None);
+    assert_eq!(r.key.as_ref().map(|k| k.expose()), Some("byo-token"));
+    assert_eq!(r.tenant_licence, None);
 
     // No platform fallback and no llm_small: without a gate_judge row the service is the typed 503 unconfigured.
     sqlx::query(

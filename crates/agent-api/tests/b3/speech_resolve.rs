@@ -348,6 +348,7 @@ async fn interaction_backend_resolves_qualify_service() {
             design: e.state.design.clone(),
             keyring: e.state.provider_keyring.clone(),
             policy: loopback(),
+            minter: e.state.bundle_minter.clone(),
         },
         None,
     );
