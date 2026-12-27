@@ -235,7 +235,7 @@ mod tests {
         let props = full["properties"]["answers"]["properties"]
             .as_object()
             .unwrap();
-        assert_eq!(props.len(), 7);
+        assert_eq!(props.len(), P1_JUDGE_KEYS.len());
         for k in P1_JUDGE_KEYS {
             assert_eq!(props[k]["properties"]["noul"]["type"], json!("boolean"));
         }

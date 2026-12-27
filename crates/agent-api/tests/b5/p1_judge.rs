@@ -421,7 +421,7 @@ async fn p1_split_routes_safety_keys_to_gate_judge_and_other_keys_to_decision_mo
     );
     assert_eq!(
         judge_asked_keys(judge_body),
-        ["B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GH", "GFRUSTR"]
+        ["B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GFRUSTR", "GH"]
     );
     assert!(
         judge_violations.lock().unwrap().is_empty(),
