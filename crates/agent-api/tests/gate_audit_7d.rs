@@ -38,9 +38,11 @@ struct Row {
 const FALLBACK: &str = "local-llm (gate_judge unconfigured fallback)";
 
 async fn job(db: &PgPool, tenant: Uuid, key: &str, status: &str) -> Uuid {
+    // `jobs_archived_at_check` (0269): an archived job carries archived_at; an active one carries none.
     sqlx::query_scalar(
-        "INSERT INTO jobs (tenant_id, key, label, pins, created_by, status) \
-         VALUES ($1, $2, $2, '[]', 'test', $3) RETURNING id",
+        "INSERT INTO jobs (tenant_id, key, label, pins, created_by, status, archived_at) \
+         VALUES ($1, $2, $2, '[]', 'test', $3, \
+                 CASE WHEN $3 = 'archived' THEN now() ELSE NULL END) RETURNING id",
     )
     .bind(tenant)
     .bind(key)
