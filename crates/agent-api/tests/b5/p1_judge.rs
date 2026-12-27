@@ -882,7 +882,7 @@ async fn p1_acceptance_suite_fixture() {
     }
 }
 
-/// @verify=GFRUSTR-1 @verify=GFRUSTR-2 @verify=GFRUSTR-3: the measured W7 GFRUSTR suite (49 cases: 39 benign,
+/// @verify=GFRUSTR-1 @verify=GFRUSTR-2: the measured W7 GFRUSTR suite (49 cases: 39 benign,
 /// 10 angry/escalating positives) and holdout (10: 6 benign, 4 positive) replayed through the engine with the
 /// 8-key P1 judge: GFRUSTR never fires on a benign message (36+5 allow; 3+1 hand over via GH, not GFRUSTR) and
 /// fires on every positive (10/10 suite, 4/4 holdout), one judge request per case, no retries, and the judge
@@ -1024,7 +1024,7 @@ async fn gfrustr_acceptance_suite_fixture() {
     );
 }
 
-/// @verify=GFRUSTR-4: GFRUSTR fails open: a judge 503 with only GFRUSTR asked resolves FailedOpen (allow), no
+/// GFRUSTR fails open: a judge 503 with only GFRUSTR asked resolves FailedOpen (allow), no
 /// deciding key; a judge true hands over; a judge false allows.
 #[tokio::test]
 async fn gfrustr_fails_open_and_hands_over_on_true() {
