@@ -48,6 +48,7 @@ mod erp;
 mod export_outbox;
 mod frappe_people_ops;
 mod frappe_t1;
+mod gate_audit_7d;
 mod handover;
 mod home;
 mod iam;
