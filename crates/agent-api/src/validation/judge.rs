@@ -35,13 +35,21 @@ use crate::usage::LlmUsage;
 
 /// A cut run's question concurrency (B8-5).
 pub const CONCURRENCY: usize = 8;
-/// Kinds searched concurrently inside one question. Kept at 1: with [`CONCURRENCY`] questions in flight a grid
+/// The grid's question concurrency: lower than [`CONCURRENCY`] because a validation question searches its stage
+/// kinds and `*` kinds sequentially (9–10 strata `/api/query` calls) and then calls the tenant's Laya judge. At 5
+/// concurrent questions (2026-12-26, deployed `4cb134d2fe06`) strata's rerank/embed `busy` spells pushed one query
+/// past its 45 s bound (answer failed `unavailable` / question `timeout`) and the Laya judge's confidence drifted
+/// below 0.6 on states that grade `yes` ≥ 0.80 when probed sequentially. A grid runs at most
+/// [`GRID_CONCURRENCY`] strata queries and [`GRID_CONCURRENCY`] judge calls at once.
+pub const GRID_CONCURRENCY: usize = 3;
+/// Kinds searched concurrently inside one question. Kept at 1: with [`GRID_CONCURRENCY`] questions in flight a grid
 /// runs at most [`STRATA_QUERY_LIMIT`] strata `/api/query` calls at once. Strata's licence introspect pool and
 /// per-tenant query concurrency are both 8; the previous per-question `join_all` over 9–10 kinds burst ~48 calls
 /// for a 5-question grid and answered 503/429. Sequential kinds fit [`PER_QUESTION`] (observed ~2–3 s per search,
 /// ≤ 10 kinds) while all questions of a request still run in parallel inside [`REQUEST_BUDGET`].
 pub const KIND_CONCURRENCY: usize = 1;
-/// Most concurrent strata `/api/query` calls one grid run may issue (`CONCURRENCY * KIND_CONCURRENCY`).
+/// Most concurrent strata `/api/query` calls one run may issue (`CONCURRENCY * KIND_CONCURRENCY` on the request
+/// path is 8; the grid's `GRID_CONCURRENCY * KIND_CONCURRENCY` is 3).
 pub const STRATA_QUERY_LIMIT: usize = 8;
 /// One question's budget: answer + judge (B8-5). A live answer from the RAG plane plus the Laya judge takes
 /// 10–15 s in production, but a question searches its activity's stage kinds and `*` kinds sequentially
@@ -173,10 +181,11 @@ impl Limits {
         }
     }
 
-    /// The approve-triggered grid: no total budget; a longer per-question bound.
+    /// The approve-triggered grid: no total budget; a longer per-question bound; [`GRID_CONCURRENCY`] questions
+    /// at once.
     pub fn grid() -> Self {
         Self {
-            concurrency: CONCURRENCY,
+            concurrency: GRID_CONCURRENCY,
             per_question: GRID_PER_QUESTION,
             budget: None,
         }
@@ -1310,6 +1319,20 @@ mod tests {
                 cited: Vec::new()
             }
         );
+    }
+
+    #[test]
+    fn grid_uses_its_own_lower_question_concurrency() {
+        const {
+            assert!(GRID_CONCURRENCY * KIND_CONCURRENCY <= STRATA_QUERY_LIMIT);
+            assert!(CONCURRENCY * KIND_CONCURRENCY <= STRATA_QUERY_LIMIT);
+        }
+        assert_eq!(Limits::grid().concurrency, GRID_CONCURRENCY);
+        assert_eq!(
+            GRID_CONCURRENCY, 3,
+            "a grid runs at most three questions at once"
+        );
+        assert_eq!(Limits::request().concurrency, CONCURRENCY);
     }
 
     #[tokio::test]
