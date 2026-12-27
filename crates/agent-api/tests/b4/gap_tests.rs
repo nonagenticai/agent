@@ -95,7 +95,7 @@ async fn tenant_qualify_service_resolves_and_unregistered_uses_are_unconfigured(
         internal: &ip,
         design: e.state.design.as_ref(),
         keyring: e.state.provider_keyring.as_deref(),
-        st: Some(&e.state),
+        minter: Some(e.state.bundle_minter.as_ref()),
     };
 
     let err = resolve_live(&e, ctx, &f, Use::Qualify)
@@ -145,7 +145,7 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
         internal: &ip,
         design: e.state.design.as_ref(),
         keyring: e.state.provider_keyring.as_deref(),
-        st: Some(&e.state),
+        minter: Some(e.state.bundle_minter.as_ref()),
     };
     common::services::put(
         &e,
@@ -158,6 +158,9 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
         GOOD,
     )
     .await;
+    // #276: the estate lane mints the tenant's own inference-router token (the test env's bundle minter is
+    // configured), never the stored row token.
+    common::minter::grant_shared(f.tenant, "inference-router", "router-tenant-token");
     let r = resolve_live(&e, ctx, &f, Use::Qualify)
         .await
         .expect("resolves")
@@ -166,6 +169,15 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
     assert!(r.internal_endpoint);
     assert_eq!(r.effective_tenant, Some(f.tenant));
     assert_eq!(r.actor, Some(Uuid::parse_str(SERVICE_ACTOR).unwrap()));
+    assert_eq!(
+        r.key.as_ref().map(|k| k.expose()),
+        Some("router-tenant-token"),
+        "the minted per-tenant token, not the stored row token"
+    );
+    assert_eq!(
+        r.tenant_licence,
+        Some(agent_api::tenants::app_licence::App::InferenceRouter)
+    );
     // The identity headers the router bills on still come from the resolved tenant.
     let headers = llm::router_identity_headers(f.tenant, r.actor);
     let header = |k: &str| {
@@ -201,6 +213,12 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
     assert!(!r.internal_endpoint);
     assert_eq!(r.effective_tenant, None);
     assert_eq!(r.actor, None);
+    assert_eq!(
+        r.key.as_ref().map(|k| k.expose()),
+        Some(GOOD),
+        "a third-party BYO endpoint keeps its stored token"
+    );
+    assert_eq!(r.tenant_licence, None);
 
     common::services::put(
         &e,
@@ -221,6 +239,8 @@ async fn an_estate_router_endpoint_resolves_to_the_internal_base_but_a_byo_one_d
     assert!(!r.internal_endpoint);
     assert_eq!(r.effective_tenant, None);
     assert_eq!(r.actor, None);
+    assert_eq!(r.key.as_ref().map(|k| k.expose()), Some(GOOD));
+    assert_eq!(r.tenant_licence, None);
 }
 
 // ==== 2. (#44) cross-tenant: F2 replay and party_email ===============================================================
