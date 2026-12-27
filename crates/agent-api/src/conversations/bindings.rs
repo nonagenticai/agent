@@ -257,6 +257,7 @@ pub fn check_settings(kind: &str, side: &str, settings: &Value) -> ApiResult<()>
                 ));
             }
         }
+        ("telegram", "worker") => check_telegram_worker_settings(settings)?,
         ("telegram", _) => check_telegram_settings(settings)?,
         ("helpdesk", "worker") => {
             let url = str_of(settings, "base_url")
@@ -450,6 +451,32 @@ fn check_limits(l: &Value) -> ApiResult<()> {
 
 /// A Telegram binding's settings: `allowed_user_ids` (at most 50 positive integers), `test_chat_id` (a non-zero
 /// integer: a user id, or a negative group id) and `test_thread_id` (a positive forum topic id).
+/// A Telegram worker binding (issue #275): the forum supergroup (`chat_id`, a non-zero integer) and the staff who
+/// may answer in its topics (`staff`: an object of 1 to 20 `"<telegram user id>": "<member email>"` entries; the
+/// Telegram user id and the agent member email it answers as). An object, not `{user_id, email}` rows, because a
+/// settings key may not contain `email` (crate::audit::scrub::is_secret_key).
+fn check_telegram_worker_settings(settings: &Value) -> ApiResult<()> {
+    use crate::channels::telegram_worker::{MAX_STAFF, chat_id_of, staff_of};
+    if chat_id_of(settings).is_none() {
+        return Err(invalid(
+            "invalid_settings",
+            "a Telegram worker binding needs chat_id: the forum supergroup id (a non-zero integer)",
+        ));
+    }
+    let raw = settings
+        .get("staff")
+        .and_then(Value::as_object)
+        .map(serde_json::Map::len)
+        .unwrap_or(0);
+    if raw == 0 || raw > MAX_STAFF || staff_of(settings).len() != raw {
+        return Err(invalid(
+            "invalid_settings",
+            "staff is an object of 1 to 20 \"<telegram user id>\": \"<member email>\" entries",
+        ));
+    }
+    Ok(())
+}
+
 fn check_telegram_settings(settings: &Value) -> ApiResult<()> {
     use crate::channels::telegram::MAX_ALLOWED_USERS;
     if let Some(ids) = settings.get("allowed_user_ids") {
@@ -831,9 +858,6 @@ async fn create_channel_binding(
     }
     if b.kind == "web_chat" && b.side == "worker" {
         return Err(invalid("invalid_side", "web chat has no worker side"));
-    }
-    if b.kind == "telegram" && b.side == "worker" {
-        return Err(invalid("invalid_side", "Telegram has no worker side"));
     }
     if b.kind == "helpdesk" && b.side != "worker" {
         return Err(invalid("invalid_side", "Helpdesk has no customer side"));
