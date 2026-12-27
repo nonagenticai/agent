@@ -40,6 +40,11 @@ async fn env_with_minter(bm: &MinterFake) -> TestEnv {
     common::env_with(|v: &mut HashMap<String, String>| {
         common::services::with_keys(v);
         minter::env(bm, v);
+        // the estate inference-router lane is rewritten to the operator's in-cluster endpoint when configured
+        v.insert(
+            "INTERNAL_INFERENCE_ROUTER_URL".to_string(),
+            "http://router.router.svc.cluster.local:8150/api".to_string(),
+        );
     })
     .await
 }
@@ -242,9 +247,6 @@ async fn a_401_on_a_minted_token_remints_and_retries_once() {
         STORED,
     )
     .await;
-    // licences rotates the tenant's token: the cached mint (MINTED) is now refused, a fresh mint answers MINTED2.
-    bm.grant(tenant, "inference-router", MINTED2);
-
     let st = &e.state;
     let mut tx = begin_scoped(&st.db, tenant).await.unwrap();
     let r = llm::resolve(
@@ -260,6 +262,8 @@ async fn a_401_on_a_minted_token_remints_and_retries_once() {
     .expect("a row serves qualify");
     tx.commit().await.unwrap();
     assert_eq!(r.key.as_ref().map(|k| k.expose()), Some(MINTED));
+    // licences rotates the tenant's token: the cached mint (MINTED) is now refused, a fresh mint answers MINTED2.
+    bm.grant(tenant, "inference-router", MINTED2);
     let m = qualify::model(st, tenant, r)
         .await
         .unwrap()
