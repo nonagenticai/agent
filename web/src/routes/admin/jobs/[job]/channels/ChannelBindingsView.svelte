@@ -328,8 +328,7 @@
 		if (kind === 'web_chat') return { allowed_origins: lines(origins) };
 		if (side !== 'worker') return {};
 		if (kind === 'helpdesk') return { base_url: hdBaseUrl.trim(), service_user: hdServiceUser.trim() };
-		if (kind === 'telegram')
-			return { chat_id: Number(tgChatId.trim()), staff: staffOf(tgStaff) };
+		if (kind === 'telegram') return { chat_id: Number(tgChatId.trim()), staff: staffOf(tgStaff) };
 		return {};
 	}
 	function credentialOf(): Record<string, string> | undefined {
