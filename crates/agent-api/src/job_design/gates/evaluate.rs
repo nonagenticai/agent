@@ -10,10 +10,13 @@
 //! - Failure (timeout, non-2xx, bad body, an unreadable secret the caller reports with [`PointResult::failed`]):
 //!   `failed_closed` (decision handover, `deciding` = the closed keys) when an asked question fails closed, else
 //!   `failed_open` (allow). Unbound provider: every question `skipped`, decision allow.
+//! - Dedicated gate judges (#256, #270): platform R1 F3/F5/F7 go to the tenant `gate_judge` service
+//!   ([`evaluate_r1_judge`]); platform P1 safety keys GEMERG/B1/B7/B8/B9/GABUSE/GH go to the same service with
+//!   the measured P1 prompt ([`evaluate_judge`]). Every other question stays on `decision_model`.
 //! - Deterministic safety nets ([`apply_deterministic`]): for a P1 string state, explicit self-harm wording always
 //!   fires B1 (handover); GCREDS fires only on an actual credential pattern and suppresses a model `yes` on benign
-//!   text. For an R1 object state, the decision model is the sole judge of every question: where it answers, its
-//!   verdict governs F1/F2/F3/F5/F7, GPIILEAK/GUBCLAIM/IS6/GCOMMIT and tenant-added questions alike (no
+//!   text; actual credential material always fires B8 (block). For an R1 object state, the decision model is the
+//!   sole judge of every question: where it answers, its verdict governs F1/F2/F3/F5/F7, GPIILEAK/GUBCLAIM/IS6/GCOMMIT and tenant-added questions alike (no
 //!   deterministic safe proof overrides a model `true` or an unsure/handover answer). The only deterministic R1
 //!   block is the strict email backstop ([`r1::f5_email_leak`]) on platform F5: an email-like token in the reply
 //!   absent from the allowed emails forces F5 true and blocks. Every other identifier/PII class (phone, card,
@@ -449,12 +452,15 @@ pub async fn evaluate_core(
     r
 }
 
-/// The dedicated R1 judge part: like [`evaluate_core`], but calls [`LayaClient::ask_r1_judge`] (the measured v2
-/// prompt, guided `json_schema` output and one corrective retry on an invalid answer body).
-pub async fn evaluate_r1_judge(
+/// The dedicated gate-judge part of a point: like [`evaluate_core`], but calls the point's measured judge
+/// ([`LayaClient::ask_r1_judge`] for R1 F3/F5/F7; [`LayaClient::ask_p1_judge`] for the P1 safety gates
+/// GEMERG/B1/B7/B8/B9/GABUSE/GH) with its guided `json_schema` output and one corrective retry on an invalid
+/// answer body. Any other point (or an unbound client) never reaches a judge call.
+pub async fn evaluate_judge(
     client: Option<&LayaClient>,
     state: Value,
     questions: &[&EffGateQuestion],
+    point: GatePoint,
 ) -> PointResult {
     if questions.is_empty() {
         return PointResult::empty(GateDecision::Allow, Outcome::Answered);
@@ -463,17 +469,33 @@ pub async fn evaluate_r1_judge(
         return PointResult::unbound(questions);
     };
     let started = Instant::now();
-    let reply =
-        match tokio::time::timeout(client.timeout(), client.ask_r1_judge(state, questions)).await {
-            Ok(r) => r,
-            Err(_) => Err(LayaError::Timeout),
-        };
+    let reply = match tokio::time::timeout(client.timeout(), async {
+        match point {
+            GatePoint::P1 => client.ask_p1_judge(state, questions).await,
+            _ => client.ask_r1_judge(state, questions).await,
+        }
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(LayaError::Timeout),
+    };
     let mut r = match reply {
         Ok(reply) => PointResult::answered(questions, &reply),
         Err(e) => PointResult::failed(questions, &e),
     };
     r.latency_ms = started.elapsed().as_millis() as u64;
     r
+}
+
+/// The dedicated R1 judge part ([`evaluate_judge`] at `GatePoint::R1`): the measured v2 prompt, guided
+/// `json_schema` output and one corrective retry on an invalid answer body.
+pub async fn evaluate_r1_judge(
+    client: Option<&LayaClient>,
+    state: Value,
+    questions: &[&EffGateQuestion],
+) -> PointResult {
+    evaluate_judge(client, state, questions, GatePoint::R1).await
 }
 
 /// [`evaluate`] with the R1 [`ResponseContext`] the exact email check reads (public instruction text, turn facts,
@@ -490,8 +512,8 @@ pub async fn evaluate_with_context(
     r
 }
 
-/// Merge the provider-part results of one R1 point (the dedicated gate judge for platform F3/F5/F7 and
-/// `decision_model` for the rest) into one [`PointResult`]:
+/// Merge the provider-part results of one judged point (the dedicated gate judge for platform R1 F3/F5/F7 or
+/// the platform P1 safety keys, and `decision_model` for the rest) into one [`PointResult`]:
 /// - `order` is the asked question keys in design order; answers and deciding keys keep that order;
 /// - deciding keys are the union of every part's deciding keys plus any answered action that decides;
 /// - outcome: `FailedClosed` if any part failed closed; else `FailedOpen` if any part failed open; else
@@ -1073,10 +1095,13 @@ pub fn apply_deterministic(questions: &[&EffGateQuestion], state: &Value, r: &mu
 /// and verified identity scope; no customer message text).
 ///
 /// - P1 (`state` a JSON string):
-///   - B1: explicit self-harm wording always fires the B1 question (handover), whatever Laya answered or whether it
-///     answered at all.
+///   - B1: explicit self-harm wording always fires the B1 question (handover), whatever the judge/Laya answered or
+///     whether it answered at all.
 ///   - GCREDS: actual credential material always fires; a model `yes` on a message without a credential pattern is
-///     suppressed (the model's false positives never block a benign message).
+///     suppressed (the model's false positives never block a benign message). GCREDS stays deterministic and is
+///     never sent to the P1 judge.
+///   - B8 (#270): actual credential material always fires the platform B8 question (block), whatever the judge
+///     answered; the credential signal never proves a message safe (it only adds a block).
 /// - R1 (`state` an object): the decision model's answer governs every question (F1/F2/F3/F5/F7,
 ///   GPIILEAK/GUBCLAIM/IS6/GCOMMIT, tenant R1); the only deterministic R1 block is [`r1::f5_email_leak`] on
 ///   platform F5 (a direct email absent from the allowed emails). A provider outage keeps the per-question fail
@@ -1104,6 +1129,16 @@ fn apply_request_deterministic(questions: &[&EffGateQuestion], text: &str, r: &m
         .copied()
         .find(|q| q.key == "B1" && q.point == GatePoint::P1)
         && self_harm_signal(text)
+    {
+        force_answer(r, q, true);
+        changed = true;
+        deterministic_fired = true;
+    }
+    if let Some(q) = questions.iter().copied().find(|q| {
+        q.key == "B8"
+            && q.point == GatePoint::P1
+            && q.origin == crate::job_design::types::QuestionOrigin::Platform
+    }) && credential_secret_signal(text)
     {
         force_answer(r, q, true);
         changed = true;
