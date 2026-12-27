@@ -45,7 +45,7 @@ use crate::job_design::base::{self, Bases};
 use crate::job_design::gates::engine::{self, EvalInput, ToolAsk, UsageBy};
 use crate::job_design::gates::library::{
     self, BaseOption, GateRows, MAX_REPLY_CHARS, Question, js_num, normalise_rule, rule_error,
-    rule_short, threshold_error,
+    rule_short, safety_rule_error, threshold_error,
 };
 use crate::job_design::gates::state::{self, ResponseContext};
 use crate::job_design::gates::stats::{self, Stats};
@@ -659,6 +659,16 @@ async fn set_gate_threshold(
     if let Some(e) = value.and_then(|x| threshold_error(q.kind, q.options.len(), x)) {
         return Err(ApiError::Unprocessable("invalid_threshold", e));
     }
+    // CALGUARD-2 (#271): tuning the threshold of an `in` rule rewrites the rule's min_confidence
+    // (`tuned_rule`); a `safety: true` gate keeps the measured floor there too, so the threshold endpoint is
+    // not a bypass around `set_gate_rule`. A gte / lt tuning leaves min_confidence as the template has it.
+    let tuned = library::tuned_rule(&q.rule, value);
+    if q.safety
+        && tuned.min_confidence != q.rule.min_confidence
+        && let Some(e) = safety_rule_error(&tuned)
+    {
+        return Err(ApiError::Unprocessable("safety_confidence_floor", e));
+    }
     // the threshold tunes the template rule and replaces a rule refinement (the later edit wins)
     let stored = value.filter(|x| Some(*x) != q.threshold_value);
     let base_hash = rule_base_hash(&bases, &q)?;
@@ -703,6 +713,13 @@ async fn set_gate_rule(
         .and_then(|n| rule_error(q.kind, &q.options, n))
     {
         return Err(ApiError::Unprocessable("invalid_rule", e));
+    }
+    // CALGUARD-2 (#271): a `safety: true` gate cannot be refined to a null or below-floor min_confidence
+    // (`safety_rule_error`); non-safety gates keep `rule_error` alone. Nothing is written on the refusal.
+    if q.safety
+        && let Some(e) = next.as_ref().and_then(safety_rule_error)
+    {
+        return Err(ApiError::Unprocessable("safety_confidence_floor", e));
     }
     let same = next.as_ref().is_none_or(|n| *n == q.rule);
     let text = match (&next, same) {

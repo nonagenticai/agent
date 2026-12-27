@@ -17,8 +17,9 @@ const SECRET_KEY_PARTS: [&str; 8] = [
 ];
 
 /// Keys that contain a fragment above but carry no secret: the domain of an email address is recorded instead
-/// of the address.
-const ALLOWED_KEYS: [&str; 1] = ["email_domain"];
+/// of the address, and the service-endpoint audit row records the boolean `token_changed` (CALGUARD-1, issue
+/// #271: whether the write replaced or cleared the stored credential, never the credential itself).
+const ALLOWED_KEYS: [&str; 2] = ["email_domain", "token_changed"];
 
 /// Does `k` name a secret- or person-bearing field?
 pub fn is_secret_key(k: &str) -> bool {
@@ -127,6 +128,17 @@ mod tests {
         assert!(is_secret_key("Client_Secret"));
         assert!(is_secret_key("email"));
         assert!(!is_secret_key("email_domain"));
+        assert!(is_secret_key("token"));
+        assert!(!is_secret_key("token_changed"));
+        assert!(
+            check(&json!({"service": "llm_small", "token_changed": true, "destination": "https://p.example/v1"}))
+                .is_ok()
+        );
+        assert_eq!(
+            check(&json!({"token_changed": "sk-abc"})),
+            Err("token_changed".to_string()),
+            "the allowed key still refuses a secret-shaped value"
+        );
         assert!(!is_secret_key("license_id"));
         assert!(looks_like_email("a@b.eu"));
         assert!(!looks_like_email("b.eu"));

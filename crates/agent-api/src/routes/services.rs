@@ -21,6 +21,7 @@ use axum::routing::{any, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::audit;
 use crate::services::{self, ServiceError, ServiceResult};
 use crate::state::AppState;
 use crate::tenancy::TenantCtx;
@@ -258,6 +259,24 @@ async fn put_one(
     )
     .await
     .map_err(ServiceError::from)?;
+    // CALGUARD-1 (#271): every committed service-endpoint write leaves an audit row naming what changed
+    // (provider, api_format, model, destination, whether the credential changed) and never the token, its
+    // plaintext or its fingerprint. Same transaction: no row, no write.
+    let token_changed = match &write.token {
+        services::TokenChange::Keep => false,
+        services::TokenChange::Replace(_) => true,
+        services::TokenChange::Clear => existing.as_ref().is_some_and(|r| r.token_sealed.is_some()),
+    };
+    let event = audit::Event::new("service.endpoint.set", "service", service.as_str())
+        .detail("service", service.as_str())
+        .detail("provider", row.provider.clone())
+        .detail("api_format", row.api_format.clone())
+        .detail("model", row.model.clone())
+        .detail("destination", row.destination_url.clone())
+        .detail("token_changed", token_changed);
+    audit::record(&mut tx, &t.actor(), event)
+        .await
+        .map_err(ServiceError::from)?;
     tx.commit().await.map_err(ServiceError::from)?;
     Ok(Json(services::view_json(&service, Some(&row))))
 }
@@ -279,6 +298,22 @@ async fn delete_one(
     };
     let mut tx = t.begin(&st.db).await.map_err(ServiceError::from)?;
     services::delete_endpoint(&mut tx, t.tenant, &service, &t.caller.sub, existing_block)
+        .await
+        .map_err(ServiceError::from)?;
+    // CALGUARD-1 (#271): the removed endpoint as it stood (from the row read before the delete; null fields
+    // when there was nothing to delete) and whether a stored credential went with it — never the token.
+    let gone = pre_existing.as_ref();
+    let event = audit::Event::new("service.endpoint.delete", "service", service.as_str())
+        .detail("service", service.as_str())
+        .detail("provider", gone.and_then(|r| r.provider.clone()))
+        .detail("api_format", gone.and_then(|r| r.api_format.clone()))
+        .detail("model", gone.and_then(|r| r.model.clone()))
+        .detail("destination", gone.and_then(|r| r.destination_url.clone()))
+        .detail(
+            "token_changed",
+            gone.is_some_and(|r| r.token_sealed.is_some()),
+        );
+    audit::record(&mut tx, &t.actor(), event)
         .await
         .map_err(ServiceError::from)?;
     tx.commit().await.map_err(ServiceError::from)?;

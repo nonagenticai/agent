@@ -20,8 +20,8 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::b5::gates::{
-    Fx, by_key, call, ledger, ok, plain_noul, questions, refused, safety_gate, setup,
-    tenant_question,
+    Fx, by_key, call, ledger, ok, plain_noul, questions, refused, safety_choice, safety_gate,
+    setup, tenant_question,
 };
 use crate::common::{self, design_contract, send};
 
@@ -580,4 +580,105 @@ async fn review_needs_job_designer_and_is_audited() {
                 && page == "J7"),
         "{l:?}"
     );
+}
+
+/// @verify=CALGUARD-2: a `safety: true` gate rule refinement that clears `min_confidence` (or sets it below
+/// the measured floor 0.6) is refused with a typed 422 `safety_confidence_floor` and the stored and effective
+/// rule stay unchanged; a refinement at or above the floor saves, and non-safety gates keep their current
+/// rule validation (`min_confidence: null` still saves).
+#[tokio::test]
+async fn calguard_2_safety_gate_rule_cannot_drop_below_the_confidence_floor() {
+    let x = setup().await;
+    let safety = safety_choice(&x).await;
+    let rest = format!("/gates/{safety}/rule");
+
+    // A valid safety refinement first: it becomes the rule a refused write must leave untouched.
+    let good =
+        json!({"fire_when": "gte", "threshold": 0.9, "fire_values": null, "min_confidence": 0.7});
+    let b = ok(call(&x, "PUT", &rest, json!({"rule": good})).await);
+    assert_eq!(b["safety"], json!(true));
+    assert_eq!(b["rule_refined"], json!(true));
+    assert_eq!(b["rule"]["min_confidence"], json!(0.7));
+    let ledger_before = ledger(&x).await;
+    let stored_before = stored_rule(&x, &safety).await;
+    assert_eq!(
+        stored_before.as_ref().unwrap()["min_confidence"],
+        json!(0.7)
+    );
+
+    // Null and below-floor refinements are refused with a typed 422 and write nothing.
+    for min in [Value::Null, json!(0.59), json!(0.2)] {
+        refused(
+            call(
+                &x,
+                "PUT",
+                &rest,
+                json!({"rule": {
+                    "fire_when": "gte",
+                    "threshold": 0.9,
+                    "fire_values": null,
+                    "min_confidence": min
+                }}),
+            )
+            .await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "safety_confidence_floor",
+        );
+    }
+    assert_eq!(
+        ledger(&x).await,
+        ledger_before,
+        "a refused rule writes no draft"
+    );
+    assert_eq!(stored_rule(&x, &safety).await, stored_before);
+    let q = by_key(&questions(&x).await, &safety).clone();
+    assert_eq!(q["rule"]["threshold"], json!(0.9));
+    assert_eq!(q["rule"]["min_confidence"], json!(0.7));
+    assert_eq!(q["rule_refined"], json!(true));
+
+    // At the floor saves; so does anything above it.
+    for min in [0.6, 0.85] {
+        let b = ok(call(
+            &x,
+            "PUT",
+            &rest,
+            json!({"rule": {
+                "fire_when": "gte",
+                "threshold": 0.9,
+                "fire_values": null,
+                "min_confidence": min
+            }}),
+        )
+        .await);
+        assert_eq!(b["rule"]["min_confidence"], json!(min));
+    }
+
+    // A non-safety gate keeps the current validation: null min_confidence still saves.
+    let noul = plain_noul(&x).await;
+    let b = ok(call(
+        &x,
+        "PUT",
+        &format!("/gates/{noul}/rule"),
+        json!({"rule": {
+            "fire_when": "gte",
+            "threshold": 0.8,
+            "fire_values": null,
+            "min_confidence": null
+        }}),
+    )
+    .await);
+    assert_eq!(b["safety"], json!(false));
+    assert_eq!(b["rule_refined"], json!(true));
+    assert_eq!(b["rule"]["threshold"], json!(0.8));
+    assert_eq!(b["rule"]["min_confidence"], Value::Null);
+}
+
+/// The stored rule refinement of `gate` on `x`'s job, if any.
+async fn stored_rule(x: &Fx, gate: &str) -> Option<Value> {
+    sqlx::query_scalar("SELECT rule FROM job_gate_rule_refinement WHERE job_id = $1 AND gate = $2")
+        .bind(x.f.job.job_id)
+        .bind(gate)
+        .fetch_one(&x.e.owner)
+        .await
+        .unwrap()
 }
