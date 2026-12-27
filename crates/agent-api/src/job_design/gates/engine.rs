@@ -11,14 +11,18 @@
 //!   `unconfigured` and propagates out of `evaluate` (never a silent allow). A binding that cannot serve (409
 //!   `provider_deleted` / kind mismatch / `secret_unreadable`, 503 without the keyring) is a Laya failure: the fail
 //!   policy decides (`failed_closed` hands over). There is no `llm_small` failover or contest: verdicts come only
-//!   from the tenant's `decision_model` (and `gate_judge` for platform R1 F3/F5/F7), and an outage stays an outage.
-//!   A database failure is the caller's error.
+//!   from the tenant's `decision_model` (and `gate_judge` for platform R1 F3/F5/F7 and the platform P1 safety
+//!   gates), and an outage stays an outage. A database failure is the caller's error.
 //! - R1 split (#256, measured Candidate B): the platform F3 / F5 / F7 questions are asked to the tenant's
 //!   dedicated `gate_judge` service (measured v2 prompt + guided json_schema, default 30 s budget); every other R1
 //!   question stays on `decision_model`. A missing/unconfigured `gate_judge` row falls back to `decision_model`
 //!   for F3/F5/F7 (no regression) and the verdict's model is marked `(gate_judge unconfigured fallback)`; both
 //!   calls run concurrently when both subsets are non-empty and merge in design order, then the deterministic
-//!   email backstop runs once on the merged point. P1 / P2 are untouched.
+//!   email backstop runs once on the merged point. P2 is untouched.
+//! - P1 safety split (#270, measured Candidate B): the platform P1 safety noul gates GEMERG / B1 / B7 / B8 / B9 /
+//!   GABUSE / GH are asked to the same `gate_judge` service with its measured P1 prompt and schema; every other P1
+//!   question stays on `decision_model`, and the same concurrent split/merge/missing-row fallback rules apply.
+//!   GCREDS stays deterministic on the `decision_model` path; the P1 deterministic nets run once after the merge.
 //! - Usage: one `usage_event` row per model call (`source = "gate"`, `use` = the point's label: `gate_r1` for the
 //!   judge and the Laya part alike, the model field distinguishes them), written with metering emit OFF whatever
 //!   the deployment says: Laya is billed by license-authz on the Laya licence and the router meters `local-llm`,
@@ -37,6 +41,7 @@ use uuid::Uuid;
 use super::evaluate::{self, Outcome, PointResult};
 use super::laya::{LayaClient, LayaError};
 use super::library;
+use super::p1_judge;
 use super::r1_judge::r1_judge_budget;
 use super::state::ResponseContext;
 use crate::conversations::store;
@@ -304,6 +309,14 @@ fn is_r1_judge_question(q: &EffGateQuestion) -> bool {
         && matches!(q.key.as_str(), "F3" | "F5" | "F7")
 }
 
+/// Whether `q` is one of the platform P1 safety questions the dedicated `gate_judge` service judges (issue
+/// #270: GEMERG, B1, B7, B8, B9, GABUSE, GH). GCREDS stays deterministic on the decision_model path.
+fn is_p1_judge_question(q: &EffGateQuestion) -> bool {
+    q.point == GatePoint::P1
+        && q.origin == QuestionOrigin::Platform
+        && p1_judge::P1_JUDGE_KEYS.contains(&q.key.as_str())
+}
+
 /// A resolved `gate_judge` binding, or why it cannot serve.
 enum JudgeBound {
     /// Usable: the judge client (its own `R1_JUDGE_BUDGET_SECS` budget).
@@ -359,18 +372,27 @@ async fn judge_provider(st: &AppState, tenant: Uuid, job: &JobRef) -> ApiResult<
 
 /// Run one gate point: select, resolve, ask Laya (one call, within the client's budget), record the usage of every
 /// call made and, with `input.log`, write the verdict log. A database failure is an error; a Laya failure is a
-/// verdict. Verdicts come only from the tenant's `decision_model` and — for platform R1 F3/F5/F7 — the tenant's
-/// `gate_judge`; there is no `llm_small` failover or contest.
+/// verdict. Verdicts come only from the tenant's `decision_model` and — for platform R1 F3/F5/F7 and the platform
+/// P1 safety gates (issue #270: GEMERG/B1/B7/B8/B9/GABUSE/GH) — the tenant's `gate_judge`; there is no
+/// `llm_small` failover or contest.
 pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun> {
     let sel = select(input.questions, input.point, input.tool);
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
     let mut judge_fallback = false;
-    if input.point == GatePoint::R1 && !sel.asked.is_empty() {
+    let point = input.point;
+    let judge_is: Option<fn(&EffGateQuestion) -> bool> = match point {
+        GatePoint::R1 => Some(is_r1_judge_question),
+        GatePoint::P1 => Some(is_p1_judge_question),
+        _ => None,
+    };
+    if let Some(is_judge) = judge_is
+        && !sel.asked.is_empty()
+    {
         let (judge_qs, model_qs): (Vec<&EffGateQuestion>, Vec<&EffGateQuestion>) = sel
             .asked
             .iter()
             .copied()
-            .partition(|q: &&EffGateQuestion| is_r1_judge_question(q));
+            .partition(|q: &&EffGateQuestion| is_judge(q));
         if !judge_qs.is_empty() {
             match judge_provider(st, input.tenant, input.job).await? {
                 JudgeBound::Missing => {
@@ -381,8 +403,10 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
                     judge_fallback = true;
                 }
                 judge => {
-                    return evaluate_r1_split(st, input, sel, asked, judge, judge_qs, model_qs)
-                        .await;
+                    return evaluate_judge_split(
+                        st, input, sel, asked, judge, judge_qs, model_qs, point,
+                    )
+                    .await;
                 }
             }
         }
@@ -456,12 +480,13 @@ fn judge_failed(questions: &[&EffGateQuestion], e: &LayaError) -> PointResult {
     r
 }
 
-/// The R1 split run: platform F3/F5/F7 on `gate_judge` and every other R1 question on `decision_model`. The
-/// `gate_judge` provider is already resolved; `decision_model` is resolved in its own short transaction when the
-/// model subset is non-empty. Both calls run concurrently (`tokio::join!`), their results merge in design order
+/// The judged split run: the point's platform judge questions (R1 F3/F5/F7 or the P1 safety gates) on
+/// `gate_judge` and every other question of the point on `decision_model`. The `gate_judge` provider is already
+/// resolved; `decision_model` is resolved in its own short transaction when the model subset is non-empty. Both
+/// calls run concurrently (`tokio::join!`), their results merge in design order
 /// ([`evaluate::merge_point_results`]) and the deterministic safety nets run once after the merge.
 #[allow(clippy::too_many_arguments)]
-async fn evaluate_r1_split(
+async fn evaluate_judge_split(
     st: &AppState,
     input: EvalInput<'_>,
     sel: Selection<'_>,
@@ -469,6 +494,7 @@ async fn evaluate_r1_split(
     judge: JudgeBound,
     judge_qs: Vec<&EffGateQuestion>,
     model_qs: Vec<&EffGateQuestion>,
+    point: GatePoint,
 ) -> ApiResult<GateRun> {
     let state = input.state.clone();
     let model_bound = if model_qs.is_empty() {
@@ -487,7 +513,7 @@ async fn evaluate_r1_split(
             JudgeBound::Usable(b) => {
                 let b = *b;
                 let mut r =
-                    evaluate::evaluate_r1_judge(Some(&b.client), judge_state, &judge_qs).await;
+                    evaluate::evaluate_judge(Some(&b.client), judge_state, &judge_qs, point).await;
                 if matches!(r.outcome, Outcome::FailedClosed | Outcome::FailedOpen) {
                     relabel_judge_skipped(&mut r);
                 }
