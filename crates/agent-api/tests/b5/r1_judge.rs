@@ -373,7 +373,8 @@ fn has_tag_containing(case: &Value, needle: &str) -> bool {
 // ---- engine split / merge tests ---------------------------------------------------------------------------------
 
 /// @verify=W1JUDGE-ENG-1: platform R1 F3/F5/F7 go only to `gate_judge`; F1/F2/GCOMMIT/GPIILEAK/GUBCLAIM/IS6 and
-/// tenant R1 questions stay on `decision_model`; P1 is untouched and never reaches the judge.
+/// tenant R1 questions stay on `decision_model`; a non-judge P1 question stays on `decision_model` (the P1
+/// safety-key split is covered by `b5::p1_judge`).
 #[tokio::test]
 async fn r1_splits_f3_f5_f7_to_gate_judge_and_other_keys_to_decision_model() {
     let (e, tenant, job, judge_base, judge_seen, judge_violations, laya_seen) =
@@ -389,10 +390,10 @@ async fn r1_splits_f3_f5_f7_to_gate_judge_and_other_keys_to_decision_model() {
         "tenant",
     ));
     qs.push(plain_question(
-        "B1",
+        "GTOPIC",
         GatePoint::P1,
-        "closed",
-        "handover",
+        "open",
+        "annotate",
         "platform",
     ));
 
@@ -444,22 +445,22 @@ async fn r1_splits_f3_f5_f7_to_gate_judge_and_other_keys_to_decision_model() {
     assert_eq!(
         laya_keys,
         ["F1", "F2", "GCOMMIT", "GPIILEAK", "GUBCLAIM", "IS6", "TQ1"],
-        "F3/F5/F7 never go to the decision_model at R1, and B1 (P1) is not asked at R1"
+        "F3/F5/F7 never go to the decision_model at R1, and the P1 GTOPIC question is not asked at R1"
     );
 
-    // P1: decision_model only; the judge is not called.
+    // P1: a non-judge question stays on decision_model; the judge is not called.
     let p1 = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!("hello"), None).await;
     assert_eq!(p1.result.outcome, Outcome::Answered, "{:?}", p1.result);
     assert_eq!(
         judge_seen.lock().unwrap().len(),
         1,
-        "P1 never reaches the judge"
+        "a non-judge P1 question never reaches the judge"
     );
     let laya_calls = laya_seen.lock().unwrap().clone();
     assert_eq!(laya_calls.len(), 2, "P1 is asked to the decision_model");
     let mut p1_keys = asked_keys(&laya_calls[1]);
     p1_keys.sort();
-    assert_eq!(p1_keys, ["B1"]);
+    assert_eq!(p1_keys, ["GTOPIC"]);
 
     // Usage: one row per model call, use = gate_r1 for both R1 parts, distinct models.
     let rows: Vec<(String, String, String)> =
