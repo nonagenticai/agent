@@ -382,18 +382,17 @@ async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
     bad_staff["settings"]["staff"] = json!({"not-an-id": "admin@nonagentic.ai"});
     let mut short_secret = worker_body("Short", json!({"7619636015": "admin@nonagentic.ai"}));
     short_secret["credential"]["webhook_secret"] = json!("short");
-    for (body, want) in [
-        (no_chat, "invalid_settings"),
-        (no_staff, "invalid_settings"),
-        (bad_staff, "invalid_settings"),
-        (short_secret, "invalid_credential"),
+    for (name, body, want) in [
+        ("no chat_id", no_chat, "invalid_settings"),
+        ("no staff", no_staff, "invalid_settings"),
+        ("bad staff id", bad_staff, "invalid_settings"),
+        ("short webhook secret", short_secret, "invalid_credential"),
     ] {
-        let shown = body.to_string();
         let (s, b) = c.call("POST", BASE, "u-int", body).await;
         assert_eq!(
             (s, code(&b)),
             (StatusCode::UNPROCESSABLE_ENTITY, want),
-            "{shown}"
+            "{name}"
         );
     }
     let (s, hd) = c
