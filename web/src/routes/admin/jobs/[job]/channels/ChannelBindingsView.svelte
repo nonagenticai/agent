@@ -127,6 +127,11 @@
 	function settingFields(
 		b: ChannelBinding,
 	): { key: string; label: string; placeholder?: string; area?: boolean }[] {
+		if (b.kind === 'telegram' && b.side === 'worker')
+			return [
+				{ key: 'chat_id', label: 'Forum supergroup id (handover topics open here)' },
+				{ key: 'staff', label: 'Staff (one per line: telegram user id and member email)', area: true },
+			];
 		if (b.kind === 'telegram')
 			return [
 				{ key: 'allowed_user_ids', label: 'Allowed Telegram user ids (one per line)', area: true },
@@ -156,9 +161,29 @@
 		gF = {
 			allowed_user_ids: (s.allowed_user_ids ?? []).join('\n'),
 			test_chat_id: s.test_chat_id === undefined ? '' : String(s.test_chat_id),
+			chat_id: s.chat_id === undefined ? '' : String(s.chat_id),
+			staff: staffLinesOf(s.staff ?? {}),
 			base_url: s.base_url ?? '',
 			service_user: s.service_user ?? '',
 		};
+	}
+	/** `staff` settings as textarea lines: `telegram_user_id member@example.com`. */
+	function staffLinesOf(staff: Record<string, string>): string {
+		return Object.entries(staff)
+			.map(([id, email]) => `${id} ${email}`)
+			.join('\n');
+	}
+	/** Textarea lines back to `staff`: `telegram_user_id member@example.com` (or `id=email`). */
+	function staffOf(linesText: string): Record<string, string> {
+		const out: Record<string, string> = {};
+		for (const line of linesText.split(/\n/)) {
+			const t = line.trim();
+			if (!t) continue;
+			const [id, ...rest] = t.split(/[\s=]+/);
+			const email = rest.join('').trim();
+			if (id && email) out[id.trim()] = email;
+		}
+		return out;
 	}
 	async function saveGeneric(b: ChannelBinding) {
 		gBusy = true;
@@ -171,9 +196,12 @@
 				else if (f.key === 'test_chat_id') {
 					if (v) settings.test_chat_id = Number(v);
 					else delete settings.test_chat_id;
-				} else (settings as Record<string, unknown>)[f.key] = v;
+				} else if (f.key === 'chat_id') settings.chat_id = Number(v);
+				else if (f.key === 'staff') settings.staff = staffOf(v);
+				else (settings as Record<string, unknown>)[f.key] = v;
 			}
-			if (b.kind === 'telegram') settings.attachments = { customer: gAttCustomer, staff: gAttStaff };
+			if (b.kind === 'telegram' && b.side === 'customer')
+				settings.attachments = { customer: gAttCustomer, staff: gAttStaff };
 			const patch: UpdateChannelBinding = { label: gLabel.trim(), settings };
 			const c: Record<string, string> = {};
 			for (const f of CREDENTIAL_FIELDS[b.kind]) if (gCred[f.key]?.trim()) c[f.key] = gCred[f.key]!.trim();
@@ -275,6 +303,9 @@
 	let origins = $state('');
 	let hdBaseUrl = $state('');
 	let hdServiceUser = $state('');
+	/** Telegram worker (issue #275): the forum supergroup id and the staff lines (`user_id email`). */
+	let tgChatId = $state('');
+	let tgStaff = $state('');
 	let cred = $state<Record<string, string>>({});
 	let saving = $state(false);
 	/** The last add was refused with 409 `binding_unavailable`. */
@@ -297,6 +328,8 @@
 		if (kind === 'web_chat') return { allowed_origins: lines(origins) };
 		if (side !== 'worker') return {};
 		if (kind === 'helpdesk') return { base_url: hdBaseUrl.trim(), service_user: hdServiceUser.trim() };
+		if (kind === 'telegram')
+			return { chat_id: Number(tgChatId.trim()), staff: staffOf(tgStaff) };
 		return {};
 	}
 	function credentialOf(): Record<string, string> | undefined {
@@ -309,9 +342,13 @@
 			? 'Give the binding a label.'
 			: idLabel && !externalId.trim()
 				? `Fill in the ${idLabel.toLowerCase()}.`
-				: credentialRequired(kind) && CREDENTIAL_FIELDS[kind].some((f) => !cred[f.key]?.trim())
-					? 'Fill in every credential field.'
-					: null,
+				: kind === 'telegram' && side === 'worker' && !/^-?\d+$/.test(tgChatId.trim())
+					? 'Fill in the forum supergroup id.'
+					: kind === 'telegram' && side === 'worker' && !Object.keys(staffOf(tgStaff)).length
+						? 'Add at least one staff line (telegram user id and member email).'
+						: credentialRequired(kind) && CREDENTIAL_FIELDS[kind].some((f) => !cred[f.key]?.trim())
+							? 'Fill in every credential field.'
+							: null,
 	);
 
 	function reset() {
@@ -320,6 +357,8 @@
 		origins = '';
 		hdBaseUrl = '';
 		hdServiceUser = '';
+		tgChatId = '';
+		tgStaff = '';
 		cred = {};
 	}
 
@@ -638,6 +677,8 @@
 		}
 		if (b.side !== 'worker') return '';
 		if (b.kind === 'helpdesk') return `tickets on ${s.base_url ?? '—'} · requester ${s.service_user ?? '—'}`;
+		if (b.kind === 'telegram')
+			return `topics in ${s.chat_id ?? '—'} · ${Object.keys(s.staff ?? {}).length} staff`;
 		return '';
 	}
 </script>
@@ -712,7 +753,7 @@
 										{#if !b.verified}<span class="chip warn" data-testid="binding-unverified">
 												not verified
 											</span>{/if}
-										{#if b.kind === 'telegram'}
+										{#if b.kind === 'telegram' && b.side === 'customer'}
 											{@const w = b.webhook ?? null}
 											<span
 												class="chip {w ? WEBHOOK_CHIP[w.status] : 'muted'}"
@@ -751,7 +792,7 @@
 												Edit
 											</button>
 										{/if}
-										{#if b.kind === 'telegram'}
+										{#if b.kind === 'telegram' && b.side === 'customer'}
 											<button
 												class="btn sm"
 												type="button"
@@ -898,7 +939,7 @@
 														disabled={!may}
 													/>
 												</label>
-												{#if b.kind === 'telegram'}
+												{#if b.kind === 'telegram' && b.side === 'customer'}
 													<label class="cb-check">
 														<input
 															type="checkbox"
@@ -1495,6 +1536,27 @@
 						data-testid="binding-hd-service-user"
 						disabled={!may}
 					/>
+				</label>
+			{:else if side === 'worker' && kind === 'telegram'}
+				<label class="field">
+					Forum supergroup id (handover topics open here)
+					<input
+						class="input mono"
+						placeholder="-1001234567890"
+						bind:value={tgChatId}
+						data-testid="binding-tg-chat-id"
+						disabled={!may}
+					/>
+				</label>
+				<label class="field">
+					Staff who may reply in a topic (one per line: telegram user id and member email)
+					<textarea
+						class="input mono"
+						rows="3"
+						placeholder="7619636015 admin@example.com"
+						bind:value={tgStaff}
+						data-testid="binding-tg-staff"
+						disabled={!may}></textarea>
 				</label>
 			{/if}
 

@@ -21,7 +21,7 @@ use super::bindings::{Binding, BindingStore};
 use super::connector::ChannelKind;
 use super::core::{CoreLink, InternalKey, MIN_KEY_LEN};
 use super::edge::{EdgeState, Registry};
-use super::{helpdesk, telegram, webchat};
+use super::{helpdesk, telegram, telegram_worker, webchat};
 use crate::config::number;
 use crate::interaction::{InteractionBackend, Unconfigured};
 use crate::netguard::Policy;
@@ -145,6 +145,11 @@ impl EdgeConfig {
         if core.is_some() {
             registry.register(Arc::new(telegram::TelegramConnector::new(
                 self.telegram.clone(),
+            )?));
+            // Telegram worker side (issue #275): handover → forum topic, staff reply → customer.
+            registry.register(Arc::new(telegram_worker::TelegramWorker::new(
+                self.telegram.clone(),
+                bindings.clone(),
             )?));
         }
         // Frappe Helpdesk (B7 R9): worker side, bindings from core only.

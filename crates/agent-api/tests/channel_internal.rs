@@ -207,6 +207,42 @@ async fn wait_worker_ref(c: &Ctx) {
     panic!("the worker channels were not notified");
 }
 
+/// Issue #275: the edge asks core which worker binding a staff thread belongs to (one bot, several jobs in one
+/// supergroup). The worker ref stores the opening binding id; an unknown thread is 404 `thread_not_found`.
+#[tokio::test]
+async fn worker_binding_is_resolved_from_the_worker_thread_ref() {
+    let c = conv::setup().await;
+    let w = worker_thread(&c).await;
+    let (s, b) = c
+        .internal_get("/api/internal/channel/worker-binding?channel=helpdesk&thread=thread-HO-1")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["tenant"], c.t.to_string());
+    assert_eq!(b["job_id"], c.job.to_string());
+    assert_eq!(b["binding_id"], w.to_string());
+    // the channel is part of the key
+    let (s, b) = c
+        .internal_get("/api/internal/channel/worker-binding?channel=telegram&thread=thread-HO-1")
+        .await;
+    assert_eq!((s, code(&b)), (StatusCode::NOT_FOUND, "thread_not_found"));
+    let (s, b) = c
+        .internal_get("/api/internal/channel/worker-binding?channel=helpdesk&thread=nope")
+        .await;
+    assert_eq!((s, code(&b)), (StatusCode::NOT_FOUND, "thread_not_found"));
+    // an empty channel or thread is 422, never a scan
+    for path in [
+        "/api/internal/channel/worker-binding?channel=&thread=x",
+        "/api/internal/channel/worker-binding?channel=helpdesk&thread=",
+    ] {
+        let (s, b) = c.internal_get(path).await;
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_input"),
+            "{path}"
+        );
+    }
+}
+
 fn staff(c: &Ctx, binding: Uuid, email: Option<&str>, thread: &str, msg: &str) -> Value {
     json!({
         "tenant": c.t, "job_id": c.job, "binding_id": binding,
