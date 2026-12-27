@@ -1,5 +1,6 @@
-//! The dedicated P1 safety-gate judge (issue #270, measured Candidate B): platform **P1** safety noul gates
-//! `GEMERG`, `B1`, `B7`, `B8`, `B9`, `GABUSE`, `GH`.
+//! The dedicated P1 judge (issue #270, measured Candidate B; issue #272 adds GFRUSTR): platform **P1** noul
+//! gates `GEMERG`, `B1`, `B7`, `B8`, `B9`, `GABUSE`, `GH`, `GFRUSTR` (the seven safety gates plus the measured
+//! anger/escalation gate).
 //!
 //! Laya System-1 (`decision_model`) cannot separate benign from violating P1 messages: measured on a 47-case
 //! synthetic suite (2026-12-26) it false-blocked benign FAQ/order/credential questions (GEMERG 0.84 on a FAQ,

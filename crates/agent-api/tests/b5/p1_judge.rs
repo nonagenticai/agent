@@ -1,8 +1,10 @@
 //! Issue #270 — the dedicated P1 safety-gate judge (measured Candidate B): engine split/merge,
 //! `gate_judge` provider resolution/fallback, P1 deterministic nets (B1 self-harm, GCREDS, B8), usage
 //! rows, and the measured P1 acceptance suite as an integration fixture
-//! (`tests/fixtures/p1_acceptance_suite.json`, synthetic text from followups11 w0-judge-results.json
-//! candidate_b prompt v2 + w0-judge-holdout.json).
+//! (`tests/fixtures/p1_acceptance_suite.json`, measured with the 7-key prompt v2: followups11
+//! w0-judge-results.json candidate_b + w0-judge-holdout.json) plus the issue #272 GFRUSTR fixture
+//! (`tests/fixtures/gfrustr_acceptance_suite.json`, measured with the 8-key prompt: W7
+//! w7-gfrustr-judge-results.json, 49-case suite + 10-case holdout).
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,7 +13,8 @@ use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::Outcome;
 use agent_api::job_design::gates::p1_judge::{
-    P1_JUDGE_KEYS, P1_JUDGE_SYSTEM_PROMPT, p1_judge_schema, p1_judge_system_prompt,
+    P1_JUDGE_KEYS, P1_JUDGE_SYSTEM_PROMPT, p1_judge_schema, p1_judge_schema_for,
+    p1_judge_system_prompt,
 };
 use agent_api::job_design::gates::r1_judge::set_test_r1_judge_budget;
 use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
@@ -723,30 +726,36 @@ async fn p1_deterministic_nets_force_b1_b8_and_suppress_gcreds() {
     assert!(g.deterministic, "the suppression is deterministic: {g:?}");
 }
 
-/// @verify=P1JUDGE-ACC-1: the measured P1 acceptance fixture (followups11 w0 design report, prompt v2): the
-/// Rust prompt/schema equal the measured ones, and replaying the recorded local-llm verdicts through the engine
-/// allows every benign message (34/34 suite, 8/8 holdout) and fires the target safety gate with the expected
-/// decision on every positive (16/16 suite, 6/6 holdout), with one judge request per case and zero retries.
+/// @verify=P1JUDGE-ACC-1: the measured P1 acceptance fixture (followups11 w0 design report, prompt v2) was
+/// measured with the **7-key** prompt and is replayed on the 7-key subset (`P1_JUDGE_KEYS[..7]`): the subset
+/// builder/schema equal the measured ones byte-for-byte (the 7-key prompt is 2714 bytes), and replaying the
+/// recorded local-llm verdicts through the engine allows every benign message (34/34 suite, 8/8 holdout) and
+/// fires the target safety gate with the expected decision on every positive (16/16 suite, 6/6 holdout), with
+/// one judge request per case and zero retries. The measured 8-key fixture is `gfrustr_acceptance_suite.json`.
 #[tokio::test]
 async fn p1_acceptance_suite_fixture() {
     let fixture: Value = serde_json::from_str(include_str!("../fixtures/p1_acceptance_suite.json"))
         .expect("p1 acceptance fixture");
-    assert_eq!(
-        P1_JUDGE_SYSTEM_PROMPT,
-        fixture["system_prompt"].as_str().expect("system_prompt"),
-        "the Rust P1 prompt equals the measured 8-key prompt byte-for-byte"
-    );
+    let measured_7key = fixture["system_prompt"].as_str().expect("system_prompt");
     assert_eq!(
         p1_judge_system_prompt(&P1_JUDGE_KEYS[..7]),
-        fixture["system_prompt_7key"]
-            .as_str()
-            .expect("system_prompt_7key"),
+        measured_7key,
         "the 7-key subset builder reproduces the #270 measured prompt byte-for-byte"
     );
     assert_eq!(
-        p1_judge_schema(),
+        measured_7key.len(),
+        2714,
+        "the measured 7-key prompt is 2714 bytes"
+    );
+    assert_ne!(
+        p1_judge_system_prompt(&P1_JUDGE_KEYS),
+        measured_7key,
+        "the 8-key prompt is not the 7-key prompt"
+    );
+    assert_eq!(
+        p1_judge_schema_for(&P1_JUDGE_KEYS[..7]),
         fixture["schema"],
-        "the Rust P1 schema equals the measured schema"
+        "the 7-key subset schema equals the measured 7-key schema"
     );
     let cases = fixture["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 64, "50 suite + 14 holdout cases");
@@ -765,7 +774,8 @@ async fn p1_acceptance_suite_fixture() {
     let job = f.job_ref();
     common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
     common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
-    let mut questions = p1_judge_questions();
+    // Replay the 7-key measured suite with only the seven #270 judge keys asked.
+    let mut questions: Vec<EffGateQuestion> = p1_judge_questions().into_iter().take(7).collect();
     questions.push(plain_question(
         "GTOPIC",
         GatePoint::P1,
@@ -886,6 +896,16 @@ async fn gfrustr_acceptance_suite_fixture() {
         P1_JUDGE_SYSTEM_PROMPT,
         fixture["system_prompt"].as_str().expect("system_prompt"),
         "the Rust P1 prompt equals the measured 8-key prompt byte-for-byte"
+    );
+    assert_eq!(
+        fixture["judge_keys"],
+        json!(P1_JUDGE_KEYS),
+        "the fixture records the 8 measured judge keys in order"
+    );
+    assert_eq!(
+        p1_judge_schema(),
+        fixture["schema"],
+        "the Rust 8-key P1 schema equals the measured 8-key schema"
     );
     let cases = fixture["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 59, "49 suite + 10 holdout cases");
