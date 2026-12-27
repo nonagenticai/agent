@@ -258,7 +258,7 @@ async fn a_401_on_a_minted_token_remints_and_retries_once() {
     .await
     .expect("resolves")
     .expect("a row serves qualify");
-    tx.commit().unwrap();
+    tx.commit().await.unwrap();
     assert_eq!(r.key.as_ref().map(|k| k.expose()), Some(MINTED));
     let m = qualify::model(st, tenant, r)
         .await
