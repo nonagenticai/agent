@@ -388,11 +388,12 @@ async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
         (bad_staff, "invalid_settings"),
         (short_secret, "invalid_credential"),
     ] {
+        let shown = body.to_string();
         let (s, b) = c.call("POST", BASE, "u-int", body).await;
         assert_eq!(
             (s, code(&b)),
             (StatusCode::UNPROCESSABLE_ENTITY, want),
-            "{body}"
+            "{shown}"
         );
     }
     let (s, hd) = c
