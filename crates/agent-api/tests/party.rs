@@ -17,7 +17,7 @@ async fn telegram_on(c: &Ctx, job: Uuid, team: &str) -> Uuid {
     sqlx::query(
         "INSERT INTO connector_bindings (tenant_id, job_id, kind, side, external_id, label, created_by, verified_at) \
          VALUES ($1, $2, 'telegram', 'customer', $3, 'Telegram', 'test', now()) \
-         ON CONFLICT ON CONSTRAINT connector_bindings_account DO NOTHING",
+         ON CONFLICT DO NOTHING",
     )
     .bind(c.t)
     .bind(job)

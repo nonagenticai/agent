@@ -4,6 +4,9 @@
 //! [`store::begin_job`] for that scope. Not routed by the public VirtualService.
 //!
 //! - `GET  /api/internal/channel/bindings` — every enabled binding of every tenant, credential opened.
+//! - `GET  /api/internal/channel/worker-binding?channel=&thread=` — the worker binding a staff thread belongs to
+//!   (issue #275: one Telegram bot serving several jobs in one supergroup; reads the worker ref's stored binding id
+//!   through `agent_worker_thread_binding()`, 0309). 404 `thread_not_found` when no worker thread has that ref.
 //! - `POST /api/internal/channel/inbound` — one customer message: answered, queued, rated or a duplicate. With
 //!   `accept_only` (B7 R6 persist-before-200) the message is stored and deduped but not answered: `accepted` where
 //!   the agent would answer; the edge's second call without the flag answers it (the provider-retry path below).
@@ -93,6 +96,10 @@ impl FromRequestParts<AppState> for EdgeKey {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/internal/channel/bindings", get(internal_bindings))
+        .route(
+            "/api/internal/channel/worker-binding",
+            get(worker_binding_by_thread),
+        )
         .route("/api/internal/channel/inbound", post(inbound))
         .route(
             "/api/internal/channel/handover/notice-delivered",
@@ -190,6 +197,48 @@ async fn internal_bindings(
         });
     }
     Ok(Json(BindingsResp { bindings: out }))
+}
+
+#[derive(Deserialize)]
+struct WorkerBindingQuery {
+    channel: String,
+    thread: String,
+}
+
+/// `GET /api/internal/channel/worker-binding?channel=&thread=`: the worker binding the thread belongs to (issue
+/// #275). The thread ref is `{chat}:{thread}` for a Telegram forum topic; `route.binding_id` was stored by
+/// `handover::try_notify` when the topic opened. The read goes through the narrow SECURITY DEFINER function
+/// `agent_worker_thread_binding()` (0309): the edge has no tenant scope.
+async fn worker_binding_by_thread(
+    _k: EdgeKey,
+    State(st): State<AppState>,
+    ApiQuery(q): ApiQuery<WorkerBindingQuery>,
+) -> ApiResult<Json<Value>> {
+    let bad = |m: &str| ApiError::Unprocessable("invalid_input", m.to_string());
+    if q.channel.is_empty() || q.channel.len() > 32 {
+        return Err(bad("channel is 1 to 32 characters"));
+    }
+    if q.thread.is_empty() || q.thread.len() > 512 {
+        return Err(bad("thread is 1 to 512 characters"));
+    }
+    let row = sqlx::query(
+        "SELECT tenant_id, job_id, binding_id FROM agent_worker_thread_binding($1, $2)",
+    )
+    .bind(&q.channel)
+    .bind(&q.thread)
+    .fetch_optional(&st.db)
+    .await?;
+    match row {
+        Some(r) => Ok(Json(json!({
+            "tenant": r.get::<Uuid, _>("tenant_id"),
+            "job_id": r.get::<Uuid, _>("job_id"),
+            "binding_id": r.get::<Uuid, _>("binding_id"),
+        }))),
+        None => Err(ApiError::Missing(
+            "thread_not_found",
+            "No worker thread is linked to that reference.".into(),
+        )),
+    }
 }
 
 /// The tenant must exist and be active (404 `tenant_not_found`, 409 `tenant_not_active`). Not active is gate 2 at
