@@ -318,8 +318,9 @@ async fn another_tenants_account_is_a_generic_409() {
     );
 }
 
-/// 0130 widened `connector_bindings.kind`: a Telegram customer binding (BYO bot, proven by its token) and a Frappe
-/// Helpdesk worker binding are stored, verified on creation and served to the edge; the other sides are refused.
+/// 0130 widened `connector_bindings.kind`: a Telegram customer binding (BYO bot, proven by its token), a Telegram
+/// worker binding (issue #275: handover topics in a forum supergroup) and a Frappe Helpdesk worker binding are
+/// stored, verified on creation and served to the edge; the other sides are refused.
 #[tokio::test]
 async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
     let c = conv::setup().await;
@@ -338,6 +339,62 @@ async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
     assert_eq!(tg["external_id"], "123456789", "the token's bot id");
     assert_eq!(tg["verified"], true, "{tg}");
     assert_eq!(tg["has_credential"], true);
+    // The same bot as a worker target on the same job (one bot serves customer chat and staff topics; another job
+    // binds the same bot for its own handovers: the account uniqueness is per job for Telegram worker bindings).
+    let worker_body = |label: &str, staff: Value| {
+        json!({"kind": "telegram", "side": "worker", "label": label,
+               "settings": {"chat_id": -1004368404922_i64, "staff": staff},
+               "credential": {"bot_token": "123456789:test-not-a-real-bot-token-000000",
+                              "webhook_secret": "test-webhook-secret-0001"}})
+    };
+    let (s, tw) = c
+        .call(
+            "POST",
+            BASE,
+            "u-int",
+            worker_body("Staff topics", json!({"7619636015": "admin@nonagentic.ai"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{tw}");
+    assert_eq!(tw["external_id"], "123456789");
+    assert_eq!(tw["side"], "worker");
+    assert_eq!(tw["verified"], true, "{tw}");
+    assert_eq!(tw["has_credential"], true);
+    // a second worker binding of the same bot and chat on the same job is the generic 409
+    let (s, b) = c
+        .call(
+            "POST",
+            BASE,
+            "u-int",
+            worker_body("Again", json!({"7619636015": "admin@nonagentic.ai"})),
+        )
+        .await;
+    assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "binding_unavailable"));
+    // settings and credential checks for the worker side
+    let mut no_chat = worker_body("No chat", json!({"7619636015": "admin@nonagentic.ai"}));
+    no_chat["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("chat_id");
+    let mut no_staff = worker_body("No staff", json!({}));
+    no_staff["settings"]["staff"] = json!({});
+    let mut bad_staff = worker_body("Bad staff", json!({"not-an-id": "admin@nonagentic.ai"}));
+    bad_staff["settings"]["staff"] = json!({"not-an-id": "admin@nonagentic.ai"});
+    let mut short_secret = worker_body("Short", json!({"7619636015": "admin@nonagentic.ai"}));
+    short_secret["credential"]["webhook_secret"] = json!("short");
+    for (name, body, want) in [
+        ("no chat_id", no_chat, "invalid_settings"),
+        ("no staff", no_staff, "invalid_settings"),
+        ("bad staff id", bad_staff, "invalid_settings"),
+        ("short webhook secret", short_secret, "invalid_credential"),
+    ] {
+        let (s, b) = c.call("POST", BASE, "u-int", body).await;
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::UNPROCESSABLE_ENTITY, want),
+            "{name}"
+        );
+    }
     let (s, hd) = c
         .call(
             "POST",
@@ -353,7 +410,7 @@ async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
     assert_eq!(s, StatusCode::CREATED, "{hd}");
     assert_eq!(hd["verified"], true, "{hd}");
     let kinds: Vec<(String, String)> = sqlx::query_as(
-        "SELECT kind, side FROM connector_bindings WHERE kind IN ('telegram', 'helpdesk') ORDER BY kind",
+        "SELECT kind, side FROM connector_bindings WHERE kind IN ('telegram', 'helpdesk') ORDER BY kind, side",
     )
     .fetch_all(&c.e.owner)
     .await
@@ -362,7 +419,8 @@ async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
         kinds,
         [
             ("helpdesk".to_string(), "worker".to_string()),
-            ("telegram".to_string(), "customer".to_string())
+            ("telegram".to_string(), "customer".to_string()),
+            ("telegram".to_string(), "worker".to_string())
         ]
     );
     let (s, l) = c.internal_get("/api/internal/channel/bindings").await;
@@ -375,10 +433,12 @@ async fn telegram_customer_and_helpdesk_worker_bindings_are_stored() {
             .any(|x| x["kind"] == kind && x["side"] == side)
     };
     assert!(
-        served("telegram", "customer") && served("helpdesk", "worker"),
+        served("telegram", "customer")
+            && served("telegram", "worker")
+            && served("helpdesk", "worker"),
         "{l}"
     );
-    for (kind, side) in [("telegram", "worker"), ("helpdesk", "customer")] {
+    for (kind, side) in [("helpdesk", "customer"), ("web_chat", "worker")] {
         let (s, b) = c
             .call(
                 "POST",
