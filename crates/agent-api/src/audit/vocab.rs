@@ -143,6 +143,8 @@ pub const TENANT: &[&str] = &[
     "release.reapply",      // B2 T12
     "release.rollback",     // B2 T12
     "release.withdrawn",    // migration 0286 (an approved release withdrawn before apply)
+    "service.endpoint.delete", // CALGUARD-1 (#271): DELETE /api/services/{service} (provider, api_format, model, destination, token_changed; never the token)
+    "service.endpoint.set", // CALGUARD-1 (#271): PUT /api/services/{service} (provider, api_format, model, destination, token_changed; never the token)
     "source.create",        // B3 T7 (credentials: set|none)
     "source.delete",        // B3 T7 (purge, documents_deleted, documents_kept)
     "source.replace",       // B3 T8 (a completed run replaced earlier documents; system actor)

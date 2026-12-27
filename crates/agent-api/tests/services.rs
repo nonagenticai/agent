@@ -4165,3 +4165,227 @@ async fn tenant_models_treats_blocked_slot_rows_as_default() {
     assert_eq!(refs["chat"], json!({"source": "default"}));
     assert_eq!(refs["embed"], json!({"source": "default"}));
 }
+
+/// @verify=CALGUARD-1: a tenant_admin's PUT and DELETE of a service endpoint each leave one `audit_event` row
+/// naming the service, provider, api_format, model, destination and a `token_changed` boolean — never the
+/// token value, its plaintext or its fingerprint.
+#[tokio::test]
+async fn calguard_1_service_writes_are_audited_without_token_material() {
+    async fn rows(
+        e: &common::TestEnv,
+        tenant: Uuid,
+        action: &str,
+    ) -> Vec<(String, String, String, String, Value)> {
+        sqlx::query_as(
+            "SELECT action, actor_id, resource_type, resource_id, details FROM audit_event \
+              WHERE tenant_id = $1 AND action = $2 ORDER BY id",
+        )
+        .bind(tenant)
+        .bind(action)
+        .fetch_all(&e.owner)
+        .await
+        .unwrap()
+    }
+
+    let (e, tenant, admin, _observer) = world().await;
+    const SECRET: &str = "calguard-secret-token-123";
+
+    // PUT with a new token: one audit row, token_changed = true.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_small",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "model-name",
+            "token": SECRET,
+            "settings": {}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let set = rows(&e, tenant, "service.endpoint.set").await;
+    assert_eq!(set.len(), 1, "{set:?}");
+    let (action, actor, rtype, rid, details) = &set[0];
+    assert_eq!(action, "service.endpoint.set");
+    assert_eq!(actor, ADMIN);
+    assert_eq!(rtype, "service");
+    assert_eq!(rid, "llm_small");
+    assert_eq!(
+        details,
+        &json!({
+            "service": "llm_small",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "model-name",
+            "destination": "https://provider.example/v1",
+            "token_changed": true
+        }),
+        "{details}"
+    );
+
+    // The stored sealed token and fingerprint never reach the audit log (nor the plaintext).
+    let (sealed, fpr): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT token_sealed, token_fpr FROM tenant_service_endpoint \
+          WHERE tenant_id = $1 AND service = 'llm_small'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    let fpr = fpr.expect("the fingerprint is stored");
+    let sealed = sealed.expect("the sealed token is stored");
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event \
+          WHERE tenant_id = $1 AND (strpos(details::text, $2) > 0 OR strpos(details::text, $3) > 0 \
+                                    OR strpos(details::text, $4) > 0)",
+    )
+    .bind(tenant)
+    .bind(SECRET)
+    .bind(&fpr)
+    .bind(&sealed)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        leaked, 0,
+        "no token value, plaintext or fingerprint in the audit log"
+    );
+
+    // A model-only PUT keeps the token: token_changed = false.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_small",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "model-name-2"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let set = rows(&e, tenant, "service.endpoint.set").await;
+    assert_eq!(set.len(), 2, "{set:?}");
+    assert_eq!(set[1].4["model"], json!("model-name-2"));
+    assert_eq!(set[1].4["token_changed"], json!(false));
+
+    // clear_token removes the stored token: token_changed = true.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_small",
+        &admin,
+        json!({
+            "destination_url": "https://provider.example/v1",
+            "provider": "acme",
+            "api_format": "openai_chat",
+            "model": "model-name-2",
+            "clear_token": true
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let set = rows(&e, tenant, "service.endpoint.set").await;
+    assert_eq!(set.len(), 3, "{set:?}");
+    assert_eq!(set[2].4["token_changed"], json!(true));
+
+    // DELETE of a configured endpoint records the row it removed and whether a token went with it.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/image_gen",
+        &admin,
+        json!({
+            "destination_url": "https://images.example/v1",
+            "model": "image-model",
+            "token": "calguard-image-token-456"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let stored_view = b.clone();
+    let (s, b) = call(&e, "DELETE", "/api/services/image_gen", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let del = rows(&e, tenant, "service.endpoint.delete").await;
+    assert_eq!(del.len(), 1, "{del:?}");
+    let (action, actor, rtype, rid, details) = &del[0];
+    assert_eq!(action, "service.endpoint.delete");
+    assert_eq!(actor, ADMIN);
+    assert_eq!(rtype, "service");
+    assert_eq!(rid, "image_gen");
+    assert_eq!(
+        details,
+        &json!({
+            "service": "image_gen",
+            "provider": stored_view["provider"],
+            "api_format": stored_view["api_format"],
+            "model": "image-model",
+            "destination": "https://images.example/v1",
+            "token_changed": true
+        }),
+        "{details}"
+    );
+    assert_eq!(
+        details["model"], stored_view["model"],
+        "the deleted row's model is the one the view showed"
+    );
+    let image_leak: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE tenant_id = $1 AND strpos(details::text, $2) > 0",
+    )
+    .bind(tenant)
+    .bind("calguard-image-token-456")
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        image_leak, 0,
+        "the deleted endpoint's token is never audited"
+    );
+
+    // DELETE of an unconfigured service is audited too: null fields, nothing changed.
+    let (s, b) = call(&e, "DELETE", "/api/services/llm_large", &admin, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let del = rows(&e, tenant, "service.endpoint.delete").await;
+    assert_eq!(del.len(), 2, "{del:?}");
+    assert_eq!(
+        del[1].4,
+        json!({
+            "service": "llm_large",
+            "provider": null,
+            "api_format": null,
+            "model": null,
+            "destination": null,
+            "token_changed": false
+        }),
+        "{}",
+        del[1].4
+    );
+
+    // Every successful endpoint write left exactly one audit row; failed writes leave none.
+    let (s, b) = call(
+        &e,
+        "PUT",
+        "/api/services/llm_large",
+        &admin,
+        json!({"destination_url": "https://127.0.0.1/v1", "provider": "acme", "api_format": "openai_chat", "model": "m", "token": "t"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE tenant_id = $1 AND action LIKE 'service.endpoint.%'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        total, 6,
+        "3 + 1 PUTs and 2 DELETEs, none for the refused write"
+    );
+}
