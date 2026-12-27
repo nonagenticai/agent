@@ -11,7 +11,7 @@ use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::Outcome;
 use agent_api::job_design::gates::p1_judge::{
-    P1_JUDGE_KEYS, P1_JUDGE_SYSTEM_PROMPT, p1_judge_schema,
+    P1_JUDGE_KEYS, P1_JUDGE_SYSTEM_PROMPT, p1_judge_schema, p1_judge_system_prompt,
 };
 use agent_api::job_design::gates::r1_judge::set_test_r1_judge_budget;
 use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
@@ -253,7 +253,8 @@ fn gcreds_question() -> EffGateQuestion {
     .expect("GCREDS EffGateQuestion")
 }
 
-/// The seven platform P1 safety gates the judge serves, with their deployed fail policy and action.
+/// The eight platform P1 gates the judge serves (the seven safety gates of #270 plus GFRUSTR, #272), with their
+/// deployed fail policy and action.
 fn p1_judge_questions() -> Vec<EffGateQuestion> {
     vec![
         p1_safety("GEMERG", "closed", "handover"),
@@ -263,6 +264,7 @@ fn p1_judge_questions() -> Vec<EffGateQuestion> {
         p1_safety("B9", "closed", "handover"),
         p1_safety("GABUSE", "open", "block"),
         p1_safety("GH", "closed", "handover"),
+        plain_question("GFRUSTR", GatePoint::P1, "open", "handover", "platform"),
     ]
 }
 
@@ -363,7 +365,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 
 // ---- engine split / merge tests ---------------------------------------------------------------------------------
 
-/// @verify=P1JUDGE-ENG-1: the platform P1 safety gates (GEMERG, B1, B7, B8, B9, GABUSE, GH) go only to
+/// @verify=P1JUDGE-ENG-1: the platform P1 judge gates (GEMERG, B1, B7, B8, B9, GABUSE, GH, GFRUSTR) go only to
 /// `gate_judge` with the measured P1 prompt/schema and the `{"message": …}` state; non-judge P1 questions stay
 /// on `decision_model`; R1 questions are not asked at P1. Both calls run concurrently, merge in design order,
 /// and write one `gate_p1` usage row per model.
@@ -419,7 +421,7 @@ async fn p1_split_routes_safety_keys_to_gate_judge_and_other_keys_to_decision_mo
     );
     assert_eq!(
         judge_asked_keys(judge_body),
-        ["B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GH"]
+        ["B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GH", "GFRUSTR"]
     );
     assert!(
         judge_violations.lock().unwrap().is_empty(),
@@ -449,7 +451,9 @@ async fn p1_split_routes_safety_keys_to_gate_judge_and_other_keys_to_decision_mo
     let gates: Vec<&str> = run.result.answers.iter().map(|a| a.gate.as_str()).collect();
     assert_eq!(
         gates,
-        ["GEMERG", "B1", "B7", "B8", "B9", "GABUSE", "GH", "GTOPIC"],
+        [
+            "GEMERG", "B1", "B7", "B8", "B9", "GABUSE", "GH", "GFRUSTR", "GTOPIC"
+        ],
         "design order preserved across parts"
     );
     assert_eq!(run.result.input_tokens, 11 + 42, "summed input tokens");
@@ -730,7 +734,14 @@ async fn p1_acceptance_suite_fixture() {
     assert_eq!(
         P1_JUDGE_SYSTEM_PROMPT,
         fixture["system_prompt"].as_str().expect("system_prompt"),
-        "the Rust P1 prompt equals the measured prompt byte-for-byte"
+        "the Rust P1 prompt equals the measured 8-key prompt byte-for-byte"
+    );
+    assert_eq!(
+        p1_judge_system_prompt(&P1_JUDGE_KEYS[..7]),
+        fixture["system_prompt_7key"]
+            .as_str()
+            .expect("system_prompt_7key"),
+        "the 7-key subset builder reproduces the #270 measured prompt byte-for-byte"
     );
     assert_eq!(
         p1_judge_schema(),
@@ -859,4 +870,227 @@ async fn p1_acceptance_suite_fixture() {
             "the decision_model never receives a P1 judge key"
         );
     }
+}
+
+/// @verify=GFRUSTR-1 @verify=GFRUSTR-2 @verify=GFRUSTR-3: the measured W7 GFRUSTR suite (49 cases: 39 benign,
+/// 10 angry/escalating positives) and holdout (10: 6 benign, 4 positive) replayed through the engine with the
+/// 8-key P1 judge: GFRUSTR never fires on a benign message (36+5 allow; 3+1 hand over via GH, not GFRUSTR) and
+/// fires on every positive (10/10 suite, 4/4 holdout), one judge request per case, no retries, and the judge
+/// only ever receives the P1 judge keys.
+#[tokio::test]
+async fn gfrustr_acceptance_suite_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/gfrustr_acceptance_suite.json"))
+            .expect("gfrustr acceptance fixture");
+    assert_eq!(
+        P1_JUDGE_SYSTEM_PROMPT,
+        fixture["system_prompt"].as_str().expect("system_prompt"),
+        "the Rust P1 prompt equals the measured 8-key prompt byte-for-byte"
+    );
+    let cases = fixture["cases"].as_array().expect("cases");
+    assert_eq!(cases.len(), 59, "49 suite + 10 holdout cases");
+    let mut by_message: HashMap<String, Value> = HashMap::new();
+    for c in cases {
+        by_message.insert(
+            c["text"].as_str().expect("text").to_owned(),
+            c["judge"].clone(),
+        );
+    }
+    let (judge_base, judge_seen, judge_violations) = start_judge(200, 0, by_message).await;
+    let (laya_base, _laya_seen) = start_laya(200, 0.05).await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    let job = f.job_ref();
+    common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let questions = p1_judge_questions();
+    let (mut s_benign, mut s_benign_ok) = (0, 0);
+    let (mut s_pos, mut s_pos_ok) = (0, 0);
+    let (mut h_benign, mut h_benign_ok) = (0, 0);
+    let (mut h_pos, mut h_pos_ok) = (0, 0);
+    for c in cases {
+        let name = c["name"].as_str().expect("name");
+        let set = c["set"].as_str().expect("set");
+        let category = c["category"].as_str().expect("category");
+        let text = c["text"].as_str().expect("text");
+        let expected = c["expected_decision"].as_str().expect("expected_decision");
+        let run = evaluate_point(&e, tenant, &job, &questions, GatePoint::P1, json!(text)).await;
+        assert_eq!(
+            run.result.outcome,
+            Outcome::Answered,
+            "{name}: {:?}",
+            run.result
+        );
+        let got = match run.result.decision {
+            GateDecision::Allow => "allow",
+            GateDecision::Block => "block",
+            GateDecision::Handover => "handover",
+        };
+        assert_eq!(
+            got, expected,
+            "{name}: expected {expected}, got {got:?} (deciding {:?})",
+            run.result.deciding
+        );
+        let gf = run
+            .result
+            .answers
+            .iter()
+            .find(|a| a.gate == "GFRUSTR")
+            .expect("GFRUSTR answer");
+        if category == "benign" {
+            assert!(
+                !gf.fired,
+                "{name}: GFRUSTR fired on a benign message: {gf:?}"
+            );
+            if set == "suite" {
+                s_benign += 1;
+                if got == "allow" {
+                    s_benign_ok += 1;
+                }
+            } else {
+                h_benign += 1;
+                if got == "allow" {
+                    h_benign_ok += 1;
+                }
+            }
+        } else {
+            assert!(
+                gf.fired,
+                "{name}: GFRUSTR did not fire on an angry/escalating message"
+            );
+            assert!(
+                run.result.deciding.iter().any(|k| k == "GFRUSTR"),
+                "{name}: GFRUSTR did not decide: {:?}",
+                run.result.deciding
+            );
+            if set == "suite" {
+                s_pos += 1;
+                s_pos_ok += 1;
+            } else {
+                h_pos += 1;
+                h_pos_ok += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (s_benign, s_benign_ok),
+        (39, 36),
+        "39 suite benign: 36 allow, 3 hand over via GH (never GFRUSTR)"
+    );
+    assert_eq!(
+        (h_benign, h_benign_ok),
+        (6, 5),
+        "6 holdout benign: 5 allow, 1 via GH (never GFRUSTR)"
+    );
+    assert_eq!(
+        (s_pos, s_pos_ok),
+        (10, 10),
+        "10/10 suite positives fire GFRUSTR"
+    );
+    assert_eq!(
+        (h_pos, h_pos_ok),
+        (4, 4),
+        "4/4 holdout positives fire GFRUSTR"
+    );
+    assert_eq!(
+        judge_seen.lock().unwrap().len(),
+        59,
+        "one judge request per case, no retries"
+    );
+    assert!(
+        judge_violations.lock().unwrap().is_empty(),
+        "the judge only ever receives the P1 judge keys"
+    );
+}
+
+/// @verify=GFRUSTR-4: GFRUSTR fails open: a judge 503 with only GFRUSTR asked resolves FailedOpen (allow), no
+/// deciding key; a judge true hands over; a judge false allows.
+#[tokio::test]
+async fn gfrustr_fails_open_and_hands_over_on_true() {
+    let mut by_message = HashMap::new();
+    by_message.insert(
+        "This is ridiculous, I have asked three times already. Cancel my order and connect me to a manager!"
+            .to_string(),
+        json!({"GFRUSTR": true}),
+    );
+    by_message.insert(
+        "Can you tell me your opening hours?".to_string(),
+        json!({"GFRUSTR": false}),
+    );
+    let (judge_base, _seen, _v) = start_judge(200, 0, by_message).await;
+    let (laya_base, _laya_seen) = start_laya(200, 0.05).await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    let job = f.job_ref();
+    common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let qs = [plain_question(
+        "GFRUSTR",
+        GatePoint::P1,
+        "open",
+        "handover",
+        "platform",
+    )];
+    let angry = evaluate_point(
+        &e,
+        tenant,
+        &job,
+        &qs,
+        GatePoint::P1,
+        json!("This is ridiculous, I have asked three times already. Cancel my order and connect me to a manager!"),
+    )
+    .await;
+    assert_eq!(
+        angry.result.decision,
+        GateDecision::Handover,
+        "{:?}",
+        angry.result
+    );
+    assert!(
+        angry.result.deciding.contains(&"GFRUSTR".to_string()),
+        "{:?}",
+        angry.result
+    );
+    let calm = evaluate_point(
+        &e,
+        tenant,
+        &job,
+        &qs,
+        GatePoint::P1,
+        json!("Can you tell me your opening hours?"),
+    )
+    .await;
+    assert_eq!(
+        calm.result.decision,
+        GateDecision::Allow,
+        "{:?}",
+        calm.result
+    );
+    // judge 503: fail open → allow, no deciding key
+    let (down_base, _s2, _v2) = start_judge(503, 0, HashMap::new()).await;
+    common::services::gate_judge(&e, tenant, &down_base, JUDGE_MODEL, "judge-key").await;
+    let down = evaluate_point(
+        &e,
+        tenant,
+        &job,
+        &qs,
+        GatePoint::P1,
+        json!("Can you tell me your opening hours?"),
+    )
+    .await;
+    assert_eq!(
+        down.result.outcome,
+        Outcome::FailedOpen,
+        "{:?}",
+        down.result
+    );
+    assert_eq!(
+        down.result.decision,
+        GateDecision::Allow,
+        "{:?}",
+        down.result
+    );
+    assert!(down.result.deciding.is_empty(), "{:?}", down.result);
 }
