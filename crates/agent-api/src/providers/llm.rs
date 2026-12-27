@@ -23,7 +23,7 @@ use crate::crypto::keyring::Keyring;
 use crate::design::{DesignOf, JobRef, Registry};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::tenants::app_licence::App;
+use crate::tenants::app_licence::{self, App, BundleMinter};
 
 /// A provider's API dialect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,9 +603,18 @@ async fn resolve_service_with(
     service: &str,
     keyring: Option<&Keyring>,
     internal: &InternalProvidersConfig,
+    minter: Option<&BundleMinter>,
 ) -> ApiResult<Option<ResolvedLlm>> {
     let service_actor = internal.service_actor_id;
-    let ep = crate::services::resolve_endpoint(&mut *c, keyring, tenant, service).await?;
+    // A token-less row on the estate inference-router lane resolves when the minter will mint the token (#276).
+    let router_token = |dest: &str, fmt: &str| {
+        fmt == "inference_router"
+            && is_estate_router_destination(dest, internal.internal_inference_router_url.as_deref())
+            && minter.is_some_and(|m| m.configured())
+    };
+    let ep =
+        crate::services::resolve_endpoint_with(&mut *c, keyring, tenant, service, router_token)
+            .await?;
     let voice = if service == "tts" {
         ep.settings
             .get("voice")
@@ -646,18 +655,47 @@ async fn resolve_service_with(
         Some(internal_url) => (internal_url, true),
         None => (ep.destination_url, false),
     };
+    // Per-tenant token (issue #276): the estate inference-router lane presents the tenant's OWN inference-router
+    // bundle token, minted short-lived through the bundle minter (crate::tenants::app_licence, the licences route
+    // for a dependency licence), instead of the shared platform token a row used to store. A third-party BYO
+    // destination keeps its stored token. Unconfigured minter (local dev / tests): the stored token stays, never a
+    // mint. A configured minter that refuses (no licence for the tenant) fails closed: 503, never the shared token.
+    let (key, tenant_licence) = if estate_router
+        && let Some(minter) = minter
+        && minter.configured()
+    {
+        match app_licence::token_with(minter, tenant, App::InferenceRouter).await? {
+            Some(token) => (
+                Some(LlmKey(token.expose().to_string())),
+                Some(App::InferenceRouter),
+            ),
+            None => {
+                tracing::warn!(%tenant, service, "llm_app_licence_unavailable");
+                return Err(ApiError::Unavailable(
+                    "app_licence_unavailable",
+                    format!(
+                        "the tenant's {} credential cannot be minted",
+                        App::InferenceRouter.key()
+                    ),
+                    None,
+                ));
+            }
+        }
+    } else {
+        (ep.token.map(LlmKey), None)
+    };
     Ok(Some(ResolvedLlm {
         provider_id: Some(ep.id),
         base_url,
         model: ep.model,
         kind: kind_for_format(&ep.api_format),
         funding: "tenant_byo",
-        key: ep.token.map(LlmKey),
+        key,
         voice,
         language,
         effective_tenant: estate_router.then_some(tenant),
         actor: if estate_router { service_actor } else { None },
-        tenant_licence: None,
+        tenant_licence,
         api_format: ep.api_format,
         service: service.to_string(),
         internal_endpoint,
@@ -670,8 +708,17 @@ async fn resolve_with(
     use_: Use,
     keyring: Option<&Keyring>,
     internal: &InternalProvidersConfig,
+    minter: Option<&BundleMinter>,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    resolve_service_with(&mut *c, tenant, service_for_use(use_), keyring, internal).await
+    resolve_service_with(
+        &mut *c,
+        tenant,
+        service_for_use(use_),
+        keyring,
+        internal,
+        minter,
+    )
+    .await
 }
 
 /// Resolve a canonical service by its contract key (the dedicated R1 `gate_judge`) for `tenant`: the same BYO row
@@ -691,6 +738,7 @@ pub async fn resolve_service(
         service,
         st.provider_keyring.as_deref(),
         &st.cfg.internal_providers,
+        Some(st.bundle_minter.as_ref()),
     )
     .await
 }
@@ -702,7 +750,9 @@ pub struct ResolveCtx<'a> {
     pub internal: &'a InternalProvidersConfig,
     pub design: &'a Registry,
     pub keyring: Option<&'a Keyring>,
-    pub st: Option<&'a AppState>,
+    /// The bundle minter (crate::tenants::app_licence): estate inference-router rows mint the tenant's own
+    /// inference-router token through it (issue #276). `None` keeps the stored row token.
+    pub minter: Option<&'a BundleMinter>,
 }
 
 impl<'a> ResolveCtx<'a> {
@@ -713,7 +763,7 @@ impl<'a> ResolveCtx<'a> {
             internal: &st.cfg.internal_providers,
             design: st.design.as_ref(),
             keyring: st.provider_keyring.as_deref(),
-            st: Some(st),
+            minter: Some(st.bundle_minter.as_ref()),
         }
     }
 }
@@ -736,6 +786,7 @@ pub async fn resolve(
         use_,
         st.provider_keyring.as_deref(),
         &st.cfg.internal_providers,
+        Some(st.bundle_minter.as_ref()),
     )
     .await
 }
@@ -749,7 +800,7 @@ pub async fn resolve_in(
     use_: Use,
     _of: &DesignOf,
 ) -> ApiResult<Option<ResolvedLlm>> {
-    resolve_with(&mut *c, tenant, use_, ctx.keyring, ctx.internal).await
+    resolve_with(&mut *c, tenant, use_, ctx.keyring, ctx.internal, ctx.minter).await
 }
 
 /// Counter of [`resolve`] refusals, by `code`.

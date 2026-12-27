@@ -319,6 +319,7 @@ fn assemble(cfg: Config, db: PgPool, redis: Option<Bus>) -> Result<AppState> {
             design: registry.clone(),
             keyring: provider_keyring.clone(),
             policy: cfg.connector_policy.clone(),
+            minter: bundle_minter.clone(),
         },
     )?;
     // B3 (§0 R5): one sender per op string

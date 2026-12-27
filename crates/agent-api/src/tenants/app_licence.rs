@@ -454,11 +454,20 @@ pub async fn granted(
     tenant: Uuid,
     app: App,
 ) -> ApiResult<Option<Granted>> {
-    match st.bundle_minter.mint(tenant, app).await {
-        Ok(m) => Ok(Some(Granted {
+    Ok(minted_with(&st.bundle_minter, tenant, app)
+        .await?
+        .map(|m| Granted {
             token: m.token,
             licence_id: licence_uuid(&m.licence_id),
-        })),
+        }))
+}
+
+/// The shared body of [`granted`] / [`token_with`]: mint `app` for `tenant` through `minter`, or `Ok(None)` when
+/// it is unconfigured or licences refused (the caller fails closed); a licences / Keycloak outage is 503
+/// `app_licence_unavailable`.
+async fn minted_with(minter: &BundleMinter, tenant: Uuid, app: App) -> ApiResult<Option<Minted>> {
+    match minter.mint(tenant, app).await {
+        Ok(m) => Ok(Some(m)),
         Err(MintError::NotConfigured) => Ok(None),
         Err(MintError::Refused { status, code }) => {
             tracing::warn!(%tenant, app = app.key(), status, code, "app_licence_mint_refused");
@@ -473,6 +482,16 @@ pub async fn granted(
             ))
         }
     }
+}
+
+/// [`token`] for a caller that holds the [`BundleMinter`] itself, not an `AppState` (crate::providers::llm
+/// resolution, the interaction backend). Same outcomes as [`granted`]: `Ok(None)` when unconfigured or refused.
+pub async fn token_with(
+    minter: &BundleMinter,
+    tenant: Uuid,
+    app: App,
+) -> ApiResult<Option<AppToken>> {
+    Ok(minted_with(minter, tenant, app).await?.map(|m| m.token))
 }
 
 /// `tenant`'s token for `app`, cached or freshly minted; `Ok(None)` when it has none. See
