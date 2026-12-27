@@ -96,6 +96,16 @@ pub struct BindingsResp {
     pub bindings: Vec<CoreBinding>,
 }
 
+/// `GET /api/internal/channel/worker-binding?channel=&thread=` (issue #275): the worker binding a staff thread
+/// belongs to, resolved from the worker `channel_conversation_refs` row (one bot can serve several jobs in one
+/// supergroup, so the webhook binding is not necessarily the thread's).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerBindingRef {
+    pub tenant: Uuid,
+    pub job_id: Uuid,
+    pub binding_id: Uuid,
+}
+
 /// `POST /api/internal/channel/webhook-status` (B7 T15b): what the edge observed of one binding's webhook since it
 /// started (crate::channels::webhook_health). Times are epoch milliseconds; `last_error` is a short code (never message
 /// text, never a token). agent-api checks the binding (tenant / job / kind) and upserts `channel_webhook_status`.
@@ -649,6 +659,21 @@ impl CoreLink {
             )
             .await?;
         Ok(r.bindings)
+    }
+
+    /// The worker binding of a staff thread (issue #275): a refusal is [`CoreError::Code`] (`thread_not_found`).
+    pub async fn worker_binding(
+        &self,
+        channel: &str,
+        thread: &str,
+    ) -> Result<WorkerBindingRef, CoreError> {
+        let path = format!(
+            "/api/internal/channel/worker-binding?channel={}&thread={}",
+            utf8_percent(channel),
+            utf8_percent(thread)
+        );
+        self.call(self.http.get(self.url(&path)), CALL_TIMEOUT)
+            .await
     }
 
     pub async fn inbound(&self, req: &InboundReq) -> Result<InboundResp, CoreError> {

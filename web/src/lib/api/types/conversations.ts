@@ -65,14 +65,15 @@ export interface ConversationEventsOptions {
 
 // ---- channel bindings (B12 §2 `connector_bindings`, §4) -----------------------------------------------------------
 
-/** `telegram` (B7 T15b): customer side only, the tenant's own bot; verified at creation (the token proves it).
+/** `telegram` (B7 T15b): customer side, the tenant's own bot; worker side (issue #275): handovers open a forum
+ * topic in the binding's supergroup and staff reply there. Verified at creation (the token proves it).
  * `helpdesk` (B7 R9): worker side only, Frappe Helpdesk; verified at creation (the site's API key). */
 export type BindingKind = 'web_chat' | 'telegram' | 'helpdesk';
 export const BINDING_KINDS: readonly BindingKind[] = ['web_chat', 'telegram', 'helpdesk'];
 
-/** Kinds with one side only: web chat and Telegram face customers, Frappe Helpdesk (B7 R9) is a worker target. */
+/** Web chat faces customers only; Frappe Helpdesk (B7 R9) is a worker target only; Telegram has both sides. */
 export function sidesOf(kind: BindingKind): BindingSide[] {
-	if (kind === 'web_chat' || kind === 'telegram') return ['customer'];
+	if (kind === 'web_chat') return ['customer'];
 	if (kind === 'helpdesk') return ['worker'];
 	return ['customer', 'worker'];
 }
@@ -120,7 +121,7 @@ export interface AttachmentQuota {
 }
 
 /** Non-secret settings: web chat `allowed_origins`, `display` and `limits` (B13), `turnstile` (B14); worker targets
- *  Frappe Helpdesk `{base_url, service_user}`. */
+ *  Frappe Helpdesk `{base_url, service_user}`; Telegram worker `{chat_id, staff}`. */
 export interface BindingSettings {
 	allowed_origins?: string[];
 	display?: WebChatDisplay;
@@ -139,6 +140,10 @@ export interface BindingSettings {
 	test_chat_id?: number;
 	/** Telegram: the forum topic (`message_thread_id`) of `test_chat_id` the test message goes to. */
 	test_thread_id?: number;
+	/** Telegram worker (issue #275): the forum supergroup id handovers open their topics in. */
+	chat_id?: number | string;
+	/** Telegram worker: `"<telegram user id>": "<member email>"` — who may reply in a topic and as which member. */
+	staff?: Record<string, string>;
 	/** Frappe Helpdesk: the site, `http(s)://host[:port]` (an in-cluster site must be admitted by the operator). */
 	base_url?: string;
 	/** Frappe Helpdesk: the ticket requester (an email) when the customer has none. */

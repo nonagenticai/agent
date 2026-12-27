@@ -268,10 +268,16 @@ async fn byo_webhook(
     if kind == ChannelKind::Helpdesk.as_str() {
         return super::helpdesk::webhook(st, &binding_id, method, headers, body).await;
     }
+    // A BYO webhook names its binding. Customer bindings are the ordinary path; a Telegram worker binding (issue
+    // #275) has its own bot and webhook path (one bot serves one binding's URL; several jobs may share the bot).
     let binding = Uuid::parse_str(&binding_id)
         .ok()
         .and_then(|id| st.bindings.by_id(id))
-        .filter(|b| b.kind.as_str() == kind && b.side == Side::Customer);
+        .filter(|b| {
+            b.kind.as_str() == kind
+                && (b.side == Side::Customer
+                    || (b.kind == ChannelKind::Telegram && b.side == Side::Worker))
+        });
     let Some(binding) = binding else {
         return not_configured();
     };
@@ -290,7 +296,13 @@ async fn run_webhook(
     let Some(kind) = ChannelKind::parse(&kind) else {
         return not_configured();
     };
-    let Some(connector) = st.registry.get(kind) else {
+    // A worker binding (Telegram worker, issue #275) is served by the worker-side connector; everything else by the
+    // customer-side one.
+    let base = match binding.as_ref().map(|b| b.side) {
+        Some(Side::Worker) => st.registry.get_side(kind, Side::Worker),
+        _ => st.registry.get(kind),
+    };
+    let Some(connector) = base else {
         return not_configured();
     };
     // a BYO bot / app verifies with (and answers through) its own credential
@@ -346,7 +358,14 @@ pub async fn handle(
     req: &IngressRequest,
 ) -> Result<Response, super::connector::ChannelError> {
     let auth = connector.authenticate(req).await?;
-    if let Some(r) = staff_ingress(st, connector.kind(), req, &auth).await {
+    // A worker-side connector is its own staff reader; a customer call is read by the kind's worker connector (the
+    // unbound one, which classifies only what it can: a bound Telegram worker classifies its own group's topics).
+    let worker = if connector.side() == Side::Worker {
+        Some(connector.clone())
+    } else {
+        st.registry.get_side(connector.kind(), Side::Worker)
+    };
+    if let Some(r) = staff_ingress(st, connector.kind(), req, &auth, worker).await {
         return Ok(r);
     }
     match connector.ingest(req, &auth).await? {
@@ -502,20 +521,54 @@ async fn staff_ingress(
     kind: ChannelKind,
     req: &IngressRequest,
     auth: &super::connector::IngressAuth,
+    worker: Option<Arc<dyn ChannelConnector>>,
 ) -> Option<Response> {
-    let worker = st.registry.get_side(kind, Side::Worker)?;
+    let worker = worker?;
     let Ok(Ingress::Staff { ack, staff }) = worker.ingest(req, auth).await else {
         return None;
     };
     let mut bound: Vec<(StaffInbound, Binding, Uuid)> = Vec::new();
     for m in staff {
-        match worker_binding(st, kind, &m.target) {
-            // A BYO webhook is signed by one tenant's app: it may reach only that tenant's worker channels.
+        // Telegram worker (issue #275): one bot can serve several jobs in one supergroup, so the webhook binding is
+        // not necessarily the thread's binding; core resolves the binding from the worker thread ref.
+        let found = if kind == ChannelKind::Telegram {
+            let lookup = match st.core.as_ref() {
+                Some(core) => core.worker_binding(kind.as_str(), &m.thread.id).await,
+                None => continue,
+            };
+            match lookup {
+                Ok(r) => st
+                    .bindings
+                    .by_id(r.binding_id)
+                    .filter(|b| b.kind == kind && b.side == Side::Worker),
+                Err(CoreError::Code(c)) if c == "thread_not_found" => None,
+                Err(e) => {
+                    tracing::warn!(channel = kind.as_str(), error = %e, "channel_worker_binding_lookup_failed");
+                    None
+                }
+            }
+        } else {
+            worker_binding(st, kind, &m.target)
+        };
+        match found {
+            // A BYO webhook is signed by one tenant's app: it may reach only that tenant's worker channels. A
+            // Telegram worker bot is BYO too, but several tenants' worker bindings may share it: the thread's
+            // binding must then name the same bot as the webhook's binding.
             Some(b)
-                if req
-                    .binding
-                    .as_ref()
-                    .is_some_and(|p| p.scope.tenant != b.scope.tenant) =>
+                if kind == ChannelKind::Telegram
+                    && req
+                        .binding
+                        .as_ref()
+                        .is_some_and(|p| p.external_id != b.external_id) =>
+            {
+                tracing::warn!(channel = kind.as_str(), "channel_worker_bot_mismatch");
+            }
+            Some(b)
+                if kind != ChannelKind::Telegram
+                    && req
+                        .binding
+                        .as_ref()
+                        .is_some_and(|p| p.scope.tenant != b.scope.tenant) =>
             {
                 tracing::warn!(channel = kind.as_str(), "channel_byo_staff_tenant_mismatch");
             }
@@ -542,7 +595,13 @@ async fn staff_ingress(
             // Worker bindings come from core; without it there is nowhere to send a staff reply.
             continue;
         };
-        let w = worker.clone();
+        // The bound connector carries the binding's credential (Telegram worker: the bot that posts the
+        // confirmation and the staff map that resolves the email); other kinds keep the registered one.
+        let w = if kind == ChannelKind::Telegram {
+            st.registry.for_binding(worker.clone(), Some(&b))
+        } else {
+            worker.clone()
+        };
         tokio::spawn(async move { staff_via_core(&core, w, m, b, binding_id).await });
     }
     Some(ack.into_response())

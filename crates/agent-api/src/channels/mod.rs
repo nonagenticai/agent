@@ -10,6 +10,8 @@
 //! - [`memory`]: bounded in-process conversation turns and provider-retry dedupe.
 //! - [`telegram`]: customer-side, BYO bot per core binding only (B7 T15b, R6).
 //! - [`telegram_html`]: the agent's markdown as Telegram HTML parts (`parse_mode: "HTML"`).
+//! - [`telegram_worker`]: Telegram worker side (issue #275): a handover opens a forum topic in the binding's
+//!   supergroup with the handover card; a staff reply in that topic goes to the customer.
 //! - [`workers`]: shared pieces of the worker-side connectors (handover card text, fixed confirmations).
 //! - [`helpdesk`]: Frappe Helpdesk, worker side only (B7 R9: HD Ticket out, signed Frappe Webhook in).
 //! - [`webchat`]: the phase-A web chat (stateless, the widget holds the history; B9 adds sessions and Party).
@@ -24,6 +26,7 @@ pub mod helpdesk;
 pub mod memory;
 pub mod telegram;
 pub mod telegram_html;
+pub mod telegram_worker;
 pub mod webchat;
 pub mod webhook_health;
 pub mod workers;

@@ -145,7 +145,7 @@ pub fn valid_webhook_secret(s: &str) -> bool {
 
 /// The binding's `bot_token` and `webhook_secret` (trimmed) when its credential names its own bot: a token-shaped
 /// `bot_token` whose bot id is the binding's `external_id`, and a valid `webhook_secret`. `None` otherwise.
-fn bot_credential(binding: &Binding) -> Option<(String, String)> {
+pub(crate) fn bot_credential(binding: &Binding) -> Option<(String, String)> {
     let cred = binding.credential.as_ref()?;
     let token = cred.get("bot_token")?.trim().to_string();
     let secret = cred.get("webhook_secret")?.trim().to_string();
@@ -436,38 +436,7 @@ impl TelegramConnector {
     /// One Bot API call; the `result` on success. Never formats a transport error (the URL carries the token).
     async fn call(&self, method: &str, payload: &Value) -> Result<Value, ChannelError> {
         let bot = self.bot()?;
-        let url = format!("{}/bot{}/{method}", self.cfg.api_base, bot.token);
-        let resp = self
-            .http
-            .post(url)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|_| ChannelError::Upstream("telegram_unreachable".into()))?;
-        Self::finish(resp).await
-    }
-
-    /// A Bot API answer as the `result`, or the error mapped to a code (429 with its `retry_after`; 403 bot blocked and
-    /// the rest as `telegram_<status>_<error_code>`).
-    async fn finish(resp: reqwest::Response) -> Result<Value, ChannelError> {
-        let status = resp.status();
-        let v: Value = resp.json().await.unwrap_or(Value::Null);
-        if status.as_u16() == 429 {
-            let retry_after_s = v
-                .pointer("/parameters/retry_after")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
-            return Err(ChannelError::RateLimited { retry_after_s });
-        }
-        if !status.is_success() || v.get("ok").and_then(Value::as_bool) != Some(true) {
-            // The status and the numeric error code only, never the description.
-            let code = v.get("error_code").and_then(Value::as_i64);
-            return Err(ChannelError::Upstream(match code {
-                Some(c) => format!("telegram_{}_{c}", status.as_u16()),
-                None => format!("telegram_{}", status.as_u16()),
-            }));
-        }
-        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+        bot_api(&self.http, &self.cfg.api_base, &bot.token, method, payload).await
     }
 
     /// The bot's webhook registration as Telegram sees it (B7 T15b, owner ruling 2026-10-23): `getWebhookInfo`, the
@@ -610,7 +579,7 @@ impl TelegramConnector {
             .send()
             .await
             .map_err(|_| ChannelError::Upstream("telegram_unreachable".into()))?;
-        let r = Self::finish(resp).await?;
+        let r = finish(resp).await?;
         if receipt.external_id.is_none() {
             receipt.external_id = message_id_of(&r);
         }
@@ -803,7 +772,7 @@ fn rating_of(data: &str) -> Option<u8> {
 
 /// Where a reply goes: the route's `chat_id` (else the conversation id, `{chat}` or `{chat}:{thread}`) and its forum
 /// topic (`message_thread_id`), if any. `None` when the chat id or the thread id is malformed.
-fn route_target(conv: &ConversationRef) -> Option<(String, Option<i64>)> {
+pub(crate) fn route_target(conv: &ConversationRef) -> Option<(String, Option<i64>)> {
     let (id_chat, id_thread) = match conv.id.split_once(':') {
         Some((c, t)) => (c, Some(t)),
         None => (conv.id.as_str(), None),
@@ -898,16 +867,58 @@ fn media_of(m: &Value) -> Option<InboundMedia> {
 }
 
 /// A Telegram chat id: an optional `-` and 1 to 20 digits.
-fn valid_chat_id(c: &str) -> bool {
+pub(crate) fn valid_chat_id(c: &str) -> bool {
     let d = c.strip_prefix('-').unwrap_or(c);
     (1..=20).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A chat id as JSON: a number when it fits (always, for a valid id), else the string.
-fn chat_value(c: &str) -> Value {
+pub(crate) fn chat_value(c: &str) -> Value {
     c.parse::<i64>()
         .map(Value::from)
         .unwrap_or_else(|_| Value::from(c))
+}
+
+/// One Bot API call with the bot token `token`: the `result` on success. Never formats a transport error (the URL
+/// carries the token). Shared with the worker-side connector ([`super::telegram_worker`]).
+pub(crate) async fn bot_api(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    method: &str,
+    payload: &Value,
+) -> Result<Value, ChannelError> {
+    let url = format!("{api_base}/bot{token}/{method}");
+    let resp = http
+        .post(url)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|_| ChannelError::Upstream("telegram_unreachable".into()))?;
+    finish(resp).await
+}
+
+/// A Bot API answer as the `result`, or the error mapped to a code (429 with its `retry_after`; 403 bot blocked and
+/// the rest as `telegram_<status>_<error_code>`).
+pub(crate) async fn finish(resp: reqwest::Response) -> Result<Value, ChannelError> {
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if status.as_u16() == 429 {
+        let retry_after_s = v
+            .pointer("/parameters/retry_after")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        return Err(ChannelError::RateLimited { retry_after_s });
+    }
+    if !status.is_success() || v.get("ok").and_then(Value::as_bool) != Some(true) {
+        // The status and the numeric error code only, never the description.
+        let code = v.get("error_code").and_then(Value::as_i64);
+        return Err(ChannelError::Upstream(match code {
+            Some(c) => format!("telegram_{}_{c}", status.as_u16()),
+            None => format!("telegram_{}", status.as_u16()),
+        }));
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
 impl ChannelConnector for TelegramConnector {
