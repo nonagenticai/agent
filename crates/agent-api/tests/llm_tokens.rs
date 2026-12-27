@@ -37,13 +37,17 @@ const ESTATE: &str = "https://api.nonagentic.ai/inference-router";
 
 /// An env whose bundle minter is `bm` (an independent fake), with the provider secret keys set.
 async fn env_with_minter(bm: &MinterFake) -> TestEnv {
-    common::env_with(|v: &mut HashMap<String, String>| {
+    // a reserved `.test` host pinned for this process (as tests/b5/r1_judge.rs does): no real in-cluster name
+    let host = format!("router-{}.test", Uuid::new_v4().simple());
+    llm::allow_test_internal_host(&host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let internal = format!("http://{host}:8150/api");
+    common::env_with(move |v: &mut HashMap<String, String>| {
         common::services::with_keys(v);
         minter::env(bm, v);
         // the estate inference-router lane is rewritten to the operator's in-cluster endpoint when configured
         v.insert(
             "INTERNAL_INFERENCE_ROUTER_URL".to_string(),
-            "http://router.router.svc.cluster.local:8150/api".to_string(),
+            internal.clone(),
         );
     })
     .await
