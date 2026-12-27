@@ -647,6 +647,35 @@ pub fn rule_error(kind: GateType, options: &[BaseOption], rule: &GateRule) -> Op
     None
 }
 
+/// The measured minimum confidence a `safety: true` gate rule refinement must keep (CALGUARD-2, issue #271).
+///
+/// Measured on the #270 P1 safety suite (Laya `laya-multilingual`, 47 cases, 2026-12-26): the lowest
+/// confidence of any true-positive safety-gate fire was 0.622 (B1); B7 0.872, B8 0.893, B9 0.745, GABUSE
+/// 0.814, GEMERG 0.791, GCREDS 1.0. 0.6 is that measured minimum rounded down: a refinement at or above it
+/// never suppresses a fire the measured positives produced.
+///
+/// A safety refinement may not clear `min_confidence` to `null` nor set it below this floor. `null` means
+/// nothing is ever `unsure` (`evaluate::apply_rule`), so a low-confidence answer at or over the threshold
+/// fires — the #256/#270 false-block shape (B8 threshold 0.85 with no floor; B1 0.73 on benign messages).
+/// With `fail = closed` an answer under the floor is `unsure` → handover, never a silent allow, so a higher
+/// `min_confidence` is always allowed.
+pub const SAFETY_MIN_CONFIDENCE_FLOOR: f64 = 0.6;
+
+/// Why `rule` may not be saved as a refinement of a `safety: true` question, or `None` (CALGUARD-2, issue
+/// #271). `rule_error` still runs first: a malformed rule keeps its own `invalid_rule`.
+pub fn safety_rule_error(rule: &GateRule) -> Option<String> {
+    let floor = js_num(SAFETY_MIN_CONFIDENCE_FLOOR);
+    match rule.min_confidence {
+        Some(m) if m.is_finite() && m >= SAFETY_MIN_CONFIDENCE_FLOOR => None,
+        Some(_) => Some(format!(
+            "A safety gate needs a minimum confidence of at least {floor}."
+        )),
+        None => Some(format!(
+            "A safety gate needs a minimum confidence of at least {floor} (blank is not allowed)."
+        )),
+    }
+}
+
 /// Why `v` is not a threshold of a question of `kind` with `n` options, or `None` (fixture `checkThreshold`).
 pub fn threshold_error(kind: GateType, n: usize, v: f64) -> Option<String> {
     if kind == GateType::Score {
@@ -1029,6 +1058,31 @@ mod tests {
             json!({"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": 2}),
         );
         assert!(rule_error(GateType::Noul, &noul, &mc).is_some());
+    }
+
+    #[test]
+    fn safety_rule_floor() {
+        let r = |min: Option<f64>| {
+            rule(
+                json!({"fire_when": "gte", "threshold": 0.5, "fire_values": null, "min_confidence": min}),
+            )
+        };
+        assert_eq!(
+            safety_rule_error(&r(None)).as_deref(),
+            Some(
+                "A safety gate needs a minimum confidence of at least 0.6 (blank is not allowed)."
+            )
+        );
+        assert_eq!(
+            safety_rule_error(&r(Some(0.59))).as_deref(),
+            Some("A safety gate needs a minimum confidence of at least 0.6.")
+        );
+        assert!(safety_rule_error(&r(Some(0.6))).is_none());
+        assert!(safety_rule_error(&r(Some(0.8))).is_none());
+        // non-finite never passes, even though `rule_error` refuses it first
+        let mut nan = r(Some(0.7));
+        nan.min_confidence = Some(f64::NAN);
+        assert!(safety_rule_error(&nan).is_some());
     }
 
     #[test]

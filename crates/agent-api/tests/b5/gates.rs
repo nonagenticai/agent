@@ -855,11 +855,14 @@ async fn threshold_then_rule_later_wins() {
     assert_eq!(b["threshold_refined"], json!(true));
     assert_eq!(b["rule_refined"], json!(false));
     assert_eq!(b["rule"]["threshold"], json!(0.85));
+    // `library_choice` may pick a safety:true gate, and CALGUARD-2 (#271) refuses a safety refinement with a
+    // null min_confidence (422 safety_confidence_floor). 0.6 is the measured floor, valid for either kind, so
+    // this test keeps exercising its own intent (the later rule edit clears the threshold).
     let b = ok(call(
         &x,
         "PUT",
         &format!("/gates/{gate}/rule"),
-        json!({"rule": {"fire_when": "lt", "threshold": 0.3, "fire_values": ["x"], "min_confidence": null}}),
+        json!({"rule": {"fire_when": "lt", "threshold": 0.3, "fire_values": ["x"], "min_confidence": 0.6}}),
     )
     .await);
     assert_eq!(
