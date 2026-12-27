@@ -100,6 +100,8 @@ pub struct ProviderDeps {
     pub keyring: Option<Arc<Keyring>>,
     /// The outbound policy tenant hosts are checked against (`CONNECTOR_PRIVATE_TARGETS`, crate::netguard).
     pub policy: Policy,
+    /// The bundle minter: an estate inference-router row mints the tenant's own token (issue #276).
+    pub minter: Arc<crate::tenants::app_licence::BundleMinter>,
 }
 
 /// The backend the config names: a [`ProviderBackend`] over each job's own `qualify` service (BYO only).
@@ -181,7 +183,7 @@ impl Inner {
             internal: &self.internal_providers,
             design: self.deps.design.as_ref(),
             keyring: self.deps.keyring.as_deref(),
-            st: None,
+            minter: Some(self.deps.minter.as_ref()),
         };
         let resolved = self.resolve(ctx, req.tenant, &job).await.map_err(|e| {
             let (status, code) = e.status_and_code();

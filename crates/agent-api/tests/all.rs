@@ -67,6 +67,7 @@ mod licence_tombstone;
 mod licence_verdicts;
 mod licensing_routes;
 mod lifecycle;
+mod llm_tokens;
 mod mapping_overrides;
 mod mcp;
 mod mcp_client;
