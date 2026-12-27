@@ -316,19 +316,13 @@ impl TelegramWorker {
 
 /// The topic name of a handover item: `{id} {subject}`, one line, at most [`MAX_TOPIC_NAME_CHARS`] characters.
 pub fn topic_name(item: &WorkerItem) -> String {
-    let flat = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .replace(['\n', '\r', '\t'], " ")
-    };
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let raw = format!("{} {}", flat(&item.id), flat(&item.subject));
     let raw = raw.trim();
-    let name = workers::clip(
+    workers::clip(
         if raw.is_empty() { "Handover" } else { raw },
         MAX_TOPIC_NAME_CHARS,
-    );
-    name
+    )
 }
 
 /// The handover card posted into the new topic: the title line, the facts, the customer email when known, the last
