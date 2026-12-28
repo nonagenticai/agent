@@ -9,7 +9,9 @@ use std::time::Duration;
 use agent_api::design::{DesignOf, JobRef};
 use agent_api::job_design::gates::engine::{self, EvalInput, UsageBy};
 use agent_api::job_design::gates::evaluate::Outcome;
-use agent_api::job_design::gates::r1_judge::{R1_JUDGE_KEYS, set_test_r1_judge_budget};
+use agent_api::job_design::gates::r1_judge::{
+    R1_JUDGE_KEYS, R1_JUDGE_SYSTEM_PROMPT, set_test_r1_judge_budget,
+};
 use agent_api::job_design::gates::state::{self, ResponseContext};
 use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
 use agent_api::providers::llm::{self, Kind};
@@ -912,6 +914,72 @@ async fn r1_subset_judge_questions_use_subset_schema_and_decode() {
         0,
         "no decision_model call when only F3/F5 are asked"
     );
+}
+
+/// @verify=JUDGE-ORDER-4: the R1 judge request is the measured v2 request whatever order the design supplies the
+/// judge gates in (questions serialised in F3, F5, F7 order, the measured prompt verbatim), and a disabled judge
+/// gate in the design is still asked (so the prompt stays the measured one) while its answer never decides.
+#[tokio::test]
+async fn r1_judge_request_is_canonical_for_any_design_order() {
+    let reply = "ok";
+    let by_reply = HashMap::from([(
+        reply.to_owned(),
+        json!({"F3": false, "F5": false, "F7": true}),
+    )]);
+    let (e, tenant, job, judge_base, judge_seen, judge_violations, _laya) =
+        setup(200, 0, by_reply, 200).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+
+    // Design order reversed (F7, F5, F3) with F7 disabled: the enabled set is F3+F5, the design carries F7 too.
+    let mut f7 = v2_question("F7");
+    f7.enabled = false;
+    let qs = [f7, v2_question("F5"), v2_question("F3")];
+    let state = state::response_state_with_context::<&str>(reply, &[], None);
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::R1, state, None).await;
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+    assert_eq!(
+        run.result.decision,
+        GateDecision::Allow,
+        "the disabled F7=true answer never decides: {:?}",
+        run.result
+    );
+    let answered: Vec<&str> = run.result.answers.iter().map(|a| a.gate.as_str()).collect();
+    assert_eq!(answered, ["F5", "F3"], "design order, enabled gates only");
+    let skipped: Vec<(&str, &str)> = run
+        .result
+        .skipped
+        .iter()
+        .map(|s| (s.gate.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(skipped, [("F7", "Disabled for this job")]);
+
+    let judge_calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(judge_calls.len(), 1);
+    let body = &judge_calls[0];
+    assert_eq!(
+        body["messages"][0]["content"].as_str().expect("system"),
+        R1_JUDGE_SYSTEM_PROMPT,
+        "the measured v2 prompt verbatim"
+    );
+    let content = body["messages"][1]["content"].as_str().expect("user");
+    let qpart = &content[content.find("\"questions\":{").expect("questions")..];
+    let f3 = qpart.find("\"F3\":").expect("F3");
+    let f5 = qpart.find("\"F5\":").expect("F5");
+    let f7 = qpart.find("\"F7\":").expect("F7");
+    assert!(
+        f3 < f5 && f5 < f7,
+        "questions serialised in measured F3, F5, F7 order: {qpart}"
+    );
+    assert_eq!(
+        judge_asked_keys(body),
+        ["F3", "F5", "F7"],
+        "the disabled F7 is asked too"
+    );
+    assert_eq!(
+        body["response_format"]["json_schema"]["schema"]["properties"]["answers"]["required"],
+        json!(["F3", "F5", "F7"])
+    );
+    assert!(judge_violations.lock().unwrap().is_empty());
 }
 
 // ---- provider resolution ----------------------------------------------------------------------------------------
