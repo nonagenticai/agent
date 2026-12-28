@@ -480,6 +480,19 @@ pub async fn resolve_endpoint(
     tenant: Uuid,
     service: &str,
 ) -> ApiResult<ResolvedEndpoint> {
+    resolve_endpoint_with(c, keyring, tenant, service, |_, _| false).await
+}
+
+/// [`resolve_endpoint`] where `token_from_router(destination, api_format)` says the token is not stored on the
+/// row because the caller mints it per tenant (the estate inference-router lane, issue #276): a token-less row
+/// there resolves. Every other row keeps the `token_required` refusal.
+pub async fn resolve_endpoint_with(
+    c: &mut PgConnection,
+    keyring: Option<&Keyring>,
+    tenant: Uuid,
+    service: &str,
+    token_from_router: impl Fn(&str, &str) -> bool,
+) -> ApiResult<ResolvedEndpoint> {
     let Some(row) = row(&mut *c, tenant, service).await? else {
         return Err(unconfigured(service));
     };
@@ -503,7 +516,7 @@ pub async fn resolve_endpoint(
     let token = open_token(keyring, tenant, &row)?;
     let requires_token =
         spec(service).is_some_and(|s| s.required_fields.iter().any(|f| f == "token"));
-    if requires_token && token.is_none() {
+    if requires_token && token.is_none() && !token_from_router(&destination_url, &api_format) {
         return Err(ApiError::Unprocessable(
             "token_required",
             format!("{service} requires a token; enter it on Services."),
