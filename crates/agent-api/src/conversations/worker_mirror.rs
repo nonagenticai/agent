@@ -104,19 +104,31 @@ pub fn mirror_text(role: &str, text: &str) -> Option<String> {
     ))
 }
 
-/// Queue message `message_id` of `conversation_id` for the conversation's open handover item when the job has a
-/// verified, enabled Telegram worker binding; otherwise nothing is queued (`false`). Runs in the message's own
-/// transaction, so a committed message is never missing from the queue.
-pub async fn enqueue(
-    conn: &mut PgConnection,
-    job_id: Uuid,
-    conversation_id: &str,
-    message_id: Uuid,
-    role: &str,
-    author: &str,
-    text: &str,
-    at_ms: i64,
-) -> ApiResult<bool> {
+/// One stored chat line to consider for the Telegram worker mirror (a struct so the enqueue signature stays
+/// within clippy's argument limit).
+pub struct MirrorLine<'a> {
+    pub job_id: Uuid,
+    pub conversation_id: &'a str,
+    pub message_id: Uuid,
+    pub role: &'a str,
+    pub author: &'a str,
+    pub text: &'a str,
+    pub at_ms: i64,
+}
+
+/// Queue `line` for the conversation's open handover item when the job has a verified, enabled Telegram worker
+/// binding; otherwise nothing is queued (`false`). Runs in the message's own transaction, so a committed message is
+/// never missing from the queue.
+pub async fn enqueue(conn: &mut PgConnection, line: MirrorLine<'_>) -> ApiResult<bool> {
+    let MirrorLine {
+        job_id,
+        conversation_id,
+        message_id,
+        role,
+        author,
+        text,
+        at_ms,
+    } = line;
     if !eligible(role, author) {
         return Ok(false);
     }

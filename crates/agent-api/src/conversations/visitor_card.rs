@@ -475,6 +475,7 @@ async fn prior_topics(
                 AND s.conversation_id = h.conversation_id \
            JOIN channel_conversation_refs r ON r.tenant_id = h.tenant_id AND r.job_id = h.job_id \
                 AND r.conversation_id = h.conversation_id AND r.item_id = h.id AND r.side = 'worker' \
+                AND r.channel = 'telegram' \
           WHERE s.ip_hash = $1 AND h.id <> $2 AND s.created_at <= $3",
     )
     .bind(ip_hash)

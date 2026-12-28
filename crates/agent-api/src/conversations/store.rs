@@ -631,13 +631,15 @@ pub async fn append_client(
             .await;
         let queued = super::worker_mirror::enqueue(
             &mut *conn,
-            m.job_id,
-            m.conversation_id,
-            s.message_id,
-            m.role,
-            m.author,
-            &text,
-            s.at_ms,
+            super::worker_mirror::MirrorLine {
+                job_id: m.job_id,
+                conversation_id: m.conversation_id,
+                message_id: s.message_id,
+                role: m.role,
+                author: m.author,
+                text: &text,
+                at_ms: s.at_ms,
+            },
         )
         .await;
         match queued {
