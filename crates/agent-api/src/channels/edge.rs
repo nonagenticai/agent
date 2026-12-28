@@ -369,9 +369,18 @@ pub async fn handle(
         return Ok(r);
     }
     match connector.ingest(req, &auth).await? {
-        Ingress::Reply(r) => Ok(r.into_response()),
+        Ingress::Reply(r) => {
+            // the edge did not consume it: the provider's other consumer may own it (issue #295)
+            connector.relay_unhandled(req).await;
+            Ok(r.into_response())
+        }
         // Only a worker-side connector yields staff messages; a customer connector that did is acked and dropped.
-        Ingress::Staff { ack, .. } => Ok(ack.into_response()),
+        Ingress::Staff { ack, .. } => {
+            // an update the staff seam did not bind (a callback_query, another chat, a thread this edge does not
+            // know) is relayed to the binding's other consumer, when it names one (issue #295)
+            connector.relay_unhandled(req).await;
+            Ok(ack.into_response())
+        }
         Ingress::Messages { ack, inbound } => {
             let items = inbound.into_iter().map(|m| (m, None)).collect();
             handle_messages(st, connector, req, ack, items).await

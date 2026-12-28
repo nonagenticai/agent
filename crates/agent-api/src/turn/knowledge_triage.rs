@@ -29,11 +29,11 @@ use uuid::Uuid;
 
 use crate::design::JobRef;
 use crate::knowledge::ground::{self, MIN_HIT_SCORE};
-use crate::knowledge::kinds;
+use crate::knowledge::query;
 use crate::runtime::design::RuntimeDesign;
 use crate::runtime::orchestrator::knowledge_scope;
 use crate::state::AppState;
-use crate::strata::rag::{Hit, QueryReq};
+use crate::strata::rag::Hit;
 
 /// The whole probe's budget. The eventual `knowledge.answer` searches again (and calls the answer model), but the
 /// probe must not hang a turn on a broken dependency. The first turn of a process can pay a cold draft pack refresh
@@ -118,24 +118,22 @@ async fn best_for_kind(
     kind: &str,
     text: &str,
 ) -> Result<Option<f32>, ()> {
-    let req = QueryReq {
-        query: text.to_owned(),
-        top_k: Some(3),
-        ..QueryReq::default()
-    };
-    let answer = kinds::search(st, tenant, job, stage, kind, &design.of, &req)
-        .await
-        .map_err(|e| {
-            // At the default level a failed probe was invisible, and it silently routes a knowledge question away.
-            tracing::warn!(
-                tenant = %tenant,
-                job = %job.key,
-                stage,
-                kind,
-                code = e.code(),
-                "knowledge_triage_search_failed"
-            );
-        })?;
+    // a site-deictic question ("What does this site offer?") that scores below the floor is retried once with the
+    // job's public site name substituted (crate::knowledge::query); the probe and the answer step share the rule
+    let (answer, _query) =
+        query::search_for_question(st, tenant, job, design, stage, kind, text, Some(3))
+            .await
+            .map_err(|e| {
+                // At the default level a failed probe was invisible, and it silently routes a knowledge question away.
+                tracing::warn!(
+                    tenant = %tenant,
+                    job = %job.key,
+                    stage,
+                    kind,
+                    code = e.code(),
+                    "knowledge_triage_search_failed"
+                );
+            })?;
     let searched = answer.searched;
     let mut hits: Vec<Hit> = answer
         .resp

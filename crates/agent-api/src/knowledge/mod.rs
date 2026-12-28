@@ -9,6 +9,7 @@ pub mod ground;
 pub mod kinds;
 pub mod model_changes;
 pub mod packs;
+pub mod query;
 pub mod readiness;
 pub mod runs;
 pub mod schedule;

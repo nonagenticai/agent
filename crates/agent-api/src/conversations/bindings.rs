@@ -456,7 +456,7 @@ fn check_limits(l: &Value) -> ApiResult<()> {
 /// Telegram user id and the agent member email it answers as). An object, not `{user_id, email}` rows, because a
 /// settings key may not contain `email` (crate::audit::scrub::is_secret_key).
 fn check_telegram_worker_settings(settings: &Value) -> ApiResult<()> {
-    use crate::channels::telegram_worker::{MAX_STAFF, chat_id_of, staff_of};
+    use crate::channels::telegram_worker::{MAX_FORWARD_URL, MAX_STAFF, chat_id_of, staff_of};
     if chat_id_of(settings).is_none() {
         return Err(invalid(
             "invalid_settings",
@@ -472,6 +472,18 @@ fn check_telegram_worker_settings(settings: &Value) -> ApiResult<()> {
         return Err(invalid(
             "invalid_settings",
             "staff is an object of 1 to 20 \"<telegram user id>\": \"<member email>\" entries",
+        ));
+    }
+    // issue #295: the bot's other consumer's webhook (chat-bridge): optional, an https URL; its secret is the
+    // binding's `credential.forward_secret` (sealed), never a settings value
+    if let Some(url) = settings.get("forward_url")
+        && url
+            .as_str()
+            .is_none_or(|u| !u.starts_with("https://") || u.len() > MAX_FORWARD_URL)
+    {
+        return Err(invalid(
+            "invalid_settings",
+            "forward_url is an https:// URL of at most 512 characters",
         ));
     }
     Ok(())
@@ -537,6 +549,16 @@ pub fn check_telegram_credential(
         return Err(invalid(
             "invalid_credential",
             "the bot token belongs to another bot than external_id",
+        ));
+    }
+    // issue #295: optional relay secret for the bot's other consumer's webhook (settings.forward_url); the same
+    // shape the Bot API accepts for secret_token
+    if let Some(s) = field("forward_secret")
+        && !valid_webhook_secret(s)
+    {
+        return Err(invalid(
+            "invalid_credential",
+            "credential.forward_secret is 16 to 256 of A-Z, a-z, 0-9, _ and -",
         ));
     }
     Ok(bot_id.to_string())
