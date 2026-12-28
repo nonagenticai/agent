@@ -2966,15 +2966,24 @@ async fn an_unrevoked_losing_licence_is_counted_parked_and_swept() {
     let (e, up) = reconcile_env().await;
     let t = Uuid::new_v4();
     common::insert_tenant(&e.owner, t, "Racer").await;
+    // A fixed mint delay only makes the two passes overlap when the scheduler cooperates; under load the second
+    // pass can start after the winner stored and never mint, so there is no loser to park. A barrier releases
+    // both passes from the fake mint together: both deterministically read licence_id NULL, mint, and race the
+    // store.
     {
         let mut g = lock(&up.mock);
-        g.mint_delay_ms = 400;
+        g.mint_delay_ms = 0;
+        g.mint_barrier = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
         g.revoke_noop = true;
     }
-    let (r1, r2) = tokio::join!(
-        agent_api::signup::provisioning::reconcile(&e.state),
-        agent_api::signup::provisioning::reconcile(&e.state),
-    );
+    let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            agent_api::signup::provisioning::reconcile(&e.state),
+            agent_api::signup::provisioning::reconcile(&e.state),
+        )
+    })
+    .await
+    .expect("both reconcile passes reach the fake mint");
     r1.unwrap();
     r2.unwrap();
     let (winner, parked): (Option<String>, Vec<String>) =
@@ -2999,6 +3008,7 @@ async fn an_unrevoked_losing_licence_is_counted_parked_and_swept() {
         let mut g = lock(&up.mock);
         g.revoke_noop = false;
         g.mint_delay_ms = 0;
+        g.mint_barrier = None;
     }
     sqlx::query("DELETE FROM licence_work_backoff")
         .execute(&e.owner)

@@ -539,8 +539,26 @@ pub async fn wait_cut(app: &Router, f: &ContractJob, tok: &str, id: &str) -> Val
 /// [`wait_cut`] for a caller that has the job key rather than the contract job.
 pub async fn wait_cut_at(app: &Router, job_key: &str, tok: &str, id: &str) -> Value {
     let path = format!("/api/jobs/{job_key}/releases/cuts/{id}");
+    // The status read is idempotent. The runtime pool answers 503 `unavailable` when the shared test Postgres
+    // is saturated under the parallel suite (`error.rs`: `PoolTimedOut | PoolClosed | Io`); wait out exactly
+    // that refusal (a bounded number of times) instead of failing a cut unrelated to it. Every other answer
+    // still fails at once.
+    let mut saturation_refusals = 0u32;
     for _ in 0..2400 {
         let (s, b) = send(app, http_get(&path, Some(tok))).await;
+        if db_saturation_refusal(s, &b) {
+            saturation_refusals += 1;
+            if saturation_refusals > CUT_SATURATION_REFUSALS {
+                panic!(
+                    "the cut {id} status read hit test-server saturation {saturation_refusals} times: {b}"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                500 * u64::from(saturation_refusals),
+            ))
+            .await;
+            continue;
+        }
         assert_eq!(s, StatusCode::OK, "{b}");
         if b["state"] == "succeeded" || b["state"] == "failed" {
             return b;
@@ -549,6 +567,9 @@ pub async fn wait_cut_at(app: &Router, job_key: &str, tok: &str, id: &str) -> Va
     }
     panic!("the cut {id} did not reach a terminal state");
 }
+
+/// How many consecutive saturation refusals [`wait_cut_at`] waits out before failing the test.
+const CUT_SATURATION_REFUSALS: u32 = 6;
 
 /// The old synchronous cut contract over the async route: POST, drive the queued cut to its terminal state, and
 /// answer what the synchronous route used to answer — 201/200 with `{release, created, applied}` (plus the cut id),
