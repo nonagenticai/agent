@@ -718,3 +718,111 @@ async fn pack_only_job_gets_no_embedding_pin_and_model_changes_never_name_a_pack
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Site-deictic query expansion (issue #294): a question that names no site is retried with the job's public name
+
+fn identity_instruction(text: &str) -> agent_model::kinds::instruction::FoldedInstruction {
+    agent_model::kinds::instruction::FoldedInstruction {
+        key: "identity".into(),
+        text: text.into(),
+        sections: Vec::new(),
+        channel_replaces: Vec::new(),
+        language_replaces: Vec::new(),
+    }
+}
+
+fn hit_at(score: f32) -> Value {
+    json!({
+        "chunk_id": Uuid::new_v4(), "document_id": Uuid::new_v4(), "store_path": ["faq"],
+        "layer": "tenant", "pack": null, "ord": 0, "text": "A production system for AI work",
+        "page_start": 1, "page_end": 1, "source": "website", "title": "Home",
+        "scores": {"rerank": score}, "source_id": null, "source_run": null, "metadata": {}
+    })
+}
+
+fn site_design(w: &W) -> agent_api::runtime::design::RuntimeDesign {
+    let mut d = agent_api::runtime::design::RuntimeDesign::blank(w.job.clone(), DesignOf::Draft);
+    d.instructions = vec![identity_instruction(
+        "You are the assistant on example.test, the public website of Acme — a production system for AI work.",
+    )];
+    d
+}
+
+#[tokio::test]
+async fn a_site_deictic_question_below_the_floor_is_retried_with_the_site_name() {
+    let w = world().await;
+    w.tenant_leaf("faq").await;
+    w.kind("faq.x", Some("faq"), &[]).await;
+    // the asked text scores below the floor; the name-substituted query grounds
+    lock(&w.fake.rag).hits = vec![hit_at(0.10)];
+    lock(&w.fake.rag).hits_by_query = vec![(
+        "What does Acme (example.test) offer?".to_string(),
+        vec![hit_at(0.90)],
+    )];
+    let design = site_design(&w);
+    let (answer, used) = agent_api::knowledge::query::search_for_question(
+        &w.e.state,
+        w.tenant,
+        &w.job,
+        &design,
+        STAGE,
+        "faq.x",
+        "What does this site offer?",
+        Some(3),
+    )
+    .await
+    .expect("search");
+    assert_eq!(used, "What does Acme (example.test) offer?");
+    assert_eq!(answer.resp.results.len(), 1);
+    let qs = w.queries();
+    assert_eq!(qs.len(), 2, "the asked query and the one retry");
+    assert_eq!(qs[0].body["query"], "What does this site offer?");
+    assert_eq!(qs[1].body["query"], "What does Acme (example.test) offer?");
+}
+
+#[tokio::test]
+async fn a_question_that_grounds_is_never_rewritten() {
+    let w = world().await;
+    w.tenant_leaf("faq").await;
+    w.kind("faq.x", Some("faq"), &[]).await;
+    lock(&w.fake.rag).hits = vec![hit_at(0.90)];
+    let design = site_design(&w);
+    let (_answer, used) = agent_api::knowledge::query::search_for_question(
+        &w.e.state,
+        w.tenant,
+        &w.job,
+        &design,
+        STAGE,
+        "faq.x",
+        "What does this site offer?",
+        Some(3),
+    )
+    .await
+    .expect("search");
+    assert_eq!(used, "What does this site offer?");
+    assert_eq!(w.queries().len(), 1, "a grounded question is not retried");
+}
+
+#[tokio::test]
+async fn a_question_with_no_site_reference_is_not_retried() {
+    let w = world().await;
+    w.tenant_leaf("faq").await;
+    w.kind("faq.x", Some("faq"), &[]).await;
+    lock(&w.fake.rag).hits = vec![hit_at(0.10)];
+    let design = site_design(&w);
+    let (_answer, used) = agent_api::knowledge::query::search_for_question(
+        &w.e.state,
+        w.tenant,
+        &w.job,
+        &design,
+        STAGE,
+        "faq.x",
+        "How do I reset my password?",
+        Some(3),
+    )
+    .await
+    .expect("search");
+    assert_eq!(used, "How do I reset my password?");
+    assert_eq!(w.queries().len(), 1);
+}

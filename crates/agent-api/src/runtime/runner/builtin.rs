@@ -23,14 +23,14 @@ use super::ops::{OpOutcome, OpState, failed, outcome};
 use crate::connectors::runtime::cap_outcome;
 use crate::design::JobRef;
 use crate::error::ApiResult;
-use crate::knowledge::{citations, ground, kinds};
+use crate::knowledge::{citations, ground, kinds, query as kquery};
 use crate::providers::llm::{self, ResolvedLlm, Use};
 use crate::release::rules_eval;
 use crate::runtime::assistant::turn as chat;
 use crate::runtime::design::RuntimeDesign;
 use crate::runtime::prompt::{self, Passage};
 use crate::state::AppState;
-use crate::strata::rag::{Hit, QueryReq};
+use crate::strata::rag::Hit;
 use crate::usage::LlmUsage;
 
 /// The stage of a kind folded at every stage (D107).
@@ -200,18 +200,17 @@ pub async fn knowledge_with_locales(
         .get("top_k")
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok());
-    let req = QueryReq {
-        query: query.clone(),
-        top_k,
-        ..QueryReq::default()
-    };
     let mut hits: Vec<Hit> = Vec::new();
     let mut unsearched: Vec<String> = Vec::new();
+    // the query that grounded a scope when a site-deictic question was retried with the job's site name
+    // (crate::knowledge::query); the answer step and the triage probe share that rule
+    let mut expanded: Option<String> = None;
     // R14: each platform hit's `pack_layer`, from the scope that found it first (chunk id → layer)
     let mut pack_layers: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
     for (stage, kind) in &scopes {
         let mut searched_stage = stage.as_str();
-        let mut found = kinds::search(st, tenant, job, stage, kind, &design.of, &req).await;
+        let mut found =
+            kquery::search_for_question(st, tenant, job, design, stage, kind, &query, top_k).await;
         // a kind folded at every stage is stored under `*`, one of a concrete stage under that stage: a scope naming
         // the other finds it there
         if scoped && matches!(&found, Err(e) if e.code() == "kind_not_found") {
@@ -220,10 +219,12 @@ pub async fn knowledge_with_locales(
             } else {
                 ANY_STAGE
             };
-            found = kinds::search(st, tenant, job, other, kind, &design.of, &req).await;
+            found =
+                kquery::search_for_question(st, tenant, job, design, other, kind, &query, top_k)
+                    .await;
             searched_stage = other;
         }
-        let answer = match found {
+        let (answer, used_query) = match found {
             Ok(a) => a,
             // a support turn's kind the job has no row of (D115 (4): another department's, a tombstoned one) has
             // nothing to search; a step that names its one kind still fails on it
@@ -233,6 +234,9 @@ pub async fn knowledge_with_locales(
             }
             Err(e) => return failed(e.code(), "The knowledge search failed.").into(),
         };
+        if used_query != query {
+            expanded = Some(used_query);
+        }
         if !answer.degraded.is_empty() {
             return failed(
                 "knowledge_degraded",
@@ -271,6 +275,8 @@ pub async fn knowledge_with_locales(
             hits.push(h);
         }
     }
+    // the query the answer prompt and the grounding row carry: the expanded one when a retry grounded the question
+    let query = expanded.unwrap_or(query);
     // a live turn's locale narrows tenant hits when the job serves several languages (platform and und hits stay)
     if let Some(locale) = search_locale
         && let Err(e) = kinds::filter_hits_for_locale(st, tenant, job.id, locale, &mut hits).await
