@@ -19,6 +19,8 @@
 //!   any edge replica, key-gated.
 //! - [`answer_sweeper`]: answers and delivers `accept_only` messages whose edge never asked for the answer (B7 R6).
 //! - [`note_mirror`]: a staff note's private comment on the helpdesk ticket, as a durable outbox (SW-11).
+//! - [`worker_mirror`]: after a handover opened a Telegram topic, the visitor's and the assistant's lines are
+//!   mirrored into it, as a durable outbox (issue #275 follow-up).
 //!
 //! Customer and staff text is data: never in a log line, an audit detail or a metric label.
 pub mod answer_sweeper;
@@ -43,6 +45,7 @@ pub mod webchat_attachments;
 pub mod webchat_identity;
 pub mod webchat_sessions;
 pub mod webchat_stream;
+pub mod worker_mirror;
 
 /// The canonical channel set (B12 §1: every `<table>_channel_check`).
 pub const CHANNELS: [&str; 5] = ["staff", "telegram", "web_chat", "voice", "api"];

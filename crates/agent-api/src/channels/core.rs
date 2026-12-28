@@ -462,13 +462,16 @@ pub struct DeliverResp {
     pub external_id: Option<String>,
 }
 
-/// `POST /internal/worker-note` (SW-11): an internal staff note posted to a WORKER thread, never to the customer. Helpdesk
-/// only: `thread` is the ticket (`channel` `helpdesk`, `id` the ticket name) and `binding_id` the helpdesk worker
-/// binding that opened it; the edge posts `text` as a private HD Ticket Comment. `tenant` and `job_id` are the scope
-/// the note is for: the edge refuses (404 `channel_not_configured`) a binding that belongs to another scope.
+/// `POST /internal/worker-note` (SW-11, issue #275 follow-up): an internal staff note posted to a WORKER thread,
+/// never to the customer, of the binding's own kind: `thread` is the helpdesk ticket (`channel` `helpdesk`, `id` the
+/// ticket name) or the Telegram handover topic (`channel` `telegram`, `id` `{chat}:{thread}`, route `chat_id` /
+/// `message_thread_id`), and `binding_id` the worker binding of that kind that opened it; the edge posts `text` as a
+/// private HD Ticket Comment or into the topic. `tenant` and `job_id` are the scope the note is for: the edge refuses
+/// (404 `channel_not_configured`) a binding that belongs to another scope or a thread of another kind.
 /// `check_first` (0206: an earlier attempt's outcome is unknown): the edge looks the comment up and posts only when the
-/// ticket does not hold it yet. Answers: 204 posted (or already there); 504 `delivery_unknown` (sent, no answer read);
-/// 422 `delivery_rejected` (refused: never retried); 404 `channel_not_configured`; 502 `delivery_failed` (try again).
+/// ticket does not hold it yet (helpdesk; a Telegram connector has no lookup and answers `Unsupported`). Answers: 204
+/// posted (or already there); 504 `delivery_unknown` (sent, no answer read); 422 `delivery_rejected` (refused: never
+/// retried); 404 `channel_not_configured`; 502 `delivery_failed` (try again).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerNoteReq {
     pub tenant: Uuid,

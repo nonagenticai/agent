@@ -620,6 +620,43 @@ pub async fn append_client(
             }
         }
     }
+    // Telegram worker topic mirror (issue #275 follow-up): after a handover opened a topic, the visitor's and the
+    // assistant's lines are mirrored into it (0312). Same transaction as the message, so a committed turn is never
+    // missing from the queue; a mirror-queue fault never touches the message (savepoint, like the export queue).
+    if let Some(s) = &stored
+        && matches!(m.role, "customer" | "agent")
+    {
+        let _ = sqlx::query("SAVEPOINT conversation_worker_mirror")
+            .execute(&mut *conn)
+            .await;
+        let queued = super::worker_mirror::enqueue(
+            &mut *conn,
+            m.job_id,
+            m.conversation_id,
+            s.message_id,
+            m.role,
+            m.author,
+            &text,
+            s.at_ms,
+        )
+        .await;
+        match queued {
+            Ok(mirrored) => {
+                let _ = sqlx::query("RELEASE SAVEPOINT conversation_worker_mirror")
+                    .execute(&mut *conn)
+                    .await;
+                if mirrored {
+                    super::worker_mirror::wake();
+                }
+            }
+            Err(e) => {
+                tracing::warn!(code = e.code(), "conversation_worker_mirror_queue_failed");
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT conversation_worker_mirror")
+                    .execute(&mut *conn)
+                    .await;
+            }
+        }
+    }
     Ok(stored)
 }
 

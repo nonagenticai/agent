@@ -17,6 +17,9 @@
 //!   group (an unknown user, the General topic, a service message, a bot) is acked and dropped: it never reaches the
 //!   customer path. A message in another chat is not a staff call.
 //! - `deliver`: the fixed confirmation text into the topic (`sendMessage`, HTML); `staff_email`: the mapped email.
+//! - `worker_note`: an internal note into the topic (the visitor/assistant mirror of an open handover, `POST
+//!   /internal/worker-note`): markdown rendered to Telegram HTML and chunked like every other worker text. Telegram
+//!   has no lookup of a topic's messages, so `worker_note_exists` keeps the default (`Unsupported`).
 //!
 //! Message text is customer data: never in a log line, a metric label or an error. The bot token is part of every
 //! Bot API URL, so no transport error is ever formatted and no URL is ever logged.
@@ -615,6 +618,22 @@ impl ChannelConnector for TelegramWorker {
                 telegram::route_target(conv).ok_or(ChannelError::Invalid("missing_route"))?;
             self.send_text(bot, &chat, thread, &text).await?;
             Ok(DeliveryReceipt::default())
+        })
+    }
+
+    /// An internal note posted into the worker topic `thread` (`{chat}:{thread}` with its route): the visitor and
+    /// assistant lines mirrored into an open handover's topic (issue #275 follow-up), and any other internal note.
+    /// The bot is the bound binding's (`for_binding`); without one nothing is sent.
+    fn worker_note<'a>(
+        &'a self,
+        thread: &'a ConversationRef,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), ChannelError>> {
+        Box::pin(async move {
+            let bot = self.bot()?;
+            let (chat, forum) =
+                telegram::route_target(thread).ok_or(ChannelError::Invalid("missing_route"))?;
+            self.send_text(bot, &chat, forum, text).await
         })
     }
 
@@ -1240,6 +1259,57 @@ mod tests {
         assert_eq!(
             c.notify_worker(&bad, &item()).await,
             Err(ChannelError::Invalid("binding_not_loaded"))
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_note_posts_the_text_into_the_topic() {
+        let (base, calls) = fake_bot().await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(TelegramConfig { api_base: base }, store)
+            .unwrap()
+            .with_binding(&b)
+            .unwrap();
+        let conv = ConversationRef {
+            channel: "telegram".into(),
+            id: "-1004368404922:77".into(),
+            route: BTreeMap::from([
+                ("chat_id".to_string(), CHAT.to_string()),
+                (THREAD_KEY.to_string(), "77".to_string()),
+            ]),
+        };
+        c.worker_note(&conv, "💬 hi <there> & *welcome*")
+            .await
+            .unwrap();
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sendMessage");
+        assert_eq!(calls[0].1["chat_id"], json!(CHAT.parse::<i64>().unwrap()));
+        assert_eq!(calls[0].1["message_thread_id"], json!(77));
+        assert_eq!(calls[0].1["parse_mode"], json!("HTML"));
+        let text = calls[0].1["text"].as_str().unwrap();
+        assert!(
+            text.contains("💬 hi &lt;there&gt; &amp; <i>welcome</i>"),
+            "{text}"
+        );
+        assert!(!calls[0].1.to_string().contains(TOKEN));
+        // no bound binding: a typed refusal, no Bot API call
+        let bare = worker(Arc::new(BindingStore::default()));
+        assert_eq!(
+            bare.worker_note(&conv, "x").await,
+            Err(ChannelError::Unauthenticated("binding_not_configured"))
+        );
+        // a thread whose route names no valid chat: a typed refusal
+        let bad = ConversationRef {
+            channel: "telegram".into(),
+            id: "x".into(),
+            route: BTreeMap::from([("chat_id".to_string(), "nope".to_string())]),
+        };
+        assert_eq!(
+            c.worker_note(&bad, "x").await,
+            Err(ChannelError::Invalid("missing_route"))
         );
     }
 

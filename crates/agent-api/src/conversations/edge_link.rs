@@ -141,9 +141,10 @@ impl EdgeLink {
         Ok(a.external_id.unwrap_or_default())
     }
 
-    /// SW-11: post an internal staff note to the helpdesk ticket `thread` (worker side, binding `binding_id`) as a
-    /// private comment. Never the customer's channel: `/internal/worker-note`, not `/internal/deliver`. `check_first`:
-    /// an earlier attempt's outcome is unknown, so the edge posts only when the ticket does not hold the note yet.
+    /// SW-11, issue #275 follow-up: post an internal note to the worker thread `thread` (worker side, binding
+    /// `binding_id`) — a helpdesk ticket's private comment, or a Telegram handover topic — of the binding's own kind.
+    /// Never the customer's channel: `/internal/worker-note`, not `/internal/deliver`. `check_first`: an earlier
+    /// attempt's outcome is unknown, so the edge posts only when the ticket does not hold the note yet (helpdesk).
     /// Bounded by [`NOTE_TIMEOUT`] (a lookup and a post, each within the edge's own call timeout).
     pub async fn worker_note(
         &self,
