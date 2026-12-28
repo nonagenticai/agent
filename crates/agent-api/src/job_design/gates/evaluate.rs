@@ -461,10 +461,17 @@ pub async fn evaluate_core(
 /// state; the webchat turn budget leaves room for a second attempt); a timeout on both attempts still fails
 /// closed through the normal failed-point path. Any other point (or an unbound client) never reaches a judge
 /// call.
+///
+/// `questions` are the asked (enabled) judge gates whose answers decide the point; `judge_questions` is the
+/// judge context — every platform judge gate the job's effective design carries, enabled or disabled (issue
+/// #289). The judge is asked all of `judge_questions` so the request is the measured prompt for the gate set
+/// the design carries and disabling a gate never changes the verdicts of the others; only `questions`' answers
+/// enter the result.
 pub async fn evaluate_judge(
     client: Option<&LayaClient>,
     state: Value,
     questions: &[&EffGateQuestion],
+    judge_questions: &[&EffGateQuestion],
     point: GatePoint,
 ) -> PointResult {
     if questions.is_empty() {
@@ -473,14 +480,19 @@ pub async fn evaluate_judge(
     let Some(client) = client else {
         return PointResult::unbound(questions);
     };
+    let asked_for_judge = if judge_questions.is_empty() {
+        questions
+    } else {
+        judge_questions
+    };
     let started = Instant::now();
     let mut attempt = 0u8;
     let reply = loop {
         attempt += 1;
         let answer = match tokio::time::timeout(client.timeout(), async {
             match point {
-                GatePoint::P1 => client.ask_p1_judge(&state, questions).await,
-                _ => client.ask_r1_judge(&state, questions).await,
+                GatePoint::P1 => client.ask_p1_judge(&state, asked_for_judge).await,
+                _ => client.ask_r1_judge(&state, asked_for_judge).await,
             }
         })
         .await
@@ -510,7 +522,7 @@ pub async fn evaluate_r1_judge(
     state: Value,
     questions: &[&EffGateQuestion],
 ) -> PointResult {
-    evaluate_judge(client, state, questions, GatePoint::R1).await
+    evaluate_judge(client, state, questions, questions, GatePoint::R1).await
 }
 
 /// [`evaluate`] with the R1 [`ResponseContext`] the exact email check reads (public instruction text, turn facts,
