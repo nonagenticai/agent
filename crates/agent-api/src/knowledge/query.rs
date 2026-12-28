@@ -101,12 +101,9 @@ pub fn site_name_of(identity: &str) -> Option<SiteName> {
             let idx = lower.find(needle)?;
             let tail = &identity[idx + needle.len()..];
             let end = tail
-                .find(|c: char| matches!(c, '—' | '–' | '.' | ',' | ';' | '\n' | '(' | ')'))
+                .find(['—', '–', '.', ',', ';', '\n', '(', ')'])
                 .unwrap_or(tail.len());
-            let b = tail[..end]
-                .trim()
-                .trim_end_matches(|c: char| c == '-' || c == ' ')
-                .trim();
+            let b = tail[..end].trim().trim_end_matches(['-', ' ']).trim();
             (!b.is_empty() && b.len() <= 60 && b.split_whitespace().count() <= 4)
                 .then(|| b.to_string())
         });
