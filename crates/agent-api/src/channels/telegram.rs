@@ -456,7 +456,14 @@ impl TelegramConnector {
     pub async fn set_webhook(&self, url: &str, secret: &str) -> Result<WebhookInfo, ChannelError> {
         self.call(
             "setWebhook",
-            &json!({"url": url, "secret_token": secret, "drop_pending_updates": false}),
+            &json!({
+                "url": url,
+                "secret_token": secret,
+                "drop_pending_updates": false,
+                // callback_query: the signup Approve/Reject buttons a shared bot also carries (issue #295); the
+                // previous registration's ["message"] would keep Telegram from delivering them at all
+                "allowed_updates": ["message", "callback_query"],
+            }),
         )
         .await?;
         self.webhook_info().await
@@ -1874,7 +1881,12 @@ mod tests {
         assert_eq!(methods, ["setWebhook", "getWebhookInfo"]);
         assert_eq!(
             calls[0].1,
-            json!({"url": url, "secret_token": SECRET, "drop_pending_updates": false})
+            json!({
+                "url": url,
+                "secret_token": SECRET,
+                "drop_pending_updates": false,
+                "allowed_updates": ["message", "callback_query"],
+            })
         );
         assert!(!calls[0].1.to_string().contains(TOKEN));
     }
