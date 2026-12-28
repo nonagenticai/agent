@@ -50,6 +50,45 @@ pub const MAX_STAFF: usize = 20;
 pub const MAX_TOPIC_NAME_CHARS: usize = 128;
 /// The fixed label the webhook secret is MACed under, so a candidate is compared in constant time.
 const SECRET_LABEL: &[u8] = b"agent-edge:telegram-worker:webhook-secret:v1";
+/// How long the relay of a non-staff update to the binding's forward URL may take before the webhook gives up
+/// (the webhook still acks Telegram; the relay is best effort).
+const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The longest `settings.forward_url` accepted.
+pub const MAX_FORWARD_URL: usize = 512;
+
+/// The bot's other consumer's webhook (issue #295): chat-bridge owns the bot's signup Approve/Reject buttons (and
+/// its early-access buttons); this binding's webhook displaced chat-bridge's, so every update that is not a staff
+/// reply here is relayed to that URL with that consumer's secret. `Debug` shows no secret.
+#[derive(Clone)]
+struct Forward {
+    url: String,
+    secret: String,
+}
+
+/// `settings.forward_url` + `credential.forward_secret`: the relay target. Both are required — a partial pair is no
+/// relay. An `https://` URL of at most [`MAX_FORWARD_URL`] characters and a valid webhook secret (the same shape the
+/// Bot API accepts for `secret_token`, sent as `X-Telegram-Bot-Api-Secret-Token`).
+fn forward_of(binding: &Binding) -> Option<Forward> {
+    let url = binding
+        .settings
+        .get("forward_url")?
+        .as_str()?
+        .trim()
+        .to_string();
+    if !url.starts_with("https://") || url.len() > MAX_FORWARD_URL {
+        return None;
+    }
+    let secret = binding
+        .credential
+        .as_ref()?
+        .get("forward_secret")?
+        .trim()
+        .to_string();
+    if !telegram::valid_webhook_secret(&secret) {
+        return None;
+    }
+    Some(Forward { url, secret })
+}
 
 /// One worker binding's bot credential, supergroup and staff map. `Debug` shows no secret.
 #[derive(Clone)]
@@ -63,6 +102,9 @@ struct WorkerBot {
     chat_id: String,
     /// Telegram user id → the agent member email that user answers as.
     staff: BTreeMap<i64, String>,
+    /// The bot's other consumer's webhook, when the binding names one (`settings.forward_url` +
+    /// `credential.forward_secret`): every update that is not a staff reply here is relayed there.
+    forward: Option<Forward>,
 }
 
 impl std::fmt::Debug for WorkerBot {
@@ -70,6 +112,7 @@ impl std::fmt::Debug for WorkerBot {
         f.debug_struct("WorkerBot")
             .field("bot_id", &self.bot_id)
             .field("staff", &self.staff.len())
+            .field("forward", &self.forward.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -124,6 +167,7 @@ impl WorkerBot {
             secret_tag,
             chat_id,
             staff,
+            forward: forward_of(binding),
         })
     }
 }
@@ -200,6 +244,29 @@ impl TelegramWorker {
             self.call(bot, "sendMessage", &body).await?;
         }
         Ok(())
+    }
+
+    /// Relay one update that is not this binding's staff reply to the bot's other consumer
+    /// ([`Forward`]). Best effort: a failed or refused relay is logged (status only, never the body or the secret)
+    /// and the webhook still acks Telegram, which is what makes it retry-safe.
+    async fn forward(&self, fwd: &Forward, body: &[u8]) {
+        let sent = self
+            .http
+            .post(&fwd.url)
+            .header(SECRET_HEADER, fwd.secret.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(FORWARD_TIMEOUT)
+            .body(body.to_vec())
+            .send()
+            .await;
+        match sent {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => tracing::warn!(
+                status = r.status().as_u16(),
+                "telegram_worker_forward_refused"
+            ),
+            Err(e) => tracing::warn!(timeout = e.is_timeout(), "telegram_worker_forward_failed"),
+        }
     }
 
     /// `POST` with the binding's secret header (constant time).
@@ -596,6 +663,19 @@ impl ChannelConnector for TelegramWorker {
         _auth: &'a IngressAuth,
     ) -> BoxFuture<'a, Result<Ingress, ChannelError>> {
         Box::pin(async move { self.parse_staff(&req.body) })
+    }
+
+    /// The edge's hand-off of an update the staff seam did not consume (a `callback_query` such as a signup
+    /// Approve/Reject button, a message in another chat, a non-staff message): relay it to the bot's other consumer
+    /// ([`Forward`]) when the binding names one (issue #295). A staff reply the edge handled never reaches this.
+    fn relay_unhandled<'a>(&'a self, req: &'a IngressRequest) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(bot) = self.bot.as_deref()
+                && let Some(fwd) = bot.forward.as_ref()
+            {
+                self.forward(fwd, &req.body).await;
+            }
+        })
     }
 
     /// The fixed confirmation text into the topic the reply was posted in. Without a bound binding nothing is sent.
@@ -1339,5 +1419,118 @@ mod tests {
         assert_eq!(calls[0].0, "sendMessage");
         assert_eq!(calls[0].1["message_thread_id"], json!(77));
         assert_eq!(calls[0].1["text"], json!(workers::SENT));
+    }
+
+    /// A fake relay endpoint: records every POST's secret header and JSON body.
+    async fn fake_forward() -> (String, Arc<Mutex<Vec<(Option<String>, Value)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let log = log.clone();
+                    async move {
+                        let secret = headers
+                            .get(SECRET_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        log.lock().unwrap().push((secret, body));
+                        axum::Json(json!({"ok": true}))
+                    }
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A bound connector whose bot relays to `url` with `secret` (the binding's own forward config is tested by
+    /// `forward_settings_need_an_https_url_and_a_valid_secret`).
+    fn with_forward(b: &Binding, url: &str, secret: &str) -> TelegramWorker {
+        let mut c = bound(b);
+        let bot = WorkerBot::from_binding(b).unwrap();
+        c.bot = Some(Arc::new(WorkerBot {
+            forward: Some(Forward {
+                url: url.into(),
+                secret: secret.into(),
+            }),
+            ..bot
+        }));
+        c
+    }
+
+    #[test]
+    fn forward_settings_need_an_https_url_and_a_valid_secret() {
+        let mut b = binding(1, "a@b.co");
+        b.settings["forward_url"] = json!("https://web-chat.example/api/telegram/webhook");
+        assert!(forward_of(&b).is_none(), "no forward_secret: no relay");
+        b.credential
+            .as_mut()
+            .unwrap()
+            .insert("forward_secret".into(), "forward-secret-0001".into());
+        let f = forward_of(&b).expect("both present");
+        assert_eq!(f.url, "https://web-chat.example/api/telegram/webhook");
+        b.settings["forward_url"] = json!("http://web-chat.example/hook");
+        assert!(forward_of(&b).is_none(), "https only");
+        b.settings["forward_url"] = json!("https://web-chat.example/hook");
+        b.credential
+            .as_mut()
+            .unwrap()
+            .insert("forward_secret".into(), "short".into());
+        assert!(forward_of(&b).is_none(), "secret shape");
+    }
+
+    #[tokio::test]
+    async fn a_relayed_update_reaches_the_forward_url_verbatim_with_the_secret() {
+        let (url, seen) = fake_forward().await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let c = with_forward(&b, &format!("{url}/hook"), "forward-secret-0001");
+        let auth = IngressAuth::default();
+        // a callback_query (a signup Approve/Reject button press) is not a staff reply: the edge hands it to the
+        // connector's relay, which posts it verbatim with the forward secret
+        let cq = json!({
+            "update_id": 9,
+            "callback_query": {"id": "q1", "from": {"id": STAFF_ID}, "data": "signup:approve:1"}
+        });
+        let out = c
+            .ingest(&req(Some(SECRET), cq.clone()), &auth)
+            .await
+            .unwrap();
+        assert!(matches!(out, Ingress::Staff { staff, .. } if staff.is_empty()));
+        c.relay_unhandled(&req(Some(SECRET), cq.clone())).await;
+        // a message in another chat is not this binding's staff reply either: relayed
+        let mut other = group_update(11, STAFF_ID, None, "hello");
+        other["message"]["chat"]["id"] = json!(-100999);
+        c.relay_unhandled(&req(Some(SECRET), other.clone())).await;
+        // a staff reply inside a forum topic is the connector's own staff call: the edge consumes it and never
+        // hands it to the relay (ingest still classifies it as one staff message)
+        let reply = group_update(10, STAFF_ID, Some(77), "taking this one");
+        let out = c
+            .ingest(&req(Some(SECRET), reply.clone()), &auth)
+            .await
+            .unwrap();
+        assert!(matches!(out, Ingress::Staff { staff, .. } if staff.len() == 1));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0].0.as_deref(), Some("forward-secret-0001"));
+        assert_eq!(seen[0].1, cq);
+        assert_eq!(seen[1].1, other);
+    }
+
+    #[tokio::test]
+    async fn a_binding_without_a_forward_url_never_relays() {
+        let (url, seen) = fake_forward().await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let mut c = bound(&b);
+        let bot = WorkerBot::from_binding(&b).unwrap();
+        assert!(bot.forward.is_none(), "no forward_url: no relay");
+        c.bot = Some(Arc::new(bot));
+        let cq = json!({"update_id": 9, "callback_query": {"id": "q1", "from": {"id": STAFF_ID}, "data": "x"}});
+        c.relay_unhandled(&req(Some(SECRET), cq)).await;
+        assert!(seen.lock().unwrap().is_empty());
+        let _ = url;
     }
 }

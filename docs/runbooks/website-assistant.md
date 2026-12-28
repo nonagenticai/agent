@@ -299,6 +299,43 @@ comparing or reporting it, never from a copied value.
   renders replayed surfaces with the shared DOM-safe renderer.
 - **Suggestions:** each binding's `display.suggestions` carries up to four opening questions.
 
+### Knowledge retrieval — site-deictic questions (#294)
+
+- The knowledge triage and the `knowledge.search` / `knowledge.answer` step ground a question on the hits at or above
+  `MIN_HIT_SCORE` (0.35, `knowledge::ground`). The rerank score is the deciding score. A visitor question that refers
+  to the site itself ("What does this site offer?", "What do you offer?", "Who are you?", "Tell me about this site")
+  names nothing the reranker can match: measured 2026-12-28 on the live stores, the same question scores 0.00–0.16
+  against every passage, while the same question naming the site ("What does Non-Agentic offer?", "What does
+  RaiseMyTickets offer?", "What does Merqi offer?") scores 0.65–0.99. The turn was ungrounded (`answer_grounding`
+  `dont_know`) and handed over instead of answering.
+- `knowledge::query` (issue #294) reads the job's public site name from its folded `identity` instruction ("You are
+  the assistant on <host>, the public website of <Brand> — …" → host and brand) and, when the asked question has no
+  permitted hit at or above the floor, retries the one kind search once with the deictic phrase replaced by
+  `<Brand> (<host>)` (host alone when the identity names no brand). The retry is kept only when it grounds; a
+  grounded question is never rewritten and a question with no site reference ("How do I reset my password?") is
+  never expanded. The triage probe and the answer step share `knowledge::query::search_for_question`; the answer
+  prompt and `answer_grounding.knowledge_query` carry the query that grounded (`knowledge_query_expanded` is logged).
+- The identity text is the only source of the name: a job whose identity does not name its site gets no expansion.
+
+### Handover escalation over Telegram (worker binding, #275 / #295)
+
+- A job's `telegram` **worker** binding (`connector_bindings` kind `telegram`, side `worker`) opens one forum topic per
+  handover item in `settings.chat_id` (the supergroup) with the handover card (`createForumTopic` + `sendMessage`)
+  and routes a staff reply in that topic back through core's staff seam (`settings.staff` maps the Telegram user id to
+  the member email it answers as). One bot serves several jobs in one supergroup; the reply is resolved to its
+  binding by the thread ref (`GET /api/internal/channel/worker-binding`). The binding's credential is
+  `{bot_token, webhook_secret}` and its webhook is `/api/channels/telegram/webhook/{binding id}`.
+- **The bot's other consumer (#295).** A bot may also be another service's (the live `@nonagenticaibot` is
+  chat-bridge's: signup Approve/Reject buttons and early-access buttons arrive as `callback_query` updates). When the
+  worker binding's webhook displaced that service's webhook, every update that is not a staff reply here — a
+  `callback_query`, a message in another chat, a non-staff message — is relayed verbatim to `settings.forward_url`
+  (`https://`, ≤512 chars) with `credential.forward_secret` in `X-Telegram-Bot-Api-Secret-Token`. Both must be set;
+  a partial pair is no relay. The relay is best effort (5 s bound, logged `telegram_worker_forward_refused` /
+  `telegram_worker_forward_failed`, status only — never the body or the secret) and the webhook still acks Telegram.
+- `setWebhook` registers `allowed_updates: ["message", "callback_query"]`: with only `message`, Telegram never
+  delivers a `callback_query` at all (the previous registration's setting persisted). Re-run the webhook-repair
+  route after a binding change so the registration picks the new secret and allowed updates up.
+
 ### Decision model (gates)
 
 - Each tenant's gates use the tenant `decision_model` service bound to Laya
