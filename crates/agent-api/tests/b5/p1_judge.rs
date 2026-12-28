@@ -99,12 +99,13 @@ async fn judge_handler(
     )
 }
 
+/// Every request is delayed `delay_ms` (the pre-#287 meaning); use [`start_judge_with`] for a first-only delay.
 async fn start_judge(
     status: u16,
     delay_ms: u64,
     by_message: HashMap<String, Value>,
 ) -> (String, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>) {
-    start_judge_with(status, 0, delay_ms, by_message).await
+    start_judge_with(status, delay_ms, delay_ms, by_message).await
 }
 
 /// A fake judge whose first request is delayed `first_delay_ms` and later requests `delay_ms` (#287).

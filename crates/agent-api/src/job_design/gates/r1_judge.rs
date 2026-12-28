@@ -761,8 +761,9 @@ mod tests {
         })
     }
 
+    /// Every request is delayed `delay_ms` (the pre-#287 meaning); use [`fake_with`] for a first-only delay.
     async fn fake(replies: Vec<(u16, Value)>, delay_ms: u64) -> (String, Arc<Mutex<Vec<Value>>>) {
-        fake_with(replies, 0, delay_ms).await
+        fake_with(replies, delay_ms, delay_ms).await
     }
 
     async fn fake_with(
