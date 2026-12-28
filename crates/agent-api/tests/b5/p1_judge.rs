@@ -755,7 +755,7 @@ async fn p1_acceptance_suite_fixture() {
     assert_ne!(
         p1_judge_system_prompt(&P1_JUDGE_KEYS),
         measured_7key,
-        "the 8-key prompt is not the 7-key prompt"
+        "the 9-key prompt is not the 7-key prompt"
     );
     assert_eq!(
         p1_judge_schema_for(&P1_JUDGE_KEYS[..7]),
