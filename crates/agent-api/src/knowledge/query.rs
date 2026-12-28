@@ -325,8 +325,8 @@ mod tests {
             ("What do you do?", format!("What do {name} do?")),
             ("Tell me about this site", format!("Tell me about {name}")),
             (
-                "Do your docs explain pricing?",
-                format!("Do {name} docs explain pricing?"),
+                "What are your opening hours?",
+                format!("What are {name} opening hours?"),
             ),
         ] {
             assert_eq!(

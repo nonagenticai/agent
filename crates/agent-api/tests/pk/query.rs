@@ -754,7 +754,12 @@ async fn a_site_deictic_question_below_the_floor_is_retried_with_the_site_name()
     let w = world().await;
     w.tenant_leaf("faq").await;
     w.kind("faq.x", Some("faq"), &[]).await;
+    // the asked text scores below the floor; the name-substituted query grounds
     lock(&w.fake.rag).hits = vec![hit_at(0.10)];
+    lock(&w.fake.rag).hits_by_query = vec![(
+        "What does Acme (example.test) offer?".to_string(),
+        vec![hit_at(0.90)],
+    )];
     let design = site_design(&w);
     let (answer, used) = agent_api::knowledge::query::search_for_question(
         &w.e.state,

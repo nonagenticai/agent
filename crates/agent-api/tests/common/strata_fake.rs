@@ -121,6 +121,9 @@ pub struct Mock {
     pub documents: Vec<(Uuid, Value)>,
     /// `results` of every query answer (`QueryResult` JSON).
     pub hits: Vec<Value>,
+    /// Per-query answers: when a query's text equals the key, these results replace [`Mock::hits`] (a test that
+    /// needs two searches of one kind to answer differently).
+    pub hits_by_query: Vec<(String, Vec<Value>)>,
     /// Published packs every tenant may read (`PlatformPack` JSON: key, version, root_id, published_at, retired_at).
     pub packs: Vec<Value>,
     /// `/api/platform/*` answers 404 (`STRATA_PLATFORM_OWNER` unset).
@@ -1250,10 +1253,15 @@ fn rag(
             } else {
                 Value::Null
             };
+            let hits = b["query"]
+                .as_str()
+                .and_then(|q| g.hits_by_query.iter().find(|(k, _)| k == q))
+                .map(|(_, h)| h.clone())
+                .unwrap_or_else(|| g.hits.clone());
             ok(
                 200,
                 json!({
-                    "results": g.hits.clone(),
+                    "results": hits,
                     "routing": {"mode_used": mode, "leaves": ids, "laya_consulted": false},
                     "timings_ms": {"embed": 3, "route": 1, "search": 2, "rerank": 4, "total": 11},
                     "providers": {"embed": {"provider": "fake", "model": "BAAI/bge-m3"}},
