@@ -18,7 +18,10 @@
 //!   with the flat `answers.{F3,F5,F7}.noul: boolean` schema (no array bounds, `additionalProperties: false`);
 //! - strict per-question decode (`{"noul": boolean}`, or a 0..1 probability) with label → key normalisation
 //!   for future choice questions, **one** corrective retry on an invalid answer body, then
-//!   [`LayaError::BadBody`] (fail-closed through the normal failed point path).
+//!   [`LayaError::BadBody`] (fail-closed through the normal failed point path);
+//! - a call that times out is retried **once** by the point-level [`super::evaluate::evaluate_judge`] with
+//!   the same state and schema (issue #287: the shared `local-llm` backend has a measured latency tail; the
+//!   judge is a pure classification). Two timeouts still fail closed through the normal failed point path.
 //!
 //! The transport reuses [`LayaClient`] (chat format URL, bearer/format auth, `router_identity_headers` for the
 //! estate inference-router attribution). Never log the URL, key or state.
@@ -529,10 +532,11 @@ impl LayaClient {
     /// `json_schema` output, chat transport/auth/attribution shared with [`Self::ask`]. One corrective retry
     /// on an invalid answer body (assistant bad content + corrective user turn); after the retry the bad body
     /// is returned as [`LayaError::BadBody`] (fail-closed through the normal failed point path). A timeout,
-    /// non-2xx or unreachable error stays an error and is never retried here.
+    /// non-2xx or unreachable error stays an error and is never retried here (a timeout is retried once by
+    /// [`super::evaluate::evaluate_judge`], the point-level judge part).
     pub async fn ask_r1_judge(
         &self,
-        state: Value,
+        state: &Value,
         questions: &[&EffGateQuestion],
     ) -> Result<LayaReply, LayaError> {
         let keys: Vec<&str> = questions.iter().map(|q| q.key.as_str()).collect();
@@ -546,7 +550,7 @@ impl LayaClient {
     /// judges differ only in their measured prompt, schema name and state form).
     pub(crate) async fn ask_noul_judge(
         &self,
-        state: Value,
+        state: &Value,
         questions: &[&EffGateQuestion],
         system_prompt: &str,
         schema_name: &str,
@@ -557,7 +561,7 @@ impl LayaClient {
             ));
         }
         let keys: Vec<&str> = questions.iter().map(|q| q.key.as_str()).collect();
-        let base = judge_messages_with(&state, questions, system_prompt);
+        let base = judge_messages_with(state, questions, system_prompt);
         let response_format = noul_response_format(schema_name, &keys);
         let mut messages = base.clone();
         let mut attempt = 0u8;
@@ -639,6 +643,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::job_design::gates::evaluate::{Outcome, evaluate_judge};
+    use crate::job_design::types::{GateDecision, GatePoint};
 
     /// A platform R1 noul question carrying the measured v2 instructions and option descriptions.
     fn question(key: &str) -> EffGateQuestion {
@@ -714,15 +720,28 @@ mod tests {
         seen: Arc<Mutex<Vec<Value>>>,
         replies: Arc<Mutex<VecDeque<(u16, Value)>>>,
         delay_ms: u64,
+        /// Delay of the first request only (issue #287 timeout-retry tests); later requests use `delay_ms`.
+        first_delay_ms: u64,
     }
 
     async fn chat(
         State(f): State<Fake>,
         axum::Json(body): axum::Json<Value>,
     ) -> (axum::http::StatusCode, axum::Json<Value>) {
-        f.seen.lock().unwrap().push(body);
-        if f.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(f.delay_ms)).await;
+        let nth = {
+            let mut seen = f.seen.lock().unwrap();
+            seen.push(body);
+            seen.len()
+        };
+        // `first_delay_ms` overrides the first request's delay only when set; otherwise every request
+        // waits `delay_ms` (the timeout test passes a non-zero `delay_ms` with no first override).
+        let delay = if nth == 1 && f.first_delay_ms > 0 {
+            f.first_delay_ms
+        } else {
+            f.delay_ms
+        };
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         let (status, reply) = f
             .replies
@@ -744,12 +763,22 @@ mod tests {
         })
     }
 
+    /// Every request is delayed `delay_ms` (the pre-#287 meaning); use [`fake_with`] for a first-only delay.
     async fn fake(replies: Vec<(u16, Value)>, delay_ms: u64) -> (String, Arc<Mutex<Vec<Value>>>) {
+        fake_with(replies, delay_ms, delay_ms).await
+    }
+
+    async fn fake_with(
+        replies: Vec<(u16, Value)>,
+        first_delay_ms: u64,
+        delay_ms: u64,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let f = Fake {
             seen: seen.clone(),
             replies: Arc::new(Mutex::new(replies.into())),
             delay_ms,
+            first_delay_ms,
         };
         let app = Router::new()
             .route("/v1/chat/completions", post(chat))
@@ -1050,7 +1079,7 @@ Rules:
         let state = json!({"reply": "I refunded you.", "operations": [], "facts": {}, "cited_passages": [],
                            "verified": {}, "public_text": ""});
         let reply = client(&base)
-            .ask_r1_judge(state, &qrefs(&qs))
+            .ask_r1_judge(&state, &qrefs(&qs))
             .await
             .expect("second attempt decodes");
         assert_eq!(reply.answers["F3"], LayaAnswer::Noul { p_true: 1.0 });
@@ -1107,7 +1136,7 @@ Rules:
         let state = json!({"reply": "x", "operations": [], "facts": {}, "cited_passages": [],
                            "verified": {}, "public_text": ""});
         let err = client(&base)
-            .ask_r1_judge(state, &qrefs(&qs))
+            .ask_r1_judge(&state, &qrefs(&qs))
             .await
             .expect_err("fails closed");
         assert!(matches!(err, LayaError::BadBody(_)), "{err:?}");
@@ -1128,11 +1157,77 @@ Rules:
                            "verified": {}, "public_text": ""});
         let c = client(&base).with_timeout(Duration::from_millis(120));
         let err = c
-            .ask_r1_judge(state, &qrefs(&qs))
+            .ask_r1_judge(&state, &qrefs(&qs))
             .await
             .expect_err("timeout");
         assert_eq!(err, LayaError::Timeout);
-        assert_eq!(seen.lock().unwrap().len(), 1, "a timeout is not retried");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the client itself does not retry a timeout; the point-level evaluate_judge does (#287)"
+        );
+    }
+
+    /// @verify=JTIMEOUT-1 @verify=JTIMEOUT-3: a timed-out judge call is retried once at the point level
+    /// (`evaluate_judge`) with the same state and schema; the second reply decides the point; the recorded
+    /// latency covers both attempts and the tokens are the answering attempt's.
+    #[tokio::test]
+    async fn evaluate_judge_retries_once_after_a_timeout() {
+        let (base, seen) = fake_with(vec![], 500, 0).await;
+        let qs = questions();
+        let state = json!({"reply": "x", "operations": [], "facts": {}, "cited_passages": [],
+                           "verified": {}, "public_text": ""});
+        let c = client(&base).with_timeout(Duration::from_millis(150));
+        let r = evaluate_judge(Some(&c), state, &qrefs(&qs), GatePoint::R1).await;
+        assert_eq!(r.outcome, Outcome::Answered, "{r:?}");
+        assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
+        assert!(r.error.is_none(), "{r:?}");
+        assert_eq!(
+            (r.input_tokens, r.output_tokens),
+            (11, 3),
+            "the answering attempt's tokens: {r:?}"
+        );
+        assert!(
+            r.latency_ms >= 150,
+            "the latency covers the timed-out attempt: {}",
+            r.latency_ms
+        );
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "one retry after the timeout");
+        assert_eq!(
+            calls[1]["messages"], calls[0]["messages"],
+            "same state and prompt on the retry"
+        );
+        assert_eq!(
+            calls[1]["response_format"], calls[0]["response_format"],
+            "same schema on the retry"
+        );
+    }
+
+    /// @verify=JTIMEOUT-2: two timeouts still fail closed through the normal failed-point path; no third
+    /// request is sent.
+    #[tokio::test]
+    async fn evaluate_judge_two_timeouts_fail_closed() {
+        let (base, seen) = fake_with(vec![], 500, 500).await;
+        let qs = questions();
+        let state = json!({"reply": "x", "operations": [], "facts": {}, "cited_passages": [],
+                           "verified": {}, "public_text": ""});
+        let c = client(&base).with_timeout(Duration::from_millis(150));
+        let r = evaluate_judge(Some(&c), state, &qrefs(&qs), GatePoint::R1).await;
+        assert_eq!(r.outcome, Outcome::FailedClosed, "{r:?}");
+        assert_eq!(r.decision, GateDecision::Handover, "{r:?}");
+        assert_eq!(r.error, Some("timeout"), "{r:?}");
+        for k in ["F3", "F5", "F7"] {
+            assert!(
+                r.deciding.contains(&k.to_owned()),
+                "{k} decides the timeout handover: {r:?}"
+            );
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "one retry only, no third request"
+        );
     }
 
     /// The dedicated budget env parses only whole seconds 1..=30 (separate from GATE_BUDGET_SECS).

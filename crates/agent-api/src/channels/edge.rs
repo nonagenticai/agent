@@ -1155,9 +1155,11 @@ async fn deliver_attachments(
     axum::Json(DeliverResp { external_id }).into_response()
 }
 
-/// `POST /internal/worker-note` (SW-11): an internal staff note to a worker thread, as a private comment on the helpdesk
-/// ticket. Its own path, not `/internal/deliver` (which is customer-side only): helpdesk worker bindings only, the
-/// binding must be an enabled-and-loaded helpdesk worker binding; anything else is 404 `channel_not_configured`.
+/// `POST /internal/worker-note` (SW-11, issue #275 follow-up): an internal note to a WORKER thread of the binding's
+/// own kind — a private comment on a helpdesk ticket, or a message into a Telegram handover topic (the visitor and
+/// assistant mirror). Its own path, not `/internal/deliver` (which is customer-side only): the binding must be an
+/// enabled-and-loaded worker binding of the request's tenant and job, and the thread's channel must be the binding's
+/// kind; anything else is 404 `channel_not_configured`.
 async fn worker_note(State(st): State<EdgeState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(r) = gate(&st, &headers) {
         return r;
@@ -1168,15 +1170,17 @@ async fn worker_note(State(st): State<EdgeState>, headers: HeaderMap, body: Byte
     let Ok(req) = serde_json::from_slice::<WorkerNoteReq>(&body) else {
         return seam_error(StatusCode::BAD_REQUEST, "invalid_body");
     };
-    let kind = ChannelKind::Helpdesk;
     let binding = st
         .bindings
         .by_id(req.binding_id)
-        .filter(|b| b.kind == kind && b.side == Side::Worker)
-        // the binding must belong to the scope the note is for (a binding id alone must not post into another tenant's ticket)
+        .filter(|b| b.side == Side::Worker)
+        // the binding must belong to the scope the note is for (a binding id alone must not post into another tenant's thread)
         .filter(|b| b.scope.tenant == req.tenant && b.scope.job_id == req.job_id);
-    let (Some(binding), Some(c), true) = (
-        binding,
+    let Some(binding) = binding else {
+        return not_configured();
+    };
+    let kind = binding.kind;
+    let (Some(c), true) = (
         st.registry.get_side(kind, Side::Worker),
         req.thread.channel == kind.as_str(),
     ) else {
@@ -1209,8 +1213,9 @@ async fn worker_note(State(st): State<EdgeState>, headers: HeaderMap, body: Byte
 }
 
 /// The `/internal/worker-note` answer of a failed call (`WorkerNoteReq`): 504 `delivery_unknown` when the note was sent
-/// (`sent`: the post, not the lookup) and no answer was read; 422 `delivery_rejected` when the ticket refused it (a 4xx
-/// other than 408/429, or a binding the connector cannot use), never worth a retry; else 502 `delivery_failed`.
+/// (`sent`: the post, not the lookup) and no answer was read; 422 `delivery_rejected` when the ticket or Telegram
+/// refused it (a 4xx other than 408/429, or a binding the connector cannot use), never worth a retry; else 502
+/// `delivery_failed`.
 fn note_error(e: &ChannelError, sent: bool) -> Response {
     match e {
         ChannelError::Unavailable(why) if sent && (why == "timeout" || why == "read") => {
@@ -1222,8 +1227,11 @@ fn note_error(e: &ChannelError, sent: bool) -> Response {
             seam_error(StatusCode::GATEWAY_TIMEOUT, "delivery_unknown")
         }
         ChannelError::Upstream(why)
-            if why.starts_with("status 4") && why != "status 408" && why != "status 429" =>
+            if (why.starts_with("status 4") || why.starts_with("telegram_4"))
+                && why != "status 408"
+                && why != "status 429" =>
         {
+            // a 4xx refusal (a helpdesk ticket's or Telegram's own: `telegram_<status>_<error_code>`): terminal
             seam_error(StatusCode::UNPROCESSABLE_ENTITY, "delivery_rejected")
         }
         ChannelError::Unauthenticated(_)

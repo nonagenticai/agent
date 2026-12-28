@@ -9,7 +9,8 @@
 //! - [`decide`]: any handover beats any block beats allow (`annotate` / `route_hint` never change the decision).
 //! - Failure (timeout, non-2xx, bad body, an unreadable secret the caller reports with [`PointResult::failed`]):
 //!   `failed_closed` (decision handover, `deciding` = the closed keys) when an asked question fails closed, else
-//!   `failed_open` (allow). Unbound provider: every question `skipped`, decision allow.
+//!   `failed_open` (allow). A judge call that times out is retried once by [`evaluate_judge`] before the timeout
+//!   becomes a failure (issue #287). Unbound provider: every question `skipped`, decision allow.
 //! - Dedicated gate judges (#256, #270): platform R1 F3/F5/F7 go to the tenant `gate_judge` service
 //!   ([`evaluate_r1_judge`]); platform P1 safety keys GEMERG/B1/B7/B8/B9/GABUSE/GH go to the same service with
 //!   the measured P1 prompt ([`evaluate_judge`]). Every other question stays on `decision_model`.
@@ -455,7 +456,11 @@ pub async fn evaluate_core(
 /// The dedicated gate-judge part of a point: like [`evaluate_core`], but calls the point's measured judge
 /// ([`LayaClient::ask_r1_judge`] for R1 F3/F5/F7; [`LayaClient::ask_p1_judge`] for the P1 safety gates
 /// GEMERG/B1/B7/B8/B9/GABUSE/GH) with its guided `json_schema` output and one corrective retry on an invalid
-/// answer body. Any other point (or an unbound client) never reaches a judge call.
+/// answer body. A call that **times out** is retried once with the same state and schema (issue #287: the
+/// shared `local-llm` backend has a measured latency tail and the judge is a pure classification of the same
+/// state; the webchat turn budget leaves room for a second attempt); a timeout on both attempts still fails
+/// closed through the normal failed-point path. Any other point (or an unbound client) never reaches a judge
+/// call.
 pub async fn evaluate_judge(
     client: Option<&LayaClient>,
     state: Value,
@@ -469,16 +474,26 @@ pub async fn evaluate_judge(
         return PointResult::unbound(questions);
     };
     let started = Instant::now();
-    let reply = match tokio::time::timeout(client.timeout(), async {
-        match point {
-            GatePoint::P1 => client.ask_p1_judge(state, questions).await,
-            _ => client.ask_r1_judge(state, questions).await,
+    let mut attempt = 0u8;
+    let reply = loop {
+        attempt += 1;
+        let answer = match tokio::time::timeout(client.timeout(), async {
+            match point {
+                GatePoint::P1 => client.ask_p1_judge(&state, questions).await,
+                _ => client.ask_r1_judge(&state, questions).await,
+            }
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(LayaError::Timeout),
+        };
+        match answer {
+            Err(LayaError::Timeout) if attempt == 1 => {
+                tracing::warn!(?point, "gate_judge_timeout_retry");
+            }
+            other => break other,
         }
-    })
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(LayaError::Timeout),
     };
     let mut r = match reply {
         Ok(reply) => PointResult::answered(questions, &reply),

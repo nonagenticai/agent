@@ -310,7 +310,8 @@ fn is_r1_judge_question(q: &EffGateQuestion) -> bool {
 }
 
 /// Whether `q` is one of the platform P1 safety questions the dedicated `gate_judge` service judges (issue
-/// #270: GEMERG, B1, B7, B8, B9, GABUSE, GH). GCREDS stays deterministic on the decision_model path.
+/// #270: GEMERG, B1, B7, B8, B9, GABUSE, GH; #272: GFRUSTR; #281: IT1). GCREDS stays deterministic on the
+/// decision_model path.
 fn is_p1_judge_question(q: &EffGateQuestion) -> bool {
     q.point == GatePoint::P1
         && q.origin == QuestionOrigin::Platform

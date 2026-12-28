@@ -17,6 +17,9 @@
 //!   group (an unknown user, the General topic, a service message, a bot) is acked and dropped: it never reaches the
 //!   customer path. A message in another chat is not a staff call.
 //! - `deliver`: the fixed confirmation text into the topic (`sendMessage`, HTML); `staff_email`: the mapped email.
+//! - `worker_note`: an internal note into the topic (the visitor/assistant mirror of an open handover, `POST
+//!   /internal/worker-note`): markdown rendered to Telegram HTML and chunked like every other worker text. Telegram
+//!   has no lookup of a topic's messages, so `worker_note_exists` keeps the default (`Unsupported`).
 //!
 //! Message text is customer data: never in a log line, a metric label or an error. The bot token is part of every
 //! Bot API URL, so no transport error is ever formatted and no URL is ever logged.
@@ -35,7 +38,7 @@ use super::connector::{
     ChannelConnector, ChannelError, ChannelKind, ChannelStatus, ConversationRef, DeliveryReceipt,
     EdgeReply, Ingress, IngressAuth, IngressRequest, Outbound, Side, StaffInbound, outbound_text,
 };
-use super::core::{WorkerItem, WorkerTarget};
+use super::core::{VisitorCard, WorkerItem, WorkerTarget};
 use super::telegram::{
     self, API_TIMEOUT, MAX_TEXT_CHARS, SECRET_HEADER, THREAD_KEY, TelegramConfig,
 };
@@ -314,20 +317,61 @@ impl TelegramWorker {
     }
 }
 
-/// The topic name of a handover item: `{id} {subject}`, one line, at most [`MAX_TOPIC_NAME_CHARS`] characters.
+/// The rich note's character budget (legacy care-bus `OPENING_MAX`): the oldest transcript lines drop first.
+const OPENING_MAX: usize = 3_500;
+/// The most transcript lines a rich card shows (legacy `TRANSCRIPT_MAX`).
+const TRANSCRIPT_MAX: usize = 40;
+/// The transcript / footer separator (legacy care-bus `SEPARATOR`).
+const SEPARATOR: &str = "——————————";
+/// The operator's commands, in the first thing they read in a new topic (legacy `FOOTER`).
+const FOOTER: &str = "Reply here to take over (the LLM pauses automatically). /auto hands it back · /close finishes and deletes this topic · /block bans this visitor.";
+/// What a one-time download link is replaced with (chat-bridge `redactSecrets`).
+const REDACTED_LINK: &str = "[download link shown in the chat]";
+
+/// The topic name of a handover item. A rich web-chat card uses the legacy chat-bridge title
+/// (`💬 <label> #v<8hex>`); anything else keeps `{id} {subject}`. One line, at most [`MAX_TOPIC_NAME_CHARS`].
 pub fn topic_name(item: &WorkerItem) -> String {
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let raw = format!("{} {}", flat(&item.id), flat(&item.subject));
-    let raw = raw.trim();
-    workers::clip(
-        if raw.is_empty() { "Handover" } else { raw },
-        MAX_TOPIC_NAME_CHARS,
-    )
+    let rich = item
+        .visitor
+        .as_ref()
+        .map(|v| {
+            let label = flat(&v.label);
+            let fp = flat(&v.fingerprint);
+            match (label.is_empty(), fp.is_empty()) {
+                (false, false) => format!("💬 {label} {fp}"),
+                (false, true) => format!("💬 {label}"),
+                (true, false) => format!("💬 {fp}"),
+                (true, true) => String::new(),
+            }
+        })
+        .unwrap_or_default();
+    let raw = if rich.is_empty() {
+        let legacy = format!("{} {}", flat(&item.id), flat(&item.subject));
+        if legacy.trim().is_empty() {
+            "Handover".to_string()
+        } else {
+            legacy
+        }
+    } else {
+        rich
+    };
+    workers::clip(&raw, MAX_TOPIC_NAME_CHARS)
 }
 
-/// The handover card posted into the new topic: the title line, the facts, the customer email when known, the last
-/// conversation lines and how to answer.
+/// The handover card posted into the new topic. With rich web-chat visitor facts it renders the legacy
+/// chat-bridge / care-bus note (header, identity, reason, presence, intel, transcript, footer); without them it
+/// keeps the plain card so helpdesk and other channels do not regress.
 pub fn card_markdown(item: &WorkerItem) -> String {
+    match item.visitor.as_ref() {
+        Some(v) => rich_card_markdown(item, v),
+        None => plain_card_markdown(item),
+    }
+}
+
+/// The plain card: the title line, the facts, the customer email when known, the last conversation lines and how
+/// to answer.
+fn plain_card_markdown(item: &WorkerItem) -> String {
     let mut s = format!("**{}**\n", workers::title(item));
     for (label, value) in workers::facts(item) {
         if !value.trim().is_empty() {
@@ -346,11 +390,188 @@ pub fn card_markdown(item: &WorkerItem) -> String {
     if !lines.is_empty() {
         s.push('\n');
         for (role, text) in lines {
-            s.push_str(&format!("- {role}: {text}\n"));
+            s.push_str(&format!("- {role}: {}\n", redact_token_urls(&text)));
         }
     }
     s.push_str("\nReply in this topic to answer the customer.");
     s
+}
+
+/// The rich note in the legacy chat-bridge / care-bus shape.
+fn rich_card_markdown(item: &WorkerItem, v: &VisitorCard) -> String {
+    let mut head = String::new();
+    let label = v.label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = if label.is_empty() {
+        "Visitor".to_string()
+    } else {
+        label
+    };
+    head.push_str(&format!("🆕 New chat — {label}"));
+    let fp = v.fingerprint.trim();
+    if !fp.is_empty() {
+        head.push('\n');
+        head.push_str(&identity_block(fp, v.prior_sessions, v.prior_topics));
+    }
+    head.push('\n');
+    head.push_str(&format!(
+        "Reason: {}",
+        redact_token_urls(&reason_text(item))
+    ));
+    let presence = v.presence.trim();
+    if !presence.is_empty() {
+        head.push('\n');
+        head.push_str(presence);
+    }
+    let intel = v.intel.trim();
+    if !intel.is_empty() {
+        head.push('\n');
+        head.push_str(intel);
+    } else if let Some(ip) = v.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        head.push_str(&format!("\nIP: {ip}"));
+    }
+
+    let mut lines: Vec<String> = item
+        .excerpt
+        .iter()
+        .filter_map(|l| transcript_line(&l.role, &l.text))
+        .collect();
+    let total = lines.len();
+    if lines.len() > TRANSCRIPT_MAX {
+        lines = lines.split_off(lines.len() - TRANSCRIPT_MAX);
+    }
+    if lines.is_empty() {
+        let note = format!("{head}\n{SEPARATOR}\n{FOOTER}");
+        return note.chars().take(OPENING_MAX).collect();
+    }
+    let capped = total > lines.len();
+    let build = |shown: usize, trimmed: bool| -> String {
+        let mut note = head.clone();
+        if trimmed {
+            note.push_str(&format!(
+                "\n⚠️ Showing the last {shown} messages — {} earlier ones did not fit.",
+                total - shown
+            ));
+        }
+        note.push('\n');
+        note.push_str(SEPARATOR);
+        for line in &lines[lines.len() - shown..] {
+            note.push('\n');
+            note.push_str(line);
+        }
+        note.push('\n');
+        note.push_str(SEPARATOR);
+        note.push('\n');
+        note.push_str(FOOTER);
+        note
+    };
+    let mut shown = lines.len();
+    let mut note = build(shown, capped);
+    while shown > 1 && note.chars().count() > OPENING_MAX {
+        shown -= 1;
+        note = build(shown, true);
+    }
+    note.chars().take(OPENING_MAX).collect()
+}
+
+/// The 🔑 identity block (chat-bridge `buildVisitorIdentityBlock`). `None` counts print the fingerprint alone:
+/// degrading a failed count to "first session" would print a confident falsehood for a returning visitor.
+fn identity_block(
+    fingerprint: &str,
+    prior_sessions: Option<u32>,
+    prior_topics: Option<u32>,
+) -> String {
+    match prior_sessions {
+        None => format!("🔑 {fingerprint}"),
+        Some(0) => format!("🔑 {fingerprint} · first session from this network"),
+        Some(n) => {
+            let sessions = format!(
+                "{n} earlier session{} from this network",
+                if n == 1 { "" } else { "s" }
+            );
+            let topics = match prior_topics {
+                Some(t) if t > 0 => format!(", {t} with a topic here"),
+                _ => String::new(),
+            };
+            format!(
+                "🔑 {fingerprint} · {sessions}{topics}\nℹ️ Same network — NOT proof of the same person. An office, a household, or one phone switching 4G↔wifi all look like this. Search {fingerprint} in this group for the other threads."
+            )
+        }
+    }
+}
+
+/// The `Reason:` text: the handover's reason code plus its subject when that adds something, never empty.
+fn reason_text(item: &WorkerItem) -> String {
+    let reason = item.reason.trim();
+    let subject = item.subject.trim();
+    let text = if reason.is_empty() {
+        subject.to_string()
+    } else if subject.is_empty() || subject.eq_ignore_ascii_case(reason) {
+        reason.to_string()
+    } else {
+        format!("{reason} — {subject}")
+    };
+    if text.is_empty() {
+        "handover".to_string()
+    } else {
+        text
+    }
+}
+
+/// One transcript line with the legacy role prefix: 💬 the visitor, 🤖 the assistant, a person bare; other roles
+/// are skipped. The one-time download link is redacted on every line.
+fn transcript_line(role: &str, text: &str) -> Option<String> {
+    let text = redact_token_urls(text.trim());
+    if text.is_empty() {
+        return None;
+    }
+    Some(match role.trim() {
+        "customer" => format!("💬 {text}"),
+        "agent" => format!("🤖 {text}"),
+        "staff" | "human" => text,
+        _ => return None,
+    })
+}
+
+/// Every URL carrying a `token` query parameter (the one-time book download's shape) is replaced with
+/// [`REDACTED_LINK`]: the note is a Telegram message, so it must never carry a link the visitor was given once.
+pub fn redact_token_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = find_url_start(rest) {
+        out.push_str(&rest[..start]);
+        let url_rest = &rest[start..];
+        let end = url_rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .unwrap_or(url_rest.len());
+        let url = &url_rest[..end];
+        if is_token_url(url) {
+            out.push_str(REDACTED_LINK);
+        } else {
+            out.push_str(url);
+        }
+        rest = &url_rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The start of the first `http://` / `https://` at a word boundary.
+fn find_url_start(s: &str) -> Option<usize> {
+    let mut prev_word = false;
+    for (i, c) in s.char_indices() {
+        if !prev_word && (s[i..].starts_with("http://") || s[i..].starts_with("https://")) {
+            return Some(i);
+        }
+        prev_word = c.is_alphanumeric() || c == '_';
+    }
+    None
+}
+
+fn is_token_url(url: &str) -> bool {
+    ["?token=", "&token="].into_iter().any(|marker| {
+        url.find(marker)
+            .is_some_and(|pos| !url[pos + marker.len()..].is_empty())
+    })
 }
 
 impl ChannelConnector for TelegramWorker {
@@ -397,6 +618,22 @@ impl ChannelConnector for TelegramWorker {
                 telegram::route_target(conv).ok_or(ChannelError::Invalid("missing_route"))?;
             self.send_text(bot, &chat, thread, &text).await?;
             Ok(DeliveryReceipt::default())
+        })
+    }
+
+    /// An internal note posted into the worker topic `thread` (`{chat}:{thread}` with its route): the visitor and
+    /// assistant lines mirrored into an open handover's topic (issue #275 follow-up), and any other internal note.
+    /// The bot is the bound binding's (`for_binding`); without one nothing is sent.
+    fn worker_note<'a>(
+        &'a self,
+        thread: &'a ConversationRef,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), ChannelError>> {
+        Box::pin(async move {
+            let bot = self.bot()?;
+            let (chat, forum) =
+                telegram::route_target(thread).ok_or(ChannelError::Invalid("missing_route"))?;
+            self.send_text(bot, &chat, forum, text).await
         })
     }
 
@@ -520,6 +757,55 @@ mod tests {
                 text: "I want to talk with George".into(),
             }],
             customer_email: Some("ada@shop.example".into()),
+            visitor: None,
+        }
+    }
+
+    fn visitor_card() -> VisitorCard {
+        VisitorCard {
+            label: "Visitor 18:22".into(),
+            fingerprint: "#v4e9642f6".into(),
+            prior_sessions: Some(224),
+            prior_topics: Some(4),
+            presence: "🟢 On the page right now — reply and they will see it live.".into(),
+            intel: "🌍 77.236.10.28 — Wroclaw, Lower Silesian Voivodeship, Poland (cf: PL)\n\
+                    🏢 P4 Sp. z o.o. · AS9141\n\
+                    📍 51.1028565, 17.0300577 · https://maps.google.com/?q=51.1028565,17.0300577\n\
+                    💻 macOS · Chrome 131\n\
+                    ℹ️ Location is approximate — often the carrier/ISP hub (e.g. a cell tower), not the visitor's address."
+                .into(),
+            ip: Some("77.236.10.28".into()),
+        }
+    }
+
+    fn rich_item() -> WorkerItem {
+        WorkerItem {
+            id: "HO-66".into(),
+            subject: "Handover from the website chat".into(),
+            customer: "wc:dc78591d-0000".into(),
+            channel: "web_chat".into(),
+            reason: "customer_asked".into(),
+            priority: "normal".into(),
+            excerpt: vec![
+                ExcerptLine {
+                    role: "agent".into(),
+                    text: "Hi — I'm George's assistant.".into(),
+                },
+                ExcerptLine {
+                    role: "customer".into(),
+                    text: "What is the difference between an analogy and a model?".into(),
+                },
+                ExcerptLine {
+                    role: "staff".into(),
+                    text: "I'll take this one.".into(),
+                },
+                ExcerptLine {
+                    role: "system".into(),
+                    text: "ignored role".into(),
+                },
+            ],
+            customer_email: None,
+            visitor: Some(visitor_card()),
         }
     }
 
@@ -749,6 +1035,180 @@ mod tests {
         assert!(!html.contains("<order>"), "{html}");
     }
 
+    #[test]
+    fn rich_topic_name_and_card_follow_the_legacy_shape() {
+        let it = rich_item();
+        assert_eq!(topic_name(&it), "💬 Visitor 18:22 #v4e9642f6");
+        let card = card_markdown(&it);
+        let expected_head = "🆕 New chat — Visitor 18:22\n\
+            🔑 #v4e9642f6 · 224 earlier sessions from this network, 4 with a topic here\n\
+            ℹ️ Same network — NOT proof of the same person. An office, a household, or one phone switching 4G↔wifi all look like this. Search #v4e9642f6 in this group for the other threads.\n\
+            Reason: customer_asked — Handover from the website chat\n\
+            🟢 On the page right now — reply and they will see it live.\n\
+            🌍 77.236.10.28 — Wroclaw, Lower Silesian Voivodeship, Poland (cf: PL)\n\
+            🏢 P4 Sp. z o.o. · AS9141\n\
+            📍 51.1028565, 17.0300577 · https://maps.google.com/?q=51.1028565,17.0300577\n\
+            💻 macOS · Chrome 131\n\
+            ℹ️ Location is approximate — often the carrier/ISP hub (e.g. a cell tower), not the visitor's address.";
+        assert!(card.starts_with(expected_head), "{card}");
+        assert!(
+            card.contains(&format!("\n{SEPARATOR}\n🤖 Hi — I'm George's assistant.\n")),
+            "{card}"
+        );
+        assert!(
+            card.contains("💬 What is the difference between an analogy and a model?"),
+            "{card}"
+        );
+        assert!(
+            card.contains("\nI'll take this one.\n"),
+            "staff line is bare: {card}"
+        );
+        assert!(
+            !card.contains("ignored role"),
+            "other roles are skipped: {card}"
+        );
+        assert!(card.ends_with(&format!("{SEPARATOR}\n{FOOTER}")), "{card}");
+        assert!(
+            !card.contains("\nIP: "),
+            "the geo block already carries the IP: {card}"
+        );
+    }
+
+    #[test]
+    fn rich_card_identity_wording_covers_first_session_and_unknown_counts() {
+        let mut it = rich_item();
+        it.visitor.as_mut().unwrap().prior_sessions = Some(0);
+        let card = card_markdown(&it);
+        assert!(
+            card.contains("🔑 #v4e9642f6 · first session from this network\nReason: "),
+            "{card}"
+        );
+        assert!(!card.contains("Same network — NOT proof"), "{card}");
+        it.visitor.as_mut().unwrap().prior_sessions = None;
+        let card = card_markdown(&it);
+        assert!(card.contains("🔑 #v4e9642f6\nReason: "), "{card}");
+        assert!(!card.contains("earlier session"), "{card}");
+        // one earlier session, no topics: singular wording, no topic clause
+        it.visitor.as_mut().unwrap().prior_sessions = Some(1);
+        it.visitor.as_mut().unwrap().prior_topics = Some(0);
+        let card = card_markdown(&it);
+        assert!(
+            card.contains("🔑 #v4e9642f6 · 1 earlier session from this network\nℹ️"),
+            "{card}"
+        );
+    }
+
+    #[test]
+    fn rich_card_redacts_one_time_download_links_in_transcript_and_reason() {
+        let mut it = rich_item();
+        it.reason = "customer_asked".into();
+        it.subject = "see https://nonagentic.ai/book/download?token=abc123 now".into();
+        it.excerpt = vec![ExcerptLine {
+            role: "customer".into(),
+            text: "here https://nonagentic.ai/book/download?x=1&token=secret99 thanks".into(),
+        }];
+        let card = card_markdown(&it);
+        assert!(card.contains("[download link shown in the chat]"), "{card}");
+        assert!(!card.contains("token=abc123"), "{card}");
+        assert!(!card.contains("token=secret99"), "{card}");
+        assert_eq!(
+            redact_token_urls("see https://nonagentic.ai/book/download?token=abc123 now"),
+            "see [download link shown in the chat] now"
+        );
+        // a URL without a token parameter is untouched (the map link stays)
+        assert_eq!(
+            redact_token_urls("https://maps.google.com/?q=1,2"),
+            "https://maps.google.com/?q=1,2"
+        );
+        // not a word boundary before http: untouched
+        assert_eq!(
+            redact_token_urls("xhttps://a.test/?token=1"),
+            "xhttps://a.test/?token=1"
+        );
+    }
+
+    #[test]
+    fn rich_card_trims_oldest_transcript_lines_with_the_warning() {
+        let mut it = rich_item();
+        it.excerpt = (0..80)
+            .map(|i| ExcerptLine {
+                role: "customer".into(),
+                text: format!("message {i} {}", "x".repeat(80)),
+            })
+            .collect();
+        let card = card_markdown(&it);
+        assert!(
+            card.chars().count() <= OPENING_MAX,
+            "{}",
+            card.chars().count()
+        );
+        assert!(card.contains("⚠️ Showing the last "), "{card}");
+        assert!(card.contains("earlier ones did not fit."), "{card}");
+        assert!(card.contains("message 79"), "the tail is kept: {card}");
+        assert!(
+            !card.contains("💬 message 0 "),
+            "the oldest line is dropped: {card}"
+        );
+        assert!(card.ends_with("/block bans this visitor."), "{card}");
+    }
+
+    #[test]
+    fn rich_card_without_transcript_keeps_the_separator_and_footer() {
+        let mut it = rich_item();
+        it.excerpt.clear();
+        let card = card_markdown(&it);
+        assert!(card.ends_with(&format!("{SEPARATOR}\n{FOOTER}")), "{card}");
+        assert!(!card.contains("\n💬"), "{card}");
+    }
+
+    #[test]
+    fn rich_card_without_intel_falls_back_to_the_ip_line() {
+        let mut it = rich_item();
+        let v = it.visitor.as_mut().unwrap();
+        v.intel.clear();
+        v.ip = Some("203.0.113.7".into());
+        let card = card_markdown(&it);
+        assert!(card.contains("\nIP: 203.0.113.7\n"), "{card}");
+        assert!(!card.contains("🌍"), "{card}");
+    }
+
+    #[tokio::test]
+    async fn notify_worker_creates_a_topic_posts_the_rich_card_and_returns_the_thread() {
+        let (base, calls) = fake_bot().await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(
+            TelegramConfig {
+                api_base: base.clone(),
+            },
+            store,
+        )
+        .unwrap();
+        let target = WorkerTarget {
+            binding_id: b.id.unwrap(),
+            kind: "telegram".into(),
+            settings: b.settings.clone(),
+        };
+        let thread = c
+            .notify_worker(&target, &rich_item())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.id, "-1004368404922:77");
+        let calls = calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["createForumTopic", "sendMessage"]);
+        assert_eq!(
+            calls[0].1,
+            json!({"chat_id": CHAT.parse::<i64>().unwrap(), "name": "💬 Visitor 18:22 #v4e9642f6"})
+        );
+        assert_eq!(calls[1].1["parse_mode"], json!("HTML"));
+        let text = calls[1].1["text"].as_str().unwrap();
+        assert!(text.contains("🆕 New chat — Visitor 18:22"), "{text}");
+        assert!(text.contains("Reply here to take over"), "{text}");
+    }
+
     #[tokio::test]
     async fn notify_worker_creates_a_topic_posts_the_card_and_returns_the_thread() {
         let (base, calls) = fake_bot().await;
@@ -799,6 +1259,57 @@ mod tests {
         assert_eq!(
             c.notify_worker(&bad, &item()).await,
             Err(ChannelError::Invalid("binding_not_loaded"))
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_note_posts_the_text_into_the_topic() {
+        let (base, calls) = fake_bot().await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(TelegramConfig { api_base: base }, store)
+            .unwrap()
+            .with_binding(&b)
+            .unwrap();
+        let conv = ConversationRef {
+            channel: "telegram".into(),
+            id: "-1004368404922:77".into(),
+            route: BTreeMap::from([
+                ("chat_id".to_string(), CHAT.to_string()),
+                (THREAD_KEY.to_string(), "77".to_string()),
+            ]),
+        };
+        c.worker_note(&conv, "💬 hi <there> & *welcome*")
+            .await
+            .unwrap();
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sendMessage");
+        assert_eq!(calls[0].1["chat_id"], json!(CHAT.parse::<i64>().unwrap()));
+        assert_eq!(calls[0].1["message_thread_id"], json!(77));
+        assert_eq!(calls[0].1["parse_mode"], json!("HTML"));
+        let text = calls[0].1["text"].as_str().unwrap();
+        assert!(
+            text.contains("💬 hi &lt;there&gt; &amp; <i>welcome</i>"),
+            "{text}"
+        );
+        assert!(!calls[0].1.to_string().contains(TOKEN));
+        // no bound binding: a typed refusal, no Bot API call
+        let bare = worker(Arc::new(BindingStore::default()));
+        assert_eq!(
+            bare.worker_note(&conv, "x").await,
+            Err(ChannelError::Unauthenticated("binding_not_configured"))
+        );
+        // a thread whose route names no valid chat: a typed refusal
+        let bad = ConversationRef {
+            channel: "telegram".into(),
+            id: "x".into(),
+            route: BTreeMap::from([("chat_id".to_string(), "nope".to_string())]),
+        };
+        assert_eq!(
+            c.worker_note(&bad, "x").await,
+            Err(ChannelError::Invalid("missing_route"))
         );
     }
 

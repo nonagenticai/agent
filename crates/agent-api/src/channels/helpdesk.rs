@@ -1015,6 +1015,7 @@ mod tests {
                 text: "Where is my refund & why?".into(),
             }],
             customer_email: email.map(str::to_string),
+            visitor: None,
         }
     }
 

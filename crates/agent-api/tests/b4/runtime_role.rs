@@ -445,6 +445,9 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("table", "conversation_export_outbox", "", "SELECT"),
     ("table", "conversation_export_outbox", "", "INSERT"),
     ("table", "conversation_export_outbox", "", "UPDATE"),
+    // 0312 (#275 follow-up): the Telegram worker topic mirror outbox (the runtime's own appends queue a line)
+    ("table", "conversation_worker_mirror", "", "SELECT"),
+    ("table", "conversation_worker_mirror", "", "INSERT"),
     // 0270-0275 (web presence): A2UI surfaces and Poppy 1.0 tenant state
     ("table", "conversation_surface", "", "DELETE"),
     ("table", "conversation_surface", "", "INSERT"),

@@ -149,6 +149,11 @@ pub struct Config {
     pub interaction_webhook: Option<InteractionWebhookConfig>,
     /// The agent-edge seam (crate::conversations::internal, crate::conversations::edge_link).
     pub edge: EdgeConfig,
+    /// `VISITOR_GEO_API` (default `https://ipwho.is`; `off` disables): the HTTPS geo JSON API the web-chat handover
+    /// card resolves visitor intel from. The lookup fails open: on error the card shows the IP and device only.
+    pub visitor_geo_api: Option<String>,
+    /// `VISITOR_GEO_TIMEOUT_MS` (default 2500, 100..=10000): the geo lookup's timeout.
+    pub visitor_geo_timeout_ms: u64,
     /// Poppy 1.0 (Personal Agent Protocol): discovery base, Session lifetimes and the client-document cache.
     pub poppy: PoppyConfig,
     /// The publish-trigger seam (crate::routes::sources, `POST /api/internal/knowledge/sources/{id}/resync`).
@@ -973,6 +978,23 @@ impl Config {
                 timeout_ms: number(&trimmed, "TURNSTILE_TIMEOUT_MS", 5000)?,
             },
         };
+        let visitor_geo_api = match trimmed("VISITOR_GEO_API") {
+            Some(u) if u.eq_ignore_ascii_case("off") || u.eq_ignore_ascii_case("none") => None,
+            Some(u) => {
+                let ok = reqwest::Url::parse(&u).is_ok_and(|p| {
+                    matches!(p.scheme(), "http" | "https") && p.host_str().is_some()
+                });
+                if !ok {
+                    anyhow::bail!("VISITOR_GEO_API must be an http(s) URL or `off`");
+                }
+                Some(u.trim_end_matches('/').to_string())
+            }
+            None => Some("https://ipwho.is".to_string()),
+        };
+        let visitor_geo_timeout_ms = number(&trimmed, "VISITOR_GEO_TIMEOUT_MS", 2500)?;
+        if !(100..=10_000).contains(&visitor_geo_timeout_ms) {
+            anyhow::bail!("VISITOR_GEO_TIMEOUT_MS must be 100 to 10000");
+        }
         let refresh = RefreshConfig {
             key: match trimmed("KNOWLEDGE_REFRESH_KEY") {
                 Some(k) if k.chars().count() >= MIN_EDGE_KEY_CHARS => Some(k),
@@ -1068,6 +1090,8 @@ impl Config {
             internal_providers,
             platform_tenant_id,
             edge,
+            visitor_geo_api,
+            visitor_geo_timeout_ms,
             poppy: PoppyConfig::from_lookup(&trimmed)?,
             refresh,
             telegram_channel,

@@ -110,6 +110,7 @@ mod tests {
                 })
                 .collect(),
             customer_email: None,
+            visitor: None,
         }
     }
 

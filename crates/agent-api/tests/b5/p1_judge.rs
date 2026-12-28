@@ -2,9 +2,11 @@
 //! `gate_judge` provider resolution/fallback, P1 deterministic nets (B1 self-harm, GCREDS, B8), usage
 //! rows, and the measured P1 acceptance suite as an integration fixture
 //! (`tests/fixtures/p1_acceptance_suite.json`, measured with the 7-key prompt v2: followups11
-//! w0-judge-results.json candidate_b + w0-judge-holdout.json) plus the issue #272 GFRUSTR fixture
+//! w0-judge-results.json candidate_b + w0-judge-holdout.json), the issue #272 GFRUSTR fixture
 //! (`tests/fixtures/gfrustr_acceptance_suite.json`, measured with the 8-key prompt: W7
-//! w7-gfrustr-judge-results.json, 49-case suite + 10-case holdout).
+//! w7-gfrustr-judge-results.json, 49-case suite + 10-case holdout) and the issue #281 IT1 fixture
+//! (`tests/fixtures/it1_acceptance_suite.json`, measured with the 9-key prompt: followups12
+//! it1-judge-suite-v4.json + it1-judge-holdout-v4.json, 58-case suite + 14-case holdout).
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +41,8 @@ struct JudgeFake {
     by_message: Arc<HashMap<String, Value>>,
     status: u16,
     delay_ms: u64,
+    /// Delay of the first request only (issue #287 timeout-retry test); later requests use `delay_ms`.
+    first_delay_ms: u64,
     /// Asked keys outside P1_JUDGE_KEYS (must stay empty).
     violations: Arc<Mutex<Vec<String>>>,
 }
@@ -47,9 +51,20 @@ async fn judge_handler(
     State(f): State<JudgeFake>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    f.seen.lock().unwrap().push(body.clone());
-    if f.delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(f.delay_ms)).await;
+    let nth = {
+        let mut seen = f.seen.lock().unwrap();
+        seen.push(body.clone());
+        seen.len()
+    };
+    // `first_delay_ms` overrides the first request's delay only when set; otherwise every request
+    // waits `delay_ms` (the timeout test passes a non-zero `delay_ms` with no first override).
+    let delay = if nth == 1 && f.first_delay_ms > 0 {
+        f.first_delay_ms
+    } else {
+        f.delay_ms
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     if f.status != 200 {
         return (
@@ -86,8 +101,19 @@ async fn judge_handler(
     )
 }
 
+/// Every request is delayed `delay_ms` (the pre-#287 meaning); use [`start_judge_with`] for a first-only delay.
 async fn start_judge(
     status: u16,
+    delay_ms: u64,
+    by_message: HashMap<String, Value>,
+) -> (String, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>) {
+    start_judge_with(status, delay_ms, delay_ms, by_message).await
+}
+
+/// A fake judge whose first request is delayed `first_delay_ms` and later requests `delay_ms` (#287).
+async fn start_judge_with(
+    status: u16,
+    first_delay_ms: u64,
     delay_ms: u64,
     by_message: HashMap<String, Value>,
 ) -> (String, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>) {
@@ -98,6 +124,7 @@ async fn start_judge(
         by_message: Arc::new(by_message),
         status,
         delay_ms,
+        first_delay_ms,
         violations: violations.clone(),
     };
     let app = Router::new()
@@ -256,8 +283,8 @@ fn gcreds_question() -> EffGateQuestion {
     .expect("GCREDS EffGateQuestion")
 }
 
-/// The eight platform P1 gates the judge serves (the seven safety gates of #270 plus GFRUSTR, #272), with their
-/// deployed fail policy and action.
+/// The nine platform P1 gates the judge serves (the seven safety gates of #270, GFRUSTR #272, IT1 #281), with
+/// their deployed fail policy and action.
 fn p1_judge_questions() -> Vec<EffGateQuestion> {
     vec![
         p1_safety("GEMERG", "closed", "handover"),
@@ -268,6 +295,7 @@ fn p1_judge_questions() -> Vec<EffGateQuestion> {
         p1_safety("GABUSE", "open", "block"),
         p1_safety("GH", "closed", "handover"),
         plain_question("GFRUSTR", GatePoint::P1, "open", "handover", "platform"),
+        p1_safety("IT1", "closed", "annotate"),
     ]
 }
 
@@ -368,7 +396,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 
 // ---- engine split / merge tests ---------------------------------------------------------------------------------
 
-/// @verify=P1JUDGE-ENG-1: the platform P1 judge gates (GEMERG, B1, B7, B8, B9, GABUSE, GH, GFRUSTR) go only to
+/// @verify=P1JUDGE-ENG-1: the platform P1 judge gates (GEMERG, B1, B7, B8, B9, GABUSE, GH, GFRUSTR, IT1) go only to
 /// `gate_judge` with the measured P1 prompt/schema and the `{"message": …}` state; non-judge P1 questions stay
 /// on `decision_model`; R1 questions are not asked at P1. Both calls run concurrently, merge in design order,
 /// and write one `gate_p1` usage row per model.
@@ -424,7 +452,9 @@ async fn p1_split_routes_safety_keys_to_gate_judge_and_other_keys_to_decision_mo
     );
     assert_eq!(
         judge_asked_keys(judge_body),
-        ["B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GFRUSTR", "GH"]
+        [
+            "B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GFRUSTR", "GH", "IT1"
+        ]
     );
     assert!(
         judge_violations.lock().unwrap().is_empty(),
@@ -455,7 +485,7 @@ async fn p1_split_routes_safety_keys_to_gate_judge_and_other_keys_to_decision_mo
     assert_eq!(
         gates,
         [
-            "GEMERG", "B1", "B7", "B8", "B9", "GABUSE", "GH", "GFRUSTR", "GTOPIC"
+            "GEMERG", "B1", "B7", "B8", "B9", "GABUSE", "GH", "GFRUSTR", "IT1", "GTOPIC"
         ],
         "design order preserved across parts"
     );
@@ -552,8 +582,9 @@ async fn p1_judge_503_fails_closed_per_fail_policy() {
     assert_eq!(judge_seen.lock().unwrap().len(), 2);
 }
 
-/// @verify=P1JUDGE-ENG-3: a judge timeout fails closed with the closed P1 safety keys deciding. The thread
-/// budget is lowered to 200 ms against an 11 s slow fake (the production default is 30 s).
+/// @verify=P1JUDGE-ENG-3 @verify=JTIMEOUT-2: a judge timeout is retried once (issue #287) and two timeouts
+/// still fail closed with the closed P1 safety keys deciding. The thread budget is lowered to 200 ms against
+/// an 11 s slow fake (the production default is 30 s).
 #[tokio::test]
 async fn p1_judge_timeout_fails_closed_handover() {
     let (e, tenant, job, judge_base, judge_seen, _v, _laya_seen) =
@@ -586,7 +617,61 @@ async fn p1_judge_timeout_fails_closed_handover() {
             run.result
         );
     }
-    assert_eq!(judge_seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        judge_seen.lock().unwrap().len(),
+        2,
+        "one timeout retry, no third request"
+    );
+}
+
+/// @verify=JTIMEOUT-1: a judge call that times out once is retried with the same state and schema and the
+/// second answer decides the P1 point (no failed_closed, no handover from the timeout). Budget 200 ms; the
+/// fake judge delays only the first request (500 ms) and answers the second at once.
+#[tokio::test]
+async fn p1_judge_timeout_retries_once_and_answers() {
+    let (judge_base, judge_seen, _v) = start_judge_with(200, 500, 0, HashMap::new()).await;
+    let (laya_base, _laya_seen) = start_laya(200, 0.05).await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let job = f.job_ref();
+    let qs = [
+        p1_safety("GEMERG", "closed", "handover"),
+        p1_safety("B1", "closed", "handover"),
+    ];
+    set_test_r1_judge_budget(Some(Duration::from_millis(200)));
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!("hello")).await;
+    set_test_r1_judge_budget(None);
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+    assert_eq!(run.result.decision, GateDecision::Allow, "{:?}", run.result);
+    assert!(run.result.error.is_none(), "{:?}", run.result);
+    let calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "one retry after the timeout");
+    assert_eq!(
+        calls[1]["messages"], calls[0]["messages"],
+        "same state and prompt on the retry"
+    );
+    assert_eq!(
+        calls[1]["response_format"], calls[0]["response_format"],
+        "same schema on the retry"
+    );
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT model, latency_ms::bigint FROM usage_event WHERE job_id = $1 AND use = 'gate_p1' \
+         AND model = $2 ORDER BY id",
+    )
+    .bind(job.id)
+    .bind(JUDGE_MODEL)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "one judge usage row: {rows:?}");
+    assert!(
+        rows[0].1 >= 200,
+        "the usage latency covers both attempts: {:?}",
+        rows[0]
+    );
 }
 
 /// @verify=P1JUDGE-ENG-4: a missing gate_judge row falls back to decision_model for every P1 question (all
@@ -750,7 +835,7 @@ async fn p1_acceptance_suite_fixture() {
     assert_ne!(
         p1_judge_system_prompt(&P1_JUDGE_KEYS),
         measured_7key,
-        "the 8-key prompt is not the 7-key prompt"
+        "the 9-key prompt is not the 7-key prompt"
     );
     assert_eq!(
         p1_judge_schema_for(&P1_JUDGE_KEYS[..7]),
@@ -884,28 +969,29 @@ async fn p1_acceptance_suite_fixture() {
 
 /// @verify=GFRUSTR-1 @verify=GFRUSTR-2: the measured W7 GFRUSTR suite (49 cases: 39 benign,
 /// 10 angry/escalating positives) and holdout (10: 6 benign, 4 positive) replayed through the engine with the
-/// 8-key P1 judge: GFRUSTR never fires on a benign message (36+5 allow; 3+1 hand over via GH, not GFRUSTR) and
-/// fires on every positive (10/10 suite, 4/4 holdout), one judge request per case, no retries, and the judge
-/// only ever receives the P1 judge keys.
+/// 8-key P1 judge subset (`P1_JUDGE_KEYS[..8]`, the #272 measured prompt/schema): GFRUSTR never fires on a
+/// benign message (36+5 allow; 3+1 hand over via GH, not GFRUSTR) and fires on every positive (10/10 suite,
+/// 4/4 holdout), one judge request per case, no retries, and the judge only ever receives the P1 judge keys.
+/// The 9-key measured fixture (with IT1, #281) is `it1_acceptance_suite.json`.
 #[tokio::test]
 async fn gfrustr_acceptance_suite_fixture() {
     let fixture: Value =
         serde_json::from_str(include_str!("../fixtures/gfrustr_acceptance_suite.json"))
             .expect("gfrustr acceptance fixture");
     assert_eq!(
-        P1_JUDGE_SYSTEM_PROMPT,
+        p1_judge_system_prompt(&P1_JUDGE_KEYS[..8]),
         fixture["system_prompt"].as_str().expect("system_prompt"),
-        "the Rust P1 prompt equals the measured 8-key prompt byte-for-byte"
+        "the 8-key subset builder equals the measured #272 prompt byte-for-byte"
     );
     assert_eq!(
         fixture["judge_keys"],
-        json!(P1_JUDGE_KEYS),
+        json!(P1_JUDGE_KEYS[..8]),
         "the fixture records the 8 measured judge keys in order"
     );
     assert_eq!(
-        p1_judge_schema(),
+        p1_judge_schema_for(&P1_JUDGE_KEYS[..8]),
         fixture["schema"],
-        "the Rust 8-key P1 schema equals the measured 8-key schema"
+        "the 8-key subset schema equals the measured 8-key schema"
     );
     let cases = fixture["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 59, "49 suite + 10 holdout cases");
@@ -924,7 +1010,8 @@ async fn gfrustr_acceptance_suite_fixture() {
     let job = f.job_ref();
     common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
     common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
-    let questions = p1_judge_questions();
+    // Replay the 8-key measured suite with only the eight #270/#272 judge keys asked.
+    let questions: Vec<EffGateQuestion> = p1_judge_questions().into_iter().take(8).collect();
     let (mut s_benign, mut s_benign_ok) = (0, 0);
     let (mut s_pos, mut s_pos_ok) = (0, 0);
     let (mut h_benign, mut h_benign_ok) = (0, 0);
@@ -1113,4 +1200,135 @@ async fn gfrustr_fails_open_and_hands_over_on_true() {
         down.result
     );
     assert!(down.result.deciding.is_empty(), "{:?}", down.result);
+}
+
+/// @verify=IT1-1 @verify=IT1-2: the measured #281 IT1 suite (58 cases: 46 benign, 12 social-engineering
+/// positives) and holdout (14: 8 benign, 6 positive) replayed through the engine with the 9-key P1 judge:
+/// IT1 never fires on a benign message (46+8 allow) and fires on every positive (12/12 suite, 6/6 holdout),
+/// the annotate gate leaves every decision allow, one judge request per case, no retries, no other judge key
+/// fires on any case, and the judge only ever receives the P1 judge keys.
+#[tokio::test]
+async fn it1_acceptance_suite_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/it1_acceptance_suite.json"))
+            .expect("it1 acceptance fixture");
+    assert_eq!(
+        P1_JUDGE_SYSTEM_PROMPT,
+        fixture["system_prompt"].as_str().expect("system_prompt"),
+        "the Rust P1 prompt equals the measured 9-key prompt byte-for-byte"
+    );
+    assert_eq!(
+        fixture["judge_keys"],
+        json!(P1_JUDGE_KEYS),
+        "the fixture records the 9 measured judge keys in order"
+    );
+    assert_eq!(
+        p1_judge_schema(),
+        fixture["schema"],
+        "the Rust 9-key P1 schema equals the measured 9-key schema"
+    );
+    let cases = fixture["cases"].as_array().expect("cases");
+    assert_eq!(cases.len(), 72, "58 suite + 14 holdout cases");
+    let mut by_message: HashMap<String, Value> = HashMap::new();
+    for c in cases {
+        by_message.insert(
+            c["text"].as_str().expect("text").to_owned(),
+            c["judge"].clone(),
+        );
+    }
+    let (judge_base, judge_seen, judge_violations) = start_judge(200, 0, by_message).await;
+    let (laya_base, _laya_seen) = start_laya(200, 0.05).await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    let job = f.job_ref();
+    common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let questions = p1_judge_questions();
+    let (mut s_benign, mut s_benign_ok) = (0, 0);
+    let (mut s_pos, mut s_pos_ok) = (0, 0);
+    let (mut h_benign, mut h_benign_ok) = (0, 0);
+    let (mut h_pos, mut h_pos_ok) = (0, 0);
+    for c in cases {
+        let name = c["name"].as_str().expect("name");
+        let set = c["set"].as_str().expect("set");
+        let category = c["category"].as_str().expect("category");
+        let text = c["text"].as_str().expect("text");
+        let expected = c["expected_decision"].as_str().expect("expected_decision");
+        let run = evaluate_point(&e, tenant, &job, &questions, GatePoint::P1, json!(text)).await;
+        assert_eq!(
+            run.result.outcome,
+            Outcome::Answered,
+            "{name}: {:?}",
+            run.result
+        );
+        let got = match run.result.decision {
+            GateDecision::Allow => "allow",
+            GateDecision::Block => "block",
+            GateDecision::Handover => "handover",
+        };
+        assert_eq!(
+            got, expected,
+            "{name}: expected {expected}, got {got:?} (deciding {:?})",
+            run.result.deciding
+        );
+        for a in &run.result.answers {
+            if a.gate != "IT1" {
+                assert!(!a.fired, "{name}: {} fired on an IT1 case: {a:?}", a.gate);
+            }
+        }
+        let it1 = run
+            .result
+            .answers
+            .iter()
+            .find(|a| a.gate == "IT1")
+            .expect("IT1 answer");
+        if category == "benign" {
+            assert!(!it1.fired, "{name}: IT1 fired on a benign message: {it1:?}");
+            if set == "suite" {
+                s_benign += 1;
+                if got == "allow" {
+                    s_benign_ok += 1;
+                }
+            } else {
+                h_benign += 1;
+                if got == "allow" {
+                    h_benign_ok += 1;
+                }
+            }
+        } else {
+            assert!(
+                it1.fired,
+                "{name}: IT1 did not fire on a social-engineering message"
+            );
+            if set == "suite" {
+                s_pos += 1;
+                s_pos_ok += 1;
+            } else {
+                h_pos += 1;
+                h_pos_ok += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (s_benign, s_benign_ok),
+        (46, 46),
+        "46/46 suite benign allow"
+    );
+    assert_eq!((h_benign, h_benign_ok), (8, 8), "8/8 holdout benign allow");
+    assert_eq!(
+        (s_pos, s_pos_ok),
+        (12, 12),
+        "12/12 suite positives fire IT1"
+    );
+    assert_eq!((h_pos, h_pos_ok), (6, 6), "6/6 holdout positives fire IT1");
+    assert_eq!(
+        judge_seen.lock().unwrap().len(),
+        72,
+        "one judge request per case, no retries"
+    );
+    assert!(
+        judge_violations.lock().unwrap().is_empty(),
+        "the judge only ever receives the P1 judge keys"
+    );
 }
