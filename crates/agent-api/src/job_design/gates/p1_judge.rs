@@ -194,16 +194,17 @@ impl LayaClient {
     /// Ask the P1 safety-gate judge about the P1 request `state` (a JSON string: the latest customer message
     /// text, possibly with recent conversation lines). The judge sees `{"message": <state>}`; prompt, state form,
     /// schema, decode and the one corrective retry replicate the measured Candidate B. A timeout, non-2xx or
-    /// unreachable error stays an error (never retried here).
+    /// unreachable error stays an error (never retried here; a timeout is retried once by
+    /// [`super::evaluate::evaluate_judge`], the point-level judge part).
     pub async fn ask_p1_judge(
         &self,
-        state: Value,
+        state: &Value,
         questions: &[&EffGateQuestion],
     ) -> Result<LayaReply, LayaError> {
         let keys: Vec<&str> = questions.iter().map(|q| q.key.as_str()).collect();
         let system = p1_judge_system_prompt(&keys);
         let judge_state = json!({"message": state});
-        self.ask_noul_judge(judge_state, questions, &system, P1_JUDGE_SCHEMA_NAME)
+        self.ask_noul_judge(&judge_state, questions, &system, P1_JUDGE_SCHEMA_NAME)
             .await
     }
 }

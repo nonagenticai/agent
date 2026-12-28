@@ -41,6 +41,8 @@ struct JudgeFake {
     by_message: Arc<HashMap<String, Value>>,
     status: u16,
     delay_ms: u64,
+    /// Delay of the first request only (issue #287 timeout-retry test); later requests use `delay_ms`.
+    first_delay_ms: u64,
     /// Asked keys outside P1_JUDGE_KEYS (must stay empty).
     violations: Arc<Mutex<Vec<String>>>,
 }
@@ -49,9 +51,18 @@ async fn judge_handler(
     State(f): State<JudgeFake>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    f.seen.lock().unwrap().push(body.clone());
-    if f.delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(f.delay_ms)).await;
+    let nth = {
+        let mut seen = f.seen.lock().unwrap();
+        seen.push(body.clone());
+        seen.len()
+    };
+    let delay = if nth == 1 {
+        f.first_delay_ms
+    } else {
+        f.delay_ms
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     if f.status != 200 {
         return (
@@ -93,6 +104,16 @@ async fn start_judge(
     delay_ms: u64,
     by_message: HashMap<String, Value>,
 ) -> (String, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>) {
+    start_judge_with(status, 0, delay_ms, by_message).await
+}
+
+/// A fake judge whose first request is delayed `first_delay_ms` and later requests `delay_ms` (#287).
+async fn start_judge_with(
+    status: u16,
+    first_delay_ms: u64,
+    delay_ms: u64,
+    by_message: HashMap<String, Value>,
+) -> (String, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let violations = Arc::new(Mutex::new(Vec::new()));
     let f = JudgeFake {
@@ -100,6 +121,7 @@ async fn start_judge(
         by_message: Arc::new(by_message),
         status,
         delay_ms,
+        first_delay_ms,
         violations: violations.clone(),
     };
     let app = Router::new()
@@ -557,8 +579,9 @@ async fn p1_judge_503_fails_closed_per_fail_policy() {
     assert_eq!(judge_seen.lock().unwrap().len(), 2);
 }
 
-/// @verify=P1JUDGE-ENG-3: a judge timeout fails closed with the closed P1 safety keys deciding. The thread
-/// budget is lowered to 200 ms against an 11 s slow fake (the production default is 30 s).
+/// @verify=P1JUDGE-ENG-3 @verify=JTIMEOUT-2: a judge timeout is retried once (issue #287) and two timeouts
+/// still fail closed with the closed P1 safety keys deciding. The thread budget is lowered to 200 ms against
+/// an 11 s slow fake (the production default is 30 s).
 #[tokio::test]
 async fn p1_judge_timeout_fails_closed_handover() {
     let (e, tenant, job, judge_base, judge_seen, _v, _laya_seen) =
@@ -591,7 +614,61 @@ async fn p1_judge_timeout_fails_closed_handover() {
             run.result
         );
     }
-    assert_eq!(judge_seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        judge_seen.lock().unwrap().len(),
+        2,
+        "one timeout retry, no third request"
+    );
+}
+
+/// @verify=JTIMEOUT-1: a judge call that times out once is retried with the same state and schema and the
+/// second answer decides the P1 point (no failed_closed, no handover from the timeout). Budget 200 ms; the
+/// fake judge delays only the first request (500 ms) and answers the second at once.
+#[tokio::test]
+async fn p1_judge_timeout_retries_once_and_answers() {
+    let (judge_base, judge_seen, _v) = start_judge_with(200, 500, 0, HashMap::new()).await;
+    let (laya_base, _laya_seen) = start_laya(200, 0.05).await;
+    let tenant = Uuid::new_v4();
+    let e = common::env_with(common::services::with_keys).await;
+    let f = common::design_contract::new_job_for(&e, tenant).await;
+    common::services::decision_model(&e, tenant, &laya_base, "jev-test", "laya-key").await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+    let job = f.job_ref();
+    let qs = [
+        p1_safety("GEMERG", "closed", "handover"),
+        p1_safety("B1", "closed", "handover"),
+    ];
+    set_test_r1_judge_budget(Some(Duration::from_millis(200)));
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!("hello")).await;
+    set_test_r1_judge_budget(None);
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+    assert_eq!(run.result.decision, GateDecision::Allow, "{:?}", run.result);
+    assert!(run.result.error.is_none(), "{:?}", run.result);
+    let calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "one retry after the timeout");
+    assert_eq!(
+        calls[1]["messages"], calls[0]["messages"],
+        "same state and prompt on the retry"
+    );
+    assert_eq!(
+        calls[1]["response_format"], calls[0]["response_format"],
+        "same schema on the retry"
+    );
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT model, latency_ms::bigint FROM usage_event WHERE job_id = $1 AND use = 'gate_p1' \
+         AND model = $2 ORDER BY id",
+    )
+    .bind(job.id)
+    .bind(JUDGE_MODEL)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "one judge usage row: {rows:?}");
+    assert!(
+        rows[0].1 >= 200,
+        "the usage latency covers both attempts: {:?}",
+        rows[0]
+    );
 }
 
 /// @verify=P1JUDGE-ENG-4: a missing gate_judge row falls back to decision_model for every P1 question (all

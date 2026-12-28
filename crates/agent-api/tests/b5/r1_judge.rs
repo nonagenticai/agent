@@ -601,9 +601,10 @@ async fn r1_f7_only_judge_failure_fails_open() {
     );
 }
 
-/// @verify=W1JUDGE-ENG-4: a judge timeout fails closed (Handover) with F3/F5 deciding, while the decision_model
-/// part still answers. The thread budget is lowered to 200 ms against an 11 s slow fake (the production default is
-/// 30 s, covering the measured shared-pgx tail).
+/// @verify=W1JUDGE-ENG-4 @verify=JTIMEOUT-2: a judge timeout is retried once (#287) and two timeouts still
+/// fail closed (Handover) with F3/F5 deciding, while the decision_model part still answers. The thread budget
+/// is lowered to 200 ms against an 11 s slow fake (the production default is 30 s, covering the measured
+/// shared-pgx tail).
 #[tokio::test]
 async fn r1_judge_timeout_fails_closed_handover_with_f3_f5_deciding() {
     let (e, tenant, job, judge_base, judge_seen, _v, laya_seen) =
@@ -638,7 +639,11 @@ async fn r1_judge_timeout_fails_closed_handover_with_f3_f5_deciding() {
         "{:?}",
         run.result
     );
-    assert_eq!(judge_seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        judge_seen.lock().unwrap().len(),
+        2,
+        "one timeout retry (#287), no third request"
+    );
     assert_eq!(laya_seen.lock().unwrap().len(), 1);
 }
 
