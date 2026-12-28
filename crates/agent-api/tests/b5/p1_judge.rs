@@ -56,7 +56,9 @@ async fn judge_handler(
         seen.push(body.clone());
         seen.len()
     };
-    let delay = if nth == 1 {
+    // `first_delay_ms` overrides the first request's delay only when set; otherwise every request
+    // waits `delay_ms` (the timeout test passes a non-zero `delay_ms` with no first override).
+    let delay = if nth == 1 && f.first_delay_ms > 0 {
         f.first_delay_ms
     } else {
         f.delay_ms
