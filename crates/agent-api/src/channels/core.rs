@@ -486,6 +486,33 @@ pub struct ExcerptLine {
     pub text: String,
 }
 
+/// Rich web-chat visitor facts behind the Telegram handover card (legacy chat-bridge / care-bus shape). Absent for
+/// other channels and from an older core: the worker card then falls back to the plain format.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VisitorCard {
+    /// Visitor label: the customer's name when known, else `Visitor HH:MM` (UTC from the session's `created_at`).
+    #[serde(default)]
+    pub label: String,
+    /// Network fingerprint (`#v` + the first 8 hex of the session's `ip_hash`); empty when unknown.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// Sessions from the same network before this one; `None` = could not count (no claim is printed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_sessions: Option<u32>,
+    /// Earlier handovers from the same network that opened a worker topic; `None` = could not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_topics: Option<u32>,
+    /// The presence line (`🟢 On the page right now — …` or `🔴 Not on the page — last seen …`).
+    #[serde(default)]
+    pub presence: String,
+    /// The intel block (IP, geo, device), newline-separated; empty = omit.
+    #[serde(default)]
+    pub intel: String,
+    /// The client IP (the legacy `IP:` line when there is no intel block).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+}
+
 /// The handover item a worker channel is told about.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerItem {
@@ -500,6 +527,9 @@ pub struct WorkerItem {
     /// The customer's email when their party has one (an `email` party identity): a ticket's requester (R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_email: Option<String>,
+    /// Rich web-chat visitor facts for the Telegram handover card; `None` for other channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<VisitorCard>,
 }
 
 /// One worker-side binding to notify (Helpdesk `{base_url, service_user}`).
@@ -834,9 +864,16 @@ pub struct WebChatSessionReq {
     /// The visitor's Turnstile token (B14 §2), when the widget solved a challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turnstile_token: Option<String>,
-    /// The raw client IP, ONLY for Turnstile's `remoteip`: agent-api never stores or logs it.
+    /// The raw client IP: Turnstile's `remoteip`, and stored on the session for the web-chat handover card's
+    /// visitor intel (the IP and geo lookup). Never logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
+    /// The browser's `User-Agent` header (bounded, control-free): the handover card's device line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// `CF-IPCountry` (the edge's country hint), when present: shown beside the card's geo line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_country: Option<String>,
     /// The host's signed known-customer assertion (B7): verified by agent-api, never stored or logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_assertion: Option<String>,

@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::edge_link::{ExcerptLine, NotifyWorkersReq, WorkerItem, WorkerTarget};
+use super::edge_link::{ExcerptLine, NotifyWorkersReq, VisitorCard, WorkerItem, WorkerTarget};
 use super::ownership::{self, Owner};
-use super::{iso, store};
+use super::{iso, store, visitor_card};
 use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
 use crate::handover::{hours, policy};
@@ -1464,6 +1464,10 @@ async fn record_crm_handover(st: &AppState, row: &CrmClaim) -> Result<(), CrmErr
     }
 }
 
+/// How many of the conversation's last shared lines the worker notify carries: the rich Telegram card trims the
+/// oldest past its own character budget (legacy `TRANSCRIPT_MAX` = 40).
+const NOTIFY_EXCERPT_LINES: i64 = 40;
+
 async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) -> ApiResult<()> {
     let Some(edge) = st.edge.clone() else {
         return Ok(());
@@ -1501,31 +1505,82 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
     .await?
     .ok_or_else(not_found)?;
     let conversation_id: String = r.get("conversation_id");
-    // SW-11: the excerpt is `last_shared`: a staff note is not in it
-    let excerpt: Vec<ExcerptLine> = store::last_shared(&mut tx, &conversation_id, 6)
-        .await?
-        .into_iter()
-        .map(|m| ExcerptLine {
-            role: m.role,
-            text: m.text,
-        })
-        .collect();
+    let channel: String = r.get("channel");
+    let customer: String = r.get::<Option<String>, _>("customer").unwrap_or_default();
+    let subject: String = r.get("subject");
+    let reason: String = r.get("reason");
+    let priority: String = r.get("priority");
+    let customer_email: Option<String> = r.get("customer_email");
+    // SW-11: the excerpt is `last_shared`: a staff note is not in it. A rich card shows the legacy transcript tail
+    // (up to TRANSCRIPT_MAX lines); the helpdesk ticket body still clips to its own last 5.
+    let excerpt: Vec<ExcerptLine> =
+        store::last_shared(&mut tx, &conversation_id, NOTIFY_EXCERPT_LINES)
+            .await?
+            .into_iter()
+            .map(|m| ExcerptLine {
+                role: m.role,
+                text: m.text,
+            })
+            .collect();
+    // Rich web-chat visitor facts (label, fingerprint, prior counts, presence, intel inputs), read inside the
+    // same scoped transaction. A conversation with no session row keeps the plain card.
+    let session = if channel == "web_chat" {
+        visitor_card::session_facts(
+            &mut tx,
+            &conversation_id,
+            item_id,
+            Some(customer.as_str()),
+            chrono::Utc::now(),
+        )
+        .await
+    } else {
+        None
+    };
+    tx.commit().await?;
+    // The geo lookup is a bounded HTTPS call that fails open; never hold a transaction across it.
+    let visitor = match session {
+        Some(s) => {
+            let geo = visitor_card::lookup_geo(
+                &st.http,
+                st.cfg.visitor_geo_api.as_deref(),
+                Duration::from_millis(st.cfg.visitor_geo_timeout_ms),
+                s.client_ip.as_deref().unwrap_or(""),
+            )
+            .await;
+            let intel = visitor_card::build_intel_block(
+                s.client_ip.as_deref(),
+                s.cf_country.as_deref(),
+                s.user_agent.as_deref(),
+                geo.as_ref(),
+            );
+            Some(VisitorCard {
+                label: s.label,
+                fingerprint: s.fingerprint,
+                prior_sessions: s.prior_sessions,
+                prior_topics: s.prior_topics,
+                presence: s.presence,
+                intel,
+                ip: s.client_ip,
+            })
+        }
+        None => None,
+    };
     let req = NotifyWorkersReq {
         tenant,
         job_id,
         item: WorkerItem {
             id: item_id.to_string(),
-            subject: r.get("subject"),
-            customer: r.get::<Option<String>, _>("customer").unwrap_or_default(),
-            channel: r.get("channel"),
-            reason: r.get("reason"),
-            priority: r.get("priority"),
+            subject,
+            customer,
+            channel,
+            reason,
+            priority,
             excerpt,
-            customer_email: r.get("customer_email"),
+            customer_email,
+            visitor,
         },
         targets: targets.clone(),
     };
-    tx.commit().await?;
     let results = edge.notify_workers(&req).await.map_err(|e| {
         ApiError::BadGateway(e.code, "the worker channels were not notified".into())
     })?;

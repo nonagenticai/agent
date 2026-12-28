@@ -13,7 +13,8 @@
 //!   credential `turnstile_secret`). No token → 428 `turnstile_required {site_key}`; siteverify (remoteip =
 //!   `client_ip`, action `webchat`, hostname = the request origin's host) refuses → 403 `turnstile_failed`;
 //!   unreachable → 503 `turnstile_unavailable` (fail closed); keys missing for the mode → 503
-//!   `turnstile_unconfigured`. `client_ip` is used for nothing else. Each token presented counts toward 20 attempts per
+//!   `turnstile_unconfigured`. The client IP, the browser's User-Agent and `CF-IPCountry` are stored on the session
+//!   (0311) for the web-chat handover card's visitor intel; never logged. Each token presented counts toward 20 attempts per
 //!   ip_hash per 10 min (`ts:<ip_hash>`), checked before any credential is opened or siteverify called → 429
 //!   `rate_limited {retry_after_s}`.
 //! - Known customer (B7, `settings.identity.mode` `hs256` | `es256`): a `customer_assertion` is verified
@@ -190,6 +191,14 @@ fn too_many(retry_after_s: u64) -> ApiError {
         "Too many messages; try again later.",
     )
     .with("retry_after_s", retry_after_s)
+}
+
+/// A bounded, control-free header value (`User-Agent`, `CF-IPCountry`) for the handover card; empty = `None`.
+fn clean_header(raw: Option<&str>, max: usize) -> Option<String> {
+    let raw = raw?.trim();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(max).collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
 }
 
 /// `ip_hash`: hex sha256 (64 characters) → its lowercase hex and bytes; else 422 `invalid_ip_hash`.
@@ -501,6 +510,16 @@ async fn create_web_chat_session(
         b.accept_language.as_deref().unwrap_or_default(),
     ])?;
     let (ip_hex, ip_bytes) = ip_hash(&b.ip_hash)?;
+    // Visitor intel stored on the session (0311) for the web-chat handover card. Fail open: an unusable value is
+    // dropped, never a refused session.
+    let stored_ip = b
+        .client_ip
+        .as_deref()
+        .map(str::trim)
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical().to_string());
+    let stored_user_agent = clean_header(b.user_agent.as_deref(), 512);
+    let stored_cf_country = clean_header(b.cf_country.as_deref(), 8);
     let origin = b.origin.trim();
     if origin.is_empty() || origin.chars().count() > 300 {
         return Err(ApiError::Forbidden(
@@ -627,10 +646,11 @@ async fn create_web_chat_session(
         "INSERT INTO web_chat_session \
             (id, tenant_id, job_id, binding_id, token_hash, origin, ip_hash, created_at, last_seen_at, expires_at, \
              customer_ref, customer_email, identified_at, customer_name, \
-             landing_url, referrer_url, utm_source, utm_medium, utm_campaign, utm_term, utm_content, locale) \
+             landing_url, referrer_url, utm_source, utm_medium, utm_campaign, utm_term, utm_content, locale, \
+             client_ip, user_agent, cf_country) \
          VALUES ($1, app_current_tenant(), $2, $3, $4, $5, $6, now(), now(), now() + interval '24 hours', \
                  $7, $8, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END, $9, \
-                 $10, $11, $12, $13, $14, $15, $16, $17) \
+                 $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
          RETURNING expires_at",
     )
     .bind(id)
@@ -650,6 +670,9 @@ async fn create_web_chat_session(
     .bind(attribution.utm_term.as_deref())
     .bind(attribution.utm_content.as_deref())
     .bind(&locale)
+    .bind(stored_ip.as_deref())
+    .bind(stored_user_agent.as_deref())
+    .bind(stored_cf_country.as_deref())
     .fetch_one(&mut *tx)
     .await
     .map_err(down)?;

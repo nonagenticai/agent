@@ -177,6 +177,54 @@ async fn session_create_returns_token_and_stores_only_hash() {
 }
 
 #[tokio::test]
+async fn session_create_stores_visitor_intel_for_the_handover_card() {
+    let c = setup().await;
+    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let (s, b) = c
+        .internal(
+            SESSIONS,
+            json!({"binding_id": c.wc, "widget_key": "wk_test", "origin": PUBLIC, "ip_hash": ip(31),
+                   "client_ip": "203.0.113.31", "user_agent": ua, "cf_country": "NL"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["session_id"].as_str().unwrap();
+    let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+        "SELECT client_ip, user_agent, cf_country FROM web_chat_session WHERE id = $1::uuid",
+    )
+    .bind(id)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            Some("203.0.113.31".to_string()),
+            Some(ua.to_string()),
+            Some("NL".to_string())
+        )
+    );
+    // an unusable IP is dropped, never a refused session; an old edge (no fields) stores NULLs
+    let (s, b) = c
+        .internal(
+            SESSIONS,
+            json!({"binding_id": c.wc, "widget_key": "wk_test", "origin": PUBLIC, "ip_hash": ip(32),
+                   "client_ip": "not-an-ip"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["session_id"].as_str().unwrap();
+    let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+        "SELECT client_ip, user_agent, cf_country FROM web_chat_session WHERE id = $1::uuid",
+    )
+    .bind(id)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(row, (None, None, None));
+}
+
+#[tokio::test]
 async fn unknown_disabled_rotated_widget_are_indistinguishable_401() {
     let c = setup().await;
     let mut seen = Vec::new();

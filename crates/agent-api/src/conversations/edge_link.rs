@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub use crate::channels::core::{
     DeliverKind, DeliverMessage, DeliverReq, DeliverResp, ExcerptLine, NotifyResult,
-    NotifyWorkersReq, NotifyWorkersResp, WorkerItem, WorkerNoteReq, WorkerTarget,
+    NotifyWorkersReq, NotifyWorkersResp, VisitorCard, WorkerItem, WorkerNoteReq, WorkerTarget,
 };
 use crate::config::EdgeConfig;
 use crate::interaction::ConversationRef;

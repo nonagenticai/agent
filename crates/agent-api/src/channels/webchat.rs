@@ -82,7 +82,8 @@ use axum::http::header::{
     ACCEPT_LANGUAGE, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
     AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, LOCATION, ORIGIN, REFERRER_POLICY, RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS,
+    CONTENT_TYPE, LOCATION, ORIGIN, REFERRER_POLICY, RETRY_AFTER, USER_AGENT, VARY,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -1022,6 +1023,22 @@ fn accept_language(headers: &HeaderMap) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+/// The browser's `User-Agent` header, bounded and control-free: the handover card's device line.
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(USER_AGENT)?.to_str().ok()?.trim();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(512).collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+/// `CF-IPCountry` (set by Cloudflare), bounded: a country hint shown beside the card's geo line.
+fn cf_country(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("cf-ipcountry")?.to_str().ok()?.trim();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(8).collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 /// The longest `customer_assertion` relayed (core's `webchat_identity::MAX_ASSERTION_BYTES`).
 const MAX_ASSERTION_BYTES: usize = 2048;
 
@@ -1195,8 +1212,11 @@ async fn handle_session(
         origin: origin_str,
         ip_hash: wc.ip_hash(Some(core), &ip),
         turnstile_token: turnstile_token.map(str::to_string),
-        // siteverify's `remoteip` only; agent-api keeps the hash
+        // siteverify's `remoteip`, and stored on the session for the handover card's visitor intel; the hash is
+        // what the limits key on
         client_ip: (ip != "unknown").then(|| ip.clone()),
+        user_agent: user_agent(headers),
+        cf_country: cf_country(headers),
         customer_assertion: assertion.map(str::to_string),
         page_url: b
             .page_url
@@ -3862,6 +3882,23 @@ mod tests {
             Some("de-DE, de;q=0.9")
         );
         assert_eq!(accept_language(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn user_agent_and_cf_country_headers_are_read_bounded_and_trimmed() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(user_agent(&headers), None);
+        assert_eq!(cf_country(&headers), None);
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) Firefox/121.0"),
+        );
+        headers.insert("cf-ipcountry", HeaderValue::from_static(" NL "));
+        assert_eq!(
+            user_agent(&headers).as_deref(),
+            Some("Mozilla/5.0 (X11; Linux x86_64) Firefox/121.0")
+        );
+        assert_eq!(cf_country(&headers).as_deref(), Some("NL"));
     }
 
     /// The core-linked webchat edge relays `retry_after_s` from core's answered turn into the widget JSON response
