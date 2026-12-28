@@ -306,16 +306,46 @@ impl CallUse {
 fn is_r1_judge_question(q: &EffGateQuestion) -> bool {
     q.point == GatePoint::R1
         && q.origin == QuestionOrigin::Platform
+        && q.kind == GateType::Noul
         && matches!(q.key.as_str(), "F3" | "F5" | "F7")
 }
 
 /// Whether `q` is one of the platform P1 safety questions the dedicated `gate_judge` service judges (issue
 /// #270: GEMERG, B1, B7, B8, B9, GABUSE, GH; #272: GFRUSTR; #281: IT1). GCREDS stays deterministic on the
-/// decision_model path.
+/// decision_model path. The judge answers `noul` questions only, so a non-`noul` row of a judge key (e.g. the
+/// pre-#272 Laya `score` GFRUSTR row still in `base@v36`) stays on the decision_model path.
 fn is_p1_judge_question(q: &EffGateQuestion) -> bool {
     q.point == GatePoint::P1
         && q.origin == QuestionOrigin::Platform
+        && q.kind == GateType::Noul
         && p1_judge::P1_JUDGE_KEYS.contains(&q.key.as_str())
+}
+
+/// The judge context of a point (issue #289): every platform judge gate the job's effective design carries —
+/// enabled or disabled — in the canonical measured key order ([`p1_judge::P1_JUDGE_KEYS`] /
+/// [`super::r1_judge::R1_JUDGE_KEYS`]). The judge is asked all of them, so the prompt is the measured prompt
+/// for the gate set the design carries and enabling or disabling a gate never changes the verdicts of the
+/// others; the engine applies only the asked (enabled) gates' answers.
+fn judge_context<'a>(
+    questions: &'a [EffGateQuestion],
+    point: GatePoint,
+) -> Vec<&'a EffGateQuestion> {
+    let is_judge: fn(&EffGateQuestion) -> bool = match point {
+        GatePoint::R1 => is_r1_judge_question,
+        GatePoint::P1 => is_p1_judge_question,
+        _ => return Vec::new(),
+    };
+    let order: &[&str] = match point {
+        GatePoint::P1 => &p1_judge::P1_JUDGE_KEYS,
+        _ => &super::r1_judge::R1_JUDGE_KEYS,
+    };
+    let mut out: Vec<&'a EffGateQuestion> = Vec::new();
+    for k in order {
+        if let Some(q) = questions.iter().find(|q| is_judge(q) && q.key == *k) {
+            out.push(q);
+        }
+    }
+    out
 }
 
 /// A resolved `gate_judge` binding, or why it cannot serve.
@@ -381,6 +411,7 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
     let asked: Vec<String> = sel.asked.iter().map(|q| q.key.clone()).collect();
     let mut judge_fallback = false;
     let point = input.point;
+    let context = judge_context(input.questions, point);
     let judge_is: Option<fn(&EffGateQuestion) -> bool> = match point {
         GatePoint::R1 => Some(is_r1_judge_question),
         GatePoint::P1 => Some(is_p1_judge_question),
@@ -405,7 +436,7 @@ pub async fn evaluate(st: &AppState, input: EvalInput<'_>) -> ApiResult<GateRun>
                 }
                 judge => {
                     return evaluate_judge_split(
-                        st, input, sel, asked, judge, judge_qs, model_qs, point,
+                        st, input, sel, asked, judge, judge_qs, model_qs, context, point,
                     )
                     .await;
                 }
@@ -495,6 +526,7 @@ async fn evaluate_judge_split(
     judge: JudgeBound,
     judge_qs: Vec<&EffGateQuestion>,
     model_qs: Vec<&EffGateQuestion>,
+    judge_context: Vec<&EffGateQuestion>,
     point: GatePoint,
 ) -> ApiResult<GateRun> {
     let state = input.state.clone();
@@ -513,8 +545,14 @@ async fn evaluate_judge_split(
         match judge {
             JudgeBound::Usable(b) => {
                 let b = *b;
-                let mut r =
-                    evaluate::evaluate_judge(Some(&b.client), judge_state, &judge_qs, point).await;
+                let mut r = evaluate::evaluate_judge(
+                    Some(&b.client),
+                    judge_state,
+                    &judge_qs,
+                    &judge_context,
+                    point,
+                )
+                .await;
                 if matches!(r.outcome, Outcome::FailedClosed | Outcome::FailedOpen) {
                     relabel_judge_skipped(&mut r);
                 }

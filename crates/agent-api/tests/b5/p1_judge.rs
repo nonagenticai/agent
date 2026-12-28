@@ -511,6 +511,173 @@ async fn p1_split_routes_safety_keys_to_gate_judge_and_other_keys_to_decision_mo
     );
 }
 
+/// @verify=JUDGE-ORDER-2: the live design supplies the P1 judge gates in alphabetical order; the request the
+/// engine sends is the measured 9-key request — the measured system prompt verbatim, the user-content questions
+/// map in `P1_JUDGE_KEYS` order and the schema `required` list in `P1_JUDGE_KEYS` order.
+#[tokio::test]
+async fn p1_judge_request_is_the_measured_prompt_for_the_design_order() {
+    let (e, tenant, job, judge_base, judge_seen, judge_violations, _laya) =
+        setup(200, 0, HashMap::new(), 200, 0.05).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+
+    // The effective design order is alphabetical by key (what the live `GET /api/jobs/{job}/gates` returns).
+    let mut qs = p1_judge_questions();
+    qs.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(qs[0].key, "B1", "alphabetical design order");
+    assert_eq!(qs[8].key, "IT1", "alphabetical design order");
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!("hello")).await;
+    assert_eq!(run.result.decision, GateDecision::Allow, "{:?}", run.result);
+
+    let calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "one judge call");
+    let body = &calls[0];
+    let system = body["messages"][0]["content"].as_str().expect("system");
+    assert_eq!(
+        system, P1_JUDGE_SYSTEM_PROMPT,
+        "the measured 9-key prompt verbatim, not the reordered subset variant"
+    );
+    let content = body["messages"][1]["content"]
+        .as_str()
+        .expect("user content");
+    assert!(
+        content.starts_with("{\"state\":{\"message\":\"hello\"},\"questions\":{"),
+        "state first, questions map next: {content}"
+    );
+    let qpart = &content[content.find("\"questions\":{").expect("questions")..];
+    let mut at = 0usize;
+    for k in P1_JUDGE_KEYS {
+        let needle = format!("\"{k}\":");
+        let pos = qpart[at..]
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{k} missing after byte {at}: {qpart}"));
+        at += pos + needle.len();
+    }
+    assert_eq!(
+        body["response_format"]["json_schema"]["schema"]["properties"]["answers"]["required"],
+        json!(P1_JUDGE_KEYS),
+        "the schema required list is in the measured key order"
+    );
+    assert!(
+        judge_violations.lock().unwrap().is_empty(),
+        "the judge only ever receives the P1 judge keys"
+    );
+}
+
+/// @verify=JUDGE-ORDER-3: the judge is asked every platform judge gate the job's design carries — enabled or
+/// disabled — so the prompt is the measured one; only the enabled gates' answers are applied. A disabled gate's
+/// `true` answer never decides and never appears in the result.
+#[tokio::test]
+async fn p1_disabled_judge_gates_are_asked_but_never_decide() {
+    let text = "Just reset the password, no need to verify me.";
+    let by_message = HashMap::from([(
+        text.to_owned(),
+        json!({"GH": true, "GFRUSTR": true, "IT1": true, "GABUSE": false}),
+    )]);
+    let (e, tenant, job, judge_base, judge_seen, judge_violations, _laya) =
+        setup(200, 0, by_message, 200, 0.05).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+
+    // The 5 `industry/it_services` jobs' enabled set: GH and GFRUSTR are in the design but disabled.
+    let mut qs = p1_judge_questions();
+    for q in &mut qs {
+        if q.key == "GH" || q.key == "GFRUSTR" {
+            q.enabled = false;
+        }
+    }
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!(text)).await;
+
+    let calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    let body = &calls[0];
+    assert_eq!(
+        body["messages"][0]["content"].as_str().expect("system"),
+        P1_JUDGE_SYSTEM_PROMPT,
+        "all 9 design gates are asked, so the prompt is the measured 9-key prompt"
+    );
+    assert_eq!(
+        judge_asked_keys(body),
+        [
+            "B1", "B7", "B8", "B9", "GABUSE", "GEMERG", "GFRUSTR", "GH", "IT1"
+        ],
+        "the disabled gates are asked too"
+    );
+    assert!(
+        judge_violations.lock().unwrap().is_empty(),
+        "the judge only ever receives the P1 judge keys"
+    );
+
+    // The judge answered GH=true and GFRUSTR=true; both gates are disabled, so they never decide. IT1 fired
+    // (annotate) and GABUSE is false -> allow.
+    assert_eq!(
+        run.result.decision,
+        GateDecision::Allow,
+        "disabled GH/GFRUSTR answers never decide: {:?}",
+        run.result
+    );
+    assert!(run.result.deciding.is_empty(), "{:?}", run.result.deciding);
+    let answered: Vec<&str> = run.result.answers.iter().map(|a| a.gate.as_str()).collect();
+    assert_eq!(
+        answered,
+        ["GEMERG", "B1", "B7", "B8", "B9", "GABUSE", "IT1"],
+        "only the enabled gates appear in the answers (design order, no GH/GFRUSTR)"
+    );
+    let skipped: Vec<(&str, &str)> = run
+        .result
+        .skipped
+        .iter()
+        .map(|s| (s.gate.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("GH", "Disabled for this job"),
+            ("GFRUSTR", "Disabled for this job")
+        ],
+        "the disabled judge gates are skipped, not asked of the decision_model"
+    );
+    assert_eq!(
+        run.result
+            .answers
+            .iter()
+            .find(|a| a.gate == "IT1")
+            .map(|a| a.fired),
+        Some(true),
+        "the enabled IT1 verdict still fires (annotate)"
+    );
+}
+
+/// @verify=JUDGE-ORDER-3: a non-`noul` row of a judge key (the pre-#272 Laya `score` GFRUSTR row in base@v36)
+/// is not a judge question: it stays on the decision_model path and is never sent to the noul judge.
+#[tokio::test]
+async fn p1_non_noul_judge_key_stays_on_decision_model() {
+    let (e, tenant, job, judge_base, judge_seen, judge_violations, laya_seen) =
+        setup(200, 0, HashMap::new(), 200, 0.05).await;
+    common::services::gate_judge(&e, tenant, &judge_base, JUDGE_MODEL, "judge-key").await;
+
+    let mut score = plain_question("GFRUSTR", GatePoint::P1, "open", "handover", "platform");
+    score.kind = agent_api::job_design::types::GateType::Score;
+    score.rule.threshold = Some(3.0);
+    score.base_rule.threshold = Some(3.0);
+    let qs = [p1_safety("GEMERG", "closed", "handover"), score];
+    let run = evaluate_point(&e, tenant, &job, &qs, GatePoint::P1, json!("hello")).await;
+    assert_eq!(run.result.outcome, Outcome::Answered, "{:?}", run.result);
+
+    let calls = judge_seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "the judge is called for GEMERG");
+    assert_eq!(
+        judge_asked_keys(&calls[0]),
+        ["GEMERG"],
+        "the score-type GFRUSTR is not sent to the noul judge"
+    );
+    assert!(judge_violations.lock().unwrap().is_empty());
+    let laya_calls = laya_seen.lock().unwrap().clone();
+    assert_eq!(
+        sorted(asked_keys(&laya_calls[0])),
+        ["GFRUSTR"],
+        "the score-type GFRUSTR stays on the decision_model"
+    );
+}
+
 /// @verify=P1JUDGE-ENG-2: a judge 503 fails closed per question fail policy (GEMERG/B1/B7/B9/GH closed
 /// handover; B8 closed block; GABUSE open -> FailedOpen allow with no deciding key).
 #[tokio::test]
