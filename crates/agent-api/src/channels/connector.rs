@@ -481,6 +481,15 @@ pub trait ChannelConnector: Send + Sync {
         auth: &'a IngressAuth,
     ) -> BoxFuture<'a, Result<Ingress, ChannelError>>;
 
+    /// Hand an authenticated update this edge did not consume (neither the staff seam nor the connector's ingest
+    /// took it) to the provider's other consumer, when the binding names one (issue #295: a Telegram worker binding's
+    /// bot is also chat-bridge's, whose signup Approve/Reject buttons arrive as `callback_query` updates). The edge
+    /// calls this after [`ChannelConnector::ingest`] for a `Reply` or an unhandled `Staff` answer; a handled staff
+    /// reply never reaches it. Default: nothing — most connectors have no other consumer.
+    fn relay_unhandled<'a>(&'a self, _req: &'a IngressRequest) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Send one message to a conversation (the answer after the ack, a staff reply after a handover).
     fn deliver<'a>(
         &'a self,

@@ -662,18 +662,19 @@ impl ChannelConnector for TelegramWorker {
         req: &'a IngressRequest,
         _auth: &'a IngressAuth,
     ) -> BoxFuture<'a, Result<Ingress, ChannelError>> {
+        Box::pin(async move { self.parse_staff(&req.body) })
+    }
+
+    /// The edge's hand-off of an update the staff seam did not consume (a `callback_query` such as a signup
+    /// Approve/Reject button, a message in another chat, a non-staff message): relay it to the bot's other consumer
+    /// ([`Forward`]) when the binding names one (issue #295). A staff reply the edge handled never reaches this.
+    fn relay_unhandled<'a>(&'a self, req: &'a IngressRequest) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let out = self.parse_staff(&req.body)?;
-            // a staff reply in this binding's group is consumed here; every other update (a callback_query such as a
-            // signup Approve/Reject button, a message in another chat, a non-staff message) belongs to the bot's
-            // other consumer and is relayed (issue #295)
             if let Some(bot) = self.bot.as_deref()
                 && let Some(fwd) = bot.forward.as_ref()
-                && !matches!(&out, Ingress::Staff { staff, .. } if !staff.is_empty())
             {
                 self.forward(fwd, &req.body).await;
             }
-            Ok(out)
         })
     }
 
@@ -1483,12 +1484,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_non_staff_update_is_relayed_and_a_staff_topic_reply_is_not() {
+    async fn a_relayed_update_reaches_the_forward_url_verbatim_with_the_secret() {
         let (url, seen) = fake_forward().await;
         let b = binding(1, "site-admin@nonagentic.ai");
         let c = with_forward(&b, &format!("{url}/hook"), "forward-secret-0001");
         let auth = IngressAuth::default();
-        // a callback_query (a signup Approve/Reject button press) is relayed verbatim with the forward secret
+        // a callback_query (a signup Approve/Reject button press) is not a staff reply: the edge hands it to the
+        // connector's relay, which posts it verbatim with the forward secret
         let cq = json!({
             "update_id": 9,
             "callback_query": {"id": "q1", "from": {"id": STAFF_ID}, "data": "signup:approve:1"}
@@ -1498,19 +1500,19 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(out, Ingress::Staff { staff, .. } if staff.is_empty()));
-        // a staff reply inside a forum topic is consumed here and never relayed
+        c.relay_unhandled(&req(Some(SECRET), cq.clone())).await;
+        // a message in another chat is not this binding's staff reply either: relayed
+        let mut other = group_update(11, STAFF_ID, None, "hello");
+        other["message"]["chat"]["id"] = json!(-100999);
+        c.relay_unhandled(&req(Some(SECRET), other.clone())).await;
+        // a staff reply inside a forum topic is the connector's own staff call: the edge consumes it and never
+        // hands it to the relay (ingest still classifies it as one staff message)
         let reply = group_update(10, STAFF_ID, Some(77), "taking this one");
         let out = c
             .ingest(&req(Some(SECRET), reply.clone()), &auth)
             .await
             .unwrap();
         assert!(matches!(out, Ingress::Staff { staff, .. } if staff.len() == 1));
-        // a message in another chat is not this binding's staff reply: relayed
-        let mut other = group_update(11, STAFF_ID, None, "hello");
-        other["message"]["chat"]["id"] = json!(-100999);
-        c.ingest(&req(Some(SECRET), other.clone()), &auth)
-            .await
-            .unwrap();
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!(seen[0].0.as_deref(), Some("forward-secret-0001"));
@@ -1525,14 +1527,9 @@ mod tests {
         let mut c = bound(&b);
         let bot = WorkerBot::from_binding(&b).unwrap();
         assert!(bot.forward.is_none(), "no forward_url: no relay");
-        // the connector has no forward at all; ingest still acks the callback query
         c.bot = Some(Arc::new(bot));
         let cq = json!({"update_id": 9, "callback_query": {"id": "q1", "from": {"id": STAFF_ID}, "data": "x"}});
-        let out = c
-            .ingest(&req(Some(SECRET), cq), &IngressAuth::default())
-            .await
-            .unwrap();
-        assert!(matches!(out, Ingress::Staff { staff, .. } if staff.is_empty()));
+        c.relay_unhandled(&req(Some(SECRET), cq)).await;
         assert!(seen.lock().unwrap().is_empty());
         let _ = url;
     }
