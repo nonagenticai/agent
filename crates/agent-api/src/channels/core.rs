@@ -299,6 +299,30 @@ pub struct StaffIdentity {
     pub name: Option<String>,
 }
 
+/// A staff command typed as the whole text of a message in a worker thread (issue #303): intercepted before it could
+/// become a reply, so its text is never delivered to the customer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaffCommand {
+    /// `/close`: resolve the thread's open handover item (the worker-thread close path).
+    Close,
+    /// `/auto`: hand the conversation back to the agent.
+    Auto,
+    /// `/block`: refused — there is no visitor ban mechanism yet, and the command text is never sent as a reply.
+    Block,
+}
+
+impl StaffCommand {
+    /// The command as a log/metric label (never customer text).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Auto => "auto",
+            Self::Block => "block",
+        }
+    }
+}
+
 /// `POST /api/internal/channel/staff`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StaffReq {
@@ -312,6 +336,9 @@ pub struct StaffReq {
     pub staff: StaffIdentity,
     pub message_id: String,
     pub text: String,
+    /// A staff command typed in the thread instead of a reply: `text` is empty and never sent to the customer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<StaffCommand>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +346,10 @@ pub struct StaffReq {
 pub enum StaffStatus {
     Delivered,
     Stored,
+    /// A staff command closed the thread's handover item (`/close`).
+    Closed,
+    /// A staff command handed the conversation back to the agent (`/auto`).
+    HandedBack,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
