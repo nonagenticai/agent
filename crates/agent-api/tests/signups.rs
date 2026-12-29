@@ -2983,7 +2983,12 @@ async fn an_unrevoked_losing_licence_is_counted_parked_and_swept() {
         )
     })
     .await
-    .expect("both reconcile passes reach the fake mint");
+    .unwrap_or_else(|_| {
+        panic!(
+            "the 30 s join of the two reconcile passes timed out: both passes may still be running, \
+             or one may have returned early (e.g. an error) while the other waits at the fake-mint barrier"
+        )
+    });
     r1.unwrap();
     r2.unwrap();
     let (winner, parked): (Option<String>, Vec<String>) =

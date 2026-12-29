@@ -388,6 +388,9 @@ impl TelegramWorker {
 const OPENING_MAX: usize = 3_500;
 /// The most transcript lines a rich card shows (legacy `TRANSCRIPT_MAX`).
 const TRANSCRIPT_MAX: usize = 40;
+/// The most characters one transcript line carries (with "…" when clipped): one long message cannot consume the
+/// whole card.
+const TRANSCRIPT_LINE_MAX: usize = 800;
 /// The transcript / footer separator (legacy care-bus `SEPARATOR`).
 const SEPARATOR: &str = "——————————";
 /// The operator's commands, in the first thing they read in a new topic (legacy `FOOTER`).
@@ -507,37 +510,63 @@ fn rich_card_markdown(item: &WorkerItem, v: &VisitorCard) -> String {
         lines = lines.split_off(lines.len() - TRANSCRIPT_MAX);
     }
     if lines.is_empty() {
-        let note = format!("{head}\n{SEPARATOR}\n{FOOTER}");
-        return note.chars().take(OPENING_MAX).collect();
+        return fit_card(&head, &format!("\n{SEPARATOR}\n{FOOTER}"));
     }
     let capped = total > lines.len();
-    let build = |shown: usize, trimmed: bool| -> String {
-        let mut note = head.clone();
+    // The tail carries the warning (when trimmed), the transcript lines, both separators and the footer; the head
+    // is fitted around it so the operator footer always survives and the card never exceeds OPENING_MAX.
+    let build_tail = |shown: usize, trimmed: bool| -> String {
+        let mut t = String::new();
         if trimmed {
-            note.push_str(&format!(
+            t.push_str(&format!(
                 "\n⚠️ Showing the last {shown} messages — {} earlier ones did not fit.",
                 total - shown
             ));
         }
-        note.push('\n');
-        note.push_str(SEPARATOR);
+        t.push('\n');
+        t.push_str(SEPARATOR);
         for line in &lines[lines.len() - shown..] {
-            note.push('\n');
-            note.push_str(line);
+            t.push('\n');
+            t.push_str(line);
         }
-        note.push('\n');
-        note.push_str(SEPARATOR);
-        note.push('\n');
-        note.push_str(FOOTER);
-        note
+        t.push('\n');
+        t.push_str(SEPARATOR);
+        t.push('\n');
+        t.push_str(FOOTER);
+        t
     };
     let mut shown = lines.len();
-    let mut note = build(shown, capped);
-    while shown > 1 && note.chars().count() > OPENING_MAX {
+    let mut trimmed = capped;
+    loop {
+        let tail = build_tail(shown, trimmed);
+        if shown == 1 || head.chars().count() + tail.chars().count() <= OPENING_MAX {
+            return fit_card(&head, &tail);
+        }
         shown -= 1;
-        note = build(shown, true);
+        trimmed = true;
     }
-    note.chars().take(OPENING_MAX).collect()
+}
+
+/// `s` clipped to at most `max` characters (on a char boundary), ending in "…" when clipped.
+fn clip_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Join `head` and `tail` within [`OPENING_MAX`] characters: the tail (footer and separators) stays intact and the
+/// head is clipped on a char boundary when it alone would push the card over the budget.
+fn fit_card(head: &str, tail: &str) -> String {
+    let room = OPENING_MAX.saturating_sub(tail.chars().count());
+    let mut note = clip_chars(head, room);
+    note.push_str(tail);
+    note
 }
 
 /// The 🔑 identity block (chat-bridge `buildVisitorIdentityBlock`). `None` counts print the fingerprint alone:
@@ -556,7 +585,7 @@ fn identity_block(
                 if n == 1 { "" } else { "s" }
             );
             let topics = match prior_topics {
-                Some(t) if t > 0 => format!(", {t} with a topic here"),
+                Some(t) if t > 0 => format!(", {t} with a topic"),
                 _ => String::new(),
             };
             format!(
@@ -585,18 +614,21 @@ fn reason_text(item: &WorkerItem) -> String {
 }
 
 /// One transcript line with the legacy role prefix: 💬 the visitor, 🤖 the assistant, a person bare; other roles
-/// are skipped. The one-time download link is redacted on every line.
+/// are skipped. The one-time download link is redacted on every line and the line is clipped to
+/// [`TRANSCRIPT_LINE_MAX`] characters so one long message cannot consume the card.
 fn transcript_line(role: &str, text: &str) -> Option<String> {
     let text = redact_token_urls(text.trim());
     if text.is_empty() {
         return None;
     }
-    Some(match role.trim() {
-        "customer" => format!("💬 {text}"),
-        "agent" => format!("🤖 {text}"),
-        "staff" | "human" => text,
+    let prefix = match role.trim() {
+        "customer" => "💬 ",
+        "agent" => "🤖 ",
+        "staff" | "human" => "",
         _ => return None,
-    })
+    };
+    let room = TRANSCRIPT_LINE_MAX.saturating_sub(prefix.chars().count());
+    Some(format!("{prefix}{}", clip_chars(&text, room)))
 }
 
 /// Every URL carrying a `token` query parameter (the one-time book download's shape) is replaced with
@@ -713,6 +745,10 @@ impl ChannelConnector for TelegramWorker {
             let bot = self.bot()?;
             let (chat, forum) =
                 telegram::route_target(thread).ok_or(ChannelError::Invalid("missing_route"))?;
+            if chat != bot.chat_id {
+                // a thread route naming another chat must never post into a chat this binding does not own
+                return Err(ChannelError::Invalid("thread_not_this_binding"));
+            }
             self.send_text(bot, &chat, forum, text).await
         })
     }
@@ -1121,7 +1157,7 @@ mod tests {
         assert_eq!(topic_name(&it), "💬 Visitor 18:22 #v4e9642f6");
         let card = card_markdown(&it);
         let expected_head = "🆕 New chat — Visitor 18:22\n\
-            🔑 #v4e9642f6 · 224 earlier sessions from this network, 4 with a topic here\n\
+            🔑 #v4e9642f6 · 224 earlier sessions from this network, 4 with a topic\n\
             ℹ️ Same network — NOT proof of the same person. An office, a household, or one phone switching 4G↔wifi all look like this. Search #v4e9642f6 in this group for the other threads.\n\
             Reason: customer_asked — Handover from the website chat\n\
             🟢 On the page right now — reply and they will see it live.\n\
@@ -1239,6 +1275,52 @@ mod tests {
         let card = card_markdown(&it);
         assert!(card.ends_with(&format!("{SEPARATOR}\n{FOOTER}")), "{card}");
         assert!(!card.contains("\n💬"), "{card}");
+    }
+
+    #[test]
+    fn rich_card_clips_a_single_long_line_and_keeps_the_footer() {
+        let mut it = rich_item();
+        // a 10,000-char multibyte message (the clip must stay on a char boundary)
+        let long = "é".repeat(10_000);
+        it.excerpt = vec![ExcerptLine {
+            role: "customer".into(),
+            text: long.clone(),
+        }];
+        let card = card_markdown(&it);
+        assert!(
+            card.chars().count() <= OPENING_MAX,
+            "{}",
+            card.chars().count()
+        );
+        assert!(card.ends_with(&format!("{SEPARATOR}\n{FOOTER}")), "{card}");
+        let line = card
+            .lines()
+            .find(|l| l.starts_with("💬 "))
+            .expect("the clipped transcript line is present");
+        assert!(
+            line.chars().count() <= TRANSCRIPT_LINE_MAX,
+            "{}",
+            line.chars().count()
+        );
+        assert!(line.ends_with('…'), "{line}");
+        assert!(
+            !card.contains(long.as_str()),
+            "the full message is not sent"
+        );
+    }
+
+    #[test]
+    fn rich_card_clips_a_huge_head_and_keeps_the_footer() {
+        let mut it = rich_item();
+        it.visitor.as_mut().unwrap().intel = "x".repeat(6_000);
+        let card = card_markdown(&it);
+        assert!(
+            card.chars().count() <= OPENING_MAX,
+            "{}",
+            card.chars().count()
+        );
+        assert!(card.starts_with("🆕 New chat — "), "{card}");
+        assert!(card.ends_with(&format!("{SEPARATOR}\n{FOOTER}")), "{card}");
     }
 
     #[test]
@@ -1390,6 +1472,36 @@ mod tests {
         assert_eq!(
             c.worker_note(&bad, "x").await,
             Err(ChannelError::Invalid("missing_route"))
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_note_refuses_a_thread_in_another_chat() {
+        let (base, calls) = fake_bot().await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(TelegramConfig { api_base: base }, store)
+            .unwrap()
+            .with_binding(&b)
+            .unwrap();
+        let other_chat = "-1009999999999";
+        assert_ne!(other_chat, CHAT);
+        let other = ConversationRef {
+            channel: "telegram".into(),
+            id: format!("{other_chat}:77"),
+            route: BTreeMap::from([
+                ("chat_id".to_string(), other_chat.to_string()),
+                (THREAD_KEY.to_string(), "77".to_string()),
+            ]),
+        };
+        assert_eq!(
+            c.worker_note(&other, "x").await,
+            Err(ChannelError::Invalid("thread_not_this_binding"))
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no Bot API call for another chat"
         );
     }
 
