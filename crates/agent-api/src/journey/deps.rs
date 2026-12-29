@@ -437,7 +437,7 @@ pub async fn procedure_for(
     };
     let cat = catalogue(bases);
     let (cases, contained) = runs;
-    let success_rate = (cases > 0).then(|| contained as f64 / cases as f64);
+    let success_rate = (cases > 0).then_some(contained as f64 / cases as f64);
     let tenant = procedures::published(&mut *c, reg, job, of)
         .await?
         .into_iter()
