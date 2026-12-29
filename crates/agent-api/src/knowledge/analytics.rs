@@ -241,7 +241,7 @@ pub struct KnowledgeAnalytics {
 }
 
 fn rate(n: usize, of: usize) -> Option<f64> {
-    (of > 0).then(|| n as f64 / of as f64)
+    (of > 0).then_some(n as f64 / of as f64)
 }
 
 /// The start of a `days` window ending at `as_of`.
