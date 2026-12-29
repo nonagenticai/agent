@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::bindings::Binding;
-use super::core::{ACCEPT_TIMEOUT, WorkerItem, WorkerTarget};
+use super::core::{ACCEPT_TIMEOUT, StaffCommand, WorkerItem, WorkerTarget};
 use super::telegram::WebhookInfo;
 pub use crate::interaction::model::ConversationRef;
 use crate::interaction::model::Scope;
@@ -172,6 +172,9 @@ pub struct StaffInbound {
     /// The email the activity itself carried (rarely); [`ChannelConnector::staff_email`] resolves it otherwise.
     pub staff_email: Option<String>,
     pub text: String,
+    /// A staff command typed as the whole message text (`/close`, `/auto`, `/block`; issue #303). When present the
+    /// message is a command, never a reply: `text` is empty and nothing is delivered to the customer.
+    pub command: Option<StaffCommand>,
     /// False for a new top-level post in the channel (not a reply under a card): in a worker-bound channel the edge
     /// acks and drops it, so staff chatter never reaches the customer path.
     pub in_thread: bool,
@@ -564,6 +567,16 @@ pub trait ChannelConnector: Send + Sync {
         _text: &'a str,
     ) -> BoxFuture<'a, Result<bool, ChannelError>> {
         Box::pin(async { Err(ChannelError::Unsupported) })
+    }
+
+    /// Worker side: after a staff command closed the worker thread, remove the thread's surface at the provider when
+    /// the provider supports that (Telegram: `deleteForumTopic` for the thread's chat and topic; issue #303). Best
+    /// effort — a failure never undoes the close. The default does nothing.
+    fn close_thread<'a>(
+        &'a self,
+        _thread: &'a ConversationRef,
+    ) -> BoxFuture<'a, Result<(), ChannelError>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Worker side: the staff member's email (agent-api resolves staff by email only). The default is what the

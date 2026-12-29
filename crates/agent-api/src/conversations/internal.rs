@@ -17,7 +17,10 @@
 //! - `POST /api/internal/channel/staff` — a reply in a worker thread (Frappe Helpdesk): the staff
 //!   member takes the conversation (crate::conversations::ownership::take_scoped: 409 `owner_changed` while a
 //!   colleague owns it, 409 `closed` in a closed item's thread), then replies through the one Send path
-//!   (crate::conversations::staff::reply). SW-5: what they do there shows in the workspace, and the reverse.
+//!   (crate::conversations::staff::reply). SW-5: what they do there shows in the workspace, and the reverse. A
+//!   `command` field instead of reply text (issue #303: `/close`, `/auto`, `/block`) runs the same checks and
+//!   acts on the thread's item: `/close` is the worker-thread close path, `/auto` hands the conversation back to
+//!   the agent, `/block` is refused (`unsupported_command` — no visitor ban mechanism exists).
 //! - `POST /api/internal/channel/staff-state` — staff closed the handover in their own tool (a Frappe Helpdesk ticket
 //!   Resolved / Closed, B7 R9): the same Take, then the one Resolve (crate::conversations::ownership::resolve_scoped,
 //!   outcome `resolved`): the item and its case go to resolved, the agent owns the conversation again, the customer
@@ -49,8 +52,8 @@ use crate::auth::TenantStatus;
 use crate::channels::connector::Side;
 use crate::channels::core::{
     BindingsResp, CoreBinding, HistoryMessage, HistoryResp, InboundReq, InboundResp, InternalKey,
-    NoticeDeliveredReq, StaffReq, StaffResp, StaffStateReq, StaffStateResp, StaffStateStatus,
-    StaffStatus, WebhookInfoReport, WebhookStatusReq, WebhookStatusResp,
+    NoticeDeliveredReq, StaffCommand, StaffReq, StaffResp, StaffStateReq, StaffStateResp,
+    StaffStateStatus, StaffStatus, WebhookInfoReport, WebhookStatusReq, WebhookStatusResp,
 };
 use crate::channels::webhook_health;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
@@ -1172,7 +1175,11 @@ async fn staff_message(
         .into_iter()
         .chain(ref_strings(&b.thread)),
     )?;
-    let text = check_text(&b.text)?;
+    // a staff command carries no reply text: its text is never checked or sent as a message
+    let text = match b.command {
+        None => Some(check_text(&b.text)?),
+        Some(_) => None,
+    };
     check_ids(&b.thread, &b.message_id, "staff")?;
     let job_key = checked_binding(
         &st,
@@ -1221,6 +1228,10 @@ async fn staff_message(
         actor: Actor::member(&sub, false),
         sub: sub.clone(),
     };
+    if let Some(command) = b.command {
+        return staff_command(&st, &by, &b, &conversation_id, &item_id, command).await;
+    }
+    let text = text.expect("checked above for a reply");
     // SW-5: the reply is a Take first, as in the workspace (the queue's or the agent's conversation becomes theirs;
     // theirs already changes nothing; 409 `owner_changed` while a colleague owns it, and the edge tells the thread;
     // 409 `closed` in a closed item's thread), then the one Send path
@@ -1250,10 +1261,138 @@ async fn staff_message(
     }))
 }
 
+/// A staff command typed in a worker thread (issue #303): `/close`, `/auto` or `/block`. It runs through the same
+/// checks as a reply (binding, thread, staff email and role) and never becomes a customer message.
+async fn staff_command(
+    st: &AppState,
+    by: &ownership::By,
+    b: &StaffReq,
+    conversation_id: &str,
+    item_id: &str,
+    command: StaffCommand,
+) -> ApiResult<Json<StaffResp>> {
+    let status = match command {
+        StaffCommand::Close => {
+            close_worker_item(st, by, conversation_id, item_id, &b.kind).await?;
+            StaffStatus::Closed
+        }
+        StaffCommand::Auto => {
+            hand_back_worker_item(st, by, conversation_id, item_id).await?;
+            StaffStatus::HandedBack
+        }
+        StaffCommand::Block => {
+            return Err(ApiError::Unprocessable(
+                "unsupported_command",
+                "Blocking a visitor is not available.".into(),
+            ));
+        }
+    };
+    Ok(Json(StaffResp {
+        status,
+        item_id: item_id.to_string(),
+    }))
+}
+
+/// The note `/auto` records on the hand-back (`ownership::hand_back_scoped`).
+pub const HAND_BACK_COMMAND_NOTE: &str = "handed back by staff command";
+
+/// `/auto`: hand the conversation back to the agent from a worker thread. A conversation the agent already owns is
+/// unchanged; otherwise the staff member takes the thread's item (like a reply: 409 `owner_changed` for a colleague's
+/// conversation, 409 `closed` in a closed item's thread), then hands it back with [`HAND_BACK_COMMAND_NOTE`].
+async fn hand_back_worker_item(
+    st: &AppState,
+    by: &ownership::By,
+    conversation_id: &str,
+    item_id: &str,
+) -> ApiResult<()> {
+    let owner = {
+        let mut tx = store::begin_job(&st.db, by.scope.tenant, by.scope.job_id).await?;
+        let cur = ownership::current(&mut tx, conversation_id).await?;
+        tx.commit().await?;
+        cur.owner
+    };
+    if owner == ownership::Owner::Agent {
+        return Ok(());
+    }
+    ownership::take_scoped(st, by, conversation_id, item_id).await?;
+    ownership::hand_back_scoped(st, by, conversation_id, &by.sub, HAND_BACK_COMMAND_NOTE).await?;
+    Ok(())
+}
+
 /// The customer-facing line sent when a worker channel resolves the handover (stored as an `agent` line).
 pub const RESOLVED_TEXT: &str = "Our support team has marked your request as resolved. If anything is still open, just reply here.";
 /// The `author` of [`RESOLVED_TEXT`] in the transcript.
 pub const RESOLVED_AUTHOR: &str = "resolution";
+
+/// The outcome of the worker-thread close (`staff-state` and `/close`): resolved now, or already resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerCloseOutcome {
+    Resolved,
+    Duplicate,
+}
+
+/// The worker-thread close path (B7 R9, `/close`): the staff member takes the conversation
+/// (crate::conversations::ownership::take_scoped: a queued item becomes theirs; 409 `owner_changed` while a colleague
+/// owns it), then Resolves the thread's item with outcome `resolved` (crate::conversations::ownership::resolve_scoped):
+/// the item and its case go to `resolved`, the agent owns the conversation again, CSAT is asked when enabled, and the
+/// customer gets [`RESOLVED_TEXT`] (an `agent` line by [`RESOLVED_AUTHOR`]). An item already resolved is `Duplicate`
+/// (nothing changes, nothing is sent); one returned to the agent is 409 `closed`
+/// (crate::conversations::handover::transition_error).
+async fn close_worker_item(
+    st: &AppState,
+    by: &ownership::By,
+    conversation_id: &str,
+    item_id: &str,
+    channel: &str,
+) -> ApiResult<WorkerCloseOutcome> {
+    let state = {
+        let mut tx = store::begin_job(&st.db, by.scope.tenant, by.scope.job_id).await?;
+        let state = item_state(&mut tx, item_id).await?;
+        tx.commit().await?;
+        state
+    };
+    if state == HoState::Resolved {
+        return Ok(WorkerCloseOutcome::Duplicate);
+    }
+    // a queued item is taken below (the Take); anything else that cannot be resolved is refused here
+    if let Some(code) =
+        handover::transition_error(state, HoState::Resolved).filter(|c| *c != "assign_first")
+    {
+        return Err(ApiError::Conflict(
+            code,
+            format!("{item_id} cannot go from {} to resolved.", state.as_str()),
+        ));
+    }
+    ownership::take_scoped(st, by, conversation_id, item_id).await?;
+    let resolution = ownership::Resolution {
+        outcome: "resolved".into(),
+        closing_message: None,
+        client_msg_id: None,
+        feedback: None,
+        // a worker-channel resolve: the server default (off after a complaint, on otherwise)
+        ask_rating: None,
+    };
+    let worker = ownership::WorkerClose {
+        channel,
+        author: RESOLVED_AUTHOR,
+        customer_text: RESOLVED_TEXT,
+    };
+    match ownership::resolve_scoped(st, by, item_id, &by.sub, resolution, Some(worker)).await {
+        Ok(_) => Ok(WorkerCloseOutcome::Resolved),
+        // resolved from the workspace in between: a repeated close
+        Err(e) if e.code() == "closed" => {
+            let mut tx = store::begin_job(&st.db, by.scope.tenant, by.scope.job_id).await?;
+            let now = item_state(&mut tx, item_id).await?;
+            tx.commit().await?;
+            if now == HoState::Resolved {
+                Ok(WorkerCloseOutcome::Duplicate)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// The enabled member holding `support_agent` or `support_manager` with `email` (case-insensitive): `(sub, display name)`.
 async fn conversation_worker_by_email(
@@ -1363,59 +1502,27 @@ async fn staff_state(
         tx.commit().await?;
         (who.ok_or_else(refused)?.0, state)
     };
-    let duplicate = Json(StaffStateResp {
-        status: StaffStateStatus::Duplicate,
-        item_id: item_id.clone(),
-    });
     if state == HoState::Resolved {
-        return Ok(duplicate);
-    }
-    // a queued item is taken below (the Take); anything else that cannot be resolved is refused here
-    if let Some(code) =
-        handover::transition_error(state, HoState::Resolved).filter(|c| *c != "assign_first")
-    {
-        return Err(ApiError::Conflict(
-            code,
-            format!("{item_id} cannot go from {} to resolved.", state.as_str()),
-        ));
+        return Ok(Json(StaffStateResp {
+            status: StaffStateStatus::Duplicate,
+            item_id,
+        }));
     }
     let by = ownership::By {
         scope,
         actor: Actor::member(&sub, false),
         sub: sub.clone(),
     };
-    ownership::take_scoped(&st, &by, &conversation_id, &item_id).await?;
-    let resolution = ownership::Resolution {
-        outcome: "resolved".into(),
-        closing_message: None,
-        client_msg_id: None,
-        feedback: None,
-        // a worker-channel resolve: the server default (off after a complaint, on otherwise)
-        ask_rating: None,
-    };
-    let worker = ownership::WorkerClose {
-        channel: &b.kind,
-        author: RESOLVED_AUTHOR,
-        customer_text: RESOLVED_TEXT,
-    };
-    match ownership::resolve_scoped(&st, &by, &item_id, &sub, resolution, Some(worker)).await {
-        Ok(_) => {}
-        // resolved from the workspace in between: a repeated close
-        Err(e) if e.code() == "closed" => {
-            let mut tx = store::begin_job(&st.db, by.scope.tenant, by.scope.job_id).await?;
-            let now = item_state(&mut tx, &item_id).await?;
-            tx.commit().await?;
-            if now == HoState::Resolved {
-                return Ok(duplicate);
-            }
-            return Err(e);
-        }
-        Err(e) => return Err(e),
+    match close_worker_item(&st, &by, &conversation_id, &item_id, &b.kind).await? {
+        WorkerCloseOutcome::Resolved => Ok(Json(StaffStateResp {
+            status: StaffStateStatus::Resolved,
+            item_id,
+        })),
+        WorkerCloseOutcome::Duplicate => Ok(Json(StaffStateResp {
+            status: StaffStateStatus::Duplicate,
+            item_id,
+        })),
     }
-    Ok(Json(StaffStateResp {
-        status: StaffStateStatus::Resolved,
-        item_id,
-    }))
 }
 
 /// The state of handover item `item_id` (404 `case_not_found`).

@@ -193,6 +193,29 @@ async fn worker_thread(c: &Ctx) -> Uuid {
     Uuid::parse_str(b["id"].as_str().unwrap()).unwrap()
 }
 
+/// A verified Telegram worker binding, then a conversation that asked for a person (worker thread `thread-HO-1`).
+async fn telegram_worker_thread(c: &Ctx) -> Uuid {
+    let (s, b) = c
+        .call(
+            "POST",
+            "/api/jobs/j1/channel-bindings",
+            "u-int",
+            json!({
+                "kind": "telegram", "side": "worker", "label": "Staff topics",
+                "settings": {"chat_id": -1004368404922_i64,
+                             "staff": {"7619636015": "agent@alpha.example"}},
+                "credential": {"bot_token": CRED, "webhook_secret": WEBHOOK},
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    c.verify_all().await;
+    let (_, r) = c.inbound("wc-1", "m1", "I want a real person").await;
+    assert_eq!(r["item_id"], "HO-1", "{r}");
+    wait_worker_ref(c).await;
+    Uuid::parse_str(b["id"].as_str().unwrap()).unwrap()
+}
+
 /// The worker notify runs off the inbound request (spawned): wait until its thread ref is stored.
 async fn wait_worker_ref(c: &Ctx) {
     for _ in 0..200 {
@@ -249,6 +272,23 @@ fn staff(c: &Ctx, binding: Uuid, email: Option<&str>, thread: &str, msg: &str) -
         "kind": "helpdesk", "thread": {"channel": "helpdesk", "id": thread, "route": {}},
         "staff": {"email": email, "external_id": "U1", "name": "Anna"},
         "message_id": msg, "text": "Hi, this is Anna from support.",
+    })
+}
+
+/// One staff command in a Telegram worker thread (issue #303): no reply text, the typed command instead.
+fn telegram_command(
+    c: &Ctx,
+    binding: Uuid,
+    email: Option<&str>,
+    thread: &str,
+    command: &str,
+    msg: &str,
+) -> Value {
+    json!({
+        "tenant": c.t, "job_id": c.job, "binding_id": binding, "kind": "telegram",
+        "thread": {"channel": "telegram", "id": thread, "route": {}},
+        "staff": {"email": email, "external_id": "7619636015", "name": "Anna"},
+        "message_id": msg, "text": "", "command": command,
     })
 }
 
@@ -510,6 +550,162 @@ async fn a_reply_in_a_closed_items_thread_is_refused() {
         owner_of(&c, &conv_id).await.owner,
         Owner::User("u-agent".into())
     );
+}
+
+/// Issue #303: a Telegram `/close` command in the handover topic resolves the item through the worker-thread close
+/// path and tells the customer; the command text is never a reply.
+#[tokio::test]
+async fn a_telegram_close_command_resolves_the_item_and_tells_the_customer() {
+    let c = conv::setup().await;
+    let w = telegram_worker_thread(&c).await;
+    let conv_id = c.conversation_of("HO-1").await;
+    // not a staff email: refused, nothing changes
+    let (s, b) = c
+        .internal(
+            STAFF_DOOR,
+            telegram_command(
+                &c,
+                w,
+                Some("obs@alpha.example"),
+                "thread-HO-1",
+                "close",
+                "s0",
+            ),
+        )
+        .await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "not_staff"));
+    let before = c.edge.delivered().len();
+    let (s, b) = c
+        .internal(
+            STAFF_DOOR,
+            telegram_command(
+                &c,
+                w,
+                Some("agent@alpha.example"),
+                "thread-HO-1",
+                "close",
+                "s1",
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, json!({"status": "closed", "item_id": "HO-1"}));
+    assert_eq!(c.item("HO-1").await["state"], "resolved");
+    assert_eq!(owner_of(&c, &conv_id).await.owner, Owner::Agent);
+    let sent = c.edge.delivered();
+    let texts: Vec<String> = sent[before..]
+        .iter()
+        .filter_map(|d| d["message"]["text"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == agent_api::conversations::internal::RESOLVED_TEXT),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t.contains("/close")), "{texts:?}");
+    // the command never became a staff reply row
+    assert_eq!(
+        c.texts(&format!(
+            "SELECT count(*)::text FROM conversation_message WHERE conversation_id = '{conv_id}' AND role = 'staff'"
+        ))
+        .await,
+        ["0"]
+    );
+}
+
+/// Issue #303: a Telegram `/auto` command in the handover topic hands the conversation back to the agent.
+#[tokio::test]
+async fn a_telegram_auto_command_hands_the_conversation_back() {
+    let c = conv::setup().await;
+    let w = telegram_worker_thread(&c).await;
+    let conv_id = c.conversation_of("HO-1").await;
+    let (s, b) = c
+        .internal(
+            STAFF_DOOR,
+            telegram_command(
+                &c,
+                w,
+                Some("agent@alpha.example"),
+                "thread-HO-1",
+                "auto",
+                "s1",
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, json!({"status": "handed_back", "item_id": "HO-1"}));
+    assert_eq!(c.item("HO-1").await["state"], "returned_to_agent");
+    assert_eq!(owner_of(&c, &conv_id).await.owner, Owner::Agent);
+    let line = c
+        .texts(&format!(
+            "SELECT text FROM conversation_message WHERE conversation_id = '{conv_id}' \
+               AND role = 'system' AND author = 'hand_back'"
+        ))
+        .await;
+    assert_eq!(line.len(), 1, "{line:?}");
+    assert!(
+        line[0].ends_with("handed back by staff command"),
+        "{line:?}"
+    );
+    assert!(
+        c.edge.delivered().is_empty(),
+        "nothing sent to the customer"
+    );
+    // already agent-owned: a repeated /auto changes nothing and still answers handed_back
+    let (s, b) = c
+        .internal(
+            STAFF_DOOR,
+            telegram_command(
+                &c,
+                w,
+                Some("agent@alpha.example"),
+                "thread-HO-1",
+                "auto",
+                "s2",
+            ),
+        )
+        .await;
+    assert_eq!(
+        (s, b["status"].as_str()),
+        (StatusCode::OK, Some("handed_back")),
+        "{b}"
+    );
+    assert_eq!(
+        c.texts(&format!(
+            "SELECT count(*)::text FROM conversation_message WHERE conversation_id = '{conv_id}' \
+               AND role = 'system' AND author = 'hand_back'"
+        ))
+        .await,
+        ["1"]
+    );
+}
+
+/// Issue #303: `/block` has no backing ban mechanism and is refused; the item stays queued and nothing is sent.
+#[tokio::test]
+async fn a_telegram_block_command_is_refused_without_banning() {
+    let c = conv::setup().await;
+    let w = telegram_worker_thread(&c).await;
+    let (s, b) = c
+        .internal(
+            STAFF_DOOR,
+            telegram_command(
+                &c,
+                w,
+                Some("agent@alpha.example"),
+                "thread-HO-1",
+                "block",
+                "s1",
+            ),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_command"),
+        "{b}"
+    );
+    assert_eq!(c.item("HO-1").await["state"], "queued");
+    assert!(c.edge.delivered().is_empty());
 }
 
 /// The T2 race: a customer's "talk to a person" and a Take of the agent-owned conversation at once. Both queue under
