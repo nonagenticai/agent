@@ -458,6 +458,38 @@ pub const QUESTION_FORMS: &[(&str, &str)] = &[
     ("how can i contact them", "how can i contact {site}"),
     ("how do i reach them", "how do i reach {site}"),
     ("how can i reach them", "how can i reach {site}"),
+    (
+        "what is the platform architecture",
+        "what is the {site} architecture",
+    ),
+    (
+        "what are the features of the platform",
+        "what are the features of {site}",
+    ),
+    (
+        "what channels does the platform support",
+        "what channels does {site} support",
+    ),
+    ("what does the platform do", "what does {site} do"),
+    ("what can the platform do", "what can {site} do"),
+    ("how does the platform work", "how does {site} work"),
+    ("what is the platform", "what is {site}"),
+    ("tell me about the platform", "tell me about {site}"),
+    (
+        "how does knowledge search work",
+        "how does {site} knowledge search work",
+    ),
+    ("what is the api", "what is the {site} api"),
+    (
+        "what ticketing systems do you",
+        "what ticketing systems do {site}",
+    ),
+    ("what integrations do you", "what integrations do {site}"),
+    ("what channels do you", "what channels do {site}"),
+    ("what languages do you", "what languages do {site}"),
+    ("what systems do you", "what systems do {site}"),
+    ("how do i contact you", "how do i contact {site}"),
+    ("how can i contact you", "how can i contact {site}"),
 ];
 
 /// The pronouns that address the site (and not a task), replaced by the site name once a trigger matched. Longer
@@ -911,6 +943,18 @@ mod tests {
             ("Is it right for my team?", "is {n} right for my team?"),
             ("Is it right for me?", "is {n} right for me?"),
             ("How do I contact them?", "how do i contact {n}?"),
+            ("Tell me about the platform", "tell me about {n}"),
+            (
+                "What is the platform architecture?",
+                "what is the {n} architecture?",
+            ),
+            ("How does the platform work?", "how does {n} work?"),
+            (
+                "What ticketing systems do you integrate with?",
+                "what ticketing systems do {n} integrate with?",
+            ),
+            ("What is the API?", "what is the {n} api?"),
+            ("How do I contact you?", "how do i contact {n}?"),
         ] {
             let want = want.replace("{n}", &name);
             assert_eq!(
