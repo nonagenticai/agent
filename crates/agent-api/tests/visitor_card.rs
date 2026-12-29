@@ -118,7 +118,7 @@ async fn prior_topics_counts_only_earlier_telegram_worker_refs_from_the_same_net
 
     let mut conn = c.e.owner.acquire().await.unwrap();
     let facts = visitor_card::session_facts(
-        &mut *conn,
+        &mut conn,
         &conv_c,
         &item_c,
         Some("Femke"),
