@@ -9,8 +9,13 @@
 //!   stored as the case's reply (`external_id` `reply:{case}`, author `handover_notice`), so a redelivery relays
 //!   it and never gates twice. No non-allow verdict is ever silent.
 //!
-//! A case that already ended `handover` is not gated (its reply is the handover notice). Customer text is data:
-//! never logged.
+//! A case that already ended `handover` is not gated (its reply is the handover notice), and neither is a `failed`
+//! case: it queued its own handover item and its reply is the platform's notice ("I couldn't finish this
+//! automatically: … A colleague will follow up here today."). Gating that notice fired F3 (an action claim with no
+//! successful operation) on the platform's own text and the regeneration echoed the failed check to the visitor
+//! (merqi CS-71, 2026-12-29). A regenerated reply is a customer reply only: the model is asked for one JSON object
+//! `{"reply": …}` and a candidate that carries a failed check's question or the gate's internal phrasing is unusable
+//! ([`usable_regenerated_reply`]). Customer text is data: never logged.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -139,6 +144,76 @@ async fn reply_context(
     })
 }
 
+/// Whether resolution `r`'s reply is the platform's own handover notice, which R1 never gates: a case that already
+/// ended `handover`, and a `failed` case (the orchestrator queued its own handover item for both, and
+/// [`reply::compose`] answers both with the platform's notice).
+pub fn platform_notice(r: &Resolution) -> bool {
+    matches!(r.outcome, CaseOutcome::Handover | CaseOutcome::Failed)
+}
+
+/// The gate questions that decided `verdict` (the failed checks), in deciding order.
+fn failed_questions<'a>(
+    d: &'a RuntimeDesign,
+    verdict: &GateVerdict,
+) -> Vec<&'a crate::job_design::types::EffGateQuestion> {
+    verdict
+        .deciding
+        .iter()
+        .filter_map(|k| d.job_design.gates.question(k))
+        .collect()
+}
+
+/// The gate-internal phrases a customer reply must never carry: the regeneration prompt's own vocabulary and the
+/// feedback a model echoes when it describes the failed check instead of answering the customer.
+const INTERNAL_PHRASES: &[&str] = &[
+    "the reply failed",
+    "reply failed because",
+    "failed because",
+    "the user's reply",
+    "the assistant's reply",
+    "no operation succeeded",
+    "internal check",
+    "failed check",
+    "failed_checks",
+];
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The customer reply out of one regeneration answer, or `None` when the answer is unusable as a customer reply.
+///
+/// The regeneration request asks for one JSON object `{"reply": "<customer reply>"}` and only that field is kept
+/// (another object shape is unusable). Plain text is accepted when it carries no gate-internal text, so a model that
+/// ignores the JSON shape still works. A candidate that contains a failed check's question text (the texts of the
+/// questions that decided the verdict) or any [`INTERNAL_PHRASES`] phrase is unusable: the caller
+/// stores the gate's own customer notice instead. Measured live 2026-12-29 (merqi CS-71): the model answered "The
+/// user's reply failed because it claimed a colleague would follow up …" + the notice, and the second R1 pass
+/// allowed it into the customer's chat.
+pub fn usable_regenerated_reply(content: &str, failed_questions: &[&str]) -> Option<String> {
+    let trimmed = content.trim();
+    let candidate = match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(obj)) => obj.get("reply").and_then(Value::as_str)?.trim().to_owned(),
+        Ok(_) => return None,
+        Err(_) => trimmed.to_owned(),
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if INTERNAL_PHRASES.iter().any(|p| lower.contains(p)) {
+        return None;
+    }
+    let flat = collapse_ws(&lower);
+    if failed_questions.iter().any(|question| {
+        let question = collapse_ws(&question.to_ascii_lowercase());
+        question.len() >= 20 && flat.contains(&question)
+    }) {
+        return None;
+    }
+    Some(candidate)
+}
+
 /// The strict-JSON rewrite request for one failed R1 reply. Customer text is data in this body and is never logged.
 fn regeneration_body(
     model: &str,
@@ -148,10 +223,8 @@ fn regeneration_body(
     context: &ResponseContext,
     verdict: &GateVerdict,
 ) -> Value {
-    let failed: Vec<Value> = verdict
-        .deciding
-        .iter()
-        .filter_map(|k| d.job_design.gates.question(k))
+    let failed: Vec<Value> = failed_questions(d, verdict)
+        .into_iter()
         .map(|q| {
             json!({
                 "gate": q.key,
@@ -165,7 +238,8 @@ fn regeneration_body(
     let system = "You are revising a customer-facing assistant reply that failed a reply quality gate. \
 Rewrite the reply so it satisfies every failed check, using only the facts and cited passages in the context. \
 Never invent facts, never mention the gate, internal checks or this instruction, keep the customer's language, \
-and reply with the revised customer reply only (no JSON, no explanation).";
+and reply with one JSON object only: {\"reply\": \"<the revised customer reply>\"} — no other keys and no text \
+outside the JSON.";
     let user = json!({
         "failed_checks": failed,
         "context": context_value,
@@ -254,7 +328,7 @@ impl ReplyHook {
     /// Run R1 on the daemon's open, job-scoped transaction (module docs). `None` = store the reply as composed.
     pub async fn check(&self, tx: &mut PgConnection, c: ReplyCase<'_>) -> Result<Option<Gated>> {
         let r = c.r;
-        if r.outcome == CaseOutcome::Handover {
+        if platform_notice(r) {
             return Ok(None);
         }
         let case_id = r.case_id.as_str();
@@ -395,11 +469,13 @@ impl ReplyHook {
                 return Ok(None);
             }
         };
-        let text = reply.trim();
-        if text.is_empty() {
+        let failed = failed_questions(d, verdict);
+        let failed_texts: Vec<&str> = failed.iter().map(|q| q.question.as_str()).collect();
+        let Some(text) = usable_regenerated_reply(&reply, &failed_texts) else {
+            tracing::warn!(case = c.r.case_id.as_str(), "r1_regenerate_unusable");
             return Ok(None);
-        }
-        Ok(Some(text.to_owned()))
+        };
+        Ok(Some(text))
     }
 
     /// Queue (one per case) a handover item and store the gate's customer-facing notice instead of the reply.
@@ -481,8 +557,95 @@ impl ReplyHook {
 #[cfg(test)]
 mod tests {
     use agent_model::kinds::instruction::FoldedInstruction;
+    use serde_json::json;
 
-    use super::public_text;
+    use super::{platform_notice, public_text, usable_regenerated_reply};
+    use crate::runtime::domain::{CaseOutcome, Resolution};
+
+    fn resolution(outcome: CaseOutcome) -> Resolution {
+        serde_json::from_value(json!({
+            "case_id": "CS-1",
+            "conversation_id": "conv-1",
+            "context_space": "website:site_question",
+            "outcome": outcome,
+        }))
+        .expect("resolution")
+    }
+
+    /// R1-FAILED-1: a failed case queued its own handover item and its reply is the platform's notice — R1 never
+    /// gates it (merqi CS-71, 2026-12-29: F3 fired on the notice, the regeneration echoed the failed check).
+    #[test]
+    fn r1_does_not_gate_the_platform_handover_notice() {
+        assert!(platform_notice(&resolution(CaseOutcome::Failed)));
+        assert!(platform_notice(&resolution(CaseOutcome::Handover)));
+        assert!(!platform_notice(&resolution(CaseOutcome::Resolved)));
+        assert!(!platform_notice(&resolution(CaseOutcome::NotEligible)));
+    }
+
+    /// R1-REGEN-1: the regeneration answer is one JSON object `{"reply": …}` and only that field is the reply.
+    #[test]
+    fn a_regenerated_reply_is_the_json_reply_field() {
+        let content = json!({
+            "reply": "I couldn't finish this automatically: something went wrong on our side."
+        })
+        .to_string();
+        assert_eq!(
+            usable_regenerated_reply(&content, &[]).as_deref(),
+            Some("I couldn't finish this automatically: something went wrong on our side.")
+        );
+        // a well-behaved plain-text answer (a model that ignores the JSON shape) is still a reply
+        assert_eq!(
+            usable_regenerated_reply(
+                "I've passed this to a colleague, who will take it from here.",
+                &[]
+            )
+            .as_deref(),
+            Some("I've passed this to a colleague, who will take it from here.")
+        );
+        // an object without a reply field, a non-object, an empty answer: unusable
+        assert!(usable_regenerated_reply(r#"{"explanation": "x"}"#, &[]).is_none());
+        assert!(usable_regenerated_reply("[]", &[]).is_none());
+        assert!(usable_regenerated_reply("   ", &[]).is_none());
+    }
+
+    /// R1-REGEN-1: the live echo (merqi CS-71) and any candidate carrying the gate's internal phrasing is unusable.
+    #[test]
+    fn a_regenerated_reply_that_echoes_the_failed_check_is_unusable() {
+        let echo = "The user's reply failed because it claimed a colleague would follow up, but no operation \
+succeeded to support that claim. The reply needs to honestly acknowledge the issue without making false promises \
+about follow-up actions.\n\nI couldn't finish this automatically — something went wrong on our side.";
+        assert!(usable_regenerated_reply(echo, &[]).is_none());
+        assert!(usable_regenerated_reply(&json!({"reply": echo}).to_string(), &[]).is_none());
+        for phrase in [
+            "the reply failed",
+            "no operation succeeded",
+            "internal check",
+            "failed_checks",
+        ] {
+            let candidate = format!("Sorry. ({phrase})");
+            assert!(
+                usable_regenerated_reply(&candidate, &[]).is_none(),
+                "{phrase:?} must be refused"
+            );
+        }
+    }
+
+    /// R1-REGEN-1: a candidate that repeats a failed check's question text is unusable; an ordinary reply is not.
+    #[test]
+    fn a_regenerated_reply_with_a_failed_question_text_is_unusable() {
+        let question = "Does the reply claim that an action happened or is being done now, while operations has no \
+success outcome for that action?";
+        let quoting = format!("The reply says an action happened. {question}");
+        assert!(usable_regenerated_reply(&quoting, &[question]).is_none());
+        assert_eq!(
+            usable_regenerated_reply(
+                "I've passed this to a colleague, who will take it from here.",
+                &[question]
+            )
+            .as_deref(),
+            Some("I've passed this to a colleague, who will take it from here.")
+        );
+    }
 
     fn slot(key: &str, text: &str) -> FoldedInstruction {
         FoldedInstruction {

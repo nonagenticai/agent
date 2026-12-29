@@ -208,6 +208,30 @@ async fn probe_once(
     (pick(&scored, MIN_HIT_SCORE), errored)
 }
 
+/// Run `probe` bounded by `budget`: its chosen space, or `None` when it chose none or the budget ran out. A probe
+/// that overruns is logged at warn with the budget and the elapsed time — a cancelled probe is not evidence the
+/// question is unanswerable, and at debug it was invisible (live 2026-12-29: a saturated reranker turned a
+/// knowledge question into the qualifier menu with no log line).
+async fn bounded_probe<F>(tenant: Uuid, job: &str, budget: Duration, probe: F) -> Option<String>
+where
+    F: std::future::Future<Output = Option<String>>,
+{
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(budget, probe).await {
+        Ok(space) => space,
+        Err(_) => {
+            tracing::warn!(
+                tenant = %tenant,
+                job,
+                budget_ms = budget.as_millis() as u64,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "knowledge_triage_over_budget"
+            );
+            None
+        }
+    }
+}
+
 /// The space the turn should be answered from, if any: the highest-scoring knowledge space whose scope answers
 /// `text` at [`MIN_HIT_SCORE`], or `None` (today's path). Never fails a turn.
 pub async fn answerable_space(
@@ -242,22 +266,14 @@ pub async fn answerable_space(
         }
         first
     };
-    match tokio::time::timeout(PROBE_BUDGET, probe).await {
-        Ok(Some(space)) => {
-            tracing::info!(
-                tenant = %tenant,
-                job = %job.key,
-                space = %space,
-                "turn_knowledge_triage"
-            );
-            Some(space)
-        }
-        Ok(None) => None,
-        Err(_) => {
-            tracing::debug!(tenant = %tenant, job = %job.key, "knowledge_triage_over_budget");
-            None
-        }
-    }
+    let space = bounded_probe(tenant, &job.key, PROBE_BUDGET, probe).await?;
+    tracing::info!(
+        tenant = %tenant,
+        job = %job.key,
+        space = %space,
+        "turn_knowledge_triage"
+    );
+    Some(space)
 }
 
 #[cfg(test)]
@@ -396,5 +412,69 @@ mod tests {
             pick(&scored(&[("a", Some(MIN_HIT_SCORE))]), MIN_HIT_SCORE),
             Some("a".into())
         );
+    }
+
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Default for Captured {
+        fn default() -> Self {
+            Self(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
+        }
+    }
+
+    impl Clone for Captured {
+        fn clone(&self) -> Self {
+            Self(std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// KNOW-TRIAGE-1: a probe that overruns its budget is logged at warn with the budget and the elapsed time and
+    /// returns `None` (the qualifier path), never an error.
+    #[tokio::test]
+    async fn a_probe_that_overruns_its_budget_is_logged_at_warn_and_returns_none() {
+        let buf = Captured::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || w.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(sub);
+        let pending = std::future::pending::<Option<String>>();
+        let out = bounded_probe(
+            Uuid::nil(),
+            "website_chat",
+            Duration::from_millis(1),
+            pending,
+        )
+        .await;
+        assert!(out.is_none());
+        let lines = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(lines.contains("knowledge_triage_over_budget"), "{lines}");
+        assert!(lines.contains("\"budget_ms\":1"), "{lines}");
+        assert!(lines.contains("\"elapsed_ms\":"), "{lines}");
+    }
+
+    /// A probe that answers within its budget is returned as chosen and logs nothing.
+    #[tokio::test]
+    async fn a_probe_within_its_budget_returns_its_space() {
+        let out = bounded_probe(
+            Uuid::nil(),
+            "website_chat",
+            Duration::from_secs(5),
+            std::future::ready(Some("website:site_question".to_owned())),
+        )
+        .await;
+        assert_eq!(out.as_deref(), Some("website:site_question"));
     }
 }
