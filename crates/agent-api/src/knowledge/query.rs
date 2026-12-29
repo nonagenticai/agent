@@ -632,9 +632,9 @@ pub fn expansion(text: &str, site: &SiteName) -> Option<String> {
         let f = fold(p);
         !f.is_empty() && lower.contains(f.as_str())
     };
-    let triggered = SITE_PHRASES.iter().any(|p| has(*p))
-        || QUESTION_TRIGGERS.iter().any(|p| has(*p))
-        || QUESTION_FORMS.iter().any(|(p, _)| has(*p));
+    let triggered = SITE_PHRASES.iter().any(|p| has(p))
+        || QUESTION_TRIGGERS.iter().any(|p| has(p))
+        || QUESTION_FORMS.iter().any(|(p, _)| has(p));
     if !triggered {
         return None;
     }
