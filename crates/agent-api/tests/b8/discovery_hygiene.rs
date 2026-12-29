@@ -622,3 +622,83 @@ async fn contract_job_retry_succeeds_on_attempt_two() {
     assert_eq!(attempts, 2);
     assert_eq!(sleeps, [5]);
 }
+
+/// [`common::design_contract::cut_poll_step`]: a saturation 503 then a 200 is retried once and succeeds; a
+/// non-saturation poll resets the consecutive refusal count; 7 consecutive refusals panic naming saturation;
+/// any other status fails at once with no retry.
+#[test]
+fn cut_poll_step_retries_saturation_resets_and_bounds_consecutive_refusals() {
+    use common::design_contract::{CutPoll, cut_poll_step};
+    let state = |s: &str| json!({"state": s});
+    let mut refusals = 0u32;
+    // saturation 503 → retry with the 0.5 s backoff
+    assert!(matches!(
+        cut_poll_step(
+            "c1",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &saturation_body(),
+            &mut refusals
+        ),
+        CutPoll::Retry {
+            refusals: 1,
+            backoff_ms: 500
+        }
+    ));
+    assert_eq!(refusals, 1);
+    // the next 200 succeeded completes it and resets the consecutive count
+    match cut_poll_step("c1", StatusCode::OK, &state("succeeded"), &mut refusals) {
+        CutPoll::Done(b) => assert_eq!(b, state("succeeded")),
+        _ => panic!("expected Done after a saturation retry"),
+    }
+    assert_eq!(
+        refusals, 0,
+        "a non-saturation response resets the consecutive count"
+    );
+    // a normal poll (still running) resets the count before the 25 ms wait
+    refusals = 3;
+    assert!(matches!(
+        cut_poll_step("c1", StatusCode::OK, &state("queued"), &mut refusals),
+        CutPoll::Continue
+    ));
+    assert_eq!(refusals, 0);
+    // 6 consecutive refusals are waited out with 0.5 s..3 s backoff; the 7th panics naming saturation
+    refusals = 0;
+    for n in 1..=6u32 {
+        match cut_poll_step(
+            "c1",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &saturation_body(),
+            &mut refusals,
+        ) {
+            CutPoll::Retry {
+                refusals: got,
+                backoff_ms,
+            } => {
+                assert_eq!(got, n);
+                assert_eq!(backoff_ms, 500 * u64::from(n));
+            }
+            _ => panic!("expected Retry on consecutive refusal {n}"),
+        }
+    }
+    match cut_poll_step(
+        "c1",
+        StatusCode::SERVICE_UNAVAILABLE,
+        &saturation_body(),
+        &mut refusals,
+    ) {
+        CutPoll::Panic(msg) => assert!(msg.contains("saturation"), "{msg}"),
+        _ => panic!("expected Panic on the 7th consecutive refusal"),
+    }
+    // any other status fails immediately and resets the counter
+    refusals = 2;
+    match cut_poll_step(
+        "c1",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &json!({"error": "boom"}),
+        &mut refusals,
+    ) {
+        CutPoll::Panic(msg) => assert!(msg.contains("500"), "{msg}"),
+        _ => panic!("expected Panic on a 500"),
+    }
+    assert_eq!(refusals, 0);
+}
