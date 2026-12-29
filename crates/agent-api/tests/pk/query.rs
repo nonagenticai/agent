@@ -805,6 +805,71 @@ async fn a_question_that_grounds_is_never_rewritten() {
 }
 
 #[tokio::test]
+async fn a_weak_hit_above_the_floor_is_retried_and_the_stronger_expansion_is_kept() {
+    let w = world().await;
+    w.tenant_leaf("faq").await;
+    w.kind("faq.x", Some("faq"), &[]).await;
+    // the asked text finds only a weak hit above the floor (measured 0.427 on nonagentic.ai "What do you offer?",
+    // where the answer model left it uncited on 1 of 3 runs); the name-substituted query grounds confidently
+    // (measured 0.756) and replaces it
+    lock(&w.fake.rag).hits = vec![hit_at(0.427)];
+    lock(&w.fake.rag).hits_by_query = vec![(
+        "What does Acme (example.test) offer?".to_string(),
+        vec![hit_at(0.756)],
+    )];
+    let design = site_design(&w);
+    let (answer, used) = agent_api::knowledge::query::search_for_question(
+        &w.e.state,
+        w.tenant,
+        &w.job,
+        &design,
+        STAGE,
+        "faq.x",
+        "What does this site offer?",
+        Some(3),
+    )
+    .await
+    .expect("search");
+    assert_eq!(used, "What does Acme (example.test) offer?");
+    assert_eq!(answer.resp.results.len(), 1);
+    let qs = w.queries();
+    assert_eq!(qs.len(), 2, "the weak asked query and the one retry");
+    assert_eq!(qs[0].body["query"], "What does this site offer?");
+    assert_eq!(qs[1].body["query"], "What does Acme (example.test) offer?");
+}
+
+#[tokio::test]
+async fn a_weak_hit_keeps_the_asked_query_when_the_expansion_is_not_better() {
+    let w = world().await;
+    w.tenant_leaf("faq").await;
+    w.kind("faq.x", Some("faq"), &[]).await;
+    lock(&w.fake.rag).hits = vec![hit_at(0.427)];
+    lock(&w.fake.rag).hits_by_query = vec![(
+        "What does Acme (example.test) offer?".to_string(),
+        vec![hit_at(0.40)],
+    )];
+    let design = site_design(&w);
+    let (_answer, used) = agent_api::knowledge::query::search_for_question(
+        &w.e.state,
+        w.tenant,
+        &w.job,
+        &design,
+        STAGE,
+        "faq.x",
+        "What does this site offer?",
+        Some(3),
+    )
+    .await
+    .expect("search");
+    assert_eq!(used, "What does this site offer?");
+    assert_eq!(
+        w.queries().len(),
+        2,
+        "the weak asked query and the one retry"
+    );
+}
+
+#[tokio::test]
 async fn a_question_with_no_site_reference_is_not_retried() {
     let w = world().await;
     w.tenant_leaf("faq").await;

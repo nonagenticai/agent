@@ -57,6 +57,41 @@ rows are excluded), active jobs only. Ordered by `tenant, job, gate`.
 
 `handover_24h` is not a column: it is `fired_handover` rows of the last 24 h, computed in the SQL.
 
+## Live judge re-measure (`scripts/audit/measure-gate-judge.py`)
+
+The acceptance suites under `crates/agent-api/tests/fixtures/` are recorded verdicts replayed by a fake judge in
+CI; a model change, a prompt edit or a question-row edit after deploy is never measured there. `measure-gate-judge.py`
+re-measures the live `gate_judge` model on the same cases with the same prompt, schema, questions map and state
+the runtime builds, and reports per gate: benign cases that fired, positive cases that missed, and mismatches
+against the recorded `judge` answers.
+
+Each fixture carries the measured contract — `system_prompt`, `prompt_sha256`, `schema`, `questions` (the judge's
+questions map in canonical key order), `judge_keys` — and for R1 the per-job `public_texts`. The script refuses to
+measure a suite whose `system_prompt` does not hash to its recorded `prompt_sha256` (a prompt or question edit
+without a re-measure) and whose schema/questions do not carry exactly its `judge_keys`. The Rust acceptance tests
+assert the same contract (builder prompt byte-equal to `system_prompt`, schema equal, `prompt_sha256` equal).
+
+```sh
+# the estate inference-router token from the agent secrets (never printed), local-llm is the gate_judge model
+TOKEN=$(git -C ../gitops-production show origin/main:clusters/strato/services/agent/secrets.sops.yaml \
+  | sops --decrypt --input-type yaml --output-type json /dev/stdin \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['stringData']['INTERACTION_LLM_TOKEN'])")
+GATE_JUDGE_URL=https://api.nonagentic.ai/inference-router/api/chat/completions \
+GATE_JUDGE_TOKEN="$TOKEN" scripts/audit/measure-gate-judge.py --suite all --out /tmp/gate-judge-measure.json
+
+# one suite, or a few cases
+scripts/audit/measure-gate-judge.py --suite it1 --only platform_failed_notice
+```
+
+- `--suite p1|gfrustr|it1|r1|all` (default all); `--fixtures DIR`; `--model` (default `local-llm`);
+  `--concurrency` (default 2); `--only NAME` (repeatable); `--limit N`; `--out FILE`.
+- Exit 0 when every case answered and every recorded judge answer matched; 1 on any error or mismatch.
+- Read-only: sends only the fixture's recorded text (synthetic/measured) to the judge model; writes no DB row and
+  calls no agent API.
+
+Run it after a `gate_judge` model change, a prompt/question edit, a deploy of the judge path, and before enabling
+a model-judged gate; a benign fire or positive miss is a measurement finding, not a pass.
+
 ## CALGUARD-4 — after the #270 P1 judge rollout
 
 CALGUARD-4 is a rollout record, not code: once the #270 P1 safety-gate judge is live on the 9 active jobs and

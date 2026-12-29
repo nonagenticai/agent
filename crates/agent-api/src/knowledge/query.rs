@@ -11,9 +11,17 @@
 //! The job's own public name is in its folded `identity` instruction ("You are the assistant on nonagentic.ai, the
 //! personal site of George Dekker — ..." / "You are the assistant on merqi.nl, the public website of Merqi — ..."):
 //! the host after "the assistant on" and the brand after "site of". When the asked question finds no permitted hit
-//! at or above the floor, [`search_for_question`] retries the one kind search with the deictic phrase replaced by
-//! that name (`<Brand> (<host>)` when a brand is named, else the host) and keeps the retry only when it is grounded.
-//! A question that already grounds is never rewritten, and a question with no site reference is never expanded.
+//! at or above the floor — or only a weak one below [`CONFIDENT_HIT_SCORE`] — [`search_for_question`] retries the
+//! one kind search with the deictic phrase replaced by that name (`<Brand> (<host>)` when a brand is named, else
+//! the host) and keeps the retry only when it is grounded and scores higher.
+//! A question that already grounds confidently is never rewritten, and a question with no site reference is never
+//! expanded.
+//!
+//! Measured live 2026-12-29 (deployed 6704011f): "What do you offer?" on nonagentic.ai found a 0.427 hit against
+//! the asked text — above [`MIN_HIT_SCORE`] 0.35, so the retry never ran — and the answer model left it uncited on
+//! 1 of 3 runs (`answer_grounding` `dont_know`, `success_criteria_unmet`, handover); the expanded text "What do
+//! George Dekker (nonagentic.ai) offer?" scored 0.756 and grounded on every run. The expanded queries measured
+//! 0.73–0.94 on the three public sites.
 
 use crate::design::JobRef;
 use crate::knowledge::ground::{self, MIN_HIT_SCORE};
@@ -23,6 +31,13 @@ use crate::runtime::design::RuntimeDesign;
 use crate::state::AppState;
 use crate::strata::rag::QueryReq;
 use uuid::Uuid;
+
+/// A hit at or above this score is a confident match: a site-deictic question that already finds one is not
+/// rewritten. Between [`MIN_HIT_SCORE`] (0.35, the floor) and this score the asked text found only a weak passage:
+/// the answer model may leave it uncited (measured 0.427 on nonagentic.ai, uncited on 1 of 3 runs, handover) while
+/// the site-name expansion scores 0.73–0.94 and grounds every time. 0.6 sits between the weak 0.427 and the lowest
+/// confident expansion measured (0.728).
+pub const CONFIDENT_HIT_SCORE: f32 = 0.6;
 
 /// The job's public site name, read from its folded `identity` instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,9 +205,10 @@ pub fn best_grounded_score(answer: &LeafSetAnswer) -> Option<f32> {
 }
 
 /// One kind search for a visitor question: the asked text; when it has no permitted hit at or above
-/// [`MIN_HIT_SCORE`] and the question refers to the site itself, one retry with the site's public name substituted
-/// ([`expansion`]), kept only when it is grounded (or scores higher). Returns the answer and the query that
-/// produced it. A failed retry is logged and never fails the turn: the first answer stands.
+/// [`MIN_HIT_SCORE`] — or only a weak one below [`CONFIDENT_HIT_SCORE`] — and the question refers to the site
+/// itself, one retry with the site's public name substituted ([`expansion`]), kept only when it is grounded and
+/// scores higher. Returns the answer and the query that produced it. A failed retry is logged and never fails the
+/// turn: the first answer stands.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_for_question(
     st: &AppState,
@@ -210,7 +226,7 @@ pub async fn search_for_question(
         ..QueryReq::default()
     };
     let first = kinds::search(st, tenant, job, stage, kind, &design.of, &asked).await?;
-    if best_grounded_score(&first).is_some() {
+    if best_grounded_score(&first).is_some_and(|s| s >= CONFIDENT_HIT_SCORE) {
         return Ok((first, text.to_owned()));
     }
     let Some(expanded) = site_name(design).and_then(|site| expansion(text, &site)) else {

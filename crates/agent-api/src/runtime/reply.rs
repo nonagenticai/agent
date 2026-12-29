@@ -839,6 +839,27 @@ fn redirected(f: &Map<String, Value>) -> String {
     }
 }
 
+/// Whether `r`'s composed reply is the platform's own template rather than a model answer.
+///
+/// R1 gates model-authored replies only (`crate::runtime::reply_gate`): every outcome other than a `resolved` case
+/// carrying a model answer is a deterministic platform template — the failed / handover / not-eligible / identity /
+/// confirmation / offboarded notices (and their out-of-hours variants), the status and order templates, and
+/// [`FAQ_FALLBACK`] when the knowledge step cited no grounded answer. A `resolved` case with a grounded `facts.faq`
+/// answer (`faq_answer`) or a final `facts.assistant` answer (`assistant_answer`) is a model answer and IS
+/// gated. Live 2026-12-29 (merqi CS-71): R1's F3 fired on the platform's own failed-case notice ("A colleague will
+/// follow up here today.") and the regeneration echoed the failed check to the visitor; the same notice passed on
+/// another site 15 minutes earlier — the judge is flaky on the platform's own template, so it must never see one.
+pub fn is_platform_template(r: &Resolution) -> bool {
+    let f = &r.facts;
+    match r.outcome {
+        // compose(): a grounded faq answer is the model's answer; no grounded answer is FAQ_FALLBACK
+        CaseOutcome::Resolved if f.contains_key("faq") => faq_answer(f).is_none(),
+        // compose(): an assistant case's final answer is the model's; every other resolved reply is a template
+        CaseOutcome::Resolved => assistant_answer(f).is_none(),
+        _ => true,
+    }
+}
+
 /// The template reply of `r`.
 ///
 /// Customer-safety rule: a `failed` reply never prints `r.reason` or `r.code`. The orchestrator's failure reasons
