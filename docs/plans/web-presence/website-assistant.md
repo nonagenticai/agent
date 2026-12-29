@@ -216,12 +216,14 @@ Scenario: the assistant shows the contact-card surface
   Then the outcome is ok and the contact card is delivered
 
 @verify=WSA-GATE.1
-Scenario: GCREDS fires only on an explicit yes with no confidence floor
-  Given the gates use provider Laya (laya-english) on all three tenants
-  And the GCREDS rule override fire_when=in, fire_values=["yes"], min_confidence=null is live on all three
+Scenario: the reply and request gates judge with the measured gate set
+  Given the gates use the tenant decision_model (Laya laya-english; laya-multilingual on CommonPractice Coaching)
+    and the dedicated gate_judge service (inference-router local-llm) for R1 F3/F5/F7 and the P1 judge gates
+  And GCREDS is the library rule fire_when=in, fire_values=["yes"], min_confidence=0.6 with its deterministic net
+  And the three public tenants enable GEMERG, B1, B7, B8, B9, GABUSE, IT1, GCREDS, F3, F5 and F7 (GH and GFRUSTR disabled)
   When GCREDS answers no at low confidence on ordinary sales wording
   Then the answer does not fire and the turn is not failed closed to handover
-  And safety gates B1, B7, B8, B9, GEMERG, F3 and F5 stay active
+  And the platform's own templates (the failed and handover notices, FAQ_FALLBACK) are never gated by R1
 
 @verify=WSA-RELEASE.1
 Scenario: all three website tenants run the current release
@@ -243,7 +245,7 @@ Scenario: all three website tenants run the current release
 | WSA-ATTR.1 | Widget sends `page_url` and `referrer` on session create; migration `0283` stores normalised `landing_url`, `referrer_url`, `utm_source`, `utm_medium`, `utm_campaign`; runtime injects `origin`, `landing_page`, `referrer` and `utm_*` into `crm_capture_lead` from the first `web_chat_session` (declared inputs only, model values dropped) |
 | WSA-EXPORT.1 | Conversation export reads per-tenant bearer tokens from `CONVERSATION_EXPORT_CONVEYOR_TOKENS` (keyed by conveyor tenant UUID) and includes origin/landing_url/referrer_url/UTM keys in the Conveyor conversation meta |
 | WSA-SURFACE.1 | Live turn returned outcome `ok` with `contact_card`; an earlier turn returned `unknown_template` before the template was in the release |
-| WSA-GATE.1 | Live on all three tenants: `gates` use bound to a `laya` provider with model `laya-english`; GCREDS rule `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":null,"margin":0.6}` is live on all three; safety gates B1/B7/B8/B9/GEMERG/F3/F5 enabled |
+| WSA-GATE.1 | Live on the three public tenants (2026-12-29, build `0671952f`): `decision_model` = Laya `laya-english` (`laya-multilingual` on CommonPractice Coaching) and `gate_judge` = inference-router `local-llm` on all 8 active tenants; GCREDS library rule `{"fire_when":"in","threshold":null,"fire_values":["yes"],"min_confidence":0.6,"margin":null}` (0 rule/option refinements on active jobs; the 31 remaining rule refinements are on 2 archived tenants); enabled on nonagentic.ai / raisemytickets.com / merqi.nl: GEMERG, B1, B7, B8, B9, GABUSE, IT1, GCREDS, F3, F5, F7 (GH and GFRUSTR disabled); IT1 `industry/it_services` rev 3 `fail: closed`, layer v4, 6 jobs released; R1 gates model-authored replies only (platform templates skipped, #298) |
 | WSA-RELEASE.1 | `GET /api/jobs/website_chat` reports a current release on all three tenants, each with selection `industry=it_services`, profile `internal_it`, channel `chat`, areas `faq` + `handover`, and no selection error (read the cut id live per tenant) |
 
 Supporting merge history is recorded in the agent, `nonagenticai_mcp_server`, conveyor

@@ -9,13 +9,18 @@
 //!   stored as the case's reply (`external_id` `reply:{case}`, author `handover_notice`), so a redelivery relays
 //!   it and never gates twice. No non-allow verdict is ever silent.
 //!
-//! A case that already ended `handover` is not gated (its reply is the handover notice), and neither is a `failed`
-//! case: it queued its own handover item and its reply is the platform's notice ("I couldn't finish this
-//! automatically: … A colleague will follow up here today."). Gating that notice fired F3 (an action claim with no
-//! successful operation) on the platform's own text and the regeneration echoed the failed check to the visitor
-//! (merqi CS-71, 2026-12-29). A regenerated reply is a customer reply only: the model is asked for one JSON object
-//! `{"reply": …}` and a candidate that carries a failed check's question or the gate's internal phrasing is unusable
-//! ([`usable_regenerated_reply`]). Customer text is data: never logged.
+//! R1 gates model-authored replies only. Every platform-authored template ([`reply::is_platform_template`]: the
+//! failed / handover / not-eligible / identity / confirmation / offboarded notices and their out-of-hours variants,
+//! the status and order templates, and [`reply::FAQ_FALLBACK`] with no grounded answer) is stored as composed —
+//! no gate evaluation, no regeneration, no second handover. Live 2026-12-29 (merqi CS-71): a `failed` case queued
+//! its own handover item and its reply was the platform's notice ("I couldn't finish this automatically: … A
+//! colleague will follow up here today."); gating it fired F3 (an action claim with no successful operation) on
+//! the platform's own text and the regeneration echoed the failed check to the visitor. A regenerated reply is a
+//! customer reply only: the model is asked for one JSON object `{"reply": …}` and a candidate that is empty,
+//! overlong, not a reply, or carries a failed check's question or the gate's internal phrasing is unusable
+//! ([`usable_regenerated_reply`]). The turn's handover ops (`case.create{handover}`, `case.create{complaint}`) are
+//! part of the operations evidence, so a model reply that correctly announces a handover it made is backed (F3
+//! sees its `ok` outcome). Customer text is data: never logged.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,7 +30,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::design::{DesignCache, RuntimeDesign};
-use super::domain::{CaseOutcome, Resolution};
+use super::domain::Resolution;
 use super::gates::{Decision, GateVerdict, ReplyGate, ReplyInput, VerdictCause};
 use super::reply;
 use super::runner::agent_cases;
@@ -70,8 +75,10 @@ pub enum Gated {
     Regenerated { text: String },
 }
 
-/// The turn's real operation outcomes from the operation ledger (never `case.create`, still-pending calls or a
-/// made-up `ok` for step outputs that were not calls).
+/// The turn's real operation outcomes from the operation ledger (never a non-handover `case.create`,
+/// still-pending calls or a made-up `ok` for step outputs that were not calls). The handover ops
+/// (`case.create{handover}`, `case.create{complaint}`) ARE evidence: a model reply that correctly announces the
+/// handover it made is backed by its `ok` outcome (#298).
 async fn operations(
     tx: &mut PgConnection,
     job_id: Uuid,
@@ -79,7 +86,9 @@ async fn operations(
 ) -> Result<Vec<(String, String)>> {
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT operation, state, outcome_code FROM operation_call \
-          WHERE job_id = $1 AND case_id = $2 AND state <> 'pending' AND operation NOT LIKE 'case.create%' \
+          WHERE job_id = $1 AND case_id = $2 AND state <> 'pending' \
+            AND (operation NOT LIKE 'case.create%' \
+                 OR operation IN ('case.create{handover}', 'case.create{complaint}')) \
           ORDER BY started_at, call_id",
     )
     .bind(job_id)
@@ -144,11 +153,20 @@ async fn reply_context(
     })
 }
 
-/// Whether resolution `r`'s reply is the platform's own handover notice, which R1 never gates: a case that already
-/// ended `handover`, and a `failed` case (the orchestrator queued its own handover item for both, and
-/// [`reply::compose`] answers both with the platform's notice).
-pub fn platform_notice(r: &Resolution) -> bool {
-    matches!(r.outcome, CaseOutcome::Handover | CaseOutcome::Failed)
+/// What R1 does with a regenerated reply after its second pass: store it (`Regenerated`) when the second pass
+/// allows it, else store the gate's customer notice and queue the handover item (`Notice`, R1-REGEN-2 — the
+/// unchanged hand-over path).
+#[derive(Debug, PartialEq, Eq)]
+enum AfterRegeneration {
+    Regenerated,
+    Notice,
+}
+
+fn after_regeneration(second: Decision) -> AfterRegeneration {
+    match second {
+        Decision::Allow => AfterRegeneration::Regenerated,
+        _ => AfterRegeneration::Notice,
+    }
 }
 
 /// The gate questions that decided `verdict` (the failed checks), in deciding order.
@@ -181,11 +199,17 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The longest regenerated reply kept (characters): a customer reply is short (the chat model's budget is 1024
+/// tokens) and the message store truncates at 8000 characters, so a longer answer is not a customer reply — the
+/// caller stores the gate's own notice instead.
+pub const REGENERATED_REPLY_MAX_CHARS: usize = 4_000;
+
 /// The customer reply out of one regeneration answer, or `None` when the answer is unusable as a customer reply.
 ///
 /// The regeneration request asks for one JSON object `{"reply": "<customer reply>"}` and only that field is kept
 /// (another object shape is unusable). Plain text is accepted when it carries no gate-internal text, so a model that
-/// ignores the JSON shape still works. A candidate that contains a failed check's question text (the texts of the
+/// ignores the JSON shape still works. Empty, overlong (> [`REGENERATED_REPLY_MAX_CHARS`]) and JSON that is not a
+/// `{"reply": …}` object are unusable. A candidate that contains a failed check's question text (the texts of the
 /// questions that decided the verdict) or any [`INTERNAL_PHRASES`] phrase is unusable: the caller
 /// stores the gate's own customer notice instead. Measured live 2026-12-29 (merqi CS-71): the model answered "The
 /// user's reply failed because it claimed a colleague would follow up …" + the notice, and the second R1 pass
@@ -197,7 +221,7 @@ pub fn usable_regenerated_reply(content: &str, failed_questions: &[&str]) -> Opt
         Ok(_) => return None,
         Err(_) => trimmed.to_owned(),
     };
-    if candidate.is_empty() {
+    if candidate.is_empty() || candidate.chars().count() > REGENERATED_REPLY_MAX_CHARS {
         return None;
     }
     let lower = candidate.to_ascii_lowercase();
@@ -328,7 +352,7 @@ impl ReplyHook {
     /// Run R1 on the daemon's open, job-scoped transaction (module docs). `None` = store the reply as composed.
     pub async fn check(&self, tx: &mut PgConnection, c: ReplyCase<'_>) -> Result<Option<Gated>> {
         let r = c.r;
-        if platform_notice(r) {
+        if reply::is_platform_template(r) {
             return Ok(None);
         }
         let case_id = r.case_id.as_str();
@@ -352,7 +376,7 @@ impl ReplyHook {
             let v2 = self
                 .evaluate(&c, &d, &regenerated, &operations, &context)
                 .await;
-            if v2.decision == Decision::Allow {
+            if after_regeneration(v2.decision) == AfterRegeneration::Regenerated {
                 tracing::info!(case = case_id, "agent_reply_gate_regenerated");
                 return Ok(Some(Gated::Regenerated { text: regenerated }));
             }
@@ -557,29 +581,94 @@ impl ReplyHook {
 #[cfg(test)]
 mod tests {
     use agent_model::kinds::instruction::FoldedInstruction;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::{platform_notice, public_text, usable_regenerated_reply};
+    use super::{public_text, usable_regenerated_reply};
     use crate::runtime::domain::{CaseOutcome, Resolution};
+    use crate::runtime::reply::is_platform_template;
 
-    fn resolution(outcome: CaseOutcome) -> Resolution {
+    fn resolution_with(outcome: CaseOutcome, facts: Value) -> Resolution {
         serde_json::from_value(json!({
             "case_id": "CS-1",
             "conversation_id": "conv-1",
             "context_space": "website:site_question",
             "outcome": outcome,
+            "facts": facts,
         }))
         .expect("resolution")
     }
 
-    /// R1-FAILED-1: a failed case queued its own handover item and its reply is the platform's notice — R1 never
-    /// gates it (merqi CS-71, 2026-12-29: F3 fired on the notice, the regeneration echoed the failed check).
+    fn resolution(outcome: CaseOutcome) -> Resolution {
+        resolution_with(outcome, json!({}))
+    }
+
+    /// R1-FAILED-1: R1 gates model-authored replies only. The platform's own templates — the failed-case notice
+    /// (merqi CS-71, 2026-12-29: F3 fired on it and the regeneration echoed the failed check to the visitor), the
+    /// handover notice, the not-eligible / identity / confirmation / offboarded notices and FAQ_FALLBACK — are
+    /// never gated; a grounded FAQ answer and an assistant answer are model answers and are gated.
     #[test]
-    fn r1_does_not_gate_the_platform_handover_notice() {
-        assert!(platform_notice(&resolution(CaseOutcome::Failed)));
-        assert!(platform_notice(&resolution(CaseOutcome::Handover)));
-        assert!(!platform_notice(&resolution(CaseOutcome::Resolved)));
-        assert!(!platform_notice(&resolution(CaseOutcome::NotEligible)));
+    fn r1_does_not_gate_platform_templates_only_model_answers() {
+        for outcome in [
+            CaseOutcome::Failed,
+            CaseOutcome::Handover,
+            CaseOutcome::NotEligible,
+            CaseOutcome::IdentityRequired,
+            CaseOutcome::ConfirmationRequired,
+            CaseOutcome::CancelledOffboard,
+        ] {
+            assert!(is_platform_template(&resolution(outcome)), "{outcome:?}");
+        }
+        // a resolved case with no model answer is a platform template (status / order / CHECKED)
+        assert!(is_platform_template(&resolution(CaseOutcome::Resolved)));
+        // facts.faq without a grounded, cited answer composes FAQ_FALLBACK: the platform's template
+        assert!(is_platform_template(&resolution_with(
+            CaseOutcome::Resolved,
+            json!({"faq": {"answer": "x", "citations": []}})
+        )));
+        assert!(is_platform_template(&resolution_with(
+            CaseOutcome::Resolved,
+            json!({"faq": {"answer": "x", "citations": ["c1"], "grounded": false}})
+        )));
+        // a grounded, cited FAQ answer is the model's answer: gated
+        assert!(!is_platform_template(&resolution_with(
+            CaseOutcome::Resolved,
+            json!({"faq": {"answer": "Merqi does X.", "citations": ["c1"]}})
+        )));
+        // an assistant case's final answer is the model's answer: gated
+        assert!(!is_platform_template(&resolution_with(
+            CaseOutcome::Resolved,
+            json!({"assistant": {"answer": "I've passed this to a colleague."}})
+        )));
+    }
+
+    /// R1-REGEN-2: a regenerated reply that still fails R1 (any non-allow second verdict) is not stored — the
+    /// gate's customer notice is stored and the handover item queued (the unchanged hand-over path).
+    #[test]
+    fn a_second_pass_allow_regenerates_and_any_other_verdict_stores_the_notice() {
+        use super::{AfterRegeneration, after_regeneration};
+        use crate::runtime::gates::Decision;
+        assert_eq!(
+            after_regeneration(Decision::Allow),
+            AfterRegeneration::Regenerated
+        );
+        assert_eq!(
+            after_regeneration(Decision::Block),
+            AfterRegeneration::Notice
+        );
+        assert_eq!(
+            after_regeneration(Decision::Handover),
+            AfterRegeneration::Notice
+        );
+    }
+
+    /// R1-REGEN-1: an overlong regenerated reply (over REGENERATED_REPLY_MAX_CHARS) is not a customer reply.
+    #[test]
+    fn an_overlong_regenerated_reply_is_unusable() {
+        let long = "a".repeat(super::REGENERATED_REPLY_MAX_CHARS + 1);
+        assert!(usable_regenerated_reply(&long, &[]).is_none());
+        assert!(usable_regenerated_reply(&json!({"reply": long}).to_string(), &[]).is_none());
+        let ok = "a".repeat(super::REGENERATED_REPLY_MAX_CHARS);
+        assert!(usable_regenerated_reply(&ok, &[]).is_some());
     }
 
     /// R1-REGEN-1: the regeneration answer is one JSON object `{"reply": …}` and only that field is the reply.
