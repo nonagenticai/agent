@@ -310,11 +310,14 @@ comparing or reporting it, never from a copied value.
   `dont_know`) and handed over instead of answering.
 - `knowledge::query` (issue #294) reads the job's public site name from its folded `identity` instruction ("You are
   the assistant on <host>, the public website of <Brand> — …" → host and brand) and, when the asked question has no
-  permitted hit at or above the floor, retries the one kind search once with the deictic phrase replaced by
-  `<Brand> (<host>)` (host alone when the identity names no brand). The retry is kept only when it grounds; a
-  grounded question is never rewritten and a question with no site reference ("How do I reset my password?") is
-  never expanded. The triage probe and the answer step share `knowledge::query::search_for_question`; the answer
-  prompt and `answer_grounding.knowledge_query` carry the query that grounded (`knowledge_query_expanded` is logged).
+  permitted hit at or above the floor — or only a weak one below `CONFIDENT_HIT_SCORE` (0.6) — retries the one kind
+  search once with the deictic phrase replaced by `<Brand> (<host>)` (host alone when the identity names no brand).
+  The retry is kept only when it grounds and scores higher; a confidently grounded question is never rewritten and
+  a question with no site reference ("How do I reset my password?") is never expanded. Measured live 2026-12-29:
+  "What do you offer?" on nonagentic.ai scored 0.427 against the asked text and the answer model left it uncited
+  on 1 of 3 runs (ungrounded → handover), while the expanded text scored 0.756 and grounded every time. The triage
+  probe and the answer step share `knowledge::query::search_for_question`; the answer prompt and
+  `answer_grounding.knowledge_query` carry the query that grounded (`knowledge_query_expanded` is logged).
 - The identity text is the only source of the name: a job whose identity does not name its site gets no expansion.
 - A triage probe that overruns `PROBE_BUDGET` (30 s) is logged at warn as `knowledge_triage_over_budget` with `budget_ms` and `elapsed_ms` and returns no space (the qualifier path) — never an error (#299). Live 2026-12-29: a saturated reranker cancelled the probe silently (only a debug line) and a knowledge question fell into the qualifier menu; the warn line makes the overrun visible and distinguishable from a question the knowledge cannot answer.
 
