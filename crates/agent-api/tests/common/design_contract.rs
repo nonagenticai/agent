@@ -541,12 +541,12 @@ pub async fn wait_cut_at(app: &Router, job_key: &str, tok: &str, id: &str) -> Va
     let path = format!("/api/jobs/{job_key}/releases/cuts/{id}");
     // The status read is idempotent. The runtime pool answers 503 `unavailable` when the shared test Postgres
     // is saturated under the parallel suite (`error.rs`: `PoolTimedOut | PoolClosed | Io`); wait out exactly
-    // that refusal (a bounded number of consecutive times) instead of failing a cut unrelated to it. Every other
+    // that refusal (bounded consecutive and total counts) instead of failing a cut unrelated to it. Every other
     // answer still fails at once.
-    let mut saturation_refusals = 0u32;
+    let mut state = CutPollState::default();
     for _ in 0..2400 {
         let (s, b) = send(app, http_get(&path, Some(tok))).await;
-        match cut_poll_step(id, s, &b, &mut saturation_refusals) {
+        match cut_poll_step(id, s, &b, &mut state) {
             CutPoll::Retry { backoff_ms, .. } => {
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
             }
@@ -558,6 +558,14 @@ pub async fn wait_cut_at(app: &Router, job_key: &str, tok: &str, id: &str) -> Va
         }
     }
     panic!("the cut {id} did not reach a terminal state");
+}
+
+/// The saturation refusals [`wait_cut_at`] has seen: `consecutive` drives the growing backoff and the
+/// "consecutive" bound, `total` bounds the wall-clock wait when a normal poll keeps resetting the run.
+#[derive(Default)]
+pub struct CutPollState {
+    pub consecutive: u32,
+    pub total: u32,
 }
 
 /// What [`wait_cut_at`] does after one status read of a cut.
@@ -572,21 +580,24 @@ pub enum CutPoll {
     Continue,
 }
 
-/// One poll step of [`wait_cut_at`], updating the count of **consecutive** saturation refusals: every
-/// non-saturation answer resets it to 0, so only [`CUT_SATURATION_REFUSALS`] refusals in a row are waited out
-/// before the test fails.
+/// One poll step of [`wait_cut_at`], updating the **consecutive** and **total** saturation refusal counts:
+/// every non-saturation answer resets the consecutive count to 0, so only [`CUT_SATURATION_REFUSALS`] refusals
+/// in a row are waited out, and no more than [`CUT_SATURATION_TOTAL_REFUSALS`] in one call (an alternating
+/// 503 / normal poll cannot loop for an hour).
 pub fn cut_poll_step(
     id: &str,
     status: StatusCode,
     body: &Value,
-    saturation_refusals: &mut u32,
+    state: &mut CutPollState,
 ) -> CutPoll {
     if db_saturation_refusal(status, body) {
-        *saturation_refusals += 1;
-        let n = *saturation_refusals;
-        if n > CUT_SATURATION_REFUSALS {
+        state.consecutive += 1;
+        state.total += 1;
+        let n = state.consecutive;
+        if n > CUT_SATURATION_REFUSALS || state.total > CUT_SATURATION_TOTAL_REFUSALS {
             return CutPoll::Panic(format!(
-                "the cut {id} status read hit test-server saturation {n} times in a row: {body}"
+                "the cut {id} status read hit test-server saturation {} times ({} in a row): {body}",
+                state.total, n
             ));
         }
         return CutPoll::Retry {
@@ -594,7 +605,7 @@ pub fn cut_poll_step(
             backoff_ms: 500 * u64::from(n),
         };
     }
-    *saturation_refusals = 0;
+    state.consecutive = 0;
     if status != StatusCode::OK {
         return CutPoll::Panic(format!("the cut {id} status read failed: {status}: {body}"));
     }
@@ -606,6 +617,8 @@ pub fn cut_poll_step(
 
 /// How many consecutive saturation refusals [`wait_cut_at`] waits out before failing the test.
 const CUT_SATURATION_REFUSALS: u32 = 6;
+/// How many saturation refusals [`wait_cut_at`] waits out in total (consecutive or not) before failing the test.
+pub const CUT_SATURATION_TOTAL_REFUSALS: u32 = 12;
 
 /// The old synchronous cut contract over the async route: POST, drive the queued cut to its terminal state, and
 /// answer what the synchronous route used to answer — 201/200 with `{release, created, applied}` (plus the cut id),

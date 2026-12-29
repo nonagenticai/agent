@@ -1467,21 +1467,30 @@ async fn record_crm_handover(st: &AppState, row: &CrmClaim) -> Result<(), CrmErr
 /// How many of the conversation's last shared lines the worker notify carries: the rich Telegram card trims the
 /// oldest past its own character budget (legacy `TRANSCRIPT_MAX` = 40).
 const NOTIFY_EXCERPT_LINES: i64 = 40;
-/// Most characters one excerpt line carries in the worker notify. The edge refuses an `/internal/*` body above
-/// `channels::edge::MAX_INTERNAL_BYTES` (256 KiB) with 413; 40 lines of at most this many characters stay far
-/// below it with the card's other fields.
-const NOTIFY_EXCERPT_LINE_MAX: usize = 2_000;
+/// Most UTF-8 bytes one excerpt line carries in the worker notify. The edge refuses an `/internal/*` body above
+/// `channels::edge::MAX_INTERNAL_BYTES` (256 KiB) with 413; 40 lines of at most this many bytes (80 KB) stay far
+/// below it regardless of the text's UTF-8 width (4-byte emoji included).
+const NOTIFY_EXCERPT_LINE_MAX_BYTES: usize = 2_000;
 
-/// Clip one excerpt line to at most `max` characters (on a char boundary), appending "…" when clipped.
-fn clip_excerpt_line(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max {
+/// Clip one excerpt line to at most `max_bytes` UTF-8 bytes (on a char boundary), appending "…" when clipped.
+fn clip_excerpt_line(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(max - 1).collect();
-    out.push('…');
+    let ellipsis = '…';
+    if max_bytes <= ellipsis.len_utf8() {
+        return String::new();
+    }
+    let budget = max_bytes - ellipsis.len_utf8();
+    let end = text
+        .char_indices()
+        .take_while(|&(i, c)| i + c.len_utf8() <= budget)
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let mut out = String::with_capacity(end + ellipsis.len_utf8());
+    out.push_str(&text[..end]);
+    out.push(ellipsis);
     out
 }
 
@@ -1536,7 +1545,7 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
             .into_iter()
             .map(|m| ExcerptLine {
                 role: m.role,
-                text: clip_excerpt_line(&m.text, NOTIFY_EXCERPT_LINE_MAX),
+                text: clip_excerpt_line(&m.text, NOTIFY_EXCERPT_LINE_MAX_BYTES),
             })
             .collect();
     // Rich web-chat visitor facts (label, fingerprint, prior counts, presence, intel inputs), read inside the
@@ -1731,21 +1740,28 @@ mod tests {
 
     #[test]
     fn excerpt_lines_are_clipped_well_below_the_edge_body_limit() {
-        assert_eq!(clip_excerpt_line("short", NOTIFY_EXCERPT_LINE_MAX), "short");
-        let exact = "a".repeat(NOTIFY_EXCERPT_LINE_MAX);
-        assert_eq!(clip_excerpt_line(&exact, NOTIFY_EXCERPT_LINE_MAX), exact);
-        // clipped on a char boundary, never mid-character
-        let clipped = clip_excerpt_line(&"é".repeat(10_000), NOTIFY_EXCERPT_LINE_MAX);
-        assert_eq!(clipped.chars().count(), NOTIFY_EXCERPT_LINE_MAX);
+        let max = NOTIFY_EXCERPT_LINE_MAX_BYTES;
+        assert_eq!(clip_excerpt_line("short", max), "short");
+        let exact = "a".repeat(max);
+        assert_eq!(clip_excerpt_line(&exact, max), exact);
+        // clipped on a char boundary, never mid-character; the result is a byte budget, not a char budget
+        let clipped = clip_excerpt_line(&"é".repeat(10_000), max);
+        assert!(clipped.len() <= max, "{}", clipped.len());
         assert!(clipped.ends_with('…'), "{clipped}");
+        // a 4-byte emoji is never split and stays within the byte budget (not 4x the char count)
+        let emoji = clip_excerpt_line(&"😀".repeat(8_000), max);
+        assert!(emoji.len() <= max, "{}", emoji.len());
+        assert!(emoji.ends_with('…'), "{emoji}");
         assert_eq!(clip_excerpt_line("abc", 0), "");
-        // 40 lines clipped at the cap stay far below channels::edge::MAX_INTERNAL_BYTES (256 KiB)
-        let body = (0..NOTIFY_EXCERPT_LINES)
-            .map(|_| clip_excerpt_line(&"x".repeat(8_000), NOTIFY_EXCERPT_LINE_MAX))
-            .collect::<Vec<_>>()
-            .join("\n");
+        assert_eq!(clip_excerpt_line("abc", 2), "");
+        // 40 lines clipped at the byte cap stay far below channels::edge::MAX_INTERNAL_BYTES (256 KiB) even for
+        // 4-byte emoji, serialized as JSON
+        let lines: Vec<String> = (0..NOTIFY_EXCERPT_LINES)
+            .map(|_| clip_excerpt_line(&"😀".repeat(8_000), max))
+            .collect();
+        let body = serde_json::json!({"excerpt": lines}).to_string();
         assert!(
-            body.len() < crate::channels::edge::MAX_INTERNAL_BYTES,
+            body.len() <= crate::channels::edge::MAX_INTERNAL_BYTES,
             "{}",
             body.len()
         );

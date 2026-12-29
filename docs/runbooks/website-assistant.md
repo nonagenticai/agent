@@ -324,7 +324,9 @@ comparing or reporting it, never from a copied value.
   and routes a staff reply in that topic back through core's staff seam (`settings.staff` maps the Telegram user id to
   the member email it answers as). One bot serves several jobs in one supergroup; the reply is resolved to its
   binding by the thread ref (`GET /api/internal/channel/worker-binding`). The binding's credential is
-  `{bot_token, webhook_secret}` and its webhook is `/api/channels/telegram/webhook/{binding id}`.
+  `{bot_token, webhook_secret}` and its webhook is `/api/channels/telegram/webhook/{binding id}`. Changing
+  `settings.chat_id` does not move existing handovers: a stored thread route still naming the old chat is refused
+  with 422 `delivery_rejected` for its mirror/staff notes, so close or re-open those handovers.
 - **The bot's other consumer (#295).** A bot may also be another service's (the live `@nonagenticaibot` is
   chat-bridge's: signup Approve/Reject buttons and early-access buttons arrive as `callback_query` updates). When the
   worker binding's webhook displaced that service's webhook, every update that is not a staff reply here — a
