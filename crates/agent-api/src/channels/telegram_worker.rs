@@ -15,7 +15,11 @@
 //! - Ingress (the bound connector, `for_binding`): a message in `chat_id` from a `staff` user id inside a forum topic
 //!   (`is_topic_message` + `message_thread_id`) is `Ingress::Staff` with `in_thread = true`. Any other message in that
 //!   group (an unknown user, the General topic, a service message, a bot) is acked and dropped: it never reaches the
-//!   customer path. A message in another chat is not a staff call.
+//!   customer path. A message in another chat is not a staff call. A staff message whose whole trimmed text is a
+//!   command (`/close`, `/auto`, `/block`; issue #303) is a [`StaffCommand`] instead of a reply: its text is dropped
+//!   here so it can never be delivered to the visitor.
+//! - [`ChannelConnector::close_thread`] (issue #303): after `/close` resolves the handover, `deleteForumTopic` removes
+//!   the topic when the bot may (best effort; a refusal never undoes the close).
 //! - `deliver`: the fixed confirmation text into the topic (`sendMessage`, HTML); `staff_email`: the mapped email.
 //! - `worker_note`: an internal note into the topic (the visitor/assistant mirror of an open handover, `POST
 //!   /internal/worker-note`): markdown rendered to Telegram HTML and chunked like every other worker text. Telegram
@@ -38,7 +42,7 @@ use super::connector::{
     ChannelConnector, ChannelError, ChannelKind, ChannelStatus, ConversationRef, DeliveryReceipt,
     EdgeReply, Ingress, IngressAuth, IngressRequest, Outbound, Side, StaffInbound, outbound_text,
 };
-use super::core::{VisitorCard, WorkerItem, WorkerTarget};
+use super::core::{StaffCommand, VisitorCard, WorkerItem, WorkerTarget};
 use super::telegram::{
     self, API_TIMEOUT, MAX_TEXT_CHARS, SECRET_HEADER, THREAD_KEY, TelegramConfig,
 };
@@ -114,6 +118,17 @@ impl std::fmt::Debug for WorkerBot {
             .field("staff", &self.staff.len())
             .field("forward", &self.forward.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// A staff command typed as the whole trimmed text of a message in a handover topic (issue #303). Only the exact
+/// command token matches: text that merely starts with a slash (`/hello`, `/close please`) stays a reply.
+pub fn parse_command(text: &str) -> Option<StaffCommand> {
+    match text.trim() {
+        "/close" => Some(StaffCommand::Close),
+        "/auto" => Some(StaffCommand::Auto),
+        "/block" => Some(StaffCommand::Block),
+        _ => None,
     }
 }
 
@@ -365,6 +380,7 @@ impl TelegramWorker {
                 .filter(|u| !u.trim().is_empty())
                 .map(str::to_string)
         });
+        let command = parse_command(text);
         Ok(Ingress::Staff {
             ack,
             staff: vec![StaffInbound {
@@ -377,7 +393,13 @@ impl TelegramWorker {
                 staff_external_id: user_id.to_string(),
                 staff_name,
                 staff_email: Some(email.clone()),
-                text: text.to_string(),
+                // a command is never a visitor reply: its text is dropped here, the typed command travels instead
+                text: if command.is_some() {
+                    String::new()
+                } else {
+                    text.to_string()
+                },
+                command,
                 in_thread: true,
             }],
         })
@@ -393,8 +415,10 @@ const TRANSCRIPT_MAX: usize = 40;
 const TRANSCRIPT_LINE_MAX: usize = 800;
 /// The transcript / footer separator (legacy care-bus `SEPARATOR`).
 const SEPARATOR: &str = "——————————";
-/// The operator's commands, in the first thing they read in a new topic (legacy `FOOTER`).
-const FOOTER: &str = "Reply here to take over (the LLM pauses automatically). /auto hands it back · /close finishes and deletes this topic · /block bans this visitor.";
+/// The operator's commands, in the first thing they read in a new topic (legacy `FOOTER`). Every command named here
+/// is handled by the worker ingest (issue #303): `/auto` and `/close`; `/block` has no backing mechanism yet and is
+/// deliberately not advertised.
+const FOOTER: &str = "Reply here to take over (the LLM pauses automatically). /auto hands it back · /close finishes and deletes this topic.";
 /// What a one-time download link is replaced with (chat-bridge `redactSecrets`).
 const REDACTED_LINK: &str = "[download link shown in the chat]";
 
@@ -753,6 +777,34 @@ impl ChannelConnector for TelegramWorker {
         })
     }
 
+    /// `/close` (issue #303): delete the forum topic of `thread` (`deleteForumTopic`) when the bot may; a failure is
+    /// returned so the caller can log it, never undoing the close.
+    fn close_thread<'a>(
+        &'a self,
+        thread: &'a ConversationRef,
+    ) -> BoxFuture<'a, Result<(), ChannelError>> {
+        Box::pin(async move {
+            let bot = self.bot()?;
+            let (chat, forum) =
+                telegram::route_target(thread).ok_or(ChannelError::Invalid("missing_route"))?;
+            if chat != bot.chat_id {
+                // a thread route naming another chat must never touch a chat this binding does not own
+                return Err(ChannelError::Invalid("thread_not_this_binding"));
+            }
+            let thread_id = forum.ok_or(ChannelError::Invalid("missing_route"))?;
+            self.call(
+                bot,
+                "deleteForumTopic",
+                &json!({
+                    "chat_id": telegram::chat_value(&chat),
+                    "message_thread_id": thread_id,
+                }),
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
     /// The member email a staff user id answers as (`settings.staff`); `None` for an unmapped user.
     fn staff_email<'a>(&'a self, m: &'a StaffInbound) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
@@ -828,9 +880,12 @@ impl ChannelConnector for TelegramWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::core::ExcerptLine;
+    use crate::channels::core::{CoreLink, ExcerptLine, InternalKey};
+    use crate::channels::edge::staff_via_core;
     use crate::interaction::model::Scope;
     use std::sync::{Arc, Mutex};
+
+    const CORE_KEY: &str = "edge-internal-key-for-the-tg-command-tests-0001";
 
     const TOKEN: &str = "123456789:test-not-a-real-bot-token-000000";
     const SECRET: &str = "test-webhook-secret-0001";
@@ -1127,6 +1182,330 @@ mod tests {
     }
 
     #[test]
+    fn commands_parse_only_as_the_whole_trimmed_text() {
+        assert_eq!(parse_command(" /close "), Some(StaffCommand::Close));
+        assert_eq!(parse_command("/auto"), Some(StaffCommand::Auto));
+        assert_eq!(parse_command("/block"), Some(StaffCommand::Block));
+        for t in [
+            "/closer",
+            "/close please",
+            "/auto now",
+            "/auto@bot",
+            "/CLOSE",
+            "close",
+            "/",
+            "",
+        ] {
+            assert_eq!(parse_command(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn the_footer_names_only_commands_the_ingest_handles() {
+        for token in FOOTER.split(|c: char| c.is_whitespace() || "·.".contains(c)) {
+            if token.starts_with('/') {
+                assert!(
+                    parse_command(token).is_some(),
+                    "the footer names an unhandled command: {token}"
+                );
+            }
+        }
+        assert!(!FOOTER.contains("/block"), "{FOOTER}");
+        assert!(
+            FOOTER.contains("/auto") && FOOTER.contains("/close"),
+            "{FOOTER}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_staff_command_in_a_topic_is_a_command_not_a_reply() {
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let c = bound(&b);
+        let auth = IngressAuth::default();
+        for (i, (text, want)) in [
+            ("  /close  ", StaffCommand::Close),
+            ("/auto", StaffCommand::Auto),
+            ("/block", StaffCommand::Block),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = req(
+                Some(SECRET),
+                group_update(9400 + i as i64, STAFF_ID, Some(77), text),
+            );
+            let Ingress::Staff { staff, .. } = c.ingest(&r, &auth).await.unwrap() else {
+                panic!("{text}: not staff")
+            };
+            assert_eq!(staff.len(), 1, "{text}");
+            assert_eq!(staff[0].command, Some(want), "{text}");
+            // the command text itself never travels as reply text
+            assert_eq!(staff[0].text, "", "{text}");
+            assert_eq!(staff[0].thread.id, "-1004368404922:77", "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_from_an_unknown_user_is_dropped() {
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let c = bound(&b);
+        let auth = IngressAuth::default();
+        for (i, text) in ["/close", "/auto", "/block"].into_iter().enumerate() {
+            let r = req(
+                Some(SECRET),
+                group_update(9500 + i as i64, 7, Some(77), text),
+            );
+            match c.ingest(&r, &auth).await.unwrap() {
+                Ingress::Staff { staff, .. } => assert!(staff.is_empty(), "{text}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slash_text_that_is_not_a_command_still_goes_as_a_reply() {
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let c = bound(&b);
+        let auth = IngressAuth::default();
+        for (i, text) in ["/closer", "/close please", "/hello", "/"]
+            .into_iter()
+            .enumerate()
+        {
+            let r = req(
+                Some(SECRET),
+                group_update(9600 + i as i64, STAFF_ID, Some(77), text),
+            );
+            let Ingress::Staff { staff, .. } = c.ingest(&r, &auth).await.unwrap() else {
+                panic!("{text}: not staff")
+            };
+            assert_eq!(staff.len(), 1, "{text}");
+            assert_eq!(staff[0].command, None, "{text}");
+            assert_eq!(staff[0].text, text, "{text}");
+        }
+    }
+
+    /// A fake agent-api `staff` door: records every request body and answers `status` (or 422
+    /// `unsupported_command` for `"unsupported"`).
+    async fn fake_core(status: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().route(
+            "/api/internal/channel/staff",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body);
+                    if status == "unsupported" {
+                        return (
+                            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                            axum::Json(
+                                json!({"error": {"code": "unsupported_command", "message": "no"}}),
+                            ),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({"status": status, "item_id": "HO-57"})),
+                    )
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_close_command_goes_through_the_core_door_and_deletes_the_topic() {
+        let (bot_base, bot_calls) = fake_bot().await;
+        let (core_base, core_calls) = fake_core("closed").await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(TelegramConfig { api_base: bot_base }, store)
+            .unwrap()
+            .with_binding(&b)
+            .unwrap();
+        let r = req(
+            Some(SECRET),
+            group_update(9100, STAFF_ID, Some(77), " /close "),
+        );
+        let auth = c.authenticate(&r).await.unwrap();
+        let Ingress::Staff { staff, .. } = c.ingest(&r, &auth).await.unwrap() else {
+            panic!("not staff")
+        };
+        let m = staff[0].clone();
+        assert_eq!(m.command, Some(StaffCommand::Close));
+        assert_eq!(m.text, "");
+        let core = CoreLink::new(core_base, InternalKey::new(CORE_KEY).unwrap()).unwrap();
+        let worker: Arc<dyn ChannelConnector> = Arc::new(c);
+        staff_via_core(&core, worker, m, b.clone(), b.id.unwrap()).await;
+        let reqs = core_calls.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["command"], json!("close"));
+        assert_eq!(reqs[0]["text"], json!(""));
+        assert_eq!(reqs[0]["kind"], json!("telegram"));
+        assert_eq!(reqs[0]["thread"]["id"], json!("-1004368404922:77"));
+        assert_eq!(reqs[0]["staff"]["email"], json!("site-admin@nonagentic.ai"));
+        assert_eq!(reqs[0]["binding_id"], json!(b.id.unwrap().to_string()));
+        let calls = bot_calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["sendMessage", "deleteForumTopic"]);
+        assert_eq!(calls[0].1["text"], json!(workers::CLOSED));
+        assert_eq!(calls[0].1["message_thread_id"], json!(77));
+        assert_eq!(
+            calls[1].1,
+            json!({"chat_id": CHAT.parse::<i64>().unwrap(), "message_thread_id": 77})
+        );
+        // the command text itself is never sent anywhere
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, body)| body.to_string().contains("/close"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_auto_command_hands_back_through_the_core_door() {
+        let (bot_base, bot_calls) = fake_bot().await;
+        let (core_base, core_calls) = fake_core("handed_back").await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(TelegramConfig { api_base: bot_base }, store)
+            .unwrap()
+            .with_binding(&b)
+            .unwrap();
+        let r = req(
+            Some(SECRET),
+            group_update(9200, STAFF_ID, Some(77), "/auto"),
+        );
+        let auth = c.authenticate(&r).await.unwrap();
+        let Ingress::Staff { staff, .. } = c.ingest(&r, &auth).await.unwrap() else {
+            panic!("not staff")
+        };
+        let m = staff[0].clone();
+        assert_eq!(m.command, Some(StaffCommand::Auto));
+        assert_eq!(m.text, "");
+        let core = CoreLink::new(core_base, InternalKey::new(CORE_KEY).unwrap()).unwrap();
+        let worker: Arc<dyn ChannelConnector> = Arc::new(c);
+        staff_via_core(&core, worker, m, b.clone(), b.id.unwrap()).await;
+        let reqs = core_calls.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["command"], json!("auto"));
+        assert_eq!(reqs[0]["text"], json!(""));
+        let calls = bot_calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["sendMessage"]);
+        assert_eq!(calls[0].1["text"], json!(workers::HANDED_BACK));
+        assert_eq!(calls[0].1["message_thread_id"], json!(77));
+    }
+
+    #[tokio::test]
+    async fn a_block_command_is_refused_and_never_sent_as_a_reply() {
+        let (bot_base, bot_calls) = fake_bot().await;
+        let (core_base, core_calls) = fake_core("unsupported").await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(TelegramConfig { api_base: bot_base }, store)
+            .unwrap()
+            .with_binding(&b)
+            .unwrap();
+        let r = req(
+            Some(SECRET),
+            group_update(9300, STAFF_ID, Some(77), "/block"),
+        );
+        let auth = c.authenticate(&r).await.unwrap();
+        let Ingress::Staff { staff, .. } = c.ingest(&r, &auth).await.unwrap() else {
+            panic!("not staff")
+        };
+        let m = staff[0].clone();
+        assert_eq!(m.command, Some(StaffCommand::Block));
+        assert_eq!(m.text, "");
+        let core = CoreLink::new(core_base, InternalKey::new(CORE_KEY).unwrap()).unwrap();
+        let worker: Arc<dyn ChannelConnector> = Arc::new(c);
+        staff_via_core(&core, worker, m, b.clone(), b.id.unwrap()).await;
+        let reqs = core_calls.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["command"], json!("block"));
+        assert_eq!(reqs[0]["text"], json!(""));
+        let calls = bot_calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["sendMessage"]);
+        assert_eq!(calls[0].1["text"], json!(workers::BLOCK_UNSUPPORTED));
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, body)| body.to_string().contains("/block"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_topic_delete_still_confirms_the_close() {
+        // a Bot API whose deleteForumTopic refuses: the close confirmation is still posted, nothing panics
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/{bot}/{method}",
+            axum::routing::post(
+                move |axum::extract::Path((_bot, method)): axum::extract::Path<(
+                    String,
+                    String,
+                )>,
+                      axum::Json(body): axum::Json<Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push((method.clone(), body));
+                        if method == "deleteForumTopic" {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(json!({"ok": false, "error_code": 400})),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({"ok": true, "result": {"message_id": 5}})),
+                        )
+                    }
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let (core_base, _) = fake_core("closed").await;
+        let b = binding(1, "site-admin@nonagentic.ai");
+        let store = Arc::new(BindingStore::default());
+        store.replace_core(vec![b.clone()]);
+        let c = TelegramWorker::new(
+            TelegramConfig {
+                api_base: format!("http://{addr}"),
+            },
+            store,
+        )
+        .unwrap()
+        .with_binding(&b)
+        .unwrap();
+        let r = req(
+            Some(SECRET),
+            group_update(9400, STAFF_ID, Some(77), "/close"),
+        );
+        let auth = c.authenticate(&r).await.unwrap();
+        let Ingress::Staff { staff, .. } = c.ingest(&r, &auth).await.unwrap() else {
+            panic!("not staff")
+        };
+        let core = CoreLink::new(core_base, InternalKey::new(CORE_KEY).unwrap()).unwrap();
+        let worker: Arc<dyn ChannelConnector> = Arc::new(c);
+        staff_via_core(&core, worker, staff[0].clone(), b.clone(), b.id.unwrap()).await;
+        let calls = calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["sendMessage", "deleteForumTopic"]);
+        assert_eq!(calls[0].1["text"], json!(workers::CLOSED));
+    }
+
+    #[test]
     fn topic_name_and_card_are_single_line_and_escaped() {
         let mut it = item();
         it.subject = format!("{}\nsecond line", "x".repeat(200));
@@ -1265,7 +1644,14 @@ mod tests {
             !card.contains("💬 message 0 "),
             "the oldest line is dropped: {card}"
         );
-        assert!(card.ends_with("/block bans this visitor."), "{card}");
+        assert!(
+            card.ends_with("/close finishes and deletes this topic."),
+            "{card}"
+        );
+        assert!(
+            !card.contains("/block"),
+            "the footer never advertises /block: {card}"
+        );
     }
 
     #[test]

@@ -286,6 +286,7 @@ pub fn staff_inbound(binding: &Binding, ev: &Event) -> Option<StaffInbound> {
         staff_name: sender_name.clone(),
         staff_email: Some(sender.clone()),
         text: text.clone(),
+        command: None,
         in_thread: true,
     })
 }

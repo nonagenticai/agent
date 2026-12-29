@@ -771,6 +771,21 @@ pub async fn hand_back(
     actor: &str,
     note: &str,
 ) -> ApiResult<OwnerView> {
+    let mut tx = j.begin(&st.db).await?;
+    crate::members::names::actor_seen(&mut tx, &j.t.caller).await?;
+    tx.commit().await?;
+    hand_back_scoped(st, &By::from(j), conv, actor, note).await
+}
+
+/// [`hand_back`] in a scope ([`By`]): the one implementation of the member route and the worker-thread command
+/// (`/auto`; crate::conversations::internal). `actor` must own the conversation.
+pub async fn hand_back_scoped(
+    st: &AppState,
+    by: &By,
+    conv: &str,
+    actor: &str,
+    note: &str,
+) -> ApiResult<OwnerView> {
     store::require_clean([note])?;
     let note: String = note.trim().chars().take(2000).collect();
     if note.is_empty() {
@@ -779,8 +794,7 @@ pub async fn hand_back(
             "Tell the agent what to do next.".into(),
         ));
     }
-    let mut tx = j.begin(&st.db).await?;
-    crate::members::names::actor_seen(&mut tx, &j.t.caller).await?;
+    let mut tx = store::begin_job(&st.db, by.scope.tenant, by.scope.job_id).await?;
     store::lock(&mut tx, &store::control_key(conv)).await?;
     let cur = lock(&mut tx, conv).await?;
     if cur.owner != Owner::User(actor.to_string()) {
@@ -795,7 +809,7 @@ pub async fn hand_back(
     while let Some(item) = handover::open_for_conversation(&mut tx, conv).await? {
         handover::move_to(
             &mut tx,
-            j.job_id,
+            by.scope.job_id,
             &item,
             HoState::ReturnedToAgent,
             actor,
@@ -817,7 +831,7 @@ pub async fn hand_back(
     let text = format!("Handed back by {name}: {note}");
     system_row(
         &mut tx,
-        j.job_id,
+        by.scope.job_id,
         conv,
         HAND_BACK_AUTHOR,
         &text,
@@ -826,9 +840,9 @@ pub async fn hand_back(
     .await?;
     audit::record(
         &mut tx,
-        &j.t.actor(),
+        &by.actor,
         Event::new("conversation.hand_back", "conversation", conv.to_string())
-            .job(&j.job_key)
+            .job(&by.scope.job_key)
             .detail("items", json!(closed)),
     )
     .await?;
@@ -843,7 +857,7 @@ pub async fn hand_back(
         items,
         created: None,
     };
-    after(st, &By::from(j), conv, &out).await;
+    after(st, by, conv, &out).await;
     Ok(out.view)
 }
 

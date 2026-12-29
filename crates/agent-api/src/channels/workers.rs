@@ -1,6 +1,6 @@
 //! Shared pieces of the worker-side connectors (D104, plan B12 §5): the handover card's text and the fixed
 //! confirmation texts a staff member gets in the thread after answering.
-use super::core::{CoreError, StaffResp, StaffStatus, WorkerItem};
+use super::core::{CoreError, StaffCommand, StaffResp, StaffStatus, WorkerItem};
 
 /// How many of the last customer-conversation lines a card shows, and how long each may be.
 pub const EXCERPT_LINES: usize = 5;
@@ -22,6 +22,12 @@ pub const OWNED_ELSEWHERE: &str =
 /// The thread's handover item is closed (agent-api 409 `closed`): the reply was not sent.
 pub const THREAD_CLOSED: &str =
     "Not sent: this handover is closed. Answer the customer from the workspace.";
+/// `/close` succeeded: the thread's handover item is resolved.
+pub const CLOSED: &str = "Conversation closed.";
+/// `/auto` succeeded: the conversation is back with the agent.
+pub const HANDED_BACK: &str = "Handed back to the agent.";
+/// `/block` is not available: there is no visitor ban mechanism yet (issue #303).
+pub const BLOCK_UNSUPPORTED: &str = "Blocking a visitor is not available.";
 
 /// The confirmation for agent-api's answer to a staff message; `None` = say nothing (a thread that is not a
 /// handover thread: staff talking among themselves).
@@ -35,12 +41,47 @@ pub fn confirmation(r: &Result<StaffResp, CoreError>) -> Option<&'static str> {
             status: StaffStatus::Stored,
             ..
         }) => Some(STORED),
+        // a command's confirmation is [`command_confirmation`]
+        Ok(StaffResp {
+            status: StaffStatus::Closed | StaffStatus::HandedBack,
+            ..
+        }) => None,
         Err(CoreError::Code(c)) if c == "thread_not_found" => None,
         Err(CoreError::Code(c)) if c == "not_staff" => Some(NOT_STAFF),
         Err(CoreError::Code(c)) if c == "delivery_failed" => Some(NOT_DELIVERED),
         Err(CoreError::Code(c)) if c == "owner_changed" || c == "not_owner" => {
             Some(OWNED_ELSEWHERE)
         }
+        Err(CoreError::Code(c)) if c == "closed" => Some(THREAD_CLOSED),
+        Err(_) => Some(FAILED),
+    }
+}
+
+/// The confirmation for agent-api's answer to a staff command (`/close`, `/auto`, `/block`); `None` = say nothing
+/// (a thread that is not a handover thread).
+pub fn command_confirmation(
+    cmd: StaffCommand,
+    r: &Result<StaffResp, CoreError>,
+) -> Option<&'static str> {
+    match r {
+        Ok(StaffResp {
+            status: StaffStatus::Closed,
+            ..
+        }) => Some(CLOSED),
+        Ok(StaffResp {
+            status: StaffStatus::HandedBack,
+            ..
+        }) => Some(HANDED_BACK),
+        Ok(_) => Some(FAILED),
+        Err(CoreError::Code(c)) if c == "thread_not_found" => None,
+        Err(CoreError::Code(c)) if c == "not_staff" => Some(NOT_STAFF),
+        Err(CoreError::Code(c)) if c == "owner_changed" || c == "not_owner" => {
+            Some(OWNED_ELSEWHERE)
+        }
+        Err(CoreError::Code(c)) if c == "unsupported_command" => match cmd {
+            StaffCommand::Block => Some(BLOCK_UNSUPPORTED),
+            _ => Some(FAILED),
+        },
         Err(CoreError::Code(c)) if c == "closed" => Some(THREAD_CLOSED),
         Err(_) => Some(FAILED),
     }
@@ -149,6 +190,49 @@ mod tests {
             confirmation(&Err(CoreError::Code("closed".into()))),
             Some(THREAD_CLOSED)
         );
+    }
+
+    #[test]
+    fn command_confirmations_are_fixed() {
+        let closed = Ok(StaffResp {
+            status: StaffStatus::Closed,
+            item_id: "HO-1".into(),
+        });
+        let back = Ok(StaffResp {
+            status: StaffStatus::HandedBack,
+            item_id: "HO-1".into(),
+        });
+        assert_eq!(
+            command_confirmation(StaffCommand::Close, &closed),
+            Some(CLOSED)
+        );
+        assert_eq!(
+            command_confirmation(StaffCommand::Auto, &back),
+            Some(HANDED_BACK)
+        );
+        assert_eq!(
+            command_confirmation(
+                StaffCommand::Block,
+                &Err(CoreError::Code("unsupported_command".into()))
+            ),
+            Some(BLOCK_UNSUPPORTED)
+        );
+        assert_eq!(
+            command_confirmation(
+                StaffCommand::Close,
+                &Err(CoreError::Code("owner_changed".into()))
+            ),
+            Some(OWNED_ELSEWHERE)
+        );
+        assert_eq!(
+            command_confirmation(
+                StaffCommand::Close,
+                &Err(CoreError::Code("thread_not_found".into()))
+            ),
+            None
+        );
+        // the reply confirmation says nothing for a command's status
+        assert_eq!(confirmation(&closed), None);
     }
 
     #[test]
