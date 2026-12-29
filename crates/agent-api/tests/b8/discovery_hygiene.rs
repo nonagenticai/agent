@@ -622,3 +622,126 @@ async fn contract_job_retry_succeeds_on_attempt_two() {
     assert_eq!(attempts, 2);
     assert_eq!(sleeps, [5]);
 }
+
+/// [`common::design_contract::cut_poll_step`]: a saturation 503 then a 200 is retried once and succeeds; a
+/// non-saturation poll resets the consecutive refusal count; 7 consecutive refusals panic naming saturation;
+/// alternating 503 / queued polls hit the total refusal cap; any other status fails at once with no retry.
+#[test]
+fn cut_poll_step_retries_saturation_resets_and_bounds_consecutive_refusals() {
+    use common::design_contract::{
+        CUT_SATURATION_TOTAL_REFUSALS, CutPoll, CutPollState, cut_poll_step,
+    };
+    let state = |s: &str| json!({"state": s});
+    let mut st = CutPollState::default();
+    // saturation 503 → retry with the 0.5 s backoff
+    assert!(matches!(
+        cut_poll_step(
+            "c1",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &saturation_body(),
+            &mut st
+        ),
+        CutPoll::Retry {
+            refusals: 1,
+            backoff_ms: 500
+        }
+    ));
+    assert_eq!((st.consecutive, st.total), (1, 1));
+    // the next 200 succeeded completes it and resets the consecutive count (the total stays for the wall-clock cap)
+    match cut_poll_step("c1", StatusCode::OK, &state("succeeded"), &mut st) {
+        CutPoll::Done(b) => assert_eq!(b, state("succeeded")),
+        _ => panic!("expected Done after a saturation retry"),
+    }
+    assert_eq!(
+        st.consecutive, 0,
+        "a non-saturation response resets the consecutive count"
+    );
+    assert_eq!(st.total, 1, "the total refusal count is kept");
+    // a normal poll (still running) resets the consecutive count before the 25 ms wait
+    st.consecutive = 3;
+    assert!(matches!(
+        cut_poll_step("c1", StatusCode::OK, &state("queued"), &mut st),
+        CutPoll::Continue
+    ));
+    assert_eq!(st.consecutive, 0);
+    // 6 consecutive refusals are waited out with 0.5 s..3 s backoff; the 7th panics naming saturation
+    st = CutPollState::default();
+    for n in 1..=6u32 {
+        match cut_poll_step(
+            "c1",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &saturation_body(),
+            &mut st,
+        ) {
+            CutPoll::Retry {
+                refusals: got,
+                backoff_ms,
+            } => {
+                assert_eq!(got, n);
+                assert_eq!(backoff_ms, 500 * u64::from(n));
+            }
+            _ => panic!("expected Retry on consecutive refusal {n}"),
+        }
+    }
+    match cut_poll_step(
+        "c1",
+        StatusCode::SERVICE_UNAVAILABLE,
+        &saturation_body(),
+        &mut st,
+    ) {
+        CutPoll::Panic(msg) => assert!(msg.contains("saturation"), "{msg}"),
+        _ => panic!("expected Panic on the 7th consecutive refusal"),
+    }
+    // alternating saturation 503 and a normal queued poll: the consecutive count keeps resetting, so the total
+    // cap bounds the wall-clock wait — the 12th refusal still retries, the 13th panics naming saturation
+    st = CutPollState::default();
+    for n in 1..=CUT_SATURATION_TOTAL_REFUSALS {
+        assert!(
+            matches!(
+                cut_poll_step(
+                    "c1",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &saturation_body(),
+                    &mut st
+                ),
+                CutPoll::Retry {
+                    refusals: 1,
+                    backoff_ms: 500
+                }
+            ),
+            "refusal {n} retries"
+        );
+        assert!(matches!(
+            cut_poll_step("c1", StatusCode::OK, &state("queued"), &mut st),
+            CutPoll::Continue
+        ));
+        assert_eq!(
+            st.consecutive, 0,
+            "the normal poll resets the consecutive count"
+        );
+    }
+    assert_eq!(st.total, CUT_SATURATION_TOTAL_REFUSALS);
+    match cut_poll_step(
+        "c1",
+        StatusCode::SERVICE_UNAVAILABLE,
+        &saturation_body(),
+        &mut st,
+    ) {
+        CutPoll::Panic(msg) => assert!(msg.contains("saturation"), "{msg}"),
+        _ => panic!("expected Panic once the total refusal cap is exceeded"),
+    }
+    // any other status fails immediately and resets the consecutive counter
+    st.consecutive = 2;
+    let total = st.total;
+    match cut_poll_step(
+        "c1",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &json!({"error": "boom"}),
+        &mut st,
+    ) {
+        CutPoll::Panic(msg) => assert!(msg.contains("500"), "{msg}"),
+        _ => panic!("expected Panic on a 500"),
+    }
+    assert_eq!(st.consecutive, 0);
+    assert_eq!(st.total, total);
+}
