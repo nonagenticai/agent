@@ -129,6 +129,7 @@ mod tenants_read;
 mod transports;
 mod users;
 mod view_as;
+mod visitor_card;
 mod voice;
 mod webchat_identity_bindings;
 mod webchat_sessions;

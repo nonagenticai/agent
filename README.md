@@ -104,7 +104,7 @@ malformed.
 | `SUPER_ADMIN_ROLE` | `super_admin` | the realm role that grants the cross-tenant switch |
 | `ATTACHMENT_QUOTA_BYTES` | `1073741824` (1 GiB) | per-tenant attachment quota |
 | `TURNSTILE_TIMEOUT_MS` | `5000` | web-chat Turnstile verification timeout |
-| `VISITOR_GEO_API` | `https://ipwho.is` | geo JSON API the web-chat handover card resolves visitor intel from; `off` (or `none`) disables it; an `http(s)` URL; fails open |
+| `VISITOR_GEO_API` | `https://ipwho.is` | geo JSON API the web-chat handover card resolves visitor intel from; `off` (or `none`) disables it; an `https` URL (plain `http` is refused at startup); fails open |
 | `VISITOR_GEO_TIMEOUT_MS` | `2500` | geo lookup timeout in ms, `100`..=`10000` |
 | `SOURCE_SCHEDULE_ENABLED` | `false` | scheduled source re-sync; `true` is refused at startup by policy |
 | `LICENSE_GATE_2_ENABLED` | `false` | the optional tenant licence gate (see [Licensing](#licensing)) |

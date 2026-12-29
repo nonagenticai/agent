@@ -32,6 +32,7 @@ use std::time::Instant;
 use agent_model::kinds::catalog::SideEffect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::laya::{LayaAnswer, LayaClient, LayaError, LayaReply};
 use super::r1;
@@ -473,6 +474,8 @@ pub async fn evaluate_judge(
     questions: &[&EffGateQuestion],
     judge_questions: &[&EffGateQuestion],
     point: GatePoint,
+    tenant: Uuid,
+    job: &str,
 ) -> PointResult {
     if questions.is_empty() {
         return PointResult::empty(GateDecision::Allow, Outcome::Answered);
@@ -502,7 +505,12 @@ pub async fn evaluate_judge(
         };
         match answer {
             Err(LayaError::Timeout) if attempt == 1 => {
-                tracing::warn!(?point, "gate_judge_timeout_retry");
+                tracing::warn!(
+                    ?point,
+                    tenant = %tenant,
+                    job = %job,
+                    "gate_judge_timeout_retry"
+                );
             }
             other => break other,
         }
@@ -521,8 +529,19 @@ pub async fn evaluate_r1_judge(
     client: Option<&LayaClient>,
     state: Value,
     questions: &[&EffGateQuestion],
+    tenant: Uuid,
+    job: &str,
 ) -> PointResult {
-    evaluate_judge(client, state, questions, questions, GatePoint::R1).await
+    evaluate_judge(
+        client,
+        state,
+        questions,
+        questions,
+        GatePoint::R1,
+        tenant,
+        job,
+    )
+    .await
 }
 
 /// [`evaluate`] with the R1 [`ResponseContext`] the exact email check reads (public instruction text, turn facts,
