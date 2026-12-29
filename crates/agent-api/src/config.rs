@@ -981,11 +981,10 @@ impl Config {
         let visitor_geo_api = match trimmed("VISITOR_GEO_API") {
             Some(u) if u.eq_ignore_ascii_case("off") || u.eq_ignore_ascii_case("none") => None,
             Some(u) => {
-                let ok = reqwest::Url::parse(&u).is_ok_and(|p| {
-                    matches!(p.scheme(), "http" | "https") && p.host_str().is_some()
-                });
+                let ok = reqwest::Url::parse(&u)
+                    .is_ok_and(|p| p.scheme() == "https" && p.host_str().is_some());
                 if !ok {
-                    anyhow::bail!("VISITOR_GEO_API must be an http(s) URL or `off`");
+                    anyhow::bail!("VISITOR_GEO_API must be an https URL or `off`");
                 }
                 Some(u.trim_end_matches('/').to_string())
             }
@@ -2828,5 +2827,59 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("STRATA_RAG_URL"), "{e}");
+    }
+
+    #[test]
+    fn visitor_geo_api_is_an_https_url_or_off() {
+        let with = |v: &'static str| {
+            move |k: &str| match k {
+                "VISITOR_GEO_API" => Some(v.to_string()),
+                _ => base(k),
+            }
+        };
+        // default
+        assert_eq!(
+            Config::from_lookup(base)
+                .unwrap()
+                .visitor_geo_api
+                .as_deref(),
+            Some("https://ipwho.is")
+        );
+        // off / none disable it (case-insensitive, trimmed, trailing slash not relevant)
+        for off in ["off", "OFF", "none", " None "] {
+            assert_eq!(
+                Config::from_lookup(with(off)).unwrap().visitor_geo_api,
+                None,
+                "{off}"
+            );
+        }
+        // an https URL is kept (trailing slashes stripped)
+        for (raw, want) in [
+            ("https://geo.example/api", "https://geo.example/api"),
+            (" https://geo.example/api/ ", "https://geo.example/api"),
+            ("https://geo.example/", "https://geo.example"),
+        ] {
+            assert_eq!(
+                Config::from_lookup(with(raw))
+                    .unwrap()
+                    .visitor_geo_api
+                    .as_deref(),
+                Some(want),
+                "{raw}"
+            );
+        }
+        // plain http, another scheme, no host or a bare string are refused at startup
+        for bad in [
+            "http://geo.example/api",
+            "ftp://geo.example/api",
+            "https://",
+            "geo.example",
+        ] {
+            let e = Config::from_lookup(with(bad)).unwrap_err().to_string();
+            assert!(
+                e.contains("VISITOR_GEO_API") && e.contains("https URL"),
+                "{bad}: {e}"
+            );
+        }
     }
 }

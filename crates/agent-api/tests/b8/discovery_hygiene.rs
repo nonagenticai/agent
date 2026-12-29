@@ -745,3 +745,52 @@ fn cut_poll_step_retries_saturation_resets_and_bounds_consecutive_refusals() {
     assert_eq!(st.consecutive, 0);
     assert_eq!(st.total, total);
 }
+
+/// A fake cut-status router answering `script` in order (no auth middleware; [`wait_cut_at`] only polls the path).
+fn scripted_cut_app(script: Vec<(StatusCode, Value)>) -> axum::Router {
+    use axum::Json;
+    use axum::Router;
+    use axum::extract::State;
+    use axum::routing::get;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    type Answers = Arc<Mutex<VecDeque<(StatusCode, Value)>>>;
+
+    async fn answer(State(q): State<Answers>) -> (StatusCode, Json<Value>) {
+        let (s, b) = q.lock().unwrap().pop_front().expect("scripted answer");
+        (s, Json(b))
+    }
+
+    Router::new()
+        .route("/api/jobs/{job}/releases/cuts/{id}", get(answer))
+        .with_state(Arc::new(Mutex::new(VecDeque::from(script))))
+}
+
+/// [`common::design_contract::wait_cut_at`]'s own poll loop: a saturation 503 is waited out and polled again, a
+/// queued 200 waits the short interval and polls again, and a terminal 200 is returned.
+#[tokio::test]
+async fn wait_cut_at_drives_the_poll_loop_through_retry_continue_and_done() {
+    let app = scripted_cut_app(vec![
+        (StatusCode::SERVICE_UNAVAILABLE, saturation_body()),
+        (StatusCode::OK, json!({"state": "queued"})),
+        (
+            StatusCode::OK,
+            json!({"state": "succeeded", "result": {"ok": true}}),
+        ),
+    ]);
+    let done = common::design_contract::wait_cut_at(&app, "j1", "tok", "c1").await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["ok"], json!(true), "{done}");
+}
+
+/// [`common::design_contract::wait_cut_at`] panics at once on a non-saturation refusal, naming the status.
+#[tokio::test]
+#[should_panic(expected = "status read failed")]
+async fn wait_cut_at_panics_on_a_non_saturation_failure() {
+    let app = scripted_cut_app(vec![(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"error": "boom"}),
+    )]);
+    common::design_contract::wait_cut_at(&app, "j1", "tok", "c1").await;
+}
