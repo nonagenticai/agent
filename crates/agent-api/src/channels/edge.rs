@@ -46,8 +46,8 @@ use super::connector::{
 };
 use super::core::{
     CoreError, CoreLink, DeliverKind, DeliverReq, DeliverResp, InboundReq, InboundResp,
-    NoticeDeliveredReq, NotifyResult, NotifyWorkersReq, NotifyWorkersResp, SeamError,
-    StaffIdentity, StaffReq, StaffResp, WireParty, WorkerNoteReq,
+    NoticeDeliveredReq, NotifyResult, NotifyWorkersReq, NotifyWorkersResp, SeamError, StaffCommand,
+    StaffIdentity, StaffReq, StaffResp, StaffStatus, WireParty, WorkerNoteReq,
 };
 use super::memory::{ConversationMemory, Dedupe};
 use super::webchat::{WebChat, new_event_id};
@@ -631,7 +631,8 @@ pub fn worker_binding(st: &EdgeState, kind: ChannelKind, target: &str) -> Option
 }
 
 /// One staff reply → agent-api's `staff` → a short fixed confirmation in the thread. agent-api resolves staff by
-/// email only, so an unresolvable email is answered here and never sent. Never logs message text.
+/// email only, so an unresolvable email is answered here and never sent. Never logs message text. A staff command
+/// (issue #303) takes the same door with its typed command instead of a reply.
 pub async fn staff_via_core(
     core: &CoreLink,
     worker: Arc<dyn ChannelConnector>,
@@ -643,7 +644,10 @@ pub async fn staff_via_core(
         None => None,
         Some(req) => Some(core.staff(&req).await),
     };
-    confirm_staff(worker, &m, r).await;
+    match m.command {
+        Some(cmd) => confirm_command(worker, &m, cmd, r).await,
+        None => confirm_staff(worker, &m, r).await,
+    }
 }
 
 /// The `staff` call for one staff message; `None` when the worker connector cannot tell the staff member's email
@@ -667,6 +671,7 @@ pub async fn staff_req(
         },
         message_id: m.external_id.clone(),
         text: m.text.clone(),
+        command: m.command,
         binding_id,
     })
 }
@@ -696,6 +701,52 @@ pub async fn confirm_staff(
         .await
     {
         tracing::warn!(channel = kind.as_str(), error = %e, "channel_staff_confirm_failed");
+    }
+}
+
+/// The fixed confirmation in the worker thread for agent-api's answer to a staff command (`/close`, `/auto`,
+/// `/block`; issue #303). A successful `/close` also deletes the forum topic when the connector can; a deletion
+/// failure is logged and never undoes the close. Never logs message text.
+pub async fn confirm_command(
+    worker: Arc<dyn ChannelConnector>,
+    m: &StaffInbound,
+    cmd: StaffCommand,
+    r: Option<Result<StaffResp, CoreError>>,
+) {
+    let kind = worker.kind();
+    let confirmation = match &r {
+        None => Some(super::workers::UNVERIFIED),
+        Some(r) => {
+            if let Err(e) = r {
+                tracing::info!(
+                    channel = kind.as_str(),
+                    command = cmd.as_str(),
+                    error = %e,
+                    "channel_staff_command_refused"
+                );
+            }
+            super::workers::command_confirmation(cmd, r)
+        }
+    };
+    if let Some(text) = confirmation
+        && let Err(e) = worker
+            .deliver(&m.reply_to, Outbound::Text(text.into()))
+            .await
+    {
+        tracing::warn!(channel = kind.as_str(), error = %e, "channel_staff_confirm_failed");
+    }
+    // `/close` removes the topic after the close; the confirmation above stays if the bot may not delete it
+    if cmd == StaffCommand::Close
+        && matches!(
+            &r,
+            Some(Ok(StaffResp {
+                status: StaffStatus::Closed,
+                ..
+            }))
+        )
+        && let Err(e) = worker.close_thread(&m.thread).await
+    {
+        tracing::warn!(channel = kind.as_str(), error = %e, "channel_staff_topic_delete_failed");
     }
 }
 
