@@ -22,6 +22,12 @@ updates:
       # until SvelteKit supports TS 7 (see #193, closed).
       - dependency-name: typescript
         versions: [">=7"]
+      # Svelte 5.63 deprecates `{@const}` and `class:` directives: 1028 compiler
+      # warnings ({@const} 691, class: 335, use: 2) fail `web` ci:verify
+      # (`svelte-check --fail-on-warnings`, PR #291). Keep svelte on 5.61 until
+      # the web app is migrated (`npx sv migrate const` + class directives).
+      - dependency-name: svelte
+        versions: [">=5.62"]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly, day: monday }
