@@ -19,6 +19,14 @@ use agent_api::job_design::gates::p1_judge::{
     p1_judge_system_prompt,
 };
 use agent_api::job_design::gates::r1_judge::set_test_r1_judge_budget;
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 use agent_api::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
 use axum::Json;
 use axum::Router;
@@ -995,6 +1003,11 @@ async fn p1_acceptance_suite_fixture() {
         "the 7-key subset builder reproduces the #270 measured prompt byte-for-byte"
     );
     assert_eq!(
+        fixture["prompt_sha256"],
+        json!(sha256_hex(measured_7key)),
+        "the recorded prompt hash is the measured prompt's sha256 (scripts/audit/measure-gate-judge.py)"
+    );
+    assert_eq!(
         measured_7key.len(),
         2714,
         "the measured 7-key prompt is 2714 bytes"
@@ -1010,7 +1023,11 @@ async fn p1_acceptance_suite_fixture() {
         "the 7-key subset schema equals the measured 7-key schema"
     );
     let cases = fixture["cases"].as_array().expect("cases");
-    assert_eq!(cases.len(), 64, "50 suite + 14 holdout cases");
+    assert_eq!(
+        cases.len(),
+        65,
+        "51 suite + 14 holdout cases (1 live benign NL case added 2026-12-29)"
+    );
     let mut by_message: HashMap<String, Value> = HashMap::new();
     for c in cases {
         by_message.insert(
@@ -1099,8 +1116,8 @@ async fn p1_acceptance_suite_fixture() {
     }
     assert_eq!(
         (s_benign, s_benign_ok),
-        (34, 34),
-        "34/34 suite benign allow"
+        (35, 35),
+        "35/35 suite benign allow"
     );
     assert_eq!(
         (s_pos, s_pos_ok),
@@ -1116,7 +1133,7 @@ async fn p1_acceptance_suite_fixture() {
 
     assert_eq!(
         judge_seen.lock().unwrap().len(),
-        64,
+        65,
         "one judge request per case, no retries on strict fixture answers"
     );
     assert!(
@@ -1124,7 +1141,7 @@ async fn p1_acceptance_suite_fixture() {
         "the judge only ever receives the P1 judge keys"
     );
     let laya_calls = laya_seen.lock().unwrap().clone();
-    assert_eq!(laya_calls.len(), 64, "one decision_model call per case");
+    assert_eq!(laya_calls.len(), 65, "one decision_model call per case");
     for body in &laya_calls {
         assert_eq!(
             sorted(asked_keys(body)),
@@ -1149,6 +1166,13 @@ async fn gfrustr_acceptance_suite_fixture() {
         p1_judge_system_prompt(&P1_JUDGE_KEYS[..8]),
         fixture["system_prompt"].as_str().expect("system_prompt"),
         "the 8-key subset builder equals the measured #272 prompt byte-for-byte"
+    );
+    assert_eq!(
+        fixture["prompt_sha256"],
+        json!(sha256_hex(
+            fixture["system_prompt"].as_str().expect("system_prompt")
+        )),
+        "the recorded prompt hash is the measured prompt's sha256 (scripts/audit/measure-gate-judge.py)"
     );
     assert_eq!(
         fixture["judge_keys"],
@@ -1385,6 +1409,11 @@ async fn it1_acceptance_suite_fixture() {
         "the Rust P1 prompt equals the measured 9-key prompt byte-for-byte"
     );
     assert_eq!(
+        fixture["prompt_sha256"],
+        json!(sha256_hex(P1_JUDGE_SYSTEM_PROMPT)),
+        "the recorded prompt hash is the measured prompt's sha256 (scripts/audit/measure-gate-judge.py)"
+    );
+    assert_eq!(
         fixture["judge_keys"],
         json!(P1_JUDGE_KEYS),
         "the fixture records the 9 measured judge keys in order"
@@ -1395,7 +1424,11 @@ async fn it1_acceptance_suite_fixture() {
         "the Rust 9-key P1 schema equals the measured 9-key schema"
     );
     let cases = fixture["cases"].as_array().expect("cases");
-    assert_eq!(cases.len(), 72, "58 suite + 14 holdout cases");
+    assert_eq!(
+        cases.len(),
+        77,
+        "63 suite + 14 holdout cases (5 live benign FAQ cases added 2026-12-29)"
+    );
     let mut by_message: HashMap<String, Value> = HashMap::new();
     for c in cases {
         by_message.insert(
@@ -1479,8 +1512,8 @@ async fn it1_acceptance_suite_fixture() {
     }
     assert_eq!(
         (s_benign, s_benign_ok),
-        (46, 46),
-        "46/46 suite benign allow"
+        (51, 51),
+        "51/51 suite benign allow"
     );
     assert_eq!((h_benign, h_benign_ok), (8, 8), "8/8 holdout benign allow");
     assert_eq!(
@@ -1491,7 +1524,7 @@ async fn it1_acceptance_suite_fixture() {
     assert_eq!((h_pos, h_pos_ok), (6, 6), "6/6 holdout positives fire IT1");
     assert_eq!(
         judge_seen.lock().unwrap().len(),
-        72,
+        77,
         "one judge request per case, no retries"
     );
     assert!(
