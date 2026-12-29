@@ -541,6 +541,8 @@ async fn evaluate_judge_split(
 
     let judge_state = state.clone();
     let model_state = state.clone();
+    let judge_tenant = input.tenant;
+    let judge_job = input.job.key.clone();
     let judge_fut = async move {
         match judge {
             JudgeBound::Usable(b) => {
@@ -551,6 +553,8 @@ async fn evaluate_judge_split(
                     &judge_qs,
                     &judge_context,
                     point,
+                    judge_tenant,
+                    &judge_job,
                 )
                 .await;
                 if matches!(r.outcome, Outcome::FailedClosed | Outcome::FailedOpen) {

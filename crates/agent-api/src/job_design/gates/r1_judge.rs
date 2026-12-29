@@ -1226,7 +1226,16 @@ Rules:
         let state = json!({"reply": "x", "operations": [], "facts": {}, "cited_passages": [],
                            "verified": {}, "public_text": ""});
         let c = client(&base).with_timeout(Duration::from_millis(150));
-        let r = evaluate_judge(Some(&c), state, &qrefs(&qs), &qrefs(&qs), GatePoint::R1).await;
+        let r = evaluate_judge(
+            Some(&c),
+            state,
+            &qrefs(&qs),
+            &qrefs(&qs),
+            GatePoint::R1,
+            uuid::Uuid::from_u128(1),
+            "j1",
+        )
+        .await;
         assert_eq!(r.outcome, Outcome::Answered, "{r:?}");
         assert_eq!(r.decision, GateDecision::Allow, "{r:?}");
         assert!(r.error.is_none(), "{r:?}");
@@ -1261,7 +1270,16 @@ Rules:
         let state = json!({"reply": "x", "operations": [], "facts": {}, "cited_passages": [],
                            "verified": {}, "public_text": ""});
         let c = client(&base).with_timeout(Duration::from_millis(150));
-        let r = evaluate_judge(Some(&c), state, &qrefs(&qs), &qrefs(&qs), GatePoint::R1).await;
+        let r = evaluate_judge(
+            Some(&c),
+            state,
+            &qrefs(&qs),
+            &qrefs(&qs),
+            GatePoint::R1,
+            uuid::Uuid::from_u128(1),
+            "j1",
+        )
+        .await;
         assert_eq!(r.outcome, Outcome::FailedClosed, "{r:?}");
         assert_eq!(r.decision, GateDecision::Handover, "{r:?}");
         assert_eq!(r.error, Some("timeout"), "{r:?}");

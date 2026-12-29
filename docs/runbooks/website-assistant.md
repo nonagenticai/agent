@@ -326,7 +326,10 @@ comparing or reporting it, never from a copied value.
   binding by the thread ref (`GET /api/internal/channel/worker-binding`). The binding's credential is
   `{bot_token, webhook_secret}` and its webhook is `/api/channels/telegram/webhook/{binding id}`. Changing
   `settings.chat_id` does not move existing handovers: a stored thread route still naming the old chat is refused
-  with 422 `delivery_rejected` for its mirror/staff notes, so close or re-open those handovers.
+  with 422 `delivery_rejected` for the Telegram mirror lines (visitor and assistant messages; the helpdesk ticket
+  notes are unaffected), so close the old handovers and open a new one (a new handover item notifies the current
+  chat). A crash or timeout after Telegram accepted a mirror send can duplicate that one mirror line: the mirror
+  is at-least-once and never drops a line.
 - **The bot's other consumer (#295).** A bot may also be another service's (the live `@nonagenticaibot` is
   chat-bridge's: signup Approve/Reject buttons and early-access buttons arrive as `callback_query` updates). When the
   worker binding's webhook displaced that service's webhook, every update that is not a staff reply here — a
