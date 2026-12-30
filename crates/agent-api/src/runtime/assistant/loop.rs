@@ -601,6 +601,14 @@ mod tests {
         );
     }
 
+    /// CHAT-ETA-3: no reply time is promised anywhere, so the model is told not to make one up.
+    #[test]
+    fn the_task_forbids_saying_when_a_person_replies() {
+        assert!(SYSTEM.contains(
+            "Never say when a person will reply or get in touch: no time, and no \"soon\" or \"today\"."
+        ));
+    }
+
     #[test]
     fn the_body_has_one_system_message_first_and_tools_only_when_offered() {
         let history = vec![json!({"role": "assistant", "content": "x"})];
